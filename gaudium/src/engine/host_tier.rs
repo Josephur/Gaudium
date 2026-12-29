@@ -998,7 +998,7 @@ impl HostTier {
         store.stats_mut().late_saves += 1;
         self.cache.publish(&store);
         if self.verbose {
-            eprintln!("[cache-ram] the held prompt is not saved whole: reading it again is as fast as waiting for it longer");
+            crate::log_behind!("[cache-ram] the held prompt is not saved whole: reading it again is as fast as waiting for it longer");
         }
     }
 
@@ -1045,7 +1045,7 @@ impl HostTier {
         lost.truncate(LOST - 1);
         lost.push_front(Lost { ids, digest });
         if self.verbose {
-            eprintln!(
+            crate::log_behind!(
                 "[cache-ram] a prompt of {rows} rows left the card unsaved: saving it is {:.1} MiB at {:.2} GiB/s, reading it again takes about {:.1} s; {}",
                 self.copy_bytes(rows) as f64 / (1u64 << 20) as f64,
                 self.rates.to_host as f64 / (1u64 << 30) as f64,
@@ -1397,7 +1397,7 @@ impl HostTier {
                 self.note_rate(false, &st);
                 (self.last.restore_ms, self.last.restore_bytes) = (ms, st.bytes);
                 if self.verbose {
-                    eprintln!("[cache-ram] entry {}: {:.1} MiB came back in {ms:.0} ms, and reading its {gained} rows takes no longer: the prompt is read from its start", found.entry, st.bytes as f64 / (1u64 << 20) as f64);
+                    crate::log_behind!("[cache-ram] entry {}: {:.1} MiB came back in {ms:.0} ms, and reading its {gained} rows takes no longer: the prompt is read from its start", found.entry, st.bytes as f64 / (1u64 << 20) as f64);
                 }
                 self.torn(table);
                 Ok(None)
@@ -1433,7 +1433,7 @@ impl HostTier {
                 self.last.restore_bytes = st.bytes;
                 self.last.restore_rows = gained;
                 if self.verbose {
-                    eprintln!(
+                    crate::log_behind!(
                         "[cache-ram] restored entry {}: resume at row {} ({} of {} tiles copied last, {:.1} MiB in {:.1} ms, {:.2} GiB/s, {:.0} ms of thread time for checksums; the device alone offered row {})",
                         found.entry,
                         found.pos,
@@ -1830,7 +1830,7 @@ impl HostTier {
         if self.verbose && !sliced && (rep.bytes > 0 || !rep.complete) {
             // (with the slices before this one)
             let (bytes, ms, sum_ms) = (self.ahead.bytes + rep.bytes, self.ahead.ms + rep.ms, self.ahead.sum_ms + rep.sum_ms);
-            eprintln!(
+            crate::log_behind!(
                 "[cache-ram] saved into entry {entry}: {} rows, {} kept position(s){}; {:.1} MiB copied in {:.1} ms ({:.2} GiB/s, {:.0} ms of thread time for checksums){}; the cache holds {:.2} of {:.2} GiB in {} entr{}",
                 pc_boundary(store.tiles_of(entry), tile),
                 store.states_of(entry).len(),

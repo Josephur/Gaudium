@@ -144,7 +144,7 @@ impl AppState {
         let pixels = pixels.ok_or_else(|| busy("missing media after hardware decode".into()))?;
         confirm((ids, sizes), (&actual, &pixels)).map_err(busy)?;
         if self.cfg.verbose {
-            eprintln!(
+            crate::log_behind!(
                 "[server] media prepared on the resident model's card {when} its turn, {} tower inputs, {:.0} ms",
                 pixels.counts().inputs,
                 pixels.host_ms
