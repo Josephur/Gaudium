@@ -252,7 +252,7 @@ fn option<'a>(screen: &'a JsonValue, part: &str, value: &str) -> &'a JsonValue {
 fn screen(cfg: &ServerConfig, id: &str, asked: &str) -> JsonValue {
     let v = json::parse_json(asked).unwrap();
     let card = Some(crate::engine::direct_hbm::TEST_CARD_BYTES);
-    json::parse_json(&formats::describe(cfg, id, &v, card, &[]).unwrap()).unwrap()
+    json::parse_json(&formats::describe_with_capacity(cfg, id, &v, &|_, _| Ok(card), &[]).unwrap()).unwrap()
 }
 
 /// The same parts and formats are on the screen of every model; what differs is the state of each, always
@@ -319,7 +319,120 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     // a drafter from elsewhere is refused, also one that exists
     let other = site.dir.join("q38-dflash2");
     let v = json::parse_json(&format!(r#"{{"formats":{{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"{}","draft":"bf16"}}}}"#, other.display())).unwrap();
-    assert!(formats::describe(&site.cfg, id, &v, None, &[]).unwrap_err().contains("not one of this model's"));
+    assert!(formats::describe_with_capacity(&site.cfg, id, &v, &|_, _| Ok(None), &[]).unwrap_err().contains("not one of this model's"));
+}
+
+/// When two aliases serve the same checkpoint on different-sized cards (FP8 on a smaller card,
+/// BF16 on a larger card), the FP8 alias's `load_options` screen redirects the BF16 choice to the
+/// BF16 alias and evaluates it against the BF16 alias's own card capacity, never the FP8 alias's;
+/// if the redirected alias's card is missing, it fails closed without silent fallback.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card() {
+    use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, SCAL_POOLS, TEST_CARD_BYTES};
+    use crate::engine::fp8_graph::WeightPrecision;
+    use crate::engine::multi_card::pci::PciAddr;
+    // Isolate `GAUDIUM_CARD_LAUNCH` in a child process so parallel tests never see it.
+    if std::env::var_os("TEST_FORMATS_ALONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::http_tests::formats_tests::load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card",
+                "--nocapture",
+            ])
+            .env("TEST_FORMATS_ALONE", "1")
+            .env(crate::engine::multi_card::seat::LAUNCH, "card-launch --only {pci} --")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    let site = site();
+    let dir = site.cfg.models.iter().find(|m| m.id == "formats-gemma-scales").unwrap().dir.clone();
+    let fp8_act = site.cfg.per_model.iter().find(|(k, _)| k == "formats-gemma-scales").unwrap().1.fp8_act.clone();
+
+    // Measure FP8 vs BF16 serving HBM for the same Gemma 4 31B checkpoint so we can pick a
+    // smaller card strictly between the two. Keep only these two aliases in `cfg` so `names()`
+    // exercises exact FP8 -> BF16 sibling redirection without other fixture aliases.
+    let mut cfg = site.cfg.clone();
+    cfg.models.clear();
+    cfg.per_model.clear();
+    cfg.models.push(ModelSpecEntry { id: "g4-fp8".into(), dir: dir.clone() });
+    cfg.models.push(ModelSpecEntry { id: "g4-bf16".into(), dir: dir.clone() });
+    cfg.per_model.push((
+        "g4-fp8".into(),
+        ModelRunOptions {
+            max_ctx: Some(8192),
+            parallel: Some(1),
+            precision: Some(WeightPrecision::Fp8),
+            fp8_act,
+            cards: Some("02:00.0".into()),
+            direct_family: Some(ModelFamily::Gemma4),
+            ..Default::default()
+        },
+    ));
+    cfg.per_model.push((
+        "g4-bf16".into(),
+        ModelRunOptions {
+            max_ctx: Some(8192),
+            parallel: Some(1),
+            precision: Some(WeightPrecision::Bf16),
+            cards: Some("01:00.0".into()),
+            direct_family: Some(ModelFamily::Gemma4),
+            ..Default::default()
+        },
+    ));
+
+    let g4_ids = ["g4-fp8".to_string(), "g4-bf16".to_string()];
+    let mut owners = direct::selection_snapshot().unwrap();
+    owners.bind_added(&mut cfg, "g4-fp8", &dir).unwrap();
+    owners.bind_added(&mut cfg, "g4-bf16", &dir).unwrap();
+    let _scope = direct::scope_selection(&owners);
+    let _ = g4_ids;
+
+    let fp8_bytes = direct::plan(&mut cfg.clone(), "g4-fp8", None).unwrap().unwrap().bytes;
+    let bf16_bytes = direct::plan(&mut cfg.clone(), "g4-bf16", None).unwrap().unwrap().bytes;
+    assert!(
+        bf16_bytes > fp8_bytes + (1 << 30),
+        "expected BF16 ({bf16_bytes}) to exceed FP8 ({fp8_bytes})"
+    );
+    let small_card = fp8_bytes + (bf16_bytes - fp8_bytes) / 2 + SCAL_POOLS;
+    assert!(fp8_bytes < limit_of(small_card) && limit_of(small_card) < bf16_bytes);
+
+    let fixture = TestFixture::from_cards(
+        &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(small_card))],
+        Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+    );
+    with_test_probes(fixture, || {
+        let empty = json::parse_json("{}").unwrap();
+        let described = json::parse_json(&formats::describe(&cfg, "g4-fp8", &empty, &[]).unwrap()).unwrap();
+        assert_eq!(at(&described, &["limit"]).as_u64(), Some(limit_of(small_card)));
+        let bf16_opt = option(&described, "weights", "bf16");
+        assert_eq!(
+            text(bf16_opt, &["state"]),
+            "ok",
+            "BF16 option redirected to g4-bf16 on the larger card must not be rejected by g4-fp8's smaller card: {bf16_opt:?}"
+        );
+        assert_eq!(text(bf16_opt, &["entry"]), "g4-bf16");
+
+        // Missing card on the redirected alias must fail closed on that option, never falling back
+        // to the requested alias's card or `None`.
+        let mut broken = cfg.clone();
+        broken.per_model.iter_mut().find(|(k, _)| k == "g4-bf16").unwrap().1.cards = Some("09:00.0".into());
+        let miss_pci = PciAddr::parse("09:00.0").unwrap().canonical();
+        let described_broken = json::parse_json(&formats::describe(&broken, "g4-fp8", &empty, &[]).unwrap()).unwrap();
+        let bad_opt = option(&described_broken, "weights", "bf16");
+        assert_eq!(text(bad_opt, &["state"]), "never", "{bad_opt:?}");
+        let why = text(bad_opt, &["why"]);
+        assert!(
+            why.contains("g4-bf16") && why.contains(&miss_pci) && why.contains("not found"),
+            "redirected missing card must fail closed naming alias and PCI: {why}"
+        );
+
+        // Requesting the broken alias's own screen fails closed immediately.
+        let own_err = formats::describe(&broken, "g4-bf16", &empty, &[]).unwrap_err();
+        assert!(own_err.contains("g4-bf16") && own_err.contains(&miss_pci), "{own_err}");
+    });
 }
 
 /// A choice is written as one line, applied at the next start to the options of the start and gone when the

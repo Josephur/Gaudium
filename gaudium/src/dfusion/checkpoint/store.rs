@@ -4,7 +4,7 @@ use crate::dfusion::config::{Lock, Options, MAX_FILE};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -76,24 +76,85 @@ fn persist(path: &Path, bytes: &[u8], exclusive: bool) -> Result<(), String> {
         .create_new(true)
         .open(&tmp)
         .map_err(|e| format!("DFusion create temporary checkpoint: {e}"))?;
-    let result = (|| -> std::io::Result<()> {
+    let publish = (|| -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         if exclusive {
-            fs::hard_link(&tmp, path)?;
-            fs::remove_file(&tmp)?;
+            fs::hard_link(&tmp, path)
         } else {
-            fs::rename(&tmp, path)?;
+            fs::rename(&tmp, path)
         }
-        #[cfg(unix)]
-        File::open(parent(path))?.sync_all()?;
-        Ok(())
     })();
-    if result.is_err() {
+    if let Err(e) = publish {
         let _ = fs::remove_file(tmp);
+        return Err(format!("DFusion write {}: {e}", path.display()));
     }
-    result.map_err(|e| format!("DFusion write {}: {e}", path.display()))
+
+    // TODO(rusty-bends-overhaul): once the destination is published, cleanup cannot undo it.
+    if exclusive {
+        after_publish(path, "temporary cleanup failed", || fs::remove_file(&tmp));
+    }
+    #[cfg(unix)]
+    after_publish(path, "directory sync failed and it may not survive power loss", || {
+        File::open(parent(path))?.sync_all()
+    });
+    Ok(())
+}
+
+fn after_publish(path: &Path, why: &str, run: impl FnOnce() -> io::Result<()>) {
+    #[cfg(test)]
+    let run = || publication_faults::inject().and_then(|()| run());
+    if let Err(e) = run() {
+        let name = path.display();
+        let warning = format_args!("DFusion checkpoint {name} was published, but {why}: {e}");
+        #[cfg(test)]
+        if publication_faults::capture(&warning) {
+            return;
+        }
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
+}
+
+#[cfg(test)]
+pub(super) mod publication_faults {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn inject() -> std::io::Result<()> {
+        if WARNINGS.with(|slot| slot.borrow().is_some()) {
+            return Err(std::io::Error::other("injected failure"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture(message: &std::fmt::Arguments<'_>) -> bool {
+        WARNINGS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(warnings) = slot.as_mut() else { return false };
+            warnings.push(message.to_string());
+            true
+        })
+    }
+
+    #[cfg(unix)]
+    pub(in crate::dfusion::checkpoint) fn run<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WARNINGS.with(|slot| slot.borrow_mut().take());
+            }
+        }
+
+        assert!(WARNINGS.with(|slot| slot.borrow_mut().replace(Vec::new()).is_none()));
+        let _reset = Reset;
+        let result = f();
+        let warnings = WARNINGS.with(|slot| slot.borrow_mut().take().unwrap());
+        (result, warnings)
+    }
 }
 
 impl Store {

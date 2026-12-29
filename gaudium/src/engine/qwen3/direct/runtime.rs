@@ -18,7 +18,7 @@ use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_pick::NO_PICK;
 use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_row_list;
-use crate::engine::direct_close::{both, keep_closed, Failed, Left};
+use crate::engine::direct_close::{all, both, keep_closed, Failed, Left};
 use crate::engine::direct_experts::reports::{self, Counters};
 use crate::engine::direct_refusal::settled_or_noted;
 use crate::engine::direct_load::check_stop;
@@ -459,9 +459,9 @@ fn whole_steps<'p>(
             }
             let Some(made) = p.spare(s, kernels)? else {
                 drop(lists);
-                for (_, c) in bank.drain(kept..) {
-                    s.release(Rc::into_inner(c).ok_or("a program without room is in use")?.program)?;
-                }
+                all(bank.drain(kept..).map(|(_, c)| -> Result<()> {
+                    Ok(s.release(Rc::into_inner(c).ok_or("a program without room is in use")?.program)?)
+                }))?;
                 return Ok(None);
             };
             let made = Rc::new(made);
@@ -2605,6 +2605,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             };
             let reply = request.reply.clone();
+            let launches = request.forward_launches(&live);
             let together = request.params.together.is_some();
             if let Some(relay) = runner.relay.as_ref().filter(|_| together) {
                 relay.asked();
@@ -2636,6 +2637,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             }
             let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
+            drop(launches);
             if let Some(end) = answered(
                 result,
                 finished,

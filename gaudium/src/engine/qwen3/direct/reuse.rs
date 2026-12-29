@@ -325,9 +325,10 @@ fn plan_slab(l: &Layout) -> Result<Span> {
     Ok(Arena::hbm(PLAN_BASE, l.bytes)?.backing())
 }
 
-/// The HBM a load may plan (`direct_hbm::limit`), where the card can be read.
-pub(super) fn usable() -> Option<u64> {
-    crate::engine::direct_hbm::limit().ok()
+/// The HBM a load of `cfg` may plan (`direct_hbm::limit_opt_for`), resolving `cfg`'s own PCI
+/// placement or default card.
+pub(super) fn usable_for(cfg: &crate::engine::EngineConfig) -> std::result::Result<Option<u64>, String> {
+    crate::engine::direct_hbm::limit_opt_for(cfg)
 }
 
 /// The prefix parking of a load of `l` (`--prefix-park-gb`): the plan a worker was told, or
@@ -348,7 +349,7 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64)
     };
     let usable = match cfg.park_told {
         Some(_) => None,
-        None => usable(),
+        None => usable_for(cfg)?,
     };
     park_from("Qwen3.8 Direct", cfg.park_told, ask, &rows, kept_rows(l.tall()) as u64, state_bytes(l)?, slots(l.long()), base, usable)
         .map_err(|e| format!("Qwen3.8 Direct prefix park: {e}").into())
@@ -2122,5 +2123,45 @@ mod tests {
                 assert!(again == 0 || e.tier.as_ref().unwrap().last().restored, "{again}");
             }
         }
+    }
+
+    #[test]
+    fn qwen3_usable_for_resolves_per_placement_and_caps() {
+        use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let cfg_of = |cards: Option<&str>, cap: Option<u64>| {
+            let mut c = crate::engine::EngineConfig::new("m".into(), "k".into());
+            c.cards = cards.map(str::to_owned);
+            c.hbm_limit_bytes = cap;
+            c
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            assert!(usable_for(&cfg_of(None, None)).unwrap_err().contains(ambiguous));
+            assert_eq!(usable_for(&cfg_of(Some("01:00.0"), None)), Ok(Some(limit_of(card96))));
+            assert_eq!(usable_for(&cfg_of(Some("02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(usable_for(&cfg_of(Some("01:00.0,02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(usable_for(&cfg_of(Some("01:00.0"), Some(40 * G))), Ok(Some(40 * G)));
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = usable_for(&cfg_of(Some("09:00.0"), None)).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+        });
+
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96))],
+            Ok(Some(std::path::PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            assert_eq!(usable_for(&cfg_of(None, None)), Ok(Some(limit_of(card96))));
+            assert_eq!(usable_for(&cfg_of(None, Some(40 * G))), Ok(Some(40 * G)));
+        });
     }
 }

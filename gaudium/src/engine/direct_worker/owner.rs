@@ -106,6 +106,7 @@ fn run(ds: bool) -> io::Result<()> {
     });
     let teardown = Teardown::default();
     let mut cfg = EngineConfig::new(model, kernels);
+    cfg.cards = None;
     cfg.teardown_err = Some(teardown.clone());
     cfg.precision = crate::engine::fp8_graph::WeightPrecision::Bf16;
     cfg.verbose = verbose;
@@ -116,24 +117,28 @@ fn run(ds: bool) -> io::Result<()> {
     }
     let loaded = if ds {
         let images = dspine::configure(&mut *remote.link()?, &mut cfg)?;
-        crate::engine::qwen3::direct::load_with_transport(
-            &cfg,
-            Path::new(H6),
-            profile.as_deref(),
-            images,
-            Some(remote.clone()),
-        )
+        crate::engine::direct_hbm::verify_worker_card(&mut cfg).and_then(|_| {
+            crate::engine::qwen3::direct::load_with_transport(
+                &cfg,
+                Path::new(H6),
+                profile.as_deref(),
+                images,
+                Some(remote.clone()),
+            )
+        })
     } else {
         fusion::configure(&mut *remote.link()?, &mut cfg)?;
-        decode::load_with_transport(
-            &cfg,
-            Path::new(H6),
-            None,
-            Options::TOKEN,
-            None,
-            profile.as_deref(),
-            decode::Client::Worker(remote.clone()),
-        )
+        crate::engine::direct_hbm::verify_worker_card(&mut cfg).and_then(|_| {
+            decode::load_with_transport(
+                &cfg,
+                Path::new(H6),
+                None,
+                Options::TOKEN,
+                None,
+                profile.as_deref(),
+                decode::Client::Worker(remote.clone()),
+            )
+        })
     };
     let outcome = match loaded {
         Ok(mut engine) => {

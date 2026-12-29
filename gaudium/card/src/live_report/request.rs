@@ -620,6 +620,11 @@ impl ProfileHandle {
         }
     }
 
+    /// Takes the listener so another thread can deliver the launch feed.
+    pub fn take_launch_sink(&self) -> Option<LaunchSink> {
+        self.shared.as_ref()?.sink.lock().unwrap().take()
+    }
+
     /// An engine with a separate owner thread must order launch callbacks
     /// with token delivery while a consumer is listening.
     pub fn has_launch_sink(&self) -> bool {
