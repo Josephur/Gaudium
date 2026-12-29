@@ -298,6 +298,10 @@ pub(super) fn run(
     let mut taps = None;
     let mut serving = false;
     let mut last = OwnerEnd::new(&load.teardown);
+    #[cfg(feature = "rapid-family")]
+    if rapid.is_some() {
+        last.tell_stops();
+    }
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
