@@ -76,7 +76,7 @@ Overrides accept comma-separated exact hex digests and still require valid OpenR
 | Library theorem | `tools/rattle/prove` (`rattle_library`) | `rattle contracts` + `theorem` + `typing` | **No** | Library theorem only (`library_theorem_only`) | Proves `Implements` contract; emits no binary |
 | Proved standalone verdict binary | `rattle_binary(proved = True)` | `rattle verdict --processor x86-64-v3` | Yes | **Yes** (`proved_verdict_binary`, 0 axioms) | **Verified `x86-64-v3` machine code** |
 
-Note that ELF section headers alone cannot establish linker mode: standalone `rattle verdict` binaries use ordinary `.text` (no `.rattle.*` sections), and `rattle verdict --image` produces joined `.rattle.*` sections just like `rattle link --unproved --image`. `tools/rattle/verify --inspect-binary` therefore reports observed ELF sections separately from per-executable provenance and requires a matching `output_sha256` in `--provenance <binary>.rattle-link.json` before reporting a definitive link mode.
+Note that ELF section headers alone cannot establish linker mode: standalone `rattle verdict` binaries use ordinary `.text` (no `.rattle.*` sections), and `rattle verdict --image` produces joined `.rattle.*` sections just like `rattle link --unproved --image`. `tools/rattle/verify --inspect-binary` therefore reports observed ELF sections separately from per-executable provenance and requires a matching `output_sha256`, a consistent `(link_mode, proof_status)` / ELF-layout / `asm_selection` combination, and matching `.unjoined` / `.verdict` sibling digests in `--provenance <binary>.rattle-link.json` before reporting a definitive link mode.
 
 ### Running Library Proofs (`tools/rattle/prove`)
 
@@ -88,7 +88,7 @@ JOBS=3 \
 tools/rattle/prove
 ```
 
-`tools/rattle/prove` pins `--@rattle//bazel:rattle=@rattle//:bootstrapped` and uses the Bazel build event file to find the requested target’s `<crate>.typing` and sibling `<crate>.theorem`. It checks the sealed link theorem and counts declarations in `Rattle-<crate>-crate-link-claims`, including numbered pieces. It rejects holes, axioms and missing target evidence. Reports contain SHA-256 digests of the inputs and artifacts. The count describes link declarations, which can include compiler-generated obligations. It does not count manually authored invariants.
+`tools/rattle/prove` pins `--@rattle//bazel:rattle=@rattle//:bootstrapped` and uses the Bazel build event file to find the requested target’s `<crate>.typing` and sibling `<crate>.theorem`. It validates the OpenRattle proof envelope (compiler stamp, tail-length footer, and head-to-tail checksum) on both artifacts, binds `.theorem` to `.typing` via matching stamp, identical interface tail, and checked `Rattle-<crate>-crate-typing` module, verifies the sealed link theorem, and counts declarations in `Rattle-<crate>-crate-link-claims`, including numbered pieces. It rejects truncated files, unbound typing, holes, axioms and missing target evidence. Reports contain SHA-256 digests of the inputs and artifacts. The count describes link declarations, which can include compiler-generated obligations. It does not count manually authored invariants.
 
 ## 4. Isolated Assembly vs. Reference Qualification (`tools/rattle/verify`)
 

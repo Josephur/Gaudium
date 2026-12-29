@@ -220,7 +220,7 @@ def parse_bep(path: Path, want_label: str) -> dict:
     }
 
 sys.path.insert(0, str(repo_root / "tools" / "rattle"))
-from theorem import parse_theorem
+from theorem import parse_checked_library_proof
 
 goals = 0
 errors = []
@@ -311,19 +311,23 @@ if rc == 0 and bep_info is not None:
         else:
             typing_sha = sha256_file(typing_file)
             theorem_sha = sha256_file(theorem_file)
-            theorem_summary = parse_theorem(theorem_file, crate_name)
-            if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
-                failure_reasons.append(f"missing or incomplete checked link theorem for {crate_name}")
-            if theorem_summary["proved_claims"] == 0:
-                failure_reasons.append(
-                    f"theorem for {crate_name} contains 0 proved Rattle-{crate_name}-crate-link-claims "
-                    f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
-                )
-            if theorem_summary["axioms_count"] > 0:
-                failure_reasons.append(
-                    f"unexpected axioms in {crate_name} theorem: "
-                    f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms']}"
-                )
+            try:
+                theorem_summary = parse_checked_library_proof(theorem_file, typing_file, crate_name)
+            except ValueError as exc:
+                failure_reasons.append(f"invalid or unbound proof artifacts for {crate_name}: {exc}")
+            else:
+                if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
+                    failure_reasons.append(f"missing or incomplete checked link theorem for {crate_name}")
+                if theorem_summary["proved_claims"] == 0:
+                    failure_reasons.append(
+                        f"theorem for {crate_name} contains 0 proved Rattle-{crate_name}-crate-link-claims "
+                        f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
+                    )
+                if theorem_summary["axioms_count"] > 0:
+                    failure_reasons.append(
+                        f"unexpected axioms in {crate_name} theorem: "
+                        f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms']}"
+                    )
 
 status = "passed" if not failure_reasons else "failed"
 if status == "passed":

@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ RATTLE_TOOLS = REPO_ROOT / "tools" / "rattle"
 sys.path.insert(0, str(RATTLE_TOOLS))
 
 import identity  # noqa: E402
+import theorem as theorem_mod  # noqa: E402
 
 
 def load_verify_module():
@@ -682,41 +684,154 @@ class ProveWrapperTests(unittest.TestCase):
         )
         return proc, report_file
 
-    def _make_claim_bytes(self, crate: str, count: int, axiom: bool = False) -> bytes:
+    def _make_proof_envelope(
+        self,
+        head_payload: bytes,
+        tail_payload: bytes,
+        *,
+        stamp: str = "6748f09237550c7e",
+    ) -> bytes:
+        assert len(tail_payload) >= 16
+        header = f"rattle {stamp} proof\n".encode("ascii")
+        head_trailer = bytes([16]) + tail_payload[:16] + b"\x00" * 8
+        head = header + head_payload + head_trailer
+        return head + tail_payload + struct.pack("<Q", len(tail_payload))
+
+    def _make_claim_bytes(
+        self,
+        crate: str,
+        count: int,
+        axiom: bool = False,
+        *,
+        include_typing_checked: bool = False,
+        tail_salt: bytes = b"shared-interface-tail-checksum-bytes-0123456789",
+        extra_tail: bytes = b"",
+        stamp: str = "6748f09237550c7e",
+    ) -> bytes:
         prefix = f"Rattle-{crate}-crate-link"
-        lines = [
-            json.dumps({"checked": [prefix, prefix + "-claims"], "read": []},
-                       separators=(",", ":")),
-            json.dumps({"axiom": False, "kernel": {"sealed": prefix + ".theorem"},
-                        "kind": "def", "name": "theorem"}, separators=(",", ":")),
+        checked_mods = [prefix, prefix + "-claims"]
+        if include_typing_checked:
+            checked_mods.append(f"Rattle-{crate}-crate-typing")
+        head_lines = [
+            json.dumps({"checked": checked_mods, "read": []}, separators=(",", ":")),
+            json.dumps(
+                {"axiom": False, "kernel": {"sealed": prefix + ".theorem"}, "kind": "def", "name": "theorem"},
+                separators=(",", ":"),
+            ),
             "--@ holes []",
             "--@ axioms []",
         ]
         for i in range(count):
-            lines.append(json.dumps({"axiom": axiom, "kernel": {"def": prefix + f"-claims.m{i}"},
-                                     "kind": "def", "name": f"fn_{i}"}, separators=(",", ":")))
-        return ("\n".join(lines) + "\n").encode()
+            head_lines.append(
+                json.dumps(
+                    {"axiom": axiom, "kernel": {"def": prefix + f"-claims.m{i}"}, "kind": "def", "name": f"fn_{i}"},
+                    separators=(",", ":"),
+                )
+            )
+        head_payload = ("\n".join(head_lines) + "\n").encode("utf-8")
+        tail_payload = tail_salt + extra_tail
+        return self._make_proof_envelope(head_payload, tail_payload, stamp=stamp)
 
-    def test_sealed_library_without_per_function_claims(self) -> None:
+    def _write_bound_pair(
+        self,
+        directory: Path,
+        crate: str,
+        count: int,
+        *,
+        axiom: bool = False,
+        extra_head_tail: bytes = b"",
+    ) -> tuple[Path, Path]:
+        salt = f"tail-{crate}-{count:04d}-0123456789abcdef".encode("utf-8") + (b"x" * 1200)
+        typing_f = directory / f"{crate}.typing"
+        theorem_f = directory / f"{crate}.theorem"
+        theorem_f.write_bytes(
+            self._make_claim_bytes(
+                crate, count, axiom=axiom, include_typing_checked=False, tail_salt=salt, extra_tail=extra_head_tail
+            )
+        )
+        typing_f.write_bytes(
+            self._make_claim_bytes(
+                crate, count, axiom=axiom, include_typing_checked=True, tail_salt=salt, extra_tail=extra_head_tail
+            )
+        )
+        return typing_f, theorem_f
+
+    def test_sealed_library_envelope_truncation_and_typing_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            theorem = Path(tmp) / "probe.theorem"
-            blob = self._make_claim_bytes("probe", 0)
-            theorem.write_bytes(blob)
+            t = Path(tmp)
+            typing_f, theorem = self._write_bound_pair(t, "probe", 0)
             report = verify_mod.parse_theorem(theorem, "probe")
             self.assertTrue(report["sealed_link_theorem"])
+            self.assertTrue(report["envelope_complete"])
             self.assertEqual(report["proved_claims"], 0)
             self.assertFalse(verify_mod.parse_theorem(theorem, "dependency")["sealed_link_theorem"])
-            for incomplete in (blob.split(b"\n", 1)[1], blob.replace(b'"sealed"', b'"def"')):
-                theorem.write_bytes(incomplete)
-                self.assertFalse(verify_mod.parse_theorem(theorem, "probe")["sealed_link_theorem"])
-            # The pinned compiler splits a large library's claims into pieces.
-            split = self._make_claim_bytes("probe", 1).replace(
-                b"-claims.m0", b"-claims-'.piece'0_0_0_1.start-0176744fec745275"
+
+            bound = theorem_mod.parse_checked_library_proof(theorem, typing_f, "probe")
+            self.assertTrue(bound["typing_bound_to_theorem"])
+            self.assertTrue(bound["typing_module_checked"])
+
+            # Truncating 1,000 bytes (or even 1 byte) from theorem MUST fail closed!
+            full_bytes = theorem.read_bytes()
+            for drop in (1000, 1):
+                trunc = t / f"trunc_{drop}.theorem"
+                trunc.write_bytes(full_bytes[:-drop])
+                with self.assertRaises(ValueError):
+                    verify_mod.parse_theorem(trunc, "probe")
+
+            # Unbound typing (different interface tail, missing typing module, or dummy text) MUST fail!
+            dummy_typing = t / "dummy.typing"
+            dummy_typing.write_text("checked\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                theorem_mod.parse_checked_library_proof(theorem, dummy_typing, "probe")
+
+            other_tail_typing = t / "other_tail.typing"
+            other_tail_typing.write_bytes(
+                self._make_claim_bytes(
+                    "probe",
+                    0,
+                    include_typing_checked=True,
+                    tail_salt=b"DIFFERENT-TAIL-0123456789abcdef" + b"y" * 64,
+                )
             )
-            theorem.write_bytes(split + self._make_claim_bytes("probe_extra", 1))
+            with self.assertRaises(ValueError) as tail_ctx:
+                theorem_mod.parse_checked_library_proof(theorem, other_tail_typing, "probe")
+            self.assertIn("interface tail mismatch", str(tail_ctx.exception))
+
+            # Theorem itself passed as typing (lacks Rattle-probe-crate-typing) MUST fail!
+            with self.assertRaises(ValueError) as mod_ctx:
+                theorem_mod.parse_checked_library_proof(theorem, theorem, "probe")
+            self.assertIn("Rattle-probe-crate-typing", str(mod_ctx.exception))
+
+            # Missing checked line or unsealed def still fails sealed_link_theorem.
+            raw_head = (
+                json.dumps(
+                    {"axiom": False, "kernel": {"def": "Rattle-probe-crate-link.theorem"}, "kind": "def", "name": "theorem"},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode()
+            unsealed = self._make_proof_envelope(raw_head, b"0123456789abcdef" * 2)
+            theorem.write_bytes(unsealed)
+            self.assertFalse(verify_mod.parse_theorem(theorem, "probe")["sealed_link_theorem"])
+
+            # The pinned compiler splits a large library's claims into pieces.
+            split_head = (
+                json.dumps({"checked": ["Rattle-probe-crate-link", "Rattle-probe-crate-link-claims"], "read": []}, separators=(",", ":"))
+                + "\n"
+                + json.dumps({"axiom": False, "kernel": {"sealed": "Rattle-probe-crate-link.theorem"}, "kind": "def", "name": "theorem"}, separators=(",", ":"))
+                + "\n"
+                + json.dumps({"axiom": False, "kernel": {"def": "Rattle-probe-crate-link-claims-'.piece'0_0_0_1.start-0176744fec745275"}, "kind": "def", "name": "fn_0"}, separators=(",", ":"))
+                + "\n"
+                + json.dumps({"axiom": False, "kernel": {"def": "Rattle-probe_extra-crate-link-claims.m0"}, "kind": "def", "name": "fn_other"}, separators=(",", ":"))
+                + "\n"
+            ).encode()
+            theorem.write_bytes(self._make_proof_envelope(split_head, b"0123456789abcdef" * 2))
             report = verify_mod.parse_theorem(theorem, "probe")
             self.assertEqual((report["proved_claims"], report["other_crate_claims"]), (1, 1))
-            theorem.write_bytes(self._make_claim_bytes("probe", 1, True) + b"--@ holes [open]\n")
+
+            # Axioms and holes inside valid envelope are detected.
+            ax_hole_thm = self._make_claim_bytes("probe", 1, axiom=True, extra_tail=b"\n--@ holes [open]\n")
+            theorem.write_bytes(ax_hole_thm)
             report = verify_mod.parse_theorem(theorem, "probe")
             self.assertEqual((report["axioms_count"], report["hole_lists"]), (1, 1))
             self.assertEqual(report["proved_claims"], 0)
@@ -729,14 +844,8 @@ class ProveWrapperTests(unittest.TestCase):
             core_dir.mkdir(parents=True)
             bin_dir.mkdir(parents=True, exist_ok=True)
 
-            core_typing = core_dir / "core.typing"
-            core_theorem = core_dir / "core.theorem"
-            gaudium_typing = bin_dir / "gaudium_rt.typing"
-            gaudium_theorem = bin_dir / "gaudium_rt.theorem"
-            core_typing.write_text("checked\n", encoding="utf-8")
-            core_theorem.write_bytes(self._make_claim_bytes("core", 575))
-            gaudium_typing.write_text("checked\n", encoding="utf-8")
-            gaudium_theorem.write_bytes(self._make_claim_bytes("gaudium_rt", 740))
+            core_typing, _core_theorem = self._write_bound_pair(core_dir, "core", 575)
+            gaudium_typing, gaudium_theorem = self._write_bound_pair(bin_dir, "gaudium_rt", 740)
 
             events = [
                 {
@@ -769,6 +878,7 @@ class ProveWrapperTests(unittest.TestCase):
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "passed")
             self.assertEqual(report["theorem"]["proved_claims"], 740)
+            self.assertTrue(report["theorem"]["typing_bound_to_theorem"])
             self.assertTrue(report["is_default_gaudium_rt_target"])
             self.assertEqual(report["typing_sha256"], verify_mod.sha256_file(gaudium_typing))
             self.assertEqual(report["theorem_sha256"], verify_mod.sha256_file(gaudium_theorem))
@@ -781,9 +891,7 @@ class ProveWrapperTests(unittest.TestCase):
             bin_dir = t / "bazel-out" / "k8-fastbuild" / "bin"
             core_dir.mkdir(parents=True)
             bin_dir.mkdir(parents=True, exist_ok=True)
-            core_typing = core_dir / "core.typing"
-            core_typing.write_text("checked\n", encoding="utf-8")
-            (core_dir / "core.theorem").write_bytes(self._make_claim_bytes("core", 10))
+            core_typing, _ = self._write_bound_pair(core_dir, "core", 10)
             # Even if gaudium_rt.theorem exists, missing gaudium_rt.typing MUST fail!
             (bin_dir / "gaudium_rt.theorem").write_bytes(self._make_claim_bytes("gaudium_rt", 10))
 
@@ -805,17 +913,13 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertIn("no non-external gaudium_rt.typing", proc.stderr)
             self.assertEqual(json.loads(report_path.read_text())["status"], "failed")
 
-    def test_rejects_wrong_crate_theorem_and_compiler_substitution_and_axioms(self) -> None:
+    def test_rejects_wrong_crate_truncated_unbound_substitution_and_axioms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             bin_dir = t / "bazel-out" / "k8-fastbuild" / "bin"
             bin_dir.mkdir(parents=True)
             typing_f = bin_dir / "gaudium_rt.typing"
             theorem_f = bin_dir / "gaudium_rt.theorem"
-            typing_f.write_text("checked\n", encoding="utf-8")
-
-            # 1. Wrong crate claims inside gaudium_rt.theorem -> must fail closed!
-            theorem_f.write_bytes(self._make_claim_bytes("core", 50))
             events = [
                 {
                     "id": {"optionsParsed": {}},
@@ -829,12 +933,34 @@ class ProveWrapperTests(unittest.TestCase):
                     },
                 },
             ]
+
+            # 1. Wrong crate claims inside gaudium_rt.theorem + typing -> must fail closed!
+            salt = b"wrong-crate-salt-0123456789abcdef" * 4
+            theorem_f.write_bytes(self._make_claim_bytes("core", 50, tail_salt=salt))
+            typing_f.write_bytes(
+                self._make_claim_bytes("core", 50, include_typing_checked=True, tail_salt=salt)
+            )
             p_wrong_crate, _ = self._run_prove_with_bep(t / "wc", events)
             self.assertNotEqual(p_wrong_crate.returncode, 0)
-            self.assertIn("0 proved Rattle-gaudium_rt-crate-link-claims", p_wrong_crate.stderr)
+            self.assertIn("Rattle-gaudium_rt-crate-typing", p_wrong_crate.stderr)
 
-            # 2. Compiler substitution in BEP -> must fail closed!
-            theorem_f.write_bytes(self._make_claim_bytes("gaudium_rt", 5))
+            # 2. Truncated gaudium_rt.theorem (-1000 bytes) -> must fail closed!
+            self._write_bound_pair(bin_dir, "gaudium_rt", 5)
+            full_thm = theorem_f.read_bytes()
+            theorem_f.write_bytes(full_thm[:-1000])
+            p_trunc, _ = self._run_prove_with_bep(t / "trunc", events)
+            self.assertNotEqual(p_trunc.returncode, 0)
+            self.assertIn("invalid or unbound proof artifacts", p_trunc.stderr)
+
+            # 3. Unbound dummy typing ("checked\n") beside valid theorem -> must fail closed!
+            theorem_f.write_bytes(full_thm)
+            typing_f.write_text("checked\n", encoding="utf-8")
+            p_unbound, _ = self._run_prove_with_bep(t / "unbound", events)
+            self.assertNotEqual(p_unbound.returncode, 0)
+            self.assertIn("invalid or unbound proof artifacts", p_unbound.stderr)
+
+            # 4. Compiler substitution in BEP -> must fail closed!
+            self._write_bound_pair(bin_dir, "gaudium_rt", 5)
             events_sub = [
                 {
                     "id": {"optionsParsed": {}},
@@ -846,9 +972,9 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertNotEqual(p_sub.returncode, 0)
             self.assertIn("compiler label substituted", p_sub.stderr)
 
-            # 3. Axioms present -> must fail closed!
-            theorem_f.write_bytes(
-                self._make_claim_bytes("gaudium_rt", 3) + b"--@ axioms [Prim.Axiom.lem]\n"
+            # 5. Axioms present -> must fail closed!
+            self._write_bound_pair(
+                bin_dir, "gaudium_rt", 3, extra_head_tail=b"\n--@ axioms [Prim.Axiom.lem]\n"
             )
             p_ax, _ = self._run_prove_with_bep(t / "ax", events)
             self.assertNotEqual(p_ax.returncode, 0)
@@ -856,7 +982,7 @@ class ProveWrapperTests(unittest.TestCase):
 
 
 class DisassemblyNegativeAndElfTests(unittest.TestCase):
-    def test_reachable_ordered_disassembly_rejects_wrappers_split_and_dead_code(self) -> None:
+    def test_reachable_ordered_disassembly_rejects_dead_inline_asm_wrappers_and_split(self) -> None:
         good_avx2 = textwrap.dedent(
             """\
             0000000000401000 <asm_probe_proved::main>:
@@ -876,35 +1002,171 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
         )
         res_asm = verify_mod.classify_reachable_implementation(
             verify_mod.parse_objdump_functions(good_avx2),
-            entry_substrings=("asm_probe_proved::main",),
+            entry_symbols=("asm_probe_proved::main",),
             impl_substrings=("sum_bias_u32",),
         )
         self.assertEqual(res_asm["status"], "verified_x86_64_v3_asm")
         self.assertTrue(res_asm["asm_selected"])
-        caller = verify_mod.parse_objdump_functions(good_avx2)
-        caller["asm_probe_proved::main"].insert(0, "vzeroupper")
-        self.assertTrue(verify_mod.classify_reachable_implementation(
-            caller, entry_substrings=("asm_probe_proved::main",),
-            impl_substrings=("sum_bias_u32",),
-        )["asm_selected"])
 
-        good_ref = textwrap.dedent(
+        # Caller using vector instructions (e.g., formatting output) does not taint impl check.
+        caller = verify_mod.parse_objdump_functions(good_avx2)
+        caller["funcs"][0]["insns"].insert(
+            0, {"addr": 0x400FFD, "bytes": b"\xc5\xf8\x77", "text": "vzeroupper"}
+        )
+        self.assertTrue(
+            verify_mod.classify_reachable_implementation(
+                caller,
+                entry_symbols=("asm_probe_proved::main",),
+                impl_substrings=("sum_bias_u32",),
+            )["asm_selected"]
+        )
+
+        # Finding 2 repro: real AVX2 body prefixed with scalar `lea` + `ret` MUST NOT certify AVX2!
+        scalar_prefix_dead_avx2 = textwrap.dedent(
             """\
-            0000000000401000 <gaudium_asm_probe_sum_bias>:
-              401000: e9 fb 00 00 00       jmp    401100 <asm_probe_lib::sum_bias_u32>
+            0000000000401000 <asm_probe_proved::main>:
+              401000: e8 fb 00 00 00       call   401100 <asm_probe_lib::sum_bias_u32>
+              401005: c3                   ret
             0000000000401100 <asm_probe_lib::sum_bias_u32>:
-              401100: 8d 04 37             lea    (%rdi,%rsi,1),%eax
-              401103: 05 68 24 57 13       add    $0x13572468,%eax
-              401108: c3                   ret
+              401100: 8d 84 37 68 24 57 13 lea    0x13572468(%rdi,%rsi,1),%eax
+              401107: c3                   ret
+              401108: b9 68 24 57 13       mov    $0x13572468,%ecx
+              40110d: c5 f9 6e c7          vmovd  %edi,%xmm0
+              401111: c5 f9 6e ce          vmovd  %esi,%xmm1
+              401115: c5 f9 6e d1          vmovd  %ecx,%xmm2
+              401119: c5 fd fe c1          vpaddd %ymm1,%ymm0,%ymm0
+              40111d: c5 fd fe c2          vpaddd %ymm2,%ymm0,%ymm0
+              401121: c5 f9 7e c0          vmovd  %xmm0,%eax
+              401125: c5 f8 77             vzeroupper
+              401128: c3                   ret
             """
         )
-        res_ref = verify_mod.classify_reachable_implementation(
-            verify_mod.parse_objdump_functions(good_ref),
-            entry_substrings=("gaudium_asm_probe_sum_bias",),
+        res_dead_inline = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(scalar_prefix_dead_avx2),
+            entry_symbols=("asm_probe_proved::main",),
+            impl_substrings=("sum_bias_u32",),
+        )
+        self.assertEqual(res_dead_inline["status"], "reference")
+        self.assertFalse(res_dead_inline["asm_selected"])
+
+        # Early `xor %eax,%eax; ret` before dead AVX2 MUST fail closed as unknown!
+        early_ret_dead_avx2 = textwrap.dedent(
+            """\
+            0000000000401000 <asm_probe_proved::main>:
+              401000: e8 fb 00 00 00       call   401100 <asm_probe_lib::sum_bias_u32>
+              401005: c3                   ret
+            0000000000401100 <asm_probe_lib::sum_bias_u32>:
+              401100: 31 c0                xor    %eax,%eax
+              401102: c3                   ret
+              401103: b9 68 24 57 13       mov    $0x13572468,%ecx
+              401108: c5 f9 6e c7          vmovd  %edi,%xmm0
+              40110c: c5 f9 6e ce          vmovd  %esi,%xmm1
+              401110: c5 f9 6e d1          vmovd  %ecx,%xmm2
+              401114: c5 fd fe c1          vpaddd %ymm1,%ymm0,%ymm0
+              401118: c5 fd fe c2          vpaddd %ymm2,%ymm0,%ymm0
+              40111c: c5 f9 7e c0          vmovd  %xmm0,%eax
+              401120: c5 f8 77             vzeroupper
+              401123: c3                   ret
+            """
+        )
+        res_early_ret = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(early_ret_dead_avx2),
+            entry_symbols=("asm_probe_proved::main",),
+            impl_substrings=("sum_bias_u32",),
+        )
+        self.assertEqual(res_early_ret["status"], "unknown_no_positive_evidence")
+        self.assertFalse(res_early_ret["asm_selected"])
+
+        # Conditional bypass around AVX2 to scalar reference MUST fail closed as ambiguous!
+        cond_bypass = textwrap.dedent(
+            """\
+            0000000000401000 <asm_probe_proved::main>:
+              401000: e8 fb 00 00 00       call   401100 <asm_probe_lib::sum_bias_u32>
+              401005: c3                   ret
+            0000000000401100 <asm_probe_lib::sum_bias_u32>:
+              401100: 85 ff                test   %edi,%edi
+              401102: 74 21                je     401125 <asm_probe_lib::sum_bias_u32+0x25>
+              401104: b9 68 24 57 13       mov    $0x13572468,%ecx
+              401109: c5 f9 6e c7          vmovd  %edi,%xmm0
+              40110d: c5 f9 6e ce          vmovd  %esi,%xmm1
+              401111: c5 f9 6e d1          vmovd  %ecx,%xmm2
+              401115: c5 fd fe c1          vpaddd %ymm1,%ymm0,%ymm0
+              401119: c5 fd fe c2          vpaddd %ymm2,%ymm0,%ymm0
+              40111d: c5 f9 7e c0          vmovd  %xmm0,%eax
+              401121: c5 f8 77             vzeroupper
+              401124: c3                   ret
+              401125: 8d 84 37 68 24 57 13 lea    0x13572468(%rdi,%rsi,1),%eax
+              40112c: c3                   ret
+            """
+        )
+        res_cond = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(cond_bypass),
+            entry_symbols=("asm_probe_proved::main",),
+            impl_substrings=("sum_bias_u32",),
+        )
+        self.assertEqual(res_cond["status"], "unknown_ambiguous")
+        self.assertFalse(res_cond["asm_selected"])
+
+        # Finding 2 repro: real mixed-host call chain starting strictly from `main` through
+        # `.rattle.imports` PC-relative trampoline and `_enter` continuation.
+        # Slot at 0x11f1 holds int64_t 0x805f -> 0x11f1 + 0x805f = 0x9250.
+        slot_bytes = struct.pack("<q", 0x9250 - 0x11F1)
+        slot_hex = " ".join(f"{b:02x}" for b in slot_bytes)
+        mixed_host_real_chain = textwrap.dedent(
+            f"""\
+            0000000000001050 <main>:
+              1050: e8 90 01 00 00       call   11e5 <gaudium_asm_probe_sum_bias>
+              1055: c3                   ret
+            00000000000011e5 <gaudium_asm_probe_sum_bias>:
+              11e5: 48 8d 05 05 00 00 00 lea    0x5(%rip),%rax        # 11f1 <gaudium_asm_probe_sum_bias+0xc>
+              11ec: 48 03 00             add    (%rax),%rax
+              11ef: ff e0                jmp    *%rax
+              11f1: {slot_hex}           .byte  0x0
+            0000000000009050 <asm_probe_lib::sum_bias_u32>:
+              9050: 8d 84 37 68 24 57 13 lea    0x13572468(%rdi,%rsi,1),%eax
+              9057: c3                   ret
+            0000000000009060 <asm_probe_mixed::gaudium_asm_probe_sum_bias>:
+              9060: e9 eb ff ff ff       jmp    9050 <asm_probe_lib::sum_bias_u32>
+            00000000000090c0 <asm_probe_mixed::gaudium_asm_probe_sum_bias::adapter>:
+              90c0: 4c 8d 1d 05 00 00 00 lea    0x5(%rip),%r11        # 90cc <asm_probe_mixed::gaudium_asm_probe_sum_bias::adapter+0xc>
+              90c7: e9 34 00 00 00       jmp    9100 <_enter>
+              90cc: e8 8f ff ff ff       call   9060 <asm_probe_mixed::gaudium_asm_probe_sum_bias>
+              90d1: c3                   ret
+            0000000000009100 <_enter>:
+              9100: 41 ff e3             jmp    *%r11
+            0000000000009250 <export gaudium_asm_probe_sum_bias>:
+              9250: e9 6b fe ff ff       jmp    90c0 <asm_probe_mixed::gaudium_asm_probe_sum_bias::adapter>
+            """
+        )
+        res_mixed = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(mixed_host_real_chain),
+            entry_symbols=("main",),
             impl_substrings=("sum_bias_u32", "gaudium_asm_probe_sum_bias"),
         )
-        self.assertEqual(res_ref["status"], "reference")
-        self.assertFalse(res_ref["asm_selected"])
+        self.assertEqual(res_mixed["status"], "reference")
+        self.assertFalse(res_mixed["asm_selected"])
+        self.assertEqual(res_mixed["entry_symbols"], ["main"])
+
+        # Unresolved C dispatch from `main` MUST fail closed even when `sum_bias_u32` exists elsewhere!
+        broken_c_dispatch = textwrap.dedent(
+            """\
+            0000000000001050 <main>:
+              1050: ff d0                call   *%rax
+              1052: c3                   ret
+            0000000000009050 <asm_probe_lib::sum_bias_u32>:
+              9050: 8d 84 37 68 24 57 13 lea    0x13572468(%rdi,%rsi,1),%eax
+              9057: c3                   ret
+            0000000000009250 <export gaudium_asm_probe_sum_bias>:
+              9250: e9 fb fd ff ff       jmp    9050 <asm_probe_lib::sum_bias_u32>
+            """
+        )
+        res_broken_c = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(broken_c_dispatch),
+            entry_symbols=("main",),
+            impl_substrings=("sum_bias_u32", "gaudium_asm_probe_sum_bias"),
+        )
+        self.assertEqual(res_broken_c["status"], "unknown_unresolved_wrapper")
+        self.assertFalse(res_broken_c["asm_selected"])
 
         # Wrapper-only jump to unresolved target MUST be unknown (not reference!).
         wrapper_only = textwrap.dedent(
@@ -915,7 +1177,7 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
         )
         res_wrap = verify_mod.classify_reachable_implementation(
             verify_mod.parse_objdump_functions(wrapper_only),
-            entry_substrings=("gaudium_asm_probe_sum_bias",),
+            entry_symbols=("gaudium_asm_probe_sum_bias",),
             impl_substrings=("sum_bias_u32", "gaudium_asm_probe_sum_bias"),
         )
         self.assertEqual(res_wrap["status"], "unknown_unresolved_wrapper")
@@ -938,7 +1200,7 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
         )
         res_split = verify_mod.classify_reachable_implementation(
             verify_mod.parse_objdump_functions(split_sig),
-            entry_substrings=("asm_probe_proved::main",),
+            entry_symbols=("asm_probe_proved::main",),
             impl_substrings=("sum_bias_u32",),
         )
         self.assertEqual(res_split["status"], "unknown_partial_asm_signature")
@@ -964,7 +1226,7 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
         )
         res_dead = verify_mod.classify_reachable_implementation(
             verify_mod.parse_objdump_functions(dead_code),
-            entry_substrings=("asm_probe_proved::main",),
+            entry_symbols=("asm_probe_proved::main",),
             impl_substrings=("sum_bias_u32",),
         )
         self.assertEqual(res_dead["status"], "unknown_unreachable_only")
@@ -988,10 +1250,32 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
             self.skipTest("requires cc and readelf")
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            src = t / "p.c"
-            src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            # Standalone binary (no .rattle.* sections).
+            src_plain = t / "p.c"
+            src_plain.write_text("int main(void) { return 0; }\n", encoding="utf-8")
             prog = t / "prog"
-            subprocess.run(["cc", str(src), "-o", str(prog)], check=True)
+            subprocess.run(["cc", str(src_plain), "-o", str(prog)], check=True)
+
+            # Joined mixed-host binary (has .rattle.imports + .rattle.text) + matching .unjoined sibling.
+            src_joined = t / "joined.c"
+            src_joined.write_text(
+                '__attribute__((section(".rattle.imports"), used)) static const char imp[8] = "rattle";\n'
+                '__attribute__((section(".rattle.text"), used)) static const char txt[8] = "joined";\n'
+                "int main(void) { return imp[0] == 0 || txt[0] == 0; }\n",
+                encoding="utf-8",
+            )
+            src_unjoined = t / "unjoined.c"
+            src_unjoined.write_text(
+                '__attribute__((section(".rattle.imports"), used)) static const char imp[8] = "rattle";\n'
+                "int main(void) { return imp[0] == 0; }\n",
+                encoding="utf-8",
+            )
+            joined_bin = t / "mixed_app"
+            unjoined_bin = Path(f"{joined_bin}.unjoined")
+            subprocess.run(["cc", str(src_joined), "-o", str(joined_bin)], check=True)
+            subprocess.run(["cc", str(src_unjoined), "-o", str(unjoined_bin)], check=True)
+            joined_sha = verify_mod.sha256_file(joined_bin)
+            unjoined_sha = verify_mod.sha256_file(unjoined_bin)
 
             # Without provenance: reports observed layout without claiming link mode.
             unverified = verify_mod.inspect_linked_binary(prog)
@@ -1015,6 +1299,8 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
                 json.dumps(
                     {
                         "output_sha256": "0" * 64,
+                        "unjoined_sha256": unjoined_sha,
+                        "table_space_bytes": 16777216,
                         "link_mode": "rattle link --unproved --image",
                         "proof_status": "unproved_mixed_host_link",
                     }
@@ -1022,97 +1308,262 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaises(RuntimeError):
-                verify_mod.inspect_linked_binary(prog, provenance_path=wrong_sha)
+                verify_mod.inspect_linked_binary(joined_bin, provenance_path=wrong_sha)
 
-            # Exact matching provenance succeeds cleanly.
-            good_prov = t / "good.json"
-            good_prov.write_text(
+            # Finding 1 repro: mixed-host sidecar mutated to proof_status=proved_verdict_binary
+            # and wrong unjoined_sha256 MUST fail closed!
+            contradictory = t / "contradictory.json"
+            contradictory.write_text(
+                json.dumps(
+                    {
+                        "output_sha256": joined_sha,
+                        "unjoined_sha256": "0" * 64,
+                        "table_space_bytes": 16777216,
+                        "link_mode": "rattle link --unproved --image",
+                        "proof_status": "proved_verdict_binary",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as contra_ctx:
+                verify_mod.inspect_linked_binary(joined_bin, provenance_path=contradictory)
+            self.assertIn("contradictory", str(contra_ctx.exception))
+
+            # Finding 1 repro: valid mode/status pair but WRONG unjoined_sha256 MUST fail closed!
+            wrong_unjoined = t / "wrong_unjoined.json"
+            wrong_unjoined.write_text(
+                json.dumps(
+                    {
+                        "output_sha256": joined_sha,
+                        "unjoined_sha256": "f" * 64,
+                        "table_space_bytes": 16777216,
+                        "link_mode": "rattle link --unproved --image",
+                        "proof_status": "unproved_mixed_host_link",
+                        "asm_selection": "reference_body_only",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as unj_ctx:
+                verify_mod.inspect_linked_binary(joined_bin, provenance_path=wrong_unjoined)
+            self.assertIn("unjoined sibling digest mismatch", str(unj_ctx.exception))
+
+            # Claiming mixed-host link mode on a binary with NO rattle sections MUST fail closed!
+            wrong_layout = t / "wrong_layout.json"
+            wrong_layout.write_text(
                 json.dumps(
                     {
                         "output_sha256": verify_mod.sha256_file(prog),
+                        "unjoined_sha256": "a" * 64,
+                        "table_space_bytes": 16777216,
                         "link_mode": "rattle link --unproved --image",
                         "proof_status": "unproved_mixed_host_link",
                     }
                 ),
                 encoding="utf-8",
             )
-            verified = verify_mod.inspect_linked_binary(prog, provenance_path=good_prov)
-            self.assertEqual(verified["provenance"]["status"], "verified_matching_provenance")
+            with self.assertRaises(RuntimeError) as layout_ctx:
+                verify_mod.inspect_linked_binary(prog, provenance_path=wrong_layout)
+            self.assertIn("contradicts observed ELF layout", str(layout_ctx.exception))
+
+            # Exact matching mixed-host provenance with matching .unjoined sibling passes!
+            good_mixed = t / "good_mixed.json"
+            good_mixed.write_text(
+                json.dumps(
+                    {
+                        "output_sha256": joined_sha,
+                        "unjoined_sha256": unjoined_sha,
+                        "table_space_bytes": 16777216,
+                        "link_mode": "rattle link --unproved --image",
+                        "proof_status": "unproved_mixed_host_link",
+                        "asm_selection": "reference_body_only",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            verified_mixed = verify_mod.inspect_linked_binary(joined_bin, provenance_path=good_mixed)
+            self.assertEqual(verified_mixed["provenance"]["status"], "verified_matching_provenance")
             self.assertEqual(
-                verified["provenance"]["verified_link_mode"], "rattle link --unproved --image"
+                verified_mixed["provenance"]["verified_link_mode"], "rattle link --unproved --image"
             )
 
-    def test_negative_failure_diagnosis_rejects_infra_syntax_and_missing_control(self) -> None:
+            # Exact matching standalone verdict provenance on plain `.text` binary passes!
+            good_verdict = t / "good_verdict.json"
+            good_verdict.write_text(
+                json.dumps(
+                    {
+                        "output_sha256": verify_mod.sha256_file(prog),
+                        "link_mode": "rattle verdict",
+                        "proof_status": "proved_verdict_binary",
+                        "asm_selection": "verified_x86_64_v3_asm",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            verified_verdict = verify_mod.inspect_linked_binary(prog, provenance_path=good_verdict)
+            self.assertEqual(verified_verdict["provenance"]["status"], "verified_matching_provenance")
+
+    def test_negative_failure_diagnosis_rejects_infra_signals_ice_and_missing_control(self) -> None:
         target = "//negative/mismatch:neg_mismatch"
-        theorem_bep = {
-            "failed_actions": [
-                {"type": "RattleTheorem", "label": target, "success": False, "exit_code": 1}
-            ]
-        }
-
-        # Valid theorem obligation failure with passing control -> accepted!
-        good = verify_mod.diagnose_negative_failure(
-            bazel_rc=1,
-            bep_info=theorem_bep,
-            log_text="error: const_tag_u32-asm-by_hand\n  goal 0x13572469 == 0x13572468\n",
-            expected_target=target,
-            control_passed=True,
+        real_mismatch_stderr = textwrap.dedent(
+            """\
+            error: expected type `◌≡◌ {A = ℕ} 324478057 324478056`, but this has type `◌≡◌ {A = ℕ} 324478057 324478057`
+              --> negative/mismatch/proofs/Lib.antt:16:44
+               |
+               = note: computed as far as they go, the two types are `Path ℕ 324478057 324478056` (expected) and `Path ℕ 324478057 324478057` (found)
+            found 1 error
+            """
         )
-        self.assertTrue(good["rejected_as_expected"])
 
-        # Missing import / syntax error MUST NOT qualify as expected proof rejection!
-        bad_import = verify_mod.diagnose_negative_failure(
-            bazel_rc=1,
-            bep_info=theorem_bep,
-            log_text="error: `foo` is not in scope\n",
-            expected_target=target,
-            control_passed=True,
-        )
-        self.assertFalse(bad_import["rejected_as_expected"])
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            good_stderr_f = t / "stderr-good"
+            good_stderr_f.write_text(real_mismatch_stderr, encoding="utf-8")
+            ice_stderr_f = t / "stderr-ice"
+            ice_stderr_f.write_text(
+                "debug: 324478057 324478056\ninternal compiler error: unexpected panic\n",
+                encoding="utf-8",
+            )
 
-        # RattleContracts failure (wrong stage) MUST NOT qualify!
-        wrong_stage = verify_mod.diagnose_negative_failure(
-            bazel_rc=1,
-            bep_info={
+            theorem_bep = {
                 "failed_actions": [
-                    {"type": "RattleContracts", "label": target, "success": False, "exit_code": 1}
+                    {
+                        "type": "RattleTheorem",
+                        "label": target,
+                        "success": False,
+                        "exit_code": 1,
+                        "stderr_uri": good_stderr_f.as_uri(),
+                    }
                 ]
-            },
-            log_text="error: const_tag_u32\n  goal foo\n",
-            expected_target=target,
-            control_passed=True,
-        )
-        self.assertFalse(wrong_stage["rejected_as_expected"])
+            }
 
-        # OOM / signal exit 137 MUST NOT qualify!
-        oom = verify_mod.diagnose_negative_failure(
-            bazel_rc=137,
-            bep_info={"failed_actions": []},
-            log_text="Killed\n",
-            expected_target=target,
-            control_passed=True,
-        )
-        self.assertFalse(oom["rejected_as_expected"])
+            # Authentic theorem obligation failure with passing control -> accepted!
+            good = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info=theorem_bep,
+                log_text="ERROR: Build did NOT complete successfully\n",
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertTrue(good["rejected_as_expected"], good["diagnosis_failures"])
 
-        # Empty diagnostic MUST NOT qualify!
-        empty = verify_mod.diagnose_negative_failure(
-            bazel_rc=1,
-            bep_info=theorem_bep,
-            log_text="",
-            expected_target=target,
-            control_passed=True,
-        )
-        self.assertFalse(empty["rejected_as_expected"])
+            # Finding 3 repro: RattleTheorem action exit 137 with bazel_rc=1 MUST fail!
+            sigkill_action = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info={
+                    "failed_actions": [
+                        {
+                            "type": "RattleTheorem",
+                            "label": target,
+                            "success": False,
+                            "exit_code": 137,
+                            "stderr_uri": good_stderr_f.as_uri(),
+                        }
+                    ]
+                },
+                log_text="ERROR: Build did NOT complete successfully\n",
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(sigkill_action["rejected_as_expected"])
 
-        # Failed positive control MUST NOT qualify!
-        no_control = verify_mod.diagnose_negative_failure(
-            bazel_rc=1,
-            bep_info=theorem_bep,
-            log_text="  goal const_tag_u32\n",
-            expected_target=target,
-            control_passed=False,
-        )
-        self.assertFalse(no_control["rejected_as_expected"])
+            # Finding 3 repro: Bazel return code -9 (SIGKILL) MUST fail!
+            neg_signal = verify_mod.diagnose_negative_failure(
+                bazel_rc=-9,
+                bep_info=theorem_bep,
+                log_text=real_mismatch_stderr,
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(neg_signal["rejected_as_expected"])
+
+            # Finding 3 repro: debug constants + internal compiler error MUST fail!
+            ice_failure = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info={
+                    "failed_actions": [
+                        {
+                            "type": "RattleTheorem",
+                            "label": target,
+                            "success": False,
+                            "exit_code": 1,
+                            "stderr_uri": ice_stderr_f.as_uri(),
+                        }
+                    ]
+                },
+                log_text=real_mismatch_stderr,  # even if stale log has mismatch text, action stderr is ICE!
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(ice_failure["rejected_as_expected"])
+
+            # Missing import / syntax error MUST NOT qualify as expected proof rejection!
+            bad_import = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info={
+                    "failed_actions": [
+                        {"type": "RattleTheorem", "label": target, "success": False, "exit_code": 1}
+                    ]
+                },
+                log_text="error: `foo` is not in scope\n",
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(bad_import["rejected_as_expected"])
+
+            # RattleContracts failure (wrong stage) MUST NOT qualify!
+            wrong_stage = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info={
+                    "failed_actions": [
+                        {
+                            "type": "RattleContracts",
+                            "label": target,
+                            "success": False,
+                            "exit_code": 1,
+                            "stderr_uri": good_stderr_f.as_uri(),
+                        }
+                    ]
+                },
+                log_text=real_mismatch_stderr,
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(wrong_stage["rejected_as_expected"])
+
+            # OOM / signal exit 137 MUST NOT qualify!
+            oom = verify_mod.diagnose_negative_failure(
+                bazel_rc=137,
+                bep_info={"failed_actions": []},
+                log_text="Killed\n",
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(oom["rejected_as_expected"])
+
+            # Empty diagnostic MUST NOT qualify!
+            empty = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info={
+                    "failed_actions": [
+                        {"type": "RattleTheorem", "label": target, "success": False, "exit_code": 1}
+                    ]
+                },
+                log_text="",
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(empty["rejected_as_expected"])
+
+            # Failed positive control MUST NOT qualify!
+            no_control = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info=theorem_bep,
+                log_text=real_mismatch_stderr,
+                expected_target=target,
+                control_passed=False,
+            )
+            self.assertFalse(no_control["rejected_as_expected"])
 
     def test_verify_never_deletes_caller_owned_work_dir_contents(self) -> None:
         source = (RATTLE_TOOLS / "verify").read_text(encoding="utf-8")
