@@ -163,6 +163,8 @@ cd ../ui && node --test test/
 The verified core and the Rust tests build and run without a Gaudi card; only running a
 model needs one.
 
+For `tools/rattle/native`, see the [native OpenRattle build and host prerequisites](docs/reference.md#native-openrattle-prerequisites).
+
 ## Running
 
 ```bash
