@@ -15,16 +15,9 @@
 //! loop (DFlash2, DFlash2 with the MTP gate, native MTP), and the batched launches of the lanes
 //! (K=0 and speculative, with or without a launch queued ahead).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use crate::circuit_breaker::Breaker;
-use crate::engine::insight::{self as tapl, Launch, Path, TapModel, Unit};
+use crate::engine::insight::{self as tapl, TapModel, Unit};
 use crate::model_spec::ModelSpec;
-use crate::nic::insight::InsightTap;
 use crate::verified as v;
-
-use super::Qwen4Engine;
 
 /// The description of this engine's step tensors for a model.
 pub fn tap_model(spec: &ModelSpec) -> TapModel {
@@ -60,76 +53,6 @@ pub fn tap_model(spec: &ModelSpec) -> TapModel {
 /// tapped tensors, and each with the name prefix of a batched step's slot (`slot_prefixes`).
 pub fn exposed(w: Option<&tapl::Want>, slot_prefixes: &[String]) -> Vec<String> {
     w.map_or_else(Vec::new, |w| tapl::exposed_names(&w.tensors, slot_prefixes))
-}
-
-/// The lane the single stream's request runs on (the active lane of a load with lanes).
-pub fn stream_lane(eng: &Qwen4Engine) -> usize {
-    eng.lanes.as_ref().map_or(0, |rt| rt.active)
-}
-
-/// A request begins on `lane` (`Taps::begin_request`).
-pub fn begin_request(eng: &mut Qwen4Engine, lane: usize, prompt_ids: &[i32], tap: Option<InsightTap>, ask: Option<crate::steer::Ask>, breaker: Option<Arc<Breaker>>) -> Result<(), String> {
-    if eng.insight.is_none() {
-        return Ok(());
-    }
-    let fi = tapl::first_image(eng.vision.as_ref(), prompt_ids);
-    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fi, tap, ask, breaker)
-}
-
-/// The prefill of `lane` has written and synchronised the key rows `[0, rows)`.
-pub fn prefill_rows(eng: &Qwen4Engine, lane: usize, rows: u64) {
-    if let Some(t) = eng.insight.as_ref() {
-        t.prefill_rows(lane, rows);
-    }
-}
-
-/// Counts a launch of the single stream (`Taps::launch`): it is synchronised before the next.
-pub fn launch(eng: &mut Qwen4Engine, parity: bool) -> Launch {
-    tapl::launch_of(eng.insight.as_mut(), false, usize::from(parity))
-}
-
-/// Counts a launch of the lanes (`Taps::launch_turn`). A speculative group may queue its next
-/// launch before it collects the one in flight, so every lane launch takes its buffer from the
-/// ring of four in turn (`it_turn_slot`). Without taps: the tensors' own buffers.
-pub fn launch_lanes(eng: &mut Qwen4Engine) -> Launch {
-    tapl::launch_turn_of(eng.insight.as_mut(), true)
-}
-
-/// One collected chain step of the single stream on `path`, launched as `tl`: `trows` rows at
-/// `cursor`, which read `tok` and emitted `em`, of which the loop handed the first `handed` over
-/// (`chain_out`: only those give readouts).
-#[allow(clippy::too_many_arguments)]
-pub fn step(eng: &mut Qwen4Engine, path: Path, tl: Launch, trows: u64, cursor: u64, tok: i32, em: &[i32], handed: usize) -> Result<(), String> {
-    if eng.insight.is_none() {
-        return Ok(());
-    }
-    let slot = tapl::SlotStep { lane: stream_lane(eng), trows, out: (handed > 0).then(|| tapl::chain_out(cursor, tok, em, handed)) };
-    let Some(t) = eng.insight.as_mut() else {
-        return Ok(());
-    };
-    t.step_slots(&eng.dev, path, tl, &[slot], &|_| String::new())
-}
-
-/// One collected batched launch of the lanes (`Taps::step_slots`): `slots` in the launch's slot
-/// order, slot `j`'s own tensors named with `prefix(j)`.
-pub fn step_slots(eng: &mut Qwen4Engine, tl: Launch, slots: &[tapl::SlotStep], prefix: &dyn Fn(u64) -> String) -> Result<(), String> {
-    let Some(t) = eng.insight.as_mut() else {
-        return Ok(());
-    };
-    t.step_slots(&eng.dev, Path::Batched, tl, slots, prefix)
-}
-
-/// The request of `lane` ends; the lane is active (its caches are the engine's).
-pub fn end_request(eng: &mut Qwen4Engine, lane: usize) -> Result<(), String> {
-    let Some(t) = eng.insight.as_mut() else {
-        return Ok(());
-    };
-    let kv: BTreeMap<String, (u64, u64)> = eng
-        .tap_kv_bytes
-        .iter()
-        .filter_map(|(n, &b)| eng.addrs.kv.get(n).map(|&a| (n.clone(), (a, b))))
-        .collect();
-    t.end_request(lane, &eng.dev, &kv)
 }
 
 #[cfg(test)]

@@ -275,15 +275,6 @@ impl PleTier {
         })
     }
 
-    pub(in crate::engine) fn automatic_hbm(self) -> bool {
-        self == Self::default()
-            || (self.limits[0] == Some(Limit::Auto) && self.limits[1..] != [None, None])
-    }
-
-    pub(in crate::engine) fn automatic_ram(self) -> bool {
-        self == Self::default() || self.limits[1] == Some(Limit::Auto)
-    }
-
     /// Device capacity explicitly required even before a card is opened.
     pub(in crate::engine) fn minimum_hbm(self, total: u64) -> u64 {
         match self.limits[0] {
@@ -296,6 +287,7 @@ impl PleTier {
 
     /// HBM row bytes and RAM allowance (row bytes and admission metadata combined).
     /// Checkpoint shards back every cache miss, including unfilled or rejected slots.
+    #[cfg(test)]
     pub(in crate::engine) fn budgets(
         self,
         total: u64,

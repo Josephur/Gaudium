@@ -64,7 +64,9 @@ pub use super::qwen4_ple_ram::PleLookupStats;
 use super::qwen4_ple_tier::{DirectRamPlan, PleTier};
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
 use crate::fp8::e4m3_to_f32;
-use crate::hostmem::{Admitted, AnonMap, HostMemory};
+#[cfg(test)]
+use crate::hostmem::Admitted;
+use crate::hostmem::{AnonMap, HostMemory};
 use crate::json::JsonValue;
 use crate::safetensors::{SafetensorsStore, TensorMeta};
 
@@ -828,6 +830,7 @@ impl Qwen4Ple {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn read_cached_row(&self, row: u32, dst: &mut [u8]) -> Result<(), String> {
         let (shard, file, at, width) = self.cached_span(row)?;
         if dst.len() != self.row_width() {
@@ -838,6 +841,7 @@ impl Qwen4Ple {
     }
 
     /// Stream each validated range into bounded staging, preserving BF16 bit patterns.
+    #[cfg(test)]
     pub(super) fn stream_device(
         &self,
         buf: &mut [u8],
@@ -875,12 +879,14 @@ impl Qwen4Ple {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn close_backing(&mut self) {
         self.files = Arc::new(Vec::new());
         self.awake = FileAwake::default();
     }
 
     /// Host memory of the flat BF16 table of [`Self::load_resident`].
+    #[cfg(test)]
     pub(super) fn resident_bytes(&self) -> Option<u64> {
         AnonMap::base_mapped_len(self.rows().checked_mul(self.row_width() as u64)?)
     }
@@ -1134,6 +1140,7 @@ impl Qwen4Ple {
     }
 
     /// Publish the resident rows only after every read completes successfully.
+    #[cfg(test)]
     pub(super) fn load_resident(&mut self, budget: &mut Admitted) -> Result<(), String> {
         let bytes = self
             .rows()
@@ -1372,6 +1379,7 @@ impl Qwen4Ple {
         Ok(())
     }
 
+    #[cfg(test)]
     fn read_row_bf16(
         &self,
         row: u64,
@@ -2033,75 +2041,6 @@ mod tests {
         table.close_backing();
         table.request([(&first, &[3][..])].into_iter());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn tiered_rows_match_flat_after_evictions_and_context_rollback() {
-        use crate::engine::qwen4_ple_cache::{HotCache, ROW};
-        let mut cfg = tiny_cfg();
-        cfg.ple_embed_dim = cfg.ngram_heads() * 128;
-        for dtype in dtypes() {
-            let dir = temp_dir("tiered");
-            let store = write_checkpoint(&dir, &cfg, true, dtype);
-            let mut flat = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
-            let source = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
-            let bytes = flat.resident_bytes().unwrap();
-            flat.load_resident(&mut Admitted::ask(bytes, bytes).unwrap())
-                .unwrap();
-            let mut device = vec![0; 3 * ROW];
-            let mut cache = HotCache::new(3, 7).unwrap();
-            let mut ctx = PleContext::new(&cfg);
-            let mut streamed = Vec::new();
-            source
-                .stream_device(&mut vec![0; 3 * ROW * 2], |data, off| {
-                    assert_eq!(off, streamed.len() as u64);
-                    streamed.extend_from_slice(data);
-                    Ok(())
-                })
-                .unwrap();
-            for r in 0..120 {
-                let saved = ctx.snapshot();
-                let ids = [11 + (r / 12) % 4, 12, 13];
-                let rows: Vec<_> = source
-                    .ngram_rows(&ctx, &ids)
-                    .into_iter()
-                    .map(|n| n as u32)
-                    .collect();
-                let batch = cache
-                    .lookup_prefetched(
-                        &rows,
-                        |row| source.prefetch_cached_row(row),
-                        |row, dst| source.read_cached_row(row, dst),
-                        64,
-                    )
-                    .unwrap();
-                let mut expected = vec![0; rows.len() * ROW];
-                flat.lookup_bf16_bytes(&ctx, &ids, &mut expected).unwrap();
-                for &(k, slot) in &batch.uploads {
-                    device[slot as usize * ROW..(slot as usize + 1) * ROW]
-                        .copy_from_slice(&batch.host[k * ROW..(k + 1) * ROW]);
-                }
-                for (k, &slot) in batch.indices.iter().enumerate() {
-                    let got = if slot < 0 {
-                        &batch.host[k * ROW..(k + 1) * ROW]
-                    } else {
-                        &device[slot as usize * ROW..(slot as usize + 1) * ROW]
-                    };
-                    assert_eq!(got, &expected[k * ROW..(k + 1) * ROW]);
-                    let source = rows[k] as usize * ROW;
-                    assert_eq!(got, &streamed[source..source + ROW]);
-                }
-                ctx.advance(&ids);
-                if r % 3 != 0 {
-                    ctx.restore(&saved);
-                }
-            }
-            assert!(cache.stats.hbm_evictions > 0 && cache.stats.ram_evictions > 0);
-            assert!(
-                cache.stats.hbm_hits > 0 && cache.stats.ram_hits > 0 && cache.stats.nvme_hits > 0
-            );
-            std::fs::remove_dir_all(dir).unwrap();
-        }
     }
 
     #[test]

@@ -1,8 +1,7 @@
 //! Replay the projection subset of a BF16 step at its actual SRAM addresses.
 //! The capture holds activations only. All weights come from the model packer.
-use super::super::{
-    split_layer, ExtPacker, ModelSpec, Qwen4Packer, SafetensorsStore, WeightPacker,
-};
+use super::super::{split_layer, ModelSpec, SafetensorsStore};
+use crate::engine::{fp8_pack::ExtPacker, packer::WeightPacker, qwen4::packer::Qwen4Packer};
 use super::{
     device, finite,
     planner::{Attention, DecodePlan, Tile},
@@ -66,6 +65,7 @@ pub(super) struct Schema {
 
 impl Schema {
     // TODO(rusty-bends-overhaul): Replay only complete one-tile products, with input/output inside the live scratch slab.
+    #[cfg(test)]
     pub fn new(spec: &ModelSpec) -> Result<Self> {
         Self::for_version(spec, MAGIC)
     }

@@ -2,7 +2,7 @@
 //! only live prompt state. The second process computes the head, including the
 //! first prediction. Files contain private user activations and require trust.
 use super::{
-    super::{Addrs, Q4Plan, Qwen4Engine, KV_CHUNK},
+    super::{Q4Plan, KV_CHUNK},
     resident::Result,
 };
 use crate::synapse::{
@@ -10,7 +10,6 @@ use crate::synapse::{
     recipe_cache::{sha256_hex, Sha256},
 };
 use std::{
-    collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -179,146 +178,7 @@ pub(in super::super) struct Archive {
     fields: Vec<Field>,
 }
 
-pub(in super::super) enum WavePrefill {
-    Save(Archive),
-    Resume(Archive),
-    Steps(Option<Archive>),
-}
-
-impl WavePrefill {
-    pub(in super::super) fn open(
-        cfg: &super::super::EngineConfig,
-        graph: &GraphBuilder,
-        plan: &Q4Plan,
-    ) -> Result<Self> {
-        let save = cfg.q4_save_prefill.as_deref();
-        if let Some(dir) = cfg.q4_resume_prefill.as_deref() {
-            if save.is_some() || cfg.q4_step_prefill {
-                return Err("restore prompt state in a separate run".into());
-            }
-            let archive = Archive::open(dir, &cfg.model_dir, graph, false)?;
-            archive.check_wave_plan(plan)?;
-            return Ok(Self::Resume(archive));
-        }
-        let create = |dir: &Path| Archive::open(dir, &cfg.model_dir, graph, true);
-        if cfg.q4_step_prefill {
-            if cfg.prefill.is_some() {
-                return Err("choose step prefill or a tile configuration".into());
-            }
-            check_step_residual(graph, plan)?;
-            return Ok(Self::Steps(save.map(create).transpose()?));
-        }
-        let dir = save.ok_or("missing prefill destination")?;
-        Ok(Self::Save(create(dir)?))
-    }
-
-    pub(in super::super) fn writer(&self) -> Option<&Archive> {
-        match self {
-            Self::Save(a) | Self::Steps(Some(a)) => Some(a),
-            _ => None,
-        }
-    }
-}
-
-// TODO(rusty-bends-overhaul): The exposed output is exactly the final BF16
-// residual, with its own persistent allocation. The step computes the head too.
-fn check_step_residual(graph: &GraphBuilder, plan: &Q4Plan) -> Result<()> {
-    use crate::synapse::ffi::SynDataType;
-    let mut specs = graph
-        .persistent_tensor_specs()
-        .into_iter()
-        .filter(|s| s.0 == RESIDUAL);
-    let valid = specs.next().is_some_and(|(_, dtype, dims, bytes)| {
-        dtype == SynDataType::Bf16 && dims == [8192, 1] && bytes == LAST_BYTES as u64
-    });
-    let reserved = plan.scratch.get(RESIDUAL) == Some(&(LAST_BYTES as u64));
-    if !valid || specs.next().is_some() || !reserved {
-        return Err("missing or invalid Wave step residual".into());
-    }
-    Ok(())
-}
-
 impl Archive {
-    // TODO(rusty-bends-overhaul): Each restored field fits its allocation in
-    // the active Wave plan. The head consumes just the first residual row.
-    pub(in super::super) fn check_wave_plan(&self, plan: &Q4Plan) -> Result<()> {
-        for f in &self.fields {
-            let bytes = f.bytes as u64;
-            let fits = match f.kind {
-                Kind::Last => plan.scratch.get("R_in").is_some_and(|&n| n >= bytes),
-                Kind::State => {
-                    f.name.strip_suffix("_in").and_then(|k| plan.pairs.get(k)) == Some(&bytes)
-                }
-                Kind::Chunk => plan.states.get(&f.name) == Some(&bytes),
-                _ => plan.kv.get(&f.name) == Some(&bytes),
-            };
-            if !fits {
-                return Err(format!("invalid Wave prefill extent for {}", f.name).into());
-            }
-        }
-        Ok(())
-    }
-
-    // TODO(rusty-bends-overhaul): Resolve each complete destination from
-    // the live allocator before any DMA. Paired state uses the input side
-    // for the next decode and never aliases its output or a cache.
-    fn wave_targets(&self, addrs: &Addrs, parity: bool) -> Result<BTreeMap<&str, u64>> {
-        let mut targets = BTreeMap::new();
-        let mut ranges = Vec::new();
-        for f in &self.fields {
-            let key = if matches!(f.kind, Kind::Last) {
-                "R_in"
-            } else {
-                &f.name
-            };
-            let mut bind = |side| -> Result<u64> {
-                let base = addrs
-                    .get(key, side)
-                    .ok_or_else(|| format!("missing Wave buffer {key}"))?;
-                let end = base
-                    .checked_add(f.bytes as u64)
-                    .ok_or("Wave state address overflow")?;
-                if base == 0 || !base.is_multiple_of(128) || end <= base {
-                    return Err(format!("invalid Wave buffer {key}").into());
-                }
-                ranges.push((base, end));
-                Ok(base)
-            };
-            targets.insert(f.name.as_str(), bind(parity)?);
-            if matches!(f.kind, Kind::State) {
-                bind(!parity)?;
-            }
-        }
-        ranges.sort_unstable();
-        if targets.len() != self.fields.len() || ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err("overlapping Wave prompt state".into());
-        }
-        Ok(targets)
-    }
-
-    pub(in super::super) fn restore_wave(
-        &self,
-        engine: &Qwen4Engine,
-        prompt: &[i32],
-        parity: bool,
-    ) -> Result<u64> {
-        let targets = self.wave_targets(&engine.addrs, parity)?;
-        let last = *targets
-            .get(RESIDUAL)
-            .ok_or("missing Wave prompt residual")?;
-        // reset_state queues zeros on compute. Drain those writes before
-        // uploading on H2D. restore validates the entire file before copying.
-        engine.sync()?;
-        self.restore(prompt, |name, bytes| {
-            let addr = *targets.get(name).ok_or("unknown Wave prompt buffer")?;
-            engine
-                .dev
-                .copy_h2d_sync(bytes, addr)
-                .map_err(|e| e.to_string().into())
-        })?;
-        Ok(last)
-    }
-
     // TODO(rusty-bends-overhaul): Both prompt parities map every restored
     // field to its own complete span, separate from the normalization
     // output and weights needed by the read-only first prediction.
@@ -450,34 +310,6 @@ impl Archive {
         Ok((path, header, size))
     }
 
-    pub(in super::super) fn save(
-        &self,
-        engine: &Qwen4Engine,
-        prompt: &[i32],
-        parity: bool,
-        last: u64,
-    ) -> Result<()> {
-        engine.sync()?;
-        self.save_state(prompt, |name, offset, dst| {
-            let address = if name == RESIDUAL {
-                last
-            } else {
-                engine
-                    .addrs
-                    .get(name, parity)
-                    .ok_or_else(|| format!("missing prompt buffer {name}"))?
-            };
-            let src = address
-                .checked_add(offset as u64)
-                .ok_or("prompt address overflow")?;
-            engine
-                .dev
-                .copy_d2h_sync(src, dst)
-                .map_err(|e| e.to_string().into())
-        })
-    }
-
-    /// A Wave address and a Direct binding describe the same logical field.
     /// Only packed live rows enter the private, checkpoint-bound file.
     pub(super) fn save_state(
         &self,
