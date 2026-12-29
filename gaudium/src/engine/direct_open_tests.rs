@@ -1393,14 +1393,18 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
         })
     };
     let four = "01:00.0,02:00.0,03:00.0,04:00.0";
-    for lookup_env in [Some("0"), None] {
+    let settings = [Some("0"), None].into_iter().flat_map(|lookup| {
+        [(None, 1), (Some("1"), 2)].map(|(borders, buffers)| (lookup, borders, buffers))
+    });
+    for (lookup_env, borders_env, border_buffers) in settings {
         let _env = EnvGuard::set(&[
             ("GAUDIUM_CARDS", None),
             ("GAUDIUM_NEMO_LOOKUP_MAX", lookup_env),
+            ("GAUDIUM_NEMO_ASYNC_BORDERS", borders_env),
             ("GAUDIUM_DIRECT_PROMPT_LOOKUP", None),
         ]);
         for (name, params, cards) in [("nano", NANO_PARAMS, "01:00.0"), ("flash", FLASH_PARAMS, four)] {
-            let dir = root.path().join(format!("{name}-{}", lookup_env.unwrap_or("unset")));
+            let dir = root.path().join(format!("{name}-{}-{border_buffers}", lookup_env.unwrap_or("unset")));
             nemochonk_checkpoint(&dir, params);
             let mut told = Vec::new();
             for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
@@ -1409,7 +1413,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                     (cfg.cards, cfg.precision, cfg.spec) = (Some(cards.into()), precision, spec);
                     cfg.max_ctx = 32_768;
                     let drafts = cfg.spec.is_some();
-                    let what = format!("{name}, lookup={lookup_env:?}, {precision:?}, drafts {drafts}");
+                    let what = format!("{name}, lookup={lookup_env:?}, {border_buffers} transport banks, {precision:?}, drafts {drafts}");
                     let bytes = DirectLoad::with_h6(&h6)
                         .preflight(&cfg)
                         .and_then(|p| p.serving_bytes_for_dram(dram))
@@ -1444,7 +1448,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                             include_vision: false,
                             include_mtp: launch.include_mtp,
                             kernel_code_bytes_per_card: 16 << 20,
-                            border_buffers: 2,
+                            border_buffers,
                         },
                         budgets(),
                         launch.readers,
