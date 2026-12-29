@@ -34,6 +34,17 @@ checkpoint=$(tools/rattle/native checkpoint)
 
 This host image is linked with `--unproved`. To compare tokenization with a Cargo-built engine and check indexed, malformed and truncated SafeTensors files, run `tools/rattle/check-checkpoint "$checkpoint" /path/to/gaudium`. The comparison creates synthetic files locally and needs no checkpoint or accelerator.
 
+## Host allocator and signal checks
+
+Use `cargo test --locked -p gaudium-pictures --test host_contract` in `gaudium/` for the Rust build. For the native OpenRattle build, run these commands from the project root.
+
+```sh
+host_check=$(tools/rattle/native host-check)
+"$host_check"
+```
+
+Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
