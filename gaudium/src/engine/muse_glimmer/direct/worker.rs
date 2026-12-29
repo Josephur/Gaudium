@@ -732,7 +732,7 @@ fn drive(
     picks: Option<(&GenParams, &mut Control)>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
-    drive_with(link, tap, views, mode, cancel, picks, None, None, on_token)
+    drive_with(link, tap, views, mode, cancel, picks, None, None, None, None, on_token)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -744,7 +744,9 @@ fn drive_with(
     cancel: Option<&AtomicBool>,
     mut picks: Option<(&GenParams, &mut Control)>,
     mut live_steer: Option<(&crate::steer::Steering, u64, Option<bool>)>,
+    steer_ctx: Option<&crate::steer::Steering>,
     steer_req: Option<&crate::steer::Request>,
+    steer_insight: Option<&InsightTap>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
     let Views { insight, mut feed } = views;
@@ -787,7 +789,9 @@ fn drive_with(
             }
             STEER_VERDICT => {
                 let verdict = crate::engine::direct_steer::read_steer_verdict(&mut link.read)?;
-                if let Some(req) = steer_req {
+                if let Some(st) = steer_ctx {
+                    crate::engine::direct_steer::record_prompt_verdict(st, steer_req, steer_insight, verdict);
+                } else if let Some(req) = steer_req {
                     req.set_verdict(verdict.armed);
                 }
                 if let Some((_, _, armed_slot)) = &mut live_steer {
@@ -952,9 +956,10 @@ impl Proxy {
             None => None,
         };
         if !self.tapped {
-            if let Some(tap) = &p.insight {
-                tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
-            }
+            crate::engine::direct_steer::note_untapped_insight(
+                p.insight.as_ref(),
+                steer_init.as_ref().map(|s| s.2),
+            );
         }
         let p_insight = p.insight.as_ref().filter(|_| self.tapped);
         let pace = p.dfusion.as_ref().map(Pace::of);
@@ -1000,7 +1005,19 @@ impl Proxy {
                     )
                 })
                 .map(|(st, ver, _, prior_verdict)| (st.as_ref(), *ver, *prior_verdict));
-            drive_with(link, p.dfusion.as_ref(), views, mode, cancel, picks, live_steer, p.steer.as_ref(), on_token)
+            drive_with(
+                link,
+                p.dfusion.as_ref(),
+                views,
+                mode,
+                cancel,
+                picks,
+                live_steer,
+                steer_init.as_ref().map(|(st, ..)| st.as_ref()),
+                p.steer.as_ref(),
+                p.insight.as_ref(),
+                on_token,
+            )
         })();
         self.feed.end(match &run {
             Ok(Ended::Done(report, ..)) => Some(report.stopped_by_cancel),

@@ -1887,3 +1887,332 @@ fn batch_open_frame_carries_hbm_limit_and_clears_cards() {
         assert!(err.contains("no card is on this machine"), "{err}");
     });
 }
+
+#[test]
+fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume() {
+    use crate::engine::direct_steer::AutoVerdict;
+    use crate::nic::insight::{InsightTap, Item};
+    use crate::steer::{Ask, Mode, Request};
+    use std::sync::atomic::AtomicUsize;
+
+    const PROFILE: WorkerProfile = WorkerProfile {
+        version: u64::from_le_bytes(*b"AUTOFR01"),
+        worker_arg: "--test-auto-frame-worker",
+        long_name: "AutoFrame test",
+        short_name: "AutoFrame",
+        environment: Environment::Inherited,
+        predicted_position: false,
+        dense_conversion: false,
+    };
+
+    struct CountingMock {
+        auto_calls: Arc<AtomicUsize>,
+        dose_calls: Arc<AtomicUsize>,
+        verdicts_sent: Arc<AtomicUsize>,
+        next_auto: [Option<(Option<usize>, usize)>; 2],
+        next_dose: [Option<f32>; 2],
+        /// Per-lane scripted verdict on probe: `(armed, reading_dot, dose)`.
+        script: [Option<(bool, f32, f32)>; 2],
+        /// Optional lane that stays pending for one step so a cancel can arrive before its verdict.
+        delay_lane: Option<usize>,
+        pending: [Option<(Option<usize>, usize)>; 2],
+    }
+
+    impl LaneServer for CountingMock {
+        fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+        fn clear_all(&mut self) {
+            self.next_auto = [None; 2];
+            self.next_dose = [None; 2];
+            self.pending = [None; 2];
+        }
+        fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+            self.dose_calls.fetch_add(1, Ordering::Relaxed);
+            self.next_dose[lane] = Some(dose);
+            self.next_auto[lane] = None;
+            Ok(())
+        }
+        fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
+            self.auto_calls.fetch_add(1, Ordering::Relaxed);
+            self.next_auto[lane] = Some((reading, verdict_row));
+            self.next_dose[lane] = None;
+            Ok(())
+        }
+        fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], _: HostRows<'_>) -> Stepped {
+            let mut r = BatchLaneStepResult::default();
+            for &lane in cancels {
+                self.pending[lane] = None;
+                self.next_auto[lane] = None;
+                r.dones.push((lane, GenReport { stopped_by_cancel: true, ..Default::default() }));
+            }
+            for a in admits {
+                if self.delay_lane == Some(a.lane) {
+                    self.pending[a.lane] = self.next_auto[a.lane].take();
+                    continue;
+                }
+                if let Some((reading, _)) = self.next_auto[a.lane].take() {
+                    let (armed, dot, dose) = self.script[a.lane].unwrap_or((true, 8.5, 2.5));
+                    let v = AutoVerdict {
+                        armed,
+                        reading,
+                        dose,
+                        raw_dot: if armed { 200 } else { -50 },
+                        threshold: 100,
+                        trigger_dot: dot,
+                        reading_dot: dot,
+                        norm: 25.0,
+                        saturated: 0,
+                    };
+                    self.verdicts_sent.fetch_add(1, Ordering::Relaxed);
+                    r.steer_verdicts.push((a.lane, v));
+                }
+                let _ = self.next_dose[a.lane].take();
+                r.tokens.push((a.lane, 7));
+                r.dones.push((a.lane, GenReport { generated_tokens: vec![7], ..Default::default() }));
+            }
+            Ok(r)
+        }
+    }
+
+    let spawn_proxy = |script: [Option<(bool, f32, f32)>; 2], delay_lane: Option<usize>, steer: Option<Arc<crate::steer::Steering>>| {
+        let auto_calls = Arc::new(AtomicUsize::new(0));
+        let dose_calls = Arc::new(AtomicUsize::new(0));
+        let verdicts_sent = Arc::new(AtomicUsize::new(0));
+        let (ac, dc, vc) = (auto_calls.clone(), dose_calls.clone(), verdicts_sent.clone());
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut srv = CountingMock {
+                auto_calls: ac,
+                dose_calls: dc,
+                verdicts_sent: vc,
+                next_auto: [None; 2],
+                next_dose: [None; 2],
+                script,
+                delay_lane,
+                pending: [None; 2],
+            };
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut srv)
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        for _ in 0..6 {
+            let _ = link.recv_u64().unwrap();
+        }
+        let _ = link.recv_prefix().unwrap();
+        let _ = link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
+        let mut proxy = proxy_on(PROFILE, link, 2);
+        proxy.tapped = false;
+        proxy.steer = steer;
+        (proxy, worker, auto_calls, dose_calls, verdicts_sent)
+    };
+
+    // 1. Counting: request WITHOUT steering performs zero STEER_AUTO / STEER_DOSE / STEER_VERDICT messages.
+    {
+        let (mut proxy, worker, auto_calls, dose_calls, verdicts_sent) =
+            spawn_proxy([None, None], None, None);
+        let p = GenParams { max_new: 1, ..Default::default() };
+        proxy.generate_cancellable(&[10, 20, 30], &p, None, &mut |_| {}).unwrap();
+        drop(proxy);
+        let _ = worker.join().unwrap().unwrap();
+        assert_eq!(auto_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(dose_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(verdicts_sent.load(Ordering::Relaxed), 0);
+    }
+
+    // 2. Counting + Resume: Mode::Off and Mode::Manual send 0 STEER_AUTO / 0 verdicts;
+    //    Mode::Auto Run 1 with insight emits 1 prompt frame and suppresses NO_READOUT_REASON;
+    //    Mode::Auto Run 1 without insight emits 0 frames;
+    //    Mode::Auto Run 2 (resumed) sends 0 STEER_AUTO / 0 verdicts and emits 0 duplicate frames.
+    {
+        let (mut proxy, worker, auto_calls, dose_calls, verdicts_sent) =
+            spawn_proxy([Some((true, 9.5, 2.5)), None], None, Some(test_steering(1.0, 2.5)));
+
+        // Off with insight: 0 auto probes, 0 verdicts, NO_READOUT_REASON still recorded.
+        let tap_off = InsightTap::new();
+        let p_off = GenParams {
+            max_new: 1,
+            steer: Some(Request::new(Some(Ask { enabled: Some(false), mode: None, alpha: None }))),
+            insight: Some(tap_off.clone()),
+            ..Default::default()
+        };
+        proxy.generate_cancellable(&[10, 20, 30], &p_off, None, &mut |_| {}).unwrap();
+        assert_eq!(auto_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(verdicts_sent.load(Ordering::Relaxed), 0);
+        assert!(tap_off.drain().is_empty());
+        assert_eq!(tap_off.take_no_readout().as_deref(), Some(crate::engine::direct_steer::NO_READOUT_REASON));
+
+        // Mode::Auto Run 1 WITH insight: 1 auto probe, 1 verdict, 1 prompt frame, NO unavailable reason.
+        let req = Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }));
+        let tap_auto = InsightTap::new();
+        let p_r1 = GenParams {
+            max_new: 1,
+            steer: Some(req.clone()),
+            insight: Some(tap_auto.clone()),
+            ..Default::default()
+        };
+        proxy.generate_cancellable(&[10, 20, 30, 40], &p_r1, None, &mut |_| {}).unwrap();
+        assert_eq!(auto_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(verdicts_sent.load(Ordering::Relaxed), 1);
+        assert!(tap_auto.take_no_readout().is_none(), "prompt frame must suppress NO_READOUT_REASON");
+        let frames = tap_auto.drain();
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            Item::Steer(f) => {
+                assert!(f.prompt && f.armed && f.mode == "auto");
+                assert_eq!(f.applied, Some(2.5));
+                assert_eq!(f.dot, vec![vec![9.5]]);
+            }
+            other => panic!("expected prompt SteerFrame, got {other:?}"),
+        }
+
+        // Mode::Auto Run 2 (resumed after thinking-budget cut): 0 new auto probes, 0 verdicts, 0 duplicate frames.
+        let doses_before = dose_calls.load(Ordering::Relaxed);
+        let p_r2 = GenParams {
+            max_new: 1,
+            steer: Some(req),
+            insight: Some(tap_auto.clone()),
+            ..Default::default()
+        };
+        proxy.generate_cancellable(&[10, 20, 30, 40, 7], &p_r2, None, &mut |_| {}).unwrap();
+        assert_eq!(auto_calls.load(Ordering::Relaxed), 1, "resumed run must not re-probe");
+        assert_eq!(verdicts_sent.load(Ordering::Relaxed), 1, "resumed run must not emit a second verdict");
+        assert_eq!(dose_calls.load(Ordering::Relaxed), doses_before + 1);
+        assert!(tap_auto.drain().is_empty(), "resumed run must not emit a duplicate prompt frame");
+
+        // Mode::Auto WITHOUT insight: 1 verdict for req.set_verdict, zero insight taps touched.
+        let req_no_ins = Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }));
+        let p_no_ins = GenParams { max_new: 1, steer: Some(req_no_ins.clone()), ..Default::default() };
+        proxy.generate_cancellable(&[10, 20, 30], &p_no_ins, None, &mut |_| {}).unwrap();
+        assert_eq!(req_no_ins.begin_run(), Some(true));
+
+        drop(proxy);
+        let _ = worker.join().unwrap().unwrap();
+    }
+
+    // 3. Multi-lane isolation: two concurrent lanes (lane 0 armed + insight, lane 1 unarmed + insight)
+    //    each receive strictly their own prompt frame and never each other's.
+    {
+        let (mut proxy, worker, _, _, verdicts_sent) = spawn_proxy(
+            [Some((true, 9.5, 2.5)), Some((false, -1.5, 0.0))],
+            None,
+            Some(test_steering(1.0, 2.5)),
+        );
+        let tap0 = InsightTap::new();
+        let tap1 = InsightTap::new();
+        let done0 = Arc::new(AtomicBool::new(false));
+        let done1 = Arc::new(AtomicBool::new(false));
+        let (d0, d1) = (done0.clone(), done1.clone());
+        let jobs = vec![
+            LaneJob {
+                id: 1,
+                prompt: vec![1, 2, 3],
+                params: GenParams {
+                    max_new: 1,
+                    steer: Some(Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }))),
+                    insight: Some(tap0.clone()),
+                    ..Default::default()
+                },
+                images: None,
+                audio: None,
+                cancel: Arc::default(),
+                out: Box::new(move |ev| {
+                    if matches!(ev, LaneOut::Done(_)) { d0.store(true, Ordering::Relaxed); }
+                }),
+            },
+            LaneJob {
+                id: 2,
+                prompt: vec![4, 5, 6],
+                params: GenParams {
+                    max_new: 1,
+                    steer: Some(Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }))),
+                    insight: Some(tap1.clone()),
+                    ..Default::default()
+                },
+                images: None,
+                audio: None,
+                cancel: Arc::default(),
+                out: Box::new(move |ev| {
+                    if matches!(ev, LaneOut::Done(_)) { d1.store(true, Ordering::Relaxed); }
+                }),
+            },
+        ];
+        struct TwoJobs(std::collections::VecDeque<LaneJob>);
+        impl LaneFeed for TwoJobs {
+            fn head(&mut self, _: bool) -> FeedHead {
+                if self.0.is_empty() { FeedHead::End } else { FeedHead::Job { exclusive: false } }
+            }
+            fn take(&mut self) -> Option<LaneJob> { self.0.pop_front() }
+            fn lanes(&mut self, _: &[LaneView]) {}
+        }
+        let mut feed = TwoJobs(jobs.into());
+        proxy.serve_lanes(&mut feed).unwrap();
+        drop(proxy);
+        let _ = worker.join().unwrap().unwrap();
+        assert!(done0.load(Ordering::Relaxed) && done1.load(Ordering::Relaxed));
+        assert_eq!(verdicts_sent.load(Ordering::Relaxed), 2);
+        let f0 = tap0.drain();
+        let f1 = tap1.drain();
+        assert_eq!(f0.len(), 1);
+        assert_eq!(f1.len(), 1);
+        assert!(tap0.take_no_readout().is_none());
+        assert!(tap1.take_no_readout().is_none());
+        match (&f0[0], &f1[0]) {
+            (Item::Steer(a), Item::Steer(b)) => {
+                assert!(a.prompt && a.armed && a.applied == Some(2.5) && a.dot == vec![vec![9.5]]);
+                assert!(b.prompt && !b.armed && b.applied == Some(0.0) && b.dot == vec![vec![-1.5]]);
+            }
+            other => panic!("expected isolated SteerFrames, got {other:?}"),
+        }
+    }
+
+    // 4. Cancel before verdict: delayed lane 0 is cancelled before verdict -> 0 frames emitted on lane 0.
+    {
+        let (mut proxy, worker, _, _, verdicts_sent) =
+            spawn_proxy([Some((true, 9.5, 2.5)), None], Some(0), Some(test_steering(1.0, 2.5)));
+        let tap = InsightTap::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_trigger = cancel.clone();
+        struct CancelOnce {
+            job: Option<LaneJob>,
+            cancel: Arc<AtomicBool>,
+            polled: usize,
+        }
+        impl LaneFeed for CancelOnce {
+            fn head(&mut self, _: bool) -> FeedHead {
+                if self.job.is_some() {
+                    return FeedHead::Job { exclusive: false };
+                }
+                self.polled += 1;
+                if self.polled >= 2 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                FeedHead::End
+            }
+            fn take(&mut self) -> Option<LaneJob> { self.job.take() }
+            fn lanes(&mut self, _: &[LaneView]) {}
+        }
+        let mut feed = CancelOnce {
+            job: Some(LaneJob {
+                id: 3,
+                prompt: vec![1, 2, 3],
+                params: GenParams {
+                    max_new: 1,
+                    steer: Some(Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }))),
+                    insight: Some(tap.clone()),
+                    ..Default::default()
+                },
+                images: None,
+                audio: None,
+                cancel,
+                out: Box::new(|_| {}),
+            }),
+            cancel: c_trigger,
+            polled: 0,
+        };
+        proxy.serve_lanes(&mut feed).unwrap();
+        drop(proxy);
+        let _ = worker.join().unwrap().unwrap();
+        assert_eq!(verdicts_sent.load(Ordering::Relaxed), 0);
+        assert!(tap.drain().is_empty(), "cancelled request before verdict must emit no prompt frame");
+    }
+}

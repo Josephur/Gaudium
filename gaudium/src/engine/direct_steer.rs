@@ -715,6 +715,85 @@ pub(crate) fn effective_manual_dose_for(
     manual_dose(&ctl)
 }
 
+/// Builds the `prompt: true` [`SteerFrame`] for a resolved `Mode::Auto` prompt-boundary verdict.
+///
+/// Matches the wire contract documented in `docs/steering.md` and emitted by `nic::steer`:
+/// one row of length `patch.layers.len()`, with the trigger layer's `h . r` and `|h|` in
+/// `patch.trigger` (all other cells `0.0`), `applied = Some(verdict.dose)`, `mode = "auto"`,
+/// and `reading = Some((i, verdict.reading_dot))` when a prompt-specific reading decided `armed`.
+// TODO(rusty-bends-overhaul): every prompt-boundary steering frame on Direct has `prompt == true`,
+// `step == 0`, `gen_from == 0`, `dot.len() == 1`, `dot[0].len() == patch.layers.len()`, and
+// `applied == Some(verdict.dose)`.
+pub(crate) fn prompt_steer_frame(
+    patch: &steer::SteerPatch,
+    verdict: &AutoVerdict,
+    base: u64,
+) -> crate::nic::insight::SteerFrame {
+    let n_layers = patch.layers.len();
+    let mut dot = vec![0.0f32; n_layers];
+    let mut norm = vec![0.0f32; n_layers];
+    if patch.trigger < n_layers {
+        dot[patch.trigger] = verdict.trigger_dot;
+        norm[patch.trigger] = verdict.norm;
+    }
+    let fired = u32::from(verdict.armed);
+    crate::nic::insight::SteerFrame {
+        step: 0,
+        base,
+        gen_from: 0,
+        dot: vec![dot],
+        norm: vec![norm],
+        alpha_in: 0.0,
+        alpha: vec![verdict.dose],
+        armed: verdict.armed,
+        fired,
+        fired_all: fired,
+        rows_all: 1,
+        mode: "auto",
+        saturated: verdict.saturated,
+        core_us: 0.0,
+        applied: Some(verdict.dose),
+        prompt: true,
+        reading: verdict.reading.map(|i| (i, verdict.reading_dot)),
+    }
+}
+
+/// Persists `verdict.armed` onto `req` (for resumed runs) and—only when `tap` is `Some`—pushes
+/// the prompt-boundary [`SteerFrame`] into that request's [`InsightTap`].
+///
+/// Requests without `gaudium_insight` (`tap.is_none()`) perform zero `SteerFrame` allocations.
+pub(crate) fn record_prompt_verdict(
+    st: &Steering,
+    req: Option<&steer::Request>,
+    tap: Option<&crate::nic::insight::InsightTap>,
+    verdict: AutoVerdict,
+) {
+    if let Some(r) = req {
+        r.set_verdict(verdict.armed);
+    }
+    if let Some(t) = tap {
+        t.push(crate::nic::insight::Item::Steer(prompt_steer_frame(
+            &st.patch,
+            &verdict,
+            t.base(),
+        )));
+    }
+}
+
+/// Records [`NO_READOUT_REASON`] on an untapped Direct load when a streamed request asked for
+/// `gaudium_insight`, unless the request runs a `Mode::Auto` prompt-boundary probe (which emits
+/// its own `prompt: true` steering frame without NIC taps).
+pub(crate) fn note_untapped_insight(
+    tap: Option<&crate::nic::insight::InsightTap>,
+    start: Option<SteerStart>,
+) {
+    if let Some(t) = tap {
+        if !matches!(start, Some(SteerStart::Auto { .. })) {
+            t.no_readout(NO_READOUT_REASON);
+        }
+    }
+}
+
 /// Unavailable reason sent to `InsightTap::no_readout` when a streamed request asks for
 /// `gaudium_insight=true` on a steered Direct engine loaded without NIC readouts.
 pub(crate) const NO_READOUT_REASON: &str =
@@ -2049,5 +2128,90 @@ pub(crate) mod tests {
         let mut bad_float = encode_steer_verdict(&cases[0]).unwrap();
         bad_float[21..25].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert!(decode_steer_verdict(&bad_float).is_err());
+    }
+
+    #[test]
+    fn prompt_steer_frame_and_record_match_wire_contract_and_skip_without_tap() {
+        let hidden = 128usize;
+        let enc = |v: &[f32]| -> String {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            crate::vision::media::base64_encode(&bytes)
+        };
+        let mut d0 = vec![0.0f32; hidden];
+        d0[0] = 1.0;
+        let mut d1 = vec![0.0f32; hidden];
+        d1[1] = 1.0;
+        let json = format!(
+            r#"{{
+              "format": "gaudium-patch-1",
+              "name": "frame-test",
+              "hidden": {hidden},
+              "x_base": 127,
+              "steer": {{
+                "layers": [
+                  {{"layer": 10, "direction": "{}", "mean_base": 0.0, "std_base": 1.0, "mean_target": 2.0, "threshold": 1.0}},
+                  {{"layer": 20, "direction": "{}", "mean_base": 0.0, "std_base": 1.0, "mean_target": 2.0, "threshold": 1.0}}
+                ],
+                "trigger_layer": 20,
+                "alpha_range": [-2.0, 2.0],
+                "rule": {{"alpha": 1.25, "release": 0.5, "ramp": 0.0, "hold": "request"}},
+                "prompt": [
+                  {{"name": "think", "ends_with": [7, 8], "back": 1, "direction": "{}", "mean_base": 0.0, "std_base": 1.0, "mean_target": 4.0, "threshold": 2.0}}
+                ]
+              }}
+            }}"#,
+            enc(&d0),
+            enc(&d0),
+            enc(&d1),
+        );
+        let patch = SteerPatch::parse(&json).unwrap();
+        let st = Steering::new(patch);
+
+        // Prompt reading Some(0) keeps trigger layer dot in `dot[0][trigger]` and reading dot in `reading`.
+        let v_prompt = AutoVerdict {
+            armed: true,
+            reading: Some(0),
+            dose: 1.25,
+            raw_dot: 300,
+            threshold: 200,
+            trigger_dot: 0.75,
+            reading_dot: 3.5,
+            norm: 15.0,
+            saturated: 1,
+        };
+        let req = steer::Request::new(None);
+        assert_eq!(req.begin_run(), None);
+        let tap = crate::nic::insight::InsightTap::new();
+        record_prompt_verdict(&st, Some(&req), Some(&tap), v_prompt);
+        assert_eq!(req.begin_run(), Some(true));
+        let items = tap.drain();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            crate::nic::insight::Item::Steer(f) => {
+                assert!(f.prompt);
+                assert_eq!((f.step, f.gen_from, f.mode), (0, 0, "auto"));
+                assert_eq!(f.dot, vec![vec![0.0, 0.75]]);
+                assert_eq!(f.norm, vec![vec![0.0, 15.0]]);
+                assert_eq!(f.applied, Some(1.25));
+                assert_eq!(f.alpha, vec![1.25]);
+                assert_eq!((f.armed, f.fired, f.fired_all, f.rows_all, f.saturated), (true, 1, 1, 1, 1));
+                assert_eq!(f.reading, Some((0, 3.5)));
+            }
+            other => panic!("expected Item::Steer, got {other:?}"),
+        }
+
+        // Without an InsightTap, record_prompt_verdict persists only `req.set_verdict` and builds no frame.
+        let req_no_tap = steer::Request::new(None);
+        assert_eq!(req_no_tap.begin_run(), None);
+        record_prompt_verdict(&st, Some(&req_no_tap), None, v_prompt);
+        assert_eq!(req_no_tap.begin_run(), Some(true));
+
+        // note_untapped_insight suppresses NO_READOUT_REASON only for Mode::Auto probes.
+        let t_auto = crate::nic::insight::InsightTap::new();
+        note_untapped_insight(Some(&t_auto), Some(SteerStart::Auto { reading: None, verdict_row: 3 }));
+        assert!(t_auto.take_no_readout().is_none());
+        let t_fixed = crate::nic::insight::InsightTap::new();
+        note_untapped_insight(Some(&t_fixed), Some(SteerStart::Fixed(1.0)));
+        assert_eq!(t_fixed.take_no_readout().as_deref(), Some(NO_READOUT_REASON));
     }
 }

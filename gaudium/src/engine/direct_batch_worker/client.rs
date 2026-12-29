@@ -586,9 +586,10 @@ impl GenEngine for Proxy {
             }
             let mut p_wire = p.clone();
             if !self.tapped {
-                if let Some(tap) = &p.insight {
-                    tap.no_readout(super::super::direct_steer::NO_READOUT_REASON);
-                }
+                super::super::direct_steer::note_untapped_insight(
+                    p.insight.as_ref(),
+                    steer_state.as_ref().map(|s| s.2),
+                );
                 p_wire.insight = None;
             }
             send_request(&mut self.link, prompt, &p_wire, &images, &clips)?;
@@ -624,15 +625,20 @@ impl GenEngine for Proxy {
                     STEER_VERDICT => {
                         let _lane = self.link.recv_u64()?;
                         let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)?;
-                        if let Some(req) = &p.steer {
-                            req.set_verdict(verdict.armed);
-                        }
                         if let Some((st, _, _, last_dose, armed_slot, probing)) = steer_state.as_mut() {
+                            super::super::direct_steer::record_prompt_verdict(
+                                st,
+                                p.steer.as_ref(),
+                                p.insight.as_ref(),
+                                verdict,
+                            );
                             *armed_slot = Some(verdict.armed);
                             *probing = false;
                             if !steer_live_overridden {
                                 *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
                             }
+                        } else if let Some(req) = &p.steer {
+                            req.set_verdict(verdict.armed);
                         }
                     }
                     STEPPED => {
@@ -965,7 +971,8 @@ impl GenEngine for Proxy {
                         self.link.send_u64(*idx as u64)?;
                         let stripped = if !self.tapped {
                             if let Some(tap) = &job.params.insight {
-                                tap.no_readout(super::super::direct_steer::NO_READOUT_REASON);
+                                let start = admit_steers.iter().find(|&&(i, _)| i == *idx).map(|&(_, s)| s);
+                                super::super::direct_steer::note_untapped_insight(Some(tap), start);
                                 let mut p = job.params.clone();
                                 p.insight = None;
                                 Some(p)
@@ -1009,7 +1016,14 @@ impl GenEngine for Proxy {
                         let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)
                             .map_err(|e| e.to_string())?;
                         if let Some(job) = active.get(lane).and_then(Option::as_ref) {
-                            if let Some(req) = &job.params.steer {
+                            if let Some(st) = &self.steer {
+                                super::super::direct_steer::record_prompt_verdict(
+                                    st,
+                                    job.params.steer.as_ref(),
+                                    job.params.insight.as_ref(),
+                                    verdict,
+                                );
+                            } else if let Some(req) = &job.params.steer {
                                 req.set_verdict(verdict.armed);
                             }
                         }

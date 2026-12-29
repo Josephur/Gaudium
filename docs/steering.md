@@ -501,11 +501,13 @@ prompt boundary before them.
 The reply's token texts come in `gaudium_insight.tokens` as for the mind reader. With steering off the frames
 still come (mode `off`, dose 0): the readings are the baseline.
 
-On Direct engines, per-token steering readout frames are not emitted over the NIC patcher core (the
-projection itself runs on the card). When a request asks for `"gaudium_insight": true` on a Direct load
-without other NIC readouts (`--context-radar`, `--mind-reader`, or `--observatory`), the stream sends
-`"unavailable"` with the reason; when any of those other readouts are active, the stream carries their
-readings and omits per-token steering records.
+On Direct engines, `mode: "auto"` emits the prompt-boundary steering frame (`prompt: true`, `reading`,
+`armed`, `applied`) directly from the host verdict without requiring NIC taps. Per-token decode steering
+readout frames are not yet emitted without a trigger-layer tap (#1109). When a request asks for
+`"gaudium_insight": true` on a Direct load without NIC readouts and does not take a `mode: "auto"`
+prompt verdict (for example in `manual` or `off` mode), the stream sends `"unavailable"` with the reason;
+when other NIC readouts (`--context-radar`, `--mind-reader`, or `--observatory`) are active, the stream
+carries their readings alongside any prompt-boundary steering frame.
 
 `--generate` prints a summary per request (the prompt's reading and the dose the reply begins with, then the
 reply's readings), and with `GAUDIUM_RADAR_DUMP=1` one `STEER-ROW` line per token.

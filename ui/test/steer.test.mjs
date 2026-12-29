@@ -415,6 +415,44 @@ test('the prompt frame is the tripwire reading and gives the verdict', () => {
   assert.equal(verdict(h.insight.steer, info).at, 'reply');
 });
 
+test('a Direct prompt-only steering frame sets statusWord and survives steerSnapshot without token rows', () => {
+  const info = steerOffered(props({ apply: { wired: true, why: '' } }));
+  const seg = {};
+  const armedFrame = {
+    step: 0, from: 0, dot: [[0, 9, 0]], norm: [[0, 30, 0]],
+    alpha_in: 0, alpha: [1], armed: true, fired: 1, fired_all: 1, rows_all: 1,
+    mode: 'auto', sat: 0, core_us: 0, applied: 1, prompt: true,
+  };
+  assert.equal(applySteer(seg, { steer: [armedFrame] }), true);
+  const st = seg.insight.steer;
+  assert.equal(st.rows, 0);
+  assert.equal(st.armed, true);
+  assert.equal(statusWord({ enabled: true, mode: 'auto', alpha: 1 }, st), 'auto-dim (armed)');
+
+  // Snapshot persists a prompt-only reply (rows === 0) so VerdictCard keeps showing it after streaming ends.
+  const snap = steerSnapshot(st, info);
+  assert.ok(snap, 'prompt-only steering snapshot must not be dropped');
+  assert.equal(snap.rows, 0);
+  assert.equal(snap.armed, true);
+  assert.deepEqual(snap.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 0, reading: null });
+  const shown = steerView(null, snap, null);
+  const v = verdict(shown.st, shown.info);
+  assert.equal(v.at, 'prompt');
+  assert.equal(v.armed, true);
+  assert.equal(v.dose, 1);
+  near(v.pre.x, 9);
+
+  // Unarmed prompt-only reply also persists cleanly with dose 0 and unarmed status.
+  const segOff = {};
+  applySteer(segOff, { steer: [{ ...armedFrame, dot: [[0, 2, 0]], alpha: [0], armed: false, fired: 0, fired_all: 0, applied: 0 }] });
+  assert.equal(segOff.insight.steer.armed, false);
+  assert.equal(statusWord({ enabled: true, mode: 'auto', alpha: 1 }, segOff.insight.steer), 'auto-dim');
+  const snapOff = steerSnapshot(segOff.insight.steer, info);
+  assert.ok(snapOff);
+  assert.equal(verdict(snapOff, snapOff.info).armed, false);
+  assert.equal(verdict(snapOff, snapOff.info).dose, 0);
+});
+
 test('live weight changes are model-wide and never turn on token readouts', () => {
   assert.equal(insightWanted({ weight_patch: { available: ['study'] } }, {}), false);
   assert.deepEqual(weightBody('small', 'study', 0.25), { model: 'small', weights: { name: 'study', strength: 0.25 } });

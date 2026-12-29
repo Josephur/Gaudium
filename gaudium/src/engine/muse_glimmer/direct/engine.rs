@@ -2031,12 +2031,16 @@ struct TapHost<'a> {
     on_token: &'a mut dyn FnMut(i32),
     /// The request's picker, for a request that reads its rows.
     picker: Option<(&'a GenParams, crate::engine::direct_batch_pick::Control)>,
+    steer_ctx: Option<Arc<crate::steer::Steering>>,
     steer_req: Option<&'a crate::steer::Request>,
+    steer_insight: Option<&'a InsightTap>,
 }
 
 impl Host for TapHost<'_> {
     fn steer_verdict(&mut self, verdict: direct_steer::AutoVerdict) {
-        if let Some(req) = self.steer_req {
+        if let Some(st) = &self.steer_ctx {
+            direct_steer::record_prompt_verdict(st, self.steer_req, self.steer_insight, verdict);
+        } else if let Some(req) = self.steer_req {
             req.set_verdict(verdict.armed);
         }
     }
@@ -2132,15 +2136,10 @@ impl Engine {
             self.max_ctx,
         )
         .map_err(|e| format!("Direct Muse Glimmer sequence budget: {e:?}"))?;
-        if p.insight.is_some() && !self.tapped {
-            if self.steer.is_some() {
-                if let Some(tap) = &p.insight {
-                    tap.no_readout(direct_steer::NO_READOUT_REASON);
-                }
-            } else {
-                return Err("this Muse Glimmer Direct engine loaded no taps".into());
-            }
+        if p.insight.is_some() && !self.tapped && self.steer.is_none() {
+            return Err("this Muse Glimmer Direct engine loaded no taps".into());
         }
+        let mut steer_start_resolved = None;
         let (steer_dose, steer_snap, steer_auto) = match steer_dose {
             Some(cell) if self.steer_plan.is_some() => {
                 let dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
@@ -2149,27 +2148,34 @@ impl Engine {
             }
             Some(_) => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             None => match &self.steer {
-                Some(st) => match direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start {
-                    direct_steer::SteerStart::Fixed(d) => {
-                        let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
-                        let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
-                        (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
+                Some(st) => {
+                    let start = direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start;
+                    steer_start_resolved = Some(start);
+                    match start {
+                        direct_steer::SteerStart::Fixed(d) => {
+                            let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
+                            let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
+                            (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
+                        }
+                        direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                            let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
+                            (
+                                Some(cell),
+                                direct_steer::InitialDose { dose: 0.0, mark: None },
+                                Some((reading, verdict_row)),
+                            )
+                        }
                     }
-                    direct_steer::SteerStart::Auto { reading, verdict_row } => {
-                        let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
-                        (
-                            Some(cell),
-                            direct_steer::InitialDose { dose: 0.0, mark: None },
-                            Some((reading, verdict_row)),
-                        )
-                    }
-                },
+                }
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
                 }
                 None => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             },
         };
+        if !self.tapped && self.steer.is_some() {
+            direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
+        }
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
@@ -2274,7 +2280,9 @@ impl GenEngine for Engine {
                 .then(|| crate::engine::direct_batch_pick::Control::new(p, prompt.len()))
                 .flatten()
                 .map(|c| (p, c)),
+            steer_ctx: self.steer.clone(),
             steer_req: p.steer.as_ref(),
+            steer_insight: p.insight.as_ref(),
         };
         let mut report = self.generate_with(prompt, p, pace, None, None, &mut host)?;
         if let Some((_, control)) = host.picker {
@@ -3033,7 +3041,9 @@ mod tests {
             cancel: None,
             on_token: &mut on_token,
             picker: Some((&p, crate::engine::direct_batch_pick::Control::new(&p, 9).unwrap())),
+            steer_ctx: None,
             steer_req: None,
+            steer_insight: None,
         };
         let ended = pump(&events, &stop, false, &mut host);
         owner.join().unwrap();
@@ -3067,7 +3077,9 @@ mod tests {
             cancel: None,
             on_token: &mut on_token,
             picker: Some((&p, crate::engine::direct_batch_pick::Control::new(&p, 9).unwrap())),
+            steer_ctx: None,
             steer_req: None,
+            steer_insight: None,
         };
         assert!(matches!(pump(&events, &AtomicBool::new(false), false, &mut host), Pumped::Done(_)));
         owner.join().unwrap();

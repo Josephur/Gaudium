@@ -1445,43 +1445,45 @@ impl GenEngine for Engine {
                 "Direct Qwen3.8 needs a nonempty prompt and in-vocabulary token IDs".into(),
             );
         }
-        if p.insight.is_some() && !self.ready.tapped {
-            if self.steer.is_some() {
-                if let Some(tap) = &p.insight {
-                    tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
-                }
-            } else {
-                return Err("the Direct NIC profile has no active taps".into());
-            }
+        if p.insight.is_some() && !self.ready.tapped && self.steer.is_none() {
+            return Err("the Direct NIC profile has no active taps".into());
         }
+        let mut steer_start_resolved = None;
         let (steer_dose, steer_snap, steer_auto) = if self.is_remote {
             (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None)
         } else {
             match &self.steer {
-                Some(st) => match crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start {
-                    crate::engine::direct_steer::SteerStart::Fixed(local_dose) => {
-                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
-                        let snap = crate::engine::direct_steer::InitialDose::snapshot(
-                            &cell,
-                            self.steer_plan.as_ref(),
-                        );
-                        (Some(cell), snap, None)
+                Some(st) => {
+                    let start = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start;
+                    steer_start_resolved = Some(start);
+                    match start {
+                        crate::engine::direct_steer::SteerStart::Fixed(local_dose) => {
+                            let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
+                            let snap = crate::engine::direct_steer::InitialDose::snapshot(
+                                &cell,
+                                self.steer_plan.as_ref(),
+                            );
+                            (Some(cell), snap, None)
+                        }
+                        crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                            let cell = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+                            (
+                                Some(cell),
+                                crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
+                                Some((reading, verdict_row)),
+                            )
+                        }
                     }
-                    crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
-                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
-                        (
-                            Some(cell),
-                            crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
-                            Some((reading, verdict_row)),
-                        )
-                    }
-                },
+                }
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Qwen3 Direct engine was started without --steer".into());
                 }
                 None => (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             }
         };
+        if !self.ready.tapped && self.steer.is_some() {
+            crate::engine::direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
+        }
         crate::engine::shared::sampling::validate_sampler(p)?;
         // a request that fits the model's own context keeps its own positions, also on a longer
         // load; its reply and verify windows stay inside the context of the form it takes
@@ -1543,7 +1545,14 @@ impl GenEngine for Engine {
                     }
                 }
                 Ok(Ok(Event::SteerVerdict(verdict))) => {
-                    if let Some(req) = &p.steer {
+                    if let Some(st) = &self.steer {
+                        crate::engine::direct_steer::record_prompt_verdict(
+                            st,
+                            p.steer.as_ref(),
+                            p.insight.as_ref(),
+                            verdict,
+                        );
+                    } else if let Some(req) = &p.steer {
                         req.set_verdict(verdict.armed);
                     }
                 }
