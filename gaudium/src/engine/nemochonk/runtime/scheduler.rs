@@ -1531,6 +1531,11 @@ pub(crate) fn serve_lane_feed_with_vision(
         return Err(format!("NemoChonk scheduler: {} lanes exceed the admitted worker capacity", cfg.max_lanes));
     }
 
+    #[cfg(test)]
+    let step_clock = tests::step_clock;
+    #[cfg(not(test))]
+    let step_clock = Instant::now;
+
     let n_stages = cluster.world_size();
     let interleave = cfg.prefill_interleave && cfg.max_lanes > 1;
     let wave_pack = interleave || (cfg.wave_pack && n_stages > 1);
@@ -2893,7 +2898,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             Vec::new()
                         };
                         active.draft_in_flight = true;
-                        active.draft_started_at = Some(Instant::now());
+                        active.draft_started_at = Some(step_clock());
                         let seq = next_seq;
                         next_seq += 1;
                         let request = DraftRequest {
@@ -2913,7 +2918,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         }
                         continue;
                     } else {
-                        let t_draft = Instant::now();
+                        let t_draft = step_clock();
                         let dctx = DraftContext {
                             lane: lane_idx,
                             anchor_pos: active.committed_pos,
@@ -2936,10 +2941,10 @@ pub(crate) fn serve_lane_feed_with_vision(
                     let start_pos = active.committed_pos;
                     active.in_flight += 1;
                     let step_started_at = if !drafts.is_empty() {
-                        active.draft_started_at.take().unwrap_or_else(Instant::now)
+                        active.draft_started_at.take().unwrap_or_else(step_clock)
                     } else {
                         active.draft_started_at = None;
-                        Instant::now()
+                        step_clock()
                     };
 
                     let seq = next_seq;
@@ -3428,7 +3433,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                             stats.lookup_accepted_tokens += outcome.accepted as u64;
                                         }
                                         let step_ms =
-                                            (done.started_at.elapsed().as_secs_f64() * 1000.0)
+                                            (step_clock().duration_since(done.started_at).as_secs_f64() * 1000.0)
                                                 .max(1e-3);
                                         if outcome.drafted == 0 {
                                             pace.shared(step_ms);
@@ -4905,14 +4910,57 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct StepClock {
+        origin: Instant,
+        elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl StepClock {
+        fn new() -> Self {
+            Self { origin: Instant::now(), elapsed_ms: Arc::default() }
+        }
+
+        fn advance(&self, ms: u64) {
+            self.elapsed_ms.fetch_add(ms, Ordering::Relaxed);
+        }
+
+        fn now(&self) -> Instant {
+            self.origin + Duration::from_millis(self.elapsed_ms.load(Ordering::Relaxed))
+        }
+    }
+
+    thread_local! {
+        static STEP_CLOCK: std::cell::RefCell<Option<StepClock>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn step_clock() -> Instant {
+        STEP_CLOCK.with_borrow(|clock| clock.as_ref().map_or_else(Instant::now, StepClock::now))
+    }
+
+    struct ScopedStepClock(Option<StepClock>);
+
+    impl ScopedStepClock {
+        fn install(clock: StepClock) -> Self {
+            Self(STEP_CLOCK.replace(Some(clock)))
+        }
+    }
+
+    impl Drop for ScopedStepClock {
+        fn drop(&mut self) {
+            STEP_CLOCK.replace(self.0.take());
+        }
+    }
+
     #[test]
     fn shared_lane_pace_pauses_losing_drafts_and_matches_k0_tokens() {
         /// Deterministic stage where `mtp_draft` costs much more than K=0 (`draft_delay >> step_delay`),
         /// proving the shared `LanePace` stops drafting after the trial window while keeping tokens
         /// identical to K=0.
         struct TimedMtpStage {
-            step_delay: Duration,
-            draft_delay: Duration,
+            clock: StepClock,
+            step_ms: u64,
+            draft_ms: u64,
             match_all: bool,
             lane_tokens: Vec<Vec<i32>>,
         }
@@ -4936,7 +4984,7 @@ mod tests {
                 slices: &[LaneStepSlice],
                 _snap: bool,
             ) -> Result<Vec<i32>, String> {
-                std::thread::sleep(self.step_delay);
+                self.clock.advance(self.step_ms);
                 let mut out = Vec::new();
                 let mut cur = 0usize;
                 for s in slices {
@@ -4971,7 +5019,7 @@ mod tests {
                 if depth == 0 {
                     return Ok(Vec::new());
                 }
-                std::thread::sleep(self.draft_delay);
+                self.clock.advance(self.draft_ms);
                 let mut sim = self.lane_tokens[lane][..anchor_pos as usize].to_vec();
                 sim.push(anchor_token);
                 let mut drafts = Vec::with_capacity(depth);
@@ -5026,11 +5074,14 @@ mod tests {
                 model_dir: PathBuf::from("/model"),
                 kernels_dir: PathBuf::from("/kernels"),
             };
+            let clock = StepClock::new();
+            let _clock = ScopedStepClock::install(clock.clone());
             let handle = std::thread::spawn(move || {
                 let open = read_open_spec(&mut child_sock).map_err(|e| e.to_string())?;
                 let backend = TimedMtpStage {
-                    step_delay: Duration::from_millis(step_ms),
-                    draft_delay: Duration::from_millis(draft_ms),
+                    clock,
+                    step_ms,
+                    draft_ms,
                     match_all,
                     lane_tokens: vec![Vec::new()],
                 };
