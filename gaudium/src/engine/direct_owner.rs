@@ -735,6 +735,7 @@ fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), Stri
 /// receives grant overrides, and any configured `--load-threads` override is
 /// forwarded explicitly so the parent never mutates its own environment.
 pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
+    crate::prompt_capture::hand_to(cmd);
     let Some((owner, dir)) = grant else {
         cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(OPEN);
@@ -1235,9 +1236,10 @@ mod tests {
         use std::io::{Read, Write};
         let word = |parent: u32| {
             let bytes: String = parent.to_le_bytes().iter().map(|b| format!("\\{b:03o}")).collect();
-            format!("printf '\\245{bytes}' >&0")
+            // (one write, as a worker sends it: bash alone splits its output behind a line break byte)
+            format!("{{ printf '\\245{bytes}' | dd bs=5 iflag=fullblock status=none; }} >&0")
         };
-        let (own, other) = (word(std::process::id()), word(1));
+        let (own, other) = (word(std::process::id()), word(0x000a_0a0a));
         const CATCHES: &str = "n=0; trap 'n=$((n+1))' TERM";
         const COUNTS: &str = "echo ready >&0; read -r _ <&0; echo $n >&0";
         for (script, stopped, said) in [

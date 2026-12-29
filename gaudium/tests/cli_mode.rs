@@ -936,6 +936,10 @@ fn unsupported_request_combinations_are_refused_before_global_setup() {
                 "--g4-direct-check runs one prompt",
             ),
             (
+                &["--g4-direct", "absent", "--g4-direct-check", "--direct-nic", "/tmp"],
+                "staged NIC profile",
+            ),
+            (
                 &["--after-ids-file", "a", "--after-prompt-file", "b"],
                 "give --after-ids-file or --after-prompt-file, not both",
             ),
@@ -2353,6 +2357,27 @@ fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u
             Some(ctx)
         );
     }
+}
+
+/// Rows of a prompt are those of a server's requests, and their directory is there before a model loads.
+#[test]
+fn a_capture_of_prompt_rows_needs_a_server_and_its_directory() {
+    let file = std::env::temp_dir().join(format!("gaudium-capture-file-{}", std::process::id()));
+    std::fs::write(&file, b"kept").unwrap();
+    let file_path = file.to_str().unwrap();
+    let front = ["--tap-capture", file_path, "--tap-capture-tensors", "prompt_logits"];
+    let model = Checkpoint::qwen3("capture-mode");
+    assert_refused(&[&front[..], &["--serve", "--model", model.path(), "--mock-engine"]].concat(), "FAIL: --tap-capture /");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_refused(&[&front[..], &["--generate", "--prompt", "x", "--model", model.path(), "--h6", file_path]].concat(), "use them before --serve");
+    assert_refused(&["--tap-capture", file_path, "--tap-capture-tensors", "steer_prompt", "--serve", "--model", model.path(), "--mock-engine"], "needs --steer");
+    // what used to write such rows says that it does not
+    let mut old = command(&[&front[..], &["--serve", "--model", model.path(), "--mock-engine"]].concat());
+    let said = old.env("GAUDIUM_STEER_ROWS_DUMP", "/absent").env("GAUDIUM_PREFILL_LOGITS_DUMP", "").output().unwrap();
+    let said = String::from_utf8_lossy(&said.stderr);
+    assert!(said.contains("GAUDIUM_STEER_ROWS_DUMP is retired") && !said.contains("GAUDIUM_PREFILL_LOGITS_DUMP"), "{said}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[test]

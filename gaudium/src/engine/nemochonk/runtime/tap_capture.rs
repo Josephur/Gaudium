@@ -4,7 +4,7 @@
 //! target blocks while Flash or Nano runs, enabling future training of a Flash DFlash2 or
 //! DSpine drafter directly from live trajectories with zero overhead when disabled.
 //!
-//! Binary layout matches Gaudium's shared `--tap-capture` (`engine/insight/mod.rs` `GDMTAPS1`)
+//! Binary layout matches Gaudium's shared `--tap-capture` (`GDMTAPS1`)
 //! header and step record format so existing offline training & probe tools read captured
 //! streams without conversion. On a multi-card pipeline (`world_size > 1`), each stage writes
 //! only the requested blocks owned by its `[block_start, block_end)` slice into
@@ -12,15 +12,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-/// Magic header matching Gaudium's `engine/insight/mod.rs` tap capture stream.
-pub const GDMTAPS_MAGIC: &[u8; 8] = b"GDMTAPS1";
-/// Record kind tag for a decode/prefill step record (`engine/insight/mod.rs`).
-pub const RECORD_KIND_STEP: u32 = 2;
-/// Tap kind tag for a hidden-state tensor (`TapKind::Hidden`).
-pub const TAP_KIND_HIDDEN: u32 = 0;
+use crate::engine::insight::tap_file::{Geometry, StepRecord, Writer};
+use crate::nic::options::TapKind;
+
+pub use crate::engine::insight::tap_file::{Step as TapStepMeta, GDMTAPS_MAGIC, RECORD_KIND_STEP, TAP_KIND_HIDDEN};
 
 /// User-facing tap capture configuration derived from `--tap-capture <dir>` and
 /// `--tap-capture-tensors L<a>_out,L<b>_out,...`.
@@ -89,24 +86,12 @@ impl TapCaptureConfig {
     }
 }
 
-/// Per-step metadata recorded alongside the BF16 hidden-state rows.
-#[derive(Clone, Debug)]
-pub struct TapStepMeta<'a> {
-    pub path_code: u32,
-    pub slot: u32,
-    pub total_rows: u32,
-    pub cursor: u64,
-    pub toks_in: &'a [i32],
-    pub toks_out: &'a [i32],
-    pub top1: &'a [f32],
-}
-
 /// Streaming `GDMTAPS1` writer owned by one card stage when tap capture is enabled.
 pub struct TapCaptureWriter {
     path: PathBuf,
     hidden_dim: usize,
     local_blocks: Vec<usize>,
-    file: BufWriter<File>,
+    writer: Writer<File>,
     steps: u64,
 }
 
@@ -130,35 +115,24 @@ impl TapCaptureWriter {
         let path = cfg.stage_file_path(rank, world_size);
         let f = File::create(&path)
             .map_err(|e| format!("tap capture create {}: {e}", path.display()))?;
-        let mut file = BufWriter::with_capacity(1 << 20, f);
-
-        let mut hdr = Vec::with_capacity(64 + local_blocks.len() * 24);
-        hdr.extend_from_slice(GDMTAPS_MAGIC);
-        for x in [
-            cfg.hidden_dim,
-            cfg.n_kv_heads,
-            cfg.gq,
-            cfg.head_dim,
-            cfg.kv_elem_bytes,
-            local_blocks.len() as u32,
-        ] {
-            hdr.extend_from_slice(&x.to_le_bytes());
-        }
-        for &blk in &local_blocks {
-            let name = format!("L{blk}_out");
-            hdr.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            hdr.extend_from_slice(name.as_bytes());
-            hdr.extend_from_slice(&TAP_KIND_HIDDEN.to_le_bytes());
-            hdr.extend_from_slice(&(blk as u32).to_le_bytes());
-        }
-        file.write_all(&hdr)
+        let geometry = Geometry {
+            hidden: cfg.hidden_dim,
+            kv_heads: cfg.n_kv_heads,
+            query_heads_per_kv_head: cfg.gq,
+            head_dim: cfg.head_dim,
+            kv_elem_bytes: cfg.kv_elem_bytes,
+        };
+        let tensors = local_blocks.iter().map(|&block| {
+            (format!("L{block}_out"), TapKind::Hidden, block as u32)
+        });
+        let writer = Writer::new(f, geometry, tensors)
             .map_err(|e| format!("tap capture header {}: {e}", path.display()))?;
 
         Ok(Some(Self {
             path,
             hidden_dim: cfg.hidden_dim as usize,
             local_blocks,
-            file,
+            writer,
             steps: 0,
         }))
     }
@@ -172,11 +146,7 @@ impl TapCaptureWriter {
     }
 
     pub(crate) fn begin_request(&mut self, prompt: &[i32]) -> Result<(), String> {
-        let n = u32::try_from(prompt.len()).map_err(|e| e.to_string())?;
-        for word in [1, n].into_iter().chain(prompt.iter().map(|&t| t as u32)) {
-            self.file.write_all(&word.to_le_bytes()).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        self.writer.begin_request(prompt).map_err(|e| e.to_string())
     }
 
     pub fn steps_recorded(&self) -> u64 {
@@ -198,45 +168,35 @@ impl TapCaptureWriter {
             .and_then(|v| v.checked_mul(2))
             .ok_or("tap capture row byte size overflow")?;
 
-        let mut rec = Vec::with_capacity(
+        let mut record = StepRecord::new(
+            meta,
+            n_acc,
             64 + n_acc * 12 + self.local_blocks.len() * (4 + expected_bytes),
         );
-        rec.extend_from_slice(&RECORD_KIND_STEP.to_le_bytes());
-        for x in [meta.path_code, meta.slot, meta.total_rows, n_acc as u32] {
-            rec.extend_from_slice(&x.to_le_bytes());
-        }
-        rec.extend_from_slice(&meta.cursor.to_le_bytes());
-        for i in 0..n_acc {
-            rec.extend_from_slice(&meta.toks_in[i].to_le_bytes());
-            rec.extend_from_slice(&meta.toks_out.get(i).copied().unwrap_or(-1).to_le_bytes());
-            rec.extend_from_slice(&meta.top1.get(i).copied().unwrap_or(f32::NAN).to_le_bytes());
-        }
         for &blk in &self.local_blocks {
-            match bf16_by_block.get(&blk) {
-                Some(bytes) => {
-                    if bytes.len() != expected_bytes {
-                        return Err(format!(
-                            "tap capture block L{blk}_out byte length {} != expected {} ({n_acc} rows x {} dim BF16)",
-                            bytes.len(),
-                            expected_bytes,
-                            self.hidden_dim
-                        ));
-                    }
-                    rec.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    rec.extend_from_slice(bytes);
+            let bytes = match bf16_by_block.get(&blk) {
+                Some(bytes) if bytes.len() != expected_bytes => {
+                    return Err(format!(
+                        "tap capture block L{blk}_out byte length {} != expected {} ({n_acc} rows x {} dim BF16)",
+                        bytes.len(),
+                        expected_bytes,
+                        self.hidden_dim
+                    ));
                 }
-                None => rec.extend_from_slice(&0u32.to_le_bytes()),
-            }
+                Some(&bytes) => bytes,
+                None => &[],
+            };
+            record.tensor(bytes);
         }
-        self.file
-            .write_all(&rec)
+        self.writer
+            .step(record)
             .map_err(|e| format!("tap capture write {}: {e}", self.path.display()))?;
         self.steps += 1;
         Ok(())
     }
 
     pub fn flush(&mut self) -> Result<(), String> {
-        self.file
+        self.writer
             .flush()
             .map_err(|e| format!("tap capture flush {}: {e}", self.path.display()))
     }
@@ -279,6 +239,7 @@ mod tests {
 
         let mut w0 = TapCaptureWriter::open_for_stage(&cfg, 0, 4, 0, 13).unwrap().unwrap();
         assert_eq!(w0.local_blocks(), &[2]);
+        w0.begin_request(&[40, 41]).unwrap();
         let row_bytes: Vec<u8> = (0u8..32).collect(); // 2 rows * 8 dim * 2 B
         let mut map = BTreeMap::new();
         map.insert(2usize, row_bytes.as_slice());
@@ -303,6 +264,8 @@ mod tests {
         let hidden = u32::from_le_bytes(raw[8..12].try_into().unwrap());
         let n_taps = u32::from_le_bytes(raw[28..32].try_into().unwrap());
         assert_eq!((hidden, n_taps), (8, 1));
+        let request = 32 + 12 + "L2_out".len();
+        assert_eq!(&raw[request..request + 16], b"\x01\0\0\0\x02\0\0\0\x28\0\0\0\x29\0\0\0");
         assert!(raw.windows(row_bytes.len()).any(|w| w == row_bytes.as_slice()));
 
         let _ = fs::remove_dir_all(&dir);

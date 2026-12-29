@@ -12,6 +12,10 @@
 //! 20 ms plus the prompt at 4000 tokens a second. Sampling settings are accepted and not applied:
 //! every request of the same prompt gets the same reply. A cancel is seen between tokens, as an
 //! engine sees it between launches.
+//!
+//! Steering and log-probabilities work on numbers made from the prompt's token IDs ([`numbers`]): the
+//! same prompt always gives the same rows, a dose changes the logits, and mode auto takes its verdict
+//! with the arithmetic of the Direct engines. The reply stays the fixed one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +50,7 @@ pub struct MockEngine {
     is_embedding: bool,
     default_pooling: PoolingType,
     vision: Option<crate::vision::VisionSpec>,
+    steer: Option<std::sync::Arc<crate::steer::Steering>>,
     pending_images: usize,
     last_images: usize,
     requests: u64,
@@ -94,6 +99,10 @@ impl MockEngine {
         let vision = (cfg.vision_max_patches > 0 && dir.is_dir())
             .then(|| crate::vision::VisionSpec::from_model_dir(dir).ok())
             .flatten();
+        let steer = cfg.steer_file.as_ref().map(crate::steer::load).transpose()?;
+        if let Some(st) = steer.as_ref().filter(|st| st.patch.hidden != spec.hidden) {
+            return Err(format!("{}: the patch is for hidden={}, the model has {}", crate::nic::options::STEER_FLAG, st.patch.hidden, spec.hidden));
+        }
         Ok(Self {
             spec,
             tok,
@@ -102,6 +111,7 @@ impl MockEngine {
             is_embedding,
             default_pooling,
             vision,
+            steer,
             pending_images: 0,
             last_images: 0,
             requests: 0,
@@ -150,6 +160,29 @@ impl MockEngine {
         )
     }
 
+    /// The dose of a request, with the verdict of mode auto taken on a row of [`numbers`].
+    fn dose(&self, prompt: &[i32], params: &GenParams) -> Result<f32, String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(st) = &self.steer {
+            use super::direct_steer::{eval_prompt_verdict, resolve_start, SteerStart};
+            return match resolve_start(st, params.steer.as_ref(), prompt)?.start {
+                SteerStart::Fixed(dose) => Ok(dose),
+                SteerStart::Auto { reading, verdict_row } => {
+                    let end = (verdict_row + 1).min(prompt.len());
+                    let row = numbers::hidden(&prompt[..end], st.patch.hidden as usize);
+                    let bytes: Vec<u8> = row.iter().flat_map(|&v| crate::fp8::f32_to_bf16_rne(v).to_le_bytes()).collect();
+                    let verdict = eval_prompt_verdict(&st.patch, reading, &bytes)?;
+                    if let Some(req) = &params.steer {
+                        req.set_verdict(verdict.armed);
+                    }
+                    Ok(verdict.dose)
+                }
+            };
+        }
+        let _ = (prompt, params);
+        Ok(0.0)
+    }
+
     fn sleep_or_cancel(d: Duration, cancel: Option<&AtomicBool>) -> bool {
         let end = Instant::now() + d;
         loop {
@@ -162,6 +195,40 @@ impl MockEngine {
             }
             std::thread::sleep((end - now).min(Duration::from_millis(10)));
         }
+    }
+}
+
+/// Rows made from token IDs alone.
+mod numbers {
+    fn hash(a: u64, b: u64) -> u64 {
+        let x = (a ^ b.rotate_left(32)).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    /// `h` in `[0, 1)`.
+    fn unit(h: u64) -> f32 {
+        (h >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// A hidden row: the mean of one fixed vector for each token, so prompts that share words are near
+    /// each other.
+    pub fn hidden(ids: &[i32], width: usize) -> Vec<f32> {
+        let mut row = vec![0.0f32; width];
+        for &id in ids {
+            for (d, v) in row.iter_mut().enumerate() {
+                *v += 8.0 * (unit(hash(id as u64, d as u64)) - 0.5);
+            }
+        }
+        row.iter().map(|v| v / ids.len().max(1) as f32).collect()
+    }
+
+    /// The logits before reply token `at`, which is `best`: the dose moves every other token's.
+    pub fn logits(ids: &[i32], at: usize, best: i32, dose: f32, vocab: usize) -> Vec<f32> {
+        let seed = ids.iter().fold(at as u64, |h, &id| hash(h, id as u64));
+        let of = |t: usize| 4.0 * unit(hash(seed, t as u64)) + dose * unit(hash(!seed, t as u64));
+        (0..vocab).map(|t| if t as i32 == best { 12.0 } else { of(t) }).collect()
     }
 }
 
@@ -333,6 +400,7 @@ impl GenEngine for MockEngine {
             rep.stopped_by_cancel = true;
             return Ok(rep);
         }
+        let dose = self.dose(prompt_ids, params)?;
         rep.ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
         rep.prefill_tok_s = prompt_ids.len() as f64 / (rep.ttft_ms / 1e3).max(1e-9);
         let prompt = self.tok.decode(prompt_ids, false);
@@ -348,6 +416,11 @@ impl GenEngine for MockEngine {
             if !rep.generated_tokens.is_empty() && Self::sleep_or_cancel(per_token, cancel) {
                 rep.stopped_by_cancel = true;
                 break;
+            }
+            if let Some(tap) = &params.logprobs {
+                let row = numbers::logits(prompt_ids, rep.generated_tokens.len(), id, dose, self.spec.vocab as usize);
+                let dev = super::shared::sampling::dev_params(params, self.spec.vocab);
+                tap.push(tap.read_row_f32(&row, &dev, id));
             }
             rep.generated_tokens.push(id);
             on_token(id);
