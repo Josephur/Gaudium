@@ -245,7 +245,7 @@ fn server() -> i32 {
         crate::engine::direct_restarts::keep_in(&case.dir.join("count"), 1);
     }
     let mut h = harness();
-    Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::WaveSteps);
+    Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::Aliases(Default::default()));
     let teardown = Teardown::default();
     if how == "load" {
         // the real worker of Gemma 4 panics while it reads the model's description, ahead of its grant

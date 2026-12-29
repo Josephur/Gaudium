@@ -30,8 +30,9 @@ fn print_run() {
     print!(
         "Usage: gaudium run --model <checkpoint> [options]\n\
          \n\
-         \x20 --model <path>      Checkpoint directory or supported GGUF (GAUDIUM_MODEL)\n\
+         \x20 --model <path>      Checkpoint directory (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Text input (default: \"The capital of France is\")\n\
          \x20 --prompt-file <file>  Read prompt text from a file\n\
          \x20 --chat              Apply the checkpoint's chat format\n\
@@ -41,6 +42,7 @@ fn print_run() {
          \x20 --temperature <F>   Sampling temperature (default: 0, greedy)\n\
          \x20 --precision <p>     Model-specific weight format (default: auto)\n\
          \n\
+         The checkpoint selects its Direct engine.\n\
          Legacy spelling: --generate. See gaudium --help-all for backend and model options.\n"
     );
 }
@@ -51,6 +53,7 @@ fn print_serve() {
          \n\
          \x20 --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)\n\
          \x20 --kernels <dir>         Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)\n\
          \x20 --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)\n\
          \x20 --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)\n\
          \x20 --max-ctx <N>           Default context capacity (4096 tokens)\n\
@@ -59,6 +62,7 @@ fn print_serve() {
          \x20 --precision <id>=<p>    Weight format for one alias (default: auto)\n\
          \x20 --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)\n\
          \n\
+         Each checkpoint selects its Direct engine.\n\
          Legacy spelling: --serve. See gaudium --help-all for backend and operator options.\n"
     );
 }
@@ -69,6 +73,7 @@ fn print_embed() {
          \n\
          \x20 --model <path>      Embedding checkpoint (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Input text (repeat to batch several inputs)\n\
          \x20 --max-ctx <N>       Context capacity (default: 4096 tokens)\n\
          \x20 --embed-batch <N>   Packed token budget (default: 512)\n\
@@ -220,6 +225,15 @@ pub(super) fn print_operator_reference() {
          \x20                       projections across two image lanes (default off).\n\
          \x20                       GAUDIUM_IMAGE_PAIR_MLP=1 pairs compatible transformer\n\
          \x20                       MLPs on multiple lanes (default off). See docs/qwen-image.md.\n\
+         \x20 Direct execution (Linux x86-64)\n\
+         \x20   Generation, serving, embeddings and FP8 calibration select the Direct owner\n\
+         \x20   from checkpoint metadata. Name the kernel objects with --kernels DIR or\n\
+         \x20   GAUDIUM_KERNELS. Pass --h6 FILE or set GAUDIUM_H6 for the coefficient file.\n\
+         \x20   A family selector such as --g4-direct FILE remains a compatible override.\n\
+         \x20   The server assigns each text alias separately. An explicit family must match.\n\
+         \x20   Use checkpoint directories for inference. GGUF remains available to inspect\n\
+         \x20   and tokenize. Direct GGUF loading and Qwen checkpoint MTP are pending.\n\
+         \n\
          \x20 gaudium --generate [options]              Run live Gaudi 2 LLM generation\n\
          \x20 gaudium --build-cache [generate options]  Compile every recipe of that configuration into\n\
          \x20                                           the recipe cache and print its exact HBM plan,\n\
@@ -236,8 +250,7 @@ pub(super) fn print_operator_reference() {
          \x20                       Qwen4 takes them all, Direct Gemma 4 h, core and h2 (core in\n\
          \x20                       its global layers together), dense Direct Qwen3 h2. A load\n\
          \x20                       refuses a table with a kind it cannot keep\n\
-         \x20 gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables\n\
-         \x20                                           are made from (BF16 caches, read back per prompt)\n\
+         \x20 gaudium --kv-calibrate                    Pending on Direct. No scale table is written.\n\
          \x20 gaudium --vision-suite <suite.json> [options] [-- <generate options>]\n\
          \x20                                           Vision regression suite: every model and\n\
          \x20                                           speculative method of the suite file with its\n\

@@ -7,6 +7,7 @@ use std::process;
 
 mod arguments;
 mod commands;
+mod direct;
 mod generate;
 mod options;
 mod serve;
