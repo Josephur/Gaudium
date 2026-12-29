@@ -149,185 +149,242 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     check_host(&m, o.images.as_ref(), [])?;
     let mut e = Engine::open(&o, m, &Default::default())?;
-    let mut replies = Replies::new(1, None, batch.out.as_deref())?;
-    // Every request with the way it is written: with `--draft-check` both.
-    let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
-    let (mut undrafted, mut differ): (Vec<i32>, Vec<String>) = (Vec::new(), Vec::new());
-    let runs = reqs.into_iter().zip(forced).flat_map(|((id, ids, n), forced)| {
-        ways.iter().map(move |&drafted| {
-            let id = if draft_check && drafted { format!("{id}+draft") } else { id.clone() };
-            (id, ids.clone(), n, forced.clone(), drafted)
-        })
-    });
-    let mut end = 0;
-    let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
-    let greedy = dev_params(&crate::engine::GenParams::default(), e.model.spec.vocab);
-    for (id, ids, n, forced, drafted) in runs {
-        if crate::signals::term_requested() {
-            return Err("stop requested during the Direct Inkling 2 batch".into());
-        }
-        replies.assign(0, id.clone(), &ids)?;
-        e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
-        e.follow = drafted;
-        let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
-        let mut policy = drafted.then(|| draft::policy(&counts)).flatten();
-        // The steps of this request and their time, by draft count.
-        let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
-        let mut cycles = 0usize;
-        let prep = e.programs.spent;
-        let t = Instant::now();
-        let mut next = 0;
-        if step_prompt {
-            for (pos, &tok) in ids.iter().enumerate() {
-                next = e.step(tok, pos as u64)?;
-                e.owner.live.prefill_progress(pos as u64 + 1);
+    let run = |e: &mut Engine, differ: &mut Vec<String>| {
+        let mut replies = Replies::new(1, None, batch.out.as_deref())?;
+        // Every request with the way it is written: with `--draft-check` both.
+        let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
+        let mut undrafted = Vec::new();
+        let runs = reqs.into_iter().zip(forced).flat_map(|((id, ids, n), forced)| {
+            ways.iter().map(move |&drafted| {
+                let id = if draft_check && drafted { format!("{id}+draft") } else { id.clone() };
+                (id, ids.clone(), n, forced.clone(), drafted)
+            })
+        });
+        let mut end = 0;
+        let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
+        let greedy = dev_params(&crate::engine::GenParams::default(), e.model.spec.vocab);
+        for (id, ids, n, forced, drafted) in runs {
+            if crate::signals::term_requested() {
+                return Err("stop requested during the Direct Inkling 2 batch".into());
             }
-        } else {
-            next = e.prefill(&ids)?;
+            replies.assign(0, id.clone(), &ids)?;
+            e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
+            e.follow = drafted;
+            let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
+            let mut policy = drafted.then(|| draft::policy(&counts)).flatten();
+            // The steps of this request and their time, by draft count.
+            let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
+            let mut cycles = 0usize;
+            let prep = e.programs.spent;
+            let t = Instant::now();
+            let mut next = 0;
+            if step_prompt {
+                for (pos, &tok) in ids.iter().enumerate() {
+                    next = e.step(tok, pos as u64)?;
+                    e.owner.live.prefill_progress(pos as u64 + 1);
+                }
+            } else {
+                next = e.prefill(&ids)?;
+                if verbose {
+                    for line in e.prompt_stats()? {
+                        eprintln!("[ik2-direct] {id} {line}");
+                    }
+                }
+            }
+            let first = t.elapsed().as_secs_f64();
+            let prompt_prep = (e.programs.spent - prep).as_secs_f64();
             if verbose {
-                for line in e.prompt_stats()? {
-                    eprintln!("[ik2-direct] {id} {line}");
+                let top = row_logprobs_u16(&e.logits_row()?, &greedy, next, 5).top;
+                let top: Vec<String> = top.iter().map(|(t, lp)| format!("{t} {lp:.3}")).collect();
+                eprintln!("[ik2-direct] {id} first token, best five log-probabilities: {}", top.join(", "));
+            }
+            e.owner.live.first_token(Some(first * 1e3), 1);
+            if let Some(dir) = &dump {
+                e.dump(&dir.join(&id))?;
+            }
+            let mut report = GenReport { prompt_tokens: ids.len(), ..GenReport::default() };
+            let prep = e.programs.spent;
+            let t = Instant::now();
+            let mut pos = ids.len() as u64;
+            let (mut nll, mut agree) = (0f64, 0usize);
+            loop {
+                if let Some(&f) = forced.get(report.generated_tokens.len()) {
+                    nll -= row_logprobs_u16(&e.logits_row()?, &greedy, f, 0).logprob;
+                    agree += usize::from(next == f);
+                    next = f;
                 }
-            }
-        }
-        let first = t.elapsed().as_secs_f64();
-        let prompt_prep = (e.programs.spent - prep).as_secs_f64();
-        if verbose {
-            let top = row_logprobs_u16(&e.logits_row()?, &greedy, next, 5).top;
-            let top: Vec<String> = top.iter().map(|(t, lp)| format!("{t} {lp:.3}")).collect();
-            eprintln!("[ik2-direct] {id} first token, best five log-probabilities: {}", top.join(", "));
-        }
-        e.owner.live.first_token(Some(first * 1e3), 1);
-        if let Some(dir) = &dump {
-            e.dump(&dir.join(&id))?;
-        }
-        let mut report = GenReport { prompt_tokens: ids.len(), ..GenReport::default() };
-        let prep = e.programs.spent;
-        let t = Instant::now();
-        let mut pos = ids.len() as u64;
-        let (mut nll, mut agree) = (0f64, 0usize);
-        loop {
-            if let Some(&f) = forced.get(report.generated_tokens.len()) {
-                nll -= row_logprobs_u16(&e.logits_row()?, &greedy, f, 0).logprob;
-                agree += usize::from(next == f);
-                next = f;
-            }
-            report.generated_tokens.push(next);
-            if forced.is_empty() && e.model.eos.contains(&next) {
-                report.stopped_by_eos = true;
-                break;
-            }
-            if report.generated_tokens.len() as u64 >= n {
-                break;
-            }
-            cycles += 1;
-            let room = if drafted && forced.is_empty() { e.drafts_at(pos) } else { 0 };
-            let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
-            if room == 0 {
-                next = during(Phase::Verify, || e.step(next, pos))?;
+                report.generated_tokens.push(next);
+                if forced.is_empty() && e.model.eos.contains(&next) {
+                    report.stopped_by_eos = true;
+                    break;
+                }
+                if report.generated_tokens.len() as u64 >= n {
+                    break;
+                }
+                cycles += 1;
+                let room = if drafted && forced.is_empty() { e.drafts_at(pos) } else { 0 };
+                let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
+                if room == 0 {
+                    next = during(Phase::Verify, || e.step(next, pos))?;
+                    if let Some(p) = &mut policy {
+                        p.observe_acceptance(0, 0);
+                        let of = ran.entry(0).or_default();
+                        *of = (of.0 + 1, of.1 + e.step_ms);
+                    }
+                    e.owner.live.step(1, 0, 0);
+                    pos += 1;
+                    continue;
+                }
+                let (tried, picks) = during(Phase::Verify, || e.draft_step(next, pos, room as u64))?;
+                // The rows whose draft was the pick before it; the last pick opens the next round.
+                let mut row = 0;
+                while row < room && tried[row] == picks[row] && !e.model.eos.contains(&picks[row]) && report.generated_tokens.len() as u64 + 1 < n {
+                    report.generated_tokens.push(picks[row]);
+                    row += 1;
+                }
+                next = picks[row];
+                e.kept(row + 1);
+                drafts.step(room, row);
                 if let Some(p) = &mut policy {
-                    p.observe_acceptance(0, 0);
-                    let of = ran.entry(0).or_default();
-                    *of = (of.0 + 1, of.1 + e.step_ms);
+                    p.observe_acceptance(room as u64, row);
                 }
-                e.owner.live.step(1, 0, 0);
-                pos += 1;
-                continue;
+                let of = ran.entry(room as u64).or_default();
+                *of = (of.0 + 1, of.1 + e.step_ms);
+                e.owner.live.step(row as u64 + 1, room as u64, row as u64);
+                pos += row as u64 + 1;
             }
-            let (tried, picks) = during(Phase::Verify, || e.draft_step(next, pos, room as u64))?;
-            // The rows whose draft was the pick before it; the last pick opens the next round.
-            let mut row = 0;
-            while row < room && tried[row] == picks[row] && !e.model.eos.contains(&picks[row]) && report.generated_tokens.len() as u64 + 1 < n {
-                report.generated_tokens.push(picks[row]);
-                row += 1;
-            }
-            next = picks[row];
-            e.kept(row + 1);
-            drafts.step(room, row);
-            if let Some(p) = &mut policy {
-                p.observe_acceptance(room as u64, row);
-            }
-            let of = ran.entry(room as u64).or_default();
-            *of = (of.0 + 1, of.1 + e.step_ms);
-            e.owner.live.step(row as u64 + 1, room as u64, row as u64);
-            pos += row as u64 + 1;
-        }
-        end = pos;
-        let decode = t.elapsed().as_secs_f64();
-        e.owner.live.end_request();
-        let steps = cycles.max(1);
-        let made = report.generated_tokens.len().saturating_sub(1).max(1);
-        // Rates count the work of the request; first-use preparation is printed beside them.
-        let step_prep = (e.programs.spent - prep).as_secs_f64();
-        let (prompt_run, step_run) = ((first - prompt_prep).max(1e-9), (decode - step_prep).max(1e-9));
-        eprintln!(
-            "[ik2-direct] {id}: prompt {} tok in {:.1} ms + {:.1} ms preparation ({:.1} tok/s {}), {} new in {:.1} ms + {:.1} ms preparation ({:.2} ms/step, {:.1} tok/s){}",
-            ids.len(),
-            prompt_run * 1e3,
-            prompt_prep * 1e3,
-            ids.len() as f64 / prompt_run,
-            if step_prompt { "through the step" } else { "in prompt tiles" },
-            report.generated_tokens.len(),
-            step_run * 1e3,
-            step_prep * 1e3,
-            step_run * 1e3 / steps as f64,
-            made as f64 / step_run,
-            if report.stopped_by_eos { ", stopped at EOS" } else { "" }
-        );
-        if drafted && forced.is_empty() {
-            let kept: Vec<String> = drafts.rates().iter().map(|r| format!("{:.0}%", 100.0 * r)).collect();
-            eprintln!("[ik2-direct] {id}: {:.2} tokens a step, drafts kept by place: {}", made as f64 / steps as f64, kept.join(" "));
-            let ran: Vec<String> = ran.iter().map(|(k, (n, ms))| format!("{n} of {k} at {:.2} ms", ms / *n as f64)).collect();
-            eprintln!("[ik2-direct] {id}: steps by draft count: {}", ran.join(", "));
-        }
-        if draft_check && drafted && report.generated_tokens != undrafted {
-            let at = report.generated_tokens.iter().zip(&undrafted).take_while(|(a, b)| a == b).count();
-            eprintln!("[ik2-direct] {id}: DIFFERS from the undrafted reply at token {at}");
-            differ.push(id.clone());
-        } else if draft_check && drafted {
-            eprintln!("[ik2-direct] {id}: same {} tokens as undrafted", undrafted.len());
-        }
-        undrafted.clone_from(&report.generated_tokens);
-        if !forced.is_empty() {
-            let mean = nll / forced.len() as f64;
+            end = pos;
+            let decode = t.elapsed().as_secs_f64();
+            e.owner.live.end_request();
+            let steps = cycles.max(1);
+            let made = report.generated_tokens.len().saturating_sub(1).max(1);
+            // Rates count the work of the request; first-use preparation is printed beside them.
+            let step_prep = (e.programs.spent - prep).as_secs_f64();
+            let (prompt_run, step_run) = ((first - prompt_prep).max(1e-9), (decode - step_prep).max(1e-9));
             eprintln!(
-                "[ik2-direct] {id}: teacher-forced NLL {mean:.6} | PPL {:.6} ({} tokens, top-1 agree {:.2}%)",
-                mean.exp(),
-                forced.len(),
-                100.0 * agree as f64 / forced.len() as f64
+                "[ik2-direct] {id}: prompt {} tok in {:.1} ms + {:.1} ms preparation ({:.1} tok/s {}), {} new in {:.1} ms + {:.1} ms preparation ({:.2} ms/step, {:.1} tok/s){}",
+                ids.len(),
+                prompt_run * 1e3,
+                prompt_prep * 1e3,
+                ids.len() as f64 / prompt_run,
+                if step_prompt { "through the step" } else { "in prompt tiles" },
+                report.generated_tokens.len(),
+                step_run * 1e3,
+                step_prep * 1e3,
+                step_run * 1e3 / steps as f64,
+                made as f64 / step_run,
+                if report.stopped_by_eos { ", stopped at EOS" } else { "" }
             );
+            if drafted && forced.is_empty() {
+                let kept: Vec<String> = drafts.rates().iter().map(|r| format!("{:.0}%", 100.0 * r)).collect();
+                eprintln!("[ik2-direct] {id}: {:.2} tokens a step, drafts kept by place: {}", made as f64 / steps as f64, kept.join(" "));
+                let ran: Vec<String> = ran.iter().map(|(k, (n, ms))| format!("{n} of {k} at {:.2} ms", ms / *n as f64)).collect();
+                eprintln!("[ik2-direct] {id}: steps by draft count: {}", ran.join(", "));
+            }
+            if draft_check && drafted && report.generated_tokens != undrafted {
+                let at = report.generated_tokens.iter().zip(&undrafted).take_while(|(a, b)| a == b).count();
+                eprintln!("[ik2-direct] {id}: DIFFERS from the undrafted reply at token {at}");
+                differ.push(id.clone());
+            } else if draft_check && drafted {
+                eprintln!("[ik2-direct] {id}: same {} tokens as undrafted", undrafted.len());
+            }
+            undrafted.clone_from(&report.generated_tokens);
+            if !forced.is_empty() {
+                let mean = nll / forced.len() as f64;
+                eprintln!(
+                    "[ik2-direct] {id}: teacher-forced NLL {mean:.6} | PPL {:.6} ({} tokens, top-1 agree {:.2}%)",
+                    mean.exp(),
+                    forced.len(),
+                    100.0 * agree as f64 / forced.len() as f64
+                );
+            }
+            if verbose {
+                // The ids in the forms a reference run takes and prints, for token-for-token checks.
+                let list: Vec<String> = ids.iter().map(i32::to_string).collect();
+                eprintln!("[ik2-direct] {id} prompt ids: {}", list.join(","));
+                eprintln!("[ik2-direct] {id} TOKENS: {:?}", report.generated_tokens);
+                if let Some(tk) = &tokenizer {
+                    eprintln!("[ik2-direct] {id}: {:?}", tk.decode(&report.generated_tokens, false));
+                }
+            }
+            prompt_total += ids.len() as u64;
+            gen_total += report.generated_tokens.len() as u64;
+            prompt_s += first;
+            gen_s += decode;
+            replies.complete(0, &report)?;
         }
-        if verbose {
-            // The ids in the forms a reference run takes and prints, for token-for-token checks.
-            let list: Vec<String> = ids.iter().map(i32::to_string).collect();
-            eprintln!("[ik2-direct] {id} prompt ids: {}", list.join(","));
-            eprintln!("[ik2-direct] {id} TOKENS: {:?}", report.generated_tokens);
-            if let Some(tk) = &tokenizer {
-                eprintln!("[ik2-direct] {id}: {:?}", tk.decode(&report.generated_tokens, false));
+        eprintln!(
+            "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
+            prompt_s, gen_s
+        );
+        if let Some(dir) = &profile {
+            // The results stand without it: a program the tracer refuses is reported only.
+            let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
+            eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
+            if let Err(why) = e.profile(pos, dir) {
+                eprintln!("[ik2-direct] profile: {why}");
             }
         }
-        prompt_total += ids.len() as u64;
-        gen_total += report.generated_tokens.len() as u64;
-        prompt_s += first;
-        gen_s += decode;
-        replies.complete(0, &report)?;
-    }
-    eprintln!(
-        "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
-        prompt_s, gen_s
-    );
-    if let Some(dir) = &profile {
-        // The results stand without it: a program the tracer refuses is reported only.
-        let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
-        eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
-        if let Err(why) = e.profile(pos, dir) {
-            eprintln!("[ik2-direct] profile: {why}");
-        }
-    }
-    let run = if differ.is_empty() {
         Ok(())
-    } else {
-        Err(format!("drafted replies differ from the undrafted ones: {}", differ.join(", ")))
     };
-    finish_command(run, e.close(Left::Whole))
+    run_and_close(&mut e, run, |e| e.close(Left::Whole))
+}
+
+fn run_and_close<E>(
+    engine: &mut E,
+    run: impl FnOnce(&mut E, &mut Vec<String>) -> Result<(), String>,
+    close: impl FnOnce(&mut E) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut differ = Vec::new();
+    let run = run(engine, &mut differ);
+    let run = if differ.is_empty() {
+        run
+    } else {
+        let mismatch = format!("drafted replies differ from the undrafted ones: {}", differ.join(", "));
+        Err(match run {
+            Ok(()) => mismatch,
+            Err(why) => format!("{mismatch} (Direct batch: {why})"),
+        })
+    };
+    finish_command(run, close(engine))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Write};
+    use std::path::Path;
+
+    #[test]
+    fn draft_mismatch_survives_a_failed_reply_write_and_close() {
+        let full = Path::new("/dev/full");
+        let write_error = std::fs::File::create(full).unwrap().write_all(b"reply").unwrap_err();
+        assert_eq!(write_error.kind(), ErrorKind::StorageFull);
+        let mut replies = Replies::new(1, None, Some(full)).unwrap();
+        let id = "req_3+draft";
+        replies.assign(0, id.to_owned(), &[1]).unwrap();
+        let report = GenReport { generated_tokens: vec![2], prompt_tokens: 1, ..GenReport::default() };
+
+        let mut closes = 0;
+        let result = run_and_close(
+            &mut closes,
+            |_, differ| {
+                differ.push(id.to_owned());
+                replies.complete(0, &report)?;
+                Ok(())
+            },
+            |closes| {
+                *closes += 1;
+                Err("teardown".to_owned())
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err(format!(
+                "drafted replies differ from the undrafted ones: {id} (Direct batch: {write_error}) (close Direct batch: teardown)"
+            ))
+        );
+        assert_eq!(closes, 1);
+    }
 }
