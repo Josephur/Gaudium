@@ -10,6 +10,7 @@ mod commands;
 mod direct;
 mod generate;
 mod options;
+mod retired_env;
 mod serve;
 mod tokens;
 mod turn;

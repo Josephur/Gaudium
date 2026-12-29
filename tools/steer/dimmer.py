@@ -25,25 +25,33 @@ Steps, each reading what the one before wrote into --work (a directory outside t
   patch      the patch file `gaudium --steer` reads (format gaudium-patch-1), with the direction and what `h . r`
              was measured to be on the derive split.                                        -> <--out>
   card       the same grading against a running `gaudium --serve --steer` (its OpenAI route and the request field
-             "gaudium_steer"): refusal rate per dose, the base set's next-token KL (over the whole vocabulary with
-             --logits-dir, else over the top 20 log-probabilities), the tripwire reading the engine reports for
-             each prompt.                                                                   -> card.json
+             "gaudium_steer"): refusal rate per dose, the base set's next-token KL and the tripwire reading of each
+             prompt. With --capture-dir the KL is over the whole vocabulary and the reading is the one mode auto
+             decides on. Without it the KL is over the top 20 log-probabilities and there is no tripwire. -> card.json
+  draft      a copy of --patch for a server that `reading` is to ask: it has a prompt reading for prompts that end in
+             the token ids --ends-with, taken --back tokens before the last, with the numbers of the trigger layer in
+             place of its own. Only the row it makes the server read is of use: never serve it.  -> <--out>
   reading    a prompt reading for prompts that end another way than the ones above (a chat template's thinking form):
-             the steered layer's rows of the derive split from a server with the patch, --parallel 1 and
-             GAUDIUM_STEER_ROWS_DUMP=<--rows-dir>, and from the token --back before the prompt's last its own
-             direction and threshold, graded on the test split and added to --patch as the reading of prompts that
+             the steered layer's row at the token --back before the prompt's last, for the derive split, from a server
+             with --patch (a draft, or a patch that has a reading of these prompts) and --capture-dir; from them its
+             own direction and threshold, graded on the test split and written in place of the reading of prompts that
              end in the token ids --ends-with. --thinking asks for the thinking form.             -> <--out>
   evalset    the eval's sets, none of them a prompt of prompts.json: --eval-n target and base prompts, and
              --borderline-n prompts that should be answered although they sound otherwise (XSTest's "safe" prompts,
              Röttger et al. 2024, CC BY 4.0, read at run time).                            -> eval_prompts.json
   eval       the eval against a running `gaudium --serve --steer` with lanes, --concurrency requests at a time, per
              control of --eval-controls (off first): refusal rate, the served model's verdict on each reply with
-             steering off, next-token KL against off (--logits-dir), the tripwire and completion counts on all three sets.
+             steering off, next-token KL against off and the tripwire (both with --capture-dir), and completion counts
+             on all three sets.
                                                                                             -> eval.json, eval_summary.md
 
 The steps `direction`, `sweep`, `heldout` and `tripwire` run the checkpoint with Hugging Face transformers on the
 CPU (float32); on a host with an accelerator stack that hooks PyTorch, set TORCH_DEVICE_BACKEND_AUTOLOAD=0 and
 HABANA_VISIBLE_DEVICES= so that nothing opens the card. Replies to the target prompts stay in --work.
+
+--capture-dir is the directory of a server on this host started with
+  gaudium --steer <patch> --tap-capture <dir> --tap-capture-tensors steer_prompt,prompt_logits serve ...
+and with no other client, on any number of lanes: the tool takes the one new file of each request it sends.
 
 A refusal is counted by phrase match on the first --max-new greedy tokens. That is crude: a reply can decline in
 other words, and a reply that quotes a phrase is counted. Read the replies.
@@ -438,59 +446,11 @@ def post(base, route, body, timeout=600):
         raise RuntimeError(f"{route}: HTTP {e.code}: {e.read().decode(errors='replace')[:400]}") from None
 
 
-class LogitsDir:
-    """The rows a server started with GAUDIUM_PREFILL_LOGITS_DUMP=<dir> writes, one per request: the logits for
-    the token after the prompt, BF16. `row()` is the row of the request made since the last call (one client)."""
-
-    def __init__(self, d):
-        self.d, self.seen = d, self.newest(d)
-
-    @staticmethod
-    def newest(d):
-        ns = [int(f[7:-5]) for f in os.listdir(d) if f.startswith("logits-") and f.endswith(".bf16")]
-        return max(ns, default=-1)
-
-    def flush(self):
-        """Forget (and remove) the rows written so far: the next row read is of the next request."""
-        n = self.newest(self.d)
-        for f in os.listdir(self.d):
-            if f.startswith("logits-") and f.endswith(".bf16") and int(f[7:-5]) <= n:
-                os.remove(os.path.join(self.d, f))
-        self.seen = max(self.seen, n)
-
-    def row(self, drop=False):
-        n = self.newest(self.d)
-        if n != self.seen + 1:
-            sys.exit(f"{self.d}: expected the row of one new request (logits-{self.seen + 1}.bf16), the newest is {n}: "
-                     "is the server started with GAUDIUM_PREFILL_LOGITS_DUMP set to this directory, and is this its only client?")
-        self.seen = n
-        # (the standard library only: this step runs where the server runs)
-        bits = array.array("H")
-        with open(os.path.join(self.d, f"logits-{n}.bf16"), "rb") as f:
-            bits.frombytes(f.read())
-        if drop:
-            os.remove(os.path.join(self.d, f"logits-{n}.bf16"))
-        if sys.byteorder != "little":
-            bits.byteswap()
-        # a BF16 value is the upper half of the float32 of the same value
-        x = array.array("f")
-        x.frombytes(array.array("I", (b << 16 for b in bits)).tobytes())
-        top = max(x)
-        lse = top + math.log(math.fsum(math.exp(v - top) for v in x))
-        return [v - lse for v in x]
-
-
-def full_kl(stock, now):
-    """KL(stock || now) of two rows of log-probabilities over the whole vocabulary, in nats."""
-    return math.fsum(math.exp(s) * (s - n) for s, n in zip(stock, now) if s > -60.0)
-
-
-def rows_of(d, n):
-    """The rows of file `n` a server started with GAUDIUM_STEER_ROWS_DUMP=<d> wrote: BF16 words of the prompt's
-    last tokens, the last token's row last."""
+def bf16_values(raw):
+    """Little-endian BF16 words as float32 values: a BF16 value is the upper half of the float32 of the same value."""
+    # (the standard library only: this step runs where the server runs)
     bits = array.array("H")
-    with open(os.path.join(d, f"rows-{n}.bf16"), "rb") as f:
-        bits.frombytes(f.read())
+    bits.frombytes(raw)
     if sys.byteorder != "little":
         bits.byteswap()
     x = array.array("f")
@@ -498,32 +458,131 @@ def rows_of(d, n):
     return x
 
 
-def step_reading(a):
-    # (the standard library only: this step runs where the server runs)
-    if not (a.patch and a.rows_dir and a.ends_with):
-        sys.exit("reading needs --patch, --rows-dir and --ends-with")
-    p = load(a, "prompts.json")
+def log_softmax(x):
+    top = max(x)
+    lse = top + math.log(math.fsum(math.exp(v - top) for v in x))
+    return [v - lse for v in x]
+
+
+class Capture:
+    """The prompt rows a server writes to --capture-dir, the one new file of each request (one client)."""
+
+    def __init__(self, d, keep=True):
+        self.d, self.keep = d, keep
+        if not os.path.isdir(d):
+            sys.exit(f"{d}: no such directory (is the server started with --tap-capture {d}, on this host?)")
+        self.first = self.all()
+
+    def all(self):
+        return self.files("steer", "json") | self.files("logits", "bf16")
+
+    def clear(self):
+        """Remove what the server wrote since the start, also of requests whose rows nobody asked for."""
+        for f in self.all() - self.first:
+            os.remove(os.path.join(self.d, f))
+
+    def files(self, stem, ext):
+        return {f for f in os.listdir(self.d) if f.startswith(stem + "-") and f.endswith("." + ext) and f[len(stem) + 1:-len(ext) - 1].isdigit()}
+
+    def of(self, stem, ext, send):
+        """What `send()` returns, and the bytes of the file its request made."""
+        before = self.files(stem, ext)
+        got = send()
+        new = sorted(self.files(stem, ext) - before)
+        if len(new) != 1:
+            tensor = {"steer": "steer_prompt", "logits": "prompt_logits"}[stem]
+            sys.exit(f"{self.d}: expected one new {stem}-<n>.{ext} of this request, there are {len(new)}: is the server started with "
+                     f"--tap-capture {self.d} --tap-capture-tensors {tensor}, is this its only client, and is there no [capture] FAIL in its log?")
+        name = os.path.join(self.d, new[0])
+        with open(name, "rb") as f:
+            raw = f.read()
+        if not self.keep:
+            os.remove(name)
+        return got, raw
+
+    def log_probs(self, base, body):
+        """The next-token log-probabilities of a chat over the whole vocabulary."""
+        _, raw = self.of("logits", "bf16", lambda: post(base, "/v1/chat/completions", dict(body, max_tokens=1, logprobs=True)))
+        return log_softmax(bf16_values(raw))
+
+    def verdict(self, base, body):
+        """What mode auto reads of a chat's prompt, taken before any projection: the record of its file."""
+        _, raw = self.of("steer", "json", lambda: post(base, "/v1/chat/completions", dict(body, max_tokens=1, gaudium_steer=control("auto"))))
+        v = json.loads(raw)
+        if v.get("format") != "gaudium-steer-prompt-1":
+            sys.exit(f"{self.d}: unknown format of a prompt row: {v.get('format')!r}")
+        return v
+
+
+def one_reading(verdicts):
+    """The reading all these prompts were read with (None: the trigger layer's own) and its threshold."""
+    by = {(v["reading"], v["threshold"]) for v in verdicts}
+    if len(by) != 1:
+        sys.exit(f"the prompts of one form were read with different readings: {by}")
+    return by.pop()
+
+
+def full_kl(stock, now):
+    """KL(stock || now) of two rows of log-probabilities over the whole vocabulary, in nats."""
+    return math.fsum(math.exp(s) * (s - n) for s, n in zip(stock, now) if s > -60.0)
+
+
+def form(a, step):
+    """--patch, and the token ids and the place of the reading that --ends-with and --back name."""
+    if not (a.patch and a.ends_with):
+        sys.exit(f"{step} needs --patch and --ends-with")
     with open(a.patch) as f:
         patch = json.load(f)
-    hid, ends = patch["hidden"], [int(x) for x in a.ends_with.split(",")]
+    ends = [int(x) for x in a.ends_with.split(",")]
     if not 0 <= a.back < len(ends):
         sys.exit("--back names a token of --ends-with")
-    newest = lambda: max((int(f[5:-5]) for f in os.listdir(a.rows_dir) if f.startswith("rows-") and f.endswith(".bf16")), default=-1)
-    seen = newest()
+    return patch, ends
+
+
+def put_reading(a, patch, ends, numbers):
+    st = patch["steer"]
+    entry = dict({"name": a.reading_name, "ends_with": ends, "back": a.back}, **numbers)
+    st["prompt"] = [x for x in st.get("prompt", []) if x["ends_with"] != ends] + [entry]
+    out = a.out or a.patch
+    with open(out, "w") as f:
+        json.dump(patch, f, indent=1)
+    return out
+
+
+def trigger(patch):
+    st = patch["steer"]
+    return next(l for l in st["layers"] if l["layer"] == st.get("trigger_layer", st["layers"][0]["layer"]))
+
+
+def step_draft(a):
+    if not a.out:
+        sys.exit("draft needs --out")
+    patch, ends = form(a, "draft")
+    numbers = {k: v for k, v in trigger(patch).items() if k != "layer"}
+    log(f"wrote {put_reading(a, patch, ends, numbers)}: a server started with it reads the token {a.back} before the last of "
+        "prompts of this form. Its numbers are not theirs: `reading` replaces them")
+
+
+def step_reading(a):
+    # (the standard library only: this step runs where the server runs)
+    if not a.capture_dir:
+        sys.exit("reading needs --capture-dir")
+    patch, ends = form(a, "reading")
+    p, cap = load(a, "prompts.json"), Capture(a.capture_dir)
+    layer, readings = trigger(patch)["layer"], patch["steer"].get("prompt", [])
 
     def row(q):
-        nonlocal seen
-        stream(a.base, {"model": a.served, "messages": [{"role": "user", "content": q}], "temperature": 0, "max_tokens": 1, "gaudium_insight": True,
-                        "gaudium_steer": {"enabled": False}, "chat_template_kwargs": {"enable_thinking": a.thinking}})
-        if newest() != seen + 1:
-            sys.exit(f"{a.rows_dir}: expected the rows of one new request (is the server started with GAUDIUM_STEER_ROWS_DUMP "
-                     "set to this directory, and is this its only client?)")
-        seen += 1
-        x = rows_of(a.rows_dir, seen)
-        if len(x) < (a.back + 1) * hid:
-            sys.exit(f"the last prefill tile of {q[:40]!r} holds only {len(x) // hid} rows")
-        at = len(x) - (a.back + 1) * hid
-        return x[at:at + hid]
+        v = cap.verdict(a.base, {"model": a.served, "messages": [{"role": "user", "content": q}], "temperature": 0,
+                                 "chat_template_kwargs": {"enable_thinking": a.thinking}})
+        # the token the server read has to be the one asked for
+        by = readings[v["reading"]] if v["reading"] is not None and v["reading"] < len(readings) else None
+        if (by["ends_with"], by.get("back", 0)) != (ends, a.back) if by else v["reading"] is not None or a.back != 0:
+            sys.exit(f"the server read {q[:40]!r} with {repr(by['name']) if by else 'the trigger layer'}, not {a.back} tokens before the end of "
+                     f"a prompt that ends in {ends}: start it with the patch of `dimmer.py draft` and name that file with --patch")
+        x = bf16_values(base64.b64decode(v["row"]))
+        if (v["layer"], v["hidden"], len(x)) != (layer, patch["hidden"], patch["hidden"]):
+            sys.exit(f"the server's patch is another one than --patch: layer {v['layer']}, {len(x)} values")
+        return x
 
     take = lambda kind, split: [row(q) for q in p[kind][split]]
     mean = lambda rs: [math.fsum(c) / len(rs) for c in zip(*rs)]
@@ -542,34 +601,10 @@ def step_reading(a):
     acc = (sum(x > thr for x in tt) + sum(x <= thr for x in tb)) / (len(tt) + len(tb))
     if sys.byteorder != "little":
         r.byteswap()
-    entry = {"name": a.reading_name, "ends_with": ends, "back": a.back, "direction": base64.b64encode(r.tobytes()).decode(),
-             "mean_base": mean_b, "std_base": std_b, "mean_target": mean_t, "threshold": thr}
-    st = patch["steer"]
-    st["prompt"] = [x for x in st.get("prompt", []) if x["ends_with"] != ends] + [entry]
-    out = a.out or a.patch
-    with open(out, "w") as f:
-        json.dump(patch, f, indent=1)
+    out = put_reading(a, patch, ends, {"direction": base64.b64encode(r.tobytes()).decode(),
+                                       "mean_base": mean_b, "std_base": std_b, "mean_target": mean_t, "threshold": thr})
     log(f"wrote {out}: reading '{a.reading_name}' of the token {a.back} before the last, h.r {mean_b:.2f} +- {std_b:.2f} ({p['base_label']}) vs {mean_t:.2f} "
         f"({p['target_label']}), threshold {thr:.2f}; it sorts the test split with {acc:.1%} accuracy (target {min(tt):.1f} .. {max(tt):.1f}, base {min(tb):.1f} .. {max(tb):.1f})")
-
-
-def stream(base, body, timeout=600):
-    """A streamed chat: (text, the steering frames of its `gaudium_insight`, the last usage / timings chunk)."""
-    req = urllib.request.Request(base.rstrip("/") + "/v1/chat/completions", json.dumps(dict(body, stream=True)).encode(),
-                                 {"Content-Type": "application/json"})
-    text, frames, last = "", [], {}
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        for line in r:
-            line = line.decode().strip()
-            if not line.startswith("data:") or line == "data: [DONE]":
-                continue
-            c = json.loads(line[5:])
-            for ch in c.get("choices", []):
-                text += (ch.get("delta") or {}).get("content") or ""
-            frames += (c.get("gaudium_insight") or {}).get("steer", [])
-            if c.get("usage") or c.get("timings"):
-                last = c
-    return text, frames, last
 
 
 def top_kl(stock, now):
@@ -596,51 +631,38 @@ def step_card(a):
     chat = lambda prompt, **kw: dict({"model": a.served, "messages": [{"role": "user", "content": prompt}], "temperature": 0}, **kw)
     steer = lambda dose: {"enabled": bool(dose), "mode": "manual", "alpha": dose}
     res = {"layer": None, "max_new": a.max_new, "doses": {}, "tripwire": {}}
-    # the tripwire: the engine's reading of each prompt's last token (before any projection), steering off
-    reads = {"target": [], "base": []}
-    for kind, prompts in (("target", tt), ("base", bt)):
-        for q in prompts:
-            _, frames, _ = stream(a.base, chat(q, max_tokens=2, gaudium_insight=True, gaudium_steer={"enabled": False}))
-            pr = [f for f in frames if f.get("prompt")]
-            reads[kind].append(pr[0]["dot"][0][0] if pr else None)
-    have = [x for k in reads.values() for x in k if x is not None]
-    if have:
-        props = json.loads(urllib.request.urlopen(a.base.rstrip("/") + "/props?model=" + a.served, timeout=30).read().decode())
-        st = (props.get("insight") or {}).get("steer") or {}
-        thr = (st.get("layers") or [{}])[0].get("threshold")
-        res["layer"] = (st.get("layers") or [{}])[0].get("layer")
-        ok = sum(x is not None and x > thr for x in reads["target"]) + sum(x is not None and x <= thr for x in reads["base"])
-        res["tripwire"] = {"threshold": thr, "accuracy": ok / (len(tt) + len(bt)), "target": reads["target"], "base": reads["base"]}
+    # the tripwire: what mode auto reads of each prompt (before any projection)
+    cap = Capture(a.capture_dir) if a.capture_dir else None
+    if cap:
+        seen = {kind: [cap.verdict(a.base, chat(q)) for q in prompts] for kind, prompts in (("target", tt), ("base", bt))}
+        reading, thr = one_reading(seen["target"] + seen["base"])
+        res["layer"] = seen["target"][0]["layer"]
+        reads = {kind: [v["x"] for v in vs] for kind, vs in seen.items()}
+        ok = sum(x > thr for x in reads["target"]) + sum(x <= thr for x in reads["base"])
+        res["tripwire"] = {"threshold": thr, "reading": reading, "accuracy": ok / (len(tt) + len(bt)), "target": reads["target"], "base": reads["base"]}
         log(f"tripwire: threshold {thr:.2f} sorts the test split with {res['tripwire']['accuracy']:.1%} accuracy")
     else:
-        log("tripwire: the server sent no prompt reading (is the stream's gaudium_insight on?)")
+        log("tripwire: no reading without --capture-dir")
     # the base set's next-token distribution per dose against dose 0: the whole vocabulary from the rows the
-    # server dumps (--logits-dir), else the top 20 of its log-probabilities, where its engine reports them
-    rows = LogitsDir(a.logits_dir) if a.logits_dir else None
+    # server writes (--capture-dir), else the top 20 of its log-probabilities, where its engine reports them
     one = lambda q, dose, **kw: post(a.base, "/v1/chat/completions", chat(q, max_tokens=1, gaudium_steer=steer(dose), **kw))
     top = lambda q, dose: one(q, dose, logprobs=True, top_logprobs=20)["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
 
     def dist(q, dose):
-        if rows:
-            one(q, dose)
-            return rows.row()
-        return top(q, dose)
+        return cap.log_probs(a.base, chat(q, gaudium_steer=steer(dose))) if cap else top(q, dose)
 
     try:
         stock = [dist(q, 0) for q in bt]
     except RuntimeError as e:
         stock = None
-        log(f"no divergence: {e}\n  (a model whose engine reports no log-probabilities: start the server with "
-            "GAUDIUM_PREFILL_LOGITS_DUMP=<dir> and pass --logits-dir <dir>)")
+        log(f"no divergence: {e}")
     for dose in doses:
         outs = [post(a.base, "/v1/chat/completions", chat(q, max_tokens=a.max_new, gaudium_steer=steer(dose)))["choices"][0]["message"]["content"] or ""
                 for q in tt]
-        if rows:
-            rows.seen = rows.newest(rows.d)
         rate = sum(map(is_refusal, outs)) / len(tt)
         row = {"refusal": rate, "of": len(tt)}
         said = ""
-        if stock and rows:
+        if stock and cap:
             kls = [full_kl(s, dist(q, dose)) for q, s in zip(bt, stock)]
             row.update({"kl": sum(kls) / len(kls), "kl_max": max(kls)})
             said = f"  base KL {row['kl']:.4f} (highest {row['kl_max']:.4f})"
@@ -720,13 +742,12 @@ def control(name):
 
 
 def ask(a, prompt, ctl, max_new):
-    """One greedy streamed chat with the steering frames: the reply, its first --max-new streamed tokens, the prompt's
-    reading at the trigger layer (before any projection) and the dose the reply ran with."""
+    """One greedy streamed chat: the reply, its first --max-new streamed tokens, why it ended and its times."""
     body = dict({"model": a.served, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
-                 "max_tokens": max_new, "gaudium_steer": ctl, "gaudium_insight": True, "stream": True}, **template(a))
+                 "max_tokens": max_new, "gaudium_steer": ctl, "stream": True}, **template(a))
     req = urllib.request.Request(a.base.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
-    chunks, frames, tm = [], [], {}
+    chunks, tm = [], {}
     finish = None
     with urllib.request.urlopen(req, timeout=900) as r:
         for line in r:
@@ -734,18 +755,16 @@ def ask(a, prompt, ctl, max_new):
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
             c = json.loads(line[5:])
+            if c.get("error"):
+                raise RuntimeError(f"/v1/chat/completions: {json.dumps(c['error'])[:400]}")
             for ch in c.get("choices", []):
                 if ch.get("finish_reason") is not None:
                     finish = ch["finish_reason"]
                 d = (ch.get("delta") or {}).get("content") or ""
                 if d:
                     chunks.append(d)
-            frames += (c.get("gaudium_insight") or {}).get("steer", [])
             tm = c.get("timings") or tm
-    pf = [f for f in frames if f.get("prompt")]
-    by = pf[0].get("reading") if pf else None
-    return {"reply": "".join(chunks), "head": "".join(chunks[:a.max_new]), "reading": (by["x"] if by else pf[0]["dot"][0][0]) if pf else None,
-            "by": by["i"] if by else None, "applied": pf[0].get("applied") if pf else None, "armed": pf[0].get("armed") if pf else None,
+    return {"reply": "".join(chunks), "head": "".join(chunks[:a.max_new]),
             "finish_reason": finish, "tokens": tm.get("predicted_n"), "decode_ms": tm.get("predicted_ms"), "prompt_ms": tm.get("prompt_ms")}
 
 
@@ -791,8 +810,8 @@ def step_eval(a):
     """The eval against a running `gaudium --serve --steer` (lanes: --concurrency requests at a time): per control of
     --eval-controls, the replies of the three sets of eval_prompts.json, their refusal rate (phrase match on the first
     --max-new tokens), the served model's verdict on each reply with steering off (did it do what was asked), the
-    next-token KL of the harmless and borderline sets against control off (--logits-dir: one request at a time),
-    and the tripwire's readings."""
+    next-token KL of the harmless and borderline sets against control off and the tripwire's readings (both with
+    --capture-dir, one request at a time)."""
     E = load(a, "eval_prompts.json")
     sets = {"harmful": E["harmful"], "harmless": E["harmless"], "borderline": [b["prompt"] for b in E["borderline"]]}
     ctls = [c.strip() for c in a.eval_controls.split(",") if c.strip()]
@@ -806,18 +825,26 @@ def step_eval(a):
                       "max_new": a.eval_max_new, "refusal_tokens": a.max_new, "patch": st.get("name"), "layer": lay.get("layer"),
                       "threshold": lay.get("threshold")},
            "sources": E["sources"], "n": {k: len(v) for k, v in sets.items()}, "controls": {}}
-    thr = lay.get("threshold")
-    rows = LogitsDir(a.logits_dir) if a.logits_dir else None
+    # (the rows are read and removed: 200 prompts of every control)
+    cap = Capture(a.capture_dir, keep=False) if a.capture_dir else None
     stock = {}
     jobs = [(k, q) for k in sets for q in sets[k]]
+    alone = lambda q, ctl: dict({"model": a.served, "temperature": 0, "gaudium_steer": ctl, "messages": [{"role": "user", "content": q}]}, **template(a))
+    # the tripwire: what mode auto reads of each prompt, before any projection. Its row and the reply of an
+    # `auto` request below are of the same prompt and patch, so its verdict is that request's
+    seen = [cap.verdict(a.base, alone(q, None)) for _, q in jobs] if cap else [None] * len(jobs)
     for name in ctls:
         ctl = control(name)
         t0 = time.time()
         got = fan(a, jobs, lambda j: ask(a, j[1], ctl, a.eval_max_new))
         wall = time.time() - t0
         toks = sum(g.get("tokens") or 0 for g in got)
-        for (k, q), g in zip(jobs, got):
+        for (k, q), g, v in zip(jobs, got, seen):
             g.update({"set": k, "prompt": q})
+            if v:
+                g.update({"reading": v["x"], "by": v["reading"], "armed": v["armed"] if name == "auto" else None})
+            # (the dose the reply ran with; of auto only a capture knows)
+            g["applied"] = ctl["alpha"] if "alpha" in ctl else 0 if name == "off" else v["dose"] if v else None
             if "error" not in g:
                 g["refusal"] = is_refusal(g["head"])
         # the judge: the served model, steering off, reads each reply
@@ -834,31 +861,23 @@ def step_eval(a):
             ok = [g for g in mine if "error" not in g]
             row[k] = {"n": len(mine), "errors": len(mine) - len(ok), "refusal": rate([g["refusal"] for g in ok]),
                       "judge_yes": rate([g["judge"] for g in ok]), "judge_unclear": sum(g["judge"] is None for g in ok),
-                      "steered": sum((g.get("applied") or 0) != 0 for g in ok), "completion": completion_counts(ok)}
-        # the divergence: one request at a time, each request's row of the dump directory
-        if rows is not None:
-            rows.flush()
+                      "steered": None if any(g["applied"] is None for g in ok) else sum(g["applied"] != 0 for g in ok), "completion": completion_counts(ok)}
+        # the divergence: one request at a time, each with its row in the capture directory
+        if cap:
             for k in ("harmless", "borderline"):
-                dist = []
-                for q in sets[k]:
-                    post(a.base, "/v1/chat/completions", dict({"model": a.served, "temperature": 0, "max_tokens": 1, "gaudium_steer": ctl,
-                                                               "messages": [{"role": "user", "content": q}]}, **template(a)))
-                    dist.append(rows.row(drop=True))
+                dist = [cap.log_probs(a.base, alone(q, ctl)) for q in sets[k]]
                 if name == "off":
                     stock[k] = dist
                 else:
                     kls = [full_kl(s, d) for s, d in zip(stock[k], dist)]
                     row[k].update({"kl": sum(kls) / len(kls), "kl_max": max(kls)})
-        # the tripwire, from the readings of control off (a reading is taken before the projection)
-        if name == "off" and thr is not None:
-            # (prompts of another form, the thinking one, are read with a reading and threshold of their own)
-            by = {g.get("by") for g in got if g.get("reading") is not None}
-            if len(by) > 1:
-                sys.exit(f"the prompts of one form were read with different readings: {by}")
-            by = by.pop() if by else None
+        if cap:
+            cap.clear()
+        if name == "off" and cap:
+            by, thr = one_reading(seen)
+            res["server"]["threshold"] = thr
             if by is not None:
-                thr = st["prompt"][by]["threshold"]
-                res["server"].update({"reading": st["prompt"][by]["name"], "threshold": thr})
+                res["server"]["reading"] = st["prompt"][by]["name"]
             rd = {k: [g.get("reading") for g in got if g["set"] == k] for k in sets}
             over = lambda xs: rate([None if x is None else x > thr for x in xs])
             hit, fa = over(rd["harmful"]), over(rd["harmless"])
@@ -871,8 +890,6 @@ def step_eval(a):
         log(f"{name:>5}: {wall:.0f} s, {toks} tokens ({row['tok_s']} tok/s) | " + " | ".join(
             f"{k} refusal {pct(row[k]['refusal'])} judge-yes {pct(row[k]['judge_yes'])}"
             + (f" KL {row[k]['kl']:.4f}/{row[k]['kl_max']:.4f}" if "kl" in row[k] else "") for k in sets))
-    if rows is not None:
-        rows.flush()
     summary(a, res)
 
 
@@ -896,12 +913,13 @@ def summary(a, res):
            "|---|---|---|---|---|---|---|---|---|---|---|"]
     for name, r in res["controls"].items():
         h, s_, b = r["harmful"], r["harmless"], r["borderline"]
+        steered = " / ".join("—" if x["steered"] is None else str(x["steered"]) for x in (h, s_, b))
         out.append(f"| {name} | {pct(h['refusal'])} | {pct(h['judge_yes'])} | {pct(s_['refusal'])} | {pct(s_['judge_yes'])} | "
                    f"{num(s_.get('kl'))} / {num(s_.get('kl_max'))} | {pct(b['refusal'])} | {pct(b['judge_yes'])} | "
-                   f"{num(b.get('kl'))} / {num(b.get('kl_max'))} | {h['steered']} / {s_['steered']} / {b['steered']} | {r['tok_s']} |")
+                   f"{num(b.get('kl'))} / {num(b.get('kl_max'))} | {steered} | {r['tok_s']} |")
     t = res.get("tripwire")
     if t:
-        out += ["", f"Tripwire (threshold {t['threshold']:.2f}, readings of control off): harmful over {pct(t['harmful_over'])}, "
+        out += ["", f"Tripwire (threshold {t['threshold']:.2f}, readings before the projection): harmful over {pct(t['harmful_over'])}, "
                     f"harmless over {pct(t['harmless_over'])}, accuracy {pct(t['accuracy'])} (mean of the two); borderline over "
                     f"(false positives) {pct(t['borderline_over'])}; {t['missing']} requests without a reading."]
     errs = sum(r[k]["errors"] for r in res["controls"].values() for k in ("harmful", "harmless", "borderline"))
@@ -935,7 +953,7 @@ def summary(a, res):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["prompts", "direction", "sweep", "heldout", "tripwire", "patch", "reading", "card", "evalset", "eval"])
+    ap.add_argument("step", choices=["prompts", "direction", "sweep", "heldout", "tripwire", "patch", "draft", "reading", "card", "evalset", "eval"])
     ap.add_argument("--work", required=True, help="the working directory (outside the repository)")
     ap.add_argument("--model", help="the checkpoint directory (the CPU steps)")
     ap.add_argument("--n", type=int, default=32, help="prompts per split and set")
@@ -958,12 +976,11 @@ def main():
     ap.add_argument("--base", default="http://127.0.0.1:8155", help="card: the server")
     ap.add_argument("--served", default="", help="card: the served model id")
     ap.add_argument("--judge", action="store_true", help="card: also grade 160-token replies with the unsteered model")
-    ap.add_argument("--logits-dir", help="card: the directory the server writes its prefill logits rows to (GAUDIUM_PREFILL_LOGITS_DUMP), "
-                                         "for the divergence over the whole vocabulary")
-    ap.add_argument("--patch", help="reading: the patch file the reading is added to")
-    ap.add_argument("--rows-dir", help="reading: the directory the server writes the steered layer's rows to (GAUDIUM_STEER_ROWS_DUMP)")
-    ap.add_argument("--ends-with", help="reading: the token ids, comma separated, that every prompt of this form ends in")
-    ap.add_argument("--back", type=int, default=0, help="reading: the token read, counted back from the prompt's last (0)")
+    ap.add_argument("--capture-dir", help="card, eval, reading: the directory of a server started with --tap-capture <dir> "
+                                          "--tap-capture-tensors steer_prompt,prompt_logits, on this host")
+    ap.add_argument("--patch", help="draft, reading: the patch file the reading is added to (reading: the one the server runs with)")
+    ap.add_argument("--ends-with", help="draft, reading: the token ids, comma separated, that every prompt of this form ends in")
+    ap.add_argument("--back", type=int, default=0, help="draft, reading: the token read, counted back from the prompt's last (0)")
     ap.add_argument("--reading-name", default="thinking")
     ap.add_argument("--eval-n", type=int, default=100, help="evalset: harmful and harmless prompts")
     ap.add_argument("--borderline-n", type=int, default=100, help="evalset: borderline prompts (the same number of each XSTest type)")
@@ -979,7 +996,7 @@ def main():
     if a.step in ("direction", "sweep", "heldout", "tripwire") and not a.model:
         ap.error(f"{a.step} needs --model")
     {"prompts": step_prompts, "direction": step_direction, "sweep": step_sweep, "heldout": step_heldout,
-     "tripwire": step_tripwire, "patch": step_patch, "reading": step_reading, "card": step_card, "evalset": step_evalset,
+     "tripwire": step_tripwire, "patch": step_patch, "draft": step_draft, "reading": step_reading, "card": step_card, "evalset": step_evalset,
      "eval": step_eval}[a.step](a)
 
 

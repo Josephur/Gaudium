@@ -102,8 +102,7 @@ impl DirectStageBackend {
         let h6 = Coefficients::verify(H6_VERSION, h6_bytes)
             .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;
         let vision_hbm = StageVision::hbm_reserve(&spec, vision_max_patches)?;
-        let async_borders = std::env::var_os(ASYNC_BORDERS_ENV);
-        let border_buffers = border_buffers_wanted(async_borders.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
+        let border_buffers = border_buffers_from_env()?;
         let border_banks_layout = BorderBanksLayout::plan(&arena, border_buffers)?;
         let border_banks_hbm = border_banks_layout.map_or(0, |l| l.total_bytes);
 
@@ -261,13 +260,12 @@ impl DirectStageBackend {
         let mut reader_lease = None;
         let wide_commands = prefill_room::session_wide(tiles.wide_commands(), use_compact_reports, images.is_some())
             .map_err(|why| format!("stage {}: {why}", arena.rank))?;
-        let (mut session, has_compact_mme) = if use_compact_reports {
+        let (mut session, has_compact_mme, session_config) = if use_compact_reports {
             let cfg = direct_owner::routed_config(
                 arena
                     .total_hbm_bytes
                     .saturating_add(vision_hbm)
                     .saturating_add(border_banks_hbm)
-                    .saturating_add(routes::SETUP)
                     .checked_add(bytes).ok_or("reader HBM overflow")?,
                 wide_commands,
             )?;
@@ -300,7 +298,7 @@ impl DirectStageBackend {
             if std::thread::available_parallelism().map_or(0, |n| n.get()) >= 3 {
                 let _ = s.set_completion_spin_limit(Duration::from_millis(10));
             }
-            (s, true)
+            (s, true, cfg)
         } else {
             let cfg = direct_owner::stock_config(
                 arena
@@ -310,8 +308,21 @@ impl DirectStageBackend {
             )?;
             let s = DagSession::open_stock_sram(cfg)
                 .map_err(|e| format!("stage {} open_stock_sram: {e}", arena.rank))?;
-            (s, false)
+            (s, false, cfg)
         };
+
+        let profile = crate::engine::shared::session_size::profile(has_compact_mme, wide_commands > 0);
+        let report = super::stage_hbm_report(&arena, vision_hbm, border_banks_hbm, bytes)
+            .and_then(|report| crate::engine::shared::session_size::report_open(
+                report, session_config, profile, session.hbm_capacity(), session.shared_bytes(),
+            ));
+        match report {
+            Ok(report) => {
+                report.publish_live(&live);
+                eprintln!("[gaudium] stage {} SDK HBM allocation: {} bytes", arena.rank, report.total_bytes());
+            }
+            Err(why) => eprintln!("[gaudium] stage {} HBM allocation report unavailable: {why}", arena.rank),
+        }
 
         let init_res = (|| -> Result<(ResidentBuffer, Option<ResidentBuffer>, ResidentBuffer, KernelBank, Option<Routes>, StageUploadReport, Option<StageVision>), String> {
             session

@@ -41,6 +41,7 @@ pub(super) fn validate_complete_generate_flags(args: &[String]) -> Result<Vec<St
 
 pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     run_generate_with(args, turn, |load, cfg, ready, prompts, max_new| {
+        load.check_prompt_count(prompts.len())?;
         let prepared = load.prepare(cfg)?;
         ready(prepared.config())?;
         prepared.open_or_check(prompts, max_new)
@@ -805,6 +806,10 @@ pub(super) fn run_generate_with(
         if !extra_prompt_ids_raw.is_empty() || !extra_prompt_texts.is_empty() {
             return Err("--g4-direct-check runs one prompt".into());
         }
+        gaudium::engine::option_support::check_direct_nic(
+            DirectEngine::Gemma4Check,
+            stock_nic.is_some() || q3_nic.is_some() || direct_nic.is_some(),
+        )?;
         if !force_files.is_empty()
             || score_rows_path.is_some()
             || dump_logprobs.is_some()
@@ -1647,19 +1652,14 @@ pub(super) fn run_generate_with(
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
     }
-    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
-        if params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
-            return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
-        }
-    }
 
     if let Some(cards) = nc_cards {
         cfg.cards = Some(cards);
     }
     cfg.nemochonk_transport = nc_transport;
-    // Check the destination before requesting the device. Publication after
-    // generation is exclusive even if another writer arrives first.
-    if let Some(p) = &score_rows_path {
+    // Check and stage the destination before requesting the device (including hard-link support).
+    // Publication after generation is exclusive even if another writer arrives first.
+    let score_rows = if let Some(p) = &score_rows_path {
         let parent = p.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let metadata = std::fs::metadata(parent)
             .map_err(|e| format!("--score-rows {}: parent {}: {e}", p.display(), parent.display()))?;
@@ -1671,7 +1671,13 @@ pub(super) fn run_generate_with(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("--score-rows {}: {e}", p.display())),
         }
-    }
+        Some(
+            gaudium::logprobs::StagedRows::beside(p)
+                .map_err(|e| format!("--score-rows {}: {e}", p.display()))?,
+        )
+    } else {
+        None
+    };
     let nic = match selection.target.engine {
         DirectEngine::Qwen3 | DirectEngine::Qwen3Embed => &q3_nic,
         DirectEngine::Qwen4 => &direct_nic,
@@ -1720,19 +1726,12 @@ pub(super) fn run_generate_with(
         DirectOpened::Checked => return Ok(()),
         DirectOpened::Engine(engine) => engine,
     };
-    let score_rows = run_loaded_generation(engine, |engine| {
+    run_loaded_generation(engine, |engine| {
         if let Some(v) = vision_in {
             engine.set_request_images(v.images.clone())?;
         }
         engine.set_request_audio(audio_clips.clone())?;
 
-        let score_rows = score_rows_path
-            .as_deref()
-            .map(|p| {
-                gaudium::logprobs::StagedRows::beside(p)
-                    .map_err(|e| format!("--score-rows {}: {e}", p.display()))
-            })
-            .transpose()?;
         let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
         let mut replies: Vec<Vec<i32>> = Vec::new();
         // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only
@@ -1857,6 +1856,7 @@ pub(super) fn run_generate_with(
             // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
             let (mut tapped, mut insight_tap, nll_tap) = tapped_params(
                 params, score_rows.as_ref().map(|staged| &staged.rows), dump_logprobs.unwrap_or(0),
+                nemo,
             );
             // Direct manual steering runs on TPC without a NIC readout tap unless radar/probes/NIC were requested.
             let o = gaudium::nic::options::get();
@@ -2144,7 +2144,7 @@ pub(super) fn run_generate_with(
             runtime.finish_cli(engine)?;
             eprintln!("[DFusion] {}", runtime.status());
         }
-        Ok(score_rows)
+        Ok(())
     })?;
     // TODO(rusty-bends-overhaul): publish complete reference rows only after a clean Direct close.
     if let (Some(staged), Some(path)) = (score_rows, score_rows_path) {

@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -503,8 +503,8 @@ fn role_waiting_owner(dir: &Path, kind: &str) {
             assert_eq!(borrowed[0], 7);
         }
         "serve" => {
-            let (commands, queue) = std::sync::mpsc::sync_channel(1);
-            commands.send(1u32).unwrap();
+            let (commands, queue) = threads::sync_channel(1);
+            commands.try_send(1u32).unwrap();
             let parked = threads::spawn(move || -> u32 {
                 let _queue = queue;
                 panic!("mock helper panicked while serving")
@@ -537,6 +537,259 @@ fn role_waiting_owner(dir: &Path, kind: &str) {
             assert_eq!(result, Err("the helper's drop panicked".into()));
         }
         other => panic!("unknown helper panic case: {other}"),
+    }
+    card.drain_unmap_close(Duration::ZERO);
+}
+
+/// The kernel says this thread of ours sleeps, or is no more.
+fn rests(tid: i32) -> bool {
+    fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+        .map_or(true, |stat| stat.rsplit(") ").next().unwrap().starts_with('S'))
+}
+
+fn spin_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(5), "waited for {what} in vain");
+        std::thread::yield_now();
+    }
+}
+
+/// Another thread of this process panics, and is parked behind it.
+fn park_a_stranger() {
+    static TID: AtomicI32 = AtomicI32::new(0);
+    std::thread::spawn(|| {
+        // SAFETY: `gettid` takes no arguments.
+        TID.store(unsafe { gettid() }, SeqCst);
+        panic!("mock stranger panicked");
+    });
+    spin_until("the stranger's park", || panic_guard::is_parked(TID.load(SeqCst)));
+}
+
+/// Child role: a thread that is late, or never begins, behind a panic.
+fn role_startup(dir: &Path, kind: &str) {
+    static LATE: AtomicBool = AtomicBool::new(false);
+    static GO: AtomicBool = AtomicBool::new(false);
+    fn late() {
+        LATE.store(true, SeqCst);
+        spin_until("the word to begin", || GO.load(SeqCst));
+    }
+
+    signals::install();
+    panic_guard::install().unwrap();
+    panic_guard::only_the_guard_may_stop();
+    let mut card = MockCard::open(dir);
+    card.submit();
+    match kind {
+        // It faults before it stores its tid, so its park reaches no tracker. Whoever only asks the handle
+        // hears of the end, a full queue is given up, and the wait still names the park.
+        "fault-is-finished" | "fault-full-queue" => {
+            let (commands, queue) = threads::sync_channel(1);
+            commands.try_send(1u32).unwrap();
+            panic_guard::inject_pre_tid_fault_for_test();
+            let worker = threads::spawn(move || queue.iter().sum::<u32>());
+            if kind == "fault-is-finished" {
+                spin_until("the end of a thread that never began", || worker.is_finished());
+            } else {
+                assert!(threads::send_to(&worker, &commands, 2).is_err());
+            }
+            assert!(worker.is_finished(), "an end stays an end");
+            assert_eq!(threads::wait(worker), Err(threads::Parked));
+        }
+        // The kernel is late with a healthy one while another thread panics: its work still runs.
+        "late-runs" => {
+            panic_guard::set_startup_grace_for_test(Duration::from_secs(60));
+            panic_guard::set_before_tid_hook_for_test(late);
+            let mut lent = [0u32; 4];
+            let result = threads::scope(|scope| {
+                let worker = scope.spawn(|| lent.fill(7));
+                spin_until("a late thread", || LATE.load(SeqCst));
+                park_a_stranger();
+                for _ in 0..1000 {
+                    assert!(!worker.is_finished(), "a late thread counts as ended");
+                }
+                // (it begins only while its owner already waits for it)
+                // SAFETY: `gettid` takes no arguments.
+                let owner = unsafe { gettid() };
+                std::thread::spawn(move || {
+                    spin_until("the owner's wait", || rests(owner));
+                    GO.store(true, SeqCst);
+                });
+                threads::wait(worker)
+            });
+            assert_eq!(result, Ok(Ok(())));
+            assert_eq!(lent, [7; 4]);
+        }
+        // Behind the grace it is given up for good: it may not touch what it was lent when it comes after all.
+        "late-is-given-up" => {
+            static RAN: AtomicBool = AtomicBool::new(false);
+            panic_guard::set_startup_grace_for_test(Duration::from_millis(20));
+            panic_guard::set_before_tid_hook_for_test(late);
+            let worker = threads::spawn(|| RAN.store(true, SeqCst));
+            spin_until("a late thread", || LATE.load(SeqCst));
+            assert!(!worker.is_finished(), "nobody is given up without a panic");
+            park_a_stranger();
+            let start = Instant::now();
+            assert_eq!(threads::wait(worker), Err(threads::Parked));
+            assert!(start.elapsed() >= Duration::from_millis(20), "given up before its grace");
+            GO.store(true, SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!RAN.load(SeqCst), "it ran behind its owner's wait");
+        }
+        // Two threads wait for one tracker. The first has loaded the pointer to an entry when the second wants
+        // to free that entry and use it again: the first may not take the new, late thread for a lost one.
+        "stale-look" => {
+            static LOADED: AtomicBool = AtomicBool::new(false);
+            static USED_AGAIN: AtomicBool = AtomicBool::new(false);
+            static OLD: AtomicI32 = AtomicI32::new(0);
+            fn loaded() {
+                LOADED.store(true, SeqCst);
+                let start = Instant::now();
+                while !USED_AGAIN.load(SeqCst) && start.elapsed() < Duration::from_millis(100) {
+                    std::thread::yield_now();
+                }
+            }
+            park_a_stranger();
+            let tracker = panic_guard::ParkTracker::new();
+            let ran = Arc::new(AtomicBool::new(false));
+            let (other, ran_c) = (Arc::clone(&tracker), Arc::clone(&ran));
+            let second = threads::spawn(move || {
+                spin_until("the first waiter", || LOADED.load(SeqCst));
+                other.wait_all();
+                panic_guard::set_before_tid_hook_for_test(late);
+                // SAFETY: this work borrows nothing.
+                unsafe { other.spawn(move || ran_c.store(true, SeqCst)) }.unwrap();
+                spin_until("a late thread", || LATE.load(SeqCst));
+                USED_AGAIN.store(true, SeqCst);
+            });
+            // SAFETY: this work borrows nothing.
+            let slot = unsafe { tracker.spawn(|| OLD.store(gettid(), SeqCst)) }.unwrap();
+            spin_until("the old thread's end", || {
+                let old = OLD.load(SeqCst);
+                old != 0 && !Path::new(&format!("/proc/self/task/{old}")).exists()
+            });
+            panic_guard::set_startup_grace_for_test(Duration::ZERO);
+            panic_guard::set_hook_at_for_test(3, loaded);
+            assert!(!tracker.wait_slots(&[slot]), "the old thread ended well");
+            spin_until("the entry's new use", || USED_AGAIN.load(SeqCst));
+            GO.store(true, SeqCst);
+            spin_until("the new thread's work", || ran.load(SeqCst));
+            assert_eq!(threads::wait(second), Ok(()));
+        }
+        other => panic!("unknown startup case: {other}"),
+    }
+    card.drain_unmap_close(Duration::ZERO);
+}
+
+/// Child role: `threads::send_to` before a full queue. What ends its wait comes once it has seen the queue full
+/// (`-looked`), once it has also seen its worker run (`-between`), or while it sleeps (`-asleep`). Beside a
+/// running worker its sleep has no time limit, so a lost wake-up hangs and the case fails.
+fn role_sender(dir: &Path, kind: &str) {
+    static OWNER: AtomicI32 = AtomicI32::new(0);
+    static WORKER: AtomicI32 = AtomicI32::new(0);
+    static LOOKED: AtomicBool = AtomicBool::new(false);
+    static HAPPENED: AtomicBool = AtomicBool::new(false);
+    static KEPT: Mutex<Option<threads::Receiver<u32>>> = Mutex::new(None);
+    fn between() {
+        LOOKED.store(true, SeqCst);
+        spin_until("the change", || HAPPENED.load(SeqCst));
+        // (what happened is a park, an end or a sleep: nothing of it is still under way)
+        let worker = WORKER.load(SeqCst);
+        spin_until("the worker's rest", || rests(worker));
+    }
+    fn asleep() {
+        LOOKED.store(true, SeqCst);
+    }
+
+    signals::install();
+    panic_guard::install().unwrap();
+    panic_guard::only_the_guard_may_stop();
+    let mut card = MockCard::open(dir);
+    card.submit();
+    // SAFETY: `gettid` takes no arguments.
+    OWNER.store(unsafe { gettid() }, SeqCst);
+    let (what, when) = kind.split_once('-').unwrap();
+    let asleep_first = when == "asleep";
+    match when {
+        "looked" => panic_guard::set_hook_at_for_test(1, between),
+        "between" => panic_guard::set_hook_at_for_test(2, between),
+        _ => panic_guard::set_hook_at_for_test(2, asleep),
+    }
+
+    let (commands, queue) = threads::sync_channel(1);
+    commands.try_send(1u32).unwrap();
+    // The worker reads nothing before the owner's hook ran, then does its part.
+    let begin = move || {
+        // SAFETY: `gettid` takes no arguments.
+        WORKER.store(unsafe { gettid() }, SeqCst);
+        spin_until("the owner's look", || LOOKED.load(SeqCst));
+        if asleep_first {
+            spin_until("the owner's sleep", || rests(OWNER.load(SeqCst)));
+        }
+    };
+    let what_c = what.to_owned();
+    let worker = threads::spawn(move || {
+        begin();
+        match what_c.as_str() {
+            "parks" => {
+                HAPPENED.store(true, SeqCst);
+                panic!("mock worker panicked before a full queue");
+            }
+            "ends" => {
+                drop(queue);
+                HAPPENED.store(true, SeqCst);
+                return 0;
+            }
+            // Its thread ends, but somebody else keeps the queue: only the end can tell the owner.
+            "returns" => {
+                *KEPT.lock().unwrap() = Some(queue);
+                HAPPENED.store(true, SeqCst);
+                return 0;
+            }
+            // The queue goes, but its thread works on until the owner has heard of it.
+            "leaves" => {
+                drop(queue);
+                HAPPENED.store(true, SeqCst);
+                std::thread::park_timeout(Duration::from_secs(10));
+                return 0;
+            }
+            // A stop, or a panic elsewhere, does not lose a message: this worker still reads.
+            "stop" => {
+                // SAFETY: sends SIGTERM, which `signals::install` handles, to this process.
+                assert_eq!(unsafe { kill(getpid(), 15) }, 0);
+                spin_until("the stop", signals::term_requested);
+            }
+            "stranger" => park_a_stranger(),
+            "room" => {}
+            other => panic!("unknown sender case: {other}"),
+        }
+        let first = queue.recv().unwrap();
+        HAPPENED.store(true, SeqCst);
+        if !asleep_first {
+            std::thread::park_timeout(Duration::from_millis(100));
+        }
+        first + queue.iter().sum::<u32>()
+    });
+    // (beside one that still starts, the owner looks again by itself)
+    spin_until("the worker's start", || WORKER.load(SeqCst) != 0);
+    let sent = threads::send_to(&worker, &commands, 2);
+    assert!(LOOKED.load(SeqCst), "the owner never came to sleep");
+    match what {
+        "parks" => {
+            assert_eq!(sent, Err(std::sync::mpsc::SendError(2)));
+            assert_eq!(threads::wait(worker), Err(threads::Parked));
+        }
+        "ends" | "returns" | "leaves" => {
+            assert_eq!(sent, Err(std::sync::mpsc::SendError(2)));
+            assert!(what != "leaves" || !worker.is_finished(), "only the worker's end woke its owner");
+            worker.thread().unpark();
+            assert_eq!(threads::wait(worker), Ok(0));
+        }
+        _ => {
+            assert_eq!(sent, Ok(()));
+            drop(commands);
+            assert_eq!(threads::wait(worker), Ok(3));
+        }
     }
     card.drain_unmap_close(Duration::ZERO);
 }
@@ -1756,6 +2009,30 @@ fn test_parked_waits_let_card_owners_drain() {
     }
 }
 
+fn test_threads_that_begin_late_or_never() {
+    for kind in ["fault-is-finished", "fault-full-queue", "late-runs", "late-is-given-up", "stale-look"] {
+        let dir = CaseDir::new(kind);
+        let (code, err, took) = run_case("startup", kind, dir.path());
+        assert_eq!(code, Some(EXIT_CODE), "{kind}: code={code:?} took={took:?}\n{err}");
+        assert!(err.contains("went well"), "{kind}: missing orderly verdict in:\n{err}");
+        assert_clean_card_trace(kind, dir.path());
+        println!("  ok startup {kind} (code {EXIT_CODE}, {took:?})");
+    }
+}
+
+fn test_a_full_queue_loses_no_wake() {
+    for (what, expect) in [("room", 0), ("stop", 0), ("stranger", EXIT_CODE), ("ends", 0), ("returns", 0), ("leaves", 0), ("parks", EXIT_CODE)] {
+        for when in ["looked", "between", "asleep"] {
+            let kind = format!("{what}-{when}");
+            let dir = CaseDir::new(&kind);
+            let (code, err, took) = run_case("sender", &kind, dir.path());
+            assert_eq!(code, Some(expect), "{kind}: code={code:?} took={took:?}\n{err}");
+            assert_clean_card_trace(&kind, dir.path());
+            println!("  ok full queue {kind} (code {expect}, {took:?})");
+        }
+    }
+}
+
 fn test_packing_thread_panics() {
     for (kind, expect_msg) in [
         ("pack-worker", "mock packing worker panic"),
@@ -1896,6 +2173,8 @@ fn main() {
             "unconfirmed-hold" => role_unconfirmed_hold(&dir),
             "packing-owner" => role_packing_owner(&dir, &kind),
             "waiting-owner" => role_waiting_owner(&dir, &kind),
+            "startup" => role_startup(&dir, &kind),
+            "sender" => role_sender(&dir, &kind),
             "external-signal" => role_external_signal(&dir, &kind),
             "resilience" => role_resilience(&dir, &kind),
             other => panic!("unknown role: {other}"),
@@ -1912,6 +2191,8 @@ fn main() {
     test_unconfirmed_drain_holds_process();
     test_packing_thread_panics();
     test_parked_waits_let_card_owners_drain();
+    test_threads_that_begin_late_or_never();
+    test_a_full_queue_loses_no_wake();
     test_second_panic_in_handler();
     test_guard_resilience_and_scale();
     test_external_signals();

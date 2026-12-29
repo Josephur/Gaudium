@@ -728,12 +728,10 @@ completed prompts. Use `--slack` to change the allowed fraction.
 Use the separate `combined.json` override and one complete, matching V5
 image set. Run the SDK preflight and the live audit for Compact, or the
 SRAM preflight and live SRAM probe for SRAM B. Release the card between
-live commands. Start a fresh process with `GAUDIUM_Q4_CAPTURE_W12` and
-`GAUDIUM_Q4_CAPTURE_HOT` unset.
+live commands and start a fresh process for each.
 
-1. Use a trusted layer-zero BF16 expert capture from a compatible
-   legacy Wave build. The current Direct CLI has no producer for the
-   `GAUDIUM_Q4_CAPTURE_W12` format.
+1. Use a trusted, existing layer-zero BF16 expert capture. No build
+   records this format any more (issue #1074).
 2. In a fresh V5 Compact process, run
    `gaudium --q4-v5-experts hbm "$EXPERTS" "$KERNELS"`.
 3. To check SRAM B, use its own four-image profile and run

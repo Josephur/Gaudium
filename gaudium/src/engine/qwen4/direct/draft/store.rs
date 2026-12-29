@@ -112,7 +112,7 @@ impl Options {
     }
 
     /// What a served engine plans for `max_ctx` tokens with prefill tiles of
-    /// `tile` rows (`Qwen4Engine::load`): the context grows by one block of
+    /// `tile` rows: the context grows by one block of
     /// drafter slack to whole KV chunks, and a prefill tile is one pass.
     #[cfg(test)]
     pub fn served(max_ctx: u64, tile: u64) -> Self {

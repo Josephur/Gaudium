@@ -40,10 +40,6 @@ const _: () = assert!(profile(false, true).limits().commands - commands(false) =
 /// What a stock session takes beside its arena: headroom, the whole common command pool and H6.
 pub(crate) const STOCK_RESERVE: u64 = HEADROOM + commands(false) + own(false);
 
-/// What a session that routes experts takes beside a stock one: a third setup page, and its run
-/// tables and route words, twice, so that one of them lies within an ARC window.
-pub(crate) const ROUTED_MORE: u64 = own(true) - own(false);
-
 /// What the open of `config` takes, by part, or why the SDK refuses it.
 // TODO(rusty-bends-overhaul): an open allocates `bytes` of this and nothing else on the card.
 pub(crate) fn reserved(config: DagConfig, profile: DagProfile) -> Result<DagReservation, String> {
@@ -66,8 +62,7 @@ pub(crate) fn config(arena: u64, routed: bool, more: u64) -> Result<DagConfig, S
     Ok(config)
 }
 
-/// What a plan charges for an arena of `arena` bytes, which for a session that routes experts includes
-/// [`ROUTED_MORE`].
+/// What a stock plan charges for an arena of `arena` bytes.
 // TODO(rusty-bends-overhaul): the offline total and the live allocation include exactly the same
 // page-rounded layout, data reserve and SDK pools.
 pub(crate) fn stock_total(arena: u64) -> Result<u64, String> {
@@ -81,6 +76,43 @@ pub(crate) fn stock_report(mut report: MemReport, arena: u64) -> Result<(MemRepo
     let padding = arena.checked_sub(report.total_bytes()).ok_or("Direct layout exceeds its arena")?;
     report.add(HbmCat::CatOther, "session", "data reserve, commands, H6 and page padding", STOCK_RESERVE + padding);
     Ok((report, total))
+}
+
+/// Completes the itemised report with the open session's arenas and SDK-owned storage.
+/// TODO(rusty-bends-overhaul): this reports each backing allocation once, including unused space
+/// reserved by the caller, and excludes the SDK's contiguity allowance, which is never allocated.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn report_open(
+    mut report: MemReport,
+    config: DagConfig,
+    profile: DagProfile,
+    data: u64,
+    commands: u64,
+) -> Result<MemReport, String> {
+    let reservation = reserved(config, profile)?;
+    if (data, commands) != (reservation.data, reservation.commands) {
+        return Err("live HBM data and command capacities differ from the SDK reservation".into());
+    }
+    let headroom = data.checked_sub(report.total_bytes()).ok_or("live layout exceeds its data arena")?;
+    report.add(HbmCat::CatOther, "session", "data reserve and alignment", headroom);
+    report.add(HbmCat::CatOther, "session", "H6 and private tables", reservation.coefficients + reservation.compact);
+    report.add(HbmCat::CatOther, "session", "commands and setup pages", commands + reservation.setup);
+    Ok(report)
+}
+
+/// Both pools of a routed session whose caller data is `arena`.
+pub(crate) fn routed_reservation(arena: u64, more: u64) -> Result<DagReservation, String> {
+    reserved(config(arena, true, more)?, profile(true, more > 0))
+}
+
+/// Complete a routed report with data headroom, page padding, and the separate SDK allocations.
+pub(crate) fn routed_report(mut report: MemReport, arena: u64, more: u64) -> Result<(MemReport, u64), String> {
+    let reservation = routed_reservation(arena, more)?;
+    let padding = arena.checked_sub(report.total_bytes()).ok_or("Direct layout exceeds its arena")?;
+    report.add(HbmCat::CatOther, "session", "data reserve and page padding", reservation.data - arena + padding);
+    report.add(HbmCat::CatOther, "session", "H6 and Compact tables", reservation.coefficients + reservation.compact);
+    report.add(HbmCat::CatOther, "session", "commands and setup pages", reservation.need.hbm_shared);
+    Ok((report, bytes(&reservation)))
 }
 
 /// `report` of `total` bytes with `more` for commands ([`MORE_COMMANDS`]).
@@ -98,11 +130,27 @@ mod tests {
 
     const ARENA: u64 = 51 << 30;
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn live_reports_keep_the_whole_sdk_reservation() {
+        let nano_data = 65_701_056_512;
+        for (profile, data, expected) in [
+            (DagProfile::Stock, ARENA, ARENA + 134_217_728 + H6_BYTES),
+            (DagProfile::CompactWide, nano_data, 65_939_902_464),
+        ] {
+            let config = DagConfig { hbm_bytes: data, shared_bytes: profile.limits().commands };
+            let mut report = MemReport::new();
+            report.add(HbmCat::CatWeights, "target-weights", "trunk", data / 2);
+            let reported = report_open(report, config, profile, data, config.shared_bytes).unwrap();
+            assert_eq!(reported.total_bytes(), expected);
+            assert!(report_open(MemReport::new(), config, profile, data, config.shared_bytes - 4096).is_err());
+        }
+    }
+
     /// The numbers as they were written out by hand in five places before this module.
     #[test]
     fn the_sdk_gives_the_sizes_every_family_planned_with() {
         assert_eq!(STOCK_RESERVE, (192 << 20) + H6_BYTES);
-        assert_eq!(ROUTED_MORE, 4096 + (3 << 20));
         assert_eq!(MORE_COMMANDS, 96 << 20);
         assert_eq!([commands(false), commands(true)], [(128 << 20) - 2 * 4096, (128 << 20) - 3 * 4096]);
         let part = |routed| {
@@ -131,13 +179,16 @@ mod tests {
         assert!(report.matches_plan(wide) && wide == total + (96 << 20));
     }
 
-    /// An arena that routes experts already holds [`ROUTED_MORE`] as data, and the open takes the run
-    /// tables once more. The third setup page comes out of the commands.
     #[test]
-    fn a_routed_open_takes_its_run_tables_beside_the_ones_its_arena_counts() {
+    fn a_routed_plan_charges_the_same_tables_once_as_its_open() {
         for more in [0, MORE_COMMANDS] {
-            let r = reserved(config(ARENA + ROUTED_MORE, true, more).unwrap(), profile(true, more > 0)).unwrap();
-            assert_eq!(bytes(&r), stock_total(ARENA + ROUTED_MORE).unwrap() + more + r.compact);
+            let r = routed_reservation(ARENA, more).unwrap();
+            assert_eq!(r.data, ARENA + HEADROOM);
+            assert_eq!(r.need.global_hbm, r.data + H6_BYTES + (3 << 20));
+            assert_eq!(r.need.hbm_shared, (128 << 20) + more);
+            assert_eq!(bytes(&r), stock_total(ARENA).unwrap() + more + (3 << 20));
+            let (report, total) = routed_report(MemReport::new(), ARENA, more).unwrap();
+            assert!(report.matches_plan(total) && total == bytes(&r));
         }
     }
 

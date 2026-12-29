@@ -9,11 +9,11 @@ mod aliases;
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
 pub(super) use aliases::{
-    admit, family_of, install_selection, lanes_widths, load_as_run, plan, run_managed_server, scales_to_come,
+    admit, family_of, install_selection, load_as_run, plan, run_managed_server, scales_to_come,
     scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
 };
 #[cfg(test)]
-pub(super) use aliases::select_for_tests;
+pub(super) use aliases::{lanes_widths, select_for_tests};
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) use aliases::{
     leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
@@ -528,7 +528,7 @@ mod tests {
             assert!(crate::engine::qwen4::direct::load_with_profile(&eng, &h6, None, Default::default(), None, None).err().unwrap().contains("GAUDIUM_CARDS"));
             assert!(crate::engine::muse_glimmer::direct::load(&eng, &h6, None).err().unwrap().contains("GAUDIUM_CARDS"));
             eng.fp8_calibrate = true;
-            assert!(crate::engine::gemma4::direct::calibrate(&eng, Path::new("h6")).err().unwrap().contains("GAUDIUM_CARDS"));
+            assert!(crate::engine::gemma4::direct::calibrate(&eng, Path::new("h6"), None).err().unwrap().contains("GAUDIUM_CARDS"));
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

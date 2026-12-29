@@ -3019,24 +3019,30 @@ mod direct_binding {
 
         let card = crate::engine::direct_hbm::TEST_CARD_BYTES;
         let (steps, measured) = (RefCell::new(Vec::new()), Cell::new(0));
-        let run = |cfg: &ServerConfig, lanes: Result<(), String>, room: Result<Option<u64>, String>| {
+        let ready = Ok::<(), String>(());
+        let on = |cfg: &ServerConfig, lanes: Result<(), String>, images: Result<(), String>, room: Result<Option<u64>, String>| {
             steps.borrow_mut().clear();
             measured.set(0);
             measure_first(cfg, &owners, [None, None], &|| { steps.borrow_mut().push("firmware"); lanes.clone() },
+                &|_, _| { steps.borrow_mut().push("images"); images.clone() },
                 &|_, _| {
                     if steps.borrow().last() != Some(&"card") {
                         steps.borrow_mut().push("card");
                     }
                     room.clone()
                 },
-                &|_, _, shared| {
+                &|_, _, _, shared| {
                     steps.borrow_mut().push("measure");
                     measured.set(measured.get() + 1);
                     if shared { Err("by hand".into()) } else { Ok(()) }
                 })
         };
+        let run = |cfg: &ServerConfig, lanes, room| on(cfg, lanes, ready.clone(), room);
         assert!(run(&cfg, Ok(()), Ok(Some(card))).unwrap().is_empty());
-        assert_eq!(*steps.borrow(), ["card", "firmware", "measure"]);
+        assert_eq!(*steps.borrow(), ["card", "firmware", "images", "measure"]);
+        let e = on(&cfg, Ok(()), Err("foreign images".into()), Ok(Some(card))).unwrap_err();
+        assert!(e.contains("fp8") && e.contains("foreign images"), "{e}");
+        assert_eq!(measured.get(), 0);
         assert!(run(&cfg, Err("bad firmware".into()), Ok(Some(card))).unwrap_err().contains("bad firmware"));
         assert_eq!(measured.get(), 0);
         assert!(run(&cfg, Ok(()), Err("8 cards".into())).unwrap_err().contains("8 cards"));
@@ -3099,8 +3105,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &crate::server::context::capacity_for,
-                &|c, _, _| {
+                &|c, _, _, _| {
                     measured.set(measured.get() + 1);
                     seen_cards.borrow_mut().push(c.cards.clone());
                     Ok(())
@@ -3120,8 +3127,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &crate::server::context::capacity_for,
-                &|c, _, _| {
+                &|c, _, _, _| {
                     measured.set(measured.get() + 1);
                     seen_cards.borrow_mut().push(c.cards.clone());
                     Ok(())
@@ -3495,7 +3503,7 @@ mod direct_binding {
     /// between them without invoking the calibration callback.
     #[test]
     fn first_load_preflight_checks_the_bf16_calibration_plan_before_accepting_or_calibrating() {
-        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::direct_hbm::{limit_of, SCAL_OVERHEAD, TEST_CARD_BYTES};
         use crate::engine::first_scales::{needed, table_to_make};
         use crate::engine::fp8_graph::WeightPrecision;
         use crate::server::direct::measure_first;
@@ -3553,7 +3561,7 @@ mod direct_binding {
         );
         // Inject a capacity strictly between the provisional FP8 serving plan and the BF16 calibration plan.
         let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
-        let mid_card = mid_usable + SCAL_POOLS;
+        let mid_card = mid_usable + SCAL_OVERHEAD;
         assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
 
         let measured = Cell::new(0);
@@ -3564,8 +3572,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &|_, _| Ok(Some(room)),
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },
@@ -3603,8 +3612,9 @@ mod direct_binding {
             &owners,
             [None, None],
             &|| Ok(()),
+            &|_, _| Ok(()),
             &|_, _| Ok(Some(TEST_CARD_BYTES)),
-            &|engine, _, _| {
+            &|engine, _, _, _| {
                 *seen_cards.borrow_mut() = engine.cards.clone();
                 Ok(())
             },
@@ -3640,8 +3650,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3680,8 +3691,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3711,8 +3723,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3736,8 +3749,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3846,7 +3860,7 @@ mod direct_binding {
     /// nor `--direct-nic`), never failing calibration preflight with "needs a staged NIC profile".
     #[test]
     fn first_load_gemma_calibration_preflight_ignores_serving_observatory_options() {
-        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::direct_hbm::{limit_of, SCAL_OVERHEAD, TEST_CARD_BYTES};
         use crate::engine::first_scales::needed;
         use crate::engine::fp8_graph::WeightPrecision;
         use crate::server::direct::measure_first_unpreflighted;
@@ -3912,7 +3926,7 @@ mod direct_binding {
             crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().unwrap().bytes
         };
         let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
-        let mid_card = mid_usable + SCAL_POOLS;
+        let mid_card = mid_usable + SCAL_OVERHEAD;
         assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
 
         let measured = Cell::new(0);
@@ -3923,7 +3937,7 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|_, _| Ok(Some(room)),
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },
@@ -4223,11 +4237,12 @@ mod direct_binding {
                     lane_checks.set(lane_checks.get() + 1);
                     Ok(())
                 },
+                &|_, _| Ok(()),
                 &|_, _| {
                     card_probes.set(card_probes.get() + 1);
                     Ok(Some(TEST_CARD_BYTES))
                 },
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },
@@ -4557,8 +4572,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &crate::server::context::capacity_for,
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },
@@ -4968,7 +4984,7 @@ mod direct_binding {
 
     #[test]
     fn removing_the_last_cli_override_checks_the_load_before_accepting_the_trial() {
-        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::engine::direct_hbm::SCAL_OVERHEAD;
         use crate::server::direct::{plan, scope_selection};
         use crate::server::registry::restore_from_with_capacity;
         if alone_with(&[(ALONE_KEY, "last-cli-override")]).is_some() {
@@ -4987,7 +5003,7 @@ mod direct_binding {
         };
         let (small, large) = (bytes(8192), bytes(32_768));
         assert!(small < large);
-        let card = SCAL_POOLS + small + (large - small) / 2;
+        let card = SCAL_OVERHEAD + small + (large - small) / 2;
         cli.per_model[0].1.max_ctx = Some(32_768);
         let saved = "{\"context\":8192,\"id\":\"first\"}\n";
         publish(&reg, "active", saved).unwrap();

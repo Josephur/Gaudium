@@ -334,7 +334,7 @@ pub(super) fn usable_for(cfg: &crate::engine::EngineConfig) -> std::result::Resu
 /// The prefix parking of a load of `l` (`--prefix-park-gb`): the plan a worker was told, or
 /// what was asked beside `base` bytes of the rest of the plan in the card's HBM. It parks
 /// nothing, with a log line, when not even one slot fits and where it does not apply.
-pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64) -> Result<Option<ParkPlan>> {
+pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64, usable: Option<u64>) -> Result<Option<ParkPlan>> {
     let ask = cfg.park.as_ref();
     if cfg.park_told.is_none() && ask.is_none() {
         return Ok(None);
@@ -346,10 +346,6 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64)
     let Some(rows) = rows(l, plan_slab(l)?)? else {
         direct_prefix::note("[gaudium] Qwen3.8 Direct prefix park: off at 4,096 positions (a kept position holds all of a prompt's K/V there)".into());
         return Ok(None);
-    };
-    let usable = match cfg.park_told {
-        Some(_) => None,
-        None => usable_for(cfg)?,
     };
     park_from("Qwen3.8 Direct", cfg.park_told, ask, &rows, kept_rows(l.tall()) as u64, state_bytes(l)?, slots(l.long()), base, usable)
         .map_err(|e| format!("Qwen3.8 Direct prefix park: {e}").into())

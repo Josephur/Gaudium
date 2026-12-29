@@ -79,6 +79,7 @@ pub(crate) struct Ask {
     pub radar: bool,
     pub radar_layer: Option<u64>,
     pub probes: Option<PathBuf>,
+    pub capture: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Ask {
@@ -98,11 +99,28 @@ impl Ask {
             radar,
             radar_layer: o.radar_layer.filter(|_| radar),
             probes,
+            capture: None,
         })
     }
 
+    pub(crate) fn with_decode_capture(mut self) -> io::Result<Self> {
+        let opts = options::get();
+        if let Some(dir) = &opts.capture_dir {
+            std::fs::create_dir_all(dir)?;
+            self.capture = Some((dir.canonicalize()?, opts.capture_tensors.clone()));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn has_readers(&self) -> bool {
+        self.observatory || self.radar || self.probes.is_some()
+    }
+
     pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(&[self.observatory as u8, self.radar as u8])?;
+        // Keep ordinary open frames byte-for-byte compatible. Bit 1 marks
+        // the trailing capture fields and is refused by older workers.
+        let features = u8::from(self.observatory) | (u8::from(self.capture.is_some()) << 1);
+        out.write_all(&[features, self.radar as u8])?;
         put(out, self.radar_layer.unwrap_or(u64::MAX))?;
         out.write_all(&[self.probes.is_some() as u8])?;
         if let Some(path) = &self.probes {
@@ -112,11 +130,20 @@ impl Ask {
         if let Some(path) = &self.observatory_watch {
             text(out, path.as_os_str().as_bytes())?;
         }
+        if let Some((dir, tensors)) = &self.capture {
+            text(out, dir.as_os_str().as_bytes())?;
+            text(out, tensors.join(",").as_bytes())?;
+        }
         Ok(())
     }
 
     pub(crate) fn read(input: &mut impl Read) -> io::Result<Self> {
-        let (observatory, radar) = (flag(input)?, flag(input)?);
+        let [features] = word::<1>(input)?;
+        if features > 3 {
+            return Err(bad("invalid worker tap features"));
+        }
+        let observatory = features & 1 != 0;
+        let radar = flag(input)?;
         let layer = get(input)?;
         let probes = flag(input)?
             .then(|| bytes(input).map(|b| OsString::from_vec(b).into()))
@@ -124,23 +151,37 @@ impl Ask {
         let observatory_watch = flag(input)?
             .then(|| bytes(input).map(|b| OsString::from_vec(b).into()))
             .transpose()?;
+        let capture = if features & 2 != 0 {
+            let dir = OsString::from_vec(bytes(input)?).into();
+            let names = String::from_utf8(bytes(input)?).map_err(|_| bad("invalid capture tensor names"))?;
+            Some((dir, names.split(',').map(str::to_owned).collect()))
+        } else {
+            None
+        };
         Ok(Self {
             observatory,
             observatory_watch,
             radar,
             radar_layer: (radar && layer != u64::MAX).then_some(layer),
             probes,
+            capture,
         })
     }
 
     /// The worker's process options: these features and no other.
     pub(crate) fn configure(self) {
         crate::observatory::set_watch_path(self.observatory_watch);
+        let (capture_dir, capture_tensors) = match self.capture {
+            Some((dir, tensors)) => (Some(dir), tensors),
+            None => (None, Vec::new()),
+        };
         options::configure(options::Options {
             observatory: self.observatory,
             radar: self.radar,
             radar_layer: self.radar_layer,
             probes_file: self.probes,
+            capture_dir,
+            capture_tensors,
             ..Default::default()
         });
     }
@@ -461,9 +502,14 @@ mod tests {
                 radar: true,
                 radar_layer: Some(39),
                 probes: Some("/probes/a b.json".into()),
+                capture: None,
             },
             Ask {
                 radar: true,
+                ..Default::default()
+            },
+            Ask {
+                capture: Some(("captures/a b".into(), vec!["L0_out".into(), "L12_out".into()])),
                 ..Default::default()
             },
         ] {
