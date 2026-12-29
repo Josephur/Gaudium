@@ -1027,8 +1027,11 @@ fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
     std::fs::create_dir(&reports).unwrap();
     std::fs::write(reg.join("roots"), c.0.to_str().unwrap()).unwrap();
     let active = reg.join("active");
-    let accepted = format!(r#"{{"id":"gone","path":"{}","context":4096}}"#, missing.display());
-    std::fs::write(&active, &accepted).unwrap();
+    // The models that stay come from the registry too: one of the command line would end at the made-up H6 file.
+    let entry = |id: &str, dir: &std::path::Path| format!(r#"{{"id":"{id}","path":"{}","context":4096}}"#, dir.display());
+    let accepted = entry("gone", &missing);
+    let stock = entry("stock", &c.0);
+    std::fs::write(&active, format!("{stock}\n{accepted}\n")).unwrap();
 
     let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
     std::fs::write(c.0.join("tokenizer.json"), &tok).unwrap();
@@ -1037,10 +1040,9 @@ fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
     std::fs::write(&h6, b"h6").unwrap();
     let patch = c.0.join("edit.json");
     std::fs::write(&patch, r#"{"format":"gaudium-patch-1","name":"trim","weights":[{"tensor":"norm.weight","op":"zero"}]}"#).unwrap();
-    let stock = format!("stock={}", c.0.display());
     let gone_patch = format!("gone={}", patch.display());
     let args = [
-        "--serve", "--lazy", "--model", &stock, "--h6", h6.to_str().unwrap(),
+        "--serve", "--lazy", "--h6", h6.to_str().unwrap(),
         "--q4-direct-nic", reports.to_str().unwrap(), "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token",
     ];
     let run = |more: &[&str]| c.reject(
@@ -1067,16 +1069,16 @@ fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
     std::fs::write(q4.join("config.json"), config).unwrap();
     std::fs::copy(c.0.join("tokenizer.json"), q4.join("tokenizer.json")).unwrap();
     std::fs::copy(c.0.join("model.safetensors"), q4.join("model.safetensors")).unwrap();
-    let q4_alias = format!("q4={}", q4.display());
+    std::fs::write(&active, format!("{}\n{accepted}\n", entry("q4", &q4))).unwrap();
     let msg = c.reject(
-        &["--serve", "--lazy", "--model", &q4_alias, "--h6", h6.to_str().unwrap(),
-            "--direct-nic", reports.to_str().unwrap()],
+        &["--serve", "--lazy", "--h6", h6.to_str().unwrap(), "--direct-nic", reports.to_str().unwrap()],
         &[("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
     );
     assert!(msg.contains("WARNING: --direct-nic unused because the registry entry for model 'gone' was skipped"), "{msg}");
 
     // A skipped checkpoint whose metadata still identifies it as stock does
     // not account for Qwen4's controls.
+    std::fs::write(&active, format!("{stock}\n{accepted}\n")).unwrap();
     std::fs::create_dir(&missing).unwrap();
     std::fs::copy(c.0.join("config.json"), missing.join("config.json")).unwrap();
     let msg = run(&[]);
@@ -1085,13 +1087,13 @@ fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
 
     // A new entry still rolls back on the same missing checkpoint.
     std::fs::remove_dir_all(&missing).unwrap();
-    std::fs::write(&active, "").unwrap();
+    std::fs::write(&active, &stock).unwrap();
     let pending = reg.join("pending");
     std::fs::write(&pending, &accepted).unwrap();
     let msg = run(&[]);
     assert!(msg.contains("model registry: Checkpoint path does not exist"), "{msg}");
     assert!(!pending.exists() && reg.join("trial").exists());
-    assert_eq!(std::fs::read_to_string(&active).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(&active).unwrap(), stock);
 }
 
 #[test]
