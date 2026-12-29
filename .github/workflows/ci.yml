@@ -92,6 +92,11 @@ jobs:
       - name: Optional features
         working-directory: gaudium
         run: cargo check --locked --all-targets --features q4-direct-single,q4-direct-t64-trim,rapid-family
+      # The NemoChonk runner of `tools/rapid` joins the engine as text replacements of a commit. No other build compiles them.
+      - name: Engine with the Rapid runner added
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/gaudium/target
+        run: python3 -B tools/rapid doctor --engine HEAD --compile
 
   # The whole of `cargo test --locked`, in three parts at the same time, apart from the packaging: on a runner
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
@@ -107,6 +112,9 @@ jobs:
             args: --lib --bins --examples engine::nemochonk
           - name: library, everything else
             args: --lib --bins --examples -- --skip engine::nemochonk
+          # the runner of the single-card models is behind a feature, so no other part runs its tests
+          - name: library, Rapid runner
+            args: --features rapid-family --lib rapid
           - name: integration and documentation
             args: --test '*'
             then: --doc
@@ -208,6 +216,9 @@ jobs:
 
       - name: Tool tests (the bench harness against a fake server and a fake engine)
         run: python3 -m unittest discover -s tools/bench -p 'test_*.py' -v
+
+      - name: Rapid client tests (no card)
+        run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
 
       # the gate itself runs on the card, by hand (docs/gate.md); here only its tests against a fake engine
       - name: Regression gate tests (no card)

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+from unittest import mock
 import sys
 import tempfile
 import unittest
@@ -141,6 +142,20 @@ class RapidTest(unittest.TestCase):
                 adapter.check_tags(engine+taken)
         with self.assertRaisesRegex(ValueError,"cannot read"):
             adapter.check_tags("enum Tag { Close = 6 }")
+
+    # `doctor --compile` type-checks the engine with the runner added, where the exported copy is, and says which engine failed.
+    def test_the_compile_check_runs_in_the_exported_engine_and_names_a_failure(self):
+        seen=[]
+        def export(tree,rev,target): (target/"gaudium").mkdir(); seen.append((tree,rev))
+        def run(cmd,cwd): seen.append((cmd,cwd.name)); return mock.Mock(returncode=code)
+        with mock.patch.object(adapter,"export",export), mock.patch.object(adapter.subprocess,"run",run):
+            code=0
+            adapter.check("tree","0123456789abcdef")
+            self.assertEqual(seen[0],("tree","0123456789abcdef"))
+            self.assertEqual(seen[1],(["cargo","check","--locked","-p","gaudium","--bin","rapid-stage"],"gaudium"))
+            code=101
+            with self.assertRaisesRegex(ValueError,"0123456789ab does not compile with the runner added"):
+                adapter.check("tree","0123456789abcdef")
 
     # The runner shares the engine's scheduler, so an engine from before it is refused, not compiled.
     def test_an_engine_without_the_shared_scheduler_is_refused(self):

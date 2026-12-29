@@ -121,6 +121,8 @@ Use order, kernel or changes to generate lists for code experiments."""
     ):
         a = cmds.add_parser(name, help=help_text)
         a.add_argument("--engine", help="committed revision (site pin if installed, otherwise HEAD)")
+        if name == "doctor":
+            a.add_argument("--compile", action="store_true", help="also type-check that engine with the runner added (cargo check, some minutes, nothing is kept)")
         if name in ("build","kernels"):
             a.add_argument("--cache", help="runner cache directory")
         if name == "kernel":
@@ -208,6 +210,9 @@ def main():
         rev = adapter.revision(tree, args.engine or defaults.get("engine","HEAD"))
         adapter.edits(tree, rev)
         if args.cmd == "doctor":
+            if args.compile:
+                adapter.check(tree, rev)
+                print(f"The engine {rev} type-checks with the runner added.")
             print(f"Compatible NemoChonk Direct V2 engine {rev}. The build uses the committed files only.")
             print("Separate queued grant and matched model and kernel checks are still required.")
             return 0
