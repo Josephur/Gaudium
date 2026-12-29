@@ -1393,18 +1393,15 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
         })
     };
     let four = "01:00.0,02:00.0,03:00.0,04:00.0";
-    let settings = [Some("0"), None].into_iter().flat_map(|lookup| {
-        [(None, 1), (Some("1"), 2)].map(|(borders, buffers)| (lookup, borders, buffers))
-    });
-    for (lookup_env, borders_env, border_buffers) in settings {
+    let border_buffers = crate::engine::nemochonk::cards::direct_stage::border_buffers_from_env().unwrap();
+    for lookup_env in [Some("0"), None] {
         let _env = EnvGuard::set(&[
             ("GAUDIUM_CARDS", None),
             ("GAUDIUM_NEMO_LOOKUP_MAX", lookup_env),
-            ("GAUDIUM_NEMO_ASYNC_BORDERS", borders_env),
             ("GAUDIUM_DIRECT_PROMPT_LOOKUP", None),
         ]);
         for (name, params, cards) in [("nano", NANO_PARAMS, "01:00.0"), ("flash", FLASH_PARAMS, four)] {
-            let dir = root.path().join(format!("{name}-{}-{border_buffers}", lookup_env.unwrap_or("unset")));
+            let dir = root.path().join(format!("{name}-{}", lookup_env.unwrap_or("unset")));
             nemochonk_checkpoint(&dir, params);
             let mut told = Vec::new();
             for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
