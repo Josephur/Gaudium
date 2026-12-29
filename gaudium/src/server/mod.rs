@@ -189,6 +189,14 @@ use state::sampler_defaults_from_generation_config;
 #[cfg(test)]
 use turn_queue::{next_turn, next_turn_with_hold, TurnWaiter};
 
+/// Says in the server's log which build runs, before anything is checked or loaded, so that a start
+/// that fails names its executable too. Every way into a server calls it, and the first call speaks.
+/// The page shows the same text in the engine dialog.
+fn say_build() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("[server] gaudium {}", crate::version()));
+}
+
 fn observation_page(state: Option<&AppState>, req: &HttpRequest, stream: &mut Conn) {
     let param = |key: &str| req.query.get(key).map(String::as_str);
     match crate::observatory::snapshot(

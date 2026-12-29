@@ -146,6 +146,7 @@ pub(super) fn run_server_with_selection(
     comparison: Option<direct::Comparison>,
     selection: Option<direct::Selection>,
 ) -> Result<(), String> {
+    super::say_build();
     struct WatchCleanup;
     impl Drop for WatchCleanup {
         fn drop(&mut self) {

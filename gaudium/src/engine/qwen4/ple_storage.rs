@@ -222,22 +222,6 @@ impl HostPle {
         Ok((total, all_scratch))
     }
 
-    pub(super) fn minimum_device_bytes(
-        &self,
-        cfg: &EngineConfig,
-        max_rows: u64,
-    ) -> Result<u64, String> {
-        let (total, scratch) = self.table_and_gather_bytes(max_rows)?;
-        let required = cfg.ple_tier.unwrap_or_default().minimum_hbm(total);
-        if required > 0 && required == total {
-            required
-                .checked_add(scratch)
-                .ok_or_else(|| "PLE gather allocation overflows".into())
-        } else {
-            Ok(required)
-        }
-    }
-
     pub(super) fn resolve_tiers(
         &mut self,
         cfg: &EngineConfig,

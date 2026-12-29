@@ -2304,6 +2304,8 @@ fn run_routed_server_inner(
     allow_unrouted: bool,
     image_flags: Option<&[&str]>,
 ) -> Result<(), String> {
+    // Calibration can open a card before the server itself starts.
+    super::super::say_build();
     let managed = super::super::registry::managed();
     let mut selection = Selection::from_owners(&initial_owners, defaults, reader, schedule);
     if selection.has_any() {

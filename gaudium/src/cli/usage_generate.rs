@@ -200,7 +200,8 @@ pub(super) fn print_tail() {
          \x20                       prints the tensor shapes of a node it refuses\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
-         \x20                       version (release builds set it; unset = the version alone)\n\
+         \x20                       version (release builds set it; unset = the version alone).\n\
+         \x20                       A native OpenRattle build also names OpenRattle there\n\
          SDK environment variables the engine reads and completes:\n\
          \x20 GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries\n\
          \x20                       already there and adds the SDK's TPC kernel library\n\

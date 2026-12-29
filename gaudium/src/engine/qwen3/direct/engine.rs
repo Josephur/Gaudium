@@ -466,6 +466,7 @@ pub(crate) fn label(family: ModelFamily) -> &'static str {
 // TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with K/V its attention reads
 // (`takes_kv8`), and one no kernel is built for never.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
+    crate::engine::direct_target::check_weights(&model)?;
     let fp8 = cfg
         .precision
         .dense_fp8(model.fp8_quantized)

@@ -88,25 +88,30 @@ pub fn set_build_commit(commit: Option<&'static str>) {
 }
 
 /// The crate version, then the commit the build was given in `GAUDIUM_BUILD_COMMIT`, if any: what
-/// `gaudium --version` prints and the web page shows.
+/// `gaudium --version` prints and the web page shows. A native OpenRattle build says so.
 pub fn version() -> String {
-    version_of(BUILD_COMMIT.get().copied().flatten())
+    version_of(BUILD_COMMIT.get().copied().flatten(), cfg!(feature = "openrattle-native"))
 }
 
-fn version_of(commit: Option<&str>) -> String {
+fn version_of(commit: Option<&str>, native: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    match commit.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(commit) => format!("{version} ({commit})"),
-        None => version.into(),
+    let commit = commit.map(str::trim).filter(|c| !c.is_empty());
+    match (commit, native) {
+        (Some(commit), false) => format!("{version} ({commit})"),
+        (Some(commit), true) => format!("{version} ({commit}, OpenRattle, unproved link)"),
+        (None, false) => version.into(),
+        (None, true) => format!("{version} (OpenRattle, unproved link)"),
     }
 }
 
 #[test]
 fn the_version_names_the_commit_of_a_build_that_was_given_one() {
     let plain = env!("CARGO_PKG_VERSION");
-    assert_eq!(version_of(Some(" 0123abcd\n")), format!("{plain} (0123abcd)"));
+    assert_eq!(version_of(Some(" 0123abcd\n"), false), format!("{plain} (0123abcd)"));
+    assert_eq!(version_of(Some("0123abcd"), true), format!("{plain} (0123abcd, OpenRattle, unproved link)"));
     for none in [None, Some(""), Some(" ")] {
-        assert_eq!(version_of(none), plain);
+        assert_eq!(version_of(none, false), plain);
+        assert_eq!(version_of(none, true), format!("{plain} (OpenRattle, unproved link)"));
     }
 }
 

@@ -342,6 +342,9 @@ pub struct ModelSpec {
     // Multimodal / FP8 flags
     pub has_vision: bool,
     pub fp8_quantized: bool,
+    /// The weight format the checkpoint declares and no engine reads (`awq`), `None` for every other
+    /// checkpoint. AutoRound and GPTQ are in `autoround`.
+    pub unread_weights: Option<String>,
     /// [fp8] Run precision chosen at load (not a checkpoint property): the projection and MLP
     /// matrices are per-output-channel `fp8_143` on the device (`engine/fp8_graph.rs`).
     pub fp8_weights: bool,
