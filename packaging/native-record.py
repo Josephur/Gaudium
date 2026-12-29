@@ -58,8 +58,9 @@ def check(record, binary, commit):
         ("sources", record.get("source_sha256") == identity.sha256_records(sources.items())),
         ("driver", record.get("recipe_sha256") == identity.sha256_records(driver.driver_snapshot().items())),
         ("features", record.get("features") == native_features.resolve(driver.ENGINE)),
-        ("SDK", record.get("sdk") == {"commit": native_sdk.COMMIT, "source_sha256": native_sdk.SOURCE,
-                                      "artifacts_sha256": native_sdk.ARTIFACTS}),
+        ("SDK", any(record.get("sdk") == {"commit": native_sdk.COMMIT, "source_sha256": native_sdk.SOURCE,
+                                          "artifacts_sha256": native_sdk.ARTIFACTS, "adapter_sha256": adapter}
+                    for adapter in native_sdk.ADAPTERS)),
         ("processor", record.get("processor") == pin["default_processor"]),
         ("OpenRattle commit", source.get("commit") == pin["source_commit"] and not source.get("git_dirty")),
         ("compiler", compiler.get("sha256") == pin["compiler_sha256"]),

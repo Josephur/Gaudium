@@ -563,9 +563,9 @@ pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
         }
         Ok::<u64, String>(most)
     };
-    std::thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         let all: Vec<_> = (0..threads).map(|_| s.spawn(&work)).collect();
-        all.into_iter().try_fold(0, |most, t| Ok(most.max(t.join().map_err(|_| "a step could not be planned".to_string())??)))
+        all.into_iter().try_fold(0, |most, t| Ok(most.max(crate::threads::wait(t).map_err(|_| "a step could not be planned".to_string())??)))
     })
 }
 
@@ -645,7 +645,7 @@ pub(crate) fn build_lanes_steered(
 
 /// The plan of the load `p` describes: its context, prompt tile and lanes, what they keep, the application
 /// it steers and what its step taps read. The rest of `p` is empty.
-fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
+pub(crate) fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     let Plan { max_ctx, tile, attend, lanes, keep, steer_app, .. } = p;
     let d = &IkDims { attend, ..d.clone() };
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {

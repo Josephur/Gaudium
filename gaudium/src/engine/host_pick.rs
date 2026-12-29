@@ -3,7 +3,7 @@
 
 use super::{
     qwen3::{samp_rt::dev_params, ForkRecord},
-    teacher_force::Forcing,
+    teacher_force::forced_at,
     GenParams,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -91,7 +91,7 @@ impl Picker {
         }
         let picked = self.pick_at(p, row, pos, noise)?;
         let at = (pos as usize).checked_sub(prompt).ok_or("a pick inside the prompt")?;
-        let token = Forcing::forced_at(p, at).unwrap_or(picked);
+        let token = forced_at(p, at).unwrap_or(picked);
         if token != picked {
             forks.push(ForkRecord::of(at, picked, token, row)?);
         }
@@ -142,7 +142,7 @@ impl Picker {
             }
             let picked = i32::try_from(best_i).map_err(|_| "vocab index overflow".to_owned())?;
             let at = (pos as usize).checked_sub(prompt).ok_or("a pick inside the prompt")?;
-            let token = Forcing::forced_at(p, at).unwrap_or(picked);
+            let token = forced_at(p, at).unwrap_or(picked);
             if token != picked {
                 forks.push(ForkRecord::of_f32(at, picked, token, row)?);
             }

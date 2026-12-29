@@ -1185,7 +1185,7 @@ impl fusion::Fusion for Wire<'_> {
         self.reply
             .send(Ok(Event::Fusion(call, Some(tx))))
             .map_err(gone)?;
-        rx.recv().map_err(gone)?
+        crate::threads::recv(&rx).map_err(gone)?
     }
 }
 

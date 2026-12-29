@@ -179,7 +179,7 @@ fn generate(
     let workers = threads.min(4).min(plans.len()).max(1);
     let mut out = Vec::from(*VERSION);
     out.extend(key);
-    std::thread::scope(|s| -> Result<(), String> {
+    crate::threads::scope_result(|s| -> Result<(), String> {
         let mut jobs = Vec::new();
         for chunk in plans.chunks(plans.len().div_ceil(workers).max(1)) {
             let store = &store;
@@ -201,7 +201,7 @@ fn generate(
             }));
         }
         for job in jobs {
-            out.extend(job.join().map_err(|_| "V2 scan thread panicked")??);
+            out.extend(crate::threads::wait(job).map_err(|_| "V2 scan thread panicked")??);
         }
         Ok(())
     })?;

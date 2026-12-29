@@ -390,18 +390,18 @@ impl HostFront {
         strip: &mut [f32],
         threads: usize,
         is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
+    ) -> Result<bool, crate::threads::Parked> {
         let (n, h, patch_row) = (img.n_patches(), self.vs.hidden as usize, self.vs.patch_row() as usize);
         // In strips, so input pixels convert BF16->F32 inside `strip`.
         let mut p0 = 0usize;
         while p0 < n {
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             let m = STRIP_PATCHES.min(n - p0);
             let pix_f32 = &mut strip[..m * patch_row];
             let pix_src = &img.pixels[p0 * patch_row..(p0 + m) * patch_row];
-            par_rows(pix_f32, patch_row, |i, to| to.iter_mut().zip(&pix_src[i * patch_row..]).for_each(|(to, &v)| *to = bf16_to_f32(v)));
+            par_rows(pix_f32, patch_row, |i, to| to.iter_mut().zip(&pix_src[i * patch_row..]).for_each(|(to, &v)| *to = bf16_to_f32(v)))?;
             gemm_bf16_linear(
                 pix_f32,
                 &self.patch,
@@ -410,17 +410,17 @@ impl HostFront {
                 false,
                 threads,
                 is_cancelled,
-            );
+            )?;
             p0 += m;
         }
         if is_cancelled() {
-            return false;
+            return Ok(false);
         }
-        let pos = pos_embed(&self.vs, &self.pos_table, img.grid_h, img.grid_w);
+        let pos = pos_embed(&self.vs, &self.pos_table, img.grid_h, img.grid_w)?;
         for (xv, &pv) in x.iter_mut().zip(&pos) {
             *xv += bf16_to_f32(pv);
         }
-        true
+        Ok(true)
     }
 
     /// The rows entering the first block and the compact rotary tables `[n, head_dim / 2]`.
@@ -429,15 +429,15 @@ impl HostFront {
         &self,
         img: &PreparedImage,
         is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> [Vec<f32>; 3] {
+    ) -> Result<[Vec<f32>; 3], crate::threads::Parked> {
         let n = img.n_patches();
         let half = self.vs.head_dim() as usize / 2;
         let mut x = vec![0f32; n * self.vs.hidden as usize];
         let mut strip = vec![0f32; STRIP_PATCHES.min(n) * self.vs.patch_row() as usize];
-        self.embed(img, &mut x, &mut strip, host_vision_threads(), is_cancelled);
+        self.embed(img, &mut x, &mut strip, host_vision_threads(), is_cancelled)?;
         let (mut cos, mut sin) = (vec![0f32; n * half], vec![0f32; n * half]);
         build_compact_rope(&self.vs, img.grid_h, img.grid_w, &mut cos, &mut sin);
-        [x, cos, sin]
+        Ok([x, cos, sin])
     }
 }
 
@@ -474,35 +474,35 @@ impl Merger {
         (out, row, part): (&mut [u16], usize, usize),
         threads: usize,
         is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
+    ) -> Result<bool, crate::threads::Parked> {
         let (tokens, width) = (out.len() / row, self.norm.w.len());
         let (mw, out_h) = (x.len() / tokens, merge_out.len() / MERGE_STRIP_TOKENS.min(tokens));
-        layer_norm_rows(x, norm_x, &self.norm, x.len() / width, width, threads, is_cancelled);
+        layer_norm_rows(x, norm_x, &self.norm, x.len() / width, width, threads, is_cancelled)?;
         for (s, to) in out.chunks_mut(MERGE_STRIP_TOKENS * row).enumerate() {
             let (t0, m) = (s * MERGE_STRIP_TOKENS, to.len() / row);
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             let m_buf = &mut strip[..m * mw];
-            gemm_bf16_linear(&norm_x[t0 * mw..(t0 + m) * mw], &self.fc1, m_buf, m, false, threads, is_cancelled);
+            gemm_bf16_linear(&norm_x[t0 * mw..(t0 + m) * mw], &self.fc1, m_buf, m, false, threads, is_cancelled)?;
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             // Merger ALWAYS uses exact GELU (matching `vit.rs`).
-            apply_gelu_inplace(m_buf, false, threads, is_cancelled);
+            apply_gelu_inplace(m_buf, false, threads, is_cancelled)?;
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             let rows = &mut merge_out[..m * out_h];
-            gemm_bf16_linear(m_buf, &self.fc2, rows, m, false, threads, is_cancelled);
+            gemm_bf16_linear(m_buf, &self.fc2, rows, m, false, threads, is_cancelled)?;
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             for (to, from) in to.chunks_exact_mut(row).zip(rows.chunks_exact(out_h)) {
                 to[part * out_h..][..out_h].iter_mut().zip(from).for_each(|(o, &v)| *o = f32_to_bf16_rne(v));
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -944,7 +944,7 @@ impl HostVision {
         let threads = host_vision_threads();
 
         // 1. Patch and position embedding
-        if !self.front.embed(img, x, strip, threads, is_cancelled) {
+        if !self.front.embed(img, x, strip, threads, is_cancelled)? {
             return Ok(HostEncodeOutcome::Cancelled);
         }
 
@@ -959,7 +959,7 @@ impl HostVision {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
             // 3a. LayerNorm 1
-            layer_norm_rows(x, norm_x, &blk.n1, n, h, threads, is_cancelled);
+            layer_norm_rows(x, norm_x, &blk.n1, n, h, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
@@ -980,7 +980,7 @@ impl HostVision {
                     false,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 if is_cancelled() {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
@@ -999,7 +999,7 @@ impl HostVision {
                     qscale,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 p0 += m;
             }
             if is_cancelled() {
@@ -1007,19 +1007,19 @@ impl HostVision {
             }
 
             // 3c. Tiled bidirectional online-softmax attention: [nh, N, dh] -> unheaded `norm_x [N, H]`
-            tiled_attention(q_h, k_h, v_h, norm_x, n, nh, dh, threads, is_cancelled);
+            tiled_attention(q_h, k_h, v_h, norm_x, n, nh, dh, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
 
             // 3d. Attention output projection + residual directly into `x`
-            gemm_bf16_linear(norm_x, &blk.o, x, n, true, threads, is_cancelled);
+            gemm_bf16_linear(norm_x, &blk.o, x, n, true, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
 
             // 3e. LayerNorm 2
-            layer_norm_rows(x, norm_x, &blk.n2, n, h, threads, is_cancelled);
+            layer_norm_rows(x, norm_x, &blk.n2, n, h, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
@@ -1040,11 +1040,11 @@ impl HostVision {
                     false,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 if is_cancelled() {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
-                apply_gelu_inplace(mlp_buf, vs.gelu_tanh, threads, is_cancelled);
+                apply_gelu_inplace(mlp_buf, vs.gelu_tanh, threads, is_cancelled)?;
                 if is_cancelled() {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
@@ -1056,12 +1056,12 @@ impl HostVision {
                     true,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 p0 += m;
             }
             if let Some(k) = vs.deepstack.iter().position(|&b| b == l as u64) {
                 let scratch = [&mut *norm_x, &mut *strip, &mut *merge_out];
-                if !self.deep[k].project(x, scratch, (&mut *out_bf16, token_row, 1 + k), threads, is_cancelled) {
+                if !self.deep[k].project(x, scratch, (&mut *out_bf16, token_row, 1 + k), threads, is_cancelled)? {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
             }
@@ -1071,7 +1071,7 @@ impl HostVision {
         }
 
         // 4. Merger: LayerNorm -> zero-copy 2x2 merge view [M, 4H] -> fc1 -> exact GELU -> fc2 -> BF16
-        if !self.merger.project(x, [norm_x, strip, merge_out], (out_bf16, token_row, 0), threads, is_cancelled) {
+        if !self.merger.project(x, [norm_x, strip, merge_out], (out_bf16, token_row, 0), threads, is_cancelled)? {
             return Ok(HostEncodeOutcome::Cancelled);
         }
 
@@ -1124,12 +1124,12 @@ pub(crate) fn layer_norm_rows(
     dim: usize,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let chunk_rows = rows.div_ceil(threads).max(16);
     let w = &ln.w;
     let b = &ln.b;
     let inv_dim = 1.0f32 / dim as f32;
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for (ci, out_chunk) in out.chunks_mut(chunk_rows * dim).enumerate() {
             let r0 = ci * chunk_rows;
             let nr = out_chunk.len() / dim;
@@ -1158,7 +1158,7 @@ pub(crate) fn layer_norm_rows(
                 }
             });
         }
-    });
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1192,14 +1192,14 @@ fn scatter_qkv_rope(
     qscale: f32,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let h = nh * dh;
     let half = dh / 2;
     let q_ptr = SendMutPtr(q_h.as_mut_ptr());
     let k_ptr = SendMutPtr(k_h.as_mut_ptr());
     let v_ptr = SendMutPtr(v_h.as_mut_ptr());
     let rows_per = m.div_ceil(threads).max(16);
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         let mut r_start = 0usize;
         while r_start < m {
             let r_end = (r_start + rows_per).min(m);
@@ -1242,7 +1242,7 @@ fn scatter_qkv_rope(
             });
             r_start = r_end;
         }
-    });
+    })
 }
 
 /// High-precision pure-Rust `erf(x)` (Abramowitz & Stegun 7.1.26 in `f64`, max error < 1.5e-7).
@@ -1272,9 +1272,9 @@ pub(crate) fn apply_gelu_inplace(
     tanh_approx: bool,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let chunk = buf.len().div_ceil(threads).max(4096);
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for part in buf.chunks_mut(chunk) {
             sc.spawn(move || {
                 for sub in part.chunks_mut(4096) {
@@ -1287,7 +1287,7 @@ pub(crate) fn apply_gelu_inplace(
                 }
             });
         }
-    });
+    })
 }
 
 // ============================================================================
@@ -1304,14 +1304,14 @@ pub(crate) fn gemm_bf16_linear(
     add_to_y: bool,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let k_dim = w.in_dim;
     let n_dim = w.out_dim;
     let n_panels = w.n_panels;
     debug_assert_eq!(a.len(), m_rows * k_dim);
     debug_assert_eq!(y.len(), m_rows * n_dim);
     if m_rows == 0 || n_dim == 0 || is_cancelled() {
-        return;
+        return Ok(());
     }
 
     let use_avx2 = super::cpu::has_avx2_fma();
@@ -1323,7 +1323,7 @@ pub(crate) fn gemm_bf16_linear(
     let next_tile = AtomicUsize::new(0);
     let y_ptr = SendMutPtr(y.as_mut_ptr());
 
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for _ in 0..workers {
             let next_tile = &next_tile;
             sc.spawn(move || {
@@ -1425,7 +1425,7 @@ pub(crate) fn gemm_bf16_linear(
                 }
             });
         }
-    });
+    })
 }
 
 // ============================================================================
@@ -1446,7 +1446,7 @@ pub(crate) fn tiled_attention(
     dh: usize,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     attention_rows(q_h, k_h, v_h, out, n, nh, dh, nh, n, None, threads, is_cancelled)
 }
 
@@ -1458,7 +1458,7 @@ pub(crate) fn attention_rows(
     q_h: &[f32], k_h: &[f32], v_h: &[f32], out: &mut [f32], n: usize, nh: usize, dh: usize,
     kv_heads: usize, keys: usize, visible: Option<&[usize]>, threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     assert!(kv_heads > 0 && nh.is_multiple_of(kv_heads));
     assert_eq!(q_h.len(), n * nh * dh);
     assert_eq!(out.len(), q_h.len());
@@ -1466,7 +1466,7 @@ pub(crate) fn attention_rows(
     assert_eq!(v_h.len(), k_h.len());
     assert!(visible.is_none_or(|v| v.len() == n && v.iter().all(|i| (1..=keys).contains(i))));
     if is_cancelled() {
-        return;
+        return Ok(());
     }
     let h = nh * dh;
     let use_avx2 = super::cpu::has_avx2_fma();
@@ -1481,7 +1481,7 @@ pub(crate) fn attention_rows(
     let bk_panels = ATTN_BK.div_ceil(NR);
     let bq_blocks = ATTN_BQ.div_ceil(MR);
 
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for _ in 0..workers {
             let next_job = &next_job;
             sc.spawn(move || {
@@ -1676,7 +1676,7 @@ pub(crate) fn attention_rows(
                 }
             });
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -1734,7 +1734,7 @@ mod tests {
 
             let mut y_got = det_f32(4, m * n, 0.3);
             let mut y_ref = y_got.clone();
-            gemm_bf16_linear(&a, &packed, &mut y_got, m, add, 4, &|| false);
+            gemm_bf16_linear(&a, &packed, &mut y_got, m, add, 4, &|| false).unwrap();
 
             for i in 0..m {
                 for j in 0..n {
@@ -1770,7 +1770,7 @@ mod tests {
         let v = det_f32(12, nh * n * dh, 0.5);
 
         let mut got = vec![0.0f32; n * nh * dh];
-        tiled_attention(&q, &k, &v, &mut got, n, nh, dh, 4, &|| false);
+        tiled_attention(&q, &k, &v, &mut got, n, nh, dh, 4, &|| false).unwrap();
 
         let mut want = vec![0.0f32; n * nh * dh];
         for head in 0..nh {
@@ -1961,7 +1961,7 @@ mod tests {
 
         let pix_f32: Vec<f32> = pixels.iter().map(|&v| bf16_to_f32(v)).collect();
         let mut x = lin_ref(&pix_f32, n, &hv.front.patch);
-        let pos = pos_embed(&vs, &pos_table, gh, gw);
+        let pos = pos_embed(&vs, &pos_table, gh, gw).unwrap();
         for (xv, &pv) in x.iter_mut().zip(&pos) {
             *xv += bf16_to_f32(pv);
         }

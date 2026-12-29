@@ -179,6 +179,82 @@ impl DirectStageBackend {
         crate::engine::nemochonk::cards::lossless::admission::check(
             &spec, &arena, &packed, use_compact_reports, bf16_join, prefill_options,
         )?;
+        // All that can refuse the load without the card does so before the card opens.
+        let gdp_geom =
+            GdpGeometry::from_config(&spec.gdp, spec.norm_eps).map_err(|e| e.to_string())?;
+        let mut dsa_geom = DsaGeometry::from_spec(
+            &spec,
+            &spec.dsa,
+            arena.lane_state.kv_format,
+            arena.lane_state.indexer_format,
+        )
+        .map_err(|e| e.to_string())?
+        .with_decode_idx_fastpath(want_idx_fastpath)
+        .with_dsa_dense_short(want_dsa_dense_short)
+        .with_dsa_fp8_mme(want_dsa_fp8_mme)
+        .with_dsa_fp8_mme_decode(want_dsa_fp8_mme_decode)
+        .with_dsa_contig_kv(want_dsa_contig_kv);
+        dsa_geom.even_batches = std::env::var(FINE_SCAN_ENV)
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let mtp_dsa_geom = match &spec.mtp {
+            Some(mtp) if arena.mtp.is_some() => Some(
+                DsaGeometry::from_spec(
+                    &spec,
+                    &mtp.dsa,
+                    arena.lane_state.mtp_kv_format,
+                    arena.lane_state.mtp_indexer_format,
+                )
+                .map_err(|e| e.to_string())?
+                .with_decode_idx_fastpath(want_idx_fastpath)
+                .with_dsa_fp8_mme_decode(want_dsa_fp8_mme_decode)
+                .with_dsa_contig_kv(want_dsa_contig_kv),
+            ),
+            _ => None,
+        };
+
+        let mut dense_cfgs = BTreeMap::new();
+        let mut moe_cfgs = BTreeMap::new();
+        for blk_plan in &arena.blocks {
+            let blk = &spec.blocks[blk_plan.block_idx];
+            match &blk.ffn {
+                // (in the format of the block's planned weights)
+                Some(FfnSpec::Dense(_)) => {
+                    dense_cfgs.insert(blk.block_idx, DenseFfnConfig::from_block_with_precision(&spec, blk, formats.dense)?);
+                }
+                Some(FfnSpec::ShortcutMoe(_)) => {
+                    moe_cfgs.insert(
+                        blk.block_idx,
+                        MoeBlockConfig::from_block_with_precisions(&spec, blk, formats.dense, formats.moe_latent)?,
+                    );
+                }
+                None => {}
+            }
+        }
+        let mut mtp_moe_cfgs = Vec::new();
+        if let Some((_, mp)) = &arena.mtp {
+            for (_, lp) in &mp.layers {
+                mtp_moe_cfgs.push(MtpMoeConfig::from_spec_with_precision(
+                    &spec,
+                    lp.layer_idx,
+                    formats.drafter_layers,
+                )?);
+            }
+        }
+        let tap_writer = match tap_cfg.filter(|_| !committed) {
+            Some(cfg) => TapCaptureWriter::open_for_stage(
+                cfg,
+                arena.rank,
+                arena.world_size,
+                arena.block_start,
+                arena.block_end,
+            )?,
+            None => None,
+        };
+        let max_oov = match arena.mtp.as_ref().and_then(|(_, mp)| mp.draft_shortlist.as_ref()) {
+            Some((_, dp)) if u64::from(dp.shortlist_vocab) < spec.vocab_size => Some(resolve_shortlist_max_oov()?),
+            _ => None,
+        };
+        let packed_step_enabled = engine::packed_for_load(&formats)?;
         let mut arena = arena;
         gaudium_base::before_a_card()?;
         let mut reader_lease = None;
@@ -210,12 +286,15 @@ impl DirectStageBackend {
                 carry_verified_idle_state: true,
                 ..CompactSetupPolicy::NONE
             };
-            s.set_compact_setup_policy(policy)
-                .map_err(|e| format!("stage {} set_compact_setup_policy: {e}", arena.rank))?;
-            s.set_mme_report_limit(MME_REPORT_LIMIT)
-                .map_err(|e| format!("stage {} set_mme_report_limit: {e}", arena.rank))?;
-            s.set_mme_completion_reports(true)
-                .map_err(|e| format!("stage {} set_mme_completion_reports: {e}", arena.rank))?;
+            let set = s.set_compact_setup_policy(policy)
+                .map_err(|e| format!("stage {} set_compact_setup_policy: {e}", arena.rank))
+                .and_then(|_| s.set_mme_report_limit(MME_REPORT_LIMIT)
+                    .map_err(|e| format!("stage {} set_mme_report_limit: {e}", arena.rank)))
+                .and_then(|_| s.set_mme_completion_reports(true)
+                    .map_err(|e| format!("stage {} set_mme_completion_reports: {e}", arena.rank)));
+            if let Err(e) = set {
+                return Err(direct_owner::load_failed(e, s.close()));
+            }
             if std::thread::available_parallelism().map_or(0, |n| n.get()) >= 3 {
                 let _ = s.set_completion_spin_limit(Duration::from_millis(10));
             }
@@ -329,8 +408,7 @@ impl DirectStageBackend {
         let (arena_buf, border_banks_buf, sram_buf, bank, routes, mut report, vision) = match init_res {
             Ok(v) => v,
             Err(e) => {
-                let _ = session.close();
-                return Err(e);
+                return Err(crate::engine::direct_owner::load_failed(e, session.close()));
             }
         };
         let moe_scales_normal = report.moe_scales_normal.clone();
@@ -426,8 +504,7 @@ impl DirectStageBackend {
             match insight::Observations::new(&arena, model_dir, tap_cfg.cloned(), plan, share, &mut session, &arcs) {
                 Ok(o) => Some(Box::new(o)),
                 Err(e) => {
-                    let _ = session.close();
-                    return Err(e);
+                    return Err(crate::engine::direct_owner::load_failed(e, session.close()));
                 }
             }
         } else { None };
@@ -455,67 +532,6 @@ impl DirectStageBackend {
             sram_guard: SramFlightGuard::new(),
         })));
 
-        let gdp_geom =
-            GdpGeometry::from_config(&spec.gdp, spec.norm_eps).map_err(|e| e.to_string())?;
-        let mut dsa_geom = DsaGeometry::from_spec(
-            &spec,
-            &spec.dsa,
-            arena.lane_state.kv_format,
-            arena.lane_state.indexer_format,
-        )
-        .map_err(|e| e.to_string())?
-        .with_decode_idx_fastpath(want_idx_fastpath)
-        .with_dsa_dense_short(want_dsa_dense_short)
-        .with_dsa_fp8_mme(want_dsa_fp8_mme)
-        .with_dsa_fp8_mme_decode(want_dsa_fp8_mme_decode)
-        .with_dsa_contig_kv(want_dsa_contig_kv);
-        dsa_geom.even_batches = std::env::var(FINE_SCAN_ENV)
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let mtp_dsa_geom = match &spec.mtp {
-            Some(mtp) if arena.mtp.is_some() => Some(
-                DsaGeometry::from_spec(
-                    &spec,
-                    &mtp.dsa,
-                    arena.lane_state.mtp_kv_format,
-                    arena.lane_state.mtp_indexer_format,
-                )
-                .map_err(|e| e.to_string())?
-                .with_decode_idx_fastpath(want_idx_fastpath)
-                .with_dsa_fp8_mme_decode(want_dsa_fp8_mme_decode)
-                .with_dsa_contig_kv(want_dsa_contig_kv),
-            ),
-            _ => None,
-        };
-
-        let mut dense_cfgs = BTreeMap::new();
-        let mut moe_cfgs = BTreeMap::new();
-        for blk_plan in &arena.blocks {
-            let blk = &spec.blocks[blk_plan.block_idx];
-            match &blk.ffn {
-                // (in the format of the block's planned weights)
-                Some(FfnSpec::Dense(_)) => {
-                    dense_cfgs.insert(blk.block_idx, DenseFfnConfig::from_block_with_precision(&spec, blk, formats.dense)?);
-                }
-                Some(FfnSpec::ShortcutMoe(_)) => {
-                    moe_cfgs.insert(
-                        blk.block_idx,
-                        MoeBlockConfig::from_block_with_precisions(&spec, blk, formats.dense, formats.moe_latent)?,
-                    );
-                }
-                None => {}
-            }
-        }
-        let mut mtp_moe_cfgs = Vec::new();
-        if let Some((_, mp)) = &arena.mtp {
-            for (_, lp) in &mp.layers {
-                mtp_moe_cfgs.push(MtpMoeConfig::from_spec_with_precision(
-                    &spec,
-                    lp.layer_idx,
-                    formats.drafter_layers,
-                )?);
-            }
-        }
-
         let mut gdp_index_of_block = BTreeMap::new();
         for (i, g) in arena.lane_state.gdp_blocks.iter().enumerate() {
             gdp_index_of_block.insert(g.block_idx, i);
@@ -529,34 +545,15 @@ impl DirectStageBackend {
             .map(|_| LaneRuntimeState::new(num_gdp))
             .collect();
 
-        let tap_writer = match tap_cfg.filter(|_| !committed) {
-            Some(cfg) => TapCaptureWriter::open_for_stage(
-                cfg,
-                arena.rank,
-                arena.world_size,
-                arena.block_start,
-                arena.block_end,
-            )?,
-            None => None,
-        };
-
         let shortlist_is_identity = report.draft_shortlist_is_identity;
         let draft_group_tiles = std::mem::take(&mut report.draft_group_tiles);
         let (shortlist_gate, has_full_fp8_draft) =
             if let Some((_, mp)) = &arena.mtp {
                 if let Some((_, dp)) = &mp.draft_shortlist {
                     let full_fp8 = u64::from(dp.resident_vocab) == spec.vocab_size;
-                    let is_partial = u64::from(dp.shortlist_vocab) < spec.vocab_size;
-                    let gate = if is_partial && !report.draft_shortlist_ids.is_empty() {
-                        let max_oov = resolve_shortlist_max_oov()?;
-                        Some(DraftShortlistGate::default_from_ids(
-                            spec.vocab_size as usize,
-                            &report.draft_shortlist_ids,
-                            max_oov,
-                        ))
-                    } else {
-                        None
-                    };
+                    let gate = max_oov.filter(|_| !report.draft_shortlist_ids.is_empty()).map(|max_oov| {
+                        DraftShortlistGate::default_from_ids(spec.vocab_size as usize, &report.draft_shortlist_ids, max_oov)
+                    });
                     (gate, full_fp8)
                 } else {
                     (None, false)
@@ -569,7 +566,6 @@ impl DirectStageBackend {
 
         let (_, packed_pages) = trunk_page_shares(arena.lanes);
         let mtp_capacity = MtpProgramKey::capacity_for_lanes(arena.lanes);
-        let packed_step_enabled = engine::packed_for_load(&formats)?;
         let mut backend = Self {
             spec,
             arena,
@@ -633,47 +629,56 @@ impl DirectStageBackend {
             steps_in_tile: Vec::new(),
         };
 
+        // TODO(rusty-bends-overhaul): a load that fails behind the open closes its session and tells how that ended.
+        if let Err(e) = backend.start() {
+            return Err(direct_owner::load_failed(e, backend.drain_and_close()));
+        }
+
+        Ok((backend, shared, report))
+    }
+
+    /// Stages, clears and prepares all that the first request finds ready.
+    fn start(&mut self) -> Result<(), String> {
         // Claim the indexer code windows before prepared programs can own the
         // high pages. Only discovery runs here, including when prewarm is off.
-        let exact = !backend.arena.formats.fp8_mode && !backend.arena.formats.v2_experts;
-        if exact && backend.arena.lane_state.context_len > DSA_STAGE1_CHUNK {
-            let lane = backend.bound_lane(0)?;
-            let scratch = backend.arena.scratch.bind(backend.arena_base()?)?;
+        let exact = !self.arena.formats.fp8_mode && !self.arena.formats.v2_experts;
+        if exact && self.arena.lane_state.context_len > DSA_STAGE1_CHUNK {
+            let lane = self.bound_lane(0)?;
+            let scratch = self.arena.scratch.bind(self.arena_base()?)?;
             for (blocks, geom) in [
-                (&lane.sparse, Some(backend.dsa_geom)),
-                (&lane.mtp, backend.mtp_dsa_geom),
+                (&lane.sparse, Some(self.dsa_geom)),
+                (&lane.mtp, self.mtp_dsa_geom),
             ] {
                 if let (Some(block), Some(geom)) = (blocks.iter().find(|b| b.cache.idx_k_cache.is_some()), geom) {
-                    backend.ensure_dsa_steps_staged(&indexer_pins(geom, block.cache, scratch)?)?;
+                    self.ensure_dsa_steps_staged(&indexer_pins(geom, block.cache, scratch)?)?;
                 }
             }
         }
 
         // Zero every lane's GDP state on open so fresh lanes start cleanly.
-        for lane in 0..backend.arena.lanes {
-            backend.reset_lane(lane)?;
+        for lane in 0..self.arena.lanes {
+            self.reset_lane(lane)?;
         }
 
         // Pre-warm hot decode & wide-prefill programs at load time (parallel across all N cards)
         // so both the first prompt tiles (2K/8K/32K) and first user token pay 0 ms compile overhead.
-        let prewarm_enabled = !backend.bypass_decode_cache
+        let prewarm_enabled = !self.bypass_decode_cache
             && std::env::var("GAUDIUM_NEMO_PREWARM")
                 .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
         #[cfg(feature = "rapid-stage")]
         super::super::rapid::opened("prewarm", &u8::from(prewarm_enabled));
         if prewarm_enabled {
             // (a load all in BF16 has room for both, as its admission checked)
-            let prompt_first = prefill_room::prompt_first(&tiles, backend.arena.border_rows) && !backend.checked_tiles();
+            let prompt_first = prefill_room::prompt_first(&self.prefill_options.tiles, self.arena.border_rows) && !self.checked_tiles();
             if prompt_first {
-                backend.prewarm_hot_prefill_programs()?;
+                self.prewarm_hot_prefill_programs()?;
             }
-            backend.with_step_memory(Self::prewarm_hot_decode_programs)?;
+            self.with_step_memory(Self::prewarm_hot_decode_programs)?;
             if !prompt_first {
-                backend.prewarm_hot_prefill_programs()?;
+                self.prewarm_hot_prefill_programs()?;
             }
         }
-
-        Ok((backend, shared, report))
+        Ok(())
     }
 }
 

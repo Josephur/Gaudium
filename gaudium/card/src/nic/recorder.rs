@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use gaudium_base::threads::{self, JoinHandle};
 use std::time::Duration;
 
 use super::cores::CoreLink;
@@ -69,9 +69,9 @@ impl RecorderThread {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("gdm-nic-recorder".into())
-            .spawn(move || run(core, s2))
+        let builder = std::thread::Builder::new()
+            .name("gdm-nic-recorder".into());
+        let thread = threads::spawn_on(builder, move || run(core, s2))
             .map_err(|e| eprintln!("[gaudium] {}: no thread: {e}", super::options::RECORDER_FLAG))
             .ok()?;
         // the waterfall is the core's only once its reader runs (the host's recorder feeds it until then)
@@ -88,7 +88,7 @@ impl RecorderThread {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = t.join();
+            let _ = threads::wait(t);
         }
         waterfall::set_source(true, false);
     }

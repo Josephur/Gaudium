@@ -193,7 +193,8 @@ impl Drop for Lease {
             return;
         }
         let (slow, longest) = (reads.slow, reads.longest);
-        let Ok(log) = std::thread::Builder::new().name("gaudium-grant-log".into()).spawn(move || {
+        let builder = std::thread::Builder::new().name("gaudium-grant-log".into());
+        let Ok(log) = crate::threads::spawn_on(builder, move || {
             eprintln!(
                 "[gaudium] Direct grant: {slow} holder reads over {} ms, longest {:.1} ms",
                 SLOW_READ.as_millis(), longest.as_secs_f64() * 1e3,
@@ -207,7 +208,7 @@ impl Drop for Lease {
             }
             std::thread::sleep(left.min(Duration::from_millis(1)));
         }
-        let _ = log.join();
+        let _ = crate::threads::wait(log);
     }
 }
 

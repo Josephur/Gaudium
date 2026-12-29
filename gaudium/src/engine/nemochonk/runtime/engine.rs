@@ -474,18 +474,11 @@ pub const NEMOCHONK_MAX_CTX: u64 = 1_048_576;
 /// Resolves the ordered PCI card list from an explicit `--cards` option, `GAUDIUM_CARDS`, or
 /// `IG_PCI` (whitespace- or comma-separated).
 pub fn resolve_cards_list(explicit: Option<&str>) -> Result<String, String> {
-    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(s.split_whitespace().collect::<Vec<_>>().join(","));
-    }
-    for env_key in ["GAUDIUM_CARDS", "IG_PCI"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let joined = val.split_whitespace().collect::<Vec<_>>().join(",");
-            if !joined.is_empty() {
-                return Ok(joined);
-            }
-        }
-    }
-    Err("NemoChonk requires --cards <pci0[,pci1,...]> (or GAUDIUM_CARDS / IG_PCI)".into())
+    let blank = |s: &str| s.trim().is_empty();
+    crate::engine::multi_card::pci::named_cards(explicit.filter(|s| !blank(s)))
+        .or_else(|| std::env::var("IG_PCI").ok().filter(|s| !blank(s)))
+        .map(|list| list.split_whitespace().collect::<Vec<_>>().join(","))
+        .ok_or_else(|| "NemoChonk requires --cards <pci0[,pci1,...]> (or GAUDIUM_CARDS / IG_PCI)".into())
 }
 
 /// Resolved multi-card launch plan produced before opening any card.
@@ -1785,7 +1778,7 @@ impl GenEngine for NemoChonkEngine {
                 if let Some(tok) = ev.as_token() {
                     let (ack, heard) = std::sync::mpsc::sync_channel(1);
                     if tok_tx.send((tok, at_once.then_some(ack))).is_ok() && at_once {
-                        let _ = heard.recv();
+                        let _ = crate::threads::recv(&heard);
                     }
                 } else if let LaneOut::Done(d) = ev {
                     *r_out.lock().unwrap() = Some((d.report, d.vision));
@@ -1816,7 +1809,7 @@ impl GenEngine for NemoChonkEngine {
             _ => None,
         };
 
-        let sched_res = std::thread::scope(|s| {
+        let sched_res = crate::threads::scope_result(|s| {
             let worker = s.spawn(move || {
                 if spec_on {
                     serve_single_with_vision(cluster, drafter, cfg, job, prefix, pace, vision_rt)
@@ -1846,12 +1839,16 @@ impl GenEngine for NemoChonkEngine {
                             }
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        #[cfg(feature = "openrattle-native")]
+                        if worker.is_finished() {
+                            break;
+                        }
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            worker
-                .join()
+            crate::threads::wait(worker)
                 .unwrap_or_else(|_| Err("NemoChonk scheduler thread panicked".into()))
         });
 
