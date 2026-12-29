@@ -1636,7 +1636,10 @@ impl Taps {
         let (nkv, elem) = (m.nkv, kv_cache::elem_bytes(m.kv_dtype));
         let row1 = m.dh * elem;
         let positions = valid.min(65_536);
-        let mut record = tap_file::KeysRecord::new(units.len());
+        const RECORD_KIND_KEYS: u32 = 3;
+        let mut record = Vec::new();
+        record.extend_from_slice(&RECORD_KIND_KEYS.to_le_bytes());
+        record.extend_from_slice(&(units.len() as u32).to_le_bytes());
         for l in units {
             let cache = m.key_cache(l, |n| kv_addr.get(n).copied()).map_err(|e| format!("tap capture: {e}"))?;
             // `rows` rows of head `g` from the start of cache chunk `ch`, `row1` bytes each
@@ -1669,10 +1672,14 @@ impl Taps {
                     }
                 }
             }
-            record.unit(l as u32, positions as u32, elem as u32, &out);
+            for word in [l as u32, positions as u32, elem as u32] {
+                record.extend_from_slice(&word.to_le_bytes());
+            }
+            record.extend_from_slice(&out);
         }
         let c = self.capture.as_mut().expect("capture");
-        c.writer.keys(record).map_err(|e| format!("{}: {}: {e}", options::CAPTURE_FLAG, c.path.display()))
+        c.writer.write_record(&record).and_then(|()| c.writer.flush())
+            .map_err(|e| format!("{}: {}: {e}", options::CAPTURE_FLAG, c.path.display()))
     }
 }
 

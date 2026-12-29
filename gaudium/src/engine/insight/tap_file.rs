@@ -9,7 +9,6 @@ pub const RECORD_KIND_STEP: u32 = 2;
 pub const TAP_KIND_HIDDEN: u32 = 0;
 
 const RECORD_KIND_REQUEST: u32 = 1;
-const RECORD_KIND_KEYS: u32 = 3;
 const TAP_KIND_QUERY: u32 = 1;
 
 pub(crate) struct Geometry {
@@ -71,26 +70,7 @@ impl StepRecord {
     }
 }
 
-pub(crate) struct KeysRecord(Vec<u8>);
-
-impl KeysRecord {
-    pub(crate) fn new(units: usize) -> Self {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&RECORD_KIND_KEYS.to_le_bytes());
-        bytes.extend_from_slice(&(units as u32).to_le_bytes());
-        Self(bytes)
-    }
-
-    /// The keys of one unit, in position, KV head, channel order.
-    pub(crate) fn unit(&mut self, unit: u32, positions: u32, elem_bytes: u32, data: &[u8]) {
-        for word in [unit, positions, elem_bytes] {
-            self.0.extend_from_slice(&word.to_le_bytes());
-        }
-        self.0.extend_from_slice(data);
-    }
-}
-
-pub(crate) struct Writer<W: Write>(BufWriter<W>);
+pub(crate) struct Writer<W: Write>(Option<BufWriter<W>>);
 
 impl<W: Write> Writer<W> {
     pub(crate) fn new<N: AsRef<str>>(
@@ -98,7 +78,7 @@ impl<W: Write> Writer<W> {
         shape: Geometry,
         tensors: impl ExactSizeIterator<Item = (N, TapKind, u32)>,
     ) -> io::Result<Self> {
-        let mut file = BufWriter::with_capacity(1 << 20, output);
+        let mut writer = Self(Some(BufWriter::with_capacity(1 << 20, output)));
         let mut header = GDMTAPS_MAGIC.to_vec();
         for word in [
             shape.hidden,
@@ -121,32 +101,47 @@ impl<W: Write> Writer<W> {
             header.extend_from_slice(&kind.to_le_bytes());
             header.extend_from_slice(&unit.to_le_bytes());
         }
-        file.write_all(&header)?;
-        Ok(Self(file))
+        writer.write_record(&header)?;
+        Ok(writer)
     }
 
     pub(crate) fn begin_request(&mut self, prompt: &[i32]) -> io::Result<()> {
         let count = u32::try_from(prompt.len()).map_err(io::Error::other)?;
+        let mut record = Vec::with_capacity(8 + std::mem::size_of_val(prompt));
         for word in [RECORD_KIND_REQUEST, count]
             .into_iter()
             .chain(prompt.iter().map(|&token| token as u32))
         {
-            self.0.write_all(&word.to_le_bytes())?;
+            record.extend_from_slice(&word.to_le_bytes());
         }
-        Ok(())
+        self.write_record(&record)
     }
 
     pub(crate) fn step(&mut self, record: StepRecord) -> io::Result<()> {
-        self.0.write_all(&record.0)
+        self.write_record(&record.0)
     }
 
-    pub(crate) fn keys(&mut self, record: KeysRecord) -> io::Result<()> {
-        self.0.write_all(&record.0)?;
-        self.flush()
+    pub(super) fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.with_file(|file| file.write_all(bytes))
     }
 
     pub(crate) fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.with_file(Write::flush)
+    }
+
+    fn with_file(
+        &mut self,
+        write: impl FnOnce(&mut BufWriter<W>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let file = self.0.as_mut().ok_or_else(|| {
+            io::Error::other("tap capture file is closed after an earlier write failure")
+        })?;
+        let result = write(file);
+        if result.is_err() {
+            // A partial record cannot be repaired by appending. Disarm BufWriter's drop flush too.
+            let _ = self.0.take().map(BufWriter::into_parts);
+        }
+        result
     }
 }
 
@@ -185,9 +180,7 @@ mod tests {
         step.tensor(&[0, 1, 2, 3, 4, 5, 6, 7]);
         step.tensor(&[]);
         writer.step(step)?;
-        let mut keys = KeysRecord::new(1);
-        keys.unit(1, 2, 2, &[1, 2, 3, 4, 5, 6, 7, 8]);
-        writer.keys(keys)?;
+        writer.flush()?;
         drop(writer);
 
         let expected = b"GDMTAPS1\
@@ -198,10 +191,62 @@ mod tests {
             \x02\0\0\0\x01\0\0\0\x01\0\0\0\x04\0\0\0\x02\0\0\0\x0c\0\0\0\0\0\0\0\
             \x08\0\0\0\x09\0\0\0\0\0\0\xbf\
             \xff\xff\xff\xff\x0a\0\0\0\0\0\xc0\x7f\
-            \x08\0\0\0\0\x01\x02\x03\x04\x05\x06\x07\0\0\0\0\
-            \x03\0\0\0\x01\0\0\0\x01\0\0\0\x02\0\0\0\x02\0\0\0\
-            \x01\x02\x03\x04\x05\x06\x07\x08";
+            \x08\0\0\0\0\x01\x02\x03\x04\x05\x06\x07\0\0\0\0";
         assert_eq!(output, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_append_after_a_partial_write() -> io::Result<()> {
+        struct FailsOnce<'a>(&'a mut Vec<u8>, Option<usize>);
+
+        impl Write for FailsOnce<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = match self.1 {
+                    Some(0) => {
+                        self.1 = None;
+                        return Err(io::Error::other("injected write failure"));
+                    }
+                    Some(remaining) => {
+                        let count = remaining.min(bytes.len());
+                        self.1 = Some(remaining - count);
+                        count
+                    }
+                    None => bytes.len(),
+                };
+                self.0.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // A short record hits the failure during flush. A large one bypasses BufWriter.
+        for prompt_len in [2, 1 << 18] {
+            let mut output = Vec::new();
+            let limit = 32 + 8 + 5; // Header, request prefix, and one and a quarter tokens.
+            let mut writer = Writer::new(
+                FailsOnce(&mut output, Some(limit)),
+                Geometry {
+                    hidden: 2,
+                    kv_heads: 1,
+                    query_heads_per_kv_head: 1,
+                    head_dim: 2,
+                    kv_elem_bytes: 2,
+                },
+                std::iter::empty::<(&str, TapKind, u32)>(),
+            )?;
+            let error = writer
+                .begin_request(&vec![42; prompt_len])
+                .and_then(|()| writer.flush());
+            assert_eq!(error.unwrap_err().to_string(), "injected write failure");
+            assert!(writer.begin_request(&[43]).is_err());
+            assert!(writer.flush().is_err());
+            drop(writer);
+            assert_eq!(output.len(), limit);
+        }
         Ok(())
     }
 }
