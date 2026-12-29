@@ -239,9 +239,7 @@ impl Adapter<'_> {
                 &[(r.hbm, r.layout.capped, r.layout.lists)],
             )?;
         } else if let Some(old) = r.progs.take() {
-            old.all()
-                .into_iter()
-                .fold(Ok(()), |done, dag| done.and(r.session.release(dag)))?;
+            crate::engine::direct_prefix::release(&mut r.session, old.all())?;
         }
         rapid_family::check_pages(&mut self.free, r.session.free_command_pages())?;
         Ok(())

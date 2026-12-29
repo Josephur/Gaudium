@@ -117,34 +117,64 @@ fn own_probes() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Str
     OWN_PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-thread_local! {
-    /// What [`set_own_probes`] said inside [`planned_apart`] on this thread.
-    static APART: std::cell::RefCell<Option<std::collections::BTreeMap<String, bool>>> = const { std::cell::RefCell::new(None) };
+#[derive(Default)]
+struct ApartState {
+    probes: std::collections::BTreeMap<String, bool>,
+    several_models: Option<bool>,
+    notes: Vec<Unavailable>,
 }
 
-/// `plan` with what it says about probes kept to itself: a plan that nobody loads, for the model
-/// screen, leaves the models of the running server as they are.
-// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had before.
+thread_local! {
+    /// Per-thread planning state inside [`planned_apart`]: keeps speculative probe,
+    /// several-model, and availability-note decisions off the running server's globals.
+    static APART: std::cell::RefCell<Option<ApartState>> = const { std::cell::RefCell::new(None) };
+    /// When set on the current thread by [`without_options`], [`get`] returns [`Options::default`],
+    /// matching a standalone child process (such as `gaudium --fp8-calibrate`).
+    static CLEAR_OPTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on this thread with all NIC front options cleared (`Options::default()`), matching
+/// a standalone child process (such as `gaudium --fp8-calibrate`) that inherits none of the
+/// serving process's `--observatory`, `--context-radar`, `--mind-reader`, `--steer`, or capture
+/// options.
+// TODO(rusty-bends-overhaul): scoped child planning sees default NIC options without mutating
+// process-wide `OPTIONS` or `DISABLED`, and always restores prior state on return or unwind.
+pub fn without_options<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CLEAR_OPTIONS.set(self.0);
+        }
+    }
+    let _back = Back(CLEAR_OPTIONS.replace(true));
+    f()
+}
+
+/// `plan` with what it says about probes, model count, and availability notes kept to itself: a
+/// speculative plan that nobody loads, for the model screen or registration preflight, leaves the
+/// running server's globals untouched.
+// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had
+// before, `several_models()` equals its prior value, and global `LOAD_NOTES` is never mutated.
 pub fn planned_apart<T>(plan: impl FnOnce() -> T) -> T {
-    struct Back(Option<std::collections::BTreeMap<String, bool>>);
+    struct Back(Option<ApartState>);
     impl Drop for Back {
         fn drop(&mut self) {
             APART.set(self.0.take());
         }
     }
-    let _back = Back(APART.replace(Some(Default::default())));
+    let _back = Back(APART.replace(Some(ApartState::default())));
     plan()
 }
 
 fn makes_own_probes(id: &str) -> bool {
-    APART.with_borrow(|a| a.as_ref().and_then(|a| a.get(id).copied())).unwrap_or_else(|| own_probes().contains(id))
+    APART.with_borrow(|a| a.as_ref().and_then(|a| a.probes.get(id).copied())).unwrap_or_else(|| own_probes().contains(id))
 }
 
 /// Says whether model `id` makes its own probes where one file is named for every model: the
 /// server decides it from the checkpoint before it plans the model's memory. Returns whether
 /// this changed for the server.
 pub fn set_own_probes(id: &str, own: bool) -> bool {
-    if APART.with_borrow_mut(|a| a.as_mut().map(|a| a.insert(id.to_string(), own)).is_some()) {
+    if APART.with_borrow_mut(|a| a.as_mut().map(|a| a.probes.insert(id.to_string(), own)).is_some()) {
         return false;
     }
     let mut ids = own_probes();
@@ -339,6 +369,10 @@ fn subset(mut o: Options, bits: u8) -> Options {
 }
 
 pub fn get() -> &'static Options {
+    static EMPTY: OnceLock<Options> = OnceLock::new();
+    if CLEAR_OPTIONS.get() {
+        return EMPTY.get_or_init(Options::default);
+    }
     static SETS: [OnceLock<Options>; 8] = [const { OnceLock::new() }; 8];
     let bits = DISABLED.load(Ordering::Acquire);
     if bits == 0 { return configured(); }
@@ -361,14 +395,25 @@ fn setup_only_removes_granted_taps() {
 static SEVERAL_MODELS: AtomicBool = AtomicBool::new(false);
 
 /// Says that this process serves several models (a server with more than one). Called once by
-/// the server before it loads any; a process that never calls it serves one model.
+/// the server before it loads any; a process that never calls it serves one model. Inside
+/// [`planned_apart`], updates only the thread-local speculative state.
 pub fn set_several_models(several: bool) {
-    SEVERAL_MODELS.store(several, Ordering::Relaxed);
+    let scoped = APART.with_borrow_mut(|a| {
+        let Some(state) = a.as_mut() else { return false };
+        state.several_models = Some(several);
+        true
+    });
+    if !scoped {
+        SEVERAL_MODELS.store(several, Ordering::Relaxed);
+    }
 }
 
-/// Whether this process serves several models (set by [`set_several_models`]).
+/// Whether this process serves several models (set by [`set_several_models`], or its scoped
+/// value inside [`planned_apart`]).
 pub fn several_models() -> bool {
-    SEVERAL_MODELS.load(Ordering::Relaxed)
+    APART
+        .with_borrow(|a| a.as_ref().and_then(|state| state.several_models))
+        .unwrap_or_else(|| SEVERAL_MODELS.load(Ordering::Relaxed))
 }
 
 /// Records that the load running now serves its model without `flag`, which was asked for
@@ -382,15 +427,26 @@ pub fn note_off(flag: &'static str, why: String) {
 /// serves this model alone ends the load with it.
 pub fn leave_off(model: &str, flags: &[&'static str], why: &str) -> Result<(), String> {
     let off = left_off(several_models(), flags, why)?;
-    let mut notes = LOAD_NOTES.lock().unwrap();
-    let before = notes.len();
-    for u in off {
-        if !notes.iter().any(|n| n.flag == u.flag) {
-            notes.push(u);
+    let scoped = APART.with_borrow_mut(|a| {
+        let Some(state) = a.as_mut() else { return false };
+        for u in &off {
+            if !state.notes.iter().any(|n| n.flag == u.flag) {
+                state.notes.push(u.clone());
+            }
         }
-    }
-    if notes.len() > before {
-        eprintln!("[nic] {model} is served without what was asked for: {why}");
+        true
+    });
+    if !scoped {
+        let mut notes = LOAD_NOTES.lock().unwrap();
+        let before = notes.len();
+        for u in off {
+            if !notes.iter().any(|n| n.flag == u.flag) {
+                notes.push(u);
+            }
+        }
+        if notes.len() > before {
+            eprintln!("[nic] {model} is served without what was asked for: {why}");
+        }
     }
     Ok(())
 }
@@ -428,14 +484,14 @@ pub fn load_notes() -> Vec<Unavailable> {
 /// load. `fit`: the answer of `nc_feature`; `shape_ok`: the model fits the feature; `why`: the
 /// reason it cannot run, used when it does not.
 pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<bool, String> {
-    note(decide_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, fit, shape_ok, why))
+    note(decide_with(several_models(), flag, fit, shape_ok, why))
 }
 
 /// The load's decision for one feature an engine with step taps was asked for
 /// (`verified::it_use`): it runs where its core answers and the model's shape fits; otherwise
 /// [`decide`]'s rule. `cores`: the feature's core answers; `shape_ok`: the model fits it.
 pub fn decide_tapped(flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<bool, String> {
-    note(decide_tapped_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, cores, shape_ok, why))
+    note(decide_tapped_with(several_models(), flag, cores, shape_ok, why))
 }
 
 fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<Option<Unavailable>, String> {
@@ -445,11 +501,20 @@ fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: 
 fn note(d: Result<Option<Unavailable>, String>) -> Result<bool, String> {
     match d {
         Ok(Some(u)) => {
-            // (a load may plan more than once; the first reason stands)
-            let mut notes = LOAD_NOTES.lock().unwrap();
-            if !notes.iter().any(|n| n.flag == u.flag) {
-                eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
-                notes.push(u);
+            let scoped = APART.with_borrow_mut(|a| {
+                let Some(state) = a.as_mut() else { return false };
+                if !state.notes.iter().any(|n| n.flag == u.flag) {
+                    state.notes.push(u.clone());
+                }
+                true
+            });
+            if !scoped {
+                // (a load may plan more than once; the first reason stands)
+                let mut notes = LOAD_NOTES.lock().unwrap();
+                if !notes.iter().any(|n| n.flag == u.flag) {
+                    eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
+                    notes.push(u);
+                }
             }
             Ok(false)
         }
@@ -807,6 +872,51 @@ mod tests {
         let (cap_o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/tmp/out", CAPTURE_TENSORS_FLAG, "L0_out"])).unwrap();
         let cap = untapped_reason_with(&cap_o, "embedding", "no decode steps", |_flag, _why| Ok(true));
         assert!(cap.is_err());
+    }
+
+    #[test]
+    fn planned_apart_scopes_several_models_and_load_notes_across_return_and_panic() {
+        let before = load_notes();
+        planned_apart(|| {
+            set_several_models(false);
+            assert!(!several_models());
+            planned_apart(|| {
+                set_several_models(true);
+                assert!(several_models());
+                note_off("--speculative-flag", "speculative reason".into());
+                leave_off("spec-model", &["--speculative-leave"], "speculative leave").unwrap();
+            });
+            assert!(!several_models());
+            let panicked = std::panic::catch_unwind(|| {
+                planned_apart(|| {
+                    set_several_models(true);
+                    note_off("--panic-flag", "panic reason".into());
+                    assert!(several_models());
+                    panic!("simulated speculative planner failure");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(!several_models());
+        });
+        assert_eq!(load_notes(), before);
+    }
+
+    #[test]
+    fn without_options_scopes_get_to_default_across_return_and_panic() {
+        assert!(!CLEAR_OPTIONS.get());
+        without_options(|| {
+            assert!(CLEAR_OPTIONS.get());
+            assert_eq!(get(), &Options::default());
+            let panicked = std::panic::catch_unwind(|| {
+                without_options(|| {
+                    assert_eq!(get(), &Options::default());
+                    panic!("simulated calibration preflight panic");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(CLEAR_OPTIONS.get());
+        });
+        assert!(!CLEAR_OPTIONS.get());
     }
 }
 
