@@ -33,3 +33,26 @@ pub(super) fn step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
     };
     Traffic::from_graph_kinds(&build_q4_direct_decode_step_graph(spec, lmax, nch), rules, &kind)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The products name one expert's matrix. The model charges every expert a row selects, no more.
+    #[test]
+    fn byte_model_charges_the_selected_experts() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let (k0, half) = (step(&spec, 2 * KV_CHUNK, 2), {
+            let mut s = spec.clone();
+            s.experts_per_tok /= 2;
+            step(&s, 2 * KV_CHUNK, 2)
+        });
+        let weights = |t: &Traffic| t.by_kind(Kind::Weight as usize);
+        // 35B parameters in BF16 are ~70 GB; the active ones and the head a few GB
+        assert!(weights(&k0) > 2e9 && weights(&k0) < 15e9, "weights {}", weights(&k0));
+        let expert = (3 * spec.hidden * spec.moe_intermediate * 2 * spec.n_layers) as f64;
+        let four = weights(&k0) - weights(&half);
+        assert!(four > 3.9 * expert && four < 4.2 * expert, "four experts a layer {four}, one {expert}");
+        assert_ne!(step_key(1, false), step_key(1, true));
+    }
+}
