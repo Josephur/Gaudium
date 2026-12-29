@@ -15,6 +15,57 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
+fn mock_pump_can_send_a_full_prompt_tile_before_the_worker_reads() {
+    use std::sync::mpsc;
+
+    let (parent, mut worker) = UnixStream::pair().unwrap();
+    let limit = Duration::from_secs(10);
+    for socket in [&parent, &worker] {
+        socket.set_read_timeout(Some(limit)).unwrap();
+        socket.set_write_timeout(Some(limit)).unwrap();
+    }
+    // A single-stage tile also carries the next token for online draft priming.
+    let tile = WorkerCmd::RunTile {
+        step_seq: 1,
+        input_tokens: (0..=1024).collect(),
+        tile: TileArgs { lane: 0, start_pos: 0, active_rows: 1024, tile_rows: 1024 },
+        want_logits: false,
+    };
+    let (tx, rx) = mpsc::channel();
+    tx.send(tile.clone()).unwrap();
+    tx.send(WorkerCmd::Close).unwrap();
+    drop(tx);
+    let (sent, ready) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        // The pump only takes Close after it has flushed the entire tile.
+        ready.recv_timeout(limit).expect("tile send depended on a concurrent reader");
+        assert_eq!(read_cmd(&mut worker).unwrap(), tile);
+        write_reply(&mut worker, &WorkerReply::TileDone {
+            step_seq: 1, output_token: None, logits_f32: Vec::new(), compute_us: 0.,
+            rx_hop: None, tx_hop: None, counts: None,
+        }).unwrap();
+        assert_eq!(read_cmd(&mut worker).unwrap(), WorkerCmd::Close);
+        write_reply(&mut worker, &WorkerReply::Closed).unwrap();
+    });
+    let live = super::super::telemetry::cluster_reporter(1);
+    pump_card(
+        &parent, (&live, 0), rx,
+        |cmd| {
+            if *cmd == WorkerCmd::Close {
+                sent.send(()).unwrap();
+            }
+            cmd.clone()
+        },
+        |reply, cmd| {
+            assert_eq!(reply.step_seq(), cmd.step_seq());
+            true
+        },
+        |err| panic!("{err}"),
+    );
+    peer.join().unwrap();
+}
+
+#[test]
 fn a_tile_never_overtakes_an_earlier_command_on_its_lane() {
     let (_tx, rx) = std::sync::mpsc::channel();
     let mut inbox = Inbox {
