@@ -124,8 +124,7 @@ fn linear_stage_programs(session: &mut DagSession, pairs: &[(Span, Span)], save:
                 })
                 .collect::<Result<Vec<_>>>()?;
             let program = session.prepare(|_| Ok(nodes))?;
-            session.verify_program(&program)?;
-            Ok(program)
+            direct_prefix::verified(session, program)
         },
         |s, p| direct_prefix::release(s, [p]),
     )

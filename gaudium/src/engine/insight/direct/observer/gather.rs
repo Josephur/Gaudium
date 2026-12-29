@@ -9,7 +9,7 @@
 //! - **Routed `routes`**: gathers `L{l}_rid` (`top_k` little-endian `i32` expert IDs
 //!   per layer) for the active row of one or several lanes into the same planned
 //!   staging buffer and decodes/validates distinct IDs in `0..experts`.
-use crate::engine::direct_prefix::one_way;
+use crate::engine::{direct_prefix::{one_way, release}, direct_refusal::{left_something, preparation_failed}};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
@@ -191,11 +191,18 @@ pub(crate) fn align_copy_span(buf: ResidentBuffer, span: Span, copy_bytes: u64) 
     buf.span().subspan(off, copy_bytes).map_err(|e| e.to_string())
 }
 
-/// Releases a set of prepared gather programs back to the session's command pool.
-pub(crate) fn release_dags(session: &mut DagSession, dags: impl IntoIterator<Item = PreparedDag>) {
-    for p in dags {
-        let _ = session.release(p);
-    }
+/// Leaves out the gather `what`, which could not be prepared for `why`, and releases what was `made` of it.
+/// The observer goes on without it, but not behind a program that could not be released.
+pub(crate) fn skip(session: &mut DagSession, what: &str, why: String, made: impl IntoIterator<Item = PreparedDag>) -> Result<(), String> {
+    let skipped = left_out(what, why, release(session, made))?;
+    eprintln!("[gaudium] {skipped}");
+    Ok(())
+}
+
+// TODO(rusty-bends-overhaul): a gather is left out only where every program of it was released.
+fn left_out(what: &str, why: String, undo: Result<(), impl Into<Box<dyn std::error::Error>>>) -> Result<String, String> {
+    let why = preparation_failed(why, undo).to_string();
+    if left_something(&why) { Err(format!("{what}: {why}")) } else { Ok(format!("{what} skipped: {why}")) }
 }
 
 /// Runs one or more prepared eDMA copy programs in a single streamed sequence so
@@ -273,8 +280,8 @@ pub(crate) fn prepare_gather(
         match one_way(session, &moves, [buf.span(), staging.span()]) {
             Ok(mut built) => programs.append(&mut built),
             Err(e) => {
-                release_dags(session, programs);
-                return Err(format!("Direct observatory gather: {e}"));
+                let why = format!("Direct observatory gather: {e}");
+                return Err(preparation_failed(why, release(session, programs)).to_string());
             }
         }
     }
@@ -343,6 +350,23 @@ pub(crate) fn extract_lane_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gather without room is left out. One that left a program behind, itself or in the parts made before
+    /// it, ends the load with both errors.
+    #[test]
+    fn a_gather_is_left_out_only_when_all_of_it_was_released() {
+        const FULL: &str = "insufficient free shared HBM command pages";
+        let inner = preparation_failed(FULL, Err("part 0 busy")).to_string();
+        assert_eq!(left_out("gather", FULL.into(), Ok::<_, String>(())), Ok(format!("gather skipped: {FULL}")));
+        for (why, undo, causes) in [
+            (FULL, Err("bank 0 busy"), &["bank 0 busy"][..]),
+            (&inner, Ok(()), &["part 0 busy"]),
+            (&inner, Err("bank 0 busy"), &["part 0 busy", "bank 0 busy"]),
+        ] {
+            let told = left_out("gather", why.into(), undo).unwrap_err();
+            assert!(told.starts_with(&format!("gather: {FULL}")) && causes.iter().all(|c| told.contains(c)), "{told}");
+        }
+    }
 
     #[test]
     fn bf16_u8_encoding_is_monotonic_and_preserves_zero_and_nonfinite() {

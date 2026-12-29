@@ -3147,7 +3147,6 @@ impl Qwen4Engine {
             ));
         }
         let gather_max = prefill_tile.max(max_decode_t);
-        let required_ple = ple.as_ref().map_or(Ok(0), |p| p.minimum_device_bytes(cfg, gather_max))?;
         let api =
             Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
         let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());

@@ -267,8 +267,9 @@ fn rows_of(res: &mut Resident, x: Span, n: usize) -> Reply<Vec<Vec<f32>>> {
 
 /// Runs the check and then a greedy generation of `max_new` tokens; prints one line per result.
 pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Reply<()> {
-    let card = crate::engine::direct_hbm::limit().ok();
-    let adm = admit(cfg, card, false)?;
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
+    let card = crate::engine::direct_hbm::limit_for(cfg)?;
+    let adm = admit(cfg, Some(card), false)?;
     adm.report.log_plan();
     if prompt.is_empty() {
         return Err("the check needs a prompt".into());
@@ -725,5 +726,37 @@ mod tests {
         assert!((y[0] - 3.0 / rms).abs() < 1e-6);
         let (rel, max) = compare(&[vec![1.0, 2.0]], &[vec![1.0, 2.0]]);
         assert_eq!((rel, max), (0.0, 0.0));
+    }
+
+    #[test]
+    fn check_refuses_pci_placement_and_requires_physical_card() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+
+        const G: u64 = 1 << 30;
+        let unequal = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(48 * G))],
+            Ok(Some(std::path::PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(unequal, || {
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.cards = Some("02:00.0".into());
+            let err = check(&cfg, Path::new("h6"), &[1, 2], 4).unwrap_err();
+            assert!(
+                err.contains("GAUDIUM_CARDS") && err.contains("02:00.0"),
+                "in-process Gemma check must refuse PCI placement before planning: {err}"
+            );
+        });
+
+        let cardless = TestFixture::from_cards(&[], Ok(None));
+        with_test_probes(cardless, || {
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.cards = None;
+            cfg.hbm_limit_bytes = Some(48 * G);
+            let err = check(&cfg, Path::new("h6"), &[1, 2], 4).unwrap_err();
+            assert!(
+                err.contains("no card is on this machine"),
+                "live Gemma check must require a physical card: {err}"
+            );
+        });
     }
 }

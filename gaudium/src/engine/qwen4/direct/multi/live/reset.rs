@@ -120,8 +120,7 @@ pub(super) fn once(s: &mut Session<'_, '_>, zero: Span, spans: &[Span]) -> Resul
         let copy = EdmaTransfer::linear(from, to, to.bytes().try_into()?, Element::U32)?;
         let programs = crate::engine::direct_prefix::copy_programs(s.s, &[copy])?;
         let ran = super::settle::run(s.s, &programs);
-        crate::engine::direct_prefix::release(s.s, programs)?;
-        ran?;
+        crate::engine::direct_close::both(ran, crate::engine::direct_prefix::release(s.s, programs))?;
     }
     Ok(())
 }
