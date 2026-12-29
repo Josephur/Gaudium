@@ -42,7 +42,7 @@ pub use pipeline_check::run_pipeline_check;
 use ref_check::read_meta_prompt_tokens;
 pub use ref_check::{run_ref_check, serve_ref_worker};
 pub use session::{border_buffers_wanted, BorderBanksLayout, LiveCardSession, SharedCardMemoryIo, SharedCardSession};
-use session::ASYNC_BORDERS_ENV;
+pub(crate) use session::border_buffers_from_env;
 pub(super) use session::{BankLauncher, KernelBank, ScratchBump};
 use heads::try_argmax_from_lists;
 use wire::*;

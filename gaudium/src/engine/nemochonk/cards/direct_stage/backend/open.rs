@@ -102,8 +102,7 @@ impl DirectStageBackend {
         let h6 = Coefficients::verify(H6_VERSION, h6_bytes)
             .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;
         let vision_hbm = StageVision::hbm_reserve(&spec, vision_max_patches)?;
-        let async_borders = std::env::var_os(ASYNC_BORDERS_ENV);
-        let border_buffers = border_buffers_wanted(async_borders.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
+        let border_buffers = border_buffers_from_env()?;
         let border_banks_layout = BorderBanksLayout::plan(&arena, border_buffers)?;
         let border_banks_hbm = border_banks_layout.map_or(0, |l| l.total_bytes);
 

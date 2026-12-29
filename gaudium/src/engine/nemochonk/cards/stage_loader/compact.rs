@@ -256,7 +256,7 @@ fn charge_open(
                 .filter(|w| (stage.block_start..stage.block_end).contains(&w.block))
                 .map_or(0, |w| w.bytes);
             let own = vision.checked_add(readers).ok_or("V2 session overflow")?;
-            let needed = session_bytes(&arena, own, wide)?;
+            let needed = session_bytes(&arena, own, wide, req.border_buffers)?;
             let extra = charge_session(&mut placement.stages[rank], needed)?;
             placement.total_hbm_bytes = placement
                 .total_hbm_bytes
@@ -277,10 +277,9 @@ fn charge_open(
 // TODO(rusty-bends-overhaul): each stage's refined demand bounds its open, including transport
 // banks, vision, readers and the SDK's private storage. A stock open needs less than Compact.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn session_bytes(arena: &super::StageArenaPlan, beside: u64, wide: u64) -> Result<u64, String> {
+fn session_bytes(arena: &super::StageArenaPlan, beside: u64, wide: u64, border_buffers: u32) -> Result<u64, String> {
     use crate::engine::{nemochonk::cards::direct_stage::BorderBanksLayout, shared::session_size};
-    // (both transport buffers are counted, whether or not the load asks for the second)
-    let banks = BorderBanksLayout::plan(arena, 2)?.map_or(0, |b| b.total_bytes);
+    let banks = BorderBanksLayout::plan(arena, border_buffers)?.map_or(0, |b| b.total_bytes);
     let bytes = arena
         .total_hbm_bytes
         .checked_add(banks)
@@ -388,9 +387,10 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .total_bytes;
-                let total = session_bytes(&arena, 4096, 0).unwrap();
+                let total = session_bytes(&arena, 4096, 0, 2).unwrap();
+                assert_eq!(session_bytes(&arena, 4096, 0, 1).unwrap(), total - banks);
                 let wide = crate::engine::shared::session_size::MORE_COMMANDS;
-                assert_eq!(session_bytes(&arena, 4096, wide).unwrap(), total + wide);
+                assert_eq!(session_bytes(&arena, 4096, wide, 2).unwrap(), total + wide);
                 assert_eq!(
                     total,
                     arena.total_hbm_bytes
@@ -399,7 +399,7 @@ mod tests {
                         + 4096
                         + crate::engine::shared::session_size::STOCK_RESERVE
                 );
-                assert!(session_bytes(&arena, u64::MAX, 0).is_err());
+                assert!(session_bytes(&arena, u64::MAX, 0, 2).is_err());
                 let mut stage = st.clone();
                 stage.total_hbm_bytes = total - 141_070_336;
                 stage.usable_hbm_bytes = total - 1;

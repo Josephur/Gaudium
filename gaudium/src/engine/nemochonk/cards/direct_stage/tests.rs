@@ -1831,7 +1831,7 @@ fn the_borders_are_double_buffered_only_where_that_is_asked_for() {
     assert_eq!(border_buffers_wanted(Some("0")), Ok(1));
     assert_eq!(border_buffers_wanted(Some("1")), Ok(2));
     for other in ["", "2", "true"] {
-        assert!(border_buffers_wanted(Some(other)).unwrap_err().contains(ASYNC_BORDERS_ENV));
+        assert!(border_buffers_wanted(Some(other)).unwrap_err().contains("GAUDIUM_NEMO_ASYNC_BORDERS"));
     }
 }
 

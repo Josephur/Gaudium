@@ -7,7 +7,7 @@ use super::*;
 // ===========================================================================
 
 /// Turns the double-buffered borders on.
-pub(super) const ASYNC_BORDERS_ENV: &str = "GAUDIUM_NEMO_ASYNC_BORDERS";
+const ASYNC_BORDERS_ENV: &str = "GAUDIUM_NEMO_ASYNC_BORDERS";
 
 /// The border buffers per direction that `value` of [`ASYNC_BORDERS_ENV`] asks for. One is the
 /// default: two cost every step two on-card copies per hop, and a single user's steps never overlap.
@@ -18,6 +18,12 @@ pub fn border_buffers_wanted(value: Option<&str>) -> Result<u32, String> {
         Some("1") => Ok(2),
         Some(other) => Err(format!("{ASYNC_BORDERS_ENV}={other}: takes 0 (one border buffer) or 1 (two)")),
     }
+}
+
+/// Use the same transport-bank setting during admission and at the open.
+pub(crate) fn border_buffers_from_env() -> Result<u32, String> {
+    let value = std::env::var_os(ASYNC_BORDERS_ENV);
+    border_buffers_wanted(value.as_deref().map(|v| v.to_string_lossy()).as_deref())
 }
 
 /// Dedicated 2-bank (`border_buffers = 2`) HBM transport buffer layout (`buffer_id = 1`)
