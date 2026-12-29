@@ -8,9 +8,15 @@ use crate::model_spec::PoolingType;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(super) struct EmbedHarness {
+pub(in crate::server) struct EmbedHarness {
     pub(super) h: Harness,
     _dirs: TempClean,
+}
+
+impl EmbedHarness {
+    pub(in crate::server) fn server_config(&self) -> ServerConfig {
+        self.h.state.cfg.clone()
+    }
 }
 
 pub(super) struct TempClean(pub(super) Vec<PathBuf>);
@@ -102,7 +108,7 @@ pub(super) fn make_temp_model(label: &str, is_embedding: bool, pooling: Option<&
     dir
 }
 
-pub(super) fn build_embed_harness(
+pub(in crate::server) fn build_embed_harness(
     entries: &[(&str, bool, Option<&str>)],
     max_ctx: u64,
     embed_batch: u64,

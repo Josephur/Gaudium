@@ -8,14 +8,19 @@ mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
-pub(super) use aliases::{admit, family_of, lanes_widths, plan, scope_selection, selection_snapshot, settings, Selection, load_as_run, Refusal};
+pub(super) use aliases::{
+    admit, family_of, install_selection, lanes_widths, load_as_run, plan, run_managed_server, scales_to_come,
+    scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
+};
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
+pub(super) use aliases::{
+    leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
+};
 pub use aliases::{
-    complete_direct_selection, run_alias_server, run_managed_server_with_defaults, run_routed_server,
-    run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+    complete_direct_selection, run_alias_server, run_managed_server_with_defaults,
+    run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
 };
 
 #[cfg(test)]
@@ -287,15 +292,22 @@ pub fn run_direct_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
+    if super::registry::managed() {
+        return Err(
+            "--serve --q4-direct diagnostic mode does not support GAUDIUM_MODEL_REGISTRY".into(),
+        );
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (reader, schedule);
     if cfg.max_ctx != KV_CHUNK {
         return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
     }
     check_server(&cfg, flags, "--q4-direct", allowed)?;
     let model = &cfg.models[0];
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let _ = (reader, schedule);
+    let qcfg = super::engine_config_of(&cfg, &model.id, &model.dir, cfg.max_ctx).0;
+    crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
     if !h6.is_file()
         || nic
             .as_ref()
@@ -431,6 +443,90 @@ mod tests {
             assert!(super::allowed(f), "{f}");
         }
     }
+
+    /// Unmanaged standalone `--serve --q3-direct` and diagnostic `--serve --q4-direct` open
+    /// in-process on the process's default card (bypassing `seat::program`). When `GAUDIUM_CARDS`
+    /// names a PCI card (e.g. a different card than `GAUDI_CARD_ACCEL_INDEX=0`), both server entry
+    /// points and the underlying in-process loaders fail closed before planning or device open.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn standalone_direct_rejects_env_pci_cards_before_card_open() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::EngineConfig;
+        use std::path::{Path, PathBuf};
+
+        if std::env::var_os("TEST_STANDALONE_CARDS_ALONE").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("TEST_STANDALONE_CARDS_ALONE", "1")
+                .env("GAUDIUM_CARDS", "02:00.0")
+                .env(crate::media::probe::ACCEL_INDEX_ENV, "0")
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("gaudium-standalone-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let q3_dir = dir.join("q3");
+        std::fs::create_dir_all(&q3_dir).unwrap();
+        std::fs::write(
+            q3_dir.join("config.json"),
+            r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":4096,"intermediate_size":12288,"vocab_size":151936,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128}"#,
+        )
+        .unwrap();
+        let h6 = dir.join("h6");
+        std::fs::write(&h6, b"h6").unwrap();
+
+        let e = super::super::http_tests::embed_http_tests::build_embed_harness(
+            &[("q3", true, Some("last"))],
+            4096,
+            64,
+            1,
+            Vec::new(),
+            None,
+        );
+        let mut cfg = e.server_config();
+        cfg.mock_engine = None;
+        cfg.models = vec![super::super::ModelSpecEntry { id: "q3".into(), dir: q3_dir.clone() }];
+        cfg.per_model.clear();
+        cfg.max_ctx = 4096;
+        cfg.parallel = 1;
+        cfg.card_queue = None;
+
+        // accel0 (01:00.0) has 48 GiB while GAUDIUM_CARDS=02:00.0 has 96 GiB.
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(48u64 << 30)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(fixture, || {
+            let err_q3 = super::run_dspine_server(cfg.clone(), &["--q3-direct"], h6.clone(), None).unwrap_err();
+            assert!(
+                err_q3.contains("GAUDIUM_CARDS") && err_q3.contains("02:00.0"),
+                "standalone --q3-direct must refuse GAUDIUM_CARDS: {err_q3}"
+            );
+
+            let err_q4 = super::run_direct_server(cfg.clone(), &["--q4-direct"], h6.clone(), None, None, None).unwrap_err();
+            assert!(
+                err_q4.contains("GAUDIUM_CARDS") && err_q4.contains("02:00.0"),
+                "diagnostic --q4-direct must refuse GAUDIUM_CARDS: {err_q4}"
+            );
+
+            // In-process engine loaders also fail closed via the same shared check.
+            let mut eng = EngineConfig::new(q3_dir.clone(), PathBuf::from("kernels"));
+            assert_eq!(eng.cards.as_deref(), Some("02:00.0"));
+            assert!(crate::engine::qwen3::direct::load(&eng, &h6, None, false).err().unwrap().contains("GAUDIUM_CARDS"));
+            assert!(crate::engine::qwen4::direct::load_with_profile(&eng, &h6, None, Default::default(), None, None).err().unwrap().contains("GAUDIUM_CARDS"));
+            assert!(crate::engine::muse_glimmer::direct::load(&eng, &h6, None).err().unwrap().contains("GAUDIUM_CARDS"));
+            eng.fp8_calibrate = true;
+            assert!(crate::engine::gemma4::direct::calibrate(&eng, Path::new("h6")).err().unwrap().contains("GAUDIUM_CARDS"));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Single externally leased Direct model. The image tower runs in the SCAL owner's session, or
@@ -438,6 +534,11 @@ mod tests {
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
+    if super::registry::managed() {
+        return Err(
+            "--serve --q3-direct standalone mode does not support GAUDIUM_MODEL_REGISTRY".into(),
+        );
+    }
     if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
         "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
@@ -467,6 +568,7 @@ pub fn run_dspine_server(
         aliases::choose_probes(&cfg, &model.id)?;
     }
     let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
+    crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
     // (a model without taps opens no NIC profile)
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     let nic=nic.and_then(|p| aliases::nic_profile_of(&cfg, &model.id, Some(p)));

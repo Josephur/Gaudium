@@ -74,25 +74,28 @@ pub(super) const ACCEPT_WAIT_MS: i32 = 200;
 /// Serve real text models on Direct using the same automatic selection as
 /// the CLI. Call run_routed_server for per-family H6 files and NIC profiles.
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
-    if cfg.mock_engine.is_none() && !cfg.models.is_empty() {
-        // The registry can supply a drafter of its own. With fixed settings
-        // reject orphaned widths before opening checkpoint metadata.
-        if !registry::managed() {
-            check_draft_k_target(&cfg)?;
+    if cfg.mock_engine.is_none() {
+        let managed = registry::managed();
+        if !cfg.models.is_empty() {
+            // The registry can supply a drafter of its own. With fixed settings
+            // reject orphaned widths before opening checkpoint metadata.
+            if !managed {
+                check_draft_k_target(&cfg)?;
+            }
+            let mut ids = Default::default();
+            complete_direct_selection(&cfg.models, &mut ids)?;
+            if ids.iter().any(|group| !group.is_empty()) {
+                let h6 = std::env::var_os("GAUDIUM_H6").filter(|p| !p.is_empty())
+                    .ok_or("Direct needs an H6 file. Set GAUDIUM_H6")?;
+                let owners = ids.each_ref().map(|group| (!group.is_empty()).then(|| DirectAliases {
+                    ids: group, h6: PathBuf::from(&h6), profile: None,
+                }));
+                return run_routed_server(cfg, owners, None, None);
+            }
         }
-        let mut ids = Default::default();
-        complete_direct_selection(&cfg.models, &mut ids)?;
-        if ids.iter().any(|group| !group.is_empty()) {
-            let h6 = std::env::var_os("GAUDIUM_H6").filter(|p| !p.is_empty())
-                .ok_or("Direct needs an H6 file. Set GAUDIUM_H6")?;
-            let owners = ids.each_ref().map(|group| (!group.is_empty()).then(|| DirectAliases {
-                ids: group, h6: PathBuf::from(&h6), profile: None,
-            }));
-            return run_routed_server(cfg, owners, None, None);
+        if managed {
+            return direct::run_managed_server(cfg);
         }
-    }
-    if cfg.mock_engine.is_none() && registry::managed() {
-        return run_managed_server_with_defaults(cfg, DirectDefaults::from_env());
     }
     let mut cfg = cfg;
     registry::restore(&mut cfg)?;
@@ -135,6 +138,14 @@ pub(super) fn accept_connections<S: Send + Sync + 'static>(state: &Arc<S>, liste
 }
 
 pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
+    run_server_with_selection(cfg, comparison, None)
+}
+
+pub(super) fn run_server_with_selection(
+    cfg: ServerConfig,
+    comparison: Option<direct::Comparison>,
+    selection: Option<direct::Selection>,
+) -> Result<(), String> {
     struct WatchCleanup;
     impl Drop for WatchCleanup {
         fn drop(&mut self) {
@@ -147,9 +158,7 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (cfg, images) = images::split(cfg)?;
-    check_draft_k_target(&cfg)?;
-    check_draft_format(&cfg)?;
-    check_second_drafter(&cfg)?;
+    check_startup_drafters(&cfg)?;
     check_bucket_targets(&cfg)?;
     fault_exit::check(&cfg)?;
     if let Some(dir) = &cfg.exit_on_card_fault {
@@ -356,16 +365,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 a.budget.request_tokens,
             );
         }
-        let (is_embedding, embed_batch, pooling) = embed_settings_of(&cfg, &entry.id, &spec)?;
+        let (is_embedding, embed_batch, pooling, cards) = check_model_cards(&cfg, &entry.id, &spec)?;
         // (a Direct owner states the formats it embeds in itself)
         if is_embedding && cfg.per_model.iter().all(|(id, own)| *id != entry.id || own.direct_family.is_none()) {
             let (plan, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
             crate::engine::fp8_graph::require_bf16(&plan, "embedding")
                 .map_err(|e| format!("model '{}': {e}", entry.id))?;
-        }
-        let cards = cards_of(&cfg, &entry.id).map_err(|e| format!("model '{}': {e}", entry.id))?;
-        if cards > 1 && is_embedding {
-            return Err(format!("model '{}': an embedding model runs on one card, not on the {cards} of --cards", entry.id));
         }
         // (every card runs the lanes asked for)
         let lanes = lanes_of(&cfg, &entry.id, &spec) * cards;
@@ -434,19 +439,24 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // A context no load can run is refused here, not on the first request for the model.
     let mut refused = Refusals::new();
     if cfg.mock_engine.is_none() {
-        let card_hbm = context::capacity(&cfg)?;
         let resident = match &comparison {
             Some(direct::Comparison::Direct(owner)) => Some(owner.resident_bytes),
             Some(direct::Comparison::DSpine {resident_bytes,..}) => Some(*resident_bytes),
             _ => None,
         };
         if let Some(planned) = resident {
+            if let Some(entry) = cfg.models.first() {
+                let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
+                let (qcfg, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
+                crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
+            }
+            let card_hbm = context::default_capacity(&cfg)?;
             if let Some(capacity) = card_hbm.map(crate::engine::direct_hbm::limit_of).filter(|&n| n < planned) {
                 return Err(format!("Direct-SCAL needs {planned} HBM bytes, and a load may use {capacity}"));
             }
             eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
         } else {
-            refused = launch_checks(&cfg, card_hbm, comparison.as_ref())?;
+            refused = launch_checks_with(&cfg, comparison.as_ref(), &context::capacity_for)?;
         }
     }
 
@@ -501,6 +511,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let dfusion = fusion::open(&cfg, &models, comparison.as_ref(), &refused)?;
     registry::commit()?;
+    // TODO(rusty-bends-overhaul): only publish the routed owner and formats after the listener
+    // has been reserved and the configuration has passed startup checks.
+    if let Some(selection) = selection {
+        formats::note_served(&cfg);
+        direct::install_selection(selection);
+    }
     let state = Arc::new(AppState {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         images,

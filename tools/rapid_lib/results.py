@@ -637,7 +637,9 @@ def parse(log, *, expected=None, interim=False, partial=False):
     if skipped and closed and not result["rounds"] and not skipped.get("control"):
         raise ValueError(f"round {skipped['round']} did not fit the lease: it needed about {skipped['need_s']} s and "
                          f"{skipped['left_s']} s were left. Nothing was measured. Run it again with more --minutes, fewer candidates or fewer samples")
-    complete = closed and (result["rounds"] or skipped) and (len(result["rounds"]) >= result["input"]["initial_rounds"] or skipped)
+    # A runner that a stop or an error cut short never finished its session, whatever it printed behind that.
+    cut = result.get("closing") in ("stop", "error")
+    complete = closed and not cut and (result["rounds"] or skipped) and (len(result["rounds"]) >= result["input"]["initial_rounds"] or skipped)
     if not complete:
         if not partial or not result["rounds"]:
             raise ValueError("incomplete session. Need input, one model load, all controls, all rounds and a clean close")

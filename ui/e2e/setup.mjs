@@ -48,8 +48,8 @@ function describe(p, asked) {
       { value: 'fp8', label: 'FP8', detail: '', ...(now.weights === 'fp8' ? { ...to('fp8', 'fp8'), also: [] } : grey('later', 'FP8 values need FP8 weights so far.', 447)) }] }] };
 }
 
-const s = { trusted: true, instance: 1, away: false, state: 'ready', resident: profiles[0].id, target: '', load: null, posts: [], timer: null, streams: new Set(), stops: null, asked: 0, long: 0 };
-const engine = () => ({ type: 'engine', available: true, mock: true, state: s.state, resident: s.resident, switching_to: s.target || null, state_for_s: 1,
+const s = { trusted: true, mock: false, instance: 1, away: false, state: 'ready', resident: profiles[0].id, target: '', load: null, posts: [], timer: null, streams: new Set(), stops: null, asked: 0, long: 0 };
+const engine = () => ({ type: 'engine', available: true, mock: s.mock, state: s.state, resident: s.resident, switching_to: s.target || null, state_for_s: 1,
   load: s.load && { ...s.load, at: undefined, for_s: Math.round((Date.now() - s.load.at) / 1000) },
   models: profiles.map((p) => ({ id: p.id, state: 'parked', resident: s.state === 'ready' && p.id === s.resident, precision: p.id.includes('FP8') ? 'fp8' : 'bf16', n_ctx: p.context })) });
 const hello = () => ({ type: 'hello', model: s.resident, state: s.state, n_ctx: 262144, precision: 'bf16', api: {} });
@@ -104,7 +104,10 @@ const server = createServer(async (req, res) => {
   if (path === '/tokenize' || path === '/gaudium/count_tokens') return json({ tokens: [], n_prompt_tokens: 1 });
   s.posts.push([path, body.action || '', body.model || '']);
   if (path !== '/gaudium/engine') return json({ error: { message: 'unexpected' } }, 400);
-  if (body.action === 'setup') return json({ profiles, spareNic: 7, management: true, storage: true, instance: s.instance });
+  if (body.action === 'setup') {
+    const entries = s.mock ? profiles.map(p => ({ ...p, direct: false, formats: null, formatsLabel: null })) : profiles;
+    return json({ profiles: entries, spareNic: 7, management: true, storage: true, instance: s.instance });
+  }
   if (READS.includes(body.action) && !s.trusted) return json({ error: { message: 'Not allowed from this address.' } }, 403);
   if (body.action === 'management') return json({ ok: true, folders: ['/models/new'] });
   if (body.action === 'heads') return json({ heads: [{ name: 'one.dfusion', current: false, steps: 3, active: true, readonly: false }] });
@@ -142,6 +145,7 @@ try {
   const shut = async () => { await page.eval(`document.querySelector('.dlg-close').click()`); await page.until(`!document.querySelector('.setup')`, 'the screen to close', 2000); };
   const change = (sel, value) => page.eval(`{ const x = ${sel}; x.value = ${JSON.stringify(value)}; x.dispatchEvent(new Event('change', { bubbles:true })); }`);
   const NAME = `document.querySelector('.setup-grid select')`;
+  const BACKEND = `document.querySelectorAll('.setup-grid select')[1]`;
   const FORMAT = (part, label) => `[...(document.querySelector('[aria-labelledby=format-${part}]')?.querySelectorAll('button') || [])].find((b) => b.querySelector('b').textContent === '${label}')`;
   const visit = async () => {
     await page.send('Page.navigate', { url: base + '/' });
@@ -165,7 +169,10 @@ try {
         await page.eval(`${FORMAT('weights', 'BF16')}.click()`);
         await page.until(`${FORMAT('weights', 'BF16')}.getAttribute('aria-checked') === 'true'`, 'back to BF16');
       } else for (const v of ['FP8', 'BF16']) await change(`document.querySelectorAll('.setup-grid select')[2]`, v);
-      for (const v of ['Wave', 'Direct']) await change(`document.querySelectorAll('.setup-grid select')[1]`, v);
+      for (const v of ['Server', 'Direct']) {
+        await change(BACKEND, v);
+        ok(await page.eval(`${BACKEND}.value`) === v, `the backend is ${v}`);
+      }
       await change(`document.querySelector('#path')`, '/models/Glimmer-30B-FP8');
       await page.eval(`document.querySelectorAll('.setup nav button')[1].click()`);
       await page.until(`!!document.querySelector('.setup-check input')`, 'the features');
@@ -282,6 +289,12 @@ try {
       await page.until(`${PILL}.includes('card ready')`, 'the return');
       for (let i = 0; s.resident !== profiles[0].id && i < 80; i++) await sleep(100);
       ok(s.resident === profiles[0].id, 'loaded by itself after the return');
+    });
+
+    await check(`${where}: the backend picker labels a mock entry`, async () => {
+      s.mock = true;
+      await visit(); await open();
+      await page.until(`${BACKEND}?.value === 'Mock'`, 'the mock backend label');
     });
   }
   await check(arg('address') + ': no script error', async () => ok(!errors.length, errors.join('\n')));
