@@ -306,7 +306,10 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    processor = identity.load_pin()["default_processor"]
+    requirement = (f"Build and run native OpenRattle programs on Linux {processor} with the full "
+                   "CPU feature level and OS support for AVX/YMM state.")
+    parser = argparse.ArgumentParser(description=__doc__, epilog=requirement)
     parser.add_argument("program", choices=PROGRAMS)
     parser.add_argument("--sdk", type=Path, help="directory produced by the G2CFirm OpenRattle SDK build")
     choice = parser.add_mutually_exclusive_group()
@@ -319,9 +322,9 @@ def main():
     driver = driver_snapshot()
     if (args.program == "gaudium") != (args.sdk is not None):
         parser.error("--sdk is required only for gaudium")
+    print(requirement, file=sys.stderr, flush=True)
     report, tool = identity.inspect_toolchain(mode="build")
     stamp = toolchain_stamp(tool)
-    print("Native OpenRattle binaries require a Linux x86-64-v3 host", file=sys.stderr)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
@@ -343,7 +346,7 @@ def main():
             cache.publish()
         info = {
             "program": args.program,
-            "processor": "x86-64-v3",
+            "processor": tool["RATTLE_DEFAULT_PROCESSOR"],
             "link": "openrattle-native-unproved",
             "source_sha256": identity.sha256_records(sources.items()),
             "binary_sha256": identity.sha256_file(binary),
