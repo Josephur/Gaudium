@@ -106,6 +106,16 @@ tools/rattle/prove
 
 It then verifies the sealed link theorem and counts the declarations of `Rattle-<crate>-crate-link-claims` in that interface, including numbered pieces. It rejects holes, axioms and missing target evidence. Reports contain SHA-256 digests of the inputs and artifacts. The count describes link declarations, which can include compiler-generated obligations. It does not count manually authored invariants. The payload's encoded proof layers are not decoded: the compiler checked them when it wrote the file, and this tool checks that the bytes are the ones it wrote.
 
+### Reusing proof actions across checkouts
+
+Use the same private, writable `RATTLE_PROOFS` directory outside the checkout for each worktree on a host. Relative paths resolve from the directory where you invoke `prove`. Bazel keeps a separate output base per workspace and shares successful actions in `$RATTLE_PROOFS/proof-actions` by the content of their inputs, tools and commands. This includes unchanged standard library proofs. Only share the directory with trusted builds. `RATTLE_REPO_CACHE` is separate and holds downloaded dependencies.
+
+Every run still checks the OpenRattle identity and reads its own build events and proof files. On a fresh checkout the build events include the theorem action as well as the typing output. Bazel restores intermediate files so the wrapper can check both artifacts. To check reuse, run the same target in two fresh checkouts with distinct `RATTLE_PROVE_REPORT` paths. Look for `disk cache hit` in the second log and compare the reports' `typing_sha256` and `theorem_sha256`.
+
+`prove` prints the path of its private log under `$RATTLE_PROOFS/logs/`. Only that log supplies the open-goal count. The wrapper removes its temporary build event file on exit. An optional `prove LOG` destination receives a copy after verification, including on failure. If concurrent runs name the same regular file, the last copy wins and both private logs remain. `verify --prove-gaudium-rt` reports the private log path on stderr.
+
+The [Bazel cache settings](../tools/rattle/proof-cache.bazelrc) target 12 GiB per action cache. Bazel starts garbage collection after 30 seconds of server idle time. The cache can temporarily exceed that target. The threshold excludes workspace output bases, downloaded dependencies and retained logs. Use a new root for a cold run. `verify` uses the same settings under `<bazel-root>/asm-fixture/proof-actions` and, with `--prove-gaudium-rt`, a separate cache under `<bazel-root>/gaudium-rt/proof-actions`.
+
 ## 4. Isolated Assembly vs. Reference Qualification (`tools/rattle/verify`)
 
 [`tools/rattle/asm_fixture/`](../tools/rattle/asm_fixture/) is a tiny, independent, test-only fixture (`sum_bias_u32(lhs: u32, rhs: u32) -> u32`) that is never built into production Gaudium. Run [`tools/rattle/verify`](../tools/rattle/verify) offline on CPU:
