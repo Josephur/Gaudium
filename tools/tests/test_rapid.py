@@ -1,6 +1,7 @@
 """Host-only tests. No queue helper or model is needed."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -147,6 +148,20 @@ class RapidTest(unittest.TestCase):
         old=commit({adapter.MANIFEST:b"[features]\nrapid-family = []\n",**runner})
         for check in (adapter.compatible,lambda tree,rev: adapter.export(tree,rev,self.temp)):
             with self.assertRaisesRegex(ValueError,"older than this tool: its engine has no feature rapid-stage"): check(tree,old)
+        with self.subTest(cache="warm"):
+            # Seed a valid cache entry for the old engine without building it.
+            compiler = subprocess.check_output(["rustc", "-vV"])
+            digest = hashlib.sha256(old.encode() + compiler + Path(adapter.__file__).read_bytes())
+            for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"):
+                digest.update(f"{key}={os.environ.get(key, '')}\n".encode())
+            dest = self.temp / "cache"
+            entry = dest / digest.hexdigest()
+            entry.mkdir(parents=True)
+            binary = b"cached runner"
+            (entry / "rapid-stage").write_bytes(binary)
+            (entry / "sha256").write_text(hashlib.sha256(binary).hexdigest())
+            with self.assertRaisesRegex(ValueError, "its engine has no feature rapid-stage"):
+                adapter.build(tree, old, dest)
         adapter.compatible(tree,commit({adapter.MANIFEST:b"[features]\nrapid-family = []\nrapid-stage = []\n"}))
         with self.assertRaisesRegex(ValueError,r"is not the one of this tool \(mod\.rs\)"):
             adapter.compatible(tree,commit({adapter.RUNNER/"mod.rs":runner[adapter.RUNNER/"mod.rs"]+b"// changed\n"}))

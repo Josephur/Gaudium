@@ -72,7 +72,7 @@ const HL_INFO_OPEN_STATS: u32 = 18;
 /// `DRM_IOCTL_HL_INFO` = `DRM_IOWR(DRM_COMMAND_BASE + HL_IOCTL_INFO, struct hl_info_args)`.
 const DRM_IOCTL_HL_INFO: u64 = 0xc018_6440;
 
-extern "C" {
+unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
