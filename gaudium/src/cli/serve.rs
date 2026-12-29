@@ -974,7 +974,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         options.finish_option()?;
     }
+    // Finish checking the selected generation mode before the front
+    // options create directories or install process-wide settings.
     let dfusion = df_args.finish()?;
+    if mock_speed.is_some() && !mock_engine {
+        return Err("--mock-speed needs --mock-engine".into());
+    }
+    if mock_engine && build_cache {
+        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
+    }
+    if dfusion.is_some() && (build_cache || mock_engine) {
+        return Err("DFusion needs a live generation engine".into());
+    }
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
@@ -1060,12 +1071,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let hsts_max_age =
         gaudium::server::hsts_max_age_for(tls_cert.is_some(), port, hsts_max_age)?;
 
-    if mock_speed.is_some() && !mock_engine {
-        return Err("--mock-speed needs --mock-engine".into());
-    }
-    if mock_engine && build_cache {
-        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
-    }
     let mock_engine = mock_engine
         .then(|| mock_speed.unwrap_or(gaudium::engine::mock::DEFAULT_TOK_S));
 
@@ -1129,9 +1134,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         (Some(tool), None) => Some(gaudium::server::CardQueueConfig::default_dir(tool)?),
         (_, dir) => dir,
     };
-    if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
-        return Err("DFusion needs a live generation engine".into());
-    }
     let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
     let telemetry = match (card_telemetry, card_telemetry_device) {
         (Some(v), dev) => Some(gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?),

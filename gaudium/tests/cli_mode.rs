@@ -364,6 +364,9 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
         (&["--check-placement", path, "--serve", "--model", "m=absent", "--kernels", "absent", "--dfusion-rank", "4"], "DFusion options require --dfusion-file"),
         (&["--check-placement", path, "--serve", "--dfusion-file", "absent", "--dfusion-max-rank", "16", "--dfusion-rank", "48"], "DFusion requires 1 <= rank <= max-rank"),
         (&["--check-placement", path, "--serve", "--dfusion-file", "absent", "--dfusion-energy", "20Wh"], "budgets require --dfusion-sensor"),
+        (&["--check-placement", path, "--serve", "--model", "m=absent", "--mock-engine", "--dfusion-file", "head"], "DFusion needs a live generation engine"),
+        (&["--check-placement", path, "--serve", "--build-cache", "--dfusion-file", "head"], "DFusion needs a live generation engine"),
+        (&["--check-placement", path, "--serve", "--mock-speed", "1"], "--mock-speed needs --mock-engine"),
         // every --stop-limit is checked, also behind the one that holds
         (&["--check-placement", path, "--serve", "--stop-limit", "320", "--stop-limit", "oops"], "--stop-limit expects"),
     ] {
