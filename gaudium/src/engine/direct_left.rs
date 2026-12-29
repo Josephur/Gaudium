@@ -30,7 +30,7 @@ const LEAVES: Duration = Duration::from_secs(30);
 // TODO(rusty-bends-overhaul): the packaged service gives a stop at least 30 s more than this.
 pub const STOP: Duration = Duration::from_secs(320);
 /// How much longer than the stop itself the guard of a panic in Rattle waits for the way out behind it.
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const BEHIND_STOP: Duration = Duration::from_secs(30);
 /// The seconds `--stop-limit` takes.
 pub const STOP_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
@@ -49,7 +49,7 @@ static STOPS_BY: OnceLock<(Instant, usize)> = OnceLock::new();
 /// `--stop-limit`, before the server starts.
 // TODO(rusty-bends-overhaul): the guard of a panic never ends a server before the server's own stop is over.
 pub fn set_stop_limit(longest: Duration) {
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::set_limit(longest + BEHIND_STOP);
     let _ = LIMIT.set(longest);
 }
@@ -95,7 +95,7 @@ struct Held {
     /// `std::process::Child` does not remember `ECHILD`. Once the kernel says no such child exists,
     /// remembering it avoids waiting a second time on a PID that may have been reused for another child.
     reaped_elsewhere: bool,
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     note: Option<crate::panic_guard::Note>,
     /// The error that every wait ends with, 0 for none.
     #[cfg(test)]
@@ -132,7 +132,7 @@ impl Held {
     }
 
     fn unnote(&mut self) {
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
         if let Some(note) = self.note.take() {
             crate::panic_guard::worker_ended(note);
         }
@@ -160,7 +160,7 @@ impl Launched {
         let held = Held {
             child,
             reaped_elsewhere: false,
-            #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
             note: None,
             #[cfg(test)]
             refuses: Default::default(),
@@ -183,7 +183,7 @@ impl Launched {
 
     /// Notes for the guard of a panic that the worker ends when `connection` does.
     fn note(&mut self, connection: BorrowedFd<'_>) {
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
         {
             let pid = self.id();
             let held = self.held();
@@ -385,7 +385,7 @@ pub(super) fn wait(worker: &mut Launched, asked: Instant) -> Result<(), String> 
         unlist(id);
     }
     held.unnote();
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     if left.is_err() {
         crate::panic_guard::close_failed();
     }

@@ -76,6 +76,11 @@ fn child() {
     if !how.contains("server") {
         panic_guard::only_the_guard_may_stop();
     }
+    if how == "second-watch" {
+        panic_guard::panic_in_handler_for_test();
+    } else if how == "second-leave" {
+        panic_guard::panic_in_leave_for_test();
+    }
     let card = panic_guard::opening().unwrap();
     let start = Instant::now();
     // the cases where somebody else sends a signal
@@ -293,4 +298,19 @@ fn a_card_that_nobody_closed_keeps_the_process() {
     // (no card is there: the test ends its own process)
     run.child.kill().unwrap();
     assert_eq!(run.end().0, None);
+}
+
+/// A second panic inside the panic guard watcher or `leave` exit handler ends the process immediately
+/// with `EXIT_NOT_IN_ORDER` instead of parking or looping forever.
+#[test]
+fn a_second_panic_in_the_handler_ends_the_process() {
+    for how in ["second-watch", "second-leave"] {
+        let (code, err, out, took) = Case::new(how, 0).end();
+        assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{how}: {err}{out}");
+        assert!(
+            err.contains("a second panic inside the panic guard ends this process"),
+            "{how}: {err}{out}"
+        );
+        assert!(took < Duration::from_secs(10), "{how}: {took:?}");
+    }
 }

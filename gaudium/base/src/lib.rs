@@ -31,7 +31,7 @@ pub use gaudium_both::{before_a_card, process};
 pub use gaudium_both::{c_error, presence};
 #[cfg(feature = "rattle")]
 pub use gaudium_both::both;
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub use gaudium_both::panic_guard;
 #[cfg(feature = "rattle-trial")]
 pub use gaudium_both::trial_panic;

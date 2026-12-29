@@ -972,6 +972,9 @@ pub fn serve_card_worker_with<B: CardStageBackend, T: CardTransport>(
         if let Some(why) = inbox.gone.take() {
             return Err(format!("card {} {why}", spec.pci));
         }
+        if crate::signals::term_requested() {
+            return Err(format!("card {} stop requested", spec.pci));
+        }
         // A prefetched tile owns its receive token already. Poll it instead of
         // asking the transport about a transfer that may have left the queue.
         let tile_ready = |transport: &mut T| match inbox.next_tile() {

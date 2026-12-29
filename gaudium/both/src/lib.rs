@@ -4,7 +4,7 @@
 
 #[cfg(feature = "rattle")]
 pub mod both;
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub mod panic_guard;
 pub mod signals;
 #[cfg(target_os = "linux")]
@@ -32,9 +32,12 @@ pub use gaudium_rattle::trial_panic;
 
 /// Every way to a card of its own calls this before the process takes the card. In a build with Rattle, no call runs
 /// there from then on (`both::close_for_a_card`): a panic in Rattle parks its thread, and the thread that drives a card
-/// has to drain and close it. An error: the card must not be taken.
+/// has to drain and close it. In a native OpenRattle build, records card ownership and refuses behind a panic.
+/// An error: the card must not be taken.
 pub fn before_a_card() -> Result<(), String> {
     #[cfg(feature = "rattle")]
     both::close_for_a_card()?;
+    #[cfg(all(feature = "openrattle-native", not(feature = "rattle"), target_os = "linux", target_arch = "x86_64"))]
+    panic_guard::before_a_card()?;
     Ok(())
 }

@@ -110,7 +110,7 @@ class ClientBuild(unittest.TestCase):
             for command in steps:
                 name = command[3]
                 self.assertNotIn(name + "/test-support", command)
-                if name in {"gaudium", "gaudium_cli", "gaudium_both", "gaudium_card", "gaudium_base"}:
+                if name in {"gaudium", "gaudium_cli", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_base"}:
                     self.assertIn(name + "/openrattle-native", command)
                 self.assertFalse(Path(command[-1]).is_absolute())
             host = next(cmd for cmd in calls if "-pie" in cmd)
@@ -129,7 +129,10 @@ class ClientBuild(unittest.TestCase):
         report = dict(source="s", compiler="c", stdlib="l")
         tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
                 "RATTLE_LIBRARY": "lib"}
-        leaves = dict.fromkeys(("process-check", "host-check", "decoder-check"), [native.PROCESS_ASM])
+        leaves = dict.fromkeys(
+            ("process-check", "panic-check", "host-check", "decoder-check"),
+            [native.PROCESS_ASM, native.PANIC_PARK_ASM],
+        )
         leaves |= {"stream-check": [native.STREAM_ASM], "checkpoint": []}
         self.assertEqual(set(leaves), set(native.PROGRAMS) - {"gaudium"})
         for program, required in leaves.items():
@@ -192,6 +195,7 @@ class ClientBuild(unittest.TestCase):
                  if path.suffix in {".S", ".s"}}
         linked = native.assembly_inputs(crates)
         self.assertIn(native.PROCESS_ASM, found)
+        self.assertIn(native.PANIC_PARK_ASM, found)
         self.assertIn(native.STREAM_ASM, found)
         self.assertLessEqual(found, set(linked))
         self.assertEqual(len(linked), len(set(linked)))

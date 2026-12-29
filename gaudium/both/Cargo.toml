@@ -11,6 +11,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattl
 
 [features]
 default = []
+test-support = []
 rattle = []
 rattle-trial = ["rattle", "dep:gaudium-rattle", "gaudium-rattle/trial"]
 

@@ -23,6 +23,7 @@ SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROCESS_ASM = "both/src/process/spawn_x86_64.S"
+PANIC_PARK_ASM = "both/src/panic_park_x86_64.S"
 STREAM_ASM = "card/src/synapse/xfer/stream_x86_64.s"
 TEXT = ("gaudium_text", "text/src/lib.rs")
 PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
@@ -32,7 +33,7 @@ CLI = "gaudium_cli"
 # Each leaf is listed under the crate that declares its symbols. The link,
 # source digest and manifest all derive their assembly from this table.
 ASSEMBLY = {
-    BOTH[0]: (PROCESS_ASM,),
+    BOTH[0]: (PROCESS_ASM, PANIC_PARK_ASM),
     "gaudium_card": (STREAM_ASM,),
     "gaudium_stream": (STREAM_ASM,),
     ENGINE_LIB: (
@@ -52,6 +53,7 @@ MEDIA = [
     PICTURES,
 ]
 DECODER_CHECK = "gaudium_decoder_check"
+PANIC_CHECK = "gaudium_panic_check"
 PROGRAMS = {
     "gaudium": [
         SNAPSHOT, FILES, TEXT, BOTH,
@@ -62,6 +64,7 @@ PROGRAMS = {
         (CLI, "src/main.rs"),
     ],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
+    "panic-check": [BOTH, (PANIC_CHECK, "both/tests/panic_contract.rs")],
     "stream-check": [
         ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
         ("gaudium_stream_check", "card/tests/stream_contract.rs"),
@@ -158,9 +161,9 @@ def check_process_abi(cc):
 #if !defined(__linux__) || !defined(__x86_64__)
 #error The native process backend requires Linux x86-64
 #endif
-_Static_assert(SYS_close == 3 && SYS_rt_sigaction == 13 && SYS_rt_sigprocmask == 14, "core syscalls");
-_Static_assert(SYS_dup2 == 33 && SYS_clone == 56 && SYS_execve == 59 && SYS_exit == 60 && SYS_fcntl == 72, "child syscalls");
-_Static_assert(SYS_openat == 257 && SYS_pidfd_send_signal == 424 && SYS_clone3 == 435, "process syscalls");
+_Static_assert(SYS_write == 1 && SYS_close == 3 && SYS_poll == 7 && SYS_rt_sigaction == 13 && SYS_rt_sigprocmask == 14, "core syscalls");
+_Static_assert(SYS_dup2 == 33 && SYS_pause == 34 && SYS_getpid == 39 && SYS_clone == 56 && SYS_execve == 59 && SYS_exit == 60 && SYS_fcntl == 72, "child syscalls");
+_Static_assert(SYS_gettid == 186 && SYS_exit_group == 231 && SYS_openat == 257 && SYS_pidfd_send_signal == 424 && SYS_clone3 == 435, "process syscalls");
 _Static_assert(CLONE_VM == 0x100 && CLONE_PIDFD == 0x1000 && CLONE_VFORK == 0x4000, "clone flags");
 _Static_assert((CLONE_VM | CLONE_PIDFD | CLONE_VFORK | SIGCHLD) == 0x5111, "legacy clone fallback flags");
 _Static_assert(CLONE_CLEAR_SIGHAND == 0x100000000ULL && CLONE_ARGS_SIZE_VER0 == 64, "clone3 layout");
@@ -170,13 +173,14 @@ _Static_assert(offsetof(struct clone_args, exit_signal) == 32 && offsetof(struct
 _Static_assert(offsetof(struct clone_args, stack_size) == 48 && offsetof(struct clone_args, tls) == 56, "clone_args");
 _Static_assert(AT_FDCWD == -100 && O_RDONLY == 0 && O_WRONLY == 1, "openat flags");
 _Static_assert(F_GETFD == 1 && F_SETFD == 2 && FD_CLOEXEC == 1 && F_DUPFD_CLOEXEC == 1030, "descriptor flags");
-_Static_assert(SIG_SETMASK == 2 && SIGKILL == 9 && SIGPIPE == 13 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
+_Static_assert(SIG_SETMASK == 2 && SIGINT == 2 && SIGILL == 4 && SIGTRAP == 5 && SIGABRT == 6 && SIGKILL == 9 && SIGPIPE == 13 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
+_Static_assert(SA_SIGINFO == 4 && SA_ONSTACK == 0x08000000 && SA_RESTART == 0x10000000, "sigaction flags");
 _Static_assert(EPERM == 1 && ENOENT == 2 && ESRCH == 3 && EINTR == 4 && EIO == 5 && ECHILD == 10 && EACCES == 13 && ENOTDIR == 20 && EINVAL == 22 && ENOSYS == 38, "errors");
 _Static_assert(sizeof(siginfo_t) == 128 && offsetof(siginfo_t, si_code) == 8, "wait information");
 _Static_assert(offsetof(siginfo_t, si_pid) == 16 && offsetof(siginfo_t, si_status) == 24, "wait information");
 _Static_assert(P_PIDFD == 3 && WNOHANG == 1 && WEXITED == 4 && sizeof(id_t) == 4, "wait by handle");
 _Static_assert(CLD_EXITED == 1 && CLD_KILLED == 2 && CLD_DUMPED == 3, "wait codes");
-_Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, "process ABI");
+_Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && offsetof(struct pollfd, fd) == 0 && offsetof(struct pollfd, events) == 4 && offsetof(struct pollfd, revents) == 6 && POLLIN == 1 && POLLOUT == 4, "process ABI");
 """)
 
 
@@ -221,10 +225,13 @@ def compile_program(crates, tool, work, binary, sdk=None):
         # source folder as written, and embeds input paths in the object.
         args.extend(["--source-folder", f"{name}/."])
         entry = f"./gaudium/{entry}"
-        if name in {"gaudium_base", "gaudium_both", "gaudium_card", "gaudium_stream", ENGINE_LIB, CLI}:
+        if name in {"gaudium_base", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_stream", ENGINE_LIB, CLI, PANIC_CHECK}:
             args.extend(["--feature", f"{name}/openrattle-native"])
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
             # Only the contract can spawn intentionally misbehaving decoders.
+            args.extend(["--feature", f"{name}/test-support"])
+        if name == BOTH[0] and crates[-1][0] == PANIC_CHECK:
+            # Only the panic contract can inject a second panic inside the guard handler.
             args.extend(["--feature", f"{name}/test-support"])
         if sdk is not None:
             args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}",

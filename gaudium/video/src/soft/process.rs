@@ -87,7 +87,7 @@ struct Decoder {
 impl Drop for Decoder {
     // TODO(rusty-bends-overhaul): no decoder process outlives the request that started it.
     fn drop(&mut self) {
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
         gaudium_both::panic_guard::ended(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -108,7 +108,7 @@ impl Decoder {
             .spawn()
             .map_err(|e| format!("cannot start the video decoder: {e}"))?;
         drop(program);
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
         gaudium_both::panic_guard::started_a_helper(child.id());
         let mut d = Self { child, link: ours, most, size };
         let until = Instant::now() + START_LIMIT;
