@@ -847,7 +847,7 @@ mod tests {
             (1..=tile_chunks(&d, t, longest)).map(need).collect()
         };
         let mut all = std::collections::BTreeMap::new();
-        crate::threads::scope_result(|s| {
+        std::thread::scope(|s| {
             let of = |fp8| widths.iter().flat_map(move |&t| [(fp8, t, false), (fp8, t, true)]);
             let asks = [false, true].into_iter().flat_map(of).filter(|&(_, t, h)| !h || (2..=HALVED).contains(&t));
             let runs: Vec<_> = asks.map(|k| (k, s.spawn(move || needs(k.0, k.1, k.2)))).collect();

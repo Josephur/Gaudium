@@ -7,6 +7,7 @@
 //! lines of a further step are not copied, and the records of that step say that the reader was busy.
 //!
 //! Each lane has the records of its own requests ([`Records`]), numbered and timed as those of one lane.
+use crate::threads::{self, JoinHandle};
 use super::super::{
     lanes::{LaneEvent, Shape, StepPlanes, Stepped},
     Lanes, TapSource, View,
@@ -278,7 +279,6 @@ impl Watched {
 }
 
 /// The records of the lanes' requests, on the way to the thread that writes them.
-use crate::threads::{self, JoinHandle};
 
 struct Records {
     lanes: Vec<Watched>,

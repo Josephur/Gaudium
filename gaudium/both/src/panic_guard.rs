@@ -1204,7 +1204,7 @@ impl ParkTracker {
     #[allow(unsafe_code)]
     pub(crate) fn handle_finished(&self, idx: usize) -> bool {
         let Some(slot) = self.slot_at(idx) else { return true };
-        let entry = slot.load(SeqCst);
+        let entry = slot.entry.load(SeqCst);
         // SAFETY: the only handle can still wait for this slot, so it has not been recycled.
         entry.is_null() || entry == SLOT_PARKED_SENTINEL
             || matches!(unsafe { (*entry).state.load(SeqCst) }, STATE_DONE | STATE_PARKED)
@@ -1215,7 +1215,7 @@ impl ParkTracker {
         let parked = self.wait_slots(&[idx]);
         if parked {
             if let Some(slot) = self.slot_at(idx) {
-                let _ = slot.compare_exchange(SLOT_PARKED_SENTINEL, std::ptr::null_mut(), SeqCst, SeqCst);
+                let _ = slot.entry.compare_exchange(SLOT_PARKED_SENTINEL, std::ptr::null_mut(), SeqCst, SeqCst);
             }
         }
         parked

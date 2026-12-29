@@ -290,9 +290,9 @@ pub fn mrope_rows_with(
     lo: usize,
     hi: usize,
     pos: impl Fn(usize, usize) -> i64 + Sync,
-) -> (Vec<u8>, Vec<u8>) {
-    let (c, s) = rope.rows(lo, hi, |pair| mrope_section_of(pair, sections), pos);
-    (f32s_to_bytes(&c), f32s_to_bytes(&s))
+) -> Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
+    let (c, s) = rope.rows(lo, hi, |pair| mrope_section_of(pair, sections), pos)?;
+    Ok((f32s_to_bytes(&c), f32s_to_bytes(&s)))
 }
 
 /// [`mrope_rows_with`] at the model's own frequencies (`theta`, `rotary_dim`), no extension.
@@ -303,7 +303,7 @@ pub fn mrope_rows(
     lo: usize,
     hi: usize,
     pos: impl Fn(usize, usize) -> i64 + Sync,
-) -> (Vec<u8>, Vec<u8>) {
+) -> Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
     mrope_rows_with(&crate::engine::rope::Rope::native(theta, rotary_dim), sections, lo, hi, pos)
 }
 
@@ -575,7 +575,7 @@ mod tests {
             0,
             300,
             |slot, _| slot as i64,
-        );
+        ).unwrap();
         assert_eq!(c, rc);
         assert_eq!(s, rs);
         // a shifted window with a delta equals the table rows at slot + delta
@@ -585,7 +585,7 @@ mod tests {
             250,
             290,
             |slot, _| slot as i64 - 182,
-        );
+        ).unwrap();
         assert_eq!(c2[..], rc[(250 - 182) * 512..(290 - 182) * 512]);
         assert_eq!(s2[..], rs[(250 - 182) * 512..(290 - 182) * 512]);
     }
@@ -595,7 +595,7 @@ mod tests {
         let spec = ModelSpec::from_config_json(QWEN38_27B_CONFIG).unwrap();
         let (theta, rot) = (spec.rope_theta, spec.rotary_dim as usize);
         // one slot at (t, h, w) = (4, 9, 17)
-        let (c, _s) = mrope_rows_with(&spec.own_rope(), [11, 11, 10], 0, 1, |_, sec| [4, 9, 17][sec]);
+        let (c, _s) = mrope_rows_with(&spec.own_rope(), [11, 11, 10], 0, 1, |_, sec| [4, 9, 17][sec]).unwrap();
         let f = |i: usize| -> f32 {
             let v = &c[i * 4..i * 4 + 4];
             f32::from_le_bytes([v[0], v[1], v[2], v[3]])

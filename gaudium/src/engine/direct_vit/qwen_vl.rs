@@ -116,18 +116,18 @@ impl QwenVision {
     }
 
     /// The rows in front of the first layer.
-    fn patches(&self, img: &PreparedImage, stop: &(dyn Fn() -> bool + Sync)) -> Patches {
-        let [rows, cos, sin] = self.front.rows(img, stop);
-        Patches { rows, cos, sin, windows: vec![img.n_patches()] }
+    fn patches(&self, img: &PreparedImage, stop: &(dyn Fn() -> bool + Sync)) -> super::Result<Patches> {
+        let [rows, cos, sin] = self.front.rows(img, stop)?;
+        Ok(Patches { rows, cos, sin, windows: vec![img.n_patches()] })
     }
 
     /// Merged patches of tap `tap` behind the norm of its merger.
-    fn normed(&self, tap: usize, rows: &[u16]) -> Vec<u16> {
+    fn normed(&self, tap: usize, rows: &[u16]) -> super::Result<Vec<u16>> {
         let norm = &self.norms[tap];
-        let x = rows::wide(rows, norm.w.len());
+        let x = rows::wide(rows, norm.w.len())?;
         let mut y = vec![0f32; x.len()];
-        layer_norm_rows(&x, &mut y, norm, x.len() / norm.w.len(), norm.w.len(), host_vision_threads(), &|| false);
-        y.into_iter().map(f32_to_bf16_rne).collect()
+        layer_norm_rows(&x, &mut y, norm, x.len() / norm.w.len(), norm.w.len(), host_vision_threads(), &|| false)?;
+        Ok(y.into_iter().map(f32_to_bf16_rne).collect())
     }
 
     /// BF16 rows of every image as [`VisionSpec::token_row`] describes them, or `None` when the
@@ -146,23 +146,23 @@ impl QwenVision {
             &sizes,
             |i| self.patches(images[i], stop),
             // the patches of one token are neighbours already
-            |_, set, rows| if set == 0 { rows } else { self.normed(set - 1, &rows) },
+            |_, set, rows| if set == 0 { Ok(rows) } else { self.normed(set - 1, &rows) },
             stop,
         )?;
         let Some(parts) = parts else { return Ok(None) };
         let (out, all) = (self.biases[0].len(), self.biases.len());
         // TODO(rusty-bends-overhaul): a token's row holds its part of every merger once, in order.
-        let image = |i: usize| -> Vec<u16> {
+        let image = |i: usize| -> super::Result<Vec<u16>> {
             let mut to = vec![0u16; parts[0][i].len() * all];
             rows::par_rows(&mut to, out * all, |token, to| {
                 for ((to, bias), rows) in to.chunks_exact_mut(out).zip(&self.biases).zip(&parts) {
                     let from = &rows[i][token * out..][..out];
                     to.iter_mut().zip(from).zip(bias).for_each(|((to, &v), b)| *to = f32_to_bf16_rne(v + b));
                 }
-            });
-            to
+            })?;
+            Ok(to)
         };
-        Ok(Some((0..images.len()).map(image).collect()))
+        Ok(Some((0..images.len()).map(image).collect::<super::Result<_>>()?))
     }
 
     /// BF16 rows of the first of `images`, as many as share its run, for a request. `loan`: [`Self::encode`].
@@ -388,10 +388,10 @@ mod tests {
                 let rows = |a: &[u16], b: &[u16], w: usize| a.chunks(w).zip(b.chunks(w)).filter(|(a, b)| a != b).count();
                 // the rows behind the layers, in runs made here: a request shares one only where that saves time
                 let mut layers = |run: &[Patches]| card.vit.encode(session, &run.iter().map(|p| Ready::new(&card.vit.tower, p).unwrap()).collect::<Vec<_>>()).unwrap().remove(0).pop().unwrap();
-                let own = || card.patches(img, &|| false);
+                let own = || card.patches(img, &|| false).unwrap();
                 // the first `k` patches of the largest picture
                 let cut = |k: usize| {
-                    let mut p = card.patches(&largest.1, &|| false);
+                    let mut p = card.patches(&largest.1, &|| false).unwrap();
                     let of = p.rows.len() / largest.1.n_patches();
                     p.rows.truncate(k * of);
                     let of = p.cos.len() / largest.1.n_patches();
@@ -406,7 +406,7 @@ mod tests {
                 if shared.iter().filter(|s| s.0 == n).map(|s| s.1).filter(|&at| at == last).count() < 2 {
                     let alone = layers(&[own()]);
                     let small = (1..=4).filter(|others| step * others <= last);
-                    let mut runs: Vec<(usize, Vec<Patches>)> = small.map(|others| (step * others, (0..others).map(|_| card.patches(&smallest.1, &|| false)).collect())).collect();
+                    let mut runs: Vec<(usize, Vec<Patches>)> = small.map(|others| (step * others, (0..others).map(|_| card.patches(&smallest.1, &|| false).unwrap()).collect())).collect();
                     // (a few slots short of the start: they stay empty)
                     runs.extend([128, 1920, last].into_iter().filter(|at| (1..=last).contains(at)).map(|at| (at, vec![cut(at - 5)])));
                     for (at, mut run) in runs {
@@ -491,7 +491,7 @@ mod tests {
                 let (heads, slots, block) = { let t = &card.vit.size(n).unwrap().tower; (t.heads as usize, t.slots as usize, t.score_rows() as usize) };
                 let layers = card.vit.tower.layers();
                 for depth in [1, layers / 3, 2 * layers / 3, layers] {
-                    card.vit.enter(session, &[Ready::new(&card.vit.tower, &card.patches(img, &|| false)).unwrap()]).unwrap();
+                    card.vit.enter(session, &[Ready::new(&card.vit.tower, &card.patches(img, &|| false).unwrap()).unwrap()]).unwrap();
                     card.vit.layers(session, n, 0..depth).unwrap();
                     let units = heads * slots.div_ceil(block);
                     // per row: the sum of its weights, how far they are off in all, what fell on zeros, how many keys it spreads over
@@ -521,7 +521,7 @@ mod tests {
                                 to[3] += want * want;
                             }
                             assert!((n..slots).all(|k| weight(k) == 0.0), "a weight outside the picture");
-                        });
+                        }).unwrap();
                         rows.extend(of.as_chunks::<4>().0);
                     }
                     let of = |i: usize| {
@@ -566,7 +566,7 @@ mod tests {
                 let n = img.n_patches();
                 for round in 0..2 {
                     let t0 = Instant::now();
-                    let rows = Ready::new(&card.vit.tower, &card.patches(&img, &|| false)).unwrap();
+                    let rows = Ready::new(&card.vit.tower, &card.patches(&img, &|| false).unwrap()).unwrap();
                     let front = ms(t0);
                     let t0 = Instant::now();
                     let counts = card.vit.enter(session, &[rows]).unwrap();

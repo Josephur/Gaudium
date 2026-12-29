@@ -240,7 +240,7 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
     let mut total_arena = 0u64;
     if setup_err.is_none() {
         let load_replies: Vec<Result<(usize, usize, u64, u64, u64, u64, u64, f64), String>> =
-            std::thread::scope(|sc| {
+            crate::threads::scope(|sc| {
                 let mut joins = Vec::with_capacity(socks.len());
                 for (rank, sock) in socks.iter_mut().enumerate() {
                     joins.push(sc.spawn(move || match r_u64(sock) {
@@ -265,9 +265,9 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
                 }
                 joins
                     .into_iter()
-                    .map(|j| j.join().unwrap_or_else(|_| Err("load wait panicked".into())))
+                    .map(|j| crate::threads::wait(j).unwrap_or_else(|_| Err("load wait panicked".into())))
                     .collect()
-            });
+            })?;
 
         for (rank, rep) in load_replies.into_iter().enumerate() {
             match rep {
@@ -312,7 +312,7 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
                 w_u64(s, hbytes)?;
                 w_u64(s, seed)?;
             }
-            let reps: Vec<Result<f64, String>> = std::thread::scope(|sc| {
+            let reps: Vec<Result<f64, String>> = crate::threads::scope(|sc| {
                 let mut joins = Vec::with_capacity(socks.len());
                 for (rank, sock) in socks.iter_mut().enumerate() {
                     let rings_ref = &rings;
@@ -335,9 +335,9 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
                 }
                 joins
                     .into_iter()
-                    .map(|j| j.join().unwrap_or_else(|_| Err("hop wait panicked".into())))
+                    .map(|j| crate::threads::wait(j).unwrap_or_else(|_| Err("hop wait panicked".into())))
                     .collect()
-            });
+            })?;
             let chain_us = t0.elapsed().as_secs_f64() * 1e6;
             for rep in reps {
                 if let Err(e) = rep {

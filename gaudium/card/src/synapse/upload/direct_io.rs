@@ -141,6 +141,7 @@ pub(super) fn mapped_backing(bytes: &[u8]) -> Option<(PathBuf, u64, Backing)> {
 /// Fills `dst` from `file` at `offset` with `threads` positional readers (`dst.len()`, `offset`
 /// and the buffer are block-aligned for a file opened with `O_DIRECT`). `Ok(false)`: a read failed
 /// or came up short, and `dst` must be filled another way.
+// TODO(rusty-bends-overhaul): a source read that parked cannot provide bytes to a DMA transfer.
 pub fn read_file_parallel(
     file: &std::fs::File,
     offset: u64,

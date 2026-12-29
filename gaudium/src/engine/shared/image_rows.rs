@@ -369,7 +369,7 @@ mod tests {
             assert_eq!((table(&c), table(&sin)), load);
         }
         // the old image path's rows for text positions are the same rows
-        let old = crate::vision::mrope::mrope_rows(s.rope_theta, s.rotary_dim as usize, [11, 11, 10], 0, 4096, |slot, _| slot as i64);
+        let old = crate::vision::mrope::mrope_rows(s.rope_theta, s.rotary_dim as usize, [11, 11, 10], 0, 4096, |slot, _| slot as i64).unwrap();
         assert_eq!(old, load);
     }
 

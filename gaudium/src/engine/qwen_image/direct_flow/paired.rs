@@ -484,7 +484,7 @@ fn paired_qkv_and_mlp_match_serial_host_products_with_distinct_scales() {
         let project = |a: &[f32], w: &PackedLinear| {
             let rows = a.len() / w.in_dim;
             let mut y = vec![0.; rows * w.out_dim];
-            gemm_bf16_linear(a, w, &mut y, rows, false, 1, &|| false);
+            gemm_bf16_linear(a, w, &mut y, rows, false, 1, &|| false).unwrap();
             y
         };
         let products = |x: &[f32]| {

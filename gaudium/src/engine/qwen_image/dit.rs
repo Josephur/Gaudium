@@ -24,7 +24,7 @@ pub(super) fn noise(seed: u64, n: usize) -> Vec<f32> {
     out
 }
 
-pub(super) fn rms(x: &mut [f32], scale: &[f32], eps: f32, offset: f32) {
+pub(super) fn rms(x: &mut [f32], scale: &[f32], eps: f32, offset: f32) -> Result<()> {
     par_rows(x, scale.len(), |_, row| {
         let inv = (row.iter().map(|x| x * x).sum::<f32>() / row.len() as f32 + eps)
             .sqrt()
@@ -32,7 +32,7 @@ pub(super) fn rms(x: &mut [f32], scale: &[f32], eps: f32, offset: f32) {
         for (v, s) in row.iter_mut().zip(scale) {
             *v *= inv * (s + offset)
         }
-    })
+    }).map_err(Into::into)
 }
 pub(super) fn silu(x: f32) -> f32 {
     x / (1. + (-x).exp())
@@ -156,7 +156,7 @@ impl Prompt {
                 &w.vector(&format!("{prefix}.input_layernorm.weight"))?,
                 c.text.rms_eps as f32,
                 0.,
-            );
+            )?;
             let name = format!("{prefix}.self_attn");
             let mut q = dev.linear(&format!("{name}.q_proj"), &a)?;
             let mut k = dev.linear(&format!("{name}.k_proj"), &a)?;
@@ -166,30 +166,30 @@ impl Prompt {
                 &w.vector(&format!("{name}.q_norm.weight"))?,
                 c.text.rms_eps as f32,
                 0.,
-            );
+            )?;
             rms(
                 &mut k,
                 &w.vector(&format!("{name}.k_norm.weight"))?,
                 c.text.rms_eps as f32,
                 0.,
-            );
-            let (out, _) = attend(dev.cancelled, &angles, q, k, v, Some(&causal), None);
+            )?;
+            let (out, _) = attend(dev.cancelled, &angles, q, k, v, Some(&causal), None)?;
             let out = dev.linear(&format!("{name}.o_proj"), &out)?;
-            residual(&mut x, &out, None);
+            residual(&mut x, &out, None)?;
             a.copy_from_slice(&x);
             rms(
                 &mut a,
                 &w.vector(&format!("{prefix}.post_attention_layernorm.weight"))?,
                 c.text.rms_eps as f32,
                 0.,
-            );
+            )?;
             let out = mlp(
                 dev,
                 &format!("{prefix}.mlp"),
                 &a,
                 ["gate_proj", "up_proj", "down_proj"],
             )?;
-            residual(&mut x, &out, None);
+            residual(&mut x, &out, None)?;
             if i < c.vision.deepstack.len() {
                 inject(&mut x, i + 1)
             }
@@ -202,12 +202,12 @@ impl Prompt {
             &w.vector("model.language_model.norm.weight")?,
             c.text.rms_eps as f32,
             0.,
-        );
+        )?;
         // The fixed prefix includes the system rows and replaces only visual rows.
         let mut text = x;
-        rms(&mut text, &w.vector("txt_in.text_norm.weight")?, 1e-6, 1.);
+        rms(&mut text, &w.vector("txt_in.text_norm.weight")?, 1e-6, 1.)?;
         let mut text = dev.linear("txt_in.in_layer", &text)?;
-        apply_gelu_inplace(&mut text, true, threads(), dev.cancelled);
+        apply_gelu_inplace(&mut text, true, threads(), dev.cancelled)?;
         let text = dev.linear("txt_in.out_layer", &text)?;
         let mut rows = vec![];
         let mut positions = vec![];
@@ -323,7 +323,7 @@ impl Angles {
             split: false,
         }
     }
-    fn rotate(&self, x: &mut [f32], heads: usize) {
+    fn rotate(&self, x: &mut [f32], heads: usize) -> Result<()> {
         par_rows(x, heads * DH, |i, row| {
             for head in row.chunks_mut(DH) {
                 for (j, &(s, c)) in self.pairs[i * DH / 2..][..DH / 2].iter().enumerate() {
@@ -335,11 +335,11 @@ impl Angles {
                     (head[a], head[b]) = (head[a] * c - head[b] * s, head[a] * s + head[b] * c);
                 }
             }
-        });
+        }).map_err(Into::into)
     }
 }
 
-fn heads(x: &[f32], n: usize, h: usize, prefix: &[f32]) -> Vec<f32> {
+fn heads(x: &[f32], n: usize, h: usize, prefix: &[f32]) -> Result<Vec<f32>> {
     let len = prefix.len() / h;
     let mut out = vec![0.; prefix.len() + x.len()];
     par_rows(&mut out, len + n * DH, |head, row| {
@@ -347,8 +347,8 @@ fn heads(x: &[f32], n: usize, h: usize, prefix: &[f32]) -> Vec<f32> {
         for (dst, src) in row[len..].chunks_mut(DH).zip(x.chunks_exact(h * DH)) {
             dst.copy_from_slice(&src[head * DH..][..DH])
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 fn attend(
@@ -359,16 +359,16 @@ fn attend(
     v: Vec<f32>,
     visible: Option<&[usize]>,
     prefix: Option<&Kv>,
-) -> (Vec<f32>, Kv) {
+) -> Result<(Vec<f32>, Kv)> {
     let n = q.len() / D;
     let h = k.len() / n / DH;
-    angles.rotate(&mut q, D / DH);
-    angles.rotate(&mut k, h);
+    angles.rotate(&mut q, D / DH)?;
+    angles.rotate(&mut k, h)?;
     let inv = (DH as f32).sqrt().recip();
     q.iter_mut().for_each(|x| *x *= inv);
-    let queries = heads(&q, n, D / DH, &[]);
-    let k = heads(&k, n, h, prefix.map_or(&[], |p| p.k.as_slice()));
-    let v = heads(&v, n, h, prefix.map_or(&[], |p| p.v.as_slice()));
+    let queries = heads(&q, n, D / DH, &[])?;
+    let k = heads(&k, n, h, prefix.map_or(&[], |p| p.k.as_slice()))?;
+    let v = heads(&v, n, h, prefix.map_or(&[], |p| p.v.as_slice()))?;
     attention_rows(
         &queries,
         &k,
@@ -382,23 +382,23 @@ fn attend(
         visible,
         threads(),
         cancelled,
-    );
-    (
+    )?;
+    Ok((
         q,
         Kv {
             rows: k.len() / h / DH,
             k,
             v,
         },
-    )
+    ))
 }
 
-fn residual(x: &mut [f32], y: &[f32], gate: Option<&[f32]>) {
+fn residual(x: &mut [f32], y: &[f32], gate: Option<&[f32]>) -> Result<()> {
     par_rows(x, D, |i, row| {
         for (j, v) in row.iter_mut().enumerate() {
             *v += y[i * D + j] * gate.map_or(1., |g| g[j])
         }
-    })
+    }).map_err(Into::into)
 }
 
 fn mlp(dev: &mut Device, p: &str, x: &[f32], [gate, up, down]: [&str; 3]) -> Result<Vec<f32>> {
@@ -408,7 +408,7 @@ fn mlp(dev: &mut Device, p: &str, x: &[f32], [gate, up, down]: [&str; 3]) -> Res
         for (v, &u) in row.iter_mut().zip(&b[i * FF..]) {
             *v = silu(*v) * u
         }
-    });
+    })?;
     dev.linear(&format!("{p}.{down}"), &a)
 }
 
@@ -436,15 +436,15 @@ fn modulate(dev: &mut Device, t: f32) -> Result<(Vec<f32>, Vec<f32>)> {
 
 /// The two modulated residual branches use LayerNorm without a learned
 /// affine transform. The shared time projection contributes the gain.
-fn host_adaptive(x: &[f32], scale: &[f32], cancelled: &(dyn Fn() -> bool + Sync)) -> Vec<f32> {
+fn host_adaptive(x: &[f32], scale: &[f32], cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<f32>> {
     let ln = LayerNormWeights {
         w: scale.iter().map(|x| 1. + x).collect(),
         b: vec![0.; D],
         eps: 1e-6,
     };
     let mut out = vec![0.; x.len()];
-    layer_norm_rows(x, &mut out, &ln, x.len() / D, D, threads(), cancelled);
-    out
+    layer_norm_rows(x, &mut out, &ln, x.len() / D, D, threads(), cancelled)?;
+    Ok(out)
 }
 
 fn block(
@@ -459,7 +459,7 @@ fn block(
     dev.check()?;
     let p = format!("transformer_blocks.{i}");
     let w = &dev.model.weights;
-    let a = host_adaptive(x, &mods[..D], dev.cancelled);
+    let a = host_adaptive(x, &mods[..D], dev.cancelled)?;
     let mut q = dev.linear(&format!("{p}.attn.to_q"), &a)?;
     let mut k = dev.linear(&format!("{p}.attn.to_k"), &a)?;
     let v = dev.linear(&format!("{p}.attn.to_v"), &a)?;
@@ -469,25 +469,25 @@ fn block(
             &w.vector(&format!("{p}.attn.norm_q.weight"))?,
             1e-6,
             0.,
-        );
+        )?;
         rms(
             &mut k,
             &w.vector(&format!("{p}.attn.norm_k.weight"))?,
             1e-6,
             0.,
-        );
-        attend(dev.cancelled, angles, q, k, v, visible, prefix)
+        )?;
+        attend(dev.cancelled, angles, q, k, v, visible, prefix)?
     };
     let out = dev.linear(&format!("{p}.attn.to_out.0"), &out)?;
-    residual(x, &out, Some(&mods[D..2 * D]));
-    let a = host_adaptive(x, &mods[2 * D..3 * D], dev.cancelled);
+    residual(x, &out, Some(&mods[D..2 * D]))?;
+    let a = host_adaptive(x, &mods[2 * D..3 * D], dev.cancelled)?;
     let out = mlp(
         dev,
         &format!("{p}.img_mlp"),
         &a,
         ["gate_layer", "proj", "out"],
     )?;
-    residual(x, &out, Some(&mods[3 * D..]));
+    residual(x, &out, Some(&mods[3 * D..]))?;
     Ok(kv)
 }
 
@@ -514,7 +514,7 @@ impl Prefix {
             }
         }
         let scale = dev.linear("norm_out.linear", &time)?;
-        let x = host_adaptive(&x, &scale, dev.cancelled);
+        let x = host_adaptive(&x, &scale, dev.cancelled)?;
         dev.linear("proj_out", &x)
     }
 }
@@ -548,7 +548,7 @@ fn cached_attention_and_seed() {
         Some(&[1, 3, 3]),
         1,
         &|| false,
-    );
+    ).unwrap();
     assert_eq!(out, [2., 2., 4., 4., 4., 4.]);
     assert_eq!(noise(5, 16), noise(5, 16));
     assert_ne!(noise(6, 16), noise(5, 16));
@@ -557,7 +557,7 @@ fn cached_attention_and_seed() {
 #[test]
 fn reference_prefix_split_matches_joint_mask_exactly() {
     let mut x = vec![3.; D];
-    assert_eq!(host_adaptive(&x, &vec![1.; D], &|| false), vec![0.; D]);
+    assert_eq!(host_adaptive(&x, &vec![1.; D], &|| false).unwrap(), vec![0.; D]);
     residual(&mut x, &vec![2.; D], Some(&vec![-0.5; D]));
     assert_eq!(x, vec![2.; D]);
     let pos = [[0; 3], [1; 3], [2; 3], [3; 3]];
@@ -575,7 +575,7 @@ fn reference_prefix_split_matches_joint_mask_exactly() {
             v,
             ends,
             prefix,
-        )
+        ).unwrap()
     };
     let (joint, _) = eval(0..4, Some(&[1, 3, 3, 4]), None);
     let (mut split, prefix) = eval(0..3, Some(&[1, 3, 3]), None);

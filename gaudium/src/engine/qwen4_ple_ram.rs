@@ -585,17 +585,17 @@ impl ResidentTable {
             let inner_bg = Arc::clone(&inner);
             let builder = thread::Builder::new().name(format!("ple-ram-L{}", backing.layer_label));
             threads::spawn_on(builder, move || {
-                    lower_thread_priority();
-                    background_load_and_scrub(
-                        inner_bg,
-                        backing,
-                        activity,
-                        target_chunks,
-                        prefix_reserve,
-                        pace_for_replies,
-                        host_override,
-                    );
-                })
+                lower_thread_priority();
+                background_load_and_scrub(
+                    inner_bg,
+                    backing,
+                    activity,
+                    target_chunks,
+                    prefix_reserve,
+                    pace_for_replies,
+                    host_override,
+                );
+            })
                 .ok()
         } else {
             None
@@ -1243,30 +1243,30 @@ impl PleIoPool {
             // A job waits for the workers `0..threads.len()`, so none may be missing among them.
             let builder = thread::Builder::new().name(format!("ple-io-{worker_id}"));
             let spawned = threads::spawn_on(builder, move || {
-                    let mut seen_gen = 0u64;
-                    let (lock, cv) = &*shared_ref;
-                    loop {
-                        let job = {
-                            let mut st = lock.lock().unwrap();
-                            loop {
-                                if st.shutdown {
-                                    return;
-                                }
-                                if st.generation != seen_gen {
-                                    seen_gen = st.generation;
-                                    if worker_id < st.active_limit {
-                                        if let Some(j) = st.job.clone() {
-                                            break j;
-                                        }
+                let mut seen_gen = 0u64;
+                let (lock, cv) = &*shared_ref;
+                loop {
+                    let job = {
+                        let mut st = lock.lock().unwrap();
+                        loop {
+                            if st.shutdown {
+                                return;
+                            }
+                            if st.generation != seen_gen {
+                                seen_gen = st.generation;
+                                if worker_id < st.active_limit {
+                                    if let Some(j) = st.job.clone() {
+                                        break j;
                                     }
                                 }
-                                st = cv.wait(st).unwrap();
                             }
-                        };
-                        // Slot 0 belongs to the caller thread; pool workers take slots 1..=count.
-                        job.run_worker(worker_id + 1);
-                    }
-                });
+                            st = cv.wait(st).unwrap();
+                        }
+                    };
+                    // Slot 0 belongs to the caller thread; pool workers take slots 1..=count.
+                    job.run_worker(worker_id + 1);
+                }
+            });
             match spawned {
                 Ok(handle) => threads.push(handle),
                 Err(_) => break,

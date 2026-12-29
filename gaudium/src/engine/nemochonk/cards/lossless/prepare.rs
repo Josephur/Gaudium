@@ -23,25 +23,24 @@ pub(super) fn matrices<T: Sync, V: Send>(
         let mut handles = vec![];
         for _ in 0..workers {
             handles.push(
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, || {
-                        let mut batch = vec![];
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(e) = entries.get(index) else { break };
-                            let Some(_permit) = budget.acquire(sizes[index]) else {
-                                break;
-                            };
-                            match run(e) {
-                                Ok(item) => batch.push(item),
-                                Err(e) => {
-                                    budget.cancel();
-                                    return Err(e);
-                                }
+                crate::threads::spawn_scoped_on(std::thread::Builder::new(), scope, || {
+                    let mut batch = vec![];
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(e) = entries.get(index) else { break };
+                        let Some(_permit) = budget.acquire(sizes[index]) else {
+                            break;
+                        };
+                        match run(e) {
+                            Ok(item) => batch.push(item),
+                            Err(e) => {
+                                budget.cancel();
+                                return Err(e);
                             }
                         }
-                        Ok(batch)
-                    })
+                    }
+                    Ok(batch)
+                })
                     .map_err(|e| format!("LBF16 worker: {e}"))?,
             );
         }

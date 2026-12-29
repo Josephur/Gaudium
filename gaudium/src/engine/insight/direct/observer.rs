@@ -5,6 +5,7 @@ mod frame;
 pub(crate) mod gather;
 pub(crate) mod lanes;
 pub(crate) use frame::Reports;
+use crate::threads::{self, JoinHandle};
 use frame::{Sample, Step};
 use gather::{prepare_gather, reduce_cells, run_dags, FlightGuard};
 
@@ -684,7 +685,6 @@ impl Run {
     }
 }
 
-use crate::threads::{self, JoinHandle};
 
 pub(crate) struct Observer {
     tx: SyncSender<Message>,

@@ -37,7 +37,7 @@ pub struct ClipFeatures {
 }
 
 /// The features of a clip of 16 kHz samples (cut to `MAX_SAMPLES`).
-pub fn features(samples: &[f32]) -> ClipFeatures {
+pub fn features(samples: &[f32]) -> Result<ClipFeatures, gaudium_both::threads::Parked> {
     let n = af_samples(samples.len() as u64, MAX_SAMPLES as u64);
     let mut frames = 0u64;
     while af_frame_real(frames, n, W_LAST, HOP as u64) {
@@ -45,11 +45,11 @@ pub fn features(samples: &[f32]) -> ClipFeatures {
     }
     let tokens = af_tokens(frames) as usize;
     let frames = frames as usize;
-    ClipFeatures {
+    Ok(ClipFeatures {
         frames,
         tokens,
-        mel: features::log_mel(&samples[..n as usize], frames),
-    }
+        mel: features::log_mel(&samples[..n as usize], frames)?,
+    })
 }
 
 /// The chat template's placeholder of one clip, and the markers the processor puts around the

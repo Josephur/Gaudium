@@ -470,7 +470,13 @@ fn role_waiting_owner(dir: &Path, kind: &str) {
             assert_eq!(borrowed[0], 7);
         }
         "serve" => {
-            let parked = threads::spawn(|| -> u32 { panic!("mock helper panicked while serving") });
+            let (commands, queue) = std::sync::mpsc::sync_channel(1);
+            commands.send(1u32).unwrap();
+            let parked = threads::spawn(move || -> u32 {
+                let _queue = queue;
+                panic!("mock helper panicked while serving")
+            });
+            assert!(threads::send_to(&parked, &commands, 2).is_err());
             assert_eq!(threads::wait(parked), Err(threads::Parked));
         }
         "drop" => {

@@ -191,7 +191,7 @@ impl Device<'_> {
         key: &str,
         rows: usize,
         width: usize,
-        pack: impl Fn(usize, usize, usize) -> Vec<u8>,
+        pack: impl Fn(usize, usize, usize) -> Result<Vec<u8>>,
     ) -> Result<Vec<f32>> {
         let key = format!("{key}.weight");
         let m = *self
@@ -204,7 +204,7 @@ impl Device<'_> {
             return Err(format!("invalid BF16 patch shape for {key}"));
         }
         self.linear_tiles(&key, m, rows, |first, count| {
-            Ok((pack(first, count, m.pitch()), vec![]))
+            Ok((pack(first, count, m.pitch())?, vec![]))
         })
     }
 
