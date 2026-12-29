@@ -15,8 +15,8 @@ use gaudium::tokenizer::{
 };
 
 use super::options::{
-    can_score_rows, check_direct_options, check_forced, check_note, check_score_ids, use_builtin_chat_form,
-    logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
+    can_score_rows, check_direct_options, check_forced, check_note, check_score_budget, check_score_ids,
+    use_builtin_chat_form, logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
     Forced, Text, MAX_PREFIX_SLOTS,
 };
@@ -152,7 +152,6 @@ pub(super) fn run_generate_with(
     let mut generation_flags = Vec::new();
     let mut force_files: Vec<String> = Vec::new();
     let mut score_rows_path: Option<PathBuf> = None;
-    let mut expected_score_rows = 0u64;
 
     let mut options = super::arguments::Arguments::new(args, turn.explicit_task());
     while let Some((flag, i)) = options.next() {
@@ -1561,6 +1560,9 @@ pub(super) fn run_generate_with(
         })) {
             check_score_ids("forced", ids, spec.vocab)?;
         }
+        if let Some(ids) = &params.force_tokens {
+            check_score_budget(ids, params.max_new)?;
+        }
     }
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
@@ -1866,9 +1868,7 @@ pub(super) fn run_generate_with(
                     }
                 },
             )?;
-            if score_rows.is_some() && report.stopped_by_cancel {
-                return Err("--score-rows: generation cancelled".into());
-            }
+            check_scored_to_the_end(score_rows.is_some(), report.stopped_by_cancel)?;
 
             let tail = decoder.flush();
             if !tail.is_empty() {
@@ -1922,11 +1922,8 @@ pub(super) fn run_generate_with(
                 }
                 if let Some(f) = &score_rows {
                     // TODO(rusty-bends-overhaul): the file holds one row per requested reference token, in order.
-                    expected_score_rows += forced.len() as u64;
-                    let rows = f.rows.flush().map_err(|e| format!("write --score-rows: {e}"))?;
-                    if rows != expected_score_rows {
-                        return Err(format!("--score-rows: this engine wrote {rows} rows for {expected_score_rows} requested reference tokens"));
-                    }
+                    let rows = f.rows.finish(report.generated_tokens.len() as u64)
+                        .map_err(|e| format!("--score-rows: {e}"))?;
                     eprintln!("[gaudium] --score-rows: {rows} rows");
                 }
                 if report.teacher_nll_count > 0 {
@@ -2105,7 +2102,7 @@ pub(super) fn run_generate_with(
                 engine.release_vision_embeddings();
             }
         }
-        gaudium::vision::cli::run_extra_requests(
+        let cancelled = gaudium::vision::cli::run_extra_requests(
             engine,
             dfusion.as_ref(),
             vision_in.map(|v| v.images.as_slice()),
@@ -2116,6 +2113,7 @@ pub(super) fn run_generate_with(
             after_ids.as_deref(),
             gaudium::signals::term_flag(),
         )?;
+        check_scored_to_the_end(score_rows.is_some(), cancelled)?;
         if let Some(runtime) = &dfusion {
             runtime.finish_cli(engine)?;
             eprintln!("[DFusion] {}", runtime.status());
@@ -2124,10 +2122,17 @@ pub(super) fn run_generate_with(
     })?;
     // TODO(rusty-bends-overhaul): publish complete reference rows only after a clean Direct close.
     if let (Some(staged), Some(path)) = (score_rows, score_rows_path) {
-        if gaudium::signals::term_requested() {
-            return Err("--score-rows: generation cancelled".into());
-        }
+        check_scored_to_the_end(true, gaudium::signals::term_requested())?;
         staged.publish(&path).map_err(|e| format!("--score-rows {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// A run that writes `--score-rows` and was cancelled, in whichever request, publishes none.
+// TODO(rusty-bends-overhaul): no score file appears once any request of its run was cancelled.
+fn check_scored_to_the_end(scoring: bool, cancelled: bool) -> Result<(), String> {
+    if scoring && cancelled {
+        return Err("--score-rows: generation cancelled".into());
     }
     Ok(())
 }
@@ -2166,10 +2171,14 @@ fn close_direct_engine(engine: Box<dyn GenEngine>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_loaded_generation;
+    use super::{check_scored_to_the_end, run_loaded_generation};
     use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::logprobs::{LogprobTap, StagedRows};
     use gaudium::model_spec::ModelSpec;
-    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+    use gaudium::sampler::SampleParams;
+    use gaudium::vision::cli::run_extra_requests;
+    use std::path::Path;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
     struct ClosingEngine {
         status: Option<Arc<Mutex<Option<String>>>>,
@@ -2266,5 +2275,142 @@ mod tests {
             run_loaded_generation(Box::new(engine), |_| Ok(())),
             Err("Direct-SCAL teardown status poisoned".into())
         );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End { Whole, Cancelled, Signalled, Failed }
+
+    /// What a follow-up got: its prompt, forced tokens, seed and whether it stops at EOS.
+    type Asked = (Vec<i32>, Option<Vec<i32>>, u64, bool);
+
+    /// Records the requests it gets. Request `at` ends as `end` says.
+    struct FollowUps {
+        asked: Arc<Mutex<Vec<Asked>>>,
+        closed: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        at: usize,
+        end: End,
+    }
+
+    impl GenEngine for FollowUps {
+        fn spec(&self) -> &ModelSpec {
+            unreachable!()
+        }
+
+        fn max_ctx(&self) -> u64 {
+            unreachable!()
+        }
+
+        fn hbm_bytes(&self) -> [u64; 5] {
+            unreachable!()
+        }
+
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[i32],
+            p: &GenParams,
+            _: Option<&AtomicBool>,
+            _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            assert!(p.logprobs.is_none(), "a follow-up is not scored");
+            let mut asked = self.asked.lock().unwrap();
+            let end = if asked.len() == self.at { self.end } else { End::Whole };
+            asked.push((prompt.to_vec(), p.force_tokens.clone(), p.seed, p.stop_on_eos));
+            match end {
+                End::Failed => return Err("follow-up failed".into()),
+                End::Signalled => self.cancel.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+            Ok(GenReport { stopped_by_cancel: end == End::Cancelled, ..GenReport::default() })
+        }
+    }
+
+    impl Drop for FollowUps {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The end of a command whose first request (prompt 1 2) is done: `--repeat` and `--after-ids-file`
+    /// (prompt 9), then the close and the score file. The one place that names the follow-up call.
+    fn follow_up(
+        settings: &[GenParams],
+        (repeat, after): (usize, Option<&[i32]>),
+        (at, end): (usize, End),
+        scores: Option<&Path>,
+    ) -> (Result<(), String>, Vec<Asked>) {
+        let (asked, closed, cancel) = (Arc::default(), Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let engine = FollowUps { asked: Arc::clone(&asked), closed: closed.clone(), cancel: cancel.clone(), at, end };
+        let done = run_loaded_generation(Box::new(engine), |engine| {
+            let staged = scores.map(|p| StagedRows::beside(p).unwrap());
+            if let Some(staged) = &staged {
+                let tap = LogprobTap { rows: Some(staged.rows.clone()), ..LogprobTap::new(0) };
+                staged.rows.begin(1);
+                tap.read_row(&[0, 0x3f80], &SampleParams::default().to_dev(2), 1);
+                staged.rows.finish(1)?;
+            }
+            let cancelled = run_extra_requests(engine, None, None, &[], &[1, 2], settings, repeat, after, &cancel)?;
+            check_scored_to_the_end(staged.is_some(), cancelled)?;
+            Ok(staged)
+        })
+        .and_then(|staged| {
+            let Some(staged) = staged else { return Ok(()) };
+            check_scored_to_the_end(true, cancel.load(Ordering::Relaxed))?;
+            staged.publish(scores.unwrap())
+        });
+        assert!(closed.load(Ordering::Relaxed), "the engine closes however the follow-ups end");
+        let asked = asked.lock().unwrap().clone();
+        (done, asked)
+    }
+
+    fn setting(force: Option<&[i32]>, seed: u64) -> GenParams {
+        GenParams { force_tokens: force.map(<[i32]>::to_vec), seed, stop_on_eos: true, ..GenParams::default() }
+    }
+
+    #[test]
+    fn follow_ups_of_a_forced_or_a_free_request_generate_freely() {
+        let (repeated, after) = (vec![1, 2], vec![9]);
+        for force in [Some(&[7, 6][..]), Some(&[]), None] {
+            let settings = [setting(force, 5), setting(force, 8)];
+            let (done, asked) = follow_up(&settings, (3, Some(&[9])), (0, End::Whole), None);
+            assert_eq!(done, Ok(()));
+            // the first setting for the repeats, every setting for the request after them
+            assert_eq!(asked, [
+                (repeated.clone(), None, 5, true),
+                (repeated.clone(), None, 5, true),
+                (after.clone(), None, 5, true),
+                (after.clone(), None, 8, true),
+            ], "{force:?}");
+            assert_eq!(settings[0].force_tokens.as_deref(), force, "the first request keeps its reference");
+        }
+        assert_eq!(follow_up(&[setting(Some(&[7]), 5)], (1, None), (0, End::Whole), None), (Ok(()), vec![]));
+    }
+
+    #[test]
+    fn a_follow_up_that_is_cancelled_or_fails_ends_the_run_without_a_score_file() {
+        let dir = std::env::temp_dir().join(format!("gaudium-follow-ups-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let scores = dir.join("rows.bin");
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let settings = [setting(Some(&[1]), 5), setting(Some(&[1]), 8)];
+        // two repeats, then one request per setting: each of the four ends the run in turn
+        let all = (3, Some(&[9][..]));
+        for at in 0..4 {
+            for (end, why) in [
+                (End::Cancelled, "--score-rows: generation cancelled"),
+                (End::Signalled, "--score-rows: generation cancelled"),
+                (End::Failed, "follow-up failed"),
+            ] {
+                let (done, asked) = follow_up(&settings, all, (at, end), Some(&scores));
+                assert_eq!((done, asked.len(), files()), (Err(why.into()), at + 1, 0), "{end:?} at {at}");
+                // without a score file a cancelled run ends early and well, as it does in the first request
+                let (done, asked) = follow_up(&settings, all, (at, end), None);
+                assert_eq!((done.is_ok(), asked.len()), (end != End::Failed, at + 1), "{end:?} at {at}");
+            }
+        }
+        let (done, asked) = follow_up(&settings, all, (0, End::Whole), Some(&scores));
+        assert_eq!((done, asked.len(), files()), (Ok(()), 4, 1));
+        assert_eq!(std::fs::read(&scores).unwrap(), [0, 0, 0x80, 0x3f], "the forced row alone");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
