@@ -14,6 +14,7 @@ import sys
 sys.dont_write_bytecode = True
 import identity  # noqa: E402
 import native_cache  # noqa: E402
+import native_features  # noqa: E402
 import native_sdk  # noqa: E402
 
 DRIVER = Path(__file__).resolve()
@@ -54,6 +55,7 @@ MEDIA = [
 ]
 DECODER_CHECK = "gaudium_decoder_check"
 PROGRAMS = {
+    "environment-check": [BOTH, ("gaudium_environment_check", "both/tests/environment_contract.rs")],
     "gaudium": [
         SNAPSHOT, FILES, TEXT, BOTH,
         ("gaudium_base", "base/src/lib.rs"),
@@ -175,7 +177,8 @@ def toolchain_stamp(tool):
 
 
 def driver_snapshot():
-    names = [DRIVER.name, "native_cache.py", "native_sdk.py", "identity.py", "openrattle.pin"]
+    names = [DRIVER.name, "native_cache.py", "native_features.py", "native_sdk.py",
+             "identity.py", "openrattle.pin"]
     return snapshot(DRIVER.parent, (DRIVER.parent / name for name in names))
 
 
@@ -218,13 +221,31 @@ _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, 
 """)
 
 
+def c_toolchain(cc):
+    """The C compiler, assembler and linker of the leaves and the host image, without their paths."""
+    def ask(*command):
+        # The answers must not depend on the caller's language.
+        return subprocess.run(command, env={**os.environ, "LC_ALL": "C"}, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def version(program):
+        found = shutil.which(program)
+        if found is None:
+            raise identity.IdentityError(f"cannot find the C toolchain program {program}")
+        return {"version": ask(found, "--version").splitlines()[0],
+                "sha256": identity.sha256_file(Path(found).resolve())}
+
+    return {"compiler": version(cc), "target": ask(cc, "-dumpmachine"),
+            "assembler": version(ask(cc, "-print-prog-name=as")),
+            "linker": version(ask(cc, "-print-prog-name=ld"))}
+
+
 def assembly_inputs(crates):
     return [path for name, _ in crates for path in ASSEMBLY.get(name, ())]
 
 
-def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None):
+def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, features=None, cc="cc"):
     compiler = tool["RATTLE_COMPILER"]
-    cc = os.environ.get("CC", "cc")
     if BOTH in crates:
         check_process_abi(cc)
     root = work / "src"
@@ -232,12 +253,7 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None):
     host_objects = [Path("gaudium") / path for path in assembly_inputs(crates)]
     if sdk is not None:
         host_objects.insert(0, sdk / native_sdk.ADAPTER)
-        try:
-            import tomllib
-        except ModuleNotFoundError:
-            sys.exit("The native gaudium build needs Python 3.11 or later to read Cargo.toml")
-        with (ENGINE / "Cargo.toml").open("rb") as manifest:
-            version = tomllib.load(manifest)["package"]["version"]
+        version = native_features.read_manifest(ENGINE / "Cargo.toml")["package"]["version"]
 
     def include(path):
         interfaces.extend(["--interface", path.with_suffix(".rti"),
@@ -248,9 +264,10 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None):
     def run(*command, env=None):
         subprocess.run(command, cwd=root, env=env, check=True)
 
-    def rattle(*command):
-        # The key covers every option. Keep the caller's environment out.
-        run(compiler, *command, env={})
+    def rattle(step, *command):
+        # The key covers every option. Keep the caller's environment out. A
+        # compiler that cannot build for the pinned processor refuses the step.
+        run(compiler, step, "--processor", tool["RATTLE_DEFAULT_PROCESSOR"], *command, env={})
 
     for name in tool["RATTLE_STD_CRATES"].split():
         include(Path(tool["RATTLE_LIBRARY"]) / name / name)
@@ -268,6 +285,10 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None):
         entry = f"./gaudium/{entry}"
         if name in {"gaudium_base", "gaudium_both", "gaudium_card", "gaudium_stream", ENGINE_LIB, CLI}:
             args.extend(["--feature", f"{name}/openrattle-native"])
+        # The library and the executable are one Cargo package.
+        package = ENGINE_LIB if name == CLI else name.replace("_", "-")
+        for feature in (features or {}).get(package, ()):
+            args.extend(["--feature", f"{name}/{feature}"])
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
             # Only the contract can spawn intentionally misbehaving decoders.
             args.extend(["--feature", f"{name}/test-support"])
@@ -328,6 +349,12 @@ def main():
     target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
+    # The host contracts are no release and keep Cargo's bare features.
+    features = native_features.resolve(ENGINE) if args.sdk is not None else None
+    if args.sdk is not None:
+        native_sdk.check_commit(native_features.read_manifest(ENGINE / "Cargo.toml"))
+    cc = os.environ.get("CC") or "cc"
+    c_tools = c_toolchain(cc)
     sources, inputs = source_snapshot(crates)
     recipe = identity.sha256_records(driver.items())
     with native_cache.workspace(target) as work:
@@ -335,11 +362,13 @@ def main():
         binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
         cache = None if args.no_cache else native_cache.CrateCache(
             args.cache.resolve() if args.cache else target, work, tool, recipe)
-        compile_program(crates, tool, work, binary, inputs, sdk, cache)
+        compile_program(crates, tool, work, binary, inputs, sdk, cache, features, cc)
         current, _ = identity.inspect_toolchain(mode="build")
         if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")) \
                 or toolchain_stamp(tool) != stamp:
             raise identity.IdentityError("OpenRattle inputs changed during compilation")
+        if c_toolchain(cc) != c_tools:
+            raise identity.IdentityError("the C toolchain changed during compilation")
         if (sources, inputs) != source_snapshot(crates) or driver != driver_snapshot():
             raise SystemExit("source changed during compilation, retry the build")
         if cache:
@@ -357,10 +386,14 @@ def main():
             "driver_sha256": driver[Path(DRIVER.name)],
             "recipe_sha256": recipe,
             "toolchain": {key: report[key] for key in ("source", "compiler", "stdlib")},
+            "c_toolchain": c_tools,
         }
         if sdk:
-            info["sdk"] = {"source_sha256": native_sdk.SOURCE,
+            info["sdk"] = {"commit": native_sdk.COMMIT,
+                           "source_sha256": native_sdk.SOURCE,
                            "artifacts_sha256": native_sdk.ARTIFACTS}
+            # What `cargo build --release --features release` enables, by package.
+            info["features"] = features
             info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
         assembly = assembly_inputs(crates)
         if assembly:

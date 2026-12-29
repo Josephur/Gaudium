@@ -263,8 +263,7 @@ impl CardVision {
         let vit = DirectVit::open_in(session, kernels_dir, tower, work)?;
         let loaded = vit.load(session, |i| layer(&src, &dims, i), None, &adapter.map(|projection| AdapterWeights { projection }));
         if let Err(e) = loaded {
-            vit.release(session);
-            return Err(e);
+            return Err(crate::engine::direct_refusal::preparation_failed(e, vit.release(session)));
         }
         Ok(Self { dims, front, vit })
     }
@@ -299,8 +298,8 @@ impl CardVision {
         self.encode(session, Some(loan), &run).map_err(|e| Fault::Device(e.to_string()))
     }
 
-    pub(super) fn release(self, session: &mut DagSession) {
-        self.vit.release(session);
+    pub(super) fn release(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
+        self.vit.release(session)
     }
 }
 
@@ -614,8 +613,8 @@ pub(crate) mod tests {
             let same: Vec<_> = small.iter().zip(&together).map(|(s, t)| cosines(t, s.1, width)[1]).collect();
             eprintln!("{} together: lowest cosines to each alone {same:?}", small.len());
             assert!(same.iter().all(|&c| c > 0.9999));
-            vit.release(session);
-            guest.release(session);
+            vit.release(session).unwrap();
+            guest.release(session).unwrap();
         });
         assert!(worst > 0.998, "{worst}");
     }
