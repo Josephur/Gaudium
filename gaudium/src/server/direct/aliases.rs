@@ -929,6 +929,20 @@ impl Selection {
         })
     }
 
+    /// Remove an alias from its family owner, clearing the family slot if no aliases remain.
+    // TODO(rusty-bends-overhaul): removing a stale deferred alias leaves no orphaned or empty
+    // family owner in `Selection`.
+    pub(in crate::server) fn remove_alias(&mut self, id: &str) {
+        for slot in &mut self.families {
+            if let Some((ids, ..)) = slot {
+                ids.retain(|own| own != id);
+                if ids.is_empty() {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
     /// Bind a newly registered or restored text alias using the same checkpoint policy as
     /// startup, preserving existing per-family H6/NIC profiles or using shared defaults.
     // TODO(rusty-bends-overhaul): a bound alias matches its checkpoint family, never overwrites
@@ -1014,9 +1028,11 @@ impl Selection {
     }
 
     /// Run Direct preflight admission for a newly bound alias on a cloned configuration
-    /// so `cfg` stays clean (pre-`prepare`) for `registry::BASE`.
+    /// so `cfg` stays clean (pre-`prepare`) for `registry::BASE` and speculative state
+    /// never mutates the running server's process-wide policy.
     // TODO(rusty-bends-overhaul): a registered live text alias is admitted by its Direct
-    // planner before writing `pending` or opening a card, never by the graph runtime.
+    // planner and shared card/embedding rules inside `planned_apart`, never leaving
+    // process-wide `several_models` or probe state mutated on return or failure.
     pub(in crate::server) fn admit_added(
         &self,
         cfg: &ServerConfig,
@@ -1024,28 +1040,30 @@ impl Selection {
         dir: &std::path::Path,
         capacity: Option<u64>,
     ) -> Result<(), String> {
-        let mut check = cfg.clone();
-        crate::nic::options::set_several_models(super::super::serves_several_models(&check));
-        match plan_as_set_with(self, &mut check, id, capacity)
-            .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
-        {
-            Ok(_) => {}
-            Err(Refusal::Other(why))
-                if check.card_queue.is_none()
-                    && (why.contains("activation-scale table")
-                        || why.contains("activation scale table")) =>
+        crate::nic::options::planned_apart(|| {
+            let mut check = cfg.clone();
+            crate::nic::options::set_several_models(super::super::serves_several_models(&check));
+            match plan_as_set_with(self, &mut check, id, capacity)
+                .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
             {
-                let (engine, _) =
-                    engine_config_of(&check, id, dir, served_max_ctx(&check, id, dir));
-                if !crate::engine::first_scales::needed(&engine) {
-                    return Err(why);
+                Ok(_) => {}
+                Err(Refusal::Other(why))
+                    if check.card_queue.is_none()
+                        && (why.contains("activation-scale table")
+                            || why.contains("activation scale table")) =>
+                {
+                    let (engine, _) =
+                        engine_config_of(&check, id, dir, served_max_ctx(&check, id, dir));
+                    if !crate::engine::first_scales::needed(&engine) {
+                        return Err(why);
+                    }
                 }
+                Err(refused) => return Err(refused.text()),
             }
-            Err(refused) => return Err(refused.text()),
-        }
-        let ctx = served_max_ctx(&check, id, dir);
-        super::super::vision_serve_of(&check, id, dir, ctx)?;
-        Ok(())
+            let ctx = served_max_ctx(&check, id, dir);
+            super::super::vision_serve_of(&check, id, dir, ctx)?;
+            Ok(())
+        })
     }
 }
 
@@ -1175,13 +1193,15 @@ fn plan_as_set_with(sel: &Selection, cfg: &mut ServerConfig, id: &str, capacity:
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Some(crate::nic::options::planned_apart(|| {
         prepare(cfg, one.each_ref().map(Option::as_ref)).map_err(Refusal::Other)?;
+        let dir = cfg.models.iter().find(|m| m.id == id).ok_or_else(|| Refusal::Other("Unknown model".into()))?.dir.clone();
+        let spec = crate::engine::model_spec(&dir).map_err(Refusal::Other)?;
+        super::super::check_model_cards(cfg, id, &spec).map_err(Refusal::Other)?;
         super::super::check_draft_format_of(cfg, id).map_err(Refusal::Other)?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
         let routes = planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], None, capacity).map_err(Refusal::Other)?;
         let route = routes.get(id).ok_or_else(|| Refusal::Other(format!("{id} has no owner")))?;
         let bytes = route.fits(id, capacity).map_err(Refusal::Room)?;
-        let dir = cfg.models.iter().find(|m| m.id == id).ok_or_else(|| Refusal::Other("Unknown model".into()))?.dir.clone();
         let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
         route.configure(&mut engine);
         let planned_nemo = match route {
@@ -2000,6 +2020,11 @@ fn run_routed_server_inner(
         }
         if cfg.mock_engine.is_none() {
             check_owners(&cfg, &owners)?;
+            for id in owners.iter().flatten().flat_map(|family| family.ids) {
+                let dir = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?.dir.clone();
+                let spec = crate::engine::model_spec(&dir)?;
+                super::super::check_model_cards(&cfg, id, &spec)?;
+            }
         }
         // (before the first plan, which reads the tables; the mock engine has no card to measure on)
         for family in owners.iter().flatten().filter(|_| cfg.mock_engine.is_none()) {

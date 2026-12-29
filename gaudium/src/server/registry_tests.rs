@@ -633,4 +633,190 @@ mod direct_binding {
         let err = crate::server::run_routed_server(one, q4_owners, None, None).unwrap_err();
         assert!(err.contains("conflicts with the checkpoint") && err.contains("--q3-direct"), "{err}");
     }
+
+    /// Finding 1: an accepted deferred alias whose checkpoint changes to an unsupported geometry
+    /// (causing both saved load settings and base registration to fail) is removed transactionally
+    /// from `cfg` and `Selection` so healthy aliases still start; a new trial with the same
+    /// broken geometry fails and rolls back.
+    #[test]
+    fn stale_accepted_deferred_alias_is_removed_transactionally_without_blocking_restart() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, cfg) = direct_site("stale-accepted");
+        let bad_mg_dir = root.0.join("models/stale-mg");
+        // Unsupported MuseGlimmer geometry passes ModelSpec::validate and DirectTarget,
+        // but fails Direct MuseGlimmer admission (`descriptor`).
+        let orig_mg_cfg = crate::engine::muse_glimmer::tests::glimmer_15_config();
+        let bad_mg_cfg = orig_mg_cfg.replace(r#""intermediate_size": 19968"#, r#""intermediate_size": 16384"#);
+        assert_ne!(bad_mg_cfg, orig_mg_cfg);
+        write_checkpoint(&bad_mg_dir, &bad_mg_cfg);
+
+        let stale_add = add_line("stale-mg", &bad_mg_dir, 8192);
+        let stale_ctx = r#"{"context":16384,"id":"stale-mg"}"#;
+        let stale_fmt = r#"{"formats":{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"none","draft":null},"id":"stale-mg"}"#;
+        let healthy_add = add_line("healthy-q3", &q3_dir, 8192);
+        let active = format!("{stale_add}\n{stale_ctx}\n{stale_fmt}\n{healthy_add}\n");
+        publish(&reg, "active", &active).unwrap();
+
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let defaults = DirectDefaults {
+            h6: Some(common_h6.clone()),
+            ..Default::default()
+        };
+        let mut sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+        let mut restored = cfg.clone();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+
+        // Failed accepted alias and its newly created MuseGlimmer family owner are gone.
+        assert_eq!(ids_of(&restored), ["first", "healthy-q3"]);
+        assert!(restored.per_model.iter().all(|(k, _)| k != "stale-mg"));
+        assert_eq!(sel.owner_for("stale-mg"), None);
+        assert!(sel.as_owners()[2].is_none(), "empty MuseGlimmer family slot must be cleared");
+        assert_eq!(sel.owner_for("healthy-q3"), Some((ModelFamily::Qwen35Dense, q3_h6, None)));
+
+        // Resulting config + selection pass full Direct planning cleanly for the healthy aliases.
+        let mut planned_cfg = restored.clone();
+        let final_owners = sel.as_owners();
+        crate::server::direct::prepare(&mut planned_cfg, final_owners.each_ref().map(Option::as_ref)).unwrap();
+        let routes = crate::server::direct::planned_routes(
+            &mut planned_cfg,
+            final_owners,
+            [None, None],
+            None,
+            Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+        )
+        .unwrap();
+        assert!(routes.contains_key("first") && routes.contains_key("healthy-q3") && !routes.contains_key("stale-mg"));
+
+        // As a NEW trial in `pending`, the same broken alias with deferred saved context must fail.
+        publish(&reg, "active", &format!("{healthy_add}\n")).unwrap();
+        publish(&reg, "pending", &format!("{healthy_add}\n{stale_add}\n{stale_ctx}\n")).unwrap();
+        let mut trial_sel = Selection::from_owners(&owners, defaults, None, None);
+        let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut trial_sel)).unwrap_err();
+        assert!(err.contains("Muse-Glimmer-1.5-30B"), "{err}");
+    }
+
+    /// Finding 2: registration preflight enforces `cards_of` and the embedding single-card
+    /// restriction before writing `pending` or calibrating.
+    #[test]
+    fn registration_preflight_rejects_invalid_cards_and_multi_card_embedding() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("cards-preflight");
+        let emb_dir = root.0.join("models/q3-emb");
+        let emb_cfg = QWEN3_CFG
+            .replace("Qwen3ForCausalLM", "Qwen3VLForEmbedding")
+            .replace(r#""model_type": "qwen3""#, r#""model_type": "qwen3vl""#);
+        write_checkpoint(&emb_dir, &emb_cfg);
+
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        let parse = |s: &str| json::parse_json(s).unwrap();
+
+        // Invalid per-alias card lists (malformed or duplicate PCI) are refused at preflight.
+        for bad_cards in ["not-a-pci", "01:00.0,01:00.0"] {
+            let mut c = cfg.clone();
+            c.per_model.push((
+                "bad-cards".into(),
+                ModelRunOptions {
+                    cards: Some(bad_cards.into()),
+                    ..Default::default()
+                },
+            ));
+            let mut sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+            let err = add_with(&mut c, &reg, &parse(&add_line("bad-cards", &q3_dir, 8192)), Some(&mut sel), true)
+                .unwrap_err();
+            assert!(err.contains("bad-cards"), "{bad_cards} -> {err}");
+        }
+
+        // Embedding alias under a two-card server default is refused at preflight.
+        let defaults = DirectDefaults {
+            cards: Some("01:00.0,02:00.0".into()),
+            ..Default::default()
+        };
+        let mut sel = Selection::from_owners(&owners, defaults, None, None);
+        let err = add_with(&mut cfg.clone(), &reg, &parse(&add_line("emb-alias", &emb_dir, 8192)), Some(&mut sel), true)
+            .unwrap_err();
+        assert!(
+            err.contains("emb-alias")
+                && (err.contains("runs on one card") || err.contains("GAUDIUM_CARD_LAUNCH")),
+            "{err}"
+        );
+    }
+
+    /// Finding 3: round-tripping the actual generated registry record (which serializes `parallel`)
+    /// preserves a later CLI `--parallel alias=2` override, while applying the serialized `parallel`
+    /// when CLI leaves lanes unset.
+    #[test]
+    fn generated_registry_record_preserves_later_cli_parallel_override() {
+        let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("roundtrip-parallel");
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        let base_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let req = json::parse_json(&add_line("rt-alias", &q3_dir, 16384)).unwrap();
+
+        // Generate the exact serialized registry line (which includes `"parallel":1`).
+        let record = add_with(&mut cfg.clone(), &reg, &req, Some(&mut base_sel.clone()), true).unwrap();
+        assert!(record.contains(r#""parallel":1"#), "{record}");
+        publish(&reg, "active", &format!("{record}\n")).unwrap();
+
+        // Restart with CLI `--parallel rt-alias=2` and `--kv-cache rt-alias=fp8`: CLI wins.
+        let mut with_cli = cfg.clone();
+        with_cli.per_model.push((
+            "rt-alias".into(),
+            ModelRunOptions {
+                parallel: Some(2),
+                kv_dtype: Some(crate::verified::KvDtype::KvFp8),
+                ..Default::default()
+            },
+        ));
+        let mut sel = base_sel.clone();
+        assert_eq!(restore_from_with(&mut with_cli, &reg, Some(&mut sel)), Ok(false));
+        let own = &with_cli.per_model.iter().find(|(k, _)| k == "rt-alias").unwrap().1;
+        assert_eq!(own.parallel, Some(2));
+        assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvFp8));
+        assert_eq!(own.max_ctx, Some(16384));
+
+        // Restart without CLI `--parallel`: the generated record's `parallel: 1` applies.
+        let mut without_cli = cfg;
+        let mut sel = base_sel;
+        assert_eq!(restore_from_with(&mut without_cli, &reg, Some(&mut sel)), Ok(false));
+        let own = &without_cli.per_model.iter().find(|(k, _)| k == "rt-alias").unwrap().1;
+        assert_eq!(own.parallel, Some(1));
+        assert_eq!(own.max_ctx, Some(16384));
+    }
+
+    /// Finding 4: a rejected speculative registration never leaves `nic::options::several_models()`
+    /// flipped to `true` on a single-model running server.
+    #[test]
+    fn failed_speculative_registration_restores_several_models_policy() {
+        let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("several-scope");
+        assert_eq!(cfg.models.len(), 1);
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        let base_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let bad_req = json::parse_json(&add_line("rejected-second", &q3_dir, 2048)).unwrap();
+
+        crate::nic::options::planned_apart(|| {
+            crate::nic::options::set_several_models(false);
+            assert!(!crate::nic::options::several_models());
+            let mut next = cfg.clone();
+            let mut sel = base_sel.clone();
+            let err = add_with(&mut next, &reg, &bad_req, Some(&mut sel), true).unwrap_err();
+            assert!(err.contains("multiple of 4096"), "{err}");
+            assert!(
+                !crate::nic::options::several_models(),
+                "failed speculative registration must not leak several_models=true"
+            );
+        });
+    }
 }

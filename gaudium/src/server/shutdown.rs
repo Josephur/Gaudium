@@ -369,16 +369,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 a.budget.request_tokens,
             );
         }
-        let (is_embedding, embed_batch, pooling) = embed_settings_of(&cfg, &entry.id, &spec)?;
+        let (is_embedding, embed_batch, pooling, cards) = check_model_cards(&cfg, &entry.id, &spec)?;
         // (a Direct owner states the formats it embeds in itself)
         if is_embedding && cfg.per_model.iter().all(|(id, own)| *id != entry.id || own.direct_family.is_none()) {
             let (plan, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
             crate::engine::fp8_graph::require_bf16(&plan, "embedding")
                 .map_err(|e| format!("model '{}': {e}", entry.id))?;
-        }
-        let cards = cards_of(&cfg, &entry.id).map_err(|e| format!("model '{}': {e}", entry.id))?;
-        if cards > 1 && is_embedding {
-            return Err(format!("model '{}': an embedding model runs on one card, not on the {cards} of --cards", entry.id));
         }
         // (every card runs the lanes asked for)
         let lanes = lanes_of(&cfg, &entry.id, &spec) * cards;

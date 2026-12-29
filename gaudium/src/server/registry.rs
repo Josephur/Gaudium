@@ -165,8 +165,7 @@ pub(super) fn add_with(
         ));
     }
     // The context above is the model's total; `parallel` slots share it (`ctx_budget`).
-    let parallel_asked = v.get("parallel");
-    let slots = match parallel_asked {
+    let slots = match v.get("parallel") {
         None => 1,
         Some(p) => p
             .as_u64()
@@ -201,17 +200,17 @@ pub(super) fn add_with(
         id: id.into(),
         dir: dir.clone(),
     });
-    // Preserve any prior per-model CLI options when registering or restoring an alias.
+    // Preserve any prior per-model CLI options when registering or restoring an alias:
+    // explicit CLI per-model flags take precedence over base registration fields, while
+    // Phase 2 screen overrides (`context`, `formats`) apply on top.
     // TODO(rusty-bends-overhaul): a registered alias merges into its existing per-model options
-    // instead of pushing a shadowed duplicate entry.
+    // with uniform CLI-over-registration precedence, never pushing a shadowed duplicate entry.
     let recorded_slots = if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == id) {
-        if let Some(d) = draft_model {
-            own.draft_model = Some(d);
+        if own.draft_model.is_none() && !own.own_mtp {
+            own.draft_model = draft_model;
         }
         own.max_ctx.get_or_insert(ctx);
-        if parallel_asked.is_some() || own.parallel.is_none() {
-            own.parallel = Some(slots);
-        }
+        own.parallel.get_or_insert(slots);
         own.parallel.unwrap_or(slots)
     } else {
         cfg.per_model.push((
@@ -345,19 +344,36 @@ pub(super) fn restore_from_with(
             Load::Formats(v) => models[i].2 = Some((v, !old(line))),
         }
     }
+    struct DeferredAdd {
+        id: String,
+        is_new: bool,
+        prior_per_model: Option<ModelRunOptions>,
+        prior_dfusion: Option<crate::dfusion::Options>,
+    }
     let has_load = |id: &str| models.iter().any(|(own, ..)| own == id);
-    let mut deferred_new = Vec::<String>::new();
+    let mut deferred = Vec::<DeferredAdd>::new();
     for line in entries {
         // a refused entry may have changed the configuration before it was refused
         let mut next = cfg.clone();
         let mut next_sel = selection.as_deref().cloned();
+        let prior_dfusion = cfg.dfusion.clone();
         match apply_with(&mut next, base, line, next_sel.as_mut(), &has_load) {
             Ok(added_id) => {
                 if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
                     o.origin = Origin::Kept;
                 }
-                if let Some(id) = added_id.filter(|id| !old(line) && has_load(id)) {
-                    deferred_new.push(id);
+                if let Some(id) = added_id.filter(|id| has_load(id)) {
+                    let prior_per_model = cfg
+                        .per_model
+                        .iter()
+                        .find(|(k, _)| k == &id)
+                        .map(|(_, o)| o.clone());
+                    deferred.push(DeferredAdd {
+                        id,
+                        is_new: !old(line),
+                        prior_per_model,
+                        prior_dfusion,
+                    });
                 }
                 *cfg = next;
                 if let (Some(sel), Some(updated)) = (selection.as_deref_mut(), next_sel) {
@@ -370,7 +386,7 @@ pub(super) fn restore_from_with(
             Err(e) => return Err(format!("model registry: {e}")),
         }
     }
-    let _active_selection = selection.as_deref().map(direct::scope_selection);
+    let mut active_selection = selection.as_deref().map(direct::scope_selection);
     for (id, ctx, choice) in models {
         let (new_ctx, new_choice) = (ctx.is_some_and(|c| c.1), choice.as_ref().is_some_and(|c| c.1));
         let (ctx, choice) = (ctx.map(|c| c.0), choice.map(|c| c.0));
@@ -402,17 +418,53 @@ pub(super) fn restore_from_with(
         if choice.is_some() && (lost || none) {
             formats::lost(cfg, &id, e);
         }
-        if none && deferred_new.iter().any(|added| added == &id) && cfg.mock_engine.is_none() {
-            if let (Some(sel), Some(entry)) = (
-                selection.as_deref(),
-                cfg.models.iter().find(|m| m.id == id),
-            ) {
-                let cap = context::capacity(cfg)?;
-                sel.admit_added(cfg, &id, &entry.dir, cap)
-                    .map_err(|err| format!("model registry: {err}"))?;
+        // TODO(rusty-bends-overhaul): a deferred Phase 1 alias whose saved loads were all skipped
+        // must pass fallback Direct admission, or fail a trial / be removed transactionally with
+        // its Selection owner if accepted.
+        if none && cfg.mock_engine.is_none() {
+            if let Some(def) = deferred.iter().find(|d| d.id == id) {
+                if let (Some(sel), Some(dir)) = (
+                    selection.as_deref(),
+                    cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone()),
+                ) {
+                    let cap = context::capacity(cfg)?;
+                    if let Err(err) = sel.admit_added(cfg, &id, &dir, cap) {
+                        if def.is_new {
+                            return Err(format!("model registry: {err}"));
+                        }
+                        eprintln!(
+                            "[server] WARNING: skipped a model registry entry: {err} ({id})"
+                        );
+                        cfg.models.retain(|m| m.id != id);
+                        match &def.prior_per_model {
+                            Some(prior) => {
+                                if let Some((_, own)) =
+                                    cfg.per_model.iter_mut().find(|(k, _)| k == &id)
+                                {
+                                    *own = prior.clone();
+                                }
+                            }
+                            None => cfg.per_model.retain(|(k, _)| k != &id),
+                        }
+                        if cfg
+                            .dfusion
+                            .as_ref()
+                            .and_then(|o| o.model.as_deref())
+                            == Some(id.as_str())
+                        {
+                            cfg.dfusion = def.prior_dfusion.clone();
+                        }
+                        drop(active_selection);
+                        if let Some(sel_mut) = selection.as_deref_mut() {
+                            sel_mut.remove_alias(&id);
+                        }
+                        active_selection = selection.as_deref().map(direct::scope_selection);
+                    }
+                }
             }
         }
     }
+    drop(active_selection);
     Ok(trial)
 }
 

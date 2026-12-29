@@ -393,3 +393,82 @@ fn serve_registry_only_startup_routes_persisted_aliases_through_direct() {
     );
     assert!(bad_ctx.contains("multiple of 4096"), "{bad_ctx}");
 }
+
+#[test]
+fn serve_registry_rejects_two_card_embedding_and_invalid_cards_before_calibration() {
+    let c = Checkpoint::new("reg-cards");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let q3 = models.join("q3");
+    let emb = models.join("q3-emb");
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&emb).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    let q3_cfg = std::fs::read_to_string(c.0.join("config.json")).unwrap();
+    std::fs::write(q3.join("config.json"), &q3_cfg).unwrap();
+    let emb_cfg = q3_cfg
+        .replace("Qwen3ForCausalLM", "Qwen3VLForEmbedding")
+        .replace(r#""model_type":"qwen3""#, r#""model_type":"qwen3vl""#);
+    std::fs::write(emb.join("config.json"), emb_cfg).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    for dir in [&q3, &emb] {
+        std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let h6 = c.0.join("q3.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+
+    let pending = reg.join("pending");
+    let emb_line = format!(
+        r#"{{"id":"emb-reg","path":"{}","draft":"","context":4096}}"#,
+        emb.display()
+    );
+    std::fs::write(&pending, format!("{emb_line}\n")).unwrap();
+    let two_card = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--h6",
+            h6.to_str().unwrap(),
+            "--cards",
+            "01:00.0,02:00.0",
+        ],
+        &[
+            ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap()),
+            ("GAUDIUM_CARD_LAUNCH", "true {pci}"),
+        ],
+    );
+    assert!(
+        two_card.contains("an embedding model runs on one card, not on the 2 of --cards"),
+        "{two_card}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // Invalid per-alias card list is also rejected before calibration or card open.
+    let q3_line = format!(
+        r#"{{"id":"q3-reg","path":"{}","draft":"","context":4096}}"#,
+        q3.display()
+    );
+    std::fs::write(&pending, format!("{q3_line}\n")).unwrap();
+    let bad_cards = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--h6",
+            h6.to_str().unwrap(),
+            "--cards",
+            "q3-reg=not-a-pci",
+        ],
+        &[
+            ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap()),
+            ("GAUDIUM_CARD_LAUNCH", "true {pci}"),
+        ],
+    );
+    assert!(bad_cards.contains("q3-reg"), "{bad_cards}");
+    assert!(!pending.exists() && reg.join("trial").exists());
+}

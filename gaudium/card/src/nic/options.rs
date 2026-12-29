@@ -117,34 +117,43 @@ fn own_probes() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Str
     OWN_PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-thread_local! {
-    /// What [`set_own_probes`] said inside [`planned_apart`] on this thread.
-    static APART: std::cell::RefCell<Option<std::collections::BTreeMap<String, bool>>> = const { std::cell::RefCell::new(None) };
+#[derive(Default)]
+struct ApartState {
+    probes: std::collections::BTreeMap<String, bool>,
+    several_models: Option<bool>,
 }
 
-/// `plan` with what it says about probes kept to itself: a plan that nobody loads, for the model
-/// screen, leaves the models of the running server as they are.
-// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had before.
+thread_local! {
+    /// Per-thread planning state inside [`planned_apart`]: keeps speculative probe and
+    /// several-model decisions off the running server's process-wide globals.
+    static APART: std::cell::RefCell<Option<ApartState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `plan` with what it says about probes and model count kept to itself: a speculative plan that
+/// nobody loads, for the model screen or registration preflight, leaves the running server's
+/// globals untouched.
+// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had
+// before and `several_models()` equals its prior value without mutating the process-wide flag.
 pub fn planned_apart<T>(plan: impl FnOnce() -> T) -> T {
-    struct Back(Option<std::collections::BTreeMap<String, bool>>);
+    struct Back(Option<ApartState>);
     impl Drop for Back {
         fn drop(&mut self) {
             APART.set(self.0.take());
         }
     }
-    let _back = Back(APART.replace(Some(Default::default())));
+    let _back = Back(APART.replace(Some(ApartState::default())));
     plan()
 }
 
 fn makes_own_probes(id: &str) -> bool {
-    APART.with_borrow(|a| a.as_ref().and_then(|a| a.get(id).copied())).unwrap_or_else(|| own_probes().contains(id))
+    APART.with_borrow(|a| a.as_ref().and_then(|a| a.probes.get(id).copied())).unwrap_or_else(|| own_probes().contains(id))
 }
 
 /// Says whether model `id` makes its own probes where one file is named for every model: the
 /// server decides it from the checkpoint before it plans the model's memory. Returns whether
 /// this changed for the server.
 pub fn set_own_probes(id: &str, own: bool) -> bool {
-    if APART.with_borrow_mut(|a| a.as_mut().map(|a| a.insert(id.to_string(), own)).is_some()) {
+    if APART.with_borrow_mut(|a| a.as_mut().map(|a| a.probes.insert(id.to_string(), own)).is_some()) {
         return false;
     }
     let mut ids = own_probes();
@@ -350,14 +359,47 @@ fn setup_only_removes_granted_taps() {
 static SEVERAL_MODELS: AtomicBool = AtomicBool::new(false);
 
 /// Says that this process serves several models (a server with more than one). Called once by
-/// the server before it loads any; a process that never calls it serves one model.
+/// the server before it loads any; a process that never calls it serves one model. Inside
+/// [`planned_apart`], updates only the thread-local speculative state.
 pub fn set_several_models(several: bool) {
-    SEVERAL_MODELS.store(several, Ordering::Relaxed);
+    let scoped = APART.with_borrow_mut(|a| {
+        let Some(state) = a.as_mut() else { return false };
+        state.several_models = Some(several);
+        true
+    });
+    if !scoped {
+        SEVERAL_MODELS.store(several, Ordering::Relaxed);
+    }
 }
 
-/// Whether this process serves several models (set by [`set_several_models`]).
+/// Whether this process serves several models (set by [`set_several_models`], or its scoped
+/// value inside [`planned_apart`]).
 pub fn several_models() -> bool {
-    SEVERAL_MODELS.load(Ordering::Relaxed)
+    APART
+        .with_borrow(|a| a.as_ref().and_then(|state| state.several_models))
+        .unwrap_or_else(|| SEVERAL_MODELS.load(Ordering::Relaxed))
+}
+
+#[test]
+fn planned_apart_scopes_several_models_across_return_and_panic() {
+    planned_apart(|| {
+        set_several_models(false);
+        assert!(!several_models());
+        planned_apart(|| {
+            set_several_models(true);
+            assert!(several_models());
+        });
+        assert!(!several_models());
+        let panicked = std::panic::catch_unwind(|| {
+            planned_apart(|| {
+                set_several_models(true);
+                assert!(several_models());
+                panic!("simulated speculative planner failure");
+            });
+        });
+        assert!(panicked.is_err());
+        assert!(!several_models());
+    });
 }
 
 /// Records that the load running now serves its model without `flag`, which was asked for
