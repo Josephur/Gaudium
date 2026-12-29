@@ -149,7 +149,7 @@ pub(super) fn run_generate_with(
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
-    let mut score_rows_path = None;
+    let mut score_rows_path: Option<PathBuf> = None;
     let mut scored_rows = 0u64;
 
     let mut i = 0usize;
@@ -696,7 +696,9 @@ pub(super) fn run_generate_with(
                 let forced = Forced::parse(&next_val(&mut i, "--force-tokens-file")?)?;
                 force_list.push(forced);
             }
-            "--score-rows" => score_rows_path = Some(next_val(&mut i, "--score-rows")?),
+            "--score-rows" => {
+                score_rows_path = Some(PathBuf::from(next_val(&mut i, "--score-rows")?));
+            }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -1462,9 +1464,15 @@ pub(super) fn run_generate_with(
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
-    let score_rows = score_rows_path.map(|path| {
-        gaudium::logprobs::RowFile::create(Path::new(&path)).map_err(|e| format!("--score-rows {path}: {e}"))
-    }).transpose()?;
+    // Refuse obvious collisions before requesting the device. Creation after
+    // admission still uses create_new to handle a concurrent writer.
+    if let Some(p) = &score_rows_path {
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => return Err(format!("--score-rows {}: file already exists", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("--score-rows {}: {e}", p.display())),
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if selection.target.measures_scales() {
         gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
@@ -1528,6 +1536,13 @@ pub(super) fn run_generate_with(
             settings.push(p);
         }
     }
+    let score_rows = score_rows_path
+        .as_deref()
+        .map(|p| {
+            gaudium::logprobs::RowFile::create(p)
+                .map_err(|e| format!("--score-rows {}: {e}", p.display()))
+        })
+        .transpose()?;
     let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
     let mut replies: Vec<Vec<i32>> = Vec::new();
     // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only

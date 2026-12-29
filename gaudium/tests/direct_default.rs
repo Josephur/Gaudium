@@ -317,3 +317,29 @@ fn qwen4_refused_repeat_leaves_the_score_path_available() {
         assert!(!scores.exists());
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_refused_precision_leaves_the_score_path_available() {
+    let c = Checkpoint::new("q4-precision-score-rows");
+    std::fs::write(c.0.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    std::fs::write(c.0.join("tokenizer.json"), gaudium_text::tokenizer::test_tokenizer_json(&[])).unwrap();
+    let forced = c.0.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let scores = c.0.join("new.bin");
+    for selector in ["--h6", "--q4-direct"] {
+        let args = [
+            "--generate", selector, "missing", "--prompt-ids", "17,19",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+            "--precision", "bf16", "--fp8-act", "table",
+        ];
+        let error = c.reject(&args, &[]);
+        assert!(error.contains("FP8 activation scales, cache or calibration"), "{error}");
+        assert!(!scores.exists());
+        std::fs::write(&scores, "keep").unwrap();
+        let existing = c.reject(&args, &[]);
+        assert!(existing.contains("file already exists"), "{existing}");
+        assert_eq!(std::fs::read(&scores).unwrap(), b"keep");
+        std::fs::remove_file(&scores).unwrap();
+    }
+}
