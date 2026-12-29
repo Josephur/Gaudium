@@ -3,7 +3,7 @@
 use gaudium::engine::fp8_graph::WeightPrecision;
 use super::commands::calibration_ctx;
 use super::options::{
-    check_direct_options, check_forced, direct_cli_engine, logprob_line, parse_force_tokens,
+    check_direct_options, check_forced, logprob_line, parse_force_tokens,
     prompt_params, tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids,
     Forced,
 };
@@ -60,8 +60,15 @@ fn a_calibration_makes_room_for_its_longest_prompt() {
 
 #[test]
 fn q4_direct_requires_the_qualified_text_path() {
-    use check_direct_options as check;
     use WeightPrecision::{Bf16, Fp8};
+    let check = |flags: &[&str], temperature, precision, ctx| {
+        let diagnostic = flags.iter().copied().find(|name| {
+            flags.contains(&"--q4-direct") && matches!(*name,
+                "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
+                | "--q4-save-readout" | "--profile-steps")
+        });
+        check_direct_options(flags, temperature, precision, ctx, diagnostic, flags.contains(&"--sample-check"))
+    };
     assert!(check(
         &[
             "--generate",
@@ -201,6 +208,316 @@ fn q4_direct_requires_the_qualified_text_path() {
     }
     assert!(check(&[], 0., Bf16, 8192).is_err());
 }
+
+#[test]
+fn q4_direct_checks_effective_sample_check_for_repeat_and_verification() {
+    use super::options::parse_sampling;
+    let base = Qwen3GenParams { sample_check: true, ..Default::default() };
+    let off = parse_sampling("0.7:40:0.95:0:1:0:0", &base).unwrap();
+    let inherited = parse_sampling("0.7", &base).unwrap();
+    let on = parse_sampling("0.7:40:0.95:0:1:0:1", &off).unwrap();
+    for flags in [
+        &["--q4-direct", "--repeat", "--sampling"][..],
+        &["--q4-direct", "--spec", "--draft-model", "--sampling"],
+    ] {
+        for (params, allowed) in [(&off, true), (&inherited, false), (&on, false)] {
+            let result = check_direct_options(flags, params.temperature, WeightPrecision::Bf16, 4096, None, params.sample_check);
+            assert_eq!(result.is_ok(), allowed, "{flags:?} {result:?}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn q4_cli_checkpoint(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gaudium-q4-cli-{label}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), include_str!("../../tests/data/qwen4-moe.json")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), gaudium_text::tokenizer::test_tokenizer_json(&[])).unwrap();
+    dir
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_checks_the_score_parent_before_the_model_loader() {
+    let dir = q4_cli_checkpoint("score-parent");
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let file_parent = dir.join("file-parent");
+    std::fs::write(&file_parent, "file\n").unwrap();
+
+    for (scores, expected) in [
+        (dir.join("missing-dir/rows.bin"), "No such file or directory"),
+        (file_parent.join("rows.bin"), "is not a directory"),
+        (dir.join("rows.bin"), "model loader reached"),
+    ] {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--h6", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        ].map(str::to_owned);
+        let error = super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+            Err("model loader reached".into())
+        }).unwrap_err();
+        assert!(error.contains(expected), "{}: {error}", scores.display());
+        if expected != "model loader reached" {
+            assert!(error.contains("--score-rows") && error.contains("parent"), "{error}");
+        }
+        assert!(!scores.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
+    let dir = q4_cli_checkpoint("score-admission");
+    let forced = dir.join("forced.txt");
+    let scores = dir.join("rows.bin");
+    for (prompt, id, sampling, expected) in [
+        ("17,19", "7", "0.7", "requires greedy sampling"),
+        ("-1", "7", "0", "prompt token ID -1"),
+        ("17,19", "248320", "0", "forced token ID 248320"),
+    ] {
+        std::fs::write(&forced, id).unwrap();
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--h6", "unused-h6", "--prompt-ids", prompt, "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+            "--sampling", sampling, "--max-new", "1",
+        ].map(str::to_owned);
+        let error = super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+            panic!("model loader reached for {expected}");
+        }).unwrap_err();
+        assert!(error.contains("--score-rows") && error.contains(expected), "{error}");
+        assert!(!scores.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_publishes_only_successful_greedy_score_rows() {
+    use gaudium::core::budget::SequenceBudget;
+    use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use gaudium::sampler::SampleParams;
+    use std::path::PathBuf;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    #[derive(Clone, Copy)]
+    enum Outcome { Empty, Error, Cancel, Collision, TeardownError, Success }
+
+    struct Scorer {
+        spec: ModelSpec,
+        destination: PathBuf,
+        max_ctx: u64,
+        outcome: Outcome,
+        teardown: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Drop for Scorer {
+        fn drop(&mut self) {
+            if matches!(self.outcome, Outcome::TeardownError) {
+                *self.teardown.lock().unwrap() = Some("Direct worker failed to close".into());
+            }
+        }
+    }
+
+    impl GenEngine for Scorer {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            self.max_ctx
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[i32],
+            params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            _emit: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            assert!(!self.destination.exists());
+            assert_eq!(params.temperature, 0.0);
+            let forced = params.force_tokens.as_deref().unwrap();
+            assert_eq!(forced, [7, 6]);
+            assert_eq!(params.max_new, 2);
+            if matches!(self.outcome, Outcome::Empty) {
+                return Ok(GenReport::default());
+            }
+            let budget = SequenceBudget::admit(prompt.len() as u64, Some(params.max_new), self.max_ctx).unwrap();
+            let tap = params.logprobs.as_ref().unwrap();
+            let sampler = SampleParams::default().to_dev(8);
+            let mut generated = Vec::new();
+            for &id in forced.iter().take(budget.max_new() as usize) {
+                let mut logits = [0; 8];
+                logits[id as usize] = 0x3f80;
+                tap.push(tap.read_row(&logits, &sampler, id));
+                generated.push(id);
+                match self.outcome {
+                    Outcome::Error => return Err("generation rejected after one row".into()),
+                    Outcome::Cancel => break,
+                    _ => {}
+                }
+            }
+            if matches!(self.outcome, Outcome::Collision) {
+                std::fs::write(&self.destination, b"concurrent output").unwrap();
+            }
+            Ok(GenReport {
+                generated_tokens: generated,
+                stopped_by_cancel: matches!(self.outcome, Outcome::Cancel),
+                ..GenReport::default()
+            })
+        }
+    }
+
+    let dir = q4_cli_checkpoint("score-publication");
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7 6\n").unwrap();
+    let scores = dir.join("rows.bin");
+    let run = |selector, prompt, ctx, outcome| {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            selector, "unused-h6", "--prompt-ids", prompt, "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+            "--temperature", "0.7", "--sampling", "0", "--max-new", "2", "--max-ctx", ctx,
+        ].map(str::to_owned);
+        super::generate::run_generate_with(&args, true, |cfg, _, _, _, _| {
+            Ok(Box::new(Scorer {
+                spec: spec.clone(),
+                destination: scores.clone(),
+                max_ctx: cfg.max_ctx,
+                outcome,
+                teardown: Arc::default(),
+            }))
+        })
+    };
+    for (outcome, expected) in [
+        (Outcome::Empty, "emitted 0 of 2 requested reference tokens"),
+        (Outcome::Error, "generation rejected after one row"),
+        (Outcome::Cancel, "generation cancelled"),
+    ] {
+        let error = run("--q4-direct", "17,19", "4096", outcome).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(!scores.exists());
+    }
+    let error = run("--q4-direct", "17,19", "4096", Outcome::Collision).unwrap_err();
+    assert!(error.contains("File exists"), "{error}");
+    assert_eq!(std::fs::read(&scores).unwrap(), b"concurrent output");
+    std::fs::remove_file(&scores).unwrap();
+
+    let prompt = "17,".repeat(3967);
+    let mut expected = [0; 32];
+    expected[14..16].copy_from_slice(&0x3f80u16.to_le_bytes());
+    expected[28..30].copy_from_slice(&0x3f80u16.to_le_bytes());
+    let assert_no_staged_rows = || assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
+        !e.unwrap().file_name().to_string_lossy().starts_with(".gaudium-score-")
+    }));
+    for selector in ["--h6", "--q4-direct"] {
+        let error = run(selector, &prompt, "4096", Outcome::Success).unwrap_err();
+        assert!(error.contains("emitted 1 of 2 requested reference tokens"), "{selector}: {error}");
+        assert!(!scores.exists());
+        assert_no_staged_rows();
+
+        let error = run(selector, &prompt, "4096", Outcome::TeardownError).unwrap_err();
+        assert_eq!(
+            error,
+            "--score-rows: request 0 emitted 1 of 2 requested reference tokens (teardown: Direct worker failed to close)",
+            "{selector}"
+        );
+        assert!(!scores.exists());
+        assert_no_staged_rows();
+
+        let error = run(selector, &prompt, "8192", Outcome::TeardownError).unwrap_err();
+        assert_eq!(error, "Direct worker failed to close", "{selector}");
+        assert!(!scores.exists());
+        assert_no_staged_rows();
+
+        run(selector, &prompt, "8192", Outcome::Success).unwrap();
+        assert_eq!(std::fs::read(&scores).unwrap(), expected);
+        assert_no_staged_rows();
+        std::fs::remove_file(&scores).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
+    use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::engine::qwen4::direct::Options;
+    use gaudium::model_spec::ModelSpec;
+    use gaudium::verified::KvDtype::KvBf16;
+    use std::path::Path;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    type Sample = (f32, u64, f32, f32, u64, bool);
+    struct Recorder {
+        spec: ModelSpec,
+        calls: Arc<Mutex<Vec<Sample>>>,
+        teardown: Arc<Mutex<Option<String>>>,
+    }
+
+    impl GenEngine for Recorder {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[i32],
+            params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            _emit: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            assert_eq!(prompt, [17, 19]);
+            self.calls.lock().unwrap().push((
+                params.temperature, params.top_k, params.top_p, params.min_p, params.seed, params.coupled,
+            ));
+            Ok(GenReport { prompt_tokens: prompt.len(), ..GenReport::default() })
+        }
+    }
+
+    let dir = q4_cli_checkpoint("dispatch");
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let first = (0.7, 40, 0.95, 0.1, 7, false);
+    let second = (0.8, 20, 0.9, 0.0, 13, true);
+    for (selector, kv, mixed) in [("--q4-direct", "bf16", false), ("--h6", "bf16-fp8", true)] {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            selector, "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--kv-cache", kv, "--repeat", "2", "--top-p", "2", "--seed", "13",
+            "--sampling", "0.7:40:0.95:0.1:7:0", "--sampling", "0.8:20:0.9",
+        ].map(str::to_owned);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        super::generate::run_generate_with(&args, true, |cfg, h6, options, readout, nic| {
+            assert_eq!(h6, Path::new("unused-h6"));
+            assert_eq!(options, Options::TOKEN);
+            assert!(readout.is_none() && nic.is_none());
+            assert_eq!(cfg.kv_dtype, KvBf16);
+            assert_eq!(cfg.kv_fp8_values, Some(mixed));
+            Ok(Box::new(Recorder { spec: spec.clone(), calls: calls.clone(), teardown: Arc::default() }))
+        }).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [first, second, first]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 use gaudium::engine::qwen3::Qwen3GenParams;
 use gaudium::logprobs::{LogprobTap, TokenLogprob};
 
@@ -298,18 +615,4 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
     assert!(parse_force_tokens("1,-2,3").unwrap_err().contains("'-2'"));
     assert!(parse_force_tokens("2147483648").is_err());
     assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
-}
-
-#[test]
-fn direct_cli_engine_maps_every_standalone_flag() {
-    use gaudium::engine::option_support::DirectEngine;
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, false), None);
-    assert_eq!(direct_cli_engine(true, false, false, false, false, false, false, false), Some(DirectEngine::Inkling2));
-    assert_eq!(direct_cli_engine(false, true, false, false, false, false, false, false), Some(DirectEngine::Gemma4));
-    assert_eq!(direct_cli_engine(false, true, true, false, false, false, false, false), Some(DirectEngine::Gemma4Check));
-    assert_eq!(direct_cli_engine(false, false, false, true, false, false, false, false), Some(DirectEngine::MuseGlimmer));
-    assert_eq!(direct_cli_engine(false, false, false, false, true, false, false, false), Some(DirectEngine::Qwen3));
-    assert_eq!(direct_cli_engine(false, false, false, false, true, true, false, false), Some(DirectEngine::Qwen3Embed));
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, true, false), Some(DirectEngine::Qwen4));
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, true), Some(DirectEngine::NemoChonk));
 }

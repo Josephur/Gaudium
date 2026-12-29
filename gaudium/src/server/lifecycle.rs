@@ -45,8 +45,8 @@ impl AppState {
             } else {
                 cfg
             };
+            let id = &self.models[target_idx].id;
             if let Some(selected) = &self.comparison {
-                let id = &self.models[target_idx].id;
                 match selected {
                     direct::Comparison::Direct(owner) => return owner.load(cfg),
                     direct::Comparison::DSpine {h6,nic,..} => {
@@ -70,13 +70,12 @@ impl AppState {
                             return owner.load(cfg, self.card.as_deref().map(|queue| queue.config()));
                         }
                     }
-                    direct::Comparison::WaveSteps => {}
                 }
             }
             match self.cfg.mock_engine {
                 Some(tok_s) => crate::engine::mock::MockEngine::load(cfg, tok_s)
                     .map(|e| Box::new(e) as Box<dyn GenEngine>),
-                None => load_engine(cfg),
+                None => Err(format!("no Direct owner was prepared for alias '{id}'")),
             }
         };
         let stopping = &crate::signals::term_requested;
@@ -335,7 +334,6 @@ impl AppState {
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
         qcfg.live_patches = crate::weight_patch::options().live_for(&m.id);
         qcfg.weight_patch = crate::weight_patch::options().for_model(Some(&m.id));
-        qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
         qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
         // Direct PLE comes first before default --cache-ram; reserve only an explicitly named --cache-ram budget.

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process;
 
 mod commands;
+mod direct;
 mod generate;
 mod options;
 mod serve;

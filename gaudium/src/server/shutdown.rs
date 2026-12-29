@@ -71,7 +71,26 @@ pub(super) fn log_cert_expiry(cert: &Path) {
 /// Longest wait for a connection before the accept loop looks at the stop request again.
 pub(super) const ACCEPT_WAIT_MS: i32 = 200;
 
+/// Serve real text models on Direct using the same automatic selection as
+/// the CLI. Call run_routed_server for per-family H6 files and NIC profiles.
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
+    if cfg.mock_engine.is_none() && !cfg.models.is_empty() {
+        // The registry can supply a drafter of its own. With fixed settings
+        // reject orphaned widths before opening checkpoint metadata.
+        if !registry::managed() {
+            check_draft_k_target(&cfg)?;
+        }
+        let mut ids = Default::default();
+        complete_direct_selection(&cfg.models, &mut ids)?;
+        if ids.iter().any(|group| !group.is_empty()) {
+            let h6 = std::env::var_os("GAUDIUM_H6").filter(|p| !p.is_empty())
+                .ok_or("Direct needs an H6 file. Set GAUDIUM_H6")?;
+            let owners = ids.each_ref().map(|group| (!group.is_empty()).then(|| DirectAliases {
+                ids: group, h6: PathBuf::from(&h6), profile: None,
+            }));
+            return run_routed_server(cfg, owners, None, None);
+        }
+    }
     let mut cfg = cfg;
     registry::restore(&mut cfg)?;
     run_server_with(cfg, None)

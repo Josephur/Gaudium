@@ -1045,18 +1045,12 @@ pub(super) fn print_tail() {
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
          \x20                       One greedy request with --max-new 1..128. Exclude capture\n\
          \x20                       runs from timings. Never publish or commit these files.\n\
-         \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave\n\
-         \x20                       or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.\n\
-         \x20                       Use distinct prompts and exclude captures from timing runs.\n\
-         \x20 --q4-step-prefill     Compare Wave to Direct by running each text prompt token through\n\
-         \x20                       the full Wave decode graph. BF16 Qwen4-35B-A3B, K=0, context 4096.\n\
-         \x20                       --generate can also save the state with --q4-save-prefill.\n\
-         \x20                       --serve accepts one text lane without prefix reuse. Both use\n\
-         \x20                       --mme-buckets-v2 and are slower than ordinary tiled prefill.\n\
-         \x20 --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,\n\
-         \x20                       K=0, context 4096. Each engine restores what it saved: they keep\n\
-         \x20                       the recurrence in different forms. Use only trusted local files.\n\
-         \x20                       Both paths rerun the prediction head. Exclude restores from prefill rates.\n\
+         \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Direct prompt state.\n\
+         \x20                       Greedy K=0, context 4096. Use distinct prompts and exclude\n\
+         \x20                       captures from timing runs.\n\
+         \x20 --q4-resume-prefill <dir>  Restore matching Direct BF16 text state, K=0, context 4096.\n\
+         \x20                       Use trusted local files only. Exclude restores from prefill rates.\n\
+         \x20 --q4-step-prefill     Retired. Direct uses tiled prefill.\n\
          \x20 --max-new <N>         Maximum tokens to generate (default: 64)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)\n\
@@ -1131,7 +1125,9 @@ pub(super) fn print_tail() {
          \x20 --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,\n\
          \x20                       once per input before repeats and sampler sweeps. The final\n\
          \x20                       text-only follow-up has its own AFTER_PROMPT_IDS line.\n\
-         \x20 --repeat <N>          Run the same request N times in one process (warm timings)\n\
+         \x20 --repeat <N>          Run the first prompt and sampler N times in one process.\n\
+         \x20                       Qwen4 accepts repeats for ordinary Direct generation, without\n\
+         \x20                       a draft, diagnostics, forced tokens, scores or sample checks.\n\
          \x20 --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once\n\
          \x20                       per sampler setting (checks that an image request leaves no\n\
          \x20                       state behind: its AFTER TOKENS lines must equal the tokens of\n\

@@ -155,40 +155,29 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             }
         }
     }
-    // Direct taps use only the independently authenticated deployment.
-    // Reject any other front option before staging a Wave image or controls.
-    // Direct steering supports standalone `--g4-direct`, `--mg-direct` and `--q3-direct`.
-    let direct_steer_ok = args.iter().any(|a| matches!(a.as_str(), "--g4-direct" | "--mg-direct" | "--q3-direct"));
+    // Only the mode parser knows which words are flags and which are values.
+    // Check family-specific controls after that parser has consumed each value.
     let direct_front = args.len()
         + direct_tap_args
         + direct_store_args
-        + if direct_steer_ok { direct_steer_args } else { 0 }
+        + direct_steer_args
         // (a Direct load under --generate reads the edited weights itself)
         + if args.get(1).is_some_and(|a| a == "--generate") { edit_args } else { 0 }
         == original_count;
     let mode = args.get(1).map(String::as_str);
-    // Only an explicitly routed service owns Wave controls as well. Its
-    // Direct workers have an independent environment and fresh loader.
-    let routed = mode == Some("--serve")
-        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
-    if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
-        && args.windows(2).any(|pair| {
-            matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
-                && !(mode != Some("--serve") && matches!(pair[0].as_str(), "--prompt" | "--system"))
-        })
+    // Direct never stages compute firmware through the graph runtime. This
+    // guard also applies when checkpoint metadata selects every owner.
+    if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate"))
+        && (mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some())
     {
-        if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate, --embed or --serve without global runtime options except Direct NIC taps and --prompt-store");
-            process::exit(2);
-        }
-        if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
-            if args.iter().any(|a| a == "--q4-direct") {
-                eprintln!("FAIL: Direct NIC taps require --q4-direct-nic <dir> and --q4-direct-plan token; or leave out --context-radar, --mind-reader and --observatory");
-            } else {
-                eprintln!("FAIL: Direct NIC taps require --direct-nic <dir>; or leave out --context-radar, --mind-reader and --observatory");
-            }
-            process::exit(2);
-        }
+        eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+        process::exit(2);
+    }
+    if matches!(mode, Some("--embed" | "--fp8-calibrate"))
+        && (!direct_front || direct_steer_args > 0 || direct_tap_args > 0 || direct_store_args > 0)
+    {
+        eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options");
+        process::exit(2);
     }
     if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
         && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -288,27 +277,8 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
     if let Some(cfg) = breaker {
         gaudium::circuit_breaker::configure(cfg);
     }
-    {
-        // every probes file is read at the start: a file the firmware cannot take ends the start,
-        // not a model's load, and a server says which probes each model has before it is loaded
-        let o = gaudium::nic::options::get();
-        for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
-            // (probes a model calibrates itself are made and read at its load)
-            if gaudium::nic::options::probes_auto(file) {
-                continue;
-            }
-            if let Err(e) = gaudium::nic::probes::load(file) {
-                eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
-                process::exit(2);
-            }
-        }
-        // and every steering patch, for the same reasons
-        for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
-            if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
-                eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
-                process::exit(2);
-            }
-        }
+    if !matches!(mode, Some("--serve" | "--generate")) {
+        check_tap_files();
     }
     if let Some(image) = nic_firmware {
         // after `--no-comm-layer` took effect, before any mode loads the runtime library
@@ -337,6 +307,30 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         gaudium::prompt_store::configure(cfg);
     }
     Some(direct_front)
+}
+
+/// Validate local inputs after command parsing, before starting any workers.
+pub(super) fn check_tap_files() {
+    // every probes file is read at the start: a file the firmware cannot take ends the start,
+    // not a model's load, and a server says which probes each model has before it is loaded
+    let o = gaudium::nic::options::get();
+    for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
+        // (probes a model calibrates itself are made and read at its load)
+        if gaudium::nic::options::probes_auto(file) {
+            continue;
+        }
+        if let Err(e) = gaudium::nic::probes::load(file) {
+            eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+            process::exit(2);
+        }
+    }
+    // and every steering patch, for the same reasons
+    for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
+        if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
+            eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
+            process::exit(2);
+        }
+    }
 }
 
 /// The families whose `--generate --chat` prompt has a built-in form (the others render the
@@ -373,6 +367,10 @@ impl CliRequest {
     }
 }
 
+pub(super) fn can_score_rows(p: &Qwen3GenParams) -> bool {
+    p.temperature <= 0.0 && !p.host_picked()
+}
+
 /// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
 /// NIC cores is on, and with a log-probability tap when a capture wants each token's own
 /// log-probability as a label (greedy requests: the top-1 probability). A greedy teacher-forced
@@ -400,12 +398,12 @@ pub(super) fn tapped_params(
     // that readout is the model's own distribution: a greedy row with no penalty, bias or grammar
     // (a sampled row's readout is the sampler's tempered, truncated one)
     let mut nll_tap = None;
-    if p.force_tokens.is_some() && p.temperature <= 0.0 && !p.host_picked() {
-        nll_tap = Some(
-            p.logprobs
-                .get_or_insert_with(|| gaudium::logprobs::LogprobTap { rows: rows.cloned(), ..gaudium::logprobs::LogprobTap::new(top) })
-                .clone(),
-        );
+    if p.force_tokens.is_some() && can_score_rows(&p) {
+        let logprobs = p.logprobs.get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(top));
+        if let Some(rows) = rows {
+            logprobs.rows = Some(rows.clone());
+        }
+        nll_tap = Some(logprobs.clone());
     }
     (p, tap, nll_tap)
 }
@@ -594,37 +592,32 @@ pub(super) fn check_direct_options(
     temperature: f32,
     precision: WeightPrecision,
     ctx: u64,
+    diagnostic: Option<&str>,
+    sample_check: bool,
 ) -> Result<(), String> {
     let direct = flags.contains(&"--q4-direct");
     let fusion = direct && flags.contains(&"--dfusion-file");
     let verify = direct && (fusion || flags.contains(&"--spec"));
-    // Without a drafter these keep the engine that reads one row a step (`Options::diagnostic`).
-    let diagnostic = flags.iter().find(|f| {
-        direct && !verify && matches!(**f, "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
-            | "--q4-save-readout" | "--profile-steps")
-    });
+    if verify {
+        if !fusion && !flags.contains(&"--draft-model") {
+            return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
+        }
+        if let Some(name) = diagnostic {
+            return Err(format!("{name} needs a run without a drafter or DFusion seed"));
+        }
+        if sample_check {
+            return Err("Standalone Direct block verification does not support sample checks".into());
+        }
+        if flags.contains(&"--prefix-cache") {
+            return Err("Standalone Direct block verification requires generation without captures, taps or a prefix cache".into());
+        }
+    }
     let images = ["--image", "--image-raw", "--vision-max-patches"];
     let fp8 = precision.converts();
     if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
     }
     let blocks = direct && diagnostic.is_none();
-    if verify {
-        if !fusion && !flags.contains(&"--draft-model") {
-            return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
-        }
-        let incompatible = flags.iter().any(|f| {
-            matches!(
-                *f,
-                "--q4-direct-nic" | "--prefix-cache" | "--q4-save-prefill"
-                    | "--q4-resume-prefill" | "--q4-save-readout" | "--profile-steps"
-                    | "--sample-check"
-            )
-        });
-        if incompatible {
-            return Err("Standalone Direct block verification requires generation without captures, taps or a prefix cache".into());
-        }
-    }
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
     let steps = flags.contains(&"--q4-step-prefill");
@@ -645,6 +638,11 @@ pub(super) fn check_direct_options(
             | "--vision-max-patches" if blocks => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
             "--fp8-act" | "--fp8-cache" if blocks => {}
+            "--kv-cache" if direct => {}
+            // A repeat replays the first prompt and sampler. The separate
+            // capture, forced-token and verification paths have their own state.
+            "--repeat" if blocks && !verify && !sample_check
+                && !flags.contains(&"--force-tokens-file") && !flags.contains(&"--score-rows") => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
@@ -712,36 +710,6 @@ pub(super) fn write_prompt_ids(
     Ok(())
 }
 
-/// Which standalone Direct engine `--generate` is loading, if any.
-pub(super) fn direct_cli_engine(
-    ik2: bool,
-    g4: bool,
-    g4_check: bool,
-    mg: bool,
-    q3: bool,
-    embed_mode: bool,
-    q4: bool,
-    nc: bool,
-) -> Option<gaudium::engine::option_support::DirectEngine> {
-    use gaudium::engine::option_support::DirectEngine;
-    if nc {
-        Some(DirectEngine::NemoChonk)
-    } else if ik2 {
-        Some(DirectEngine::Inkling2)
-    } else if g4 {
-        Some(if g4_check { DirectEngine::Gemma4Check } else { DirectEngine::Gemma4 })
-    } else if mg {
-        Some(DirectEngine::MuseGlimmer)
-    } else if q3 {
-        Some(if embed_mode { DirectEngine::Qwen3Embed } else { DirectEngine::Qwen3 })
-    } else if q4 {
-        Some(DirectEngine::Qwen4)
-    } else {
-        None
-    }
-}
-
-
 /// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the
 /// n-th belongs to the n-th request.
 #[derive(Clone, Debug, PartialEq)]
@@ -751,6 +719,14 @@ pub(super) enum Forced {
     /// `@<n>`: the reply request `n` got earlier in this run.
     Reply(usize),
     Ids(Vec<i32>),
+}
+
+// TODO(rusty-bends-overhaul): Every static token of an admitted score request is within the model's vocabulary.
+pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(), String> {
+    if let Some((pos, &id)) = ids.iter().enumerate().find(|&(_, &id)| id < 0 || id as u64 >= vocab) {
+        return Err(format!("--score-rows: {kind} token ID {id} at position {pos} is outside 0..{vocab}"));
+    }
+    Ok(())
 }
 
 impl Forced {
