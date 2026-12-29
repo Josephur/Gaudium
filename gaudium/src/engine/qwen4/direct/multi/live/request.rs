@@ -179,9 +179,10 @@ fn keeps_position(end: usize, tile: usize, last: bool, drafted: bool) -> bool {
 enum CancelBlock {
     /// Leave the lane at `from` and skip drafter/settle/drained; stop without copying live state.
     DropBlock,
-    /// Target rows `from..committed` are already drained for an existing authorized slot at
-    /// `committed`: advance only the CPU cursor and drop any skipped planned captures without
-    /// launching the drafter, settle, lane stamp or snapshot copy.
+    /// Target rows `from..committed` are unpadded and already drained within `begin_prompt`:
+    /// advance only the CPU cursor and drop any skipped planned captures so already-held
+    /// authorized positions at or inside `from..committed` survive without launching the drafter,
+    /// settle, lane stamp or snapshot copy.
     RetainBlock,
     /// A planned or stop snapshot will actually be written at `committed`: run drafter catchup,
     /// advance, settle, drain captures and allow stop capture.
@@ -190,12 +191,12 @@ enum CancelBlock {
 
 // TODO(rusty-bends-overhaul): drafter catchup, settle and lane-record stamp run on a cancelled
 // block only when `committed` will write a planned or stop snapshot; `RetainBlock` advances the
-// drained cursor only for an already-held authorized boundary (never an uncopied planned slot or
-// a final/padded block) without launching device work.
+// drained cursor only across unpadded blocks within `begin_prompt` without launching device work,
+// and drops any uncopied planned captures in the block via `drained(..., false)`.
 fn cancel_block_action(
     eligible: bool,
     term_requested: bool,
-    last: bool,
+    unpadded: bool,
     in_begin: bool,
     has_planned_capture: bool,
     stop_plan: crate::engine::shared::prefix_cache::StopPlan,
@@ -203,7 +204,7 @@ fn cancel_block_action(
     use crate::engine::shared::prefix_cache::StopPlan;
     if eligible && !term_requested && (has_planned_capture || stop_plan == StopPlan::CopyNew) {
         CancelBlock::CaptureBlock
-    } else if !last && in_begin && !has_planned_capture && stop_plan == StopPlan::RetainExisting {
+    } else if unpadded && in_begin {
         CancelBlock::RetainBlock
     } else {
         CancelBlock::DropBlock
@@ -889,13 +890,14 @@ impl Resident<'_, '_> {
                     } else {
                         // The target has run and drained this block. Prepare drafter/settle/stamp
                         // only when a planned or stop snapshot will actually be written at
-                        // `committed`; if an existing authorized slot already covers `committed`,
-                        // advance the drained cursor without launching extra device work.
+                        // `committed`; otherwise advance the drained cursor across unpadded blocks
+                        // within `begin_prompt` without launching extra device work so already-held
+                        // authorized positions at or inside `from..committed` survive.
                         let has_planned = kept.has_planned_capture(&plan, from, committed);
                         let action = cancel_block_action(
                             eligible,
                             crate::signals::term_requested(),
-                            last,
+                            n == input.len(),
                             committed <= begin_prompt.len(),
                             has_planned,
                             kept.stop_plan(committed),
@@ -1825,121 +1827,191 @@ mod tests {
         use crate::engine::direct_prefix::block_captures;
         use crate::engine::shared::prefix_cache::{PrefixCache, Reuse, StopPlan};
 
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct CancelOps {
+            action: Option<CancelBlock>,
+            draft: usize,
+            settle: usize,
+            stamp: usize,
+            copy: usize,
+        }
+
+        // Replays the exact Qwen4 cancellation decision (`cancel_block_action`, `drained`,
+        // `Kept::stopped`, `Snapshots::stopped`) against a real `PrefixCache` and measures every
+        // side effect per branch.
+        let run_cancel = |table: &mut PrefixCache,
+                          plan: &crate::engine::shared::prefix_cache::Plan,
+                          prompt: &[i32],
+                          from: usize,
+                          n: usize,
+                          input_len: usize,
+                          eligible: bool,
+                          term_requested: bool,
+                          in_begin: bool| -> (CancelOps, usize) {
+            let tile = table.tile();
+            let committed = from + n;
+            let has_planned = block_captures(plan, tile, from as u64, committed as u64, true).0.is_some();
+            let action = cancel_block_action(
+                eligible,
+                term_requested,
+                n == input_len,
+                in_begin,
+                has_planned,
+                table.stop_plan(committed as u64),
+            );
+            let mut ops = CancelOps { action: Some(action), ..CancelOps::default() };
+            let mut pos = from;
+            match action {
+                CancelBlock::CaptureBlock => {
+                    ops.draft += 1;
+                    pos = committed;
+                    ops.settle += 1;
+                    let (keep, skip) = block_captures(plan, tile, from as u64, pos as u64, true);
+                    for s in skip {
+                        table.skip_capture(s);
+                    }
+                    if keep.is_some() {
+                        ops.stamp += 1;
+                        ops.copy += 1;
+                    }
+                }
+                CancelBlock::RetainBlock => {
+                    pos = committed;
+                    let (keep, skip) = block_captures(plan, tile, from as u64, pos as u64, false);
+                    assert!(keep.is_none());
+                    for s in skip {
+                        table.skip_capture(s);
+                    }
+                }
+                CancelBlock::DropBlock => {}
+            }
+            // Mirrors `Kept::stopped` + `Snapshots::stopped`.
+            let consistent = action == CancelBlock::CaptureBlock;
+            let will_copy = consistent && table.stop_plan(pos as u64) == StopPlan::CopyNew;
+            if will_copy {
+                ops.stamp += 1;
+            }
+            let tiles = pos as u64 / tile.max(1);
+            table.tiles_done(prompt, &[], tiles);
+            table.prefill_end(prompt, &[], pos as u64);
+            if table.keep_stop_with(prompt, &[], will_copy).is_some() {
+                ops.copy += 1;
+                table.tiles_done(prompt, &[], tiles);
+            }
+            table.request_end(true, pos as u64);
+            table.unscored();
+            (ops, pos)
+        };
+
+        let warm_pass = |table: &mut PrefixCache, prompt: &[i32]| {
+            let plan = table.plan(prompt, &[], Reuse::Keep, false);
+            assert!(!plan.captures.is_empty());
+            table.tiles_done(prompt, &[], prompt.len() as u64 / table.tile());
+            table.prefill_end(prompt, &[], prompt.len() as u64);
+            table.request_end(true, prompt.len() as u64);
+        };
+
+        // 1. Seeded wide-block boundary regression with widths `[32, 64, 512]`, 800-token bypass
+        //    cancelled at row 512: preserves authorized interior positions (384) and matching
+        //    endpoint (512) with 0 drafter/settle/stamp/copy work, while refusing divergent 512.
+        let widths = [32u64, 64, 512];
+        let wide_usize = [32usize, 64, 512];
+        let base: Vec<i32> = (0..800).map(|i| i * 11 + 3).collect();
+        let mut div512 = base.clone();
+        for (i, tok) in div512[512..].iter_mut().enumerate() {
+            *tok = 90_000 + i as i32;
+        }
+        for (label, warm_prompt, bypass_prompt, expected_retry, expected_stop_plan) in [
+            ("400 matching tokens", &base[..400], &base[..], 384u64, StopPlan::None),
+            ("528 diverging at 512", &div512[..528], &base[..], 384u64, StopPlan::None),
+            ("528 matching tokens", &base[..528], &base[..], 512u64, StopPlan::RetainExisting),
+        ] {
+            let mut table = super::kept::table(&widths, 3, 1024);
+            warm_pass(&mut table, warm_prompt);
+            let bypass = table.plan(bypass_prompt, &[], Reuse::Not, false);
+            assert!(bypass.captures.is_empty(), "{label}");
+            let (input, n) = prompt_tile(bypass_prompt, 0, 4096, &wide_usize, true, None, 0, None).unwrap();
+            assert_eq!((input.len(), n), (512, 512), "{label}: bypass must take 512-row wide block");
+            assert_eq!(table.stop_plan(512), expected_stop_plan, "{label}");
+            let (ops, pos) = run_cancel(&mut table, &bypass, bypass_prompt, 0, n, input.len(), true, false, true);
+            assert_eq!(pos, 512, "{label}");
+            assert_eq!(
+                ops,
+                CancelOps { action: Some(CancelBlock::RetainBlock), draft: 0, settle: 0, stamp: 0, copy: 0 },
+                "{label}: must launch zero drafter/settle/stamp/copy work"
+            );
+            assert_eq!(table.peek(bypass_prompt, &[], true, false).resume, expected_retry, "{label} retry on bypass prompt");
+            assert_eq!(table.peek(warm_prompt, &[], true, false).resume, expected_retry, "{label} retry on warm prompt");
+        }
+
+        // 2. Fresh bypass on an eligible aligned block: RetainBlock still launches zero
+        //    drafter/settle/stamp/copy work and leaves the table empty (0 reuse).
         let tile = 64u64;
         let prompt: Vec<i32> = (0..640).map(|i| i * 3 + 5).collect();
-
-        // 1. Fresh bypass on an eligible aligned block: skips drafter/settle/stamp/copy.
         let mut table = PrefixCache::new(tile, 3, 1024, true, 0);
         let plan = table.plan(&prompt, &[], Reuse::Not, false);
         assert!(plan.captures.is_empty());
-        let has_planned = block_captures(&plan, tile, 0, 64, true).0.is_some();
-        assert!(!has_planned);
-        assert_eq!(table.stop_plan(64), StopPlan::None);
-        assert_eq!(
-            cancel_block_action(true, false, false, true, has_planned, table.stop_plan(64)),
-            CancelBlock::DropBlock
-        );
-        table.request_end(true, 0);
-
-        // 2. Warm the table with a normal pass so slots exist on the ladder.
-        let warm = table.plan(&prompt, &[], Reuse::Keep, false);
-        assert_eq!(warm.captures.len(), 3);
-        table.tiles_done(&prompt, &[], prompt.len() as u64 / tile);
-        table.prefill_end(&prompt, &[], prompt.len() as u64);
-        table.request_end(true, prompt.len() as u64);
-        let held_at = table.held_slots()[0].0 * tile;
-
-        // 3. Warm bypass cancelled right after draining `held_at`: RetainBlock skips drafter,
-        //    settle and lane stamp (`consistent = false`), advances only the drained cursor, and
-        //    preserves lookahead so the next normal request resumes at `held_at`.
-        let bypass = table.plan(&prompt, &[], Reuse::Not, false);
-        assert!(bypass.captures.is_empty());
-        let has_planned = block_captures(&bypass, tile, held_at - tile, held_at, true).0.is_some();
-        assert_eq!(
-            cancel_block_action(true, false, false, true, has_planned, table.stop_plan(held_at)),
-            CancelBlock::RetainBlock
-        );
-        // Even with k == 0 (eligible == false because drafter not primed) or term_requested,
-        // RetainBlock launches zero device work and preserves the already-held authorized slot.
-        assert_eq!(
-            cancel_block_action(false, true, false, true, has_planned, table.stop_plan(held_at)),
-            CancelBlock::RetainBlock
-        );
-        // Never advance past a padded final block or past `begin_prompt`.
-        assert_eq!(
-            cancel_block_action(false, false, true, true, has_planned, table.stop_plan(held_at)),
-            CancelBlock::DropBlock
-        );
-        assert_eq!(
-            cancel_block_action(false, false, false, false, has_planned, table.stop_plan(held_at)),
-            CancelBlock::DropBlock
-        );
-        table.tiles_done(&prompt, &[], held_at / tile);
-        table.prefill_end(&prompt, &[], held_at);
-        assert_eq!(table.keep_stop_with(&prompt, &[], false), None);
-        table.request_end(true, held_at);
-        assert_eq!(table.peek(&prompt, &[], true, false).resume, held_at);
-
-        // 4. Warm bypass diverging AT `held_at`: DropBlock, no stamp/copy, and 0 reuse.
-        let mut div = prompt[..held_at as usize].to_vec();
-        div.extend((0..prompt.len() - held_at as usize).map(|i| 70_000 + i as i32));
-        let bypass_div = table.plan(&div, &[], Reuse::Not, false);
-        assert!(bypass_div.captures.is_empty());
-        assert_eq!(table.stop_plan(held_at), StopPlan::None);
-        assert_eq!(
-            cancel_block_action(true, false, false, true, false, table.stop_plan(held_at)),
-            CancelBlock::DropBlock
-        );
-        table.tiles_done(&div, &[], (held_at - tile) / tile);
-        table.prefill_end(&div, &[], held_at - tile);
-        assert_eq!(table.keep_stop_with(&div, &[], false), None);
-        table.request_end(true, held_at - tile);
+        let (ops, _) = run_cancel(&mut table, &plan, &prompt, 0, 64, 64, true, false, true);
+        assert_eq!(ops, CancelOps { action: Some(CancelBlock::RetainBlock), draft: 0, settle: 0, stamp: 0, copy: 0 });
         assert_eq!(table.peek(&prompt, &[], true, false).resume, 0);
 
-        // 5. Normal Reuse::Keep on a planned capture: CaptureBlock prepares drafter+settle+drained,
-        //    then Kept::stopped sees StopPlan::RetainExisting (no redundant second stamp), while
-        //    term_requested drops the uncopied planned capture instead of treating it as RetainBlock.
+        // 3. Padded final block (`n < input_len`) or block past `begin_prompt` (`in_begin = false`):
+        //    DropBlock leaves cursor at `from` with zero device work.
+        let mut table = PrefixCache::new(tile, 3, 1024, true, 0);
+        warm_pass(&mut table, &prompt);
+        let held_at = table.held_slots()[0].0 * tile;
+        let bypass = table.plan(&prompt, &[], Reuse::Not, false);
+        let (ops, pos) = run_cancel(&mut table, &bypass, &prompt, (held_at - 32) as usize, 16, 32, false, false, true);
+        assert_eq!(pos, (held_at - 32) as usize);
+        assert_eq!(ops, CancelOps { action: Some(CancelBlock::DropBlock), draft: 0, settle: 0, stamp: 0, copy: 0 });
+
+        let mut table = PrefixCache::new(tile, 3, 1024, true, 0);
+        warm_pass(&mut table, &prompt);
+        let bypass = table.plan(&prompt, &[], Reuse::Not, false);
+        let (ops, pos) = run_cancel(&mut table, &bypass, &prompt, (held_at - tile) as usize, tile as usize, tile as usize, false, false, false);
+        assert_eq!(pos, (held_at - tile) as usize);
+        assert_eq!(ops, CancelOps { action: Some(CancelBlock::DropBlock), draft: 0, settle: 0, stamp: 0, copy: 0 });
+
+        // 4. Normal Reuse::Keep on a planned capture: CaptureBlock runs drafter+settle+1 stamp+1 copy
+        //    (no redundant second stamp in Kept::stopped). Under term_requested, RetainBlock launches
+        //    zero device work, skips the uncopied planned capture so tiles_done never commits it, and
+        //    still preserves any earlier already-copied slot.
         let mut fresh = PrefixCache::new(tile, 3, 1024, true, 0);
         let plan = fresh.plan(&prompt, &[], Reuse::Keep, false);
         let planned_pos = plan.captures[0].0 * tile;
-        let has_planned = block_captures(&plan, tile, planned_pos - tile, planned_pos, true).0.is_some();
-        assert!(has_planned);
-        assert_eq!(
-            cancel_block_action(true, false, false, true, has_planned, fresh.stop_plan(planned_pos)),
-            CancelBlock::CaptureBlock
-        );
-        assert_eq!(
-            cancel_block_action(true, true, false, true, has_planned, fresh.stop_plan(planned_pos)),
-            CancelBlock::DropBlock,
-            "term_requested must not classify an uncopied planned capture as RetainBlock"
-        );
-        // After drained copied the planned slot, stop_plan is RetainExisting so Kept::stopped skips
-        // a redundant second lane-record stamp while tiles_done commits the planned slot.
-        assert_eq!(fresh.stop_plan(planned_pos), StopPlan::RetainExisting);
-        fresh.tiles_done(&prompt, &[], planned_pos / tile);
-        fresh.prefill_end(&prompt, &[], planned_pos);
-        assert_eq!(fresh.keep_stop_with(&prompt, &[], false), None);
-        fresh.request_end(true, planned_pos);
+        let (ops, pos) = run_cancel(&mut fresh, &plan, &prompt, (planned_pos - tile) as usize, tile as usize, tile as usize, true, false, true);
+        assert_eq!(pos, planned_pos as usize);
+        assert_eq!(ops, CancelOps { action: Some(CancelBlock::CaptureBlock), draft: 1, settle: 1, stamp: 1, copy: 1 });
         assert_eq!(fresh.peek(&prompt, &[], true, false).resume, planned_pos);
 
-        // 6. Normal Reuse::Keep on an unplanned boundary: CaptureBlock + StopPlan::CopyNew ->
-        //    drafter, settle, lane-record stamp and stop copy all run.
+        let mut shutting_down = PrefixCache::new(tile, 3, 1024, true, 0);
+        let plan = shutting_down.plan(&prompt, &[], Reuse::Keep, false);
+        let mut planned: Vec<u64> = plan.captures.iter().map(|&(k, _)| k * tile).collect();
+        planned.sort_unstable();
+        assert!(planned.len() >= 2);
+        let (first_planned, second_planned) = (planned[0], planned[1]);
+        // Simulate first planned capture already copied by an earlier block; second is uncopied
+        // when term_requested fires.
+        let (ops, pos) = run_cancel(&mut shutting_down, &plan, &prompt, (second_planned - tile) as usize, tile as usize, tile as usize, true, true, true);
+        assert_eq!(pos, second_planned as usize);
+        assert_eq!(ops, CancelOps { action: Some(CancelBlock::RetainBlock), draft: 0, settle: 0, stamp: 0, copy: 0 });
+        assert_eq!(
+            shutting_down.peek(&prompt, &[], true, false).resume,
+            first_planned,
+            "term_requested must skip uncopied planned slot while keeping earlier copied slot"
+        );
+
+        // 5. Normal Reuse::Keep on an unplanned boundary: CaptureBlock + StopPlan::CopyNew ->
+        //    drafter, settle, 1 lane-record stamp and 1 stop copy.
         let mut fresh = PrefixCache::new(tile, 3, 1024, true, 0);
         let plan = fresh.plan(&prompt, &[], Reuse::Keep, false);
         let unplanned = (1..prompt.len() as u64 / tile)
             .map(|k| k * tile)
             .find(|&at| !plan.captures.iter().any(|&(k, _)| k * tile == at))
             .expect("expected an unplanned aligned boundary");
-        assert_eq!(fresh.stop_plan(unplanned), StopPlan::CopyNew);
-        assert_eq!(
-            cancel_block_action(true, false, false, true, false, fresh.stop_plan(unplanned)),
-            CancelBlock::CaptureBlock
-        );
-        fresh.tiles_done(&prompt, &[], unplanned / tile);
-        fresh.prefill_end(&prompt, &[], unplanned);
-        assert!(fresh.keep_stop_with(&prompt, &[], true).is_some());
-        fresh.tiles_done(&prompt, &[], unplanned / tile);
-        fresh.request_end(true, unplanned);
+        let (ops, pos) = run_cancel(&mut fresh, &plan, &prompt, (unplanned - tile) as usize, tile as usize, tile as usize, true, false, true);
+        assert_eq!(pos, unplanned as usize);
+        assert_eq!(ops, CancelOps { action: Some(CancelBlock::CaptureBlock), draft: 1, settle: 1, stamp: 1, copy: 1 });
         assert_eq!(fresh.peek(&prompt, &[], true, false).resume, unplanned);
     }
 }
