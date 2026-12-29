@@ -3,7 +3,6 @@
 //! Handled before global front-option parsing so worker and replay processes never stage
 //! conflicting runtime overrides.
 
-use std::env;
 use std::path::Path;
 use std::process;
 
@@ -188,11 +187,8 @@ pub(super) fn try_dispatch(args: &[String]) -> bool {
             "--q4-direct-w12" => 3,
             _ => 4,
         };
-        if args.len() != count
-            || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
-            || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some()
-        {
-            eprintln!("FAIL: direct replay requires the capture and arguments shown in --help, with capture variables unset");
+        if args.len() != count {
+            eprintln!("FAIL: direct replay requires the capture and arguments shown in --help");
             process::exit(2);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

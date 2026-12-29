@@ -1834,27 +1834,6 @@ impl DFlash2 {
         lane.exchange(&mut self.pool, &mut self.ctx_floor);
     }
 
-    /// [lanes] Saves the currently active lane's owned pool entries and cached context bound into
-    /// `cur`, and activates `next`'s owned entries on this drafter (leaving `next` empty as the
-    /// active-lane placeholder). Unlike `swap_lane`, works when the active lane's saved map starts
-    /// empty.
-    pub fn switch_lane(
-        &mut self,
-        cur: &mut super::dspine::DSpineLane,
-        next: &mut super::dspine::DSpineLane,
-    ) {
-        self.lanes_on = true;
-        cur.pool.clear();
-        for (name, next_addr) in std::mem::take(&mut next.pool) {
-            if let Some(slot) = self.pool.get_mut(&name) {
-                let prev = std::mem::replace(slot, next_addr);
-                cur.pool.insert(name, prev);
-            }
-        }
-        cur.ctx_floor = std::mem::replace(&mut self.ctx_floor, next.ctx_floor);
-        next.ctx_floor = -1;
-    }
-
     /// A drafter over tensors held in memory, for host tests of its packing.
     #[cfg(test)]
     pub(crate) fn for_test_store(cfg: DFlash2Cfg, store: SafetensorsStore) -> Self {
@@ -1927,16 +1906,6 @@ impl DFlash2 {
             .iter()
             .map(|&c| i32::from_le_bytes(c))
             .collect())
-    }
-
-    /// Abandons compiled drafter recipe handles when device teardown could not drain streams.
-    pub fn leak_recipes_for_device_teardown(&mut self) {
-        for recipe in self.ctx_recipes.values_mut() {
-            recipe.leak_for_device_teardown();
-        }
-        if let Some(blk0) = self.blk0.as_mut() {
-            blk0.leak_for_device_teardown();
-        }
     }
 }
 

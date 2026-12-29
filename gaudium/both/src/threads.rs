@@ -32,13 +32,18 @@ impl From<Parked> for io::Error {
     target_os = "linux",
     target_arch = "x86_64"
 ))]
-pub use native::{spawn, JoinHandle, Scope, ScopedJoinHandle};
+pub use native::{
+    send_to, spawn, sync_channel, JoinHandle, Receiver, Scope, ScopedJoinHandle, SyncSender,
+};
 #[cfg(not(all(
     feature = "openrattle-native",
     target_os = "linux",
     target_arch = "x86_64"
 )))]
-pub use thread::{spawn, JoinHandle, Scope, ScopedJoinHandle};
+pub use {
+    std::sync::mpsc::{sync_channel, Receiver, SyncSender},
+    thread::{spawn, JoinHandle, Scope, ScopedJoinHandle},
+};
 
 #[cfg(not(all(
     feature = "openrattle-native",
@@ -214,43 +219,20 @@ pub fn wait_for_signal<'a, T>(
     }
 }
 
-/// Sends a final message to a worker's bounded queue. If it parked with a full queue,
+/// Sends to a worker's bounded queue, and waits for room in it. If it parked with a full queue,
 /// it cannot read a new message and its owner must be able to continue to teardown.
+#[cfg(not(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
 pub fn send_to<T, R>(
     worker: &impl Wait<R>,
-    tx: &std::sync::mpsc::SyncSender<T>,
+    tx: &SyncSender<T>,
     value: T,
 ) -> Result<(), std::sync::mpsc::SendError<T>> {
-    #[cfg(not(all(
-        feature = "openrattle-native",
-        target_os = "linux",
-        target_arch = "x86_64"
-    )))]
-    {
-        let _ = worker;
-        tx.send(value)
-    }
-    #[cfg(all(
-        feature = "openrattle-native",
-        target_os = "linux",
-        target_arch = "x86_64"
-    ))]
-    {
-        use std::{
-            sync::mpsc::{SendError, TrySendError},
-            time::Duration,
-        };
-        let mut value = value;
-        loop {
-            match tx.try_send(value) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Disconnected(v)) => return Err(SendError(v)),
-                Err(TrySendError::Full(v)) if worker.is_finished() => return Err(SendError(v)),
-                Err(TrySendError::Full(v)) => value = v,
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
+    let _ = worker;
+    tx.send(value)
 }
 
 /// Explicit waits return their normal result. The end of the scope also detects a parked worker
@@ -294,7 +276,10 @@ mod native {
         cell::{RefCell, UnsafeCell},
         io,
         marker::PhantomData,
-        sync::Arc,
+        sync::{
+            mpsc::{self, RecvError, SendError, TrySendError},
+            Arc, Mutex,
+        },
         thread,
     };
 
@@ -344,6 +329,125 @@ mod native {
 
         fn is_finished(&self) -> bool {
             Handle::is_finished(self)
+        }
+    }
+
+    /// The senders asleep before a full queue, each by the tracker of the worker that reads it. The
+    /// worker's end and its park already wake whoever sleeps on that tracker, so room does too.
+    #[derive(Default)]
+    struct Room(Mutex<Vec<Arc<ParkTracker>>>);
+
+    impl Room {
+        fn ask(&self, tracker: &Arc<ParkTracker>) {
+            let mut asked = self.0.lock().unwrap();
+            if !asked.iter().any(|t| Arc::ptr_eq(t, tracker)) {
+                asked.push(Arc::clone(tracker));
+            }
+        }
+
+        fn made(&self) {
+            // (not under the lock: the last tracker of a worker may drop work of its caller)
+            let asked = std::mem::take(&mut *self.0.lock().unwrap());
+            asked.iter().for_each(|t| t.notify_change());
+        }
+    }
+
+    /// A standard bounded queue whose reader wakes [`send_to`]. There is no plain `send`: it would
+    /// not return if the reader parked.
+    pub fn sync_channel<T>(bound: usize) -> (SyncSender<T>, Receiver<T>) {
+        assert!(bound > 0, "a queue without room has no place to wait for");
+        let (tx, rx) = mpsc::sync_channel(bound);
+        let room = Arc::new(Room::default());
+        let gone = Gone(Arc::clone(&room));
+        (SyncSender { tx, room }, Receiver { rx, gone })
+    }
+
+    pub struct SyncSender<T> {
+        tx: mpsc::SyncSender<T>,
+        room: Arc<Room>,
+    }
+
+    impl<T> SyncSender<T> {
+        pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+            self.tx.try_send(value)
+        }
+    }
+
+    /// Fields drop in this order: the queue is gone before its senders look again.
+    pub struct Receiver<T> {
+        rx: mpsc::Receiver<T>,
+        gone: Gone,
+    }
+
+    struct Gone(Arc<Room>);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.made();
+        }
+    }
+
+    impl<T> Receiver<T> {
+        pub fn recv(&self) -> Result<T, RecvError> {
+            let value = self.rx.recv()?;
+            self.gone.0.made();
+            Ok(value)
+        }
+
+        pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
+            std::iter::from_fn(|| self.recv().ok())
+        }
+    }
+
+    pub struct IntoIter<T>(Receiver<T>);
+
+    impl<T> Iterator for IntoIter<T> {
+        type Item = T;
+
+        fn next(&mut self) -> Option<T> {
+            self.0.recv().ok()
+        }
+    }
+
+    impl<T> IntoIterator for Receiver<T> {
+        type Item = T;
+        type IntoIter = IntoIter<T>;
+
+        fn into_iter(self) -> IntoIter<T> {
+            IntoIter(self)
+        }
+    }
+
+    /// Sends to a worker's bounded queue, and sleeps while that is full. The worker wakes it when it
+    /// takes a message, drops the queue, ends or parks. A stop alone gives no message up: a worker
+    /// that still runs makes room or ends, and its owner needs the last message to have it end.
+    // TODO(rusty-bends-overhaul): no wake is lost. The tracker's count is read first, then the
+    // sender asks for room, then it looks at the queue and at the worker. Whatever changes either
+    // does so before it adds to the count: the sender saw the change, or its sleep ends at once.
+    pub fn send_to<T, R>(
+        worker: &Handle<'_, R>,
+        tx: &SyncSender<T>,
+        mut value: T,
+    ) -> Result<(), SendError<T>> {
+        let mut asked = false;
+        loop {
+            let seen = worker.tracker.changes();
+            if asked {
+                tx.room.ask(&worker.tracker);
+            }
+            match tx.tx.try_send(value) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(v)) => return Err(SendError(v)),
+                Err(TrySendError::Full(v)) => value = v,
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if asked {
+                crate::panic_guard::comes_to(1);
+            }
+            if asked && !worker.tracker.sleep_while_it_works(worker.slot, seen) {
+                return Err(SendError(value));
+            }
+            asked = true;
         }
     }
 

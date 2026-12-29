@@ -257,6 +257,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         samples: true,
         multi_lane_width: None,
         fixed_widths: &[],
+        beside_widths: Some(G4SpecCfg::beside_widths),
     };
 
 /// A validated speculative configuration of a Gemma 4 load.
@@ -280,7 +281,17 @@ impl G4SpecCfg {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("read drafter config {}: {e}", path.display()))?;
-        let is_block = parse_json(&text).ok().is_some_and(|j| {
+        let is_block = Self::is_block_config(&text);
+        let drafter = if is_block {
+            G4Drafter::DFlash(dflash::G4DFlash::from_config_json(dir, &text)?)
+        } else {
+            G4Drafter::Assist(G4Assist::from_config_json(dir, &text)?)
+        };
+        Self::new(drafter, &sc.draft_k)
+    }
+
+    fn is_block_config(text: &str) -> bool {
+        parse_json(text).ok().is_some_and(|j| {
             j.get("architectures")
                 .and_then(JsonValue::as_array)
                 .is_some_and(|a| {
@@ -290,13 +301,27 @@ impl G4SpecCfg {
                 })
                 || j.get("dflash_config").is_some()
                 || j.get("speculators_config").is_some()
-        });
-        let drafter = if is_block {
-            G4Drafter::DFlash(dflash::G4DFlash::from_config_json(dir, &text)?)
-        } else {
-            G4Drafter::Assist(G4Assist::from_config_json(dir, &text)?)
+        })
+    }
+
+    /// Draft widths of a second drafter (`--draft-beside`), matching [`G4SpecCfg::beside`].
+    pub fn beside_widths(dir: &Path) -> Vec<u64> {
+        let is_block = match std::fs::read_to_string(dir.join("config.json")) {
+            Ok(text) => Self::is_block_config(&text),
+            Err(_) => {
+                let name = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                name.contains("dflash") || crate::gguf::dflash2::is_dflash_gguf(dir)
+            }
         };
-        Self::new(drafter, &sc.draft_k)
+        if is_block {
+            dflash::G4DFlash::widths(dir)
+        } else {
+            vec![4]
+        }
     }
 
     /// The drafter in `dir` with the draft widths of its kind (`--draft-beside`).
@@ -312,9 +337,7 @@ impl G4SpecCfg {
     /// [`G4SpecCfg::info`] of a load with these drafters: the first one's name and every width.
     pub fn info_of<'a>(all: impl IntoIterator<Item = &'a Self>) -> Option<crate::engine::shared::spec::SpecInfo> {
         all.into_iter().map(Self::info).reduce(|mut a, b| {
-            a.draft_k.extend(b.draft_k);
-            a.draft_k.sort_unstable_by(|a, b| b.cmp(a));
-            a.draft_k.dedup();
+            crate::engine::shared::spec::DirectDrafting::join_widths(&mut a.draft_k, &b.draft_k);
             a
         })
     }

@@ -1442,6 +1442,114 @@ pub(super) mod cases {
         let _ = std::fs::remove_dir_all(&dflash_dir);
     }
 
+    /// An unloaded Direct Gemma 4 model with two drafters (`--draft-model` + `--draft-beside`)
+    /// must join the widths of both drafters the same way `G4SpecCfg::info_of` does (#1094),
+    /// while keeping the first drafter's own width for `G4SpecCfg::open`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn unloaded_gemma4_with_second_drafter_matches_loaded_info_of() {
+        use crate::engine::gemma4::spec::G4SpecCfg;
+        use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+        use crate::model_spec::ModelFamily as F;
+
+        let root = std::env::temp_dir().join(format!(
+            "gaudium-1094-beside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assist_dir = root.join("gemma4-assistant");
+        let block_dir = root.join("gemma4-dflash");
+        std::fs::create_dir_all(&assist_dir).unwrap();
+        std::fs::create_dir_all(&block_dir).unwrap();
+        std::fs::write(
+            assist_dir.join("config.json"),
+            r#"{
+                "model_type": "gemma4_assistant", "backbone_hidden_size": 5376, "use_ordered_embeddings": false,
+                "text_config": {
+                    "hidden_size": 1024, "intermediate_size": 8192, "num_attention_heads": 16, "vocab_size": 262144,
+                    "num_hidden_layers": 4, "num_kv_shared_layers": 4, "hidden_size_per_layer_input": 0,
+                    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                    "num_key_value_heads": 8, "head_dim": 256, "num_global_key_value_heads": 2, "global_head_dim": 512,
+                    "sliding_window": 1024, "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": null
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            block_dir.join("config.json"),
+            r#"{
+                "architectures": ["DFlashDraftModel"],
+                "block_size": 16,
+                "dflash_config": {"mask_token_id": 4, "target_layer_ids": [1, 10, 19, 27, 36, 45]},
+                "head_dim": 128, "hidden_act": "silu", "hidden_size": 5376, "intermediate_size": 7680,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
+                "rope_parameters": {"rope_theta": 1000000, "rope_type": "default"},
+                "sliding_window": 2048, "vocab_size": 262144
+            }"#,
+        )
+        .unwrap();
+
+        for (first_dir, second_dir, first_want_k) in [
+            (&assist_dir, &block_dir, vec![4u64]),
+            (&block_dir, &assist_dir, vec![15u64, 7]),
+        ] {
+            let mut h = harness();
+            let state = Arc::get_mut(&mut h.state).unwrap();
+            state.models[0].spec.family = F::Gemma4;
+            state.models[0].lanes = 1;
+            let id = state.models[0].id.clone();
+            state.cfg.per_model = vec![(
+                id.clone(),
+                ModelRunOptions {
+                    direct_family: Some(F::Gemma4),
+                    parallel: Some(1),
+                    draft_model: Some(first_dir.clone()),
+                    draft_beside: Some(second_dir.clone()),
+                    ..Default::default()
+                },
+            )];
+            let worker = direct::Route::Glimmer {
+                h6: "unused".into(),
+                profile: None,
+                bytes: 1,
+                beside: None,
+            };
+            state.comparison = Some(direct::Comparison::Aliases([(id.clone(), worker)].into()));
+
+            // Primary drafter keeps its own widths for G4SpecCfg::open.
+            let (_, _, primary_k) =
+                crate::server::admission::planned_drafter_of(&state.cfg, &id).unwrap();
+            assert_eq!(primary_k, first_want_k);
+
+            // Loaded engine opens first with primary_k and second with G4SpecCfg::beside, then joins via info_of.
+            let first = G4SpecCfg::open(&SpecConfig {
+                method: SpecMethod::Assistant { draft_model: first_dir.clone() },
+                draft_k: primary_k,
+            })
+            .unwrap();
+            let second = G4SpecCfg::beside(second_dir).unwrap();
+            let loaded_info = G4SpecCfg::info_of([&first, &second]).unwrap();
+            let loaded_drafter = DrafterFacts::from_engine(&loaded_info, None);
+            let loaded_set = readout::method_set(Some(&loaded_drafter));
+
+            let planned = state.run_facts(0);
+            assert!(!planned.from_engine);
+            let planned_drafter = planned.drafter.as_ref().unwrap();
+            assert_eq!(planned_drafter.draft_k, loaded_info.draft_k);
+            assert_eq!(readout::method_set(Some(planned_drafter)), loaded_set);
+
+            let entry = json::parse_json(&state.model_entry_json(0)).unwrap();
+            assert_eq!(s(&entry, &["meta", "greedy"]), loaded_set.0);
+            assert_eq!(s(&entry, &["meta", "sampled"]), loaded_set.1);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // ---------------------------------------------------------------------------------------------
     // The Responses API (`responses.rs`)
     // ---------------------------------------------------------------------------------------------

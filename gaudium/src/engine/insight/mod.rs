@@ -772,17 +772,6 @@ pub fn path_tensors(tensors: &[String], prefixes: &[String], acts: &BTreeMap<Str
     out
 }
 
-/// The names an engine whose tapped tensors are compiler intermediates exposes in its step
-/// graphs (`GraphBuilder::expose`): every tapped tensor, and each with the name prefix of a slot
-/// of a batched step (`slot_prefixes`). A graph exposes the ones it has.
-pub fn exposed_names(tensors: &[String], slot_prefixes: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = tensors.to_vec();
-    for p in slot_prefixes {
-        out.extend(tensors.iter().map(|t| format!("{p}{t}")));
-    }
-    out
-}
-
 /// [`Taps::launch`] of a load's taps; without taps, the tensors' own buffers (slot 0) in the
 /// first pair, nothing counted. (An engine that picks a prepared tap launch by `slot` must find
 /// the untapped launch there: no other slot is prepared without taps.)

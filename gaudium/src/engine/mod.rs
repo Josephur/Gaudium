@@ -119,7 +119,6 @@ pub mod load_formats;
 pub mod lm_head;
 pub(crate) mod lane_slices;
 pub(crate) mod prefill_shapes;
-pub(crate) mod prof_rt;
 pub mod mem_report;
 pub mod mme_moe;
 pub mod mock;
@@ -137,7 +136,6 @@ pub mod qwen_image;
 pub mod qwen3_traffic;
 pub mod qwen4;
 pub mod qwen4_ple;
-mod qwen4_ple_cache;
 pub(crate) mod qwen4_ple_ram;
 pub use shared::ple_tier as qwen4_ple_tier;
 pub mod rope;
@@ -1141,7 +1139,7 @@ pub fn launch_check(
         {
             Ok(qwen3::spec::mtp::check_checkpoint(&cfg.model_dir).err().map(LaunchCheck::Refused))
         }
-        ModelFamily::Qwen4Moe => qwen4::Qwen4Engine::launch_check(cfg).map(Some),
+        ModelFamily::Qwen4Moe => qwen4::launch_check(cfg).map(Some),
         _ => Ok(None),
     }
 }

@@ -54,8 +54,9 @@ const STATE_RUNNING: i32 = 0;
 const STATE_DONE: i32 = 1;
 const STATE_PARKED: i32 = 2;
 /// Slot reserved by `ParkTracker::spawn`, before the child thread stores its kernel tid and
-/// transitions `STATE_STARTING -> STATE_RUNNING`. If a panic occurs first, `poll_slot` can
-/// atomically cancel `STATE_STARTING -> STATE_PARKED` and drop the unstarted task synchronously.
+/// transitions `STATE_STARTING -> STATE_RUNNING`. Behind a panic, one that stays here for
+/// [`STARTUP_GRACE`] is given up: `look` atomically cancels `STATE_STARTING -> STATE_PARKED` and
+/// drops the unstarted task synchronously.
 #[cfg(feature = "openrattle-native")]
 const STATE_STARTING: i32 = 3;
 
@@ -726,11 +727,54 @@ unsafe impl Send for EntryHandle {}
 
 /// One slot in a [`ParkTracker`], holding the process-lifetime `ActiveEntry` pointer alongside
 /// the unstarted `ErasedTask` pointer until either the child thread transitions
-/// `STATE_STARTING -> STATE_RUNNING` or `poll_slot` cancels it during panic teardown.
+/// `STATE_STARTING -> STATE_RUNNING` or `look` cancels it during panic teardown.
 #[cfg(feature = "openrattle-native")]
 struct TrackerSlot {
     entry: AtomicPtr<ActiveEntry>,
     task: AtomicPtr<ErasedTask>,
+    /// Held while somebody reads `*entry` and may let go of it, see [`Self::claim`].
+    looking: AtomicBool,
+    /// [`guard_clock_ms`] of the first look behind a panic that found this start unfinished (0: none).
+    late_since: AtomicU64,
+}
+
+/// The right to read a slot's entry, and to release the slot's reference to it.
+#[cfg(feature = "openrattle-native")]
+struct Looking<'a>(&'a TrackerSlot);
+
+#[cfg(feature = "openrattle-native")]
+impl Drop for Looking<'_> {
+    fn drop(&mut self) {
+        self.0.looking.store(false, SeqCst);
+    }
+}
+
+/// How far the thread of a slot has come.
+#[cfg(feature = "openrattle-native")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// No thread, or one whose work has returned.
+    Ended,
+    /// It never does anything more.
+    Parked,
+    /// It has not begun its work. Nothing tells of a fault here, so whoever waits looks again.
+    Starting,
+    Running,
+}
+
+/// How long behind a panic a thread may still take to begin. The kernel can be late with a healthy
+/// one, whose work then still runs. One that faulted before it stored its tid never begins, and
+/// nothing else tells them apart.
+#[cfg(feature = "openrattle-native")]
+const STARTUP_GRACE: Duration = Duration::from_millis(100);
+#[cfg(feature = "openrattle-native")]
+static STARTUP_GRACE_MS: AtomicU64 = AtomicU64::new(STARTUP_GRACE.as_millis() as u64);
+
+/// Milliseconds on a clock of this process, never 0.
+#[cfg(feature = "openrattle-native")]
+fn guard_clock_ms() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 #[cfg(feature = "openrattle-native")]
@@ -739,7 +783,17 @@ impl TrackerSlot {
         Self {
             entry: AtomicPtr::new(std::ptr::null_mut()),
             task: AtomicPtr::new(std::ptr::null_mut()),
+            looking: AtomicBool::new(false),
+            late_since: AtomicU64::new(0),
         }
+    }
+
+    /// The slot's reference keeps its entry from being used for another thread. Two waiters of one
+    /// tracker could otherwise both load the pointer, and the slower one would read, or cancel, the
+    /// thread the entry belongs to by then. Held over atomics alone, so nobody parks with it.
+    // TODO(rusty-bends-overhaul): an entry is read, cancelled and released only while its slot is claimed and still names it.
+    fn claim(&self) -> Option<Looking<'_>> {
+        (!self.looking.swap(true, SeqCst)).then(|| Looking(self))
     }
 }
 
@@ -782,6 +836,14 @@ const SLOT_RESERVING_SENTINEL: *mut ActiveEntry = 2 as *mut ActiveEntry;
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 static INJECT_PRE_TID_FAULT: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static BEFORE_TID_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static BEFORE_TID_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static COMES_TO: AtomicU8 = AtomicU8::new(0);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static COMES_TO_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 static WAIT_ALL_AFTER_LIMIT_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 static WAIT_ALL_AFTER_LIMIT_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
@@ -795,6 +857,39 @@ static WAIT_ALL_AFTER_SLOT0_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mu
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 pub fn inject_pre_tid_fault_for_test() {
     INJECT_PRE_TID_FAULT.store(true, SeqCst);
+}
+
+/// For host tests only: the next tracked thread calls `hook` before it stores its kernel tid, as one
+/// the kernel is late with.
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+pub fn set_before_tid_hook_for_test(hook: fn()) {
+    *BEFORE_TID_HOOK.lock().unwrap() = Some(hook);
+    BEFORE_TID_ARMED.store(true, SeqCst);
+}
+
+/// For host tests only: the next thread that comes to `at` calls `hook`. A `threads::send_to` that is
+/// about to sleep has seen its queue full at 1, and has also looked at its worker at 2. At 3 a waiter
+/// has loaded the pointer to a slot's entry and not read the entry yet.
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+pub fn set_hook_at_for_test(at: u8, hook: fn()) {
+    *COMES_TO_HOOK.lock().unwrap() = Some(hook);
+    COMES_TO.store(at, SeqCst);
+}
+
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+pub(crate) fn comes_to(at: u8) {
+    if COMES_TO.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
+        let hook = COMES_TO_HOOK.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// For host tests only: another [`STARTUP_GRACE`].
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+pub fn set_startup_grace_for_test(grace: Duration) {
+    STARTUP_GRACE_MS.store(grace.as_millis() as u64, SeqCst);
 }
 
 /// For host tests only: installs a one-shot callback invoked inside `ParkTracker::wait_all`
@@ -910,7 +1005,7 @@ impl ParkTracker {
         self.futex_wakes.load(SeqCst)
     }
 
-    fn notify_change(&self) {
+    pub(crate) fn notify_change(&self) {
         self.wake_seq.fetch_add(1, SeqCst);
         if self.waiters.load(SeqCst) > 0 {
             #[cfg(any(test, feature = "test-support"))]
@@ -969,6 +1064,7 @@ impl ParkTracker {
             self.used_len.fetch_max(idx + 1, SeqCst);
             self.spawn_seq.fetch_add(1, SeqCst);
             slot.task.store(raw_task, SeqCst);
+            slot.late_since.store(0, SeqCst);
             slot.entry.store(entry, SeqCst);
         };
         for (idx, slot) in self.inline.iter().enumerate() {
@@ -1008,57 +1104,72 @@ impl ParkTracker {
         (!raw.is_null()).then_some(raw)
     }
 
-    /// Inspects one slot, returning `(still_pending, saw_parked, still_starting)`.
+    /// How far the thread of `slot` has come: the one decision behind every wait and
+    /// [`Self::handle_finished`]. Behind a panic it gives up a thread that does not begin. `collect`
+    /// frees the place of one that ended and marks that of a parked one, which only whoever waits for
+    /// the slot may do: a handle that merely asks still has to wait.
+    // TODO(rusty-bends-overhaul): behind a panic, a thread that never stores its tid is Parked within the grace of the
+    // first look, and one that has begun its work is never cancelled.
     #[allow(unsafe_code)]
-    fn poll_slot(slot: &TrackerSlot) -> (bool, bool, bool) {
+    fn look(slot: &TrackerSlot, collect: bool) -> Progress {
+        // (somebody else is looking, and is done in a moment)
+        let Some(held) = slot.claim() else { return Progress::Starting };
         let p = slot.entry.load(SeqCst);
         if p.is_null() {
-            return (false, false, false);
+            return Progress::Ended;
         }
         if p == SLOT_PARKED_SENTINEL {
-            return (false, true, false);
+            return Progress::Parked;
         }
         if p == SLOT_RESERVING_SENTINEL {
-            return (true, false, true);
+            return Progress::Starting;
         }
-        // SAFETY: `p` points to a process-lifetime `ActiveEntry` pinned by this slot's reference.
-        let state = unsafe { (*p).state.load(SeqCst) };
-        match state {
-            STATE_DONE => {
-                if slot.entry.compare_exchange(p, std::ptr::null_mut(), SeqCst, SeqCst).is_ok() {
-                    release_entry(p);
-                }
-                (false, false, false)
-            }
-            STATE_PARKED => {
-                if slot.entry.compare_exchange(p, SLOT_PARKED_SENTINEL, SeqCst, SeqCst).is_ok() {
-                    release_entry(p);
-                }
-                (false, true, false)
-            }
+        #[cfg(any(test, feature = "test-support"))]
+        comes_to(3);
+        // SAFETY: `p` points to a process-lifetime `ActiveEntry` pinned by this claimed slot's reference.
+        let state = unsafe { &(*p).state };
+        let mut unstarted = std::ptr::null_mut();
+        let progress = match state.load(SeqCst) {
+            STATE_DONE => Progress::Ended,
+            STATE_PARKED => Progress::Parked,
             STATE_STARTING => {
-                // Once a panic/signal hit is recorded, cancel any thread that has not yet
-                // published its tid and entered `STATE_RUNNING`: if it faulted before storing
-                // `tid` it will never run, and if it was merely delayed in the scheduler its
-                // `STATE_STARTING -> STATE_RUNNING` CAS will fail so it returns without touching
-                // any borrowed `'env` reference. Drop the unstarted task synchronously here.
-                if hit().is_some()
-                    && unsafe { (*p).state.compare_exchange(STATE_STARTING, STATE_PARKED, SeqCst, SeqCst).is_ok() }
-                {
-                    let raw = slot.task.swap(std::ptr::null_mut(), SeqCst);
-                    if !raw.is_null() {
-                        // SAFETY: `STATE_STARTING -> STATE_PARKED` won exclusively against the child.
-                        unsafe { drop(Box::from_raw(raw)) };
-                    }
-                    if slot.entry.compare_exchange(p, SLOT_PARKED_SENTINEL, SeqCst, SeqCst).is_ok() {
-                        release_entry(p);
-                    }
-                    return (false, true, false);
+                // a late thread's own `STATE_STARTING -> STATE_RUNNING` then fails, so it returns
+                // without touching any borrowed `'env` reference
+                if Self::start_is_lost(slot) && state.compare_exchange(STATE_STARTING, STATE_PARKED, SeqCst, SeqCst).is_ok() {
+                    unstarted = slot.task.swap(std::ptr::null_mut(), SeqCst);
+                    Progress::Parked
+                } else {
+                    Progress::Starting
                 }
-                (true, false, true)
             }
-            _ => (true, false, false),
+            _ => Progress::Running,
+        };
+        if collect && matches!(progress, Progress::Ended | Progress::Parked) {
+            let left = if progress == Progress::Parked { SLOT_PARKED_SENTINEL } else { std::ptr::null_mut() };
+            slot.entry.store(left, SeqCst);
+            release_entry(p);
         }
+        // before the task goes: its drop is the caller's code, which may take long or panic
+        drop(held);
+        if !unstarted.is_null() {
+            // SAFETY: `STATE_STARTING -> STATE_PARKED` won exclusively against the child.
+            unsafe { drop(Box::from_raw(unstarted)) };
+        }
+        progress
+    }
+
+    /// Whether a panic is under way and this start has had its [`STARTUP_GRACE`] since a look first
+    /// found it late.
+    fn start_is_lost(slot: &TrackerSlot) -> bool {
+        if hit().is_none() {
+            return false;
+        }
+        let now = guard_clock_ms();
+        let since = match slot.late_since.compare_exchange(0, now, SeqCst, SeqCst) {
+            Ok(_) => now,
+            Err(since) => since,
+        };
+        now.saturating_sub(since) >= STARTUP_GRACE_MS.load(SeqCst)
     }
 
     fn wait_until_changed(&self, observed_seq: u32) {
@@ -1140,10 +1251,17 @@ impl ParkTracker {
             if INJECT_PRE_TID_FAULT.swap(false, SeqCst) {
                 panic!("injected pre-tid synchronous fault");
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if BEFORE_TID_ARMED.swap(false, SeqCst) {
+                let hook = BEFORE_TID_HOOK.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             e.tid.store(current_tid(), SeqCst);
             if e.state.compare_exchange(STATE_STARTING, STATE_RUNNING, SeqCst, SeqCst).is_ok() {
                 if let Some(raw) = tracker.take_task(idx) {
-                    // SAFETY: `STATE_STARTING -> STATE_RUNNING` won exclusively against `poll_slot`.
+                    // SAFETY: `STATE_STARTING -> STATE_RUNNING` won exclusively against `look`.
                     unsafe { Box::from_raw(raw) }.run();
                 }
                 e.state.store(STATE_DONE, SeqCst);
@@ -1163,6 +1281,13 @@ impl ParkTracker {
                     }
                 }
                 if let Some(slot) = self.slot_at(idx) {
+                    // (a look is over in a moment)
+                    let _held = loop {
+                        match slot.claim() {
+                            Some(held) => break held,
+                            None => std::thread::yield_now(),
+                        }
+                    };
                     if slot.entry.compare_exchange(entry, std::ptr::null_mut(), SeqCst, SeqCst).is_ok() {
                         release_entry(entry);
                     }
@@ -1184,10 +1309,10 @@ impl ParkTracker {
             let mut any_starting = false;
             for &idx in indices {
                 if let Some(slot) = self.slot_at(idx) {
-                    let (p, parked, starting) = Self::poll_slot(slot);
-                    pending |= p;
-                    any_parked |= parked;
-                    any_starting |= starting;
+                    let progress = Self::look(slot, true);
+                    pending |= matches!(progress, Progress::Starting | Progress::Running);
+                    any_parked |= progress == Progress::Parked;
+                    any_starting |= progress == Progress::Starting;
                 }
             }
             if !pending {
@@ -1201,13 +1326,30 @@ impl ParkTracker {
         }
     }
 
-    #[allow(unsafe_code)]
+    /// Whether the thread of the slot does nothing more: its work has returned, or it parked, also
+    /// before it began. The slot stays for its handle's wait.
     pub(crate) fn handle_finished(&self, idx: usize) -> bool {
-        let Some(slot) = self.slot_at(idx) else { return true };
-        let entry = slot.entry.load(SeqCst);
-        // SAFETY: the only handle can still wait for this slot, so it has not been recycled.
-        entry.is_null() || entry == SLOT_PARKED_SENTINEL
-            || matches!(unsafe { (*entry).state.load(SeqCst) }, STATE_DONE | STATE_PARKED)
+        self.slot_at(idx).is_none_or(|slot| matches!(Self::look(slot, false), Progress::Ended | Progress::Parked))
+    }
+
+    /// How often something happened to this tracker's threads, or somebody told of a change.
+    pub(crate) fn changes(&self) -> u32 {
+        self.wake_seq.load(SeqCst)
+    }
+
+    /// Sleeps until [`Self::changes`] is no longer `seen`, but not beside a thread that does nothing
+    /// more, which it says with `false`. The caller read `seen` before it looked at what it waits for.
+    pub(crate) fn sleep_while_it_works(&self, idx: usize, seen: u32) -> bool {
+        let progress = self.slot_at(idx).map_or(Progress::Ended, |slot| Self::look(slot, false));
+        #[cfg(any(test, feature = "test-support"))]
+        comes_to(2);
+        match progress {
+            Progress::Ended | Progress::Parked => return false,
+            // (as in `wait_slots`: a fault before the start tells nobody)
+            Progress::Starting => self.wait_until_changed_timeout(seen, 1_000_000),
+            Progress::Running => self.wait_until_changed(seen),
+        }
+        true
     }
 
     /// The one handle for a scoped or owned helper accounts for its own panic.
@@ -1241,10 +1383,10 @@ impl ParkTracker {
             let mut any_starting = false;
             let inline_end = limit.min(TRACKER_INLINE);
             for (_idx, slot) in self.inline[..inline_end].iter().enumerate() {
-                let (p, parked, starting) = Self::poll_slot(slot);
-                pending |= p;
-                any_parked |= parked;
-                any_starting |= starting;
+                let progress = Self::look(slot, true);
+                pending |= matches!(progress, Progress::Starting | Progress::Running);
+                any_parked |= progress == Progress::Parked;
+                any_starting |= progress == Progress::Starting;
                 #[cfg(any(test, feature = "test-support"))]
                 if _idx == 0 && WAIT_ALL_AFTER_SLOT0_ARMED.swap(false, SeqCst) {
                     if let Some(f) = WAIT_ALL_AFTER_SLOT0_HOOK.lock().unwrap().take() {
@@ -1255,10 +1397,10 @@ impl ParkTracker {
             if limit > TRACKER_INLINE {
                 for idx in TRACKER_INLINE..limit {
                     if let Some(slot) = self.slot_at(idx) {
-                        let (p, parked, starting) = Self::poll_slot(slot);
-                        pending |= p;
-                        any_parked |= parked;
-                        any_starting |= starting;
+                        let progress = Self::look(slot, true);
+                        pending |= matches!(progress, Progress::Starting | Progress::Running);
+                        any_parked |= progress == Progress::Parked;
+                        any_starting |= progress == Progress::Starting;
                     }
                 }
             }
@@ -1796,7 +1938,8 @@ fn card_taken() -> bool {
 
 /// Why waiting for the program's own way out is for nothing. Only in a process that has taken no card, and takes none any
 /// more: `before_a_card` refuses behind a panic.
-// TODO(rusty-bends-overhaul): Some only where no thread of this process has a card or is about to open one.
+// TODO(rusty-bends-overhaul): Some only where no thread of this process has a card or is about to open one,
+// and for the first thread only when that thread is actually parked (`own != 0`).
 #[allow(unsafe_code)]
 fn no_way_out() -> Option<&'static str> {
     if card_taken() {
@@ -1806,7 +1949,8 @@ fn no_way_out() -> Option<&'static str> {
         return Some("a worker that has taken no card ends at once");
     }
     // SAFETY: no arguments.
-    (STATE.thread.load(SeqCst) == unsafe { getpid() }).then_some("the parked thread is the program's first, which nobody else can end in order")
+    (STATE.own.load(SeqCst) != 0 && STATE.thread.load(SeqCst) == unsafe { getpid() })
+        .then_some("the parked thread is the program's first, which nobody else can end in order")
 }
 
 /// The guard's thread. Behind the panic it takes no lock and no memory, since the parked thread may hold either.
