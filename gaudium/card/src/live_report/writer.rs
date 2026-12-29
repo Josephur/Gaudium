@@ -59,6 +59,7 @@ pub(super) fn json_opt_f64(v: Option<f64>, prec: usize) -> String {
 }
 
 pub(super) const STOP_GRACE: Duration = Duration::from_millis(25);
+const SLOW_WRITE: Duration = Duration::from_millis(20);
 
 // Two consecutive reporters in one process use the same record name. Only their writers
 // wait for one another, so a retired writer cannot unlink its replacement's record.
@@ -180,6 +181,8 @@ impl Writer {
         let mut coalesced = 0u64;
         let mut failed = 0u64;
         let mut last_error = None;
+        let mut slow = 0u64;
+        let mut longest = Duration::ZERO;
         let mut wake = self.wake.lock().unwrap();
         loop {
             let mut periodic = false;
@@ -202,7 +205,11 @@ impl Writer {
             drop(wake);
 
             // Neither the mailbox nor the state lock is held by any filesystem operation.
-            let errors = flush(self, pending > 0);
+            let (errors, elapsed) = flush(self, pending > 0);
+            longest = longest.max(elapsed);
+            if elapsed > SLOW_WRITE {
+                slow = slow.saturating_add(1);
+            }
             for err in errors.into_iter().flatten() {
                 failed = failed.saturating_add(1);
                 last_error = Some(err);
@@ -217,12 +224,16 @@ impl Writer {
             }
         }
         drop(wake);
+        let cleanup_start = Instant::now();
         self.cleanup();
+        let cleanup = cleanup_start.elapsed();
         drop(record_guard);
-        if let Some(err) = last_error {
-            eprintln!("[gaudium] live reporter: {failed} record writes failed, {coalesced} updates coalesced (last error: {err})");
-        } else if coalesced > 0 {
-            eprintln!("[gaudium] live reporter: {coalesced} updates coalesced");
+        if failed > 0 || coalesced > 0 || slow > 0 || cleanup > SLOW_WRITE {
+            let failure = last_error.map_or_else(String::new, |err| format!(" (last error: {err})"));
+            eprintln!(
+                "[gaudium] live reporter: {failed} record writes failed{failure}, {coalesced} updates coalesced, {slow} publications over {} ms, longest {:.1} ms, cleanup {:.1} ms",
+                SLOW_WRITE.as_millis(), longest.as_secs_f64() * 1e3, cleanup.as_secs_f64() * 1e3,
+            );
         }
     }
 
@@ -255,7 +266,7 @@ pub(super) fn request_write(shared: &Shared, force: bool) {
     }
 }
 
-fn flush(writer: &Writer, force: bool) -> [Option<io::Error>; 2] {
+fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
     #[cfg(test)]
     {
         *writer.last_writer.lock().unwrap() = Some(std::thread::current().id());
@@ -270,7 +281,7 @@ fn flush(writer: &Writer, force: bool) -> [Option<io::Error>; 2] {
         let mut st = writer.state.lock().unwrap();
         let t = st.origin.elapsed().as_secs_f64();
         if !force && (t - st.last_write_s) < 0.5 {
-            return [None, None];
+            return ([None, None], Duration::ZERO);
         }
         st.last_write_s = t;
 
@@ -421,6 +432,7 @@ fn flush(writer: &Writer, force: bool) -> [Option<io::Error>; 2] {
     };
 
     // Publish the machine copy first, even when the optional job destination fails.
+    let started = Instant::now();
     let primary = publish(&writer.path, &writer.tmp_path, &payload).err();
     let copy = writer.job_copy.as_ref().and_then(|(path, tmp)| publish(path, tmp, &payload).err());
 
@@ -450,7 +462,7 @@ fn flush(writer: &Writer, force: bool) -> [Option<io::Error>; 2] {
             let _ = fs::set_permissions(shm_path, fs::Permissions::from_mode(0o644));
         }
     }
-    [primary, copy]
+    ([primary, copy], started.elapsed())
 }
 
 fn publish(path: &Path, tmp: &Path, payload: &str) -> io::Result<()> {
