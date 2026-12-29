@@ -15,12 +15,12 @@ INPUTS = MODULES + (Path(ADAPTER),)
 REPOSITORY = "https://github.com/Josephur/G2CFirm-SDK"
 # The commit of gaudium/Cargo.toml. SOURCE is the digest that the SDK's
 # scripts/openrattle_sdk.py computes for it. Change all of them together.
-COMMIT = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9"
+COMMIT = "e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339"
 # Only the engine-independent host libraries and adapter enter the link. Bind
 # their bytes separately from the manifest supplied by the build directory.
-SOURCE = "fa07b867fe0ee77db349fffe28c05aef85e649c7a2de04608bd7ee1d1ea4a664"
+SOURCE = "1cc6222c5a043c1fe32cf8714cc88cd5c079b8ea3039d5a02e6f068250f2288a"
 # ARTIFACTS covers what OpenRattle compiles, which is the same on every host.
-ARTIFACTS = "e891cede8df903a0594ceb06aa302fd0e552e13b25f03bb68de65b1fb349fdbd"
+ARTIFACTS = "7f5e0d74be39d4afb24a53faef70e8c7a8038265feceb7ce14380b91a2c81ea2"
 # The adapter is C and comes from the host's own compiler: each object that one
 # of ours makes of the pinned source, with the options of the SDK's script.
 ADAPTERS = {

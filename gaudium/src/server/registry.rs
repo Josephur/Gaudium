@@ -466,11 +466,10 @@ pub(super) fn restore_with(
     // an accepted registration, no saved record alone fails a start, and a start refused here arms
     // no trial for `commit`.
     let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
-    let trial = restore_checked(cfg, &base, selection, &context::capacity_for, &|cfg, selection, trial| {
-        // (a new registration that does not load has ended the restore: what is missing was accepted)
-        let registered = registered(&base, trial)?;
+    let trial = restore_checked(cfg, &base, selection, &context::capacity_for, &|cfg, selection, skipped| {
+        let was_skipped = |id: &str| skipped.iter().any(|entry| entry.id == id);
         for id in &named {
-            if !cfg.models.iter().any(|m| m.id == *id) && registered.contains(id) {
+            if was_skipped(id) {
                 eprintln!("[server] WARNING: the options of model '{id}' are not used: its registry entry was skipped");
             } else {
                 require_model_alias(&cfg.models, id)?;
@@ -479,9 +478,11 @@ pub(super) fn restore_with(
         // TODO(rusty-bends-overhaul): only aliases that survived restore can receive a patch,
         // and every selected tensor is checked before arming the trial or calibrating a model.
         if let Some(selection) = selection {
-            selection.check_restored_targets()?;
+            selection.check_restored_targets(|qwen4| {
+                skipped.iter().find(|entry| entry.could_use_nic(&base, qwen4)).map(|entry| entry.id.as_str())
+            })?;
             if cfg.mock_engine.is_none() {
-                crate::weight_patch::options().validate_aliases(cfg, selection.ids())?;
+                crate::weight_patch::options().validate_restored_aliases(cfg, selection.ids(), was_skipped)?;
             }
         }
         Ok(())
@@ -495,12 +496,26 @@ pub(super) fn restore_with(
     Ok(())
 }
 
-/// The names of the models that the registry of this start registers, served or skipped. An entry that only
-/// changes a load or names a DFusion file registers none.
-fn registered(base: &Path, trial: bool) -> Result<Vec<String>, String> {
-    let lines = if trial { fs::read_to_string(base.join("trial")).map_err(|e| e.to_string())? } else { active(base)? };
-    let entries = lines.lines().filter_map(|l| json::parse_json(l).ok());
-    Ok(entries.filter(|v| v.get("path").is_some() && v.get("head").is_none()).map(|v| field(&v, "id").to_string()).collect())
+/// An accepted registration left out of this start.
+struct SkippedRegistration {
+    id: String,
+    path: String,
+}
+
+impl SkippedRegistration {
+    fn could_use_nic(&self, base: &Path, qwen4: bool) -> bool {
+        // A saved registration names a checkpoint, without recording its family.
+        // A vanished checkpoint is a possible former owner. If it still has known
+        // metadata, that metadata must match the option's Direct family.
+        let Ok(dir) = location(base, &self.path) else { return true };
+        if dir.join("model_index.json").is_file() {
+            return false;
+        }
+        let Ok(text) = ModelText::open(&dir) else { return true };
+        let Ok(spec) = text.spec() else { return true };
+        crate::engine::direct_target::DirectTarget::from_spec(&text, &spec)
+            .is_ok_and(|owner| (owner.family == crate::model_spec::ModelFamily::Qwen4Moe) == qwen4)
+    }
 }
 
 /// Applies the registry to `cfg`; `true` when it is a trial that [`commit`] must confirm.
@@ -542,11 +557,11 @@ fn restore_checked(
     base: &Path,
     mut selection: Option<&mut direct::Selection>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-    options: &dyn Fn(&ServerConfig, Option<&direct::Selection>, bool) -> Result<(), String>,
+    options: &dyn Fn(&ServerConfig, Option<&direct::Selection>, &[SkippedRegistration]) -> Result<(), String>,
 ) -> Result<bool, String> {
     let before = (cfg.clone(), selection.as_deref().cloned());
-    let restored = restore_lines(cfg, base, selection.as_deref_mut(), cap_of).and_then(|(trial, unread)| {
-        options(cfg, selection.as_deref(), trial)?;
+    let restored = restore_lines(cfg, base, selection.as_deref_mut(), cap_of).and_then(|(trial, unread, skipped)| {
+        options(cfg, selection.as_deref(), &skipped)?;
         unread.map_or(Ok(trial), Err)
     });
     if restored.is_err() {
@@ -567,13 +582,13 @@ fn card_unread(cfg: &ServerConfig, id: &str, why: &str, cap: &Result<Option<u64>
 }
 
 /// Applies the registry: whether it is a trial, and why the card of a restored alias could not be read,
-/// with which no start may go on. `cfg` and `selection` then still hold every alias.
+/// with which no start may go on, and the accepted registrations left out of the start.
 fn restore_lines(
     cfg: &mut ServerConfig,
     base: &Path,
     mut selection: Option<&mut direct::Selection>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-) -> Result<(bool, Option<String>), String> {
+) -> Result<(bool, Option<String>, Vec<SkippedRegistration>), String> {
     let unread = std::cell::RefCell::new(None::<String>);
     let note_unread = |id: &str, cap: Result<Option<u64>, String>| {
         if let Err(why) = cap {
@@ -913,7 +928,16 @@ fn restore_lines(
     if phase2_removed && !serves_several_models(cfg) {
         admit_entries(cfg, &mut selection, &mut added, true)?;
     }
-    Ok((trial, unread.take()))
+    // TODO(rusty-bends-overhaul): only an accepted registration in this restore
+    // can account for a missing option target. Its exact alias has no surviving model.
+    let skipped = lines.lines().filter(|line| old(line)).filter_map(|line| {
+        let v = json::parse_json(line).ok()?;
+        let id = label(field(&v, "id")).ok()?;
+        let path = field(&v, "path");
+        (v.get("head").is_none() && Path::new(path).is_absolute() && !cfg.models.iter().any(|m| m.id == id))
+            .then(|| SkippedRegistration { id: id.to_owned(), path: path.to_owned() })
+    }).collect();
+    Ok((trial, unread.take(), skipped))
 }
 
 /// `cfg` with the context and the formats that the registry keeps for model `id`.
