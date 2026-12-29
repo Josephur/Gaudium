@@ -77,9 +77,8 @@ const LEGACY: &[Legacy] = &[
     ("src/engine/direct_graph.rs", "engine::direct_graph", &["g2cf_exec::runtime::dag::DagBinder", "g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::PreparedDag"], "move graph binding and preparation to the executor"),
     ("src/engine/direct_abi.rs", "engine::direct_abi", &["g2cf_exec::runtime::dag::DagBinder", "g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::StagedKernel"], "move kernel staging out of ABI validation"),
     ("src/engine/direct_windows.rs", "engine::direct_windows", &["g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::StagedKernel"], "move resident kernel staging to the executor"),
-    ("src/engine/gemma4/direct/plan.rs", "engine::gemma4::direct::plan", &["engine::direct_owner::STOCK_RESERVE"], "pass the stock reserve into the planner"),
     ("src/engine/gemma4/direct/plan.rs", "engine::gemma4::direct::plan::tests", &["gaudium_card::synapse::recipe_cache::sha256_hex"], "use a host hash for plan fixtures"),
-    ("src/engine/inkling2/direct/plan.rs", "engine::inkling2::direct::plan", &["engine::direct_owner", "engine::direct_owner::stock_total", "engine::direct_owner::stock_report", "engine::direct_owner::wide_commands"], "move stock accounting into planning"),
+    ("src/engine/inkling2/direct/plan.rs", "engine::inkling2::direct::plan", &["engine::direct_owner", "engine::direct_owner::wide_commands"], "pass the command area into the planner"),
     ("src/model_spec/mod.rs", "model_spec", &["engine::fp8_graph::split_layer_name"], "move layer name parsing below the engine"),
     ("src/model_spec/mod.rs", "model_spec", &[
         "engine::rope::RopeFacts", "engine::rope::card_extension", "engine::rope::Rope",
