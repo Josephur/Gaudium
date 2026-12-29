@@ -182,7 +182,13 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
         let mut parts = vec![table::weights(&shape, c.weights), table::cache(&shape, c.cache, c.weights)];
         parts.extend(kind.map(|k| table::drafter(&shape, k, own)));
         parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8)));
-        let built = parts.iter().all(|p| *p == Support::Built);
+        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8).is_none());
+        let built = parts.iter().all(|p| *p == Support::Built)
+            && (!settled
+                || formats::with(&site.cfg, &m.id, c)
+                    .ok()
+                    .and_then(|cfg| formats::current(&cfg, &m.id))
+                    .is_some_and(|(got, _)| got.draft_fp8 == c.draft_fp8));
         let start = std::panic::catch_unwind(|| formats::admit(&site.cfg, &m.id, c, None))
             .unwrap_or_else(|_| Err(direct::Refusal::Other("a panic, see above".into())));
         // A start of Inkling 2, or of one slot of Qwen4, reads weights or kernel files, which these checkpoints
