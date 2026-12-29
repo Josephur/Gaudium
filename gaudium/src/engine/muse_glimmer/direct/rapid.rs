@@ -9,13 +9,13 @@ use super::{
 };
 use crate::engine::{
     direct_load::{host, packing::load_threads},
-    direct_owner::{acquire, STOCK_RESERVE},
+    direct_owner::acquire,
     direct_refusal::Ended,
     direct_state::{
         replay::{rows_end, Mark},
         PromptState,
     },
-    shared::lease::Lease,
+    shared::{lease::Lease, session_size::STOCK_RESERVE},
     rapid_family::{self, Budget, Config, Resident},
     GenParams,
 };

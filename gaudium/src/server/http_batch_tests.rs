@@ -144,7 +144,7 @@ fn a_batch_request_that_a_stop_ends_runs_again() {
         assert_eq!(status, 200, "{text}");
         at(&json::parse_json(&text).unwrap(), &["request_counts", what]).as_u64()
     };
-    let ended = || h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop());
+    let ended = || h.state.cancels.lock().unwrap().values().any(|e| stop_finished(e));
     // it waits: another one has the card
     let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
     std::thread::scope(|sc| {
