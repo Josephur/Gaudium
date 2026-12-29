@@ -904,6 +904,8 @@ class ProveWrapperTests(unittest.TestCase):
         stdout_lines: list[str] | None = None,
         bazel_rc: int = 0,
         extra_env: dict[str, str] | None = None,
+        extra_args: list[str] | None = None,
+        argv_log: Path | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         info = make_fake_checkout(base / "tc", with_stdlib=False)
         bep_src = base / "bep_template.json"
@@ -911,10 +913,16 @@ class ProveWrapperTests(unittest.TestCase):
 
         fake_bazel = base / "fake_bazel.py"
         out_text = "\n".join(stdout_lines or [])
+        argv_dump = (
+            f"Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            if argv_log is not None
+            else ""
+        )
         fake_bazel.write_text(
             "#!/usr/bin/env python3\n"
-            "import shutil, sys\n"
+            "import json, shutil, sys\n"
             "from pathlib import Path\n"
+            f"{argv_dump}"
             "for a in sys.argv[1:]:\n"
             '    if a.startswith("--build_event_json_file="):\n'
             f'        shutil.copyfile({str(bep_src)!r}, a.split("=", 1)[1])\n'
@@ -938,13 +946,231 @@ class ProveWrapperTests(unittest.TestCase):
             **(extra_env or {}),
         }
         proc = subprocess.run(
-            [str(RATTLE_TOOLS / "prove"), str(proofs_dir / "test.log")],
+            [str(RATTLE_TOOLS / "prove"), *(extra_args or []), str(proofs_dir / "test.log")],
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
         return proc, report_file
+
+    def _write_logic_hashes(self, bin_root: Path, logic: bytes = PROOF_LOGIC) -> Path:
+        path = bin_root / "external" / "rattle+" / "bazel" / "logic.hashes"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(logic)
+        return path
+
+    def _write_proved_program_fixture(
+        self,
+        bin_root: Path,
+        *,
+        pkg: str = "",
+        target_name: str = "direct_planner.program",
+        crate: str = "direct_planner",
+        claims: int = 80,
+        stamp: str = PROOF_STAMP,
+        logic: bytes = PROOF_LOGIC,
+        axiom: bool = False,
+        sealed: bool = True,
+        body_extra: bytes = b"",
+    ) -> dict[str, Path]:
+        pkg_dir = bin_root / pkg if pkg else bin_root
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        binary = pkg_dir / target_name
+        verdict = pkg_dir / f"{target_name}.verdict"
+        theorem = pkg_dir / f"{target_name}.theorem"
+        payload = f"\x7fELF-proved-{target_name}".encode("utf-8")
+        binary.write_bytes(payload)
+        verdict.write_bytes(payload)
+        theorem.write_bytes(
+            make_library_artifact(
+                crate,
+                claims,
+                kind="theorem",
+                axiom=axiom,
+                sealed=sealed,
+                body_extra=body_extra,
+                stamp=stamp,
+                logic=logic,
+            )
+        )
+        logic_file = self._write_logic_hashes(bin_root, logic)
+        return {
+            "binary": binary,
+            "verdict": verdict,
+            "theorem": theorem,
+            "logic_hashes": logic_file,
+        }
+
+    def _write_proved_test_fixture(
+        self,
+        base: Path,
+        *,
+        pkg: str = "",
+        target_name: str = "direct_planner_test",
+        crate: str = "direct_planner",
+        passed_tests: tuple[str, ...] = (
+            "direct_planner::a::test_one",
+            "direct_planner::b::test_two",
+            "direct_planner::c::test_three",
+        ),
+        ignored_tests: tuple[str, ...] = (),
+        with_io_tests: bool = False,
+        stamp: str = PROOF_STAMP,
+        logic: bytes = PROOF_LOGIC,
+        test_log_override: str | None = None,
+        cached_locally: bool = False,
+        overall_status: str = "PASSED",
+        result_status: str = "PASSED",
+    ) -> tuple[dict[str, Path], list[dict]]:
+        bin_root = base / "bazel-out" / "k8-fastbuild" / "bin"
+        pkg_dir = bin_root / pkg if pkg else bin_root
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        target_label = f"//{pkg}:{target_name}"
+        ident = target_name.replace(".", "_")
+        prefix = f"{pkg}/" if pkg else ""
+
+        harness_name = f"{ident}_harness"
+        io_harness_name = f"{ident}_io_harness"
+        test_list_name = f"{crate}.tests.test-list"
+        linked_theorem_name = f"{crate}.tests.linked-theorem"
+
+        harness = pkg_dir / harness_name
+        harness_verdict = pkg_dir / f"{harness_name}.verdict"
+        harness_theorem = pkg_dir / f"{harness_name}.theorem"
+        harness_bytes = f"\x7fELF-harness-{harness_name}".encode("utf-8")
+        harness.write_bytes(harness_bytes)
+        harness_verdict.write_bytes(harness_bytes)
+        harness_theorem.write_bytes(
+            make_library_artifact(harness_name, 1, kind="theorem", stamp=stamp, logic=logic)
+        )
+
+        io_harness = pkg_dir / io_harness_name
+        io_verdict = pkg_dir / f"{io_harness_name}.verdict"
+        io_theorem = pkg_dir / f"{io_harness_name}.theorem"
+        if with_io_tests:
+            io_bytes = f"\x7fELF-io-harness-{io_harness_name}".encode("utf-8")
+            io_harness.write_bytes(io_bytes)
+            io_verdict.write_bytes(io_bytes)
+            io_theorem.write_bytes(
+                make_library_artifact(io_harness_name, 1, kind="theorem", stamp=stamp, logic=logic)
+            )
+        else:
+            io_harness.write_bytes(b"")
+            io_verdict.write_bytes(b"")
+            io_theorem.write_bytes(b"")
+
+        test_list = pkg_dir / test_list_name
+        list_lines = [f"{i + 1:016x} {name}" for i, name in enumerate(passed_tests)]
+        list_lines.extend(
+            f"{i + 100:016x} {name} ignored" for i, name in enumerate(ignored_tests)
+        )
+        test_list.write_text("\n".join(list_lines) + "\n", encoding="utf-8")
+
+        linked_theorem = pkg_dir / linked_theorem_name
+        linked_theorem.write_bytes(
+            make_library_artifact(crate, 144, kind="theorem", stamp=stamp, logic=logic)
+        )
+
+        script = pkg_dir / f"{target_name}.sh"
+        script.write_text(
+            "#!/bin/sh\n"
+            f"exec ../rattle+/bazel/run_tests.sh {prefix}{harness_name} "
+            f'{prefix}{io_harness_name} {prefix}{test_list_name} "$@"\n',
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        manifest = pkg_dir / f"{target_name}.sh.runfiles_manifest"
+        manifest.write_text(
+            "\n".join(
+                [
+                    f"_main/{prefix}{test_list_name} {test_list}",
+                    f"_main/{prefix}{target_name}.sh {script}",
+                    f"_main/{prefix}{harness_name} {harness}",
+                    f"_main/{prefix}{io_harness_name} {io_harness}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        logic_file = self._write_logic_hashes(bin_root, logic)
+
+        testlogs_dir = base / "bazel-out" / "k8-fastbuild" / "testlogs" / (
+            Path(pkg) / target_name if pkg else Path(target_name)
+        )
+        testlogs_dir.mkdir(parents=True, exist_ok=True)
+        test_log = testlogs_dir / "test.log"
+        if test_log_override is not None:
+            test_log.write_text(test_log_override, encoding="utf-8")
+        else:
+            log_lines = [
+                'exec ${PAGER:-/usr/bin/less} "$0" || exit 1',
+                f"Executing tests from {target_label}",
+                "-----------------------------------------------------------------------------",
+                *[f"ok      {name}" for name in passed_tests],
+                *[f"ignored {name}" for name in ignored_tests],
+                f"{len(passed_tests)} passed, 0 failed",
+            ]
+            test_log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+        events = [
+            {
+                "id": {"optionsParsed": {}},
+                "optionsParsed": {
+                    "cmdLine": [
+                        "--@rattle//bazel:rattle=@rattle//:bootstrapped",
+                        "--nocache_test_results",
+                    ]
+                },
+            },
+            {
+                "id": {"targetConfigured": {"label": target_label}},
+                "configured": {"targetKind": "_crate_test rule"},
+            },
+            {
+                "id": {"targetCompleted": {"label": target_label}},
+                "completed": {
+                    "success": True,
+                    "importantOutput": [{"uri": script.as_uri()}],
+                },
+            },
+            {
+                "id": {"testResult": {"label": target_label, "run": 1, "shard": 1, "attempt": 1}},
+                "testResult": {
+                    "status": result_status,
+                    "cachedLocally": cached_locally,
+                    "testActionOutput": [{"name": "test.log", "uri": test_log.as_uri()}],
+                },
+            },
+            {
+                "id": {"testSummary": {"label": target_label}},
+                "testSummary": {
+                    "overallStatus": overall_status,
+                    "totalRunCount": 1,
+                    "runCount": 1,
+                    "attemptCount": 1,
+                    "passed": [{"uri": test_log.as_uri()}] if overall_status == "PASSED" else [],
+                    "failed": [] if overall_status == "PASSED" else [{"uri": test_log.as_uri()}],
+                },
+            },
+        ]
+        paths = {
+            "bin_root": bin_root,
+            "script": script,
+            "manifest": manifest,
+            "harness": harness,
+            "harness_verdict": harness_verdict,
+            "harness_theorem": harness_theorem,
+            "io_harness": io_harness,
+            "io_verdict": io_verdict,
+            "io_theorem": io_theorem,
+            "test_list": test_list,
+            "linked_theorem": linked_theorem,
+            "logic_hashes": logic_file,
+            "test_log": test_log,
+        }
+        return paths, events
 
     def _write_bound_pair(
         self,
@@ -1502,6 +1728,511 @@ class ProveWrapperTests(unittest.TestCase):
                     checked_library=library,
                 )
             self.assertIn("missing non-empty .theorem", str(missing_ctx.exception))
+
+    def test_prove_mode_separation_and_program_mode_verdict_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Unsupported mode fails closed immediately with exit 2 before running Bazel.
+            bad_mode, _ = self._run_prove_with_bep(t / "bad_mode", [], extra_args=["--mode", "bogus"])
+            self.assertEqual(bad_mode.returncode, 2)
+            self.assertIn("unsupported mode", bad_mode.stderr)
+            bad_env, _ = self._run_prove_with_bep(
+                t / "bad_env", [], extra_env={"RATTLE_PROVE_MODE": "bogus"}
+            )
+            self.assertEqual(bad_env.returncode, 2)
+            self.assertIn("unsupported mode", bad_env.stderr)
+
+            # Proved program with dotted target name (`//:direct_planner.program`, crate `direct_planner`).
+            bin_root = t / "prog_ok" / "bazel-out" / "k8-fastbuild" / "bin"
+            fx = self._write_proved_program_fixture(
+                bin_root, target_name="direct_planner.program", crate="direct_planner", claims=91
+            )
+            target = "//:direct_planner.program"
+            prog_events = [
+                {
+                    "id": {"optionsParsed": {}},
+                    "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped"]},
+                },
+                {
+                    "id": {"targetConfigured": {"label": target}},
+                    "configured": {"targetKind": "_binary rule"},
+                },
+                {
+                    "id": {"targetCompleted": {"label": target}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [{"uri": fx["binary"].as_uri()}],
+                    },
+                },
+            ]
+            argv_log = t / "prog_argv.json"
+            proc, report_path = self._run_prove_with_bep(
+                t / "run_ok",
+                prog_events,
+                extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "library"},
+                extra_args=["--mode", "program"],
+                argv_log=argv_log,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            bazel_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertIn("build", bazel_argv)
+            self.assertNotIn("test", bazel_argv)
+            want_bin_sha = verify_mod.sha256_file(fx["binary"])
+            want_thm_sha = verify_mod.sha256_file(fx["theorem"])
+            want_logic_sha = verify_mod.sha256_file(fx["logic_hashes"])
+            self.assertIn("proof_kind=proved_verdict_binary", proc.stdout)
+            self.assertIn(f"binary_sha256={want_bin_sha}", proc.stdout)
+            self.assertIn("claims=91 axioms=0", proc.stdout)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["mode"], "program")
+            self.assertEqual(report["bazel_command"], "build")
+            self.assertEqual(report["proof_kind"], "proved_verdict_binary")
+            self.assertTrue(report["produces_executable"])
+            self.assertFalse(report["certifies_unproved_mixed_host_binary"])
+            self.assertFalse(report["is_default_gaudium_rt_target"])
+            self.assertEqual(report["crate_name"], "direct_planner")
+            self.assertEqual(report["binary_sha256"], want_bin_sha)
+            self.assertEqual(report["verdict_sha256"], want_bin_sha)
+            self.assertEqual(report["theorem_sha256"], want_thm_sha)
+            self.assertEqual(report["logic_hashes_sha256"], want_logic_sha)
+            self.assertEqual(report["theorem"]["proved_claims"], 91)
+            self.assertEqual(report["theorem"]["axioms_count"], 0)
+            self.assertNotIn("typing_sha256", report)
+
+            # Empty whitespace `.verdict.axioms` is accepted; non-empty `.verdict.axioms` fails closed.
+            axioms_file = fx["binary"].with_name(f"{fx['binary'].name}.verdict.axioms")
+            axioms_file.write_text(" \n", encoding="utf-8")
+            p_empty_ax, _ = self._run_prove_with_bep(
+                t / "run_empty_ax",
+                prog_events,
+                extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertEqual(p_empty_ax.returncode, 0, p_empty_ax.stderr)
+            axioms_file.write_text("Prim.Axiom.lem\n", encoding="utf-8")
+            p_nonempty_ax, r_nonempty_ax = self._run_prove_with_bep(
+                t / "run_nonempty_ax",
+                prog_events,
+                extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertNotEqual(p_nonempty_ax.returncode, 0)
+            self.assertIn("lists axioms", p_nonempty_ax.stderr)
+            self.assertEqual(json.loads(r_nonempty_ax.read_text())["status"], "failed")
+            axioms_file.unlink()
+
+            # Subpackage program resolves `bin_root` and `logic.hashes` cleanly.
+            sub_bin = t / "sub_prog" / "bazel-out" / "k8-fastbuild" / "bin"
+            sub_fx = self._write_proved_program_fixture(
+                sub_bin, pkg="sub/pkg", target_name="app", crate="app", claims=4
+            )
+            sub_target = "//sub/pkg:app"
+            sub_events = [
+                {
+                    "id": {"optionsParsed": {}},
+                    "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped"]},
+                },
+                {
+                    "id": {"targetConfigured": {"label": sub_target}},
+                    "configured": {"targetKind": "_binary rule"},
+                },
+                {
+                    "id": {"targetCompleted": {"label": sub_target}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [{"uri": sub_fx["binary"].as_uri()}],
+                    },
+                },
+            ]
+            p_sub, _ = self._run_prove_with_bep(
+                t / "run_sub",
+                sub_events,
+                extra_env={"RATTLE_PROVE_TARGET": sub_target, "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertEqual(p_sub.returncode, 0, p_sub.stderr)
+
+            # Mode mismatches fail closed: library mode refuses _binary rule; program mode refuses
+            # _library, _crate_test, _hosted_binary, and _conditional_binary rules.
+            p_lib_on_prog, _ = self._run_prove_with_bep(
+                t / "lib_on_prog",
+                prog_events,
+                extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "library"},
+            )
+            self.assertNotEqual(p_lib_on_prog.returncode, 0)
+            self.assertIn("incompatible with mode='library'", p_lib_on_prog.stderr)
+
+            for bad_kind in ("_library rule", "_crate_test rule", "_hosted_binary rule", "_conditional_binary rule"):
+                bad_events = [
+                    prog_events[0],
+                    {"id": {"targetConfigured": {"label": target}}, "configured": {"targetKind": bad_kind}},
+                    prog_events[2],
+                ]
+                p_bad_kind, _ = self._run_prove_with_bep(
+                    t / f"prog_on_{bad_kind.split()[0]}",
+                    bad_events,
+                    extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "program"},
+                )
+                self.assertNotEqual(p_bad_kind.returncode, 0, bad_kind)
+                self.assertIn("incompatible with mode='program'", p_bad_kind.stderr, bad_kind)
+
+    def test_program_mode_negative_fixtures_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            target = "//:direct_planner.program"
+
+            def run_case(name: str, mutate, expect_err: str, *, extra_env: dict[str, str] | None = None) -> None:
+                case_dir = t / name
+                bin_root = case_dir / "bazel-out" / "k8-fastbuild" / "bin"
+                fx = self._write_proved_program_fixture(
+                    bin_root, target_name="direct_planner.program", crate="direct_planner", claims=12
+                )
+                events = [
+                    {
+                        "id": {"optionsParsed": {}},
+                        "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped"]},
+                    },
+                    {
+                        "id": {"targetConfigured": {"label": target}},
+                        "configured": {"targetKind": "_binary rule"},
+                    },
+                    {
+                        "id": {"targetCompleted": {"label": target}},
+                        "completed": {
+                            "success": True,
+                            "importantOutput": [{"uri": fx["binary"].as_uri()}],
+                        },
+                    },
+                ]
+                mutate(fx, events)
+                proc, report_path = self._run_prove_with_bep(
+                    case_dir / "run",
+                    events,
+                    extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "program", **(extra_env or {})},
+                )
+                self.assertNotEqual(proc.returncode, 0, f"{name} unexpectedly passed")
+                self.assertIn(expect_err, proc.stderr, f"{name}: {proc.stderr}")
+                rep = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertEqual(rep["status"], "failed", name)
+                self.assertFalse(rep["certifies_unproved_mixed_host_binary"], name)
+
+            # 1. Skipped-proof binary (`.unproved` sibling, no `.verdict`).
+            def skipped_unproved(fx, _ev):
+                fx["verdict"].unlink()
+                shutil.copyfile(fx["binary"], fx["binary"].with_name(f"{fx['binary'].name}.unproved"))
+
+            run_case("skipped_unproved", skipped_unproved, "contradicts the matching sibling")
+
+            # 2. Missing `.verdict`.
+            run_case("missing_verdict", lambda fx, _ev: fx["verdict"].unlink(), ".verdict is missing")
+
+            # 3. Altered `.verdict` bytes.
+            run_case(
+                "verdict_mismatch",
+                lambda fx, _ev: fx["verdict"].write_bytes(fx["binary"].read_bytes() + b"\0"),
+                "digest does not match",
+            )
+
+            # 4. Contradictory `.unproved` beside `.verdict`, and contradictory `.unjoined` beside `.verdict`.
+            run_case(
+                "unproved_beside_verdict",
+                lambda fx, _ev: shutil.copyfile(fx["binary"], fx["binary"].with_name(f"{fx['binary'].name}.unproved")),
+                "contradicts",
+            )
+            run_case(
+                "unjoined_beside_verdict",
+                lambda fx, _ev: fx["binary"].with_name(f"{fx['binary'].name}.unjoined").write_bytes(b"host"),
+                "contradicts",
+            )
+
+            # 5. Missing `.theorem`, `.typing` standing in for `.theorem`, wrong crate, wrong stamp.
+            run_case("missing_theorem", lambda fx, _ev: fx["theorem"].unlink(), "missing non-empty .theorem")
+            run_case(
+                "typing_as_theorem",
+                lambda fx, _ev: fx["theorem"].write_bytes(
+                    make_library_artifact("direct_planner", 12, kind="typing")
+                ),
+                "is a typing artifact",
+            )
+            run_case(
+                "wrong_crate",
+                lambda fx, _ev: fx["theorem"].write_bytes(
+                    make_library_artifact("other_crate", 12, kind="theorem")
+                ),
+                "lacks a complete crate link theorem",
+            )
+            run_case(
+                "wrong_stamp",
+                lambda fx, _ev: fx["theorem"].write_bytes(
+                    make_library_artifact("direct_planner", 12, kind="theorem", stamp="0123456789abcdef")
+                ),
+                "is not the accepted compiler's",
+            )
+
+            # 6. Axioms in theorem or in logic.hashes, missing logic.hashes, mismatched logic list.
+            run_case(
+                "item_axiom",
+                lambda fx, _ev: fx["theorem"].write_bytes(
+                    make_library_artifact("direct_planner", 12, kind="theorem", axiom=True)
+                ),
+                "unexpectedly contains axioms",
+            )
+            run_case(
+                "listed_axiom",
+                lambda fx, _ev: fx["theorem"].write_bytes(
+                    make_library_artifact(
+                        "direct_planner", 12, kind="theorem", body_extra=b"\n--@ axioms [Prim.Axiom.lem]\n"
+                    )
+                ),
+                "unexpectedly contains axioms",
+            )
+            run_case(
+                "missing_logic_hashes",
+                lambda fx, _ev: fx["logic_hashes"].unlink(),
+                "missing or empty checked logic list",
+            )
+            run_case(
+                "logic_mismatch",
+                lambda fx, _ev: fx["logic_hashes"].write_bytes(PROOF_LOGIC.replace(b"11bb", b"11bc")),
+                "is not the one of the @rattle//bazel:logic.hashes",
+            )
+            run_case(
+                "logic_hashes_axiom",
+                lambda fx, _ev: fx["logic_hashes"].write_bytes(PROOF_LOGIC + b"axiom: Prim.Axiom.lem\n"),
+                "unexpectedly accepts axioms",
+            )
+
+            # 7. Damaged payload checksum inside `.theorem`.
+            def damage_payload(fx, _ev):
+                raw = bytearray(fx["theorem"].read_bytes())
+                raw[raw.index(b"opaque encoded layers")] ^= 0x01
+                fx["theorem"].write_bytes(bytes(raw))
+
+            run_case("damaged_theorem", damage_payload, "head checksum mismatch")
+
+            # 8. Compiler substitution and `--output_groups=code`.
+            run_case(
+                "compiler_sub",
+                lambda _fx, ev: ev[0]["optionsParsed"]["cmdLine"].append("--@rattle//bazel:rattle=//evil:fake"),
+                "compiler label substituted",
+            )
+            run_case(
+                "output_groups_code",
+                lambda _fx, ev: ev[0]["optionsParsed"]["cmdLine"].append("--output_groups=code"),
+                "output_groups=code",
+            )
+
+    def test_test_mode_proved_harness_and_real_counts_with_negative_fixtures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1. Valid proved rattle_test (empty io_harness, 3 passed, 1 ignored).
+            target = "//:direct_planner_test"
+            paths, events = self._write_proved_test_fixture(
+                t / "ok",
+                target_name="direct_planner_test",
+                crate="direct_planner",
+                passed_tests=(
+                    "direct_planner::order::t1",
+                    "direct_planner::prompt::t2",
+                    "direct_planner::priority::t3",
+                ),
+                ignored_tests=("direct_planner::slow::t_ignored",),
+            )
+            argv_log = t / "test_argv.json"
+            proc, report_path = self._run_prove_with_bep(
+                t / "run_ok",
+                events,
+                extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "test"},
+                argv_log=argv_log,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            bazel_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertIn("test", bazel_argv)
+            self.assertIn("--nocache_test_results", bazel_argv)
+            self.assertIn("--test_output=errors", bazel_argv)
+            want_harness_sha = verify_mod.sha256_file(paths["harness"])
+            self.assertIn("proof_kind=proved_test_verdict", proc.stdout)
+            self.assertIn("passed=3 failed=0 ignored=1", proc.stdout)
+            self.assertIn(f"harness_sha256={want_harness_sha}", proc.stdout)
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "passed")
+            self.assertEqual(rep["mode"], "test")
+            self.assertEqual(rep["bazel_command"], "test")
+            self.assertEqual(rep["proof_kind"], "proved_test_verdict")
+            self.assertFalse(rep["produces_executable"])
+            self.assertFalse(rep["certifies_unproved_mixed_host_binary"])
+            self.assertEqual(rep["crate_name"], "direct_planner")
+            self.assertEqual(rep["harness"]["binary_sha256"], want_harness_sha)
+            self.assertEqual(rep["harness"]["verdict_sha256"], want_harness_sha)
+            self.assertEqual(
+                rep["harness"]["theorem_sha256"], verify_mod.sha256_file(paths["harness_theorem"])
+            )
+            self.assertEqual(rep["io_harness"]["status"], "empty_no_io_tests")
+            self.assertEqual(
+                rep["tested_crate_theorem_sha256"], verify_mod.sha256_file(paths["linked_theorem"])
+            )
+            self.assertEqual(rep["tested_crate_theorem"]["proved_claims"], 144)
+            self.assertEqual(rep["tests"]["passed_count"], 3)
+            self.assertEqual(rep["tests"]["failed_count"], 0)
+            self.assertEqual(rep["tests"]["ignored_count"], 1)
+            self.assertEqual(rep["tests"]["test_log_sha256"], verify_mod.sha256_file(paths["test_log"]))
+            self.assertEqual(rep["tests"]["test_list_sha256"], verify_mod.sha256_file(paths["test_list"]))
+            self.assertFalse(rep["tests"]["cached_locally"])
+
+            # 2. Valid proved rattle_test in a subpackage with dotted target name and non-empty io_harness.
+            sub_target = "//sub/pkg:planner.test"
+            sub_paths, sub_events = self._write_proved_test_fixture(
+                t / "ok_io",
+                pkg="sub/pkg",
+                target_name="planner.test",
+                crate="planner",
+                passed_tests=("planner::t1", "planner::t2"),
+                with_io_tests=True,
+            )
+            p_io, r_io = self._run_prove_with_bep(
+                t / "run_io",
+                sub_events,
+                extra_env={"RATTLE_PROVE_TARGET": sub_target},
+                extra_args=["--mode=test"],
+            )
+            self.assertEqual(p_io.returncode, 0, p_io.stderr)
+            io_rep = json.loads(r_io.read_text(encoding="utf-8"))
+            self.assertEqual(io_rep["io_harness"]["status"], "proved_verdict_binary")
+            self.assertEqual(
+                io_rep["io_harness"]["binary_sha256"], verify_mod.sha256_file(sub_paths["io_harness"])
+            )
+            self.assertEqual(io_rep["tests"]["passed_count"], 2)
+
+            # 3. Negative fixtures for test mode: every single one MUST fail closed!
+            def run_neg(name: str, mutate, expect_err: str, *, bazel_rc: int = 0, **fx_kwargs) -> None:
+                case_dir = t / f"neg_{name}"
+                p, ev = self._write_proved_test_fixture(
+                    case_dir / "ws", target_name="direct_planner_test", crate="direct_planner", **fx_kwargs
+                )
+                mutate(p, ev)
+                res, rep_p = self._run_prove_with_bep(
+                    case_dir / "run",
+                    ev,
+                    bazel_rc=bazel_rc,
+                    extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "test"},
+                )
+                self.assertNotEqual(res.returncode, 0, f"{name} unexpectedly passed")
+                self.assertIn(expect_err, res.stderr, f"{name}: {res.stderr}")
+                self.assertEqual(json.loads(rep_p.read_text(encoding="utf-8"))["status"], "failed", name)
+
+            # Unproved test harness (`rattle_test(..., proved = False)`).
+            def unproved_harness(p, _ev):
+                p["harness_verdict"].unlink()
+                p["harness_theorem"].unlink()
+                shutil.copyfile(p["harness"], p["harness"].with_name(f"{p['harness'].name}.unproved"))
+
+            run_neg("unproved_harness", unproved_harness, "contradicts the matching sibling")
+
+            # Cached test result (`cachedLocally: true`).
+            run_neg(
+                "cached_test",
+                lambda _p, _ev: None,
+                "served from local cache",
+                cached_locally=True,
+            )
+
+            # Missing testSummary (e.g. build-only BEP).
+            run_neg(
+                "no_test_summary",
+                lambda _p, ev: ev.pop(),
+                "BEP recorded no testSummary",
+            )
+
+            # Failing Bazel test exit 3.
+            run_neg(
+                "bazel_test_failed",
+                lambda _p, _ev: None,
+                "bazel exited with status 3",
+                bazel_rc=3,
+                overall_status="FAILED",
+                result_status="FAILED",
+            )
+
+            # Zero passed tests (all ignored).
+            run_neg(
+                "zero_passed_all_ignored",
+                lambda _p, _ev: None,
+                "reported 0 passed tests",
+                passed_tests=(),
+                ignored_tests=("direct_planner::a::only_ignored",),
+            )
+
+            # Forged summary count disagreeing with `ok` lines.
+            run_neg(
+                "forged_summary",
+                lambda _p, _ev: None,
+                "summary reports 9 passed, but observed 1 'ok' lines",
+                test_log_override="ok      direct_planner::a::test_one\n9 passed, 0 failed\n",
+            )
+
+            # Truncated test.log missing a test listed in `.tests.test-list`.
+            run_neg(
+                "missing_test_from_log",
+                lambda _p, _ev: None,
+                "do not match test-list non-ignored tests",
+                test_log_override="ok      direct_planner::a::test_one\n1 passed, 0 failed\n",
+            )
+
+            # Non-rattle_test shell script spoofing output.
+            run_neg(
+                "spoofed_sh_test",
+                lambda p, _ev: p["script"].write_text("#!/bin/sh\necho '3 passed, 0 failed'\n", encoding="utf-8"),
+                "unexpected rattle_test runner command",
+            )
+
+            # Empty io_harness paired with non-empty io_harness.theorem.
+            run_neg(
+                "inconsistent_io_harness",
+                lambda p, _ev: p["io_theorem"].write_bytes(b"stray"),
+                "must have an empty sibling",
+            )
+
+            # Tampered harness `.theorem` stamp and logic list.
+            run_neg(
+                "harness_wrong_stamp",
+                lambda p, _ev: p["harness_theorem"].write_bytes(
+                    make_library_artifact("direct_planner_test_harness", 1, kind="theorem", stamp="0123456789abcdef")
+                ),
+                "is not the accepted compiler's",
+            )
+            run_neg(
+                "linked_theorem_axiom",
+                lambda p, _ev: p["linked_theorem"].write_bytes(
+                    make_library_artifact("direct_planner", 144, kind="theorem", axiom=True)
+                ),
+                "unexpectedly contains axioms",
+            )
+            run_neg(
+                "linked_theorem_missing",
+                lambda p, _ev: p["linked_theorem"].unlink(),
+                "missing non-empty .theorem",
+            )
+            run_neg(
+                "manifest_mismatch",
+                lambda p, _ev: p["manifest"].write_text(
+                    "_main/direct_planner_test_harness /tmp/other\n", encoding="utf-8"
+                ),
+                "runfiles manifest harness path does not match",
+            )
+
+            # Library mode also enforces logic.hashes match when logic.hashes is present.
+            lib_dir = t / "lib_logic_mismatch"
+            lib_bin = lib_dir / "bazel-out" / "k8-fastbuild" / "bin"
+            lib_bin.mkdir(parents=True)
+            typing_f, _ = self._write_bound_pair(lib_bin, "gaudium_rt", 5)
+            self._write_logic_hashes(lib_bin, PROOF_LOGIC.replace(b"11bb", b"11bc"))
+            lib_events = [
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [{"uri": typing_f.as_uri()}]},
+                }
+            ]
+            p_lib_logic, _ = self._run_prove_with_bep(lib_dir / "run", lib_events)
+            self.assertNotEqual(p_lib_logic.returncode, 0)
+            self.assertIn("does not match @rattle//bazel:logic.hashes", p_lib_logic.stderr)
 
 
 class DisassemblyNegativeAndElfTests(unittest.TestCase):

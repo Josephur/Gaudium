@@ -1,0 +1,1171 @@
+"""Shared OpenRattle BEP, verdict sibling, standalone theorem, and prove-mode checkers.
+
+Reused by both `tools/rattle/prove` and `tools/rattle/verify` so that library theorems,
+proved standalone verdict binaries, and proved test runs are checked by the same fail-closed
+rules and kept strictly separate in reports.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shlex
+import sys
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from theorem import logic_axioms, parse_checked_library_proof, parse_theorem
+
+EXPECTED_COMPILER_LABEL = "@rattle//:bootstrapped"
+PROVE_MODES = ("library", "program", "test")
+SCHEMA_VERSION = 3
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Closed allowlist of (link_mode, proof_status) claims. Each names the ELF layouts it allows, the
+# sibling file that must be byte-identical to the executable, and the siblings that contradict it.
+PROVENANCE_RULES: dict[tuple[str, str], dict[str, Any]] = {
+    ("rattle link --unproved --image", "unproved_mixed_host_link"): {
+        "allowed_layouts": {"joined_rattle_image"},
+        "allowed_asm_selections": {"reference_body_only"},
+        "joined_image": True,
+        "identical_sibling": None,
+        "forbidden_siblings": (".verdict", ".verdict.axioms", ".unproved"),
+    },
+    ("rattle build --unproved", "skipped_proof_binary"): {
+        "allowed_layouts": {"no_rattle_sections", "rattle_sections_without_imports"},
+        "allowed_asm_selections": {"reference_body_only"},
+        "joined_image": False,
+        "identical_sibling": ".unproved",
+        "forbidden_siblings": (".verdict", ".verdict.axioms", ".unjoined"),
+    },
+    ("rattle verdict", "proved_verdict_binary"): {
+        "allowed_layouts": {"no_rattle_sections", "rattle_sections_without_imports"},
+        "allowed_asm_selections": {"verified_x86_64_v3_asm", "reference_body_only"},
+        "joined_image": False,
+        "identical_sibling": ".verdict",
+        "forbidden_siblings": (".unproved", ".unjoined"),
+    },
+}
+PROVENANCE_RULES[("rattle build --unproved (proved = False)", "skipped_proof_binary")] = (
+    PROVENANCE_RULES[("rattle build --unproved", "skipped_proof_binary")]
+)
+
+_TEST_OK_RE = re.compile(r"^ok      (\S+)$")
+_TEST_FAILED_RE = re.compile(r"^FAILED  (\S+): ")
+_TEST_IGNORED_RE = re.compile(r"^ignored (\S+)$")
+_TEST_SUMMARY_RE = re.compile(r"^(\d+) passed, (\d+) failed$")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_workspace_inputs(root: Path, *, include_c: bool = False) -> str:
+    h = hashlib.sha256()
+    exts = {".rt", ".rs", ".antt"} | ({".c", ".h"} if include_c else set())
+    names = {"BUILD.bazel", "MODULE.bazel", "BUILD"}
+    files = sorted(
+        p.relative_to(root)
+        for p in root.rglob("*")
+        if p.is_file() and (p.suffix in exts or p.name in names)
+    )
+    for rel in files:
+        digest = sha256_file(root / rel)
+        h.update(f"{digest}  {rel.as_posix()}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def normalize_label(label: str) -> str:
+    lbl = label.strip()
+    if lbl.startswith("@@//"):
+        lbl = lbl[2:]
+    elif lbl.startswith("@//"):
+        lbl = lbl[1:]
+    if ":" not in lbl and lbl.startswith("//"):
+        pkg = lbl[2:]
+        if pkg:
+            lbl = f"//{pkg}:{pkg.rsplit('/', 1)[-1]}"
+    return lbl
+
+
+def target_pkg_and_name(label: str) -> tuple[str, str]:
+    norm = normalize_label(label)
+    if not norm.startswith("//") or ":" not in norm:
+        raise ValueError(f"unsupported target label format: {label!r}")
+    pkg, name = norm[2:].split(":", 1)
+    if not name:
+        raise ValueError(f"unsupported target label format: {label!r}")
+    return pkg, name
+
+
+def crate_name_for_target(target_name: str) -> str:
+    """Match OpenRattle `proofs.bzl:crate_name`: helper targets add a dot suffix."""
+    return target_name.partition(".")[0]
+
+
+def identifier_for_target(target_name: str) -> str:
+    """Match OpenRattle `rules.bzl:_identifier`: dots become underscores."""
+    return target_name.replace(".", "_")
+
+
+def uri_to_path(uri: str) -> Path | None:
+    if not uri:
+        return None
+    if uri.startswith("file://"):
+        return Path(unquote(urlparse(uri).path))
+    if uri.startswith("/"):
+        return Path(uri)
+    return None
+
+
+def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
+    """Parse Bazel --build_event_json_file for target outputs, flags, actions, and test events."""
+    events: list[dict[str, Any]] = []
+    for raw in bep_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        events.append(json.loads(raw))
+
+    named_sets: dict[str, dict[str, Any]] = {}
+    target_configured: dict[str, Any] | None = None
+    target_completed: dict[str, Any] | None = None
+    compiler_flags: list[str] = []
+    output_group_flags: list[str] = []
+    cmd_line_flags: list[str] = []
+    failed_actions: list[dict[str, Any]] = []
+    executed_actions: list[dict[str, Any]] = []
+    test_results: list[dict[str, Any]] = []
+    test_summary: dict[str, Any] | None = None
+    want_norm = normalize_label(want_label)
+
+    for ev in events:
+        ev_id = ev.get("id", {})
+        if "namedSet" in ev_id and "namedSetOfFiles" in ev:
+            named_sets[ev_id["namedSet"]["id"]] = ev["namedSetOfFiles"]
+        if "optionsParsed" in ev:
+            opts = ev["optionsParsed"].get("cmdLine", []) + ev["optionsParsed"].get(
+                "explicitCmdLine", []
+            )
+            cmd_line_flags.extend(opts)
+            for opt in opts:
+                if opt.startswith("--@rattle//bazel:rattle="):
+                    compiler_flags.append(opt.split("=", 1)[1])
+                if opt.startswith("--output_groups="):
+                    output_group_flags.append(opt.split("=", 1)[1])
+        if "targetConfigured" in ev_id and "configured" in ev:
+            lbl = normalize_label(ev_id["targetConfigured"].get("label", ""))
+            if lbl == want_norm:
+                target_configured = ev["configured"]
+        if "targetCompleted" in ev_id and "completed" in ev:
+            lbl = normalize_label(ev_id["targetCompleted"].get("label", ""))
+            if lbl == want_norm:
+                target_completed = ev["completed"]
+        if "action" in ev:
+            act = ev["action"]
+            act_info = {
+                "type": act.get("type", ""),
+                "label": normalize_label(act.get("label", "")),
+                "success": bool(act.get("success", False)),
+                "exit_code": act.get("exitCode", 0),
+                "stderr_uri": act.get("stderr", {}).get("uri", ""),
+                "stdout_uri": act.get("stdout", {}).get("uri", ""),
+            }
+            executed_actions.append(act_info)
+            if not act_info["success"]:
+                failed_actions.append(act_info)
+        if "testResult" in ev_id and "testResult" in ev:
+            lbl = normalize_label(ev_id["testResult"].get("label", ""))
+            if lbl == want_norm:
+                tr = ev["testResult"]
+                outputs: dict[str, Path] = {}
+                for item in tr.get("testActionOutput", []):
+                    name = item.get("name", "")
+                    path = uri_to_path(item.get("uri", ""))
+                    if name and path is not None:
+                        outputs[name] = path
+                test_results.append(
+                    {
+                        "run": ev_id["testResult"].get("run"),
+                        "shard": ev_id["testResult"].get("shard"),
+                        "attempt": ev_id["testResult"].get("attempt"),
+                        "status": tr.get("status", ""),
+                        "cached_locally": bool(tr.get("cachedLocally", False)),
+                        "outputs": outputs,
+                    }
+                )
+        if "testSummary" in ev_id and "testSummary" in ev:
+            lbl = normalize_label(ev_id["testSummary"].get("label", ""))
+            if lbl == want_norm:
+                ts = ev["testSummary"]
+                passed_paths = [
+                    p for item in ts.get("passed", []) if (p := uri_to_path(item.get("uri", ""))) is not None
+                ]
+                failed_paths = [
+                    p for item in ts.get("failed", []) if (p := uri_to_path(item.get("uri", ""))) is not None
+                ]
+                test_summary = {
+                    "overall_status": ts.get("overallStatus", ""),
+                    "total_run_count": ts.get("totalRunCount", 0),
+                    "run_count": ts.get("runCount", 0),
+                    "attempt_count": ts.get("attemptCount", 0),
+                    "passed": passed_paths,
+                    "failed": failed_paths,
+                }
+
+    def collect_fileset(set_id: str, seen: set[str]) -> list[Path]:
+        if set_id in seen or set_id not in named_sets:
+            return []
+        seen.add(set_id)
+        node = named_sets[set_id]
+        out: list[Path] = []
+        for f in node.get("files", []):
+            p = uri_to_path(f.get("uri", ""))
+            if p is not None:
+                out.append(p)
+        for child in node.get("fileSets", []):
+            cid = child.get("id")
+            if cid:
+                out.extend(collect_fileset(cid, seen))
+        return out
+
+    target_files: list[Path] = []
+    if target_completed is not None:
+        for f in target_completed.get("importantOutput", []):
+            p = uri_to_path(f.get("uri", ""))
+            if p is not None:
+                target_files.append(p)
+        seen: set[str] = set()
+        for og in target_completed.get("outputGroup", []):
+            for fs in og.get("fileSets", []):
+                fid = fs.get("id")
+                if fid:
+                    target_files.extend(collect_fileset(fid, seen))
+
+    return {
+        "target_configured": target_configured is not None,
+        "target_kind": target_configured.get("targetKind") if target_configured else None,
+        "target_completed": target_completed is not None,
+        "target_success": bool(target_completed and target_completed.get("success", False)),
+        "target_files": list(dict.fromkeys(target_files)),
+        "compiler_flags": compiler_flags,
+        "output_group_flags": output_group_flags,
+        "cmd_line_flags": cmd_line_flags,
+        "executed_actions": executed_actions,
+        "failed_actions": failed_actions,
+        "test_results": test_results,
+        "test_summary": test_summary,
+    }
+
+
+def select_exact_target_file(files: list[Path], target: str, filename: str) -> Path:
+    pkg, _ = target_pkg_and_name(target)
+    matches: list[Path] = []
+    for p in files:
+        if p.name != filename:
+            continue
+        posix = p.as_posix()
+        if "/external/" in posix:
+            continue
+        if pkg:
+            if not posix.endswith(f"/{pkg}/{filename}"):
+                continue
+        else:
+            if not posix.endswith(f"/bin/{filename}"):
+                continue
+        matches.append(p)
+    if len(matches) == 0:
+        raise RuntimeError(f"target {target} produced no non-external {filename} in BEP")
+    if len(matches) > 1:
+        raise RuntimeError(f"ambiguous {filename} outputs for target {target}: {len(matches)}")
+    return matches[0]
+
+
+def resolve_bazel_bin_root(artifact_path: Path, target: str) -> Path:
+    """Derive the Bazel `.../bin` output root from an exact target artifact path."""
+    pkg, _ = target_pkg_and_name(target)
+    root = artifact_path.parent
+    if pkg:
+        parts = [part for part in pkg.split("/") if part]
+        for expected in reversed(parts):
+            if root.name != expected:
+                raise RuntimeError(
+                    f"artifact {artifact_path} does not lie under package {pkg!r}"
+                )
+            root = root.parent
+    if root.name != "bin":
+        raise RuntimeError(f"artifact {artifact_path} does not lie under a Bazel bin directory")
+    return root
+
+
+def read_checked_logic_hashes(bin_root: Path) -> dict[str, Any]:
+    """Read Bazel's generated `@rattle//bazel:logic.hashes` and refuse axioms or missing files."""
+    path = bin_root / "external" / "rattle+" / "bazel" / "logic.hashes"
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError(
+            f"missing or empty checked logic list {path.relative_to(bin_root).as_posix()} "
+            "under Bazel bin root; cannot verify theorem logic list"
+        )
+    data = path.read_bytes()
+    axioms = logic_axioms(data, path.name)
+    if axioms:
+        raise RuntimeError(f"logic list {path.name} unexpectedly accepts axioms: {axioms}")
+    return {
+        "path": path,
+        "source": "@rattle//bazel:logic.hashes",
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def verify_bep_compiler_and_groups(
+    bep_info: dict[str, Any], target: str, expected_compiler_label: str = EXPECTED_COMPILER_LABEL
+) -> None:
+    if bep_info["compiler_flags"]:
+        final_flag = bep_info["compiler_flags"][-1]
+        if final_flag != expected_compiler_label:
+            raise RuntimeError(
+                f"compiler substitution detected for {target}: "
+                f"expected {expected_compiler_label}, got {final_flag}"
+            )
+    if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
+        raise RuntimeError(f"refused --output_groups=code for {target} (skips proofs)")
+
+
+def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_status: str) -> list[str]:
+    """Hold a proof claim about an executable to the files that the build leaves beside it.
+
+    A Bazel `rattle_binary` publishes a copy of `<name>.verdict` when it was proved and of
+    `<name>.unproved` when its proof was skipped, and `rattle verdict` writes
+    `<name>.verdict.axioms` only when the verdict rests on axioms. A claim needs its own
+    file, byte for byte, and fails closed on any file that belongs to another claim.
+    Returns the evidence that was checked.
+    """
+    rule = PROVENANCE_RULES[(link_mode, proof_status)]
+
+    def sibling(suffix: str) -> Path:
+        return binary.with_name(binary.name + suffix)
+
+    for suffix in rule["forbidden_siblings"]:
+        if sibling(suffix).exists():
+            same = sibling(suffix).is_file() and sha256_file(sibling(suffix)) == binary_sha
+            raise RuntimeError(
+                f"{binary.name} is claimed as {proof_status}, which contradicts the "
+                f"{'matching' if same else 'existing'} sibling {sibling(suffix).name}"
+            )
+
+    evidence: list[str] = []
+    suffix = rule["identical_sibling"]
+    if suffix is not None:
+        if not sibling(suffix).is_file():
+            raise RuntimeError(
+                f"{binary.name} is claimed as {proof_status}, but its evidence "
+                f"{sibling(suffix).name} is missing"
+            )
+        if sha256_file(sibling(suffix)) != binary_sha:
+            raise RuntimeError(
+                f"sibling {sibling(suffix).name} digest does not match {binary.name}"
+            )
+        evidence.append(f"{sibling(suffix).name} is byte-identical to {binary.name}")
+    if proof_status == "proved_verdict_binary":
+        axioms = sibling(".verdict.axioms")
+        if axioms.exists() and (not axioms.is_file() or axioms.read_text(errors="replace").strip()):
+            raise RuntimeError(
+                f"{binary.name} is claimed as {proof_status}, but {axioms.name} lists axioms"
+            )
+        evidence.append(f"{axioms.name} lists no axioms")
+    evidence.extend(
+        f"no {sibling(suffix).name}" for suffix in rule["forbidden_siblings"]
+    )
+    return evidence
+
+
+def compact_theorem_summary(theorem: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in theorem.items()
+        if key not in ("artifact_kind", "records", "payload_hole_lists")
+    }
+
+
+def check_standalone_theorem(
+    theorem_file: Path,
+    crate_name: str,
+    target: str,
+    *,
+    expected_stamp: str,
+    checked_library: dict[str, Any] | None = None,
+    expected_logic_sha256: str | None = None,
+    logic_source: str | None = None,
+) -> dict[str, Any]:
+    """The theorem beside a proved executable or test crate: complete, axiom-free, in checked logic.
+
+    It must carry the accepted compiler's stamp and match the logic list of either a checked
+    library (`checked_library`) or Bazel's generated logic hashes (`expected_logic_sha256`):
+    no checksum covers the logic list of a file, so a standalone theorem alone cannot establish
+    which logic it holds in.
+    """
+    if checked_library is not None:
+        want_logic = checked_library["logic_sha256"]
+        source_desc = f"checked library {checked_library['target']}"
+    elif expected_logic_sha256 is not None:
+        want_logic = expected_logic_sha256
+        source_desc = logic_source or "checked logic list"
+    else:
+        raise ValueError(
+            f"{target}: standalone theorem check requires checked_library or expected_logic_sha256"
+        )
+
+    if not theorem_file.is_file() or theorem_file.stat().st_size == 0:
+        raise RuntimeError(f"{target} missing non-empty .theorem artifact beside executable")
+    try:
+        theorem = parse_theorem(theorem_file, crate_name, expected_stamp=expected_stamp)
+    except ValueError as exc:
+        raise RuntimeError(f"{target}: {exc}") from None
+    if not theorem["sealed_link_theorem"] or theorem["hole_lists"]:
+        raise RuntimeError(f"{target} lacks a complete crate link theorem")
+    if theorem["axioms_count"] > 0:
+        raise RuntimeError(
+            f"{target} unexpectedly contains axioms: "
+            f"{theorem['item_axioms'] + theorem['listed_axioms'] + theorem['logic_axioms']}"
+        )
+    if theorem["logic_sha256"] != want_logic:
+        raise RuntimeError(
+            f"{target}: logic list of {theorem_file.name} (sha256 {theorem['logic_sha256']}) is not "
+            f"the one of the {source_desc} (sha256 {want_logic}); the theorem was made in another "
+            "logic or its header was modified"
+        )
+    return theorem
+
+
+def check_proved_program_artifacts(
+    binary: Path,
+    target: str,
+    *,
+    expected_stamp: str,
+    expected_logic_sha256: str,
+    logic_source: str,
+    crate_name: str | None = None,
+) -> dict[str, Any]:
+    """Validate a proved standalone executable's `.verdict`, siblings, and `.theorem`."""
+    if not binary.is_file() or binary.stat().st_size == 0:
+        raise RuntimeError(f"{target}: published executable {binary.name} is missing or empty")
+    binary_sha = sha256_file(binary)
+    try:
+        proof_evidence = check_proof_siblings(
+            binary, binary_sha, "rattle verdict", "proved_verdict_binary"
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"{target}: {exc}") from None
+    theorem_file = binary.with_name(f"{binary.name}.theorem")
+    resolved_crate = crate_name if crate_name is not None else crate_name_for_target(binary.name)
+    theorem = check_standalone_theorem(
+        theorem_file,
+        resolved_crate,
+        target,
+        expected_stamp=expected_stamp,
+        expected_logic_sha256=expected_logic_sha256,
+        logic_source=logic_source,
+    )
+    return {
+        "binary_name": binary.name,
+        "crate_name": resolved_crate,
+        "binary_sha256": binary_sha,
+        "verdict_sha256": binary_sha,
+        "theorem_sha256": sha256_file(theorem_file),
+        "proof_evidence": proof_evidence,
+        "theorem": compact_theorem_summary(theorem),
+    }
+
+
+def _resolve_under_bin_root(bin_root: Path, rel_path: str, label: str) -> Path:
+    candidate = (bin_root / rel_path).resolve()
+    root_resolved = bin_root.resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError:
+        raise RuntimeError(f"{label} escapes Bazel bin root: {rel_path!r}") from None
+    return candidate
+
+
+def _read_runfiles_manifest(manifest_path: Path) -> dict[str, Path]:
+    mapping: dict[str, Path] = {}
+    for raw in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        parts = raw.split(" ", 1)
+        if len(parts) == 2:
+            mapping[parts[0]] = Path(parts[1])
+    return mapping
+
+
+def parse_rattle_test_script(script_path: Path, target: str, bin_root: Path) -> dict[str, Path]:
+    """Validate a `rattle_test` runner script and resolve its harnesses and test-list."""
+    if not script_path.is_file() or script_path.stat().st_size == 0:
+        raise RuntimeError(f"{target}: test runner script {script_path.name} is missing or empty")
+    lines = script_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if len(lines) != 2 or lines[0].strip() != "#!/bin/sh":
+        raise RuntimeError(
+            f"{target}: {script_path.name} is not a generated OpenRattle rattle_test script"
+        )
+    tokens = shlex.split(lines[1])
+    if len(tokens) != 6 or tokens[0] != "exec" or tokens[5] != "$@":
+        raise RuntimeError(
+            f"{target}: unexpected rattle_test runner command in {script_path.name}: {lines[1]!r}"
+        )
+    runner_rel, harness_rel, io_harness_rel, test_list_rel = tokens[1:5]
+    if not runner_rel.endswith("/bazel/run_tests.sh") and runner_rel != "bazel/run_tests.sh":
+        raise RuntimeError(
+            f"{target}: test script {script_path.name} does not invoke OpenRattle run_tests.sh "
+            f"(got {runner_rel!r})"
+        )
+
+    pkg, target_name = target_pkg_and_name(target)
+    ident = identifier_for_target(target_name)
+    prefix = f"{pkg}/" if pkg else ""
+    want_harness_rel = f"{prefix}{ident}_harness"
+    want_io_harness_rel = f"{prefix}{ident}_io_harness"
+    if harness_rel != want_harness_rel:
+        raise RuntimeError(
+            f"{target}: test script harness {harness_rel!r} does not match expected "
+            f"{want_harness_rel!r}"
+        )
+    if io_harness_rel != want_io_harness_rel:
+        raise RuntimeError(
+            f"{target}: test script io_harness {io_harness_rel!r} does not match expected "
+            f"{want_io_harness_rel!r}"
+        )
+    if not test_list_rel.endswith(".tests.test-list"):
+        raise RuntimeError(
+            f"{target}: test script test-list {test_list_rel!r} does not end with .tests.test-list"
+        )
+
+    harness_path = _resolve_under_bin_root(bin_root, harness_rel, f"{target} harness")
+    io_harness_path = _resolve_under_bin_root(bin_root, io_harness_rel, f"{target} io_harness")
+    test_list_path = _resolve_under_bin_root(bin_root, test_list_rel, f"{target} test-list")
+
+    manifest_path = script_path.with_name(f"{script_path.name}.runfiles_manifest")
+    if manifest_path.is_file():
+        manifest = _read_runfiles_manifest(manifest_path)
+        for rel, resolved, role in (
+            (harness_rel, harness_path, "harness"),
+            (io_harness_rel, io_harness_path, "io_harness"),
+            (test_list_rel, test_list_path, "test-list"),
+        ):
+            key = f"_main/{rel}"
+            if key not in manifest:
+                raise RuntimeError(
+                    f"{target}: runfiles manifest missing {role} entry {key!r}"
+                )
+            if manifest[key].resolve() != resolved:
+                raise RuntimeError(
+                    f"{target}: runfiles manifest {role} path does not match {resolved.name}"
+                )
+
+    return {
+        "harness": harness_path,
+        "io_harness": io_harness_path,
+        "test_list": test_list_path,
+    }
+
+
+def parse_rattle_test_list(test_list_path: Path, target: str) -> dict[str, Any]:
+    """Parse `<crate>.tests.test-list` lines emitted by `rattle test-list`."""
+    if not test_list_path.is_file() or test_list_path.stat().st_size == 0:
+        raise RuntimeError(f"{target}: missing or empty test list {test_list_path.name}")
+    run_names: list[str] = []
+    ignored_names: list[str] = []
+    for lineno, raw in enumerate(
+        test_list_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+    ):
+        parts = raw.split()
+        if not parts:
+            continue
+        if len(parts) < 2:
+            raise RuntimeError(
+                f"{target}: malformed entry at line {lineno} of {test_list_path.name}"
+            )
+        name = parts[1]
+        expected = parts[2] if len(parts) >= 3 else ""
+        if expected == "ignored":
+            ignored_names.append(name)
+        else:
+            run_names.append(name)
+    if not run_names and not ignored_names:
+        raise RuntimeError(f"{target}: test list {test_list_path.name} contains no tests")
+    return {
+        "expected_run_names": run_names,
+        "expected_ignored_names": ignored_names,
+        "total_entries": len(run_names) + len(ignored_names),
+        "test_list_sha256": sha256_file(test_list_path),
+    }
+
+
+def parse_rattle_test_log(
+    test_log_path: Path,
+    target: str,
+    test_list_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse Bazel's `test.log` from OpenRattle `run_tests.sh` and cross-check counts."""
+    if not test_log_path.is_file() or test_log_path.stat().st_size == 0:
+        raise RuntimeError(f"{target}: missing or empty Bazel test.log")
+    lines = test_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    non_empty = [line for line in lines if line.strip()]
+    if not non_empty:
+        raise RuntimeError(f"{target}: Bazel test.log is blank")
+
+    passed_names: list[str] = []
+    failed_names: list[str] = []
+    ignored_names: list[str] = []
+    for line in lines:
+        if m := _TEST_OK_RE.match(line):
+            passed_names.append(m.group(1))
+        elif m := _TEST_FAILED_RE.match(line):
+            failed_names.append(m.group(1))
+        elif m := _TEST_IGNORED_RE.match(line):
+            ignored_names.append(m.group(1))
+
+    summary_match = _TEST_SUMMARY_RE.match(non_empty[-1].strip())
+    if not summary_match:
+        raise RuntimeError(
+            f"{target}: test.log does not end with OpenRattle summary line "
+            f"'<N> passed, <M> failed' (got {non_empty[-1]!r})"
+        )
+    summary_passed = int(summary_match.group(1))
+    summary_failed = int(summary_match.group(2))
+
+    if summary_passed != len(passed_names):
+        raise RuntimeError(
+            f"{target}: test.log summary reports {summary_passed} passed, "
+            f"but observed {len(passed_names)} 'ok' lines"
+        )
+    if summary_failed != len(failed_names):
+        raise RuntimeError(
+            f"{target}: test.log summary reports {summary_failed} failed, "
+            f"but observed {len(failed_names)} 'FAILED' lines"
+        )
+    if summary_failed != 0:
+        raise RuntimeError(
+            f"{target}: test.log reported {summary_failed} failed test(s): {failed_names}"
+        )
+    if summary_passed == 0:
+        raise RuntimeError(
+            f"{target}: test.log reported 0 passed tests (ignored: {len(ignored_names)})"
+        )
+
+    if test_list_info is not None:
+        if passed_names != test_list_info["expected_run_names"]:
+            raise RuntimeError(
+                f"{target}: test.log passed tests ({len(passed_names)}) do not match "
+                f"test-list non-ignored tests ({len(test_list_info['expected_run_names'])})"
+            )
+        if ignored_names != test_list_info["expected_ignored_names"]:
+            raise RuntimeError(
+                f"{target}: test.log ignored tests ({len(ignored_names)}) do not match "
+                f"test-list ignored tests ({len(test_list_info['expected_ignored_names'])})"
+            )
+
+    return {
+        "passed_count": summary_passed,
+        "failed_count": summary_failed,
+        "ignored_count": len(ignored_names),
+        "passed_names": passed_names,
+        "ignored_names": ignored_names,
+        "test_log_sha256": sha256_file(test_log_path),
+    }
+
+
+def check_io_harness(
+    io_harness: Path,
+    target: str,
+    *,
+    expected_stamp: str,
+    expected_logic_sha256: str,
+    logic_source: str,
+) -> dict[str, Any]:
+    """Validate `<id>_io_harness`: either all-empty (no io tests) or full proved verdict binary."""
+    if not io_harness.is_file():
+        raise RuntimeError(f"{target}: io_harness {io_harness.name} is missing")
+    verdict_file = io_harness.with_name(f"{io_harness.name}.verdict")
+    theorem_file = io_harness.with_name(f"{io_harness.name}.theorem")
+    if io_harness.stat().st_size == 0:
+        io_sha = sha256_file(io_harness)
+        try:
+            proof_evidence = check_proof_siblings(
+                io_harness, io_sha, "rattle verdict", "proved_verdict_binary"
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(f"{target}: {exc}") from None
+        if not theorem_file.is_file() or theorem_file.stat().st_size != 0:
+            raise RuntimeError(
+                f"{target}: empty io_harness {io_harness.name} must have an empty sibling "
+                f"{theorem_file.name}"
+            )
+        return {
+            "binary_name": io_harness.name,
+            "crate_name": io_harness.name,
+            "status": "empty_no_io_tests",
+            "binary_sha256": io_sha,
+            "verdict_sha256": io_sha,
+            "theorem_sha256": sha256_file(theorem_file),
+            "proof_evidence": proof_evidence,
+            "theorem": None,
+        }
+
+    checked = check_proved_program_artifacts(
+        io_harness,
+        target,
+        expected_stamp=expected_stamp,
+        expected_logic_sha256=expected_logic_sha256,
+        logic_source=logic_source,
+        crate_name=io_harness.name,
+    )
+    return {"status": "proved_verdict_binary", **checked}
+
+
+def _check_bep_test_execution(
+    bep_info: dict[str, Any], target: str, test_list_info: dict[str, Any]
+) -> dict[str, Any]:
+    summary = bep_info.get("test_summary")
+    results = bep_info.get("test_results", [])
+    if summary is None:
+        raise RuntimeError(f"{target}: BEP recorded no testSummary (was `bazel test` run?)")
+    if summary.get("overall_status") != "PASSED":
+        raise RuntimeError(
+            f"{target}: BEP testSummary overallStatus is {summary.get('overall_status')!r}, "
+            "expected 'PASSED'"
+        )
+    if summary.get("failed"):
+        raise RuntimeError(f"{target}: BEP testSummary lists failed test runs")
+    if summary.get("total_run_count", 0) < 1 or not summary.get("passed"):
+        raise RuntimeError(f"{target}: BEP testSummary recorded no passing test runs")
+    if not results:
+        raise RuntimeError(f"{target}: BEP recorded no testResult events for {target}")
+    for tr in results:
+        if tr.get("status") != "PASSED":
+            raise RuntimeError(
+                f"{target}: BEP testResult status is {tr.get('status')!r}, expected 'PASSED'"
+            )
+        if tr.get("cached_locally"):
+            raise RuntimeError(
+                f"{target}: BEP testResult was served from local cache; "
+                "refusing cached test run (require --nocache_test_results)"
+            )
+
+    log_paths: list[Path] = []
+    for tr in results:
+        log_path = tr.get("outputs", {}).get("test.log")
+        if log_path is None:
+            raise RuntimeError(f"{target}: BEP testResult did not record a test.log output")
+        log_paths.append(log_path)
+    summary_passed = [p.resolve() for p in summary["passed"]]
+    for lp in log_paths:
+        if lp.resolve() not in summary_passed:
+            raise RuntimeError(
+                f"{target}: BEP testResult test.log {lp.name} is not listed in testSummary.passed"
+            )
+    if len({p.resolve() for p in log_paths}) != 1:
+        raise RuntimeError(
+            f"{target}: ambiguous test.log outputs across {len(log_paths)} testResult events"
+        )
+
+    parsed = parse_rattle_test_log(log_paths[0], target, test_list_info=test_list_info)
+    return {
+        "overall_status": summary["overall_status"],
+        "total_run_count": summary["total_run_count"],
+        "attempt_count": summary["attempt_count"],
+        "cached_locally": False,
+        "test_list_sha256": test_list_info["test_list_sha256"],
+        **parsed,
+    }
+
+
+def evaluate_prove_run(
+    *,
+    mode: str,
+    log_path: Path,
+    bep_path: Path,
+    rc: int,
+    target: str,
+    prove_dir: Path,
+    repo_root: Path,
+    commit: str,
+    compiler_sha: str,
+    expected_compiler_label: str,
+    compiler_stamp: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Evaluate a `tools/rattle/prove` run across library, program, or test mode."""
+    if mode not in PROVE_MODES:
+        raise ValueError(f"unsupported prove mode {mode!r} (expected one of {PROVE_MODES})")
+
+    proof_kind_by_mode = {
+        "library": "library_theorem_only",
+        "program": "proved_verdict_binary",
+        "test": "proved_test_verdict",
+    }
+    bazel_command = "test" if mode == "test" else "build"
+    proof_kind = proof_kind_by_mode[mode]
+
+    goals = 0
+    errors: list[str] = []
+    goal_lines: list[str] = []
+    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if m := re.match(r"error: (.*)", line):
+                errors.append(m.group(1)[:200])
+            if re.match(r"\s+goal ", line):
+                goals += 1
+                goal_lines.append("    " + line.strip()[:420])
+
+    failure_reasons: list[str] = []
+    compiler_substituted = False
+    theorem_summary: dict[str, Any] | None = None
+    typing_sha: str | None = None
+    theorem_sha: str | None = None
+    logic_hashes_sha: str | None = None
+    binary_name: str | None = None
+    binary_sha: str | None = None
+    verdict_sha: str | None = None
+    proof_evidence: list[str] | None = None
+    test_script_sha: str | None = None
+    harness_info: dict[str, Any] | None = None
+    io_harness_info: dict[str, Any] | None = None
+    tested_crate_theorem_sha: str | None = None
+    tested_crate_theorem: dict[str, Any] | None = None
+    tests_info: dict[str, Any] | None = None
+
+    try:
+        _, target_name = target_pkg_and_name(target)
+        crate_name = crate_name_for_target(target_name)
+    except ValueError as exc:
+        target_name, crate_name = "", ""
+        failure_reasons.append(str(exc))
+
+    if rc != 0:
+        failure_reasons.append(f"bazel exited with status {rc}")
+    if goals != 0:
+        failure_reasons.append(f"{goals} open goals")
+
+    bep_info: dict[str, Any] | None = None
+    if rc == 0:
+        if not bep_path.is_file() or bep_path.stat().st_size == 0:
+            failure_reasons.append(
+                "missing or empty Bazel build event JSON (--build_event_json_file); "
+                "cannot verify target outputs"
+            )
+        else:
+            try:
+                bep_info = parse_bep_file(bep_path, target)
+            except Exception as exc:
+                failure_reasons.append(f"failed to parse Bazel build event JSON: {exc}")
+
+    if rc == 0 and bep_info is not None and not failure_reasons:
+        if not bep_info["target_success"]:
+            failure_reasons.append(f"BEP did not record successful completion of target {target}")
+        if bep_info["compiler_flags"]:
+            final_compiler_flag = bep_info["compiler_flags"][-1]
+            if final_compiler_flag != expected_compiler_label:
+                compiler_substituted = True
+                failure_reasons.append(
+                    f"compiler label substituted: expected {expected_compiler_label}, "
+                    f"got {final_compiler_flag}"
+                )
+        if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
+            failure_reasons.append("output_groups=code requested (skips proofs)")
+
+        expected_rule_kind = {
+            "library": "_library rule",
+            "program": "_binary rule",
+            "test": "_crate_test rule",
+        }[mode]
+        observed_kind = bep_info.get("target_kind")
+        if observed_kind is not None and observed_kind != expected_rule_kind:
+            failure_reasons.append(
+                f"target {target} has Bazel rule kind {observed_kind!r}, "
+                f"incompatible with mode={mode!r} (expected {expected_rule_kind!r})"
+            )
+
+        if not failure_reasons:
+            if mode == "library":
+                try:
+                    typing_file = select_exact_target_file(
+                        bep_info["target_files"], target, f"{target_name}.typing"
+                    )
+                except RuntimeError as exc:
+                    failure_reasons.append(f"{exc} (proof may have been skipped)")
+                else:
+                    theorem_file = typing_file.with_suffix(".theorem")
+                    if not typing_file.is_file() or typing_file.stat().st_size == 0:
+                        failure_reasons.append(f"target {target_name}.typing is missing or empty")
+                    elif not theorem_file.is_file() or theorem_file.stat().st_size == 0:
+                        failure_reasons.append(
+                            f"target {target_name}.theorem beside {target_name}.typing is missing or empty"
+                        )
+                    else:
+                        typing_sha = sha256_file(typing_file)
+                        theorem_sha = sha256_file(theorem_file)
+                        try:
+                            theorem_summary = parse_checked_library_proof(
+                                theorem_file, typing_file, crate_name, expected_stamp=compiler_stamp
+                            )
+                        except ValueError as exc:
+                            failure_reasons.append(
+                                f"invalid or unbound proof artifacts for {crate_name}: {exc}"
+                            )
+                        else:
+                            if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
+                                failure_reasons.append(
+                                    f"missing or incomplete checked link theorem for {crate_name}"
+                                )
+                            if theorem_summary["proved_claims"] == 0:
+                                failure_reasons.append(
+                                    f"theorem for {crate_name} contains 0 proved "
+                                    f"Rattle-{crate_name}-crate-link-claims "
+                                    f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
+                                )
+                            if theorem_summary["axioms_count"] > 0:
+                                failure_reasons.append(
+                                    f"unexpected axioms in {crate_name} theorem: "
+                                    f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms'] + theorem_summary['logic_axioms']}"
+                                )
+                            try:
+                                bin_root = resolve_bazel_bin_root(typing_file, target)
+                                logic_path = bin_root / "external" / "rattle+" / "bazel" / "logic.hashes"
+                                if logic_path.is_file():
+                                    logic_info = read_checked_logic_hashes(bin_root)
+                                    logic_hashes_sha = logic_info["sha256"]
+                                    if theorem_summary["logic_sha256"] != logic_hashes_sha:
+                                        failure_reasons.append(
+                                            f"logic list of {theorem_file.name} "
+                                            f"(sha256 {theorem_summary['logic_sha256']}) does not match "
+                                            f"{logic_info['source']} (sha256 {logic_hashes_sha})"
+                                        )
+                            except (RuntimeError, ValueError) as exc:
+                                failure_reasons.append(str(exc))
+
+            elif mode == "program":
+                try:
+                    binary = select_exact_target_file(bep_info["target_files"], target, target_name)
+                    bin_root = resolve_bazel_bin_root(binary, target)
+                    logic_info = read_checked_logic_hashes(bin_root)
+                    logic_hashes_sha = logic_info["sha256"]
+                    checked = check_proved_program_artifacts(
+                        binary,
+                        target,
+                        expected_stamp=compiler_stamp,
+                        expected_logic_sha256=logic_hashes_sha,
+                        logic_source=logic_info["source"],
+                        crate_name=crate_name,
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    failure_reasons.append(str(exc))
+                else:
+                    binary_name = checked["binary_name"]
+                    binary_sha = checked["binary_sha256"]
+                    verdict_sha = checked["verdict_sha256"]
+                    theorem_sha = checked["theorem_sha256"]
+                    proof_evidence = checked["proof_evidence"]
+                    theorem_summary = checked["theorem"]
+
+            elif mode == "test":
+                try:
+                    script_path = select_exact_target_file(
+                        bep_info["target_files"], target, f"{target_name}.sh"
+                    )
+                    bin_root = resolve_bazel_bin_root(script_path, target)
+                    logic_info = read_checked_logic_hashes(bin_root)
+                    logic_hashes_sha = logic_info["sha256"]
+                    test_script_sha = sha256_file(script_path)
+                    paths = parse_rattle_test_script(script_path, target, bin_root)
+                    test_list_info = parse_rattle_test_list(paths["test_list"], target)
+                    harness_info = check_proved_program_artifacts(
+                        paths["harness"],
+                        target,
+                        expected_stamp=compiler_stamp,
+                        expected_logic_sha256=logic_hashes_sha,
+                        logic_source=logic_info["source"],
+                        crate_name=paths["harness"].name,
+                    )
+                    io_harness_info = check_io_harness(
+                        paths["io_harness"],
+                        target,
+                        expected_stamp=compiler_stamp,
+                        expected_logic_sha256=logic_hashes_sha,
+                        logic_source=logic_info["source"],
+                    )
+                    test_list_stem = paths["test_list"].name.removesuffix(".test-list")
+                    tested_crate_name = crate_name_for_target(test_list_stem)
+                    linked_theorem_file = paths["test_list"].with_name(
+                        f"{test_list_stem}.linked-theorem"
+                    )
+                    linked_theorem = check_standalone_theorem(
+                        linked_theorem_file,
+                        tested_crate_name,
+                        target,
+                        expected_stamp=compiler_stamp,
+                        expected_logic_sha256=logic_hashes_sha,
+                        logic_source=logic_info["source"],
+                    )
+                    tested_crate_theorem_sha = sha256_file(linked_theorem_file)
+                    tested_crate_theorem = compact_theorem_summary(linked_theorem)
+                    tests_info = _check_bep_test_execution(bep_info, target, test_list_info)
+                    crate_name = tested_crate_name
+                except (RuntimeError, ValueError) as exc:
+                    failure_reasons.append(str(exc))
+
+    status = "passed" if not failure_reasons else "failed"
+
+    try:
+        workspace_rel = prove_dir.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        workspace_rel = "<external>"
+
+    is_default_target = (
+        mode == "library"
+        and workspace_rel == "gaudium/rattle/rt"
+        and normalize_label(target) == "//:gaudium_rt"
+    )
+
+    report: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "mode": mode,
+        "bazel_command": bazel_command,
+        "proof_kind": proof_kind,
+        "produces_executable": mode == "program",
+        "certifies_unproved_mixed_host_binary": False,
+        "workspace_rel": workspace_rel,
+        "target": normalize_label(target),
+        "target_name": target_name,
+        "crate_name": crate_name,
+        "is_default_gaudium_rt_target": is_default_target,
+        "compiler_label": expected_compiler_label,
+        "compiler_substituted": compiler_substituted,
+        "status": status,
+        "bazel_exit_code": rc,
+        "open_goals": goals,
+        "errors": errors,
+        "failure_reasons": failure_reasons,
+        "openrattle_commit": commit,
+        "compiler_sha256": compiler_sha,
+        "compiler_stamp": compiler_stamp,
+        "workspace_sources_sha256": sha256_workspace_inputs(prove_dir),
+        "logic_hashes_sha256": logic_hashes_sha,
+    }
+    if mode == "library":
+        report.update(
+            {
+                "typing_sha256": typing_sha,
+                "theorem_sha256": theorem_sha,
+                "theorem": theorem_summary,
+            }
+        )
+    elif mode == "program":
+        report.update(
+            {
+                "binary_name": binary_name,
+                "binary_sha256": binary_sha,
+                "verdict_sha256": verdict_sha,
+                "theorem_sha256": theorem_sha,
+                "proof_evidence": proof_evidence,
+                "theorem": theorem_summary,
+            }
+        )
+    else:
+        report.update(
+            {
+                "test_script_sha256": test_script_sha,
+                "harness": harness_info,
+                "io_harness": io_harness_info,
+                "tested_crate_theorem_sha256": tested_crate_theorem_sha,
+                "tested_crate_theorem": tested_crate_theorem,
+                "tests": tests_info,
+            }
+        )
+
+    output_lines = [*errors, *goal_lines, f"{goals} open goals"]
+    if status == "passed":
+        if mode == "library":
+            assert theorem_summary is not None
+            output_lines.append(
+                f"proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+                f"claims={theorem_summary['proved_claims']} axioms={theorem_summary['axioms_count']} "
+                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+            )
+        elif mode == "program":
+            assert theorem_summary is not None and binary_sha is not None
+            output_lines.append(
+                f"proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+                f"binary_sha256={binary_sha} claims={theorem_summary['proved_claims']} "
+                f"axioms={theorem_summary['axioms_count']} "
+                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+            )
+        else:
+            assert harness_info is not None and tests_info is not None
+            output_lines.append(
+                f"proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+                f"passed={tests_info['passed_count']} failed={tests_info['failed_count']} "
+                f"ignored={tests_info['ignored_count']} "
+                f"harness_sha256={harness_info['binary_sha256']} axioms=0 "
+                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+            )
+
+    return report, output_lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 12:
+        print(
+            "usage: verdict.py MODE LOG BEP RC TARGET PROVE_DIR REPO_ROOT "
+            "COMMIT COMPILER_SHA COMPILER_LABEL REPORT_PATH COMPILER_STAMP",
+            file=sys.stderr,
+        )
+        return 2
+    (
+        mode,
+        log_path,
+        bep_path,
+        rc_str,
+        target,
+        prove_dir_str,
+        repo_root_str,
+        commit,
+        compiler_sha,
+        expected_compiler_label,
+        report_path,
+        compiler_stamp,
+    ) = args
+    rc = int(rc_str)
+    report, output_lines = evaluate_prove_run(
+        mode=mode,
+        log_path=Path(log_path),
+        bep_path=Path(bep_path),
+        rc=rc,
+        target=target,
+        prove_dir=Path(prove_dir_str),
+        repo_root=Path(repo_root_str),
+        commit=commit,
+        compiler_sha=compiler_sha,
+        expected_compiler_label=expected_compiler_label,
+        compiler_stamp=compiler_stamp,
+    )
+    for line in output_lines:
+        print(line)
+    if report["status"] != "passed":
+        for reason in report["failure_reasons"]:
+            print(f"tools/rattle/prove: FAIL: {reason}", file=sys.stderr)
+    if report_path:
+        out = Path(report_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return 0 if report["status"] == "passed" else (rc if rc != 0 else 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

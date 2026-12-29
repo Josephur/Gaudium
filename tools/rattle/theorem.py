@@ -114,13 +114,16 @@ def _validate_interface(tail: bytes, label: str) -> str:
     return stored.hex()
 
 
-def _logic_axioms(logic: bytes, label: str) -> list[str]:
+def logic_axioms(logic: bytes, label: str) -> list[str]:
     """The axioms that a logic list accepts: its lines `axiom: NAME`."""
     try:
         lines = logic.decode("utf-8").split("\n")
     except UnicodeDecodeError:
         raise ValueError(f"{label}: logic list is not text (damaged or modified)") from None
     return sorted({line[len(_LOGIC_AXIOM) :] for line in lines if line.startswith(_LOGIC_AXIOM)})
+
+
+_logic_axioms = logic_axioms
 
 
 def validate_proof_envelope(

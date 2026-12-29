@@ -74,8 +74,9 @@ The stamp override takes exactly one value. Without it a candidate compiler's pr
 | Plain Rust build | `cargo build` / `cargo test` | System `cc` / `ld` | Yes | No (no OpenRattle) | N/A |
 | Mixed-host OpenRattle binary | `tools/rattle/cargo` + `tools/rattle/join-cc` | `rattle link --unproved --image` | Yes | **No** (`unproved_mixed_host_link`) | **Reference body** |
 | Skipped-proof standalone binary | `rattle_binary(proved = False)` | `rattle build --unproved` / `link --unproved` | Yes | **No** (`skipped_proof_binary`) | **Reference body** |
-| Library theorem | `tools/rattle/prove` (`rattle_library`) | `rattle contracts` + `theorem` + `typing` | **No** | Library theorem only (`library_theorem_only`) | Proves `Implements` contract; emits no binary |
-| Proved standalone verdict binary | `rattle_binary(proved = True)` | `rattle verdict --processor x86-64-v3` | Yes | **Yes** (`proved_verdict_binary`, 0 axioms) | **Verified `x86-64-v3` machine code** |
+| Library theorem | `tools/rattle/prove` (`--mode library`, `rattle_library`) | `rattle contracts` + `theorem` + `typing` | **No** | Library theorem only (`library_theorem_only`) | Proves `Implements` contract; emits no binary |
+| Proved standalone verdict binary | `tools/rattle/prove --mode program` or `rattle_binary(proved = True)` | `rattle verdict` | Yes | **Yes** (`proved_verdict_binary`, 0 axioms) | **Verified `x86-64-v3` machine code** (when `processor = "x86-64-v3"`) |
+| Proved test target | `tools/rattle/prove --mode test` (`rattle_test`) | `bazel test` on proved `rattle verdict` harness | No (test harness run only) | **Yes** (`proved_test_verdict`, 0 axioms, real test count) | Proved harness + tested crate linked theorem; executes `#[test]` functions |
 
 Note that ELF section headers alone cannot establish linker mode: standalone `rattle verdict` binaries use ordinary `.text` (no `.rattle.*` sections), and `rattle verdict --image` produces joined `.rattle.*` sections just like `rattle link --unproved --image`. `tools/rattle/verify --inspect-binary` therefore reports observed ELF sections separately from per-executable provenance. With `--provenance <binary>.rattle-link.json` it requires a matching `output_sha256`, a known `(link_mode, proof_status)` pair, and an ELF layout and `asm_selection` that the pair allows. It then holds the claim to the files that the build leaves beside the executable:
 
@@ -87,24 +88,43 @@ Note that ELF section headers alone cannot establish linker mode: standalone `ra
 
 A record alone is never evidence: a proved claim without its `.verdict`, with a `.unproved` copy beside the binary, or with any other pair of mode and status fails closed. The result lists what was checked. It is a consistency check of files on disk, and does not show that the compiler ran or that a proof was checked. Only a build through `tools/rattle/verify` or `tools/rattle/prove` does that.
 
-### Running Library Proofs (`tools/rattle/prove`)
+### Running Proofs (`tools/rattle/prove`)
+
+`tools/rattle/prove` supports three strictly separated modes selected via `--mode library|program|test` or `RATTLE_PROVE_MODE` (default: `library`):
 
 ```bash
+# Library theorem (`library_theorem_only`, default)
 RATTLE_HOME=/path/to/openrattle/rattle \
 RATTLE_PROOFS=/path/to/bazel-output-root \
 RATTLE_REPO_CACHE=/path/to/bazel-repo-cache \
 JOBS=3 \
 tools/rattle/prove
+
+# Proved standalone program (`proved_verdict_binary`)
+RATTLE_HOME=/path/to/openrattle/rattle \
+RATTLE_PROOFS=/path/to/bazel-output-root \
+RATTLE_PROVE_DIR=/path/to/workspace \
+RATTLE_PROVE_TARGET=//:my_program \
+tools/rattle/prove --mode program
+
+# Proved test target (`proved_test_verdict`)
+RATTLE_HOME=/path/to/openrattle/rattle \
+RATTLE_PROOFS=/path/to/bazel-output-root \
+RATTLE_PROVE_DIR=/path/to/workspace \
+RATTLE_PROVE_TARGET=//:my_test \
+tools/rattle/prove --mode test
 ```
 
-`tools/rattle/prove` pins `--@rattle//bazel:rattle=@rattle//:bootstrapped` and uses the Bazel build event file to find the requested target’s `<crate>.typing` and sibling `<crate>.theorem`. [`tools/rattle/theorem.py`](../tools/rattle/theorem.py) then checks both files in full:
+All three modes pin `--@rattle//bazel:rattle=@rattle//:bootstrapped`, reject `--output_groups=code` and compiler substitution, verify the Bazel build event file, and validate every proof artifact through [`tools/rattle/theorem.py`](../tools/rattle/theorem.py) and [`tools/rattle/verdict.py`](../tools/rattle/verdict.py):
 
-- **Integrity.** Each file has the stamp of the accepted compiler (`compiler_stamp` of the pin), the link versions with their own eight-byte checksum, the tail-length footer, the eight-byte checksum over the head's payload (`compiler/encoding/src/file.rt` of the pinned revision), the 16 bytes that tie the head to the interface behind it, and the interface's own SHA-256 over its table and body. A changed, missing or spliced byte in any of these fails closed.
-- **Logic list.** No checksum of the file covers the list of the logic's libraries in its head. Its lines are read, an `axiom: NAME` line counts as an axiom, and its SHA-256 is reported. The list is compared between the artifacts of one run, as below. It is not held to a pinned value.
-- **Two distinct artifacts.** `<crate>.theorem` must record the checked modules `Rattle-<crate>-crate-link` and `-link-claims` and no typing check. `<crate>.typing` must also record `Rattle-<crate>-crate-typing`. Neither file is accepted in place of the other, so a copy of one under the other's name fails.
-- **One proof.** The link record must name the hash of the interface that the file carries. The typing check must have read that interface. Both files must have the same stamp, logic list and interface, and the typing file must repeat the theorem's records.
+- **Integrity.** Each proof file has the stamp of the accepted compiler (`compiler_stamp` of the pin), the link versions with their own eight-byte checksum, the tail-length footer, the eight-byte checksum over the head's payload (`compiler/encoding/src/file.rt` of the pinned revision), the 16 bytes that tie the head to the interface behind it, and the interface's own SHA-256 over its table and body. A changed, missing or spliced byte in any of these fails closed.
+- **Logic list.** No checksum of the file covers the list of the logic's libraries in its head. Its lines are read, an `axiom: NAME` line counts as an axiom, and its SHA-256 is reported. In `library` mode the theorem and typing artifacts must agree (and match Bazel's generated `@rattle//bazel:logic.hashes` when present). In `program` and `test` modes every standalone `.theorem` must match the axiom-free `@rattle//bazel:logic.hashes` under the Bazel `bin` root.
+- **Mode separation (fail closed).**
+  - `library` (`library_theorem_only`, `bazel build`): requires `<target>.typing` and sibling `<target>.theorem` as two distinct artifacts of one proof (`Rattle-<crate>-crate-link` + `-link-claims` in `.theorem`; `Rattle-<crate>-crate-typing` reading that interface in `.typing`), a sealed link theorem with at least one link claim, zero holes, and zero axioms. Emits no executable and refuses binary or test targets.
+  - `program` (`proved_verdict_binary`, `bazel build`): requires the exact published executable in BEP, a byte-identical `<target>.verdict` sibling, no `<target>.unproved` or `<target>.unjoined`, an empty or missing `<target>.verdict.axioms`, and a checked `<target>.theorem` (sealed link theorem for `<crate>`, accepted compiler stamp, matching logic list, zero holes, zero axioms). Reports the executable's SHA-256. Refuses library, test, skipped-proof, and conditional/axiom binaries.
+  - `test` (`proved_test_verdict`, `bazel test --nocache_test_results`): requires the generated `rattle_test` runner script (`<target>.sh` invoking `bazel/run_tests.sh`), checks the proved primary harness (`<id>_harness`) and optional IO harness (`<id>_io_harness`, either all-empty when there are no `io` tests or a full proved verdict binary), checks the tested crate's `<crate>.tests.linked-theorem`, and requires non-cached passing `testSummary` and `testResult` BEP events whose `test.log` matches `.tests.test-list` with at least one passed test and zero failures. Refuses unproved test harnesses, cached runs, zero-test runs, and non-`rattle_test` scripts.
 
-It then verifies the sealed link theorem and counts the declarations of `Rattle-<crate>-crate-link-claims` in that interface, including numbered pieces. It rejects holes, axioms and missing target evidence. Reports contain SHA-256 digests of the inputs and artifacts. The count describes link declarations, which can include compiler-generated obligations. It does not count manually authored invariants. The payload's encoded proof layers are not decoded: the compiler checked them when it wrote the file, and this tool checks that the bytes are the ones it wrote.
+Reports contain SHA-256 digests of the inputs and artifacts and always set `certifies_unproved_mixed_host_binary: false`. The `proved_claims` count describes link declarations, which can include compiler-generated obligations; it does not count manually authored invariants. The payload's encoded proof layers are not decoded: the compiler checked them when it wrote the file, and this tool checks that the bytes are the ones it wrote.
 
 ## 4. Isolated Assembly vs. Reference Qualification (`tools/rattle/verify`)
 

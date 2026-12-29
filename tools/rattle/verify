@@ -27,7 +27,6 @@ compares files on disk. It never shows that the compiler ran or that a proof was
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -37,7 +36,6 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent.parent
@@ -45,8 +43,22 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 import identity  # noqa: E402
 from theorem import parse_checked_library_proof, parse_theorem  # noqa: E402
+from verdict import (  # noqa: E402
+    EXPECTED_COMPILER_LABEL,
+    HEX64_RE,
+    PROVENANCE_RULES,
+    check_proof_siblings,
+    check_standalone_theorem,
+    normalize_label,
+    parse_bep_file,
+    select_exact_target_file,
+    sha256_file,
+    sha256_workspace_inputs as _sha256_workspace_inputs,
+    target_pkg_and_name,
+    uri_to_path,
+    verify_bep_compiler_and_groups,
+)
 
-EXPECTED_COMPILER_LABEL = "@rattle//:bootstrapped"
 BIAS_CONST = 0x13572468
 BIAS_CONST_HEX = f"{BIAS_CONST:08x}"
 BIAS_CONST_DEC = str(BIAS_CONST)
@@ -97,7 +109,6 @@ AVX2_ANY_SPEC_RE = re.compile(r"\b(?:vmovd|vpaddd|vzeroupper)\b")
 SCALAR_BIAS_REF_RE = re.compile(
     rf"\b(?:add[lq]?|lea[lq]?)\b.*(?:0x0*{BIAS_CONST_HEX}|{BIAS_CONST_DEC})\b"
 )
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 INSN_PREFIX_WORDS = frozenset({"bnd", "notrack", "lock", "rep", "repz", "repnz", "data16", "addr32"})
 CONTROL_TRANSFER_RE = re.compile(r"(?:j[a-z]+|call[a-z]*|loop[a-z]*)$")
 
@@ -135,36 +146,6 @@ EXPECTED_VS_FOUND_PATTERNS = (
     ),
 )
 
-# Closed allowlist of (link_mode, proof_status) claims. Each names the ELF layouts it allows, the
-# sibling file that must be byte-identical to the executable, and the siblings that contradict it.
-PROVENANCE_RULES: dict[tuple[str, str], dict[str, Any]] = {
-    ("rattle link --unproved --image", "unproved_mixed_host_link"): {
-        "allowed_layouts": {"joined_rattle_image"},
-        "allowed_asm_selections": {"reference_body_only"},
-        "joined_image": True,
-        "identical_sibling": None,
-        "forbidden_siblings": (".verdict", ".verdict.axioms", ".unproved"),
-    },
-    ("rattle build --unproved", "skipped_proof_binary"): {
-        "allowed_layouts": {"no_rattle_sections", "rattle_sections_without_imports"},
-        "allowed_asm_selections": {"reference_body_only"},
-        "joined_image": False,
-        "identical_sibling": ".unproved",
-        "forbidden_siblings": (".verdict", ".verdict.axioms", ".unjoined"),
-    },
-    ("rattle verdict", "proved_verdict_binary"): {
-        "allowed_layouts": {"no_rattle_sections", "rattle_sections_without_imports"},
-        "allowed_asm_selections": {"verified_x86_64_v3_asm", "reference_body_only"},
-        "joined_image": False,
-        "identical_sibling": ".verdict",
-        "forbidden_siblings": (".unproved", ".unjoined"),
-    },
-}
-PROVENANCE_RULES[("rattle build --unproved (proved = False)", "skipped_proof_binary")] = (
-    PROVENANCE_RULES[("rattle build --unproved", "skipped_proof_binary")]
-)
-
-
 def resolve_bazel(rattle_home: Path) -> str:
     if os.environ.get("BAZEL"):
         return os.environ["BAZEL"]
@@ -177,181 +158,8 @@ def resolve_bazel(rattle_home: Path) -> str:
     return found
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def sha256_workspace_inputs(root: Path) -> str:
-    h = hashlib.sha256()
-    exts = {".rt", ".rs", ".antt", ".c", ".h"}
-    names = {"BUILD.bazel", "MODULE.bazel", "BUILD"}
-    files = sorted(
-        p.relative_to(root)
-        for p in root.rglob("*")
-        if p.is_file() and (p.suffix in exts or p.name in names)
-    )
-    for rel in files:
-        digest = sha256_file(root / rel)
-        h.update(f"{digest}  {rel.as_posix()}\n".encode("utf-8"))
-    return h.hexdigest()
-
-
-def normalize_label(label: str) -> str:
-    lbl = label.strip()
-    if lbl.startswith("@@//"):
-        lbl = lbl[2:]
-    elif lbl.startswith("@//"):
-        lbl = lbl[1:]
-    if ":" not in lbl and lbl.startswith("//"):
-        pkg = lbl[2:]
-        if pkg:
-            lbl = f"//{pkg}:{pkg.rsplit('/', 1)[-1]}"
-    return lbl
-
-
-def target_pkg_and_name(label: str) -> tuple[str, str]:
-    norm = normalize_label(label)
-    if not norm.startswith("//") or ":" not in norm:
-        raise ValueError(f"unsupported target label: {label!r}")
-    pkg, name = norm[2:].split(":", 1)
-    return pkg, name
-
-
-def uri_to_path(uri: str) -> Path | None:
-    if not uri:
-        return None
-    if uri.startswith("file://"):
-        return Path(unquote(urlparse(uri).path))
-    if uri.startswith("/"):
-        return Path(uri)
-    return None
-
-
-def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
-    """Parse Bazel --build_event_json_file for exact target outputs, flags, and actions."""
-    events: list[dict[str, Any]] = []
-    for raw in bep_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        events.append(json.loads(raw))
-
-    named_sets: dict[str, dict[str, Any]] = {}
-    target_completed: dict[str, Any] | None = None
-    compiler_flags: list[str] = []
-    output_group_flags: list[str] = []
-    failed_actions: list[dict[str, Any]] = []
-    executed_actions: list[dict[str, Any]] = []
-    want_norm = normalize_label(want_label)
-
-    for ev in events:
-        ev_id = ev.get("id", {})
-        if "namedSet" in ev_id and "namedSetOfFiles" in ev:
-            named_sets[ev_id["namedSet"]["id"]] = ev["namedSetOfFiles"]
-        if "optionsParsed" in ev:
-            opts = ev["optionsParsed"].get("cmdLine", []) + ev["optionsParsed"].get(
-                "explicitCmdLine", []
-            )
-            for opt in opts:
-                if opt.startswith("--@rattle//bazel:rattle="):
-                    compiler_flags.append(opt.split("=", 1)[1])
-                if opt.startswith("--output_groups="):
-                    output_group_flags.append(opt.split("=", 1)[1])
-        if "targetCompleted" in ev_id and "completed" in ev:
-            lbl = normalize_label(ev_id["targetCompleted"].get("label", ""))
-            if lbl == want_norm:
-                target_completed = ev["completed"]
-        if "action" in ev:
-            act = ev["action"]
-            act_info = {
-                "type": act.get("type", ""),
-                "label": normalize_label(act.get("label", "")),
-                "success": bool(act.get("success", False)),
-                "exit_code": act.get("exitCode", 0),
-                "stderr_uri": act.get("stderr", {}).get("uri", ""),
-                "stdout_uri": act.get("stdout", {}).get("uri", ""),
-            }
-            executed_actions.append(act_info)
-            if not act_info["success"]:
-                failed_actions.append(act_info)
-
-    def collect_fileset(set_id: str, seen: set[str]) -> list[Path]:
-        if set_id in seen or set_id not in named_sets:
-            return []
-        seen.add(set_id)
-        node = named_sets[set_id]
-        out: list[Path] = []
-        for f in node.get("files", []):
-            p = uri_to_path(f.get("uri", ""))
-            if p is not None:
-                out.append(p)
-        for child in node.get("fileSets", []):
-            cid = child.get("id")
-            if cid:
-                out.extend(collect_fileset(cid, seen))
-        return out
-
-    target_files: list[Path] = []
-    if target_completed is not None:
-        for f in target_completed.get("importantOutput", []):
-            p = uri_to_path(f.get("uri", ""))
-            if p is not None:
-                target_files.append(p)
-        seen: set[str] = set()
-        for og in target_completed.get("outputGroup", []):
-            for fs in og.get("fileSets", []):
-                fid = fs.get("id")
-                if fid:
-                    target_files.extend(collect_fileset(fid, seen))
-
-    return {
-        "target_completed": target_completed is not None,
-        "target_success": bool(target_completed and target_completed.get("success", False)),
-        "target_files": list(dict.fromkeys(target_files)),
-        "compiler_flags": compiler_flags,
-        "output_group_flags": output_group_flags,
-        "executed_actions": executed_actions,
-        "failed_actions": failed_actions,
-    }
-
-
-def select_exact_target_file(files: list[Path], target: str, filename: str) -> Path:
-    pkg, _ = target_pkg_and_name(target)
-    matches: list[Path] = []
-    for p in files:
-        if p.name != filename:
-            continue
-        posix = p.as_posix()
-        if "/external/" in posix:
-            continue
-        if pkg:
-            if not posix.endswith(f"/{pkg}/{filename}"):
-                continue
-        else:
-            if not posix.endswith(f"/bin/{filename}"):
-                continue
-        matches.append(p)
-    if len(matches) == 0:
-        raise RuntimeError(f"target {target} produced no non-external {filename} in BEP")
-    if len(matches) > 1:
-        raise RuntimeError(f"ambiguous {filename} outputs for target {target}: {len(matches)}")
-    return matches[0]
-
-
-def verify_bep_compiler_and_groups(bep_info: dict[str, Any], target: str) -> None:
-    if bep_info["compiler_flags"]:
-        final_flag = bep_info["compiler_flags"][-1]
-        if final_flag != EXPECTED_COMPILER_LABEL:
-            raise RuntimeError(
-                f"compiler substitution detected for {target}: "
-                f"expected {EXPECTED_COMPILER_LABEL}, got {final_flag}"
-            )
-    if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
-        raise RuntimeError(f"refused --output_groups=code for {target} (skips proofs)")
+    return _sha256_workspace_inputs(root, include_c=True)
 
 
 def _mnemonic(text: str) -> str:
@@ -658,54 +466,6 @@ def disassemble_binary(binary: Path) -> list[dict[str, Any]]:
         check=True,
     )
     return parse_objdump_functions(proc.stdout)
-
-
-def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_status: str) -> list[str]:
-    """Hold a proof claim about an executable to the files that the build leaves beside it.
-
-    A Bazel `rattle_binary` publishes a copy of `<name>.verdict` when it was proved and of
-    `<name>.unproved` when its proof was skipped, and `rattle verdict` writes
-    `<name>.verdict.axioms` only when the verdict rests on axioms. A claim needs its own
-    file, byte for byte, and fails closed on any file that belongs to another claim.
-    Returns the evidence that was checked.
-    """
-    rule = PROVENANCE_RULES[(link_mode, proof_status)]
-
-    def sibling(suffix: str) -> Path:
-        return binary.with_name(binary.name + suffix)
-
-    for suffix in rule["forbidden_siblings"]:
-        if sibling(suffix).exists():
-            same = sibling(suffix).is_file() and sha256_file(sibling(suffix)) == binary_sha
-            raise RuntimeError(
-                f"{binary.name} is claimed as {proof_status}, which contradicts the "
-                f"{'matching' if same else 'existing'} sibling {sibling(suffix).name}"
-            )
-
-    evidence: list[str] = []
-    suffix = rule["identical_sibling"]
-    if suffix is not None:
-        if not sibling(suffix).is_file():
-            raise RuntimeError(
-                f"{binary.name} is claimed as {proof_status}, but its evidence "
-                f"{sibling(suffix).name} is missing"
-            )
-        if sha256_file(sibling(suffix)) != binary_sha:
-            raise RuntimeError(
-                f"sibling {sibling(suffix).name} digest does not match {binary.name}"
-            )
-        evidence.append(f"{sibling(suffix).name} is byte-identical to {binary.name}")
-    if proof_status == "proved_verdict_binary":
-        axioms = sibling(".verdict.axioms")
-        if axioms.exists() and (not axioms.is_file() or axioms.read_text(errors="replace").strip()):
-            raise RuntimeError(
-                f"{binary.name} is claimed as {proof_status}, but {axioms.name} lists axioms"
-            )
-        evidence.append(f"{axioms.name} lists no axioms")
-    evidence.extend(
-        f"no {sibling(suffix).name}" for suffix in rule["forbidden_siblings"]
-    )
-    return evidence
 
 
 def validate_executable_provenance(
@@ -1236,43 +996,6 @@ def check_proved_verdict_binary(
     }
 
 
-def check_standalone_theorem(
-    theorem_file: Path,
-    crate_name: str,
-    target: str,
-    *,
-    expected_stamp: str,
-    checked_library: dict[str, Any],
-) -> dict[str, Any]:
-    """The theorem beside a proved executable: complete, axiom-free and in the checked logic.
-
-    It must carry the accepted compiler's stamp and the logic list of `checked_library`, the
-    record of a library whose theorem and typing were both checked: no checksum covers the
-    logic list of a file, so the standalone theorem alone does not say in which logic it holds.
-    """
-    if not theorem_file.is_file() or theorem_file.stat().st_size == 0:
-        raise RuntimeError(f"{target} missing non-empty .theorem artifact beside executable")
-    try:
-        theorem = parse_theorem(theorem_file, crate_name, expected_stamp=expected_stamp)
-    except ValueError as exc:
-        raise RuntimeError(f"{target}: {exc}") from None
-    if not theorem["sealed_link_theorem"] or theorem["hole_lists"]:
-        raise RuntimeError(f"{target} lacks a complete crate link theorem")
-    if theorem["axioms_count"] > 0:
-        raise RuntimeError(
-            f"{target} unexpectedly contains axioms: "
-            f"{theorem['item_axioms'] + theorem['listed_axioms'] + theorem['logic_axioms']}"
-        )
-    if theorem["logic_sha256"] != checked_library["logic_sha256"]:
-        raise RuntimeError(
-            f"{target}: logic list of {theorem_file.name} (sha256 {theorem['logic_sha256']}) is not "
-            f"the one of the checked library {checked_library['target']} "
-            f"(sha256 {checked_library['logic_sha256']}); the theorem was made in another logic "
-            "or its header was modified"
-        )
-    return theorem
-
-
 def check_skipped_proof_binary(unproved_bin: Path, target: str, scratch_dir: Path) -> dict[str, Any]:
     """A proof-skipped executable: its matching `.unproved`, no verdict, and the reference body."""
     record = check_fixture_binary(
@@ -1449,6 +1172,7 @@ def run_fixture_suite(
         # Pin explicitly so caller environment cannot redirect --prove-gaudium-rt.
         prove_env["RATTLE_PROVE_DIR"] = str(REPO_ROOT / "gaudium" / "rattle" / "rt")
         prove_env["RATTLE_PROVE_TARGET"] = "//:gaudium_rt"
+        prove_env["RATTLE_PROVE_MODE"] = "library"
         prove_env["RATTLE_PROOFS"] = str(rt_root)
         prove_env["JOBS"] = str(jobs)
         prove_env["BAZEL_MEMORY_MB"] = str(mem_mb)
