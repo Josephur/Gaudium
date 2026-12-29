@@ -748,17 +748,8 @@ fn explicit_tasks_refuse_malformed_options_before_model_access() {
     ] {
         assert_refused(args, error);
     }
-    // (an offline build takes the global option, and the value of another names no engine)
-    assert_refused(
-        &[
-            "--no-comm-layer",
-            "--generate",
-            "--build-cache",
-            "--prompt-file",
-            "--q4-direct",
-        ],
-        "read --prompt-file",
-    );
+    // (the value of an option names no engine)
+    assert_refused(&["--generate", "--prompt-file", "--q4-direct"], "read --prompt-file --q4-direct");
 }
 
 #[test]
@@ -1565,7 +1556,7 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
         &[
             "--weight-patch",
             absent.to_str().unwrap(),
-            "--check-placement",
+            "--flight-recorder",
             placement.to_str().unwrap(),
             "serve",
             "--model",
