@@ -18,6 +18,7 @@ pub mod host_clock;
 pub mod hostmem;
 pub mod hw_block;
 pub mod logit_row;
+pub mod own_files;
 pub mod prefix_park;
 pub mod rattle_bounds;
 pub mod signals;
