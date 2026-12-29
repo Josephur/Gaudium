@@ -1,5 +1,5 @@
 {
- "about": "Quality suite variants for Qwen3.6-35B-A3B on its Direct-SCAL engine (tools/quality/quality.py --config ..., docs/quality.md): FP8 against BF16 weights, one engine load each. Run it with a --gaudium wrapper that appends `--q3-direct <H6>` to every --generate command. The checkpoint is FP8 and BF16 is what it expands to. FP8 reads the scale table of `gaudium --fp8-calibrate --q3-direct`.",
+ "about": "Quality suite variants for Qwen3.6-35B-A3B on its Direct-SCAL engine (tools/quality/quality.py --config ... --h6 <H6>, docs/quality.md): FP8 against BF16 weights, one engine load each. Pass --h6 <H6> (or set GAUDIUM_H6). The checkpoint is FP8 and BF16 is what it expands to. FP8 reads the scale table of `gaudium --fp8-calibrate`.",
  "model": "Qwen3.6-35B-A3B-FP8",
  "one_load": true,
  "variants": [

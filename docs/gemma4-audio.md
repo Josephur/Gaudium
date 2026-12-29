@@ -219,4 +219,4 @@ on one thread, on the same card with the driver 1.24.1; "now" is Direct with the
 - Not measured: more than 2,500 tokens around a clip.
 
 ## Not yet
-- `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.
+- Longer contexts (> 2,500 tokens around a clip) are not yet measured. (Direct Gemma 4 audio compiles no Synapse recipes; `--build-cache` is retired.)

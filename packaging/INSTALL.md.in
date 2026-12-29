@@ -68,12 +68,13 @@ bin/gaudium                              # verified-core self-check (no card nee
 bin/gaudium --doctor                     # host readiness preflight (no card opened)
 bin/gaudium --hpu-smoke                  # small live test on the card
 
-bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --ui-dir "$PWD/ui" \
-            --cache-dir <cache_dir> --max-ctx 32768    # API + Web UI on port 8090
+bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 <h6_file> \
+            --ui-dir "$PWD/ui" --max-ctx 32768    # API + Web UI on port 8090
 ```
 
-`--cache-dir` keeps the compiled recipes between starts; without it every start compiles them
-again. Use a new cache directory after installing another SDK release.
+Set `GAUDIUM_H6` (or pass `--h6`) to the Direct coefficient file for your SDK installation.
+Direct engines compile no Synapse recipes (`--cache-dir` is only needed as a scratch directory
+when using `--weight-patch`).
 
 ## HTTPS
 
