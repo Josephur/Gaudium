@@ -520,19 +520,17 @@ impl LaneTaps {
     /// Ends the readers. Every core has let go of the device's memory when this returns.
     pub(crate) fn close(self) -> Result<(), String> {
         let Self { radar, reader, observer, .. } = self;
-        let ended = [
-            observer.map_or(Ok(()), LaneObserver::close),
-            radar.map_or(Ok(()), |(thread, link)| {
-                drop(thread);
-                link.close()
-            }),
-            reader.map_or(Ok(()), |(thread, link)| {
-                drop(thread);
-                link.close()
-            }),
-        ];
+        let observer = observer.map_or(Ok(()), LaneObserver::close);
+        let radar = radar.map_or(Ok(()), |(thread, link)| {
+            drop(thread);
+            link.close()
+        });
+        let reader = reader.map_or(Ok(()), |(thread, link)| {
+            drop(thread);
+            link.close()
+        });
         eprintln!("[gaudium] Direct-SCAL NIC readers of the lanes stopped");
-        ended.into_iter().collect()
+        super::mailboxes_closed(observer, radar, reader)
     }
 }
 

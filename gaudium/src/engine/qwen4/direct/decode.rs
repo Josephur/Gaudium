@@ -118,6 +118,190 @@ impl Request {
     }
 }
 
+/// A failed finish is fatal even after a request-local rejection. Otherwise keep the work error's type.
+fn after_readouts<T>(work: Result<GenReport>, finish: Result<T>) -> Result<(Result<GenReport>, T)> {
+    match finish {
+        Ok(value) => Ok((work, value)),
+        Err(error) => Err(direct_close::both(work, Err(error)).unwrap_err()),
+    }
+}
+
+/// Session hooks needed when closing a Qwen4 Direct owner after load or serving.
+trait CloseSession {
+    type Looked;
+    fn last_look(&mut self) -> Self::Looked;
+    fn settle(&mut self, why: String, teardown: &Teardown) -> String;
+    fn end(self, looked: Self::Looked) -> Result<()>;
+}
+
+impl CloseSession for DagSession {
+    type Looked = reports::Looked;
+    fn last_look(&mut self) -> Self::Looked {
+        reports::last_look(self)
+    }
+    fn settle(&mut self, why: String, teardown: &Teardown) -> String {
+        crate::engine::direct_refusal::settled_or_noted(why, self, teardown)
+    }
+    fn end(self, looked: Self::Looked) -> Result<()> {
+        reports::end(self, looked)
+    }
+}
+
+/// Tracks a retiring request so fatal errors reach the caller before teardown begins, while
+/// verification, close, and unwind paths still preserve every earlier cause in `teardown`.
+struct OwnerEnd<'a> {
+    teardown: &'a Teardown,
+    /// Unnoted cause carried across post-request verification and teardown so a failed close or
+    /// unwind never drops the original error.
+    pending: Option<String>,
+    asked: fn() -> bool,
+}
+
+impl<'a> OwnerEnd<'a> {
+    fn new(teardown: &'a Teardown) -> Self {
+        Self { teardown, pending: None, asked: crate::signals::term_requested }
+    }
+
+    #[cfg(test)]
+    fn with_stop(teardown: &'a Teardown, asked: fn() -> bool) -> Self {
+        Self { teardown, pending: None, asked }
+    }
+
+    /// A Rapid run that a stop cut short is a partial session, also behind a clean close: the owner
+    /// ends with the stop as its error, and the runner never reports `closed`.
+    // TODO(rusty-bends-overhaul): with a Rapid run attached, `close` returns no stop as a success.
+    #[cfg(any(test, feature = "rapid-family"))]
+    fn tell_stops(&mut self) {
+        self.asked = || false;
+    }
+
+    fn arm_unwind(&mut self, cause: Option<String>) {
+        self.pending = cause;
+    }
+
+    /// Delivers a fatal request error before teardown begins. Non-recoverable errors are noted in
+    /// `teardown` before replying; recoverable refusals and requested stops stay unnoted until a
+    /// later verification, close, or unwind fails.
+    // TODO(rusty-bends-overhaul): fatal request errors are delivered before teardown, and every
+    // non-recoverable failure is noted in teardown before any close step runs.
+    fn fail_request(
+        &mut self,
+        reply: SyncSender<Reply<Event>>,
+        error: Box<dyn std::error::Error>,
+    ) -> Result<Left> {
+        let failed = Failed::from(error);
+        let why = failed.to_string();
+        let left = failed.closed_when((self.asked)());
+        if left.is_err() {
+            direct_close::keep_closed(self.teardown, why.clone());
+        } else {
+            self.pending = Some(why.clone());
+        }
+        let _ = reply.send(Err(why));
+        Ok(left?)
+    }
+
+    // TODO(rusty-bends-overhaul): end each request once, including a failed flush, and deliver its
+    // reply before teardown begins.
+    fn finish_request(
+        &mut self,
+        reply: SyncSender<Reply<Event>>,
+        readouts: Result<(Result<GenReport>, Option<VisionReport>)>,
+        end: impl FnOnce(&str),
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<Left>> {
+        end(match &readouts {
+            Ok((Ok(r), _)) if r.stopped_by_cancel => "cancelled",
+            Ok((Ok(_), _)) => "done",
+            _ => "error",
+        });
+        let (done, vision) = match readouts {
+            Ok(done) => done,
+            Err(error) => {
+                let why = error.to_string();
+                direct_close::keep_closed(self.teardown, why.clone());
+                let _ = reply.send(Err(why));
+                return Err(error);
+            }
+        };
+        match done {
+            Ok(report) => {
+                if let Some(v) = vision {
+                    let _ = reply.send(Ok(Event::Vision(v)));
+                }
+                let _ = reply.send(Ok(Event::Complete(Box::new(report))));
+            }
+            Err(e) if ends_alone(&*e) => {
+                // A rejected host pick can leave the owner running only after verification.
+                if let Err(check) = verify() {
+                    let error = direct_close::both(Err::<(), _>(e), Err(check)).unwrap_err();
+                    let why = error.to_string();
+                    direct_close::keep_closed(self.teardown, why.clone());
+                    let _ = reply.send(Err(why));
+                    return Err(error);
+                }
+                let _ = reply.send(Ok(Event::Rejected(e.to_string())));
+            }
+            Err(e) => return self.fail_request(reply, e).map(Some),
+        }
+        Ok(None)
+    }
+
+    // TODO(rusty-bends-overhaul): a refusal permits reload only after verification and both closes
+    // succeed; any failure or unwind during teardown preserves every earlier cause in `teardown`.
+    // `retire_taps` follows `session` so any moved tap guard still drops before `session` on unwind.
+    fn close<S: CloseSession, D: std::fmt::Display>(
+        mut self,
+        serving: bool,
+        outcome: Result<()>,
+        mut session: S,
+        retire_taps: impl FnOnce() -> std::result::Result<(), D>,
+        after_session: impl FnOnce(bool, bool, bool),
+    ) -> Result<()> {
+        let asked = (self.asked)();
+        let refused = self.pending.take();
+        let recoverable = serving && refused.is_some() && outcome.is_ok();
+        let stopped_clean = serving
+            && refused.is_none()
+            && outcome
+                .as_ref()
+                .is_err_and(|e| Failed::from(e.to_string()).closed_when(asked).is_ok());
+        let outcome = match refused {
+            Some(why) => direct_close::both(Err(why), outcome),
+            None => outcome,
+        };
+        if serving && !recoverable && !stopped_clean {
+            if let Err(e) = &outcome {
+                direct_close::keep_closed(self.teardown, e.to_string());
+            }
+        }
+        self.arm_unwind(outcome.as_ref().err().map(ToString::to_string));
+        let looked = session.last_look();
+        let outcome = outcome.map_err(|e| if serving { e } else { session.settle(e.to_string(), self.teardown).into() });
+        self.arm_unwind(outcome.as_ref().err().map(ToString::to_string));
+        let outcome_err = outcome.is_err();
+        let retired = retire_taps();
+        let retired_ok = retired.is_ok();
+        let outcome = closed_behind(outcome, "Direct NIC", retired, self.teardown);
+        self.arm_unwind(outcome.as_ref().err().map(ToString::to_string));
+        let closed = session.end(looked);
+        let closed_ok = closed.is_ok();
+        let recovered = (recoverable || stopped_clean) && retired_ok && closed_ok;
+        let outcome = closed_behind(outcome, "Direct-SCAL", closed, self.teardown);
+        after_session(outcome_err, retired_ok, closed_ok);
+        self.arm_unwind(None);
+        if recovered { Ok(()) } else { outcome }
+    }
+}
+
+impl Drop for OwnerEnd<'_> {
+    fn drop(&mut self) {
+        if let Some(why) = self.pending.take() {
+            direct_close::keep_closed(self.teardown, why);
+        }
+    }
+}
+
 /// The vision tower and where this load places its encoder. Decided the same way where the HBM is
 /// planned and where the card is opened. `None`: images are not taken.
 pub(super) fn vision_site(cfg: &EngineConfig, spec: &ModelSpec) -> Reply<Option<(VisionSpec, Site)>> {
@@ -727,12 +911,31 @@ impl super::Options {
     /// for the taps itself).
     // TODO(rusty-bends-overhaul): a load that names no diagnostic option is a block verifier, so
     // no context, image or prompt reuse is refused for want of a drafter.
-    fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
+    pub fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
+        self.diagnostic_flags(
+            readout,
+            cfg.q4_save_prefill.is_some(),
+            resume,
+            !cfg.step.profile.is_empty(),
+            taps_here,
+        )
+    }
+
+    /// Same check as [`Self::diagnostic`] from parsed CLI flags before an [`EngineConfig`] is
+    /// constructed (so pre-setup validation reads no process-wide option `OnceLock`).
+    pub fn diagnostic_flags(
+        self,
+        readout: bool,
+        save_prefill: bool,
+        resume: bool,
+        profile_steps: bool,
+        taps_here: bool,
+    ) -> Option<&'static str> {
         [
             (readout, "--q4-save-readout"),
-            (cfg.q4_save_prefill.is_some(), "--q4-save-prefill"),
+            (save_prefill, "--q4-save-prefill"),
             (resume, "--q4-resume-prefill"),
-            (!cfg.step.profile.is_empty(), "--profile-steps"),
+            (profile_steps, "--profile-steps"),
             (taps_here, "--q4-direct-nic on the command line"),
             (self != Self::TOKEN, "a --q4-direct-plan or --q4-direct-g2r1 other than token with reports"),
         ]
@@ -1059,6 +1262,7 @@ fn run(
     // before the SDK closes on any early return or unwind.
     let mut taps = None;
     let mut serving = false;
+    let mut last = OwnerEnd::new(&load.teardown);
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
@@ -1198,7 +1402,10 @@ fn run(
         for (idx, request) in requests.into_iter().enumerate() {
             // (a schedule that streams its programs needs the reports)
             if !load.options.streamed() {
-                on.before_step(&mut session)?;
+                if let Err(e) = on.before_step(&mut session) {
+                    left = last.fail_request(request.reply, e)?;
+                    break;
+                }
             }
             let ple_before = owner.ple.direct_stats();
             let done = owner.generate(
@@ -1210,35 +1417,21 @@ fn run(
                 taps.as_mut(),
             );
             owner.ple.log_direct_request_delta(&ple_before);
-            if let Some(observer) = taps.as_mut().and_then(Taps::observer) {
-                observer.finish()?;
-            }
-            cache.end(&request.prompt, &done);
-            if let Some(stats) = cache.stats() {
-                *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
-            }
-            live.end_request_with(match &done {
-                Ok(r) if r.stopped_by_cancel => "cancelled",
-                Ok(_) => "done",
-                Err(_) => "error",
+            let finished = taps.as_mut().and_then(Taps::observer)
+                .map_or(Ok(()), |observer| observer.finish().map_err(Into::into));
+            let readouts = after_readouts(done, finished).map(|(done, ())| {
+                cache.end(&request.prompt, &done);
+                if let Some(stats) = cache.stats() {
+                    *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+                }
+                (done, None)
             });
-            match done {
-                Ok(report) => {
-                    let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
-                }
-                Err(err) => {
-                    // TODO(rusty-bends-overhaul): A host-only failure leaves
-                    // no pending work. The next request resets all state.
-                    if ends_alone(&*err) {
-                        owner.verify_environment(&mut session)?;
-                        let _ = request.reply.send(Ok(Event::Rejected(err.to_string())));
-                        continue;
-                    }
-                    let failed = Failed::from(err);
-                    let _ = request.reply.send(Err(failed.to_string()));
-                    left = failed.closed_as_usual()?;
-                    break;
-                }
+            if let Some(end) = last.finish_request(
+                request.reply, readouts, |status| live.end_request_with(status),
+                || owner.verify_environment(&mut session),
+            )? {
+                left = end;
+                break;
             }
         }
         left.verified(|| {
@@ -1248,22 +1441,149 @@ fn run(
         })
     })();
     live.set_phase("closing", "releasing Direct-SCAL");
-    let looked = reports::last_look(&mut session);
-    let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
-    let outcome = match taps.map(|t| t.close(None)).transpose() {
-        Ok(_) => outcome,
-        Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
-    };
-    if let Err(e) = reports::end(session, looked) {
-        // The load can fail before there is an Engine to drop. In either
-        // case the server must suppress further card acquisition on failure.
-        let reason = match outcome {
-            Ok(()) => format!("Direct-SCAL close: {e}"),
-            Err(problem) => format!("{problem}, Direct-SCAL close: {e}"),
-        };
-        return Err(direct_close::keep_closed(&load.teardown, reason).into());
+    // The load can fail before there is an Engine to drop. In either
+    // case the server must suppress further card acquisition on failure.
+    last.close(
+        serving,
+        outcome,
+        session,
+        || taps.map_or(Ok(()), |t| t.close(None)),
+        |_, _, _| {},
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_reusable_request_finishes_live_and_replies_without_closing() {
+    let teardown = Teardown::default();
+    let mut last = OwnerEnd::new(&teardown);
+    for (status, done, expected_reject) in [
+        ("error", Err(PickRejected("no candidate".into()).into()), Some("no candidate")),
+        ("error", Err(NotFinite.into()), Some(crate::engine::direct_batch_pick::NOT_FINITE)),
+        ("done", Ok(GenReport::default()), None),
+        ("cancelled", Ok(GenReport { stopped_by_cancel: true, ..Default::default() }), None),
+    ] {
+        let (reply, events) = mpsc::sync_channel(1);
+        let mut ended = None;
+        let next = last
+            .finish_request(reply, after_readouts(done, Ok(None)), |s| ended = Some(s.to_string()), || Ok(()))
+            .unwrap();
+        assert_eq!(ended.as_deref(), Some(status));
+        assert!(next.is_none() && last.pending.is_none() && teardown.lock().unwrap().is_none());
+        match events.try_recv().unwrap().unwrap() {
+            Event::Rejected(e) => assert_eq!((status, Some(e.as_str())), ("error", expected_reject)),
+            Event::Complete(r) => assert_eq!(status, if r.stopped_by_cancel { "cancelled" } else { "done" }),
+            _ => panic!("unexpected reply"),
+        }
     }
-    outcome
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_request_readouts_preserve_results_and_report_fatal_failures() {
+    for (work, finish, expected) in [
+        (None, None, None),
+        (Some("host pick rejected"), None, None),
+        (None, Some("observer worker stopped"), Some("observer worker stopped")),
+        (Some("host pick rejected"), Some("observer worker stopped"), Some("host pick rejected; then observer worker stopped")),
+        (Some("observer worker stopped"), Some("observer worker stopped"), Some("observer worker stopped")),
+    ] {
+        let done = match work {
+            Some(why) => Err(PickRejected(why.into()).into()),
+            None => Ok(GenReport { generated_tokens: vec![7], ..GenReport::default() }),
+        };
+        let finished = finish.map_or(Ok(()), |why| Err(std::io::Error::other(why).into()));
+        let outcome = after_readouts(done, finished);
+        if let Some(expected) = expected {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(error.is::<std::io::Error>(), work.is_none());
+        } else {
+            let (done, ()) = outcome.unwrap();
+            match work {
+                Some(why) => assert_eq!(done.unwrap_err().downcast::<PickRejected>().unwrap().0, why),
+                None => assert_eq!(done.unwrap().generated_tokens, [7]),
+            }
+        }
+    }
+}
+
+/// What an owner comes to behind the step `what` of its close, which ended as `closed`: every error once,
+/// the earlier ones first ([`direct_close::both`]). A step that failed keeps the card closed and is noted at
+/// once, ahead of the next step. Behind one that did not, `outcome` stays as it is, with its type.
+// TODO(rusty-bends-overhaul): no step of a close takes an earlier error back, and none fails without a note.
+fn closed_behind(outcome: Result<()>, what: &str, closed: std::result::Result<(), impl std::fmt::Display>, teardown: &Teardown) -> Result<()> {
+    let Err(e) = closed else { return outcome };
+    direct_close::both(outcome, Err(format!("{what} close: {e}"))).map_err(|e| direct_close::keep_closed(teardown, e.to_string()).into())
+}
+
+/// Every way the work, the readers and the session of an owner can end together: each error is told once and
+/// in order, to the caller as in the note, and only a failed close leaves a note.
+#[cfg(test)]
+#[test]
+fn an_owner_tells_its_own_error_and_those_of_its_close() {
+    use crate::engine::direct_experts::reports::tests::Fake;
+    const WORK: &str = "Direct verifier readback mismatch";
+    const NIC: &str = "mailbox did not settle";
+    // (the session's own: its engines never answer)
+    const SESSION: &str = "a report is missing";
+    for case in 0u8..8 {
+        let [work, nic, lost] = [1, 2, 4].map(|bit| case & bit != 0);
+        let teardown = Teardown::default();
+        let mut session = if lost { Fake::silent() } else { Fake::default() };
+        let looked = reports::look_within(&mut session, Duration::ZERO);
+        let outcome = if work { Err(Failed::step_refused(WORK).into()) } else { Ok(()) };
+        let outcome = closed_behind(outcome, "Direct NIC", if nic { Err(NIC) } else { Ok(()) }, &teardown);
+        assert_eq!(teardown.lock().unwrap().is_some(), nic, "noted before the session closes");
+        let outcome = closed_behind(outcome, "Direct-SCAL", reports::end(session, looked), &teardown);
+        let steps = [
+            work.then(|| Failed::step_refused(WORK).to_string()),
+            nic.then(|| format!("Direct NIC close: {NIC}")),
+            lost.then(|| format!("Direct-SCAL close: {SESSION}")),
+        ];
+        let told = steps.into_iter().flatten().collect::<Vec<_>>().join("; then ");
+        assert_eq!(outcome.as_ref().map_err(|e| e.to_string()).err().unwrap_or_default(), told);
+        let note = teardown.lock().unwrap().clone();
+        assert_eq!(note, (nic || lost).then(|| told.clone()));
+        // (an error that is still typed can be told apart by its kind, a joined one cannot)
+        if let Err(e) = outcome {
+            assert_eq!(e.is::<Failed>(), !(nic || lost), "a clean close keeps the type");
+            direct_close::owner_ended(Ok(Err(e.to_string())), "Direct-SCAL", &teardown);
+            assert_eq!(teardown.lock().unwrap().as_deref(), Some(told.as_str()), "the owner's end adds nothing");
+        }
+    }
+}
+
+/// A cause that several steps give is told with its step, and no step ahead of an earlier one.
+#[cfg(test)]
+#[test]
+fn an_owner_tells_a_repeated_cause_with_its_step_and_in_order() {
+    const LOST: &str = "completion timeout";
+    let close = |work: &str, nic: Option<&str>, session: Option<&str>| {
+        // (a load notes a failed session before it closes)
+        let teardown = Teardown::default();
+        direct_close::keep_closed(&teardown, work);
+        let ends = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
+        let outcome = closed_behind(Err(work.into()), "Direct NIC", ends(nic), &teardown);
+        let outcome = closed_behind(outcome, "Direct-SCAL", ends(session), &teardown).unwrap_err().to_string();
+        direct_close::owner_ended(Ok(Err(outcome.clone())), "Direct-SCAL", &teardown);
+        assert_eq!(teardown.lock().unwrap().as_deref(), Some(outcome.as_str()));
+        outcome
+    };
+    assert_eq!(close(LOST, Some(LOST), None), "Direct NIC close: completion timeout");
+    assert_eq!(close(LOST, None, Some(LOST)), "Direct-SCAL close: completion timeout");
+    assert_eq!(close(LOST, Some(LOST), Some(LOST)), "Direct NIC close: completion timeout; then Direct-SCAL close: completion timeout");
+    let nested = "verify, Direct NIC close: completion timeout";
+    assert_eq!(close(nested, Some(LOST), Some("free")), "verify, Direct NIC close: completion timeout; then Direct-SCAL close: free");
+    // the session repeats the cause of the work, and the readouts failed for another one in between
+    const NIC: &str = "mailbox did not settle";
+    assert_eq!(close(LOST, Some(NIC), Some(LOST)), "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: completion timeout");
+    assert_eq!(close(LOST, Some(NIC), Some(NIC)), "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: mailbox did not settle");
+    assert_eq!(close(LOST, Some(NIC), None), "completion timeout; then Direct NIC close: mailbox did not settle");
+    assert_eq!(
+        close(LOST, Some(NIC), Some("queue not drained; then Direct NIC close: mailbox did not settle")),
+        "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: queue not drained"
+    );
 }
 
 #[cfg(test)]
@@ -1410,51 +1730,658 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     assert_eq!(teardown.lock().unwrap().as_deref(), Some("failed drain"));
 }
 
+#[cfg(test)]
+struct HookSession<L, E> {
+    look: Option<L>,
+    end: E,
+}
+
+#[cfg(test)]
+impl<L: FnOnce(), E: FnOnce() -> Result<()>> CloseSession for HookSession<L, E> {
+    type Looked = ();
+    fn last_look(&mut self) {
+        if let Some(look) = self.look.take() {
+            look();
+        }
+    }
+    fn settle(&mut self, why: String, _: &Teardown) -> String {
+        why
+    }
+    fn end(self, _: ()) -> Result<()> {
+        (self.end)()
+    }
+}
+
+#[cfg(test)]
+fn test_engine(
+    remote: bool,
+    verify: Option<usize>,
+    commands: SyncSender<Request>,
+    worker: JoinHandle<Reply<()>>,
+    profile: ProfileHandle,
+    teardown: Teardown,
+) -> Engine {
+    Engine {
+        remote,
+        tapped: false,
+        verify,
+        draft: None,
+        vision: None,
+        image_limits: (0, 0),
+        pending: vec![],
+        last_vision: None,
+        max_ctx: KV_CHUNK,
+        stats: cache::Stats::default(),
+        spec: crate::engine::qwen4::tests::spec_35b(),
+        steer: None,
+        ledger: [0; 5],
+        profile,
+        requests: Some(commands),
+        worker: Some(worker),
+        teardown,
+        calib: None,
+    }
+}
+
+#[cfg(test)]
+fn test_verifier_engine(
+    commands: SyncSender<Request>,
+    worker: JoinHandle<Reply<()>>,
+    profile: ProfileHandle,
+    teardown: Teardown,
+) -> Engine {
+    test_engine(false, Some(0), commands, worker, profile, teardown)
+}
+
+/// Builds a host-only `Engine` wired to `OwnerEnd` so `direct_worker` protocol tests can
+/// exercise blocked or panicking close behavior across the real worker socket loop.
+#[cfg(test)]
+pub(in crate::engine) fn test_owner_engine(
+    teardown: Teardown,
+    work: impl FnOnce() -> Result<GenReport> + Send + 'static,
+    flush: impl FnOnce() -> Result<Option<VisionReport>> + Send + 'static,
+    nic: impl FnOnce() -> Result<()> + Send + 'static,
+    close_session: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Box<dyn GenEngine> {
+    let (commands, rx) = mpsc::sync_channel::<Request>(0);
+    let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+    let profile = live.profile_handle();
+    let note = teardown.clone();
+    let worker = thread::spawn(move || {
+        let mut last = OwnerEnd::new(&note);
+        let outcome = (|| -> Result<()> {
+            let request = rx.recv().map_err(|_| "worker closed before request")?;
+            live.begin_request(1, "K=0", "");
+            let readouts = after_readouts(work(), flush());
+            if let Some(left) = last.finish_request(
+                request.reply,
+                readouts,
+                |status| live.end_request_with(status),
+                || Ok(()),
+            )? {
+                return left.verified(|| Ok(()));
+            }
+            Ok(())
+        })();
+        last.close(
+            true,
+            outcome,
+            HookSession { look: Some(|| {}), end: close_session },
+            nic,
+            |_, _, _| {},
+        )
+        .map_err(|e| e.to_string())
+    });
+    Box::new(test_engine(true, Some(0), commands, worker, profile, teardown))
+}
+
 /// Only a refused report gives the card back, and only behind a session that is whole.
 #[cfg(test)]
 #[test]
 fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
-    type Why = fn() -> Box<dyn std::error::Error>;
-    let refused: Why = || Failed::step_refused("T128 step routing 34/606/76 expected stock=76").into();
-    let token: Why = || "invalid direct token -1".into();
-    let picker: Why = || PickRejected("no token".into()).into();
-    for (why, lost, back) in [(refused, None, true), (refused, Some("DAG session tainted"), false), (token, None, false), (picker, None, false)] {
+    let refused = || Failed::step_refused("routing mismatch");
+    for (work, flush, verify, nic, scal, back) in [
+        ("routing", false, false, false, false, true),
+        ("routing", false, true, false, false, false),
+        ("routing", false, false, true, true, false),
+        ("routing", true, false, true, true, false),
+        ("device", false, false, false, false, false),
+        ("host", false, true, false, true, false),
+        ("host", true, false, true, true, false),
+        ("success", true, false, false, false, false),
+    ] {
         let (commands, rx) = mpsc::sync_channel::<Request>(0);
+        let teardown = Teardown::default();
+        let note = teardown.clone();
+        let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+        let profile = live.profile_handle();
         let worker = thread::spawn(move || {
             let request = rx.recv().unwrap();
-            let why = why();
-            request.reply.send(Err(why.to_string())).unwrap();
-            let _ = Failed::from(why).closed_as_usual()?;
-            lost.map_or(Ok(()), |e| Err(e.into()))
+            live.begin_request(1, "K=0", "");
+            let done = match work {
+                "routing" => Err(refused().into()),
+                "host" => Err(PickRejected("host".into()).into()),
+                "device" => Err("device".into()),
+                _ => Ok(GenReport::default()),
+            };
+            let finished = if flush { Err("flush".into()) } else { Ok(None) };
+            let mut last = OwnerEnd::new(&note);
+            let check = || if verify { Err("verification".into()) } else { Ok(()) };
+            let outcome = last
+                .finish_request(
+                    request.reply,
+                    after_readouts(done, finished),
+                    |status| {
+                        assert_eq!(status, "error");
+                        live.end_request_with(status);
+                    },
+                    check,
+                )
+                .and_then(|left| left.unwrap().verified(check));
+            let nonrecoverable_before_close = work != "routing" || flush;
+            assert_eq!(note.lock().unwrap().is_some(), nonrecoverable_before_close);
+            let expect_before_taps = nonrecoverable_before_close || verify;
+            let expect_before_scal = expect_before_taps || nic;
+            let nic_note = note.clone();
+            let scal_note = note.clone();
+            last.close(
+                true,
+                outcome,
+                HookSession {
+                    look: Some(|| {}),
+                    end: move || {
+                        assert_eq!(scal_note.lock().unwrap().is_some(), expect_before_scal);
+                        if scal { Err("session".into()) } else { Ok(()) }
+                    },
+                },
+                move || {
+                    assert_eq!(nic_note.lock().unwrap().is_some(), expect_before_taps);
+                    if nic { Err("mailbox") } else { Ok(()) }
+                },
+                |_, _, _| {},
+            )
+            .map_err(|e| e.to_string())
         });
-        let teardown = Teardown::default();
-        let mut engine = Engine {
-            remote: false,
-            tapped: false,
-            verify: None,
-            draft: None,
-            vision: None,
-            image_limits: (0, 0),
-            pending: vec![],
-            last_vision: None,
-            max_ctx: KV_CHUNK,
-            stats: cache::Stats::default(),
-            spec: crate::engine::qwen4::tests::spec_35b(),
-            steer: None,
-            ledger: [0; 5],
-            profile: crate::live_report::LiveReporter::disabled().profile_handle(),
-            requests: Some(commands),
-            worker: Some(worker),
-            teardown: teardown.clone(),
-            calib: None,
-        };
-        let told = engine.generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {});
-        // (this owner serves nothing more either way: what it keeps may not be what the step left)
-        assert!(told.is_err_and(|e| e == why().to_string()) && engine.is_poisoned());
+        let mut engine = test_engine(false, None, commands, worker, profile, teardown.clone());
+        let early = [
+            match work {
+                "routing" => Some(refused().to_string()),
+                "success" => None,
+                _ => Some(work.to_owned()),
+            },
+            flush.then(|| "flush".to_owned()),
+            (work == "host" && verify).then(|| "verification".to_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; then ");
+        let expected = [
+            match work {
+                "routing" => Some(refused().to_string()),
+                "success" => None,
+                _ => Some(work.to_owned()),
+            },
+            flush.then(|| "flush".to_owned()),
+            verify.then(|| "verification".to_owned()),
+            nic.then(|| "Direct NIC close: mailbox".to_owned()),
+            scal.then(|| "Direct-SCAL close: session".to_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; then ");
+        let told = engine
+            .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(told, early);
+        assert!(engine.is_poisoned());
+        assert_eq!(engine.profile.request_summary().unwrap().phase, "idle");
         drop(engine);
-        let closed = teardown.lock().unwrap().clone();
-        assert_eq!(closed.is_none(), back, "{closed:?}");
+        let final_note = teardown.lock().unwrap().clone();
+        assert_eq!(final_note, (!back).then_some(expected.clone()));
+        if let Some(full) = final_note {
+            assert!(full.contains(&told), "CLI/server close preference needs full note '{full}' to contain early error '{told}'");
+        }
     }
+}
+
+/// Fatal generation, readout, verification, and pre-request errors are delivered before teardown
+/// can stall, and non-recoverable causes are noted in `teardown` before close steps run.
+#[cfg(test)]
+#[test]
+fn fatal_errors_deliver_before_blocked_close_and_record_nonrecoverable_causes() {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        DeviceAndFlush,
+        HostAndVerify,
+        PreRequest,
+        RefusedClean,
+        RefusedVerifyFail,
+        RefusedCloseFail,
+    }
+    #[derive(Clone, Copy)]
+    enum BlockAt {
+        Taps,
+        Session,
+    }
+    let refused = || Failed::step_refused("routing mismatch");
+    for (kind, block_at) in [
+        (Kind::DeviceAndFlush, BlockAt::Taps),
+        (Kind::DeviceAndFlush, BlockAt::Session),
+        (Kind::HostAndVerify, BlockAt::Session),
+        (Kind::PreRequest, BlockAt::Session),
+        (Kind::RefusedClean, BlockAt::Taps),
+        (Kind::RefusedVerifyFail, BlockAt::Taps),
+        (Kind::RefusedCloseFail, BlockAt::Session),
+    ] {
+        let (commands, rx) = mpsc::sync_channel::<Request>(0);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let teardown = Teardown::default();
+        let note = teardown.clone();
+        let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+        let profile = live.profile_handle();
+        let worker = thread::spawn(move || {
+            let mut last = OwnerEnd::new(&note);
+            let outcome = (|| -> Result<()> {
+                let request = rx.recv().unwrap();
+                if matches!(kind, Kind::PreRequest) {
+                    let _ = last.fail_request(request.reply, "before_step failed".into())?;
+                    return Ok(());
+                }
+                live.begin_request(1, "K=0", "");
+                let (done, finished, verify_err): (Result<GenReport>, Result<Option<VisionReport>>, bool) = match kind {
+                    Kind::DeviceAndFlush => (Err("device".into()), Err("flush".into()), false),
+                    Kind::HostAndVerify => (Err(PickRejected("host".into()).into()), Ok(None), true),
+                    Kind::RefusedClean | Kind::RefusedCloseFail => (Err(refused().into()), Ok(None), false),
+                    Kind::RefusedVerifyFail => (Err(refused().into()), Ok(None), true),
+                    Kind::PreRequest => unreachable!(),
+                };
+                let check = || if verify_err { Err("verification".into()) } else { Ok(()) };
+                if let Some(left) = last.finish_request(
+                    request.reply,
+                    after_readouts(done, finished),
+                    |s| live.end_request_with(s),
+                    check,
+                )? {
+                    left.verified(check)?;
+                }
+                Ok(())
+            })();
+            let (nic_gate, ses_gate) = match block_at {
+                BlockAt::Taps => (Some((entered_tx, release_rx)), None),
+                BlockAt::Session => (None, Some((entered_tx, release_rx))),
+            };
+            last.close(
+                true,
+                outcome,
+                HookSession {
+                    look: Some(|| {}),
+                    end: move || {
+                        if let Some((e, r)) = ses_gate {
+                            e.send(()).unwrap();
+                            r.recv().unwrap();
+                        }
+                        if matches!(kind, Kind::RefusedCloseFail) {
+                            Err("session".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                },
+                move || {
+                    if let Some((e, r)) = nic_gate {
+                        e.send(()).unwrap();
+                        r.recv().unwrap();
+                    }
+                    Ok::<_, &'static str>(())
+                },
+                |_, _, _| {},
+            )
+            .map_err(|e| e.to_string())
+        });
+        let mut engine = test_engine(false, None, commands, worker, profile, teardown.clone());
+        let told = engine
+            .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+            .unwrap_err();
+        // Close must be entered and still blocked AFTER generate_cancellable already returned.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("owner must enter close after delivering early error");
+        let (expected_early, expected_while_blocked, expected_after_drop) = match kind {
+            Kind::DeviceAndFlush => (
+                "device; then flush".to_owned(),
+                Some("device; then flush".to_owned()),
+                Some("device; then flush".to_owned()),
+            ),
+            Kind::HostAndVerify => (
+                "host; then verification".to_owned(),
+                Some("host; then verification".to_owned()),
+                Some("host; then verification".to_owned()),
+            ),
+            Kind::PreRequest => (
+                "before_step failed".to_owned(),
+                Some("before_step failed".to_owned()),
+                Some("before_step failed".to_owned()),
+            ),
+            Kind::RefusedClean => (refused().to_string(), None, None),
+            Kind::RefusedVerifyFail => (
+                refused().to_string(),
+                Some(format!("{}; then verification", refused())),
+                Some(format!("{}; then verification", refused())),
+            ),
+            Kind::RefusedCloseFail => (
+                refused().to_string(),
+                None,
+                Some(format!("{}; then Direct-SCAL close: session", refused())),
+            ),
+        };
+        assert_eq!(told, expected_early);
+        assert!(engine.is_poisoned());
+        assert_eq!(*teardown.lock().unwrap(), expected_while_blocked);
+        release_tx.send(()).unwrap();
+        drop(engine);
+        assert_eq!(*teardown.lock().unwrap(), expected_after_drop);
+    }
+}
+
+/// A panic in post-request verification, last_look, NIC retirement, or session close never hides
+/// the original request error and always preserves the ordered diagnostic chain in `teardown`.
+#[cfg(test)]
+#[test]
+fn close_panic_preserves_original_error_and_teardown_chain() {
+    #[derive(Clone, Copy)]
+    enum Origin {
+        Refused,
+        RefusedVerifyErr,
+        RefusedNicErr,
+        DeviceFlush,
+        HostFlush,
+        PreRequest,
+        RequestedStop,
+    }
+    #[derive(Clone, Copy)]
+    enum PanicAt {
+        Verify,
+        LastLook,
+        Taps,
+        Session,
+    }
+    let refused = || Failed::step_refused("routing mismatch");
+    let stop = crate::engine::shared::lease::STOPPED_BETWEEN_PROGRAMS;
+    for (origin, panic_at, expected_early, expected_note) in [
+        (
+            Origin::Refused,
+            PanicAt::Verify,
+            refused().to_string(),
+            format!("{}; then Direct-SCAL owner panicked", refused()),
+        ),
+        (
+            Origin::Refused,
+            PanicAt::LastLook,
+            refused().to_string(),
+            format!("{}; then Direct-SCAL owner panicked", refused()),
+        ),
+        (
+            Origin::Refused,
+            PanicAt::Taps,
+            refused().to_string(),
+            format!("{}; then Direct-SCAL owner panicked", refused()),
+        ),
+        (
+            Origin::Refused,
+            PanicAt::Session,
+            refused().to_string(),
+            format!("{}; then Direct-SCAL owner panicked", refused()),
+        ),
+        (
+            Origin::RefusedVerifyErr,
+            PanicAt::Taps,
+            refused().to_string(),
+            format!("{}; then verification; then Direct-SCAL owner panicked", refused()),
+        ),
+        (
+            Origin::RefusedNicErr,
+            PanicAt::Session,
+            refused().to_string(),
+            format!("{}; then Direct NIC close: mailbox; then Direct-SCAL owner panicked", refused()),
+        ),
+        (
+            Origin::DeviceFlush,
+            PanicAt::LastLook,
+            "device; then flush".to_owned(),
+            "device; then flush; then Direct-SCAL owner panicked".to_owned(),
+        ),
+        (
+            Origin::HostFlush,
+            PanicAt::Taps,
+            "host; then flush".to_owned(),
+            "host; then flush; then Direct-SCAL owner panicked".to_owned(),
+        ),
+        (
+            Origin::PreRequest,
+            PanicAt::Session,
+            "before_step failed".to_owned(),
+            "before_step failed; then Direct-SCAL owner panicked".to_owned(),
+        ),
+        (
+            Origin::RequestedStop,
+            PanicAt::Taps,
+            stop.to_owned(),
+            format!("{stop}; then Direct-SCAL owner panicked"),
+        ),
+    ] {
+        let (commands, rx) = mpsc::sync_channel::<Request>(0);
+        let teardown = Teardown::default();
+        let note = teardown.clone();
+        let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+        let profile = live.profile_handle();
+        let worker = thread::spawn(move || {
+            let asked: fn() -> bool = if matches!(origin, Origin::RequestedStop) { || true } else { || false };
+            let mut last = OwnerEnd::with_stop(&note, asked);
+            let outcome = (|| -> Result<()> {
+                let request = rx.recv().unwrap();
+                if matches!(origin, Origin::PreRequest) {
+                    let _ = last.fail_request(request.reply, "before_step failed".into())?;
+                    return Ok(());
+                }
+                live.begin_request(1, "K=0", "");
+                let (done, finished): (Result<GenReport>, Result<Option<VisionReport>>) = match origin {
+                    Origin::Refused | Origin::RefusedVerifyErr | Origin::RefusedNicErr => {
+                        (Err(refused().into()), Ok(None))
+                    }
+                    Origin::DeviceFlush => (Err("device".into()), Err("flush".into())),
+                    Origin::HostFlush => (Err(PickRejected("host".into()).into()), Err("flush".into())),
+                    Origin::RequestedStop => (Err(stop.into()), Ok(None)),
+                    Origin::PreRequest => unreachable!(),
+                };
+                if let Some(left) = last.finish_request(
+                    request.reply,
+                    after_readouts(done, finished),
+                    |s| live.end_request_with(s),
+                    || Ok(()),
+                )? {
+                    left.verified(|| -> Result<()> {
+                        match (origin, panic_at) {
+                            (_, PanicAt::Verify) => panic!("verify panic"),
+                            (Origin::RefusedVerifyErr, _) => Err("verification".into()),
+                            _ => Ok(()),
+                        }
+                    })?;
+                }
+                Ok(())
+            })();
+            last.close(
+                true,
+                outcome,
+                HookSession {
+                    look: Some(move || {
+                        if matches!(panic_at, PanicAt::LastLook) {
+                            panic!("last_look panic");
+                        }
+                    }),
+                    end: move || {
+                        if matches!(panic_at, PanicAt::Session) {
+                            panic!("session close panic");
+                        }
+                        Ok(())
+                    },
+                },
+                move || {
+                    if matches!(panic_at, PanicAt::Taps) {
+                        panic!("taps close panic");
+                    }
+                    if matches!(origin, Origin::RefusedNicErr) {
+                        Err("mailbox")
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _, _| {},
+            )
+            .map_err(|e| e.to_string())
+        });
+        let mut engine = test_engine(false, None, commands, worker, profile, teardown.clone());
+        let told = engine
+            .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(told, expected_early);
+        assert!(engine.is_poisoned());
+        drop(engine);
+        let final_note = teardown.lock().unwrap().clone().expect("panic must quarantine card");
+        assert_eq!(final_note, expected_note);
+        assert!(final_note.contains(&told), "close preference must preserve early error '{told}' inside '{final_note}'");
+    }
+}
+
+/// Requested stops still close cleanly when verification and both closes succeed, while
+/// unrequested stops, failed closes, and repeated causes keep the card closed with full context.
+#[cfg(test)]
+#[test]
+fn stop_and_repeated_cause_outcomes_preserve_recovery_and_close_preference() {
+    let stop = crate::engine::shared::lease::STOPPED_BETWEEN_PROGRAMS;
+    for (asked, flush, verify, scal, expected_early, expected_note) in [
+        (true, false, false, false, stop.to_owned(), None),
+        (true, true, false, false, format!("{stop}; then flush"), Some(format!("{stop}; then flush"))),
+        (true, false, true, false, stop.to_owned(), Some(format!("{stop}; then verification"))),
+        (true, false, false, true, stop.to_owned(), Some(format!("{stop}; then Direct-SCAL close: session"))),
+        (false, false, false, false, stop.to_owned(), Some(stop.to_owned())),
+    ] {
+        let (commands, rx) = mpsc::sync_channel::<Request>(0);
+        let teardown = Teardown::default();
+        let note = teardown.clone();
+        let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+        let profile = live.profile_handle();
+        let worker = thread::spawn(move || {
+            let ask: fn() -> bool = if asked { || true } else { || false };
+            let mut last = OwnerEnd::with_stop(&note, ask);
+            let request = rx.recv().unwrap();
+            live.begin_request(1, "K=0", "");
+            let finished = if flush { Err("flush".into()) } else { Ok(None) };
+            let outcome = last
+                .finish_request(
+                    request.reply,
+                    after_readouts(Err(stop.into()), finished),
+                    |s| live.end_request_with(s),
+                    || Ok(()),
+                )
+                .and_then(|left| left.unwrap().verified(|| if verify { Err("verification".into()) } else { Ok(()) }));
+            last.close(
+                true,
+                outcome,
+                HookSession {
+                    look: Some(|| {}),
+                    end: move || if scal { Err("session".into()) } else { Ok(()) },
+                },
+                || Ok::<_, &'static str>(()),
+                |_, _, _| {},
+            )
+            .map_err(|e| e.to_string())
+        });
+        let mut engine = test_engine(false, None, commands, worker, profile, teardown.clone());
+        let told = engine
+            .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(told, expected_early);
+        assert!(engine.is_poisoned());
+        drop(engine);
+        assert_eq!(*teardown.lock().unwrap(), expected_note);
+    }
+
+    // A requested stop during post-loop verification after clean shutdown stays clean unless close fails.
+    for (scal_err, expected) in [(false, None), (true, Some(format!("{stop}; then Direct-SCAL close: session")))] {
+        let teardown = Teardown::default();
+        let last = OwnerEnd::with_stop(&teardown, || true);
+        let ended = last.close(
+            true,
+            Err(stop.into()),
+            HookSession {
+                look: Some(|| {}),
+                end: move || if scal_err { Err("session".into()) } else { Ok(()) },
+            },
+            || Ok::<_, &'static str>(()),
+            |_, _, _| {},
+        );
+        assert_eq!(ended.is_ok(), !scal_err);
+        assert_eq!(*teardown.lock().unwrap(), expected);
+    }
+
+    // The same stop with a Rapid run attached: the runner must see an unfinished session.
+    let teardown = Teardown::default();
+    let mut last = OwnerEnd::with_stop(&teardown, || true);
+    last.tell_stops();
+    let mut closes = None;
+    let ended = last.close(
+        true,
+        Err(stop.into()),
+        HookSession { look: Some(|| {}), end: || Ok(()) },
+        || Ok::<_, &'static str>(()),
+        |failed, retired, closed| closes = Some((failed, retired, closed)),
+    );
+    assert_eq!(ended.unwrap_err().to_string(), stop);
+    assert_eq!(closes, Some((true, true, true)), "the runner may still report a clean drain");
+
+    // Repeated cause wrapped by close upgrades the teardown note while still containing the early error.
+    let (commands, rx) = mpsc::sync_channel::<Request>(0);
+    let teardown = Teardown::default();
+    let note = teardown.clone();
+    let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+    let profile = live.profile_handle();
+    let worker = thread::spawn(move || {
+        let mut last = OwnerEnd::new(&note);
+        let request = rx.recv().unwrap();
+        live.begin_request(1, "K=0", "");
+        let outcome = last
+            .finish_request(
+                request.reply,
+                after_readouts(Err("completion timeout".into()), Ok(None)),
+                |s| live.end_request_with(s),
+                || Ok(()),
+            )
+            .map(|_| ());
+        assert_eq!(note.lock().unwrap().as_deref(), Some("completion timeout"));
+        last.close(
+            true,
+            outcome,
+            HookSession {
+                look: Some(|| {}),
+                end: || Err("completion timeout".into()),
+            },
+            || Ok::<_, &'static str>(()),
+            |_, _, _| {},
+        )
+        .map_err(|e| e.to_string())
+    });
+    let mut engine = test_engine(false, None, commands, worker, profile, teardown.clone());
+    let told = engine
+        .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+        .unwrap_err();
+    assert_eq!(told, "completion timeout");
+    drop(engine);
+    let full = teardown.lock().unwrap().clone().unwrap();
+    assert_eq!(full, "Direct-SCAL close: completion timeout");
+    assert!(full.contains(&told));
 }
 
 #[cfg(test)]
@@ -1806,6 +2733,16 @@ fn a_load_without_a_drafter_verifies_blocks_unless_a_diagnostic_option_is_given(
     };
     let of = |c: &EngineConfig, o: Options, [readout, resume, taps]: [bool; 3]| {
         let d = o.diagnostic(c, readout, resume, taps);
+        assert_eq!(
+            d,
+            o.diagnostic_flags(
+                readout,
+                c.q4_save_prefill.is_some(),
+                resume,
+                !c.step.profile.is_empty(),
+                taps,
+            )
+        );
         speculative::validate(c, d).map(|v| v.map(|v| (v.info().is_some(), v.max_k())))
     };
     for (ctx, patches) in [(4096, 0), (4096, 8192), (262_144, 0), (1_048_576, 8192)] {

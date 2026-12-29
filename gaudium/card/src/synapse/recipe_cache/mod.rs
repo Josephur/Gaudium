@@ -11,5 +11,5 @@ mod tests;
 pub use bindings::{verify_launch_bindings, BindingViolation, RetrievedTensorDesc};
 pub use elf::{elf_text_sha256_hex, hash_tpc_elf_normalized};
 pub use sha256::{sha256_hex, Sha256};
-pub use store::{in_use_registry, refresh_recency, RecipeCache, RECIPE_EXT, SHA256_EXT};
+pub use store::RecipeCache;
 pub(super) use store::CompileLock;

@@ -1287,8 +1287,8 @@ pub mod card {
         }
 
         /// Releases all prepared DAG programs before closing `session`.
-        pub fn release(self, session: &mut DagSession) {
-            self.vit.release(session);
+        pub fn release(self, session: &mut DagSession) -> Result<(), Error> {
+            self.vit.release(session)
         }
 
         /// Profiles one `[3, H, W]` CHW image across host stem, enter, streamed/split layers,
@@ -1902,7 +1902,7 @@ mod tests {
                 }
             }
 
-            vit.release(session);
+            vit.release(session).unwrap();
         });
     }
 
@@ -1973,7 +1973,7 @@ mod tests {
                     p.adapt_ms,
                 );
             }
-            vit.release(session);
+            vit.release(session).unwrap();
         });
     }
 

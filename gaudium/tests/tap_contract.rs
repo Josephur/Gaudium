@@ -279,6 +279,10 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
 
 #[path = "support/live_engines.rs"]
 mod engines;
+#[path = "support/ownership_tokens.rs"]
+mod ownership_tokens;
+#[path = "support/production_code.rs"]
+mod production_code;
 
 /// The engine modules a pending family's models load into.
 fn pending_module(family: ModelFamily) -> &'static str {
@@ -330,9 +334,66 @@ fn assert_on_lane_taps(family: &str, binding: &str, owners: &[&str]) {
         owner.contains("fn tell(&mut self, event: LaneEvent<'_>)") && owner.contains(".told("),
         "the lanes of `{family}` never hand the shared readers what the lane loop tells"
     );
-    assert!(owner.contains("LaneTaps::close") || owner.contains("readers.map(|r| Ok(r.close()?))"), "the lanes of `{family}` never close their readers");
+    assert!(owners.iter().any(|src| closes_lane_taps(src)), "the lanes of `{family}` never close their readers");
     for own in ["begin_with_keys(", "completed_keys(", "DirectStep {", "nic::radar::", "nic::probes::Probes"] {
         assert!(!binding.contains(own) && !owner.contains(own), "the lanes of `{family}` reach past the shared tap interface (`{own}`)");
+    }
+}
+
+/// Whether code that is not only for tests calls the shared close.
+fn closes_lane_taps(src: &str) -> bool {
+    let owner = production_code::production(src);
+    ["LaneTaps::close(", ".map(LaneTaps::close", ".map_or(Ok(()), LaneTaps::close"].iter().any(|call| {
+        let call: Vec<_> = ownership_tokens::tokens(call).into_iter().map(|(token, _)| token).collect();
+        owner.windows(call.len()).any(|at| at == call)
+    })
+}
+
+#[test]
+fn lane_tap_close_guard_requires_a_production_call() {
+    let missing = r#"
+        fn retire(readers: Option<LaneTaps>) {
+            drop(readers);
+            // readers.map(LaneTaps::close);
+            let _ = "readers.map(LaneTaps::close)";
+        }
+        #[cfg(test)]
+        mod tests { fn retire(readers: Option<LaneTaps>) { readers.map(LaneTaps::close); } }
+        #[cfg(test)]
+        #[test]
+        fn close() { LaneTaps::close(readers); }
+    "#;
+    assert!(!closes_lane_taps(missing));
+    assert!(closes_lane_taps(&format!("{missing}\nfn retire_readers() {{ readers.map(LaneTaps::close); }}")));
+    assert!(closes_lane_taps("fn retire_readers() { readers.map_or(Ok(()), LaneTaps::close); }"));
+}
+
+/// Whatever a test-only attribute stands on is skipped whole, whatever commas and braces its signature has, and
+/// nothing behind it is.
+#[test]
+fn lane_tap_close_guard_skips_whole_test_only_items() {
+    const CALL: &str = "readers.map(LaneTaps::close)";
+    let decoys = [
+        format!("#[cfg(test)] fn close(readers: R) -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(test)] fn close<A, B>(readers: R) {{ {CALL}; }}"),
+        format!("#[cfg(test)] pub(crate) const fn close<A, B>() -> Result<(A, B), String> where A: Into<B>, B: Of<A, {{ N }}> {{ {CALL} }}"),
+        format!("#[cfg(test)] #[allow(dead_code, unused)] pub async unsafe fn close() -> Map<A, B> {{ {CALL} }}"),
+        format!("#[test] fn close() -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(all(feature = \"x\", test))] fn close() -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(test)] impl Of<A, B> for Map<A, B> {{ fn close() {{ {CALL}; }} }}"),
+        format!("#[cfg(test)] const CLOSE: Of<A, B> = Of {{ a, b: |readers| {CALL} }};"),
+        format!("#[cfg(test)] use a::{{b, c}}; #[cfg(test)] type Of = fn(A, B) -> Result<(), String>; #[cfg(test)] static X: F = |r: Of<A, B>| {CALL};"),
+        format!("fn f() {{ #[cfg(test)] let closed: Result<(), String> = if x {{ {CALL} }} else {{ {CALL} }}; }}"),
+        format!("fn f() {{ #[cfg(test)] if x {{ a }} else {{ {CALL}; }} }}"),
+        format!("fn f() {{ match x {{ #[cfg(test)] A(b, c) => of::<A, B>({CALL}), _ => () }} }}"),
+        format!("struct S {{ #[cfg(test)] f: Map<A, B> }} #[cfg(test)] macro_rules! close {{ () => {{ {CALL} }}; }}"),
+    ];
+    for decoy in &decoys {
+        assert!(!closes_lane_taps(decoy), "{decoy}");
+        assert!(closes_lane_taps(&format!("{decoy} fn retire() -> Result<(), String> {{ {CALL} }}")), "{decoy}");
+    }
+    for real in ["#[cfg(any(test, x))] fn close() { CALL; }", "#[cfg(not(test))] fn close() { CALL; }", "struct S { #[cfg(test)] a: Map<A, B>, b: u8 } fn f(#[cfg(test)] a: A, b: B) { CALL; }", "fn f() { #[cfg(test)] assert!(a, b); CALL; }"] {
+        assert!(closes_lane_taps(&real.replace("CALL", CALL)), "{real}");
     }
 }
 

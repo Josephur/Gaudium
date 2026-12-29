@@ -655,7 +655,7 @@ mod tests {
                 eprintln!("{} images together in {:.1} ms", of.len(), t0.elapsed().as_secs_f64() * 1e3);
                 assert!(rows.iter().zip(alone.iter().flat_map(|(_, rows)| [rows; 3])).all(|(got, want)| got == want), "an image's rows depend on what shares its run");
             }
-            vit.release(session);
+            vit.release(session).unwrap();
         });
         assert!(worst > 0.99, "{worst}");
     }
