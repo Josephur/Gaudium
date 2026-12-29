@@ -824,24 +824,25 @@ pub(super) fn report(
     let full = raw
         .checked_next_multiple_of(4096)
         .ok_or("Direct HBM page overflow")?;
+    let taken = super::runtime::reserved(l, full, plan)?;
     r.add(CatOther, "alignment", "pages", full - raw);
     r.add(
         CatOther,
         "SCAL command memory",
         "commands",
-        plan.shared_bytes(),
+        taken.commands,
     );
     r.add(
         CatOther,
         "SCAL setup",
         "setup",
-        super::runtime::setup_bytes(l, plan),
+        taken.setup + taken.compact,
     );
     r.add(
         CatOther,
         "H6 coefficients",
         "coefficients",
-        g2cf_exec::tpc::H6_BYTES,
+        taken.coefficients,
     );
     let total = ledger
         .iter()
