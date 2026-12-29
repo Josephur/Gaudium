@@ -22,6 +22,11 @@ mod media;
 mod tests;
 
 pub use admission::{check_load, peak, share, Admitted, Stage, ROOM};
+#[doc(hidden)]
+pub use admission::{peak_in_rust, peak_index_in_rust, share_in_rust};
+#[cfg(feature = "rattle")]
+#[doc(hidden)]
+pub use admission::{peak_in_rattle, peak_index_in_rattle, share_in_rattle};
 pub use cgroup::{group_dirs, memory_group, memory_mounts, parse_cgroup, parse_meminfo_available, read_chain, MemoryHierarchy};
 pub use host::{Group, HostMemory};
 pub use map::AnonMap;

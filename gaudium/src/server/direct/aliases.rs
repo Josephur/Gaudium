@@ -50,6 +50,9 @@ use crate::engine::direct_target::{DirectTarget, FAMILIES};
 /// The card queue hands out one card.
 pub(in crate::server) const ONE_QUEUE: &str = "a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card";
 
+const Q4_ONE_LANE: &str =
+    "--q4-direct-model (1-lane) runs with --q4-direct-g2r1 reports and --q4-direct-plan token only";
+
 /// Something of each of [`FAMILIES`].
 pub type PerFamily<T> = [T; FAMILIES.len()];
 
@@ -1849,10 +1852,7 @@ pub(in crate::server) fn routes_of(
             }
             // Nothing chosen means these two. Another choice is for diagnostic runs.
             if direct::Options::choose(reader, schedule, false)? != direct::Options::TOKEN {
-                return Err(
-                    "--q4-direct-model (1-lane) runs with --q4-direct-g2r1 reports and --q4-direct-plan token only"
-                        .into(),
-                );
+                return Err(Q4_ONE_LANE.into());
             }
             let profile = profile.clone();
             if !(KV_CHUNK..=1_048_576).contains(&req_ctx) || !req_ctx.is_multiple_of(KV_CHUNK)
@@ -2122,6 +2122,27 @@ pub(in crate::server) fn routes_of(
     Ok(routes)
 }
 
+/// Checks the reader and the schedule of the Qwen4 aliases. The first load of any alias can measure its scales
+/// on a card, which comes before the routes are planned.
+// TODO(rusty-bends-overhaul): no scales are measured for a start with a reader or schedule that is not one, or
+// that an alias of one lane does not run.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_q4_choice(
+    cfg: &ServerConfig,
+    q4: Option<&DirectAliases<'_>>,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+) -> Result<(), String> {
+    use crate::engine::qwen4::direct::Options;
+    let Some(q4) = q4 else { return Ok(()) };
+    let chosen = Options::choose(reader, schedule, false)?;
+    let lanes = |id: &String| cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.parallel).unwrap_or(cfg.parallel);
+    if chosen != Options::TOKEN && q4.ids.iter().any(|id| lanes(id) == 1) {
+        return Err(Q4_ONE_LANE.into());
+    }
+    Ok(())
+}
+
 pub fn run_routed_server(
     cfg: ServerConfig,
     owners: PerFamily<Option<DirectAliases<'_>>>,
@@ -2209,6 +2230,8 @@ fn run_routed_server_inner(
         cfg.models.iter().map(|m| m.id.as_str()),
         selection.ids(),
     )?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    check_q4_choice(&cfg, owners[1].as_ref(), reader, schedule)?;
     // Scope `selection` on this thread during preflight so a refused start never overwrites
     // process-wide `SELECTION`, while keeping `log_prefill_commit` and `check_owners` in order.
     let _scoped_selection = scope_selection(&selection);

@@ -30,8 +30,7 @@ pub use gaudium_base::graph::{
     NodeId, NodeIoView, PersistentPlace, SectionId, TensorId, TensorView,
 };
 pub use recipe::{
-    load_cached_parallel, load_cached_parallel_held, recipe_load_threads, CachedRecipe,
-    CompiledRecipe, PreparedLaunch,
+    load_cached_parallel, recipe_load_threads, CachedRecipe, CompiledRecipe, PreparedLaunch,
 };
 
 /// Synapse recipe-compilation wrapper around the neutral [`gaudium_base::graph::GraphBuilder`].

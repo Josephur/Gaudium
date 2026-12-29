@@ -1,6 +1,6 @@
 //! Upload bytes of the drafter's own weights.
-use super::super::transpose_bf16;
 use super::{DraftPlan, Result};
+use crate::engine::shared::weight_pack::transpose_bf16;
 use std::borrow::Cow;
 
 impl DraftPlan {
@@ -25,10 +25,7 @@ impl DraftPlan {
             ));
         }
         Ok(match self.matrices.get(name) {
-            Some(m) => {
-                let row = 2 * (m.k * m.parts) as usize;
-                Cow::Owned(transpose_bf16(source, row, 2 * m.n as usize))
-            }
+            Some(m) => Cow::Owned(transpose_bf16(source, m.n as usize, (m.k * m.parts) as usize)),
             None => Cow::Borrowed(source),
         })
     }

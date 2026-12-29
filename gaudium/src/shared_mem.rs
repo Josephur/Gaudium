@@ -13,8 +13,10 @@ use std::ffi::{c_char, c_void, CStr};
 use std::fs::{File, OpenOptions};
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::{fs::MetadataExt, process::CommandExt};
-use std::process::Command;
+use std::os::unix::fs::MetadataExt;
+#[cfg(not(feature = "openrattle-native"))]
+use gaudium_base::process::InheritFd;
+use gaudium_base::process::Command;
 
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
@@ -56,13 +58,9 @@ fn held(place: &str) -> Option<(File, i32)> {
 /// Lets the process `cmd` starts inherit what this process made at `place`. No other process gets it.
 pub fn pass(cmd: &mut Command, place: &str) {
     if let Some((_, fd)) = held(place) {
-        // SAFETY: only a call that is allowed between fork and exec. It changes the child's descriptor alone.
-        unsafe {
-            cmd.pre_exec(move || {
-                fcntl(fd, F_SETFD, 0);
-                Ok(())
-            });
-        }
+        // SAFETY: the owner retains the mapping's file through this launch.
+        // The start clears CLOEXEC only for the requested child.
+        unsafe { cmd.inherit_fd(fd) }
     }
 }
 
@@ -258,6 +256,7 @@ impl SharedView {
 /// lets it look into no process outside. False where the kernel has none.
 #[cfg(test)]
 pub(crate) fn sandboxed(cmd: &mut Command) -> bool {
+    use std::os::unix::process::CommandExt;
     use std::ffi::c_long;
     unsafe extern "C" {
         fn syscall(n: c_long, ...) -> c_long;

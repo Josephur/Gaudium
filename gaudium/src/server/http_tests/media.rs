@@ -818,7 +818,7 @@ mod cases {
         // The Direct load keeps the image budget without requesting any graph builds.
         let (q, _) = engine_config_of(&cfg, "ds", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
-        assert!(q.vision_precompile.is_empty() && q.vision_cache_sizes.is_empty());
+        assert!(q.vision_precompile.is_empty());
         let (q, _) = engine_config_of(&cfg, "mtp", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
         // what requests may carry
@@ -869,7 +869,6 @@ mod cases {
         assert_eq!(qh.vision_device, host);
         assert_eq!(qh.vision_max_patches, 65_536);
         assert!(qh.vision_precompile.is_empty());
-        assert!(qh.vision_cache_sizes.is_empty());
         let serve_h = vision_serve_of(&cfg, "host_auto", &dir, 262_144)
             .unwrap()
             .unwrap();

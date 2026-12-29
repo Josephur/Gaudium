@@ -1761,8 +1761,6 @@ pub(super) struct PreparedBatchedRecipes {
     pub mtp_ctx: HashMap<Vec<u64>, CompiledRecipe>,
     pub mtp_blk: HashMap<(usize, u64, bool), CompiledRecipe>,
     pub max_ws: u64,
-    pub hits: u64,
-    pub built: u64,
 }
 
 pub(super) fn batched_prepare_keys(
@@ -1915,7 +1913,7 @@ pub(super) fn prepare_batched_recipes(
     let mut step = HashMap::new();
     let mut mtp_ctx = HashMap::new();
     let mut mtp_blk = HashMap::new();
-    let (mut max_ws, mut hits, mut built) = (0u64, 0u64, 0u64);
+    let mut max_ws = 0u64;
     for (i, ((target, label), gb)) in keys.into_iter().zip(graphs).enumerate() {
         let r = match std::mem::replace(&mut cached[i], Ok(None)) {
             Ok(Some(r)) => r,
@@ -1923,11 +1921,6 @@ pub(super) fn prepare_batched_recipes(
                 .compile(Arc::clone(api), cache, driver_version)
                 .map_err(|e| format!("compile {label}: {e}"))?,
         };
-        if r.from_cache {
-            hits += 1;
-        } else {
-            built += 1;
-        }
         max_ws = max_ws.max(r.ws_size);
         if verbose {
             eprintln!(
@@ -1954,8 +1947,6 @@ pub(super) fn prepare_batched_recipes(
         mtp_ctx,
         mtp_blk,
         max_ws,
-        hits,
-        built,
     })
 }
 

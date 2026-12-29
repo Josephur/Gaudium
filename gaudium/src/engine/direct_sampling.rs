@@ -127,9 +127,9 @@ pub(super) fn sample_from(
     // TODO(rusty-bends-overhaul): a draw that panics, on any thread, is an error of this call alone.
     let drawn: Vec<_> = std::thread::scope(|scope| {
         let others: Vec<_> = (1..requests.len()).map(|r| scope.spawn(move || pick(r))).collect();
-        let own = (!requests.is_empty()).then(|| catch_unwind(AssertUnwindSafe(|| pick(0))));
+        let own = (!requests.is_empty()).then(|| catch_unwind(AssertUnwindSafe(|| pick(0))).map_err(|_| ()));
         // (all are joined before the first error is looked at: one left panicked would end the scope)
-        own.into_iter().chain(others.into_iter().map(|h| h.join())).collect()
+        own.into_iter().chain(others.into_iter().map(|h| h.join().map_err(|_| ()))).collect()
     });
     drawn.into_iter().map(|d| d.map_err(|_| "Direct sample thread failed".to_string())).collect()
 }
