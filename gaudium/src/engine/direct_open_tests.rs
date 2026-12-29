@@ -373,14 +373,14 @@ fn every_direct_family_resolves_preflight_and_rejects_target_conflicts() {
         cfg.embed_mode = embed_mode;
         let load = DirectLoad::with_h6(&h6).with_gemma4_check(g4_check);
         let plan = load.preflight(&cfg).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(plan.engine, want_engine, "{name}");
-        assert_eq!(plan.spec.family, want_family, "{name}");
-        assert_eq!(plan.h6, h6, "{name}");
+        assert_eq!(plan.engine(), want_engine, "{name}");
+        assert_eq!(plan.spec().family, want_family, "{name}");
+        assert_eq!(plan.h6(), h6.as_path(), "{name}");
 
         // Explicit matching target succeeds, conflicting target fails closed.
-        let matching = load.clone().with_expected_target(plan.target);
+        let matching = load.clone().with_expected_target(plan.target());
         assert!(matching.preflight(&cfg).is_ok(), "{name}");
-        let wrong = if plan.target.engine == DirectEngine::Gemma4 {
+        let wrong = if plan.target().engine == DirectEngine::Gemma4 {
             DirectTarget::for_model(ModelFamily::Qwen3).unwrap()
         } else {
             DirectTarget::for_model(ModelFamily::Gemma4).unwrap()
@@ -395,8 +395,8 @@ fn every_direct_family_resolves_preflight_and_rejects_target_conflicts() {
     let mut cfg = EngineConfig::new(nc_dir, root.path().join("kernels"));
     cfg.cards = Some("01:00.0".into());
     let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
-    assert_eq!(plan.engine, DirectEngine::NemoChonk);
-    assert_eq!(plan.spec.family, ModelFamily::NemoChonk);
+    assert_eq!(plan.engine(), DirectEngine::NemoChonk);
+    assert_eq!(plan.spec().family, ModelFamily::NemoChonk);
 
     // Gemma 4 Assistant is a drafter, not a standalone checkpoint.
     let assist_dir = root.path().join("g4-assist");
@@ -469,7 +469,7 @@ fn embeddings_support_dense_qwen3_and_refuse_incompatible_modes() {
     cfg.embed_mode = true;
     cfg.embed_pooling = Some(PoolingType::Mean);
     let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
-    assert_eq!(plan.engine, DirectEngine::Qwen3Embed);
+    assert_eq!(plan.engine(), DirectEngine::Qwen3Embed);
 
     // Pooling without embedding mode is refused.
     let mut non_emb = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
@@ -673,7 +673,7 @@ fn specializations_and_options_are_never_silently_dropped() {
         .preflight(&mg_cfg)
         .unwrap();
     assert!(matches!(
-        plan.cfg.spec.as_ref().map(|s| &s.method),
+        plan.config().spec.as_ref().map(|s| &s.method),
         Some(SpecMethod::DFlash2 { draft_model }) if draft_model == &draft_dir
     ));
     assert!(DirectLoad::with_h6(&h6)
@@ -737,10 +737,12 @@ fn calibrator_preflight_covers_supported_collectors_and_refuses_others() {
         let plan = DirectLoad::with_h6(&h6)
             .preflight_calibrator(&cfg)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(plan.engine, want, "{name}");
-        assert_eq!(plan.cfg.precision, WeightPrecision::Bf16, "{name}");
-        assert!(plan.cfg.fp8_calibrate, "{name}");
-        assert!(!plan.ensure_first_scales, "{name}");
+        assert_eq!(plan.engine(), want, "{name}");
+        assert_eq!(plan.config().precision, WeightPrecision::Bf16, "{name}");
+        assert!(plan.config().fp8_calibrate, "{name}");
+        assert!(!plan.ensures_first_scales(), "{name}");
+        let prep_err = plan.prepare().err().expect("calibration plan must refuse prepare");
+        assert!(prep_err.contains("open_calibrator"), "{name}: {prep_err}");
 
         // Calibrator refuses multi-lane.
         let mut two = cfg.clone();
@@ -2051,11 +2053,11 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             .preflight(&cfg)
             .unwrap_or_else(|e| panic!("{label} preflight failed: {e}"));
         assert_eq!(
-            plan.cfg.step.draft_fp8_act.as_deref(),
+            plan.config().step.draft_fp8_act.as_deref(),
             Some(valid_draft_act.as_path()),
             "{label}: preflight dropped draft_fp8_act"
         );
-        let (_, _, model, block) = crate::engine::qwen3::direct::descriptor(&plan.cfg)
+        let (_, _, model, block) = crate::engine::qwen3::direct::descriptor(plan.config())
             .unwrap_or_else(|e| panic!("{label} descriptor failed: {e}"));
         assert!(model.fp8_weights && block.fp8(), "{label}: expected FP8 target + FP8 DSpine");
     }
@@ -2070,8 +2072,8 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             draft_k: vec![],
         });
         let plan = load.preflight(&cfg).unwrap();
-        assert!(plan.cfg.step.draft_fp8_act.is_none());
-        let (_, _, model, block) = crate::engine::qwen3::direct::descriptor(&plan.cfg).unwrap();
+        assert!(plan.config().step.draft_fp8_act.is_none());
+        let (_, _, model, block) = crate::engine::qwen3::direct::descriptor(plan.config()).unwrap();
         assert!(model.fp8_weights && block.fp8());
     }
 }
@@ -2338,6 +2340,61 @@ fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
                     "{name} lanes={lanes} draft_fp8={asked}: calibration must not start"
                 );
             }
+        }
+    }
+
+    // Gemma 4 refuses an orphan `--draft-beside` (valid assistant checkpoint in `cfg.draft_beside`
+    // with `cfg.spec = None`) before calibration on both 1-lane and multi-lane BF16/FP8 loads.
+    let g4_assist = root.path().join("g4-e4b-assistant");
+    fs::create_dir_all(&g4_assist).unwrap();
+    fs::write(
+        g4_assist.join("config.json"),
+        r#"{
+          "model_type": "gemma4_assistant",
+          "backbone_hidden_size": 2560,
+          "use_ordered_embeddings": false,
+          "text_config": {
+            "hidden_size": 256,
+            "intermediate_size": 2048,
+            "num_attention_heads": 4,
+            "vocab_size": 262144,
+            "num_hidden_layers": 4,
+            "num_kv_shared_layers": 4,
+            "hidden_size_per_layer_input": 0,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_global_key_value_heads": 2,
+            "global_head_dim": 512,
+            "sliding_window": 1024,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "final_logit_softcapping": null
+          }
+        }"#,
+    )
+    .unwrap();
+    for lanes in [1u64, 2] {
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+            let mut orphan = EngineConfig::new(g4.clone(), root.path().join("kernels"));
+            orphan.lanes = lanes;
+            orphan.precision = precision;
+            orphan.spec = None;
+            orphan.draft_beside = Some(g4_assist.clone());
+            let table = crate::engine::fp8_pack::act_path_of(&orphan);
+            let e_pre = load.preflight(&orphan).unwrap_err();
+            let e_prep = load.prepare(&orphan).err().unwrap();
+            let e_own =
+                crate::engine::gemma4::direct::admit_load(&orphan, false, Pending).unwrap_err();
+            for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
+                assert!(
+                    err.contains("--draft-beside"),
+                    "gemma4 orphan draft_beside lanes={lanes} {precision:?} ({where_}): {err}"
+                );
+            }
+            assert!(
+                !table.parent().unwrap().exists(),
+                "gemma4 orphan draft_beside lanes={lanes} {precision:?}: calibration must not start"
+            );
         }
     }
 }

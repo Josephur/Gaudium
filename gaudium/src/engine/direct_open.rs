@@ -271,6 +271,7 @@ impl DirectLoad {
             cfg: self.resolved(cfg, engine)?,
             specializations: self.specializations.clone(),
             ensure_first_scales: self.ensure_first_scales,
+            calibrating: false,
         };
         plan.admit()?;
         Ok(plan)
@@ -330,6 +331,7 @@ impl DirectLoad {
             cfg: cal_cfg,
             specializations: self.specializations.clone(),
             ensure_first_scales: false,
+            calibrating: true,
         };
         plan.admit_calibrator()?;
         Ok(plan)
@@ -416,17 +418,64 @@ impl DirectLoad {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const NO_CALIBRATOR: &str = "Direct FP8 calibration supports Qwen3, Qwen4, Gemma 4 and Muse Glimmer";
 
-/// Validated standalone Direct load plan produced by [`DirectLoad::preflight`].
+/// Validated standalone Direct load plan produced by [`DirectLoad::preflight`] or
+/// [`DirectLoad::preflight_calibrator`]. All fields are immutable so callers cannot mutate
+/// placement, precision, or option settings after admission.
+// TODO(rusty-bends-overhaul): a DirectPlan is constructed only by preflight / preflight_calibrator
+// and cannot be mutated before prepare() or open().
 #[derive(Debug, Clone)]
 pub struct DirectPlan {
-    pub spec: ModelSpec,
-    pub target: DirectTarget,
-    pub engine: DirectEngine,
-    pub h6: PathBuf,
-    pub nic: Option<PathBuf>,
-    pub cfg: EngineConfig,
-    pub specializations: DirectSpecializations,
-    pub ensure_first_scales: bool,
+    spec: ModelSpec,
+    target: DirectTarget,
+    engine: DirectEngine,
+    h6: PathBuf,
+    nic: Option<PathBuf>,
+    cfg: EngineConfig,
+    specializations: DirectSpecializations,
+    ensure_first_scales: bool,
+    calibrating: bool,
+}
+
+impl DirectPlan {
+    /// Resolved checkpoint model specification.
+    pub fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+
+    /// Resolved checkpoint-level Direct target family.
+    pub fn target(&self) -> DirectTarget {
+        self.target
+    }
+
+    /// Resolved Direct engine variant (including embedding and self-check modes).
+    pub fn engine(&self) -> DirectEngine {
+        self.engine
+    }
+
+    /// Validated H6 coefficient file path.
+    pub fn h6(&self) -> &std::path::Path {
+        &self.h6
+    }
+
+    /// Optional validated staged NIC profile directory.
+    pub fn nic(&self) -> Option<&std::path::Path> {
+        self.nic.as_deref()
+    }
+
+    /// Resolved [`EngineConfig`] as admitted by the target Direct owner.
+    pub fn config(&self) -> &EngineConfig {
+        &self.cfg
+    }
+
+    /// Validated per-family Direct specializations attached to this plan.
+    pub fn specializations(&self) -> &DirectSpecializations {
+        &self.specializations
+    }
+
+    /// Whether [`Self::prepare`] will ensure first-load FP8 activation scales when needed.
+    pub fn ensures_first_scales(&self) -> bool {
+        self.ensure_first_scales
+    }
 }
 
 /// Validates embedding mode, pooling, and batch size against the resolved checkpoint before owner
@@ -474,9 +523,6 @@ fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> 
     }
     if cfg.draft_beside.is_some() && engine != DirectEngine::Gemma4 {
         return Err("--draft-beside is supported on Direct Gemma 4 only".into());
-    }
-    if cfg.q4_step_prefill {
-        return Err("--q4-step-prefill requires Wave MME".into());
     }
     check_rope_scaling(cfg, spec)?;
     check_direct_load(cfg, engine)
@@ -737,14 +783,19 @@ impl DirectPlan {
     /// Transitions a validated [`DirectPlan`] into [`PreparedDirect`]: ensures first-load FP8
     /// activation scales when configured, and materializes any edited-weight view.
     pub fn prepare(self) -> Result<PreparedDirect, String> {
+        if self.calibrating {
+            return Err(
+                "calibration plans open through DirectLoad::open_calibrator, not DirectPlan::prepare"
+                    .into(),
+            );
+        }
         let cfg = self.cfg.clone();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.ensure_first_scales
             && self.target.measures_scales()
             && super::first_scales::needed(&cfg)
         {
-            // Minutes of card time follow. A plan whose fields were changed since its preflight is
-            // admitted as it is now, by the same check.
+            // Minutes of card time follow; re-check owner admission before calibration starts.
             self.admit()?;
             super::first_scales::ensure(&cfg, &self.h6, false)?;
         }

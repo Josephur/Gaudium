@@ -295,7 +295,12 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                     .parse()
                     .map_err(|_| "invalid --seed".to_string())?;
             }
-            "--sampling" => samplings.push(next_val(&mut i, "--sampling")?),
+            "--sampling" => {
+                // Validate the syntax before setup; apply the settings to the final defaults below.
+                let raw = next_val(&mut i, "--sampling")?;
+                parse_sampling(&raw, &params)?;
+                samplings.push(raw);
+            }
             "--coupled" => {
                 params.coupled = parse_switch(&next_val(&mut i, "--coupled")?, "--coupled")?
             }
@@ -1439,30 +1444,15 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     if q4 {
         direct_load = direct_load.with_qwen4_options(Some(direct_options));
     }
-    let prepared = direct_load.prepare(&cfg)?;
-    let dfusion = df_options.map(|opts| {
-        gaudium::dfusion::Runtime::open(opts, prepared.config(), direct_generation, tok.clone())
-    }).transpose()?;
-    // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
-    gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = match prepared.open_or_check(&all_prompts, params.max_new)? {
-        gaudium::engine::DirectOpened::Checked => return Ok(()),
-        gaudium::engine::DirectOpened::Engine(engine) => engine,
+    // Resolve sampler settings and `--sweep-draft-k` before preparation, calibration, or card open.
+    let mut settings: Vec<Qwen3GenParams> = if samplings.is_empty() {
+        vec![params.clone()]
+    } else {
+        samplings
+            .iter()
+            .map(|raw| parse_sampling(raw, &params))
+            .collect::<Result<Vec<_>, _>>()?
     };
-    if let Some(v) = vision_in {
-        engine.set_request_images(v.images.clone())?;
-    }
-    engine.set_request_audio(audio_clips.clone())?;
-
-    // Sampler settings every request runs under (`--sampling`, else the single base setting).
-    let mut settings: Vec<Qwen3GenParams> = Vec::new();
-    for raw in &samplings {
-        settings.push(parse_sampling(raw, &params)?);
-    }
-    if settings.is_empty() {
-        settings.push(params.clone());
-    }
-    // `--sweep-draft-k`: every setting once per listed width (fixed), then with the width policy
     if sweep_draft_k {
         let widths: Vec<u64> = cfg.spec.as_ref().map_or(Vec::new(), |s| s.draft_k.clone());
         if widths.len() < 2 {
@@ -1478,6 +1468,22 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             settings.push(p);
         }
     }
+
+    let prepared = direct_load.prepare(&cfg)?;
+    let dfusion = df_options.map(|opts| {
+        gaudium::dfusion::Runtime::open(opts, prepared.config(), direct_generation, tok.clone())
+    }).transpose()?;
+    // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
+    gaudium::signals::install();
+    let mut engine: Box<dyn GenEngine> = match prepared.open_or_check(&all_prompts, params.max_new)? {
+        gaudium::engine::DirectOpened::Checked => return Ok(()),
+        gaudium::engine::DirectOpened::Engine(engine) => engine,
+    };
+    if let Some(v) = vision_in {
+        engine.set_request_images(v.images.clone())?;
+    }
+    engine.set_request_audio(audio_clips.clone())?;
+
     let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
     let mut replies: Vec<Vec<i32>> = Vec::new();
     // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only

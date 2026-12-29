@@ -108,6 +108,7 @@ fn cli_stderr(model_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
 /// down everything else it is started for, which is how a test sees that nothing was.
 #[cfg(target_os = "linux")]
 struct Children {
+    program: PathBuf,
     log: PathBuf,
     env_log: PathBuf,
 }
@@ -140,7 +141,11 @@ impl Children {
         let env_log = program.with_file_name("started.env");
         let _ = fs::remove_file(&log);
         let _ = fs::remove_file(&env_log);
-        Self { log, env_log }
+        Self {
+            program: program.clone(),
+            log,
+            env_log,
+        }
     }
 
     /// The command lines it was started with since [`Self::named`], the contract left out.
@@ -508,9 +513,23 @@ fn load_engine_and_cli_match_on_missing_h6_for_every_direct_owner() {
             cfg.cards = Some("01:00.0,02:00.0,03:00.0,04:00.0".into());
         }
         let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(plan.engine, want_engine, "{name}");
-        assert_eq!(plan.target.flag, flag, "{name}");
+        assert_eq!(plan.engine(), want_engine, "{name}");
+        assert_eq!(plan.target().flag, flag, "{name}");
+        assert_eq!(plan.h6(), h6.as_path(), "{name}");
+        assert!(plan.nic().is_none(), "{name}");
+        assert_eq!(plan.config().model_dir, dir, "{name}");
+        assert!(plan.spec().vocab > 0, "{name}");
+        assert!(!plan.specializations().gemma4_check, "{name}");
+        assert!(plan.ensures_first_scales(), "{name}");
     }
+    // Calibrator plans stay immutable and cannot be prepared as live engines.
+    let q3 = s.checkpoint("q3-cal-plan", "config.json", QWEN3_CONFIG);
+    let q3_cfg = EngineConfig::new(q3, s.0.join("missing-kernels"));
+    let cal_plan = DirectLoad::with_h6(&h6).preflight_calibrator(&q3_cfg).unwrap();
+    assert!(!cal_plan.ensures_first_scales());
+    assert!(cal_plan.config().fp8_calibrate);
+    let prep_err = cal_plan.prepare().err().expect("calibration plan must refuse prepare");
+    assert!(prep_err.contains("open_calibrator"), "{prep_err}");
 }
 
 #[test]
@@ -1431,6 +1450,52 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
             .expect("q3 gdn_verify=Mme without asked must fail prepare");
         assert!(err.contains("--gdn-verify"), "q3 gdn_verify=Mme: {err}");
         assert_eq!(children.started(), Vec::<String>::new(), "q3 gdn_verify=Mme must start no calibration");
+
+        // Gemma 4 with an orphan `--draft-beside` (valid assistant checkpoint, `cfg.spec = None`)
+        // must fail prepare with zero calibration spawns on 1-lane and 2-lane FP8 loads.
+        let g4_assist = s.checkpoint(
+            "g4-k0-assistant",
+            "config.json",
+            r#"{
+  "model_type": "gemma4_assistant",
+  "backbone_hidden_size": 2560,
+  "use_ordered_embeddings": false,
+  "text_config": {
+    "hidden_size": 256,
+    "intermediate_size": 2048,
+    "num_attention_heads": 4,
+    "vocab_size": 262144,
+    "num_hidden_layers": 4,
+    "num_kv_shared_layers": 4,
+    "hidden_size_per_layer_input": 0,
+    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "num_global_key_value_heads": 2,
+    "global_head_dim": 512,
+    "sliding_window": 1024,
+    "hidden_activation": "gelu_pytorch_tanh",
+    "final_logit_softcapping": null
+  }
+}"#,
+        );
+        for lanes in [1u64, 2] {
+            let mut orphan = EngineConfig::new(g4_dir.clone(), s.0.join("missing-kernels"));
+            orphan.lanes = lanes;
+            orphan.precision = WeightPrecision::Fp8;
+            orphan.spec = None;
+            orphan.draft_beside = Some(g4_assist.clone());
+            let err = DirectLoad::with_h6(&h6)
+                .prepare(&orphan)
+                .err()
+                .unwrap_or_else(|| panic!("gemma4 orphan draft_beside lanes={lanes} must fail prepare"));
+            assert!(err.contains("--draft-beside"), "gemma4 orphan lanes={lanes}: {err}");
+            assert_eq!(
+                children.started(),
+                Vec::<String>::new(),
+                "gemma4 orphan draft_beside lanes={lanes} must start no calibration"
+            );
+        }
     }
 }
 
@@ -2003,5 +2068,60 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
                 && !err.contains("--draft-fp8-calibrate"),
             "CLI Qwen3 positive {label} did not load and admit valid draft table: {err}"
         );
+    }
+
+    // Plain Gemma 4 CLI `--generate` must reject `--sweep-draft-k` and invalid `--sampling`
+    // (individually and combined, BF16 and FP8 without an activation table) before preparation,
+    // calibration, or worker/card open.
+    let g4 = s.checkpoint("g4-cli-early", "config.json", &gemma4_config());
+    write_tiny_tokenizer(&g4);
+    let children = Children::named();
+    for precision in ["bf16", "fp8"] {
+        for (label, extra, needle) in [
+            ("--sampling invalid", vec!["--sampling", "invalid"], "invalid --sampling"),
+            (
+                "--sweep-draft-k without --spec",
+                vec!["--sweep-draft-k"],
+                "--sweep-draft-k needs --spec with several --draft-k widths",
+            ),
+            (
+                "combined --sampling invalid --sweep-draft-k",
+                vec!["--sampling", "invalid", "--sweep-draft-k"],
+                "invalid --sampling",
+            ),
+            (
+                "combined valid --sampling with invalid --sweep-draft-k",
+                vec!["--sampling", "0.7:40:0.95", "--sweep-draft-k"],
+                "--sweep-draft-k needs --spec with several --draft-k widths",
+            ),
+        ] {
+            let mut args = vec![
+                "--generate",
+                "--precision",
+                precision,
+                "--prompt-ids",
+                "0,1",
+                "--h6",
+                h6.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            let err = cli_stderr(
+                &g4,
+                &args,
+                &[
+                    ("GAUDIUM_CHILD_PROGRAM", children.program.to_str().unwrap()),
+                    ("GAUDIUM_FP8_ACT", ""),
+                ],
+            );
+            assert!(
+                err.contains(needle),
+                "CLI Gemma4 {precision} {label} missing {needle:?}: {err}"
+            );
+            assert_eq!(
+                children.started(),
+                Vec::<String>::new(),
+                "CLI Gemma4 {precision} {label} must not start calibration or workers"
+            );
+        }
     }
 }

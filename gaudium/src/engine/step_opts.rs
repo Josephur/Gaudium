@@ -327,12 +327,12 @@ impl StepOpts {
         self.draft_lookup_check = false;
     }
 
-    /// Refuses SynapseAI-only drafter steering and decode-step flags that Direct engines do not
-    /// implement, without rejecting defaults (including explicit `--draft-lookup 0` opt-out).
-    /// Destructures `Self` exhaustively so any new `StepOpts` field must be classified for Direct.
+    /// Lists every SynapseAI-only drafter steering or decode-step flag set in `self` (excluding
+    /// defaults and explicit `--draft-lookup 0` opt-out). Destructures `Self` exhaustively so any
+    /// new `StepOpts` field must be classified for Direct.
     // TODO(rusty-bends-overhaul): every non-default StepOpts field is either honoured by the
-    // selected Direct engine (and forwarded to any worker) or refused ahead of calibration/card open.
-    pub(crate) fn check_direct_step_flags(&self, engine: &str) -> Result<(), String> {
+    // selected Direct engine (and forwarded to any worker) or reported here for upfront refusal.
+    pub(crate) fn direct_unsupported_flags(&self) -> Vec<&'static str> {
         let Self {
             // Checked by `option_support::LoadOption` across all Direct engines:
             profile: _,
@@ -368,7 +368,7 @@ impl StepOpts {
             k0_hold,
         } = self;
 
-        let bad = [
+        [
             (draft_block.is_some(), "--draft-block"),
             (draft_gate.is_some(), "--draft-gate"),
             (draft_gate_min.is_some(), "--draft-gate-min"),
@@ -388,8 +388,16 @@ impl StepOpts {
             (gdn_fast_rows.is_some(), "--gdn-fast-rows"),
             (!*k0_pipeline, "--k0-pipeline"),
             (*k0_hold != DEFAULT_K0_HOLD, "--k0-hold"),
-        ];
-        if let Some((_, flag)) = bad.into_iter().find(|(asked, _)| *asked) {
+        ]
+        .into_iter()
+        .filter_map(|(asked, flag)| asked.then_some(flag))
+        .collect()
+    }
+
+    /// Refuses SynapseAI-only drafter steering and decode-step flags that Direct engines do not
+    /// implement, without rejecting defaults (including explicit `--draft-lookup 0` opt-out).
+    pub(crate) fn check_direct_step_flags(&self, engine: &str) -> Result<(), String> {
+        if let Some(flag) = self.direct_unsupported_flags().into_iter().next() {
             return Err(format!(
                 "{engine} does not support {flag} (SynapseAI-only decode/drafter steering option)"
             ));

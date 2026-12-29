@@ -149,6 +149,10 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;
     let ctx = check_context(cfg.max_ctx, limit)?;
+    // TODO(rusty-bends-overhaul): `--draft-beside` is never admitted without a primary drafter in `cfg.spec`.
+    if cfg.spec.is_none() && cfg.draft_beside.is_some() {
+        return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
+    }
     let beside = cfg.draft_beside.as_ref().map(|dir| G4SpecCfg::beside(dir));
     let mut draft = Vec::new();
     for own in cfg.spec.as_ref().map(G4SpecCfg::open).into_iter().chain(beside) {
@@ -164,7 +168,7 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
         }
         draft.push((own, sizes));
     }
-    if draft.is_empty() && cfg.draft_beside.is_some() || matches!(&draft[..], [a, b] if a.1.maker() == b.1.maker()) {
+    if matches!(&draft[..], [a, b] if a.1.maker() == b.1.maker()) {
         return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
     }
     // TODO(rusty-bends-overhaul): a K=0 Gemma 4 Direct load never silently discards `--draft-fp8`
