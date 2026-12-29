@@ -7,7 +7,7 @@
 //! case the caller reads the whole row, whose pick is [`crate::sampler_penalty::pick_masked_at`].
 use super::{
     direct_row_list::{self, bits_of, key_of, score, LANES},
-    qwen3::samp_rt::dev_params,
+    shared::sampling::dev_params,
     GenParams,
 };
 use crate::{

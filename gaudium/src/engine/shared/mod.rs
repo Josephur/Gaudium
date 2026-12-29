@@ -6,7 +6,6 @@ pub mod config;
 pub mod direct_context;
 pub mod drafts;
 pub mod fork_record;
-pub mod gdn_prefill;
 pub mod gen_params;
 pub mod gen_report;
 pub mod image_rows;

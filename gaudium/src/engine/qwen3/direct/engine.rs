@@ -3,7 +3,7 @@
 //! failure retires the engine, including its optional NIC workers.
 use super::{
     runtime,
-    spec::{readout::SpecInfo, SpecConfig, SpecMethod},
+    spec::{SpecConfig, SpecInfo, SpecMethod},
     Drafter, ModelSpec,
 };
 use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
@@ -852,6 +852,18 @@ pub(super) fn report(
         return Err("Direct Qwen3 memory plan mismatch".into());
     }
     Ok(r)
+}
+
+/// The largest memory plan of a load of `model` with `ctx` positions, one lane, no drafter and no images.
+pub(crate) fn plain_report(model: &ModelSpec, ctx: u64) -> Reply<MemReport> {
+    let mut cfg = EngineConfig::new(Default::default(), Default::default());
+    cfg.max_ctx = ctx;
+    cfg.vision_max_patches = 0;
+    use crate::engine::fp8_graph::WeightPrecision;
+    cfg.precision = if model.fp8_weights { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
+    let model = qualify(model.clone(), &cfg, "memory plan")?;
+    let plans = runtime::plans(&cfg, &model, &Proposals::Plain, false, Some(false)).map_err(|e| e.to_string())?;
+    plans.into_iter().map(|p| p.report).max_by_key(MemReport::total_bytes).ok_or_else(|| "missing Direct plans".into())
 }
 
 pub(crate) fn serving_plans(

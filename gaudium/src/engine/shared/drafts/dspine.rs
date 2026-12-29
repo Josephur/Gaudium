@@ -27,63 +27,25 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::time::Instant;
 
-use crate::engine::graph_shared::select_exact_bindings;
 use crate::engine::packer::WeightPacker;
 use crate::engine::shared::wave_graph::{add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
-use crate::synapse::device::{HpuDevice, PinnedBuf};
-use crate::synapse::ffi::SynapseApi;
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
-use crate::synapse::recipe_cache::RecipeCache;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::synapse::recipe_cache::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::verified::{
-    ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_lookup_cut, ds_lookup_extends,
-    ds_lookup_used, ds_lookup_valid, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, ds_walk_whole,
-    lane256, LookupMode,
+    ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, lane256, LookupMode,
 };
 
 #[path = "packer_dspine.rs"]
 mod packer_dspine;
 pub use packer_dspine::build_serial_tables;
-
-/// Kernel ELFs of the drafter passes.
-pub const DSPINE_ELFS: &[&str] = &[
-    "GAUDIUM_DFAPREP_ELF",
-    "GAUDIUM_DFCTX_ELF",
-    "GAUDIUM_DSSOFT_ELF",
-    "GAUDIUM_DFPOST_ELF",
-    "GAUDIUM_DFTOPK1_ELF",
-    "GAUDIUM_DFTOPK2_ELF",
-    "GAUDIUM_DFWALK_ELF",
-    "GAUDIUM_DFIDS_ELF",
-    "GAUDIUM_DFNEXT_ELF",
-    "GAUDIUM_DSREAD_ELF",
-    "GAUDIUM_DSCODES_ELF",
-    "GAUDIUM_DSMSG_ELF",
-    "GAUDIUM_DSFINISH_ELF",
-    "GAUDIUM_DSBASE_ELF",
-    "GAUDIUM_DSSCORE_ELF",
-];
-
-/// Kernel ELFs of the ring form of the context caches ([`DSpineCfg::ring`]), served by the step
-/// glue library.
-pub const DSPINE_RING_ELFS: &[&str] = &["GAUDIUM_DSCTXR_ELF", "GAUDIUM_DSSOFTR_ELF"];
-
-/// Kernel ELFs of the prompt-lookup rows ([`DSpineCfg::lookup`]) without the gate.
-pub const DSPINE_LOOKUP_ELFS: &[&str] = &["GAUDIUM_PLDSCAN_ELF", "GAUDIUM_PLDTAIL_ELF"];
-/// Kernel ELFs of the lookup rows with a longer match or a branch ([`DSpineCfg::lookup_x`]),
-/// served by the step glue library, and of their gated tail.
-pub const DSPINE_LOOKUPX_ELFS: &[&str] = &["GAUDIUM_PLDSCANX_ELF", "GAUDIUM_PLDTAILX_ELF"];
-pub const DSPINE_LOOKUPX_GATE_ELF: &str = "GAUDIUM_PLDTAILXG_ELF";
 
 pub use crate::engine::shared::spec::lookup::{LOOKUP_MATCH_CLASSIC, LOOKUP_MATCH_MAX, LOOKUP_NMIN, LOOKUP_NMIN_GATED};
 /// Default of [`DSpineCfg::lookup_branch_min`]: measured on the card at 131K, a branch for a
@@ -135,8 +97,8 @@ pub const GATE_WORDS: u64 = 4;
 
 /// The gated walk's thresholds on the card, `[pskip, pcut, smin, 0]` (f32): read by the walk
 /// kernel at run time, so one set of step recipes serves every setting. Entry 3 (read by the
-/// gated lookup tail) is the lookup branch's match threshold, which the host moves during a
-/// request (`spec::BranchThreshold`).
+/// gated lookup tail) is the lookup branch's match threshold, which the host may
+/// move during a request.
 pub const GATE_CFG: &str = "ds_gate_cfg";
 
 /// Default of [`DSpineCfg::gate_cut`]: the chain probability above which the walk trusts a draft.
@@ -144,117 +106,8 @@ pub const GATE_CFG: &str = "ds_gate_cfg";
 /// lookup rows the step more often where the block's own drafts are poor (long contexts).
 pub const GATE_CUT: f32 = 0.5;
 
-/// Kernel ELFs of the gated steps ([`DSpineCfg::gate`]), served by the step glue library.
-pub const DSPINE_GATE_ELFS: &[&str] = &["GAUDIUM_DSGWALK_ELF", "GAUDIUM_ACCEPTTN_ELF"];
-
-/// What the `x` lookup kernels lay out for the next step ([`lookup_twin`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LookupTwin {
-    /// The next step's ids, `w` of them.
-    pub ids: Vec<i32>,
-    /// Its valid rows (what a gated tail writes; without the gate every row runs).
-    pub valid: u64,
-    /// Tokens of the match (0 = none) and where it ended (-1 = none).
-    pub n: u64,
-    pub p: i64,
-    /// The lookup rows were laid out.
-    pub used: bool,
-}
-
-/// Host twin of `gaudium_pld_scanx` + `gaudium_pld_tailx`: the next step's ids and valid rows.
-/// `seq` = the request's tokens up to and including the next step's root (image positions of the
-/// prompt as -1), `chain` = the root and the block's drafts, `vw` = the valid rows the walk gave
-/// its chain and `cf` = the rows it trusts (without the gate: the whole block for both), `w` =
-/// ids of a step. Every decision is the verified core's; this function only walks the tokens.
-#[allow(clippy::too_many_arguments)]
-pub fn lookup_twin(
-    seq: &[i32],
-    chain: &[i32],
-    vw: u64,
-    cf: u64,
-    w: usize,
-    mode: LookupMode,
-    ncap: u64,
-    nmin_t: u64,
-    nmin_b: u64,
-    lcap: u64,
-) -> LookupTwin {
-    let k = chain.len() as u64 - 1;
-    let c = ds_lookup_cut(mode, k, cf) as usize;
-    let whole = ds_walk_whole(cf, k);
-    let s: Vec<i32> = seq.iter().chain(&chain[1..=c]).copied().collect();
-    let e = s.len() - 1;
-    // the longest suffix of `s` (at most `ncap` tokens) that also ends earlier, most recent first
-    let (mut n, mut p) = (0u64, -1i64);
-    // (a key whose last token is an image position matches nothing: the rule of every other
-    // token of the key, asked for the first)
-    if ds_lookup_extends(s[e] < 0, true) {
-        for q in (1..e).rev() {
-            if s[q] != s[e] {
-                continue;
-            }
-            let mut m = 1usize;
-            while (m as u64) < ncap && q >= m && ds_lookup_extends(s[e - m] < 0, s[q - m] == s[e - m]) {
-                m += 1;
-            }
-            if m as u64 > n {
-                n = m as u64;
-                p = q as i64;
-                if n >= ncap {
-                    break;
-                }
-            }
-        }
-    }
-    // token `i` after the match (periodic beyond the end: a repeat continues itself)
-    let cont = |i: usize| -> i32 {
-        let pu = p as usize;
-        let mut q = pu + 1 + i;
-        while q > e {
-            q -= e - pu;
-        }
-        s[q]
-    };
-    let rows = w - 1 - c;
-    let r = if !whole && lcap > 0 { rows.min(lcap as usize) } else { rows };
-    let first_ok = p >= 0 && r > 0 && cont(0) >= 0;
-    let used = ds_lookup_used(mode, whole, n, nmin_t, nmin_b, first_ok);
-    let mut ids: Vec<i32>;
-    let mut g = 0u64;
-    if used {
-        ids = chain[..=c].to_vec();
-        let mut last = chain[c];
-        let mut cut = false;
-        for i in 0..rows {
-            if !cut && i < r {
-                let v = cont(i);
-                if v < 0 {
-                    cut = true;
-                } else {
-                    last = v;
-                    g = i as u64 + 1;
-                }
-            }
-            ids.push(last);
-        }
-    } else {
-        ids = chain.to_vec();
-        ids.resize(w, chain[k as usize]);
-    }
-    LookupTwin {
-        ids,
-        valid: ds_lookup_valid(used, c as u64, g, vw, k, w as u64),
-        n,
-        p,
-        used,
-    }
-}
-
 /// The accept's own output in a gated step (the walk hands it on as entry 0 of `a_out`).
 pub const GATE_ACCEPTED: &str = "acc_a";
-
-/// Valid rows the host writes for a request's first step: more than any step has.
-pub const GATE_ALL_ROWS: i32 = 64;
 
 /// Slots a context ring keeps beyond a window and the rows of one context pass: the softmax
 /// kernel sweeps 128-aligned slot ranges, and the two ranges of a wrapped window must not meet.
@@ -269,23 +122,10 @@ pub fn ring_rows(window: u64, pass_rows: u64) -> u64 {
 
 /// The card's word for a context floor (`lim[0]`): 0 and "no bound" are the same to the ring
 /// softmax, so a cold request keeps the load-time value.
+#[cfg(test)]
 pub fn floor_word(floor: u64) -> Result<i32, String> {
     let v = i32::try_from(floor).map_err(|_| format!("draft context floor {floor}"))?;
     Ok(if v == 0 { -1 } else { v })
-}
-
-/// Writes a context floor to a drafter's bound tensor `{floor, -1}` at `addr`.
-pub fn upload_floor(
-    dev: &HpuDevice,
-    stage_io: &mut PinnedBuf,
-    addr: u64,
-    v: i32,
-) -> Result<(), String> {
-    let buf = stage_io.as_mut_slice();
-    buf[..4].copy_from_slice(&v.to_le_bytes());
-    buf[4..8].copy_from_slice(&(-1i32).to_le_bytes());
-    dev.copy_h2d_pinned_sync(stage_io, 8, addr)
-        .map_err(|e| format!("draft context floor H2D: {e}"))
 }
 
 /// Drafter attention shape fixed by the shared block-attention kernels: 32 query / 8 KV heads x 128.
@@ -298,7 +138,7 @@ const TOPK: u64 = 16;
 const TOPK_CH: u64 = 32;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
 pub use super::draft_context::ROPE_PAD;
-use super::draft_context::{context_inputs_graph, rope_tables, write_slots};
+use super::draft_context::{rope_tables, write_slots};
 
 /// The checkpoint contract read from `<draft dir>/config.json`.
 #[derive(Debug, Clone, PartialEq)]
@@ -344,8 +184,7 @@ pub struct DSpineCfg {
     /// learns from; they are never fewer rows computed.
     pub gate_cut: f32,
     /// Run option (experiment): with `gate` and several verify widths, the width policy keeps
-    /// its acceptance per kind of report the walk and the lookup tail last gave
-    /// (`spec::SignalPolicy`).
+    /// its acceptance per kind of report the walk and the lookup tail last gave.
     pub gate_width: bool,
     /// Run option (experiment): prompt-lookup rows a step appends to the next block's ids
     /// (`next_ids` = the block's `block` ids, then `lookup` tokens that followed the most recent
@@ -360,7 +199,7 @@ pub struct DSpineCfg {
     /// Tokens a match needs before lookup rows replace the drafts of a cut chain (the strict
     /// threshold: what a request starts with and returns to when the branch's rows fail).
     pub lookup_branch_min: u64,
-    /// The threshold while the branch's rows are being accepted (`spec::BranchThreshold`); at
+    /// The threshold while the branch's rows are being accepted; at
     /// or above `lookup_branch_min`: one fixed threshold.
     pub lookup_branch_low: u64,
     /// Most lookup rows at a cut chain (0 = as many as the step has rows).
@@ -368,7 +207,7 @@ pub struct DSpineCfg {
     /// Run option (experiment): a gated step is launched after the step before it completed
     /// (its width follows that step's own valid rows).
     pub gate_fresh: bool,
-    /// Debug: the host recomputes every step's lookup rows ([`lookup_twin`]).
+    /// Debug: the host recomputes every step's lookup rows.
     pub lookup_check: bool,
 }
 
@@ -770,6 +609,7 @@ pub(crate) fn write_test_headers(dir: &Path, skip: Option<&str>, zero_bytes: Opt
     super::dflash2::write_sparse_bf16_headers(dir, &tensors, skip, zero_bytes);
 }
 
+#[cfg(test)]
 pub fn is_drafter_kv(name: &str) -> bool {
     drafter_layer_suffix(name).is_some_and(|s| s == "kcache" || s == "vcache")
 }
@@ -1280,12 +1120,6 @@ fn split_cols_by(
     parts
 }
 
-/// The groups of `x {d, sum ts}` as intermediates `{d, ts[j]}` named `<name>_g<j>`, split by the
-/// node `<name>_split` (also for one group): the lane graphs of every family.
-pub fn split_groups(gb: &mut NeutralGraph, x: TensorId, dt: SynDataType, d: u64, ts: &[u64], name: &str) -> Vec<TensorId> {
-    split_cols_by(gb, x, dt, d, ts, &format!("{name}_split"), |j| format!("{name}_g{j}"))
-}
-
 /// The rows of several slots side by side, slot by slot (`ln_pack_end`): what a packed tensor has.
 pub fn packed_rows(widths: &[u64]) -> u64 {
     widths
@@ -1730,64 +1564,6 @@ fn append_spine_layer(
 /// offline study of this drafter family.
 pub const CWALK_ALPHA: f32 = 1.0;
 
-/// The block `[anchor, mask x (block - 1)]` at positions `cur_blk + t` -> `block - 1` drafts.
-///
-/// `coupled` (the recipes of sampled requests): the serial walk is `gaudium_ds_cwalk`, which
-/// draws every draft as the verify row that will check it draws its token: the argmax over the
-/// row's 16 candidates of the calibrated score over the temperature plus the sampler's noise
-/// `g(seed, n, candidate)`, `n = cur_blk + row` = the draft's sequence index, with the request's
-/// support rules applied to the 16 values. A request with coupling off walks greedily in the
-/// same kernel (a flag of `samp_i`). The drafts stay proposals either way.
-#[allow(clippy::too_many_arguments)]
-pub fn append_block_pass(
-    gb: &mut NeutralGraph,
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    ids_blk: TensorId,
-    cur_blk: TensorId,
-    fix: TensorId,
-    rope_c: TensorId,
-    rope_s: TensorId,
-    lmax: u64,
-    coupled: bool,
-) -> BlockOut {
-    use crate::engine::sampler::{SAMP_F, SAMP_I};
-    append_block_pass_p(
-        gb, "", spec, dc, ids_blk, cur_blk, fix, rope_c, rope_s, lmax, coupled, (SAMP_F, SAMP_I),
-    )
-}
-
-/// [`append_block_pass`] with the pass's own tensors named after `pfx` and the coupled walk
-/// reading the request parameters `samp` (`(samp_f, samp_i)` names): one lane's block in a
-/// batched step.
-#[allow(clippy::too_many_arguments)]
-pub fn append_block_pass_p(
-    gb: &mut NeutralGraph,
-    pfx: &str,
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    ids_blk: TensorId,
-    cur_blk: TensorId,
-    fix: TensorId,
-    rope_c: TensorId,
-    rope_s: TensorId,
-    lmax: u64,
-    coupled: bool,
-    samp: (&str, &str),
-) -> BlockOut {
-    let slot = BlkSlot {
-        pfx: pfx.to_string(),
-        ids_blk,
-        cur_blk,
-        fix,
-        samp: (samp.0.to_string(), samp.1.to_string()),
-        gate: None,
-    };
-    append_block_pass_slots(gb, pfx, spec, dc, &[slot], rope_c, rope_s, lmax, coupled)
-        .pop()
-        .expect("one slot")
-}
-
 /// The draft blocks of several slots in one launch: the embedding, every layer's projections,
 /// MLP and bridge GEMMs, the final norm and the readout run once over every slot's block rows
 /// (each weight read once); each slot's attention, candidates' base and score, and walk run on
@@ -2226,71 +2002,6 @@ pub fn append_lookup_tail(
     );
 }
 
-/// Neutral drafter context graph for a prefill tile of `t` rows.
-pub fn build_ctx_graph_ir(
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    t: u64,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-) -> NeutralGraph {
-    context_inputs_graph(
-        format!("g_spec_dsctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
-        |gb, hs, cursor, depth, nofix, rc, rs| {
-            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
-        },
-    )
-}
-
-/// Drafter context for a prefill tile of `t` rows (`df_tap{i}` = the tile's tap outputs).
-pub fn build_ctx_graph(
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    t: u64,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-) -> GraphBuilder {
-    build_ctx_graph_ir(spec, dc, t, lmax, elf_hashes).into()
-}
-
-/// Neutral first draft block graph after prefill (anchor = the prefill's token at position `P`).
-pub fn build_block0_graph_ir(
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-    coupled: bool,
-) -> NeutralGraph {
-    let mut gb = NeutralGraph::new(if coupled {
-        "g_spec_dsblk0s"
-    } else {
-        "g_spec_dsblk0"
-    });
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let ids_blk = gb.add_persistent_tensor("df_ids_pre", SynDataType::Int32, &[dc.block]);
-    let cur_blk = gb.add_persistent_tensor("df_cur_pre", SynDataType::Int32, &[1]);
-    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
-    let (rc, rs) = rope_tables(&mut gb, lmax);
-    let _ = append_block_pass(
-        &mut gb, spec, dc, ids_blk, cur_blk, nofix, rc, rs, lmax, coupled,
-    );
-    gb
-}
-
-/// The first draft block after the prefill (anchor = the prefill's token at position `P`).
-/// `coupled`: the first block of a sampled request (`g_spec_dsblk0s`, the coupled walk).
-pub fn build_block0_graph(
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-    coupled: bool,
-) -> GraphBuilder {
-    build_block0_graph_ir(spec, dc, lmax, elf_hashes, coupled).into()
-}
-
 // ============================================================================
 // Loaded drafter
 // ============================================================================
@@ -2299,34 +2010,12 @@ pub fn build_block0_graph(
 pub struct DSpine {
     pub cfg: DSpineCfg,
     store: Option<SafetensorsStore>,
-    ctx_recipes: HashMap<u64, CompiledRecipe>,
-    blk0: Option<CompiledRecipe>,
-    blk0_launch: Option<PreparedLaunch>,
-    /// First block of a sampled request (the coupled walk); `None`: not built.
-    blk0s: Option<CompiledRecipe>,
-    blk0s_launch: Option<PreparedLaunch>,
-    pool: BTreeMap<String, u64>,
-    /// Rows of the eagerly compiled context recipe (the engine's prefill tile).
-    full_tile: u64,
     /// FP8 layers: the calibrated cast scale of every GEMM input site (`D<l>_<site>`).
     act: BTreeMap<String, crate::fp8::ActScale>,
     /// FP8 layers: directory caching the quantised matrices (None: quantise at every load).
     f8_dir: Option<std::path::PathBuf>,
     /// Calibration run: where the table goes, and the running maxima of the GEMM input sites.
     calib: Option<(std::path::PathBuf, crate::engine::fp8_graph::ActCalibrator)>,
-    /// The context bound on the device (`lim[0]` of the ring softmax; -1 = none, as loaded).
-    ctx_floor: i32,
-    /// [lanes] the pool's lane-owned entries (context caches, context bound) change with the
-    /// active lane: the first block binds them at each launch instead of a prepared launch.
-    lanes_on: bool,
-}
-
-/// [lanes] What one lane owns of a block drafter: the addresses of its context caches and context
-/// bound (by the pool's names), and the bound's value on the device.
-#[derive(Debug, Clone, Default)]
-pub struct DSpineLane {
-    pub pool: BTreeMap<String, u64>,
-    pub ctx_floor: i32,
 }
 
 /// Default location of a drafter's FP8 files (activation-scale table, quantised matrices).
@@ -2556,18 +2245,9 @@ impl DSpine {
         Self {
             cfg,
             store: Some(store),
-            ctx_recipes: HashMap::new(),
-            blk0: None,
-            blk0_launch: None,
-            blk0s: None,
-            blk0s_launch: None,
-            pool: BTreeMap::new(),
-            full_tile: 0,
             act: BTreeMap::new(),
             f8_dir: None,
             calib: None,
-            ctx_floor: -1,
-            lanes_on: false,
         }
     }
 
@@ -2768,59 +2448,6 @@ impl DSpine {
         }
     }
 
-    /// Compiles the recipes whose workspace must be known before the allocation seal.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile_eager(
-        &mut self,
-        spec: &ModelSpec,
-        lmax: u64,
-        prefill_tile: u64,
-        elf_hashes: &[(String, String)],
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        verbose: bool,
-        coupled_elf_hashes: Option<&[(String, String)]>,
-    ) -> Result<u64, String> {
-        let mut ws_s = 0u64;
-        if let Some(hashes) = coupled_elf_hashes {
-            let r = build_block0_graph(spec, &self.cfg, lmax, hashes, true)
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile dspine block0 (sampled): {e}"))?;
-            if verbose {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    r.ws_size as f64 / (1024.0 * 1024.0)
-                );
-            }
-            ws_s = r.ws_size;
-            self.blk0s = Some(r);
-        }
-        let blk0 = build_block0_graph(spec, &self.cfg, lmax, elf_hashes, false)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile dspine block0: {e}"))?;
-        let ctx = build_ctx_graph(spec, &self.cfg, prefill_tile, lmax, elf_hashes)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile dspine ctx T={prefill_tile}: {e}"))?;
-        if verbose {
-            for r in [&blk0, &ctx] {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    r.ws_size as f64 / (1024.0 * 1024.0)
-                );
-            }
-        }
-        let ws = blk0.ws_size.max(ctx.ws_size).max(ws_s);
-        self.blk0 = Some(blk0);
-        self.ctx_recipes.insert(prefill_tile, ctx);
-        self.full_tile = prefill_tile;
-        Ok(ws)
-    }
-
     /// Stream each packed tensor while its store and serial tables are alive.
     /// The caller finishes reading the bytes before returning.
     #[allow(clippy::too_many_arguments)]
@@ -2954,64 +2581,6 @@ impl DSpine {
         Ok(())
     }
 
-    /// After the seal: uploads the drafter weights and serial tables and prepares its launches.
-    /// `pool` = every address a drafter recipe may bind (target weights + this module's buffers).
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish(
-        &mut self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        packer: &WeightPacker<'_>,
-        stage: &mut PinnedBuf,
-        cache_dir: Option<&Path>,
-        weight_specs: &BTreeMap<String, u64>,
-        addr: &BTreeMap<String, u64>,
-        pool: &BTreeMap<String, u64>,
-        lmax: u64,
-        verbose: bool,
-        lm_heads: Option<&ChunkHeads>,
-    ) -> Result<(), String> {
-        self.stream_weights(
-            spec, packer, cache_dir, weight_specs, lmax, verbose, lm_heads, |name, data| {
-                dev.upload_h2d_chunked(data, addr[name], stage)
-                    .map_err(|e| format!("upload drafter weight '{name}': {e}"))
-            },
-        )?;
-        self.pool = pool.clone();
-        // The tap buffers start as zeros: a full-tile context pass over a short tile must only
-        // ever read finite rows (see `launch_ctx`).
-        let tap_bytes = (spec.hidden * self.full_tile * 2) as usize;
-        let zeros = vec![0u8; tap_bytes];
-        for i in 0..self.cfg.taps.len() {
-            dev.upload_h2d_chunked(&zeros, addr[&format!("df_tap{i}")], stage)
-                .map_err(|e| format!("zero drafter tap {i}: {e}"))?;
-        }
-        let mut blk0 = self.blk0.take().expect("block0 compiled before the seal");
-        blk0.bind_shared_workspace(dev)
-            .map_err(|e| format!("bind dspine block0 ws: {e}"))?;
-        let exact = select_exact_bindings(&blk0, &self.pool)?;
-        self.blk0_launch = Some(
-            blk0.prepare_launch(&exact)
-                .map_err(|e| format!("prepare dspine block0: {e}"))?,
-        );
-        self.blk0 = Some(blk0);
-        if let Some(mut r) = self.blk0s.take() {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind dspine block0 (sampled) ws: {e}"))?;
-            let exact = select_exact_bindings(&r, &self.pool)?;
-            self.blk0s_launch = Some(
-                r.prepare_launch(&exact)
-                    .map_err(|e| format!("prepare dspine block0 (sampled): {e}"))?,
-            );
-            self.blk0s = Some(r);
-        }
-        for r in self.ctx_recipes.values_mut() {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind dspine ctx ws: {e}"))?;
-        }
-        Ok(())
-    }
-
     /// The input scales of the FP8 layers and the readout from the weights
     /// ([`crate::engine::draft_scales`]).
     // TODO(rusty-bends-overhaul): one scale for each site of `FP8_SITES` of every layer and one for
@@ -3130,228 +2699,6 @@ impl DSpine {
             }
         }
         Ok(SerialTables::built(tg, tsv))
-    }
-
-    /// Launches the context pass for the prefill tile of `tile_len` rows at position `pos` (taps
-    /// already in place).
-    ///
-    /// A short last tile runs through the full-tile recipe when its rows fit below the context
-    /// end: the rows past `tile_len` are older tap rows, kept finite (`zero_padded_taps`), and the slots they write
-    /// lie at positions the prompt has not reached, which the block attention masks and the decode
-    /// steps overwrite before they become visible. That keeps one context recipe per engine
-    /// instead of one per prompt length.
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_ctx(
-        &mut self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        cache: &RecipeCache,
-        driver_version: &str,
-        elf_hashes: &[(String, String)],
-        lmax: u64,
-        pos: u64,
-        tile_len: u64,
-    ) -> Result<(), String> {
-        self.launch_ctx_over(
-            dev,
-            spec,
-            cache,
-            driver_version,
-            elf_hashes,
-            lmax,
-            pos,
-            tile_len,
-            None,
-        )
-    }
-
-    /// [`Self::launch_ctx`] with some of the pass's buffers taken from `over` (tensor name ->
-    /// address) instead of the drafter's own: the tap rows and cursor of a tile that the
-    /// two-tile prefill loop keeps on its second buffer set.
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_ctx_over(
-        &mut self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        cache: &RecipeCache,
-        driver_version: &str,
-        elf_hashes: &[(String, String)],
-        lmax: u64,
-        pos: u64,
-        tile_len: u64,
-        over: Option<&BTreeMap<String, u64>>,
-    ) -> Result<(), String> {
-        let tile_len = if pos + self.full_tile <= lmax {
-            self.full_tile
-        } else {
-            tile_len
-        };
-        super::draft_context::launch(
-            "dspine", dev, cache, driver_version, &mut self.ctx_recipes, &self.pool,
-            over, tile_len, |t| build_ctx_graph(spec, &self.cfg, t, lmax, elf_hashes),
-        )
-    }
-
-    /// Sets the first position whose context ring row is valid for the request that follows
-    /// (`gaudium_ds_softr` reads it as `lim[0]`; a position below it is never attended). Only the
-    /// ring form has this bound: with one cache row per position nothing is ever overwritten by
-    /// a later position, and the linear kernels read the same tensor as a tree fix-up pair that
-    /// must stay `(-1, -1)`. The value is uploaded when it changes.
-    pub fn set_context_floor(
-        &mut self,
-        dev: &HpuDevice,
-        stage_io: &mut PinnedBuf,
-        floor: u64,
-    ) -> Result<(), String> {
-        if self.cfg.ring == 0 {
-            return Ok(());
-        }
-        super::draft_context::set_floor(
-            "dspine", dev, stage_io, &self.pool, &mut self.ctx_floor, floor,
-        )
-    }
-
-    /// [lanes] Names of the pool entries a lane owns: its context caches and context bound.
-    pub fn lane_pool_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .pool
-            .keys()
-            .filter(|n| is_drafter_kv(n))
-            .cloned()
-            .collect();
-        v.push("df_nofix".to_string());
-        v
-    }
-
-    /// [lanes] Exchanges the lane-owned pool entries and the cached context bound with `lane`
-    /// (the active lane's values go into `lane`, `lane`'s become the drafter's).
-    pub fn swap_lane(&mut self, lane: &mut DSpineLane) {
-        self.lanes_on = true;
-        lane.exchange(&mut self.pool, &mut self.ctx_floor);
-    }
-
-    /// A calibration run reads the block's site buffers back after every launch.
-    pub fn calibrating(&self) -> bool {
-        self.calib.is_some()
-    }
-
-    /// Calibration run: folds the block the last launch drafted (its four GEMM input sites per
-    /// layer, read from the card) into the running maxima. The caller has synchronised the
-    /// compute stream. `addr` = this module's buffer addresses by tensor name.
-    pub fn calibrate_observe(
-        &mut self,
-        dev: &HpuDevice,
-        addr: &BTreeMap<String, u64>,
-    ) -> Result<(), String> {
-        let Some((_, cal)) = self.calib.as_mut() else {
-            return Ok(());
-        };
-        let c = &self.cfg;
-        for l in 0..c.nl {
-            let xin = if l == 0 {
-                "D0_h".to_string()
-            } else {
-                format!("D{}_bnx", l - 1)
-            };
-            for (what, tensor, features) in [
-                ("xin", xin, c.hidden),
-                ("core", format!("D{l}_core"), D_QD),
-                ("h2", format!("D{l}_h2"), c.hidden),
-                ("m", format!("D{l}_m"), c.intermediate),
-            ] {
-                let &a = addr
-                    .get(&tensor)
-                    .ok_or_else(|| format!("dspine calibration: no buffer '{tensor}'"))?;
-                cal.observe(dev, &fp8_site(l, what), a, features, c.block)?;
-            }
-        }
-        // the readout's input: the final hidden rows (the last layer's normalised written stream)
-        let hf = format!("D{}_bnx", c.nl - 1);
-        let &a = addr
-            .get(&hf)
-            .ok_or_else(|| format!("dspine calibration: no buffer '{hf}'"))?;
-        cal.observe(dev, &fp8_site(c.nl, "xin"), a, c.hidden, c.block)?;
-        cal.add_rows(c.block);
-        Ok(())
-    }
-
-    /// Calibration run: writes the table gathered so far (`<site> <k> <amax> <rms>` per line).
-    pub fn calibrate_store(&self, verbose: bool) -> Result<(), String> {
-        let Some((path, cal)) = self.calib.as_ref() else {
-            return Ok(());
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        crate::fp8::store_act_scales(path, &cal.table(), &cal.kept(), crate::fp8::LIVE_REQUESTS)
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
-        if verbose {
-            eprintln!(
-                "[gaudium] dspine FP8 calibration: {} sites over {} block rows -> {}",
-                cal.table().len(),
-                cal.rows_seen(),
-                path.display()
-            );
-        }
-        Ok(())
-    }
-
-    /// Whether the coupled-walk recipes of sampled requests were built.
-    pub fn has_coupled(&self) -> bool {
-        self.blk0s.is_some()
-    }
-
-    /// Drafts the first block: anchor `t0` at position `cur`. Returns `block - 1` drafts.
-    /// `sampled`: the first block of a sampled request (the coupled walk, when built).
-    pub fn launch_block0(
-        &mut self,
-        dev: &HpuDevice,
-        stage_io: &mut PinnedBuf,
-        t0: i32,
-        cur: i32,
-        sampled: bool,
-    ) -> Result<Vec<i32>, String> {
-        let blk = self.cfg.block as usize;
-        let buf = stage_io.as_mut_slice();
-        for j in 0..blk {
-            let v = if j == 0 { t0 } else { self.cfg.mask_id };
-            buf[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let cur_off = (blk * 4).next_multiple_of(64);
-        buf[cur_off..cur_off + 4].copy_from_slice(&cur.to_le_bytes());
-        dev.copy_h2d_pinned_batch_sync(
-            stage_io,
-            &[
-                (0, blk * 4, self.pool["df_ids_pre"]),
-                (cur_off, 4, self.pool["df_cur_pre"]),
-            ],
-        )
-        .map_err(|e| format!("dspine block0 H2D: {e}"))?;
-        let (r, launch) = match (&self.blk0s, &self.blk0s_launch) {
-            (Some(r), Some(l)) if sampled => (r, l),
-            _ => (
-                self.blk0.as_ref().expect("block0 recipe"),
-                self.blk0_launch.as_ref().expect("block0 launch"),
-            ),
-        };
-        if self.lanes_on {
-            let exact = select_exact_bindings(r, &self.pool)?;
-            r.launch_checked(dev, &exact)
-        } else {
-            r.launch_prepared(dev, launch)
-        }
-        .map_err(|e| format!("launch dspine block0: {e}"))?;
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("sync dspine block0: {e}"))?;
-        let n = blk - 1;
-        dev.copy_d2h_pinned_sync(self.pool["blk_drafts"], stage_io, n * 4)
-            .map_err(|e| format!("dspine block0 D2H: {e}"))?;
-        Ok(stage_io.as_slice()[..n * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c))
-            .collect())
     }
 }
 

@@ -2,7 +2,7 @@
 //! Its grammar and generated-token counts move with the request.
 
 use super::{
-    qwen3::{samp_rt::dev_params, ForkRecord},
+    qwen3::ForkRecord, shared::sampling::dev_params,
     teacher_force::forced_at,
     GenParams,
 };

@@ -6,16 +6,11 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default)]
 pub struct SpecStats {
     pub launches: u64,
-    pub emitted: u64,
     /// `hist[a]` = launches that accepted exactly `a` drafts.
     pub accept_hist: Vec<u64>,
     /// `verified[i]` = launches whose verify covered draft position `i`.
     pub verified: Vec<u64>,
     pub widths: BTreeMap<u64, u64>,
-    /// Host wall time split over the request: `[launch enqueue, wait for the step, read back]` ms.
-    pub host_ms: [f64; 3],
-    /// Time spent after the last token waiting for a step that was enqueued ahead of the stop.
-    pub drain_ms: f64,
 }
 
 impl SpecStats {

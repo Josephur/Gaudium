@@ -12,8 +12,9 @@
 //!   - A NIC-core feature enabled only via a server-wide default (in a multi-model server) is
 //!     disabled for this model and recorded in [`NicPolicyDecision::options_off`]
 //!     (`Vec<crate::nic::options::Unavailable>`) for logs, `/props`, and the Web UI — never silent.
-//!   - Host/TPC-only counterparts (plain `--circuit-breaker`, host `--flight-recorder`, TPC-only
-//!     steering without ARC 48 readout, and `--prefix-park-copy d2d`) remain allowed.
+//!   - Host/TPC-only counterparts (host `--flight-recorder`, TPC-only steering without ARC 48
+//!     readout, and `--prefix-park-copy d2d`) remain allowed. The command line refuses
+//!     `--circuit-breaker` itself on any model.
 
 use super::transport::TransportKind;
 use crate::nic::options::Unavailable;
@@ -27,7 +28,7 @@ pub enum NicCoreFeature {
     ContextRadarNic,
     /// `--observatory` (ARC 49).
     Observatory,
-    /// `--circuit-breaker-nic` (ARC 68; plain host `--circuit-breaker` stays allowed).
+    /// `--circuit-breaker-nic` (ARC 68).
     CircuitBreakerNic,
     /// `--flight-recorder-nic` (ARC 47; plain host `--flight-recorder` stays allowed).
     FlightRecorderNic,
