@@ -39,7 +39,7 @@ use crate::engine::shared::lease::Lease;
 use crate::engine::shared::spec::SpecMethod;
 use crate::engine::shared::fork_record::ForkRecord;
 use crate::safetensors::SafetensorsStore;
-use g2cf_exec::runtime::dag::DagSession;
+use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -882,6 +882,15 @@ impl Early {
 }
 
 impl Vision {
+    /// Every program on the card, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let card = match self {
+            Vision::Card(card) => Some(card),
+            Vision::Host(_) => None,
+        };
+        card.into_iter().flat_map(CardVision::all)
+    }
+
     /// The encoder, once the card is open.
     pub(super) fn load(
         session: &mut DagSession,
@@ -1394,8 +1403,7 @@ fn owner_loop(
             }
         }
         (None, true) => {
-            let _ = resident.close();
-            return Err("Muse Glimmer DFlash2 load: no assistant checkpoint directory".into());
+            return Err(load_failed("Muse Glimmer DFlash2 load: no assistant checkpoint directory".into(), resident.close()));
         }
         _ => None,
     };
@@ -1433,8 +1441,7 @@ fn owner_loop(
     // Publish the same totals that the proxy admitted before opening.
     let mem_report = layout_report(&resident.layout, load.prefix, load.park.as_ref(), tap_bytes, vit_split);
     if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {
-        resident.close().map_err(|e| e.to_string())?;
-        return Err("resident Muse Glimmer memory plan changed during loading".into());
+        return Err(load_failed("resident Muse Glimmer memory plan changed during loading".into(), resident.close()));
     }
     mem_report.log_plan();
     mem_report.publish_live(&live);
@@ -1446,7 +1453,7 @@ fn owner_loop(
     publish(&kept);
     let ledger = mem_report.totals();
     if init.send((ledger, tapped_load)).is_err() {
-        let _ = resident.close();
+        note_close(resident.close_with(vision.into_iter().flat_map(Vision::all)), &load.teardown);
         return Ok(());
     }
 
@@ -1641,13 +1648,15 @@ fn owner_loop(
     }
 
     live.set_phase("closing", "releasing Muse Glimmer Direct");
-    if let Some(Vision::Card(card)) = vision {
-        card.release(&mut resident.session);
-    }
-    if let Err(e) = resident.close() {
-        end_owner(&load.teardown, format!("Direct Muse Glimmer close: {e}"));
-    }
+    note_close(resident.close_with(vision.into_iter().flat_map(Vision::all)), &load.teardown);
     Ok(())
+}
+
+/// Notes a session that did not close, beside what a request may have left before it.
+fn note_close(close: Result<(), impl std::fmt::Display>, teardown: &Teardown) {
+    if let Err(e) = close {
+        end_owner(teardown, format!("Direct Muse Glimmer close: {e}"));
+    }
 }
 
 /// A request fits when it has a prompt and the prompt plus its reply budget stay within the
@@ -2295,6 +2304,64 @@ mod tests {
 
     use super::super::DRAFT_K;
     use super::*;
+
+    /// An owner thread that ends as `owner_loop` does behind a calibration read. What it leaves is what
+    /// keeps a table from being written.
+    #[test]
+    fn a_failed_calibration_release_and_close_are_all_kept_once() {
+        use crate::engine::direct_close::release_and_close;
+        use crate::engine::fp8_graph::MeasuresScales;
+        const READ: &str = "calibration read: \"L0_h\"\ncompletion timeout";
+        const RELEASE: &str = "release of a program: lost";
+        const DRAIN: &str = "D2H did not drain";
+        for (read, release, close, left) in [
+            (None, None, None, None),
+            (None, Some(RELEASE), None, Some(format!("Direct Muse Glimmer close: {RELEASE}"))),
+            (None, Some(RELEASE), Some(DRAIN), Some(format!("Direct Muse Glimmer close: {RELEASE}; then {DRAIN}"))),
+            (Some(READ), None, None, Some(READ.to_owned())),
+            (Some(READ), None, Some(DRAIN), Some(format!("{READ}; then Direct Muse Glimmer close: {DRAIN}"))),
+            (Some(READ), Some(RELEASE), Some(DRAIN), Some(format!("{READ}; then Direct Muse Glimmer close: {RELEASE}; then {DRAIN}"))),
+            // (a close that fails for the reason the read did tells it once)
+            (Some(READ), None, Some(READ), Some(format!("Direct Muse Glimmer close: {READ}"))),
+        ] {
+            let teardown = Teardown::default();
+            let (tx, rx) = mpsc::sync_channel::<Request>(0);
+            let noted = teardown.clone();
+            let owner = thread::spawn(move || {
+                let req = rx.recv().unwrap();
+                if let Some(read) = read {
+                    end_owner(&noted, read);
+                }
+                req.reply.send(read.map_or_else(|| Ok(Event::Rejected("measured".into())), |e| Err(e.into()))).unwrap();
+                let ends = |failure: Option<&'static str>| failure.map_or(Ok(()), Err);
+                note_close(release_and_close([], (), [release, None], |_, p| ends(p), |_| ends(close)), &noted);
+                Ok(())
+            });
+            let engine: Box<dyn GenEngine> = Box::new(Engine {
+                max_ctx: 4096,
+                model: ModelSpec::from_config_json(&crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap(),
+                mode: Mode::Plain,
+                drafter: Drafter::Absent,
+                limits: ImageLimits::new("Muse Glimmer", &cfg(1, None), None),
+                vision_spec: None,
+                pending_images: vec![],
+                ledger: [0; 5],
+                prefix_stats: Default::default(),
+                vision_report: Default::default(),
+                tapped: false,
+                steer: None,
+                steer_plan: None,
+                tx: Some(tx),
+                owner: Some(owner),
+                teardown: teardown.clone(),
+                calib: None,
+            });
+            let mut load: Box<dyn MeasuresScales> = Box::new(engine);
+            assert_eq!(load.measure(&[1, 2, 3], &AtomicBool::new(false)).err().as_deref(), read.or(Some("measured")));
+            drop(load);
+            assert_eq!(*teardown.lock().unwrap(), left);
+        }
+    }
     use crate::engine::shared::spec::SpecConfig;
     use fusion::Fusion;
 

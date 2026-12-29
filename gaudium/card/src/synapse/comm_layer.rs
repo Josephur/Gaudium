@@ -51,17 +51,15 @@ pub fn log_lines(previous: &[Option<String>; 2]) -> Vec<String> {
 /// Puts [`SETTINGS`] into the process environment and prints the start-log lines to stderr.
 ///
 /// Must run before the SynapseAI library is loaded, while the process is single-threaded.
-pub fn switch_off() {
+pub fn switch_off() -> Result<(), String> {
     let previous =
         SETTINGS.map(|(k, _)| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()));
-    for (k, v) in SETTINGS {
-        // SAFETY: called first thing in `main`, before any other thread exists and before the
-        // runtime library is loaded.
-        unsafe { std::env::set_var(k, v) };
-    }
+    // SAFETY: CLI startup before other environment users or the runtime library.
+    unsafe { gaudium_base::environment::install(&SETTINGS.map(|(k, v)| (k, std::ffi::OsStr::new(v))))? };
     for line in log_lines(&previous) {
         eprintln!("{line}");
     }
+    Ok(())
 }
 
 /// Whether the process environment switches the layer off, as the flag or a service unit sets
