@@ -1561,28 +1561,6 @@ impl Mtp {
         build_first_graph(spec, lmax, nch, self.kd, self.nvd, self.tree.as_ref(), elf_hashes)
     }
 
-    /// The head's own recipes of KV chunk count `nch` that a request compiles on first use
-    /// (device-less pre-compilation): the prompt-tile rows and the first block, and with image
-    /// input (`image`) the image form of the prompt-tile rows.
-    pub fn lazy_graphs(
-        &self,
-        spec: &ModelSpec,
-        lmax: u64,
-        prefill_tile: u64,
-        nch: u64,
-        image: bool,
-        elf_hashes: &[(String, String)],
-    ) -> Vec<GraphBuilder> {
-        let mut v = vec![
-            build_ctx_graph(spec, prefill_tile, lmax, nch, elf_hashes),
-            self.first_graph(spec, lmax, nch, elf_hashes),
-        ];
-        if image {
-            v.push(build_ctx_graph_image(spec, prefill_tile, lmax, nch, elf_hashes));
-        }
-        v
-    }
-
     /// Compiles the recipes whose workspace must be known before the allocation seal.
     #[allow(clippy::too_many_arguments)]
     pub fn compile_eager(

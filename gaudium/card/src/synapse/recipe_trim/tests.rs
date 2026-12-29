@@ -211,21 +211,6 @@ fn concurrent_recipe_writers_publish_only_complete_entries() {
 }
 
 #[test]
-fn an_offcard_writer_wait_has_a_deadline_and_observes_shutdown() {
-    let root = tmp("lock-deadline");
-    let cache = RecipeCache::at_dir(&root);
-    let fp = format!("{H1}{}", "0".repeat(48));
-    let writer = cache.test_compile_lock(&fp);
-    let deadline = std::time::Instant::now() + Duration::from_millis(25);
-    assert!(cache.compile_lock_until(&fp, deadline, || false).unwrap().is_none());
-    assert!(std::time::Instant::now() >= deadline);
-    drop(writer);
-    assert!(cache.compile_lock_until(&fp, deadline, || true).unwrap().is_none());
-    assert!(cache.try_compile_lock(&fp).unwrap().is_some());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn keep_window_and_clock_skew_protect() {
     let d = tmp("keep");
     entry(&d, "recent", H1, 100, NOW - 3600);

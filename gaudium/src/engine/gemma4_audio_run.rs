@@ -419,15 +419,6 @@ impl G4Audio {
         Ok(ws)
     }
 
-    /// Recipes of further clip sizes for `--build-cache` (dropped after compiling).
-    pub fn compile_sizes(&self, sizes: &[u64], api: &Arc<SynapseApi>, cache: &RecipeCache, driver: &str) -> Result<usize, String> {
-        let mut n = 0;
-        for &rows in sizes {
-            n += self.compile_rows(rows, api, cache, driver)?.len();
-        }
-        Ok(n)
-    }
-
     pub fn bind_workspaces(&mut self, dev: &HpuDevice) -> Result<(), String> {
         for rs in self.recipes.values_mut() {
             for r in rs.iter_mut() {

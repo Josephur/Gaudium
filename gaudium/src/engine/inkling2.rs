@@ -637,19 +637,6 @@ fn ik_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> 
     (tv, t, step_bucket((pos + t).div_ceil(IK_CHUNK), max_chunks))
 }
 
-/// Every `(tile width, KV-chunk bucket)` a prefill of a prompt of up to `max_ctx` rows asks for,
-/// from any row prefix reuse leaves it at.
-fn ik_prefill_keys(max_ctx: u64, tile: u64, max_chunks: u64) -> std::collections::BTreeSet<(u64, u64)> {
-    crate::engine::prefill_shapes::every_prompt(
-        max_ctx,
-        crate::engine::prefill_shapes::Starts::Any { cap: tile },
-        |pos, left| {
-            let (tv, t, nch) = ik_tile_at(pos, left, tile, max_ctx, max_chunks);
-            (tv, (t, nch))
-        },
-    )
-}
-
 // ============================================================================
 // Pure graph builders (host-testable without the card)
 // ============================================================================
@@ -2908,7 +2895,6 @@ fn select_tile_for_ws(
     mut snap_on: bool,
     assumed_ws: u64,
     free_hbm: u64,
-    has_dev: bool,
     check_single_fit: &dyn Fn(u64) -> Result<(), String>,
     verbose: bool,
     insight: Option<&crate::engine::insight::Want>,
@@ -2986,15 +2972,11 @@ fn select_tile_for_ws(
             )?
             .total_bytes(),
         };
-        let fit_res = if has_dev {
-            match &lp_opt {
-                Some(lp) => lp
-                    .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
-                    .map(|_| ()),
-                None => check_single_fit(total),
-            }
-        } else {
-            Ok(())
+        let fit_res = match &lp_opt {
+            Some(lp) => lp
+                .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
+                .map(|_| ()),
+            None => check_single_fit(total),
         };
         let next_tile = ik_prefill_tile_next(tile);
         match fit_res {
@@ -3054,7 +3036,7 @@ fn finalize_multilane_plan(
     step_rows: u64,
     lanes_n: usize,
     init_snap_on: bool,
-    usable_opt: Option<u64>,
+    usable: u64,
 ) -> Result<(lanes::IkLanePlan, bool), String> {
     let lp = lanes::IkLanePlan::try_build(
         dims,
@@ -3069,9 +3051,6 @@ fn finalize_multilane_plan(
         lanes_n,
         init_snap_on,
     )?;
-    let Some(usable) = usable_opt else {
-        return Ok((lp, init_snap_on));
-    };
     if let Err(err) = lp.check_fit(usable, max_ctx) {
         if init_snap_on {
             let lp_nosnap = lanes::IkLanePlan::try_build(
@@ -3098,23 +3077,6 @@ unsafe impl Send for Inkling2Engine {}
 impl Inkling2Engine {
     /// Opens the card, validates the model, plans and seals device memory, uploads the weights.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
-        Self::load_or_plan(cfg, None).map(|o| o.expect("live Inkling 2 engine"))
-    }
-
-    /// Compiles every load-time, prefill, decode, drafter, vision, and batched-lane recipe for
-    /// `cfg` and `requests` into the recipe cache without opening a Gaudi 2 device.
-    pub fn build_cache(
-        cfg: &EngineConfig,
-        requests: &[crate::engine::BuildRequest<'_>],
-    ) -> Result<(), String> {
-        Self::load_or_plan(cfg, Some(requests)).map(|_| ())
-    }
-
-    fn load_or_plan(
-        cfg: &EngineConfig,
-        build_requests: Option<&[crate::engine::BuildRequest<'_>]>,
-    ) -> Result<Option<Self>, String> {
-        let plan_only = build_requests.is_some();
         let t_start = Instant::now();
         let model_name = cfg
             .model_dir
@@ -3426,21 +3388,19 @@ impl Inkling2Engine {
         }
 
         let (api, driver_version) = graph_shared::load_synapse()?;
-        // `--build-cache`: SynapseAI without a device. Declared before every compiled recipe so
-        // recipes drop before the session closes.
-        let _compile_session = graph_shared::compile_session(&api, plan_only)?;
-        let mut dev_opt = graph_shared::open_device(&api, cfg, plan_only)?;
-        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
+        // Declared before every compiled recipe so recipes drop before the device.
+        let mut dev = graph_shared::open_device(&api, cfg)?;
+        let live = LiveReporter::for_device(Some(&dev), &cfg.model_dir);
         // `--profile-steps`: the trace buffer comes before the plan reads the free HBM
         let prof = crate::engine::prof_rt::open_prefill_only(
-            dev_opt.as_mut(),
+            &mut dev,
             &cfg.step.profile,
             lanes_n,
             "inkling2",
         )?;
-        let (free_hbm, total_hbm) = graph_shared::hbm_info(dev_opt.as_ref())?;
+        let (free_hbm, total_hbm) = graph_shared::hbm_info(&dev)?;
 
-        let cache = graph_shared::recipe_cache(cfg, plan_only);
+        let cache = graph_shared::recipe_cache(cfg);
 
         // vision: the image tower's share of the plan (none without image input; a GGUF
         // model's tower is the projector file beside it, none there: text only)
@@ -3480,13 +3440,12 @@ impl Inkling2Engine {
         if let Some(n) = apps_cut {
             head_dims.n_apps = n.clamp(1, head_dims.apps.len());
         }
-        // step taps: what the NIC-core features and the capture ask of this load (a plan without
-        // a device plans the buffers as if the cores answered)
+        // step taps: what the NIC-core features and the capture ask of this load
         let tap_want = insight_rt::want(
             &head_dims,
             max_ctx,
             lanes_n,
-            dev_opt.as_ref(),
+            &dev,
             cfg.probes_file.as_deref(),
             cfg.steer_file.as_ref(),
         )?;
@@ -3501,17 +3460,11 @@ impl Inkling2Engine {
         };
 
         let check_single_fit = |total: u64| -> Result<(), String> {
-            match &dev_opt {
-                Some(dev) => dev
-                    .check_plan_fits(total, HBM_HEADROOM_BYTES)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                None => Ok(()),
-            }
+            dev.check_plan_fits(total, HBM_HEADROOM_BYTES)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         };
-        let usable_opt = dev_opt
-            .as_ref()
-            .map(|_| free_hbm.saturating_sub(HBM_HEADROOM_BYTES));
+        let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
 
         let mut assumed_ws = MIN_SHARED_WORKSPACE_BYTES;
         let mut snap_on = reuse_on;
@@ -3532,9 +3485,6 @@ impl Inkling2Engine {
             mut mtp_fold_recipe,
             batched_recipes,
             ledger,
-            hits,
-            built,
-            max_ws,
         ) = loop {
             let (tile, dims, plan, mtp_geo, mtp_plan, lane_plan_ws0, next_snap_after_tile) =
                 select_tile_for_ws(
@@ -3557,7 +3507,6 @@ impl Inkling2Engine {
                     snap_on,
                     assumed_ws,
                     free_hbm,
-                    dev_opt.is_some(),
                     &check_single_fit,
                     cfg.verbose,
                     tap_want.as_ref(),
@@ -3618,7 +3567,7 @@ impl Inkling2Engine {
                 .compile(Arc::clone(&api), &cache, &driver_version)
                 .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
             note(&step1);
-            let mut mtp_fold_recipe = match mtp_geo.as_ref() {
+            let mtp_fold_recipe = match mtp_geo.as_ref() {
                 Some((g, _)) if mtp::weights_fold_on_card(&g.c.weights)? => {
                     let r = mtp::build_fold_graph(g, &mtp_elf_hashes)
                         .compile(Arc::clone(&api), &cache, &driver_version)
@@ -3629,7 +3578,7 @@ impl Inkling2Engine {
                 _ => None,
             };
             let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
-            let mut batched_recipes = match &lane_plan_ws0 {
+            let batched_recipes = match &lane_plan_ws0 {
                 Some(lp) => Some(lanes::prepare_batched_recipes(
                     &api,
                     &cache,
@@ -3650,166 +3599,13 @@ impl Inkling2Engine {
                 )?),
                 None => None,
             };
-            let mut max_ws = head
+            let max_ws = head
                 .ws_size
                 .max(step1.ws_size)
                 .max(vis_ws)
                 .max(mtp_fold_recipe.as_ref().map_or(0, |r| r.ws_size))
                 .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
-            let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
-            let mut built = 2u64 - hits;
-            if let Some(r) = &mtp_fold_recipe {
-                if r.from_cache {
-                    hits += 1;
-                } else {
-                    built += 1;
-                }
-            }
-            if let Some(b) = &batched_recipes {
-                hits += b.hits;
-                built += b.built;
-            }
-            if dev_opt.is_none() {
-                batched_recipes = None;
-                mtp_fold_recipe = None;
-                let mut off_ws = max_ws;
-                let mut vis_ws_off = 0u64;
-                let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
-                    let r = gb
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile {what}: {e}"))?;
-                    if r.from_cache {
-                        hits += 1;
-                    } else {
-                        built += 1;
-                    }
-                    off_ws = off_ws.max(r.ws_size);
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                            r.name,
-                            r.from_cache,
-                            mib(r.ws_size)
-                        );
-                    }
-                    Ok(())
-                };
-
-                if samp_ready {
-                    compile_only(
-                        build_head_graph_samp(&dims, &samp_elf_hashes),
-                        "sampled head",
-                    )?;
-                }
-                let reqs = build_requests.unwrap_or(&[]);
-                // Every (tile width, bucket) a prompt of up to `max_ctx` rows asks for from any
-                // start, by the prefill's own tile picker (`ik_tile_at`): ladder widths, and the
-                // smaller ladder tiles a tail at the context's end splits into.
-                let mut keys = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
-                let mut vis_tok_counts = Vec::new();
-                for req in reqs {
-                    let len = req.prompt.len() as u64;
-                    keys.extend(crate::engine::prefill_shapes::walk(0, len, &|pos, left| {
-                        let (tv, t, nch) = ik_tile_at(pos, left, prefill_tile, max_ctx, max_chunks);
-                        (tv, (t, nch))
-                    }));
-                    for im in req.images {
-                        if let Some(v) = vision.as_ref() {
-                            let m = v.merge();
-                            vis_tok_counts.push(((im.grid_h / m) * (im.grid_w / m)) as u64);
-                        }
-                    }
-                }
-                let tiles: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
-                let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
-                let kinds = dims.kinds();
-                for &t in &tiles {
-                    compile_only(
-                        build_embed_graph(&dims, t, &elf_hashes),
-                        &format!("embed T={t}"),
-                    )?;
-                    compile_only(
-                        build_final_graph(&dims, t, &elf_hashes),
-                        &format!("final T={t}"),
-                    )?;
-                    for &kind in kinds.iter().filter(|k| k.sliding) {
-                        compile_only(
-                            try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
-                            &format!("prefill {} T={t}", kind.tag()),
-                        )?;
-                    }
-                }
-                for &(t, b) in &keys {
-                    for &kind in kinds.iter().filter(|k| !k.sliding) {
-                        compile_only(
-                            try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
-                            &format!("prefill {} T={t} C={b}", kind.tag()),
-                        )?;
-                    }
-                }
-                crate::engine::prefill_shapes::report("inkling2", max_ctx, keys.len(), &[]);
-                if let Some(v) = vision.as_ref() {
-                    vis_ws_off = v.compile_offcard(
-                        &api,
-                        &cache,
-                        &driver_version,
-                        &cfg.vision_cache_sizes,
-                        &vis_tok_counts,
-                        &dims,
-                        &tiles_vec,
-                        &elf_hashes,
-                        cfg.verbose,
-                    )?;
-                }
-                let mut widths = vec![1, step_rows.max(1)];
-                widths.dedup();
-                for &b in &buckets {
-                    for &rows in &widths {
-                        compile_only(
-                            try_build_step_graph(&dims, max_ctx, b, rows, &elf_hashes)?,
-                            &format!("step ({rows} rows, {b} chunks)"),
-                        )?;
-                        if samp_ready {
-                            compile_only(
-                                try_build_step_graph_samp(
-                                    &dims,
-                                    max_ctx,
-                                    b,
-                                    rows,
-                                    &samp_elf_hashes,
-                                )?,
-                                &format!("sampled step ({rows} rows, {b} chunks)"),
-                            )?;
-                        }
-                    }
-                }
-                if let Some((ref g, _)) = mtp_geo {
-                    let mut ctx_rows: Vec<u64> = tiles.into_iter().collect();
-                    ctx_rows.push(spec_rows);
-                    ctx_rows.sort_unstable();
-                    ctx_rows.dedup();
-                    for t in ctx_rows {
-                        compile_only(
-                            mtp::build_ctx_graph(g, t, &mtp_elf_hashes),
-                            &format!("drafter ctx T={t}"),
-                        )?;
-                    }
-                    for &b in &buckets {
-                        compile_only(
-                            mtp::build_block_graph(g, b, &mtp_elf_hashes),
-                            &format!("drafter block C={b}"),
-                        )?;
-                        if samp_ready && !mtp_samp_elf_hashes.is_empty() {
-                            compile_only(
-                                mtp::build_block_graph_samp(g, b, &mtp_samp_elf_hashes),
-                                &format!("drafter sampled block C={b}"),
-                            )?;
-                        }
-                    }
-                }
-                drop(compile_only);
-                max_ws = off_ws.max(vis_ws_off);
-            } else if cfg.verbose {
+            if cfg.verbose {
                 eprintln!(
                     "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
                     t_comp.elapsed().as_secs_f64(),
@@ -3824,54 +3620,49 @@ impl Inkling2Engine {
             let ring_bytes = plan.ring_bytes();
             let act_bytes = plan.act_bytes();
 
-            if let Some(usable) = usable_opt {
-                let raw_fits = if lane_plan_ws0.is_some() {
-                    let lp_check = lanes::IkLanePlan::try_build(
-                        &dims,
-                        &plan,
-                        max_ctx,
-                        max_chunks,
-                        ws_bytes,
-                        vision.as_ref(),
-                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                        samp_ready,
-                        step_rows,
-                        lanes_n,
-                        snap_on,
-                    )?;
-                    lp_check.check_fit(usable, max_ctx).is_ok()
-                } else {
-                    let led = try_load_ledger(
-                        &plan,
-                        ws_bytes,
-                        vision.as_ref().map(vision::IkVision::memory_plan),
-                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                        snap_on,
-                    )?;
-                    dev_opt
-                        .as_ref()
-                        .expect("usable_opt guarantees dev")
-                        .check_plan_fits(led.total_bytes(), HBM_HEADROOM_BYTES)
-                        .is_ok()
-                };
-                if !raw_fits
-                    && ws_bytes > assumed_ws
-                    && ws_retries < 8
-                    && (prefill_tile > IK_MIN_PREFILL_TILE || (lanes_n > 1 && snap_on))
-                {
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] inkling2: compiled ws {:.2} MiB exceeds initial tile estimate at tile={prefill_tile}; retrying tile selection",
-                            mib(ws_bytes)
-                        );
-                    }
-                    assumed_ws = ws_bytes;
-                    ws_retries += 1;
-                    drop(batched_recipes);
-                    drop(mtp_fold_recipe);
-                    drop(step1);
-                    continue;
+            let raw_fits = if lane_plan_ws0.is_some() {
+                let lp_check = lanes::IkLanePlan::try_build(
+                    &dims,
+                    &plan,
+                    max_ctx,
+                    max_chunks,
+                    ws_bytes,
+                    vision.as_ref(),
+                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    samp_ready,
+                    step_rows,
+                    lanes_n,
+                    snap_on,
+                )?;
+                lp_check.check_fit(usable, max_ctx).is_ok()
+            } else {
+                let led = try_load_ledger(
+                    &plan,
+                    ws_bytes,
+                    vision.as_ref().map(vision::IkVision::memory_plan),
+                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    snap_on,
+                )?;
+                dev.check_plan_fits(led.total_bytes(), HBM_HEADROOM_BYTES)
+                    .is_ok()
+            };
+            if !raw_fits
+                && ws_bytes > assumed_ws
+                && ws_retries < 8
+                && (prefill_tile > IK_MIN_PREFILL_TILE || (lanes_n > 1 && snap_on))
+            {
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] inkling2: compiled ws {:.2} MiB exceeds initial tile estimate at tile={prefill_tile}; retrying tile selection",
+                        mib(ws_bytes)
+                    );
                 }
+                assumed_ws = ws_bytes;
+                ws_retries += 1;
+                drop(batched_recipes);
+                drop(mtp_fold_recipe);
+                drop(step1);
+                continue;
             }
 
             let lane_plan = if lane_plan_ws0.is_some() {
@@ -3887,7 +3678,7 @@ impl Inkling2Engine {
                     step_rows,
                     lanes_n,
                     snap_on,
-                    usable_opt,
+                    usable,
                 )?;
                 snap_on = next_snap;
                 Some(lp)
@@ -3925,16 +3716,11 @@ impl Inkling2Engine {
                 mtp_fold_recipe,
                 batched_recipes,
                 ledger,
-                hits,
-                built,
-                max_ws,
             );
         };
         let planned_total = ledger.total_bytes();
         let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
 
-        let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
-        let hbm_bytes = [lw, lkv, lck, lsc, lot];
         let mem_report = build_mem_report_with_lanes(
             &plan,
             ws_bytes,
@@ -3950,32 +3736,10 @@ impl Inkling2Engine {
         );
         let mem_report_ok = mem_report.matches_plan(planned_total);
 
-        let Some(mut dev) = dev_opt else {
-            drop(head);
-            drop(step1);
-            eprintln!(
-                "[gaudium] build-cache: HBM plan {:.2} GiB (lanes={lanes_n}, tile={prefill_tile}, weights {:.2}, global KV {:.2}, rings {:.2}, acts {:.2}, ws {:.2} MiB); card not opened",
-                gib(planned_total),
-                gib(hbm_bytes[0]),
-                gib(hbm_bytes[1]),
-                gib(hbm_bytes[2]),
-                gib(hbm_bytes[3]),
-                mib(hbm_bytes[4]),
-            );
-            if mem_report_ok {
-                mem_report.log_plan();
-            }
-            eprintln!(
-                "[gaudium] build-cache: {} recipes ({hits} cached, {built} built, max_ws={:.2} MiB) in {:.1}s",
-                hits + built,
-                mib(max_ws),
-                t_start.elapsed().as_secs_f64()
-            );
-            return Ok(None);
-        };
-
+        // Bound again after the recipes: a load that fails from here on releases the device before
+        // it destroys recipes that may still run on it.
+        let mut dev = dev;
         if let Some(lp) = &lane_plan {
-            let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
             lp.check_fit(usable, max_ctx)?;
         } else {
             dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
@@ -4743,7 +4507,7 @@ impl Inkling2Engine {
         drop(stage_keep);
         engine.live.set_phase("idle", "ready");
         crate::hostmem::trim_allocator_heap();
-        Ok(Some(engine))
+        Ok(engine)
     }
 
     pub fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
@@ -6517,15 +6281,13 @@ pub(super) mod tests {
         assert_eq!(ik_prefill_tiles(max_ctx - 300, max_ctx, 256, max_ctx, max_chunks), 4);
     }
 
-    /// The build's key set holds every `(tile width, bucket)` a prefill launches, for every
-    /// prompt length up to the context and every row prefix reuse can start it at, with and
-    /// without the drafter's rows (they do not move the context's end). Lanes run the same
-    /// `prefill_tiles` of the one engine.
+    /// Every width a prefill launches, for prompt lengths up to the context and rows prefix reuse
+    /// can start it at, is the ladder's or a smaller ladder piece of a tail at the context's end,
+    /// which runs in the last bucket. Lanes run the same `prefill_tiles` of the one engine.
     #[test]
-    fn build_cache_keys_are_every_key_a_prompt_launches() {
+    fn a_prefill_runs_a_handful_of_ladder_widths() {
         for (max_ctx, tile) in [(IK_CHUNK, 64u64), (2 * IK_CHUNK, IK_MAX_PREFILL_TILE)] {
             let max_chunks = max_ctx / IK_CHUNK;
-            let keys = ik_prefill_keys(max_ctx, tile, max_chunks);
             let step = |pos, left| {
                 let (tv, t, nch) = ik_tile_at(pos, left, tile, max_ctx, max_chunks);
                 (tv, (t, nch))
@@ -6535,46 +6297,38 @@ pub(super) mod tests {
             let starts = (0..max_ctx).step_by(331).chain(max_ctx - 2 * tile..max_ctx);
             for start in starts {
                 for len in start + 1..=max_ctx {
-                    for k in crate::engine::prefill_shapes::walk(start, len, &step) {
-                        assert!(keys.contains(&k), "ctx {max_ctx} tile {tile} {start}..{len}: {k:?}");
-                        launched.insert(k);
-                    }
+                    launched.extend(crate::engine::prefill_shapes::walk(start, len, &step));
                 }
             }
-            assert_eq!(keys, launched, "ctx {max_ctx} tile {tile}");
-            // every width is the ladder's or a smaller ladder piece of a tail at the context's end
-            // (the build compiles them all: no tile is left to its first use)
             let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
-            for &(t, b) in &keys {
+            for &(t, b) in &launched {
                 assert!(crate::engine::prefill_shapes::is_ladder_width(t, tile) && t <= tile, "T={t}");
                 if t < IK_MIN_PREFILL_TILE {
                     assert!(t.is_power_of_two());
                     assert_eq!(b, *buckets.last().unwrap(), "T={t}");
                 }
             }
-            let widths: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+            let widths: std::collections::BTreeSet<u64> = launched.iter().map(|k| k.0).collect();
             assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64 + 3, "{widths:?}");
         }
     }
 
+    /// A sliding layer reads no KV chunk, so its recipe is one for every bucket.
     #[test]
-    fn inkling_text_tail_recipes_match_the_first_chunk() {
+    fn a_sliding_layers_recipe_does_not_depend_on_the_bucket() {
         let dims = IkDims::from_spec(&mini(), 128).unwrap();
         for max_chunks in [1, 2, 8, 32, 64] {
             let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
             assert_eq!(buckets[0], step_bucket(1, max_chunks));
         }
-        let max_ctx = 2 * IK_CHUNK;
-        let keys = ik_prefill_keys(max_ctx, 128, 2);
-        // what the build compiles for a narrow tile (a sliding layer once, at bucket 0) is what
-        // `ensure_app` compiles at the bucket the tile runs in
-        for &(t, b) in keys.iter().filter(|k| k.0 < 128) {
-            for kind in dims.kinds() {
-                let built_b = if kind.sliding { 0 } else { b };
-                let built = try_build_app_graph(&dims, kind, t, max_ctx, built_b, &[]).unwrap();
-                let run = try_build_app_graph(&dims, kind, t, max_ctx, b, &[]).unwrap();
-                assert_eq!(built.recipe_name(), run.recipe_name());
-                assert_eq!(built.fingerprint("test"), run.fingerprint("test"));
+        for t in [1u64, 2, 4, 8, 16, 32, 64] {
+            for kind in dims.kinds().into_iter().filter(|k| k.sliding) {
+                let graph = |b| try_build_app_graph(&dims, kind, t, 2 * IK_CHUNK, b, &[]).unwrap();
+                let one = graph(0);
+                for b in [1, 2] {
+                    assert_eq!(one.recipe_name(), graph(b).recipe_name());
+                    assert_eq!(one.fingerprint("test"), graph(b).fingerprint("test"));
+                }
             }
         }
     }
@@ -6878,7 +6632,10 @@ pub(super) mod tests {
         // every width a prompt runs is bounded by a planned width of its form
         for tile in [8u64, 31, 32, 64, 128, 256] {
             let planned = ik_plan_app_widths(true, tile);
-            for (t, _) in ik_prefill_keys(4096, tile, 1) {
+            let widths: std::collections::BTreeSet<u64> = (0..4096)
+                .flat_map(|pos| (1..=tile.min(4096 - pos)).map(move |left| ik_tile_at(pos, left, tile, 4096, 1).1))
+                .collect();
+            for t in widths {
                 let dense = ik_dense_prefill(true, t);
                 assert!(
                     planned.iter().any(|&p| ik_dense_prefill(true, p) == dense && p >= t),
@@ -7187,7 +6944,7 @@ pub(super) mod tests {
             8,
             2,
             true,
-            Some(usable),
+            usable,
         )
         .unwrap();
         assert!(!snap_on);
@@ -7241,7 +6998,7 @@ pub(super) mod tests {
 
         let (t_init, _, _, _, _, _, snap_init) = select_tile_for_ws(
             &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_min, free_hbm, true, &check_ok, false, None,
+            true, 2, 64, true, ws_min, free_hbm, &check_ok, false, None,
         )
         .unwrap();
         assert_eq!(t_init, 64);
@@ -7249,7 +7006,7 @@ pub(super) mod tests {
 
         let (t_retry, _, _, _, _, lp_retry, snap_retry) = select_tile_for_ws(
             &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_compiled, free_hbm, true, &check_ok, false, None,
+            true, 2, 64, true, ws_compiled, free_hbm, &check_ok, false, None,
         )
         .unwrap();
         assert_eq!(t_retry, 32);
