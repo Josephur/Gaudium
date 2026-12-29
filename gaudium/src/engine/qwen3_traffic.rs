@@ -75,12 +75,13 @@ pub struct StepDtypes {
     pub mlp_bytes: u64,
 }
 
-/// See [`StepDtypes`]. `None` for a family whose step graph is not built here.
+/// See [`StepDtypes`]. Returns `None` when the checkpoint or run facts cannot describe a step.
 pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
     if !matches!(
         spec.family,
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
-    ) {
+    ) || !step_shape_is_describable(spec)
+    {
         return None;
     }
     let gb = build_decode_step_graph(spec, KV_CHUNK, 1, &[]);
@@ -96,13 +97,65 @@ pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
             .iter()
             .any(|s| n.ends_with(s))
     };
+    let mlp_bytes = specs
+        .iter()
+        .filter(|t| is_mlp(&t.0))
+        .try_fold(0u64, |total, t| total.checked_add(t.3))?;
     Some(StepDtypes {
         matrix: find(&|n| n == "L0_W_gate"),
         head: find(&|n| n == lm),
         kv: find(&|n| n.ends_with("_kcache")),
         state: find(&|n| n.ends_with("_S_in")),
-        mlp_bytes: specs.iter().filter(|t| is_mlp(&t.0)).map(|t| t.3).sum(),
+        mlp_bytes,
     })
+}
+
+// TODO(rusty-bends-overhaul): A described step has a final layer, valid attention
+// dimensions, and a slot plan that covers each routed layer's one-row pass.
+fn step_shape_is_describable(spec: &ModelSpec) -> bool {
+    if spec.n_layers == 0 || spec.validate().is_err() {
+        return false;
+    }
+    let layer_types = spec.layer_types.iter().take(spec.n_layers as usize);
+    if layer_types
+        .clone()
+        .any(|t| !matches!(t.as_str(), "full_attention" | "linear_attention"))
+    {
+        return false;
+    }
+    if layer_types.clone().any(|t| t == "linear_attention")
+        && (crate::core::shapes::validate_gdn(spec.gdn_k_heads, spec.gdn_v_heads, spec.gdn_conv_k)
+            .is_err()
+            || spec.gdn_k_dim != 128
+            || spec.gdn_v_dim != 128)
+    {
+        return false;
+    }
+    if !spec.is_moe() {
+        return spec.n_heads.checked_mul(spec.head_dim * 2).is_some();
+    }
+
+    let slots = spec.moe_slots;
+    crate::engine::moe::supported_shape(spec)
+        && crate::core::qwen4::moe_wide_inter_checked(
+            spec.n_experts,
+            spec.moe_intermediate,
+            spec.shared_expert_intermediate,
+        )
+        .is_some()
+        && (!spec.moe_routed
+            || (0..spec.n_layers).all(|layer| {
+                if let Some(ar) = &spec.autoround_plan {
+                    if ar.layer(layer as usize).is_some() {
+                        return ar.hot == 0 || crate::verified::ms_pass_ok(1, ar.hot_rows);
+                    }
+                }
+                (slots.layer_slots(layer, spec.n_layers, spec.n_experts) == spec.n_experts
+                    || crate::verified::ms_pass_ok(1, slots.rows))
+                    && (!crate::engine::moe_pack::is_packed(spec, layer)
+                        || slots.hot == 0
+                        || crate::verified::ms_pass_ok(1, slots.hot_rows))
+            }))
 }
 
 /// One launch of the monolithic decode step recipe reading `nch` cache chunks.
@@ -234,6 +287,37 @@ mod tests {
         assert!((tr2.by_kind(Kind::Kv as usize) - 36.0 * (4.0 * bucket + 4096.0)).abs() < 1.0);
         assert!((tr2.by_kind(Kind::Weight as usize) - w).abs() < 1.0);
         assert!(tr.total_flops() > 0.0);
+    }
+
+    #[test]
+    fn step_dtypes_decline_shapes_that_cannot_build_a_step() {
+        let mut spec = qwen3_8b_spec();
+        spec.n_layers = 0;
+        assert!(step_dtypes(&spec).is_none());
+
+        let mut spec = qwen3_8b_spec();
+        spec.n_kv_heads = 0;
+        assert!(step_dtypes(&spec).is_none());
+
+        let mut spec = qwen38_27b_spec();
+        spec.layer_types[0] = "unrecognized_attention".into();
+        assert!(step_dtypes(&spec).is_none());
+
+        let mut spec = qwen38_27b_spec();
+        spec.gdn_k_heads = 0;
+        assert!(step_dtypes(&spec).is_none());
+    }
+
+    #[test]
+    fn step_dtypes_decline_a_routed_slot_plan_that_cannot_hold_one_row() {
+        let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
+        spec.moe_routed = true;
+        spec.moe_slots.plan = crate::verified::MsPlan::MsSpill(16, 1);
+        assert!(step_dtypes(&spec).is_none());
+
+        spec.moe_slots.rows = 1;
+        spec.moe_slots.gate_ids = spec.experts_per_tok;
+        assert!(step_dtypes(&spec).is_some());
     }
 
     #[test]

@@ -241,26 +241,34 @@ impl BatchLaneServer for FakeServer {
     }
 
     fn close(self, left: Left) -> Reply<()> {
-        Err(format!("{left:?} closed after {}", self.clears))
+        if self.clears == 0 {
+            Ok(())
+        } else {
+            Err(format!("{left:?} closed after {}", self.clears))
+        }
     }
 }
 
-/// A server is closed however serving it ended, and the first failure is the one reported.
+/// A server is closed however serving it ended, with both failures reported in order.
 #[test]
-fn an_open_server_is_always_closed() {
+fn cleanup_errors_from_serving_and_closing_the_batch_server() {
     let cfg = EngineConfig::new("m".into(), "k".into());
-    let run = |end: Reply<Left>| {
+    let run = |end: Reply<Left>, close_fails| {
         let o = Opening { cfg: &cfg, h6: Path::new("h6"), lanes: 3, parent: None };
         open_serve_close::<FakeServer>(o, &mut |srv| {
             assert_eq!(srv.hbm_bytes(), [3; 5]);
-            srv.clear_all();
+            if close_fails {
+                srv.clear_all();
+            }
             end.clone()
         })
     };
     for left in [Left::Whole, Left::Refused] {
-        assert_eq!(run(Ok(left)).unwrap_err(), format!("Direct batch close: {left:?} closed after 1"));
+        assert_eq!(run(Ok(left), false), Ok(()));
+        assert_eq!(run(Ok(left), true), Err(format!("Direct batch close: {left:?} closed after 1")));
     }
-    assert_eq!(run(Err("link".into())).unwrap_err(), "link");
+    assert_eq!(run(Err("link lost".into()), false), Err("link lost".into()));
+    assert_eq!(run(Err("link lost".into()), true), Err("link lost; then Direct batch close: Whole closed after 1".into()));
 }
 
 /// A server whose requests run until they are cancelled or reach their length: `quiet` steps
@@ -1716,4 +1724,69 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
         vec!["auto:None:3".to_string(), "fixed:2.50".to_string()],
         "first run must probe Mode::Auto and resumed run must reuse the armed verdict as fixed dose"
     );
+}
+
+#[test]
+fn batch_open_frame_carries_hbm_limit_and_clears_cards() {
+    const PROFILE: WorkerProfile = WorkerProfile {
+        version: u64::from_le_bytes(*b"HBMCAP01"),
+        worker_arg: "--test-hbm-cap-worker",
+        long_name: "HBM cap test",
+        short_name: "HBM cap",
+        environment: Environment::Inherited,
+        predicted_position: false,
+        dense_conversion: false,
+    };
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    for cap in [None, Some(48u64 << 30)] {
+        let (parent, child) = UnixStream::pair().unwrap();
+        let mut tx = Link::new(parent).unwrap();
+        let mut rx = Link::new(child).unwrap();
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.max_ctx = 8192;
+        cfg.lanes = 2;
+        cfg.cards = Some("02:00.0".into());
+        cfg.hbm_limit_bytes = cap;
+        client::send_open_frame(&mut tx, PROFILE, direct_owner::OPEN, &cfg, 2, false, false, None, None, &spec).unwrap();
+
+        let open = rx.code().unwrap();
+        assert_eq!(open, direct_owner::OPEN);
+        let version = rx.recv_u64().unwrap();
+        let mut seen = None;
+        serve_open_in(PROFILE, &mut rx, None, version, |opening, _| {
+            seen = Some((opening.cfg.hbm_limit_bytes, opening.cfg.cards.clone(), opening.lanes));
+            Err("inspected".into())
+        })
+        .unwrap();
+        assert_eq!(seen, Some((cap, None, 2)));
+        assert_eq!(tx.code().unwrap(), ERROR);
+        assert_eq!(tx.recv_text().unwrap(), "inspected");
+    }
+
+    // Missing physical card in worker: inherited cap must NOT mask the missing card.
+    let cardless = crate::engine::direct_hbm::TestFixture::from_cards(&[], Ok(None));
+    crate::engine::direct_hbm::with_test_probes(cardless, || {
+        let (parent, child) = UnixStream::pair().unwrap();
+        let mut tx = Link::new(parent).unwrap();
+        let mut rx = Link::new(child).unwrap();
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.max_ctx = 8192;
+        cfg.lanes = 2;
+        cfg.cards = Some("02:00.0".into());
+        cfg.hbm_limit_bytes = Some(40u64 << 30);
+        client::send_open_frame(&mut tx, PROFILE, direct_owner::OPEN, &cfg, 2, false, false, None, None, &spec).unwrap();
+
+        assert_eq!(rx.code().unwrap(), direct_owner::OPEN);
+        let version = rx.recv_u64().unwrap();
+        let mut entered = false;
+        serve_open_in(PROFILE, &mut rx, None, version, |_, _| {
+            entered = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!entered, "worker must fail before load when no physical card is visible");
+        assert_eq!(tx.code().unwrap(), ERROR);
+        let err = tx.recv_text().unwrap();
+        assert!(err.contains("no card is on this machine"), "{err}");
+    });
 }
