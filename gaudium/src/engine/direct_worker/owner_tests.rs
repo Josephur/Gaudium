@@ -441,6 +441,7 @@ fn reporter_peer() {
     let file = Path::new(&dir)
         .join("live")
         .join(format!("worker.{}.json", std::process::id()));
+    live.flush_for_test();
     assert!(std::fs::read_to_string(&file)
         .unwrap()
         .contains("direct-test"));

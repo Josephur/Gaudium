@@ -2,16 +2,15 @@
 //! `Drop` teardown.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::card_meter::{Counted, Meter};
 
 use super::lock::{card_lock_dir_from_env, given_owner, live_dir_from_env};
-use super::writer::{flush, read_hostname, request_write, writer_loop};
+use super::writer::{read_hostname, request_write, Writer};
 use super::*;
 
 impl LiveReporter {
@@ -53,26 +52,13 @@ impl LiveReporter {
         );
         Self {
             shared: Some(Arc::new(Shared {
-                state: Mutex::new(state),
-                write_files: false,
+                state: Arc::new(Mutex::new(state)),
+                writer: None,
                 sink: Mutex::new(None),
                 model: Mutex::new(None),
                 meter: Mutex::new(None),
-                write_lock: Mutex::new(()),
-                wake: (Mutex::new(Wake::default()), Condvar::new()),
-                has_writer: AtomicBool::new(false),
-                #[cfg(test)]
-                last_writer: Mutex::new(None),
-                path: PathBuf::new(),
-                tmp_path: PathBuf::new(),
-                job_copy: None,
-                lock_dir: None,
-                holder_path: None,
-                holder_tmp_path: None,
-                card_owner: None,
-                shm_path: None,
             })),
-            heartbeat: None,
+            worker: None,
         }
     }
 
@@ -267,69 +253,60 @@ impl LiveReporter {
         } else {
             None
         };
-        let state = State::new(engine_str, engine_version.into(), source.into(), owner);
-
-        let shared = Arc::new(Shared {
-            state: Mutex::new(state),
-            write_files: true,
-            sink: Mutex::new(None),
-            model: Mutex::new(None),
-            meter: Mutex::new(None),
-            write_lock: Mutex::new(()),
-            wake: (Mutex::new(Wake::default()), Condvar::new()),
-            has_writer: AtomicBool::new(false),
-            #[cfg(test)]
-            last_writer: Mutex::new(None),
-            path,
-            tmp_path,
-            job_copy,
-            lock_dir,
-            holder_path,
-            holder_tmp_path,
-            card_owner,
-            shm_path,
-        });
-        // The first record exists before this returns. Every
-        // later write is the writer thread's, when there is one.
+        let state = Arc::new(Mutex::new(State::new(
+            engine_str, engine_version.into(), source.into(), owner,
+        )));
+        let writer = Arc::new(Writer::new(
+            Arc::clone(&state), heartbeat, path, tmp_path, job_copy, lock_dir,
+            holder_path, holder_tmp_path, card_owner, shm_path,
+        ));
         note_progress();
-        flush(&shared, true, false);
-
-        let hb_handle = if heartbeat {
-            let s = Arc::clone(&shared);
+        let start = {
+            let writer = Arc::clone(&writer);
             thread::Builder::new()
                 .name("gaudium-live-hb".into())
-                .spawn(move || writer_loop(&s))
-                .ok()
-        } else {
-            None
+                .spawn(move || writer.run())
         };
-        shared
-            .has_writer
-            .store(hb_handle.is_some(), Ordering::Release);
+        let (writer, worker) = match start {
+            Ok(handle) => (Some(writer), Some(handle)),
+            Err(why) => {
+                eprintln!("[gaudium] live reporter could not start its writer: {why}");
+                (None, None)
+            }
+        };
 
         Self {
-            shared: Some(shared),
-            heartbeat: hb_handle,
+            shared: Some(Arc::new(Shared {
+                state,
+                writer,
+                sink: Mutex::new(None),
+                model: Mutex::new(None),
+                meter: Mutex::new(None),
+            })),
+            worker,
         }
     }
 
     pub fn disabled() -> Self {
         Self {
             shared: None,
-            heartbeat: None,
+            worker: None,
         }
     }
 
     /// Whether this reporter writes live records (an in-memory reporter does not).
     pub fn is_enabled(&self) -> bool {
-        self.shared.as_ref().is_some_and(|s| s.write_files)
+        self.path().is_some()
     }
 
     pub fn path(&self) -> Option<&Path> {
-        self.shared
-            .as_ref()
-            .filter(|s| s.write_files)
-            .map(|s| s.path.as_path())
+        Some(&self.shared.as_ref()?.writer.as_ref()?.path)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn flush_for_test(&self) {
+        self.shared.as_ref().unwrap().writer.as_ref().unwrap().flush_for_test();
     }
 
     pub fn set_model(&self, model: impl Into<String>) {
@@ -448,32 +425,25 @@ impl LiveReporter {
 
 impl Drop for LiveReporter {
     fn drop(&mut self) {
-        if let Some(s) = &self.shared {
-            let (lk, cv) = &s.wake;
-            lk.lock().unwrap().stop = true;
-            cv.notify_all();
+        let writer = self.shared.as_ref().and_then(|s| s.writer.as_ref());
+        if let Some(w) = writer {
+            w.stop();
         }
-        if let Some(handle) = self.heartbeat.take() {
-            // the thread writes a waiting forced record before it ends
-            let _ = handle.join();
-        }
-        if let Some(s) = &self.shared {
-            s.has_writer.store(false, Ordering::Release);
-        }
-        if let Some(s) = self.shared.as_ref().filter(|s| s.write_files) {
-            let _ = fs::remove_file(&s.path);
-            let _ = fs::remove_file(&s.tmp_path);
-            if let Some((path, tmp)) = &s.job_copy {
-                let _ = fs::remove_file(path);
-                let _ = fs::remove_file(tmp);
+        if let Some(worker) = self.worker.take() {
+            // Allow a healthy writer to publish and unlink its last record. A stalled writer
+            // retains only telemetry state and can finish on its own after the device is freed.
+            let deadline = Instant::now() + writer::STOP_GRACE;
+            while !worker.is_finished() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    if let Some(w) = writer {
+                        w.detach();
+                    }
+                    return;
+                }
+                thread::sleep(left.min(std::time::Duration::from_millis(1)));
             }
-            if let Some(shm) = &s.shm_path {
-                let _ = fs::remove_file(shm);
-            }
-            // the holder record is the card-lock tool's: its release removes it, never an engine
-            if let Some(ht) = &s.holder_tmp_path {
-                let _ = fs::remove_file(ht);
-            }
+            let _ = worker.join();
         }
     }
 }

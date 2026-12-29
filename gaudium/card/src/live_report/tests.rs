@@ -17,6 +17,7 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         assert!(rep.is_enabled());
         record_path = rep.path().unwrap().to_path_buf();
+        rep.flush_for_test();
         assert!(record_path.exists());
 
         rep.set_model("Qwen3.8-27B");
@@ -35,6 +36,7 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
         rep.step(1, 0, 0);
         rep.end_request();
 
+        rep.flush_for_test();
         let raw = fs::read_to_string(&record_path).unwrap();
         let v = json::parse_json(&raw).expect("valid JSON output");
         assert_eq!(v.get("schema").and_then(|x| x.as_u64()), Some(1));
@@ -84,7 +86,8 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
     let _ = fs::remove_dir_all(&root);
 }
 
-fn read_record(path: &Path) -> json::JsonValue {
+fn read_record(rep: &LiveReporter, path: &Path) -> json::JsonValue {
+    rep.flush_for_test();
     json::parse_json(&fs::read_to_string(path).unwrap()).expect("valid JSON record")
 }
 
@@ -97,11 +100,11 @@ fn model_load_reuses_the_opening_writer_through_device_release() {
     dev.live = Arc::new(LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false));
     dev.live.set_phase("loading", "opening device");
     let path = dev.live.path().unwrap().to_owned();
-    let record = read_record(&path);
+    let record = read_record(&dev.live, &path);
     assert_eq!(record.get("notes").unwrap().as_str(), Some("opening device"));
     let model = LiveReporter::for_device(Some(&dev), Path::new("models/example"));
     assert!(Arc::ptr_eq(&dev.live, &model));
-    assert_eq!(read_record(&path).get("model").unwrap().as_str(), Some("example"));
+    assert_eq!(read_record(&model, &path).get("model").unwrap().as_str(), Some("example"));
     drop(model);
     assert!(path.is_file());
     drop(dev);
@@ -120,8 +123,7 @@ fn the_record_names_what_pictures_take_of_the_hosts_memory() {
     held.set(3_000_000_000);
     assert!(crate::hostmem::media_held() >= 3_000_000_000);
     live.set_phase("loading", "a picture");
-    flush(live.shared.as_ref().unwrap(), true, false);
-    let r = read_record(live.path().unwrap());
+    let r = read_record(&live, live.path().unwrap());
     let part = r.get("host_ram").unwrap().get("parts").unwrap().get("pictures and clips of the requests").unwrap();
     assert!(part.get("gb").unwrap().as_f64().unwrap() >= 3.0);
     drop((held, live));
@@ -138,18 +140,18 @@ fn device_owner_reports_completed_weight_chunks_and_retires_its_record() {
     let mut progress = live.weight_upload();
     progress.completed(0);
     progress.completed((1 << 30) - 1);
-    let r = read_record(&path);
+    let r = read_record(&live, &path);
     assert_eq!(r.get("source").unwrap().as_str(), Some("engine"));
     assert_eq!(r.get("pid").unwrap().as_f64(), Some(std::process::id() as f64));
     assert_eq!(r.get("notes").unwrap().as_str(), Some("opening Direct-SCAL"));
     progress.completed(1);
-    let r = read_record(&path);
+    let r = read_record(&live, &path);
     assert_eq!(r.get("phase").unwrap().as_str(), Some("loading"));
     assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 1 GiB of weights"));
     progress.completed_through((1 << 30) - 1);
     assert_eq!(progress.confirmed_bytes(), 1 << 30);
     progress.completed(2 << 30);
-    let r = read_record(&path);
+    let r = read_record(&live, &path);
     assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 3 GiB of weights"));
     drop(live);
     assert!(!path.exists());
@@ -170,14 +172,14 @@ fn record_carries_progress_and_the_oldest_running_operation() {
     };
 
     // a new reporter's first record already has the field
-    let p0 = f(&read_record(&path), "progress_at").expect("progress_at from the start");
+    let p0 = f(&read_record(&rep, &path), "progress_at").expect("progress_at from the start");
     let now = wall_now_s();
     assert!(p0 <= now + 1.0 && p0 > now - 60.0, "progress_at {p0} is wall-clock seconds");
 
     // a status change moves it forward
     thread::sleep(Duration::from_millis(20));
     rep.set_phase("loading", "compiling recipes");
-    let p1 = f(&read_record(&path), "progress_at").unwrap();
+    let p1 = f(&read_record(&rep, &path), "progress_at").unwrap();
     assert!(p1 > p0, "a phase change is progress ({p1} > {p0})");
 
     // while operations run, the record names the oldest one; its end is progress
@@ -192,7 +194,7 @@ fn record_carries_progress_and_the_oldest_running_operation() {
     let inner = busy("compile recipe g_live_test_inner");
     rep.set_notes("x"); // no write of its own: the next forced write shows the busy fields
     rep.set_model("m");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     let since = f(&v, "busy_since").expect("busy_since while an operation runs");
     assert_eq!(
         st(&v, "busy").as_deref(),
@@ -202,7 +204,7 @@ fn record_carries_progress_and_the_oldest_running_operation() {
     drop(outer);
     assert_eq!(current_busy().map(|(_, w)| w).as_deref(), Some("compile recipe g_live_test_inner"));
     rep.set_model("m");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "busy").as_deref(), Some("compile recipe g_live_test_inner"));
     assert!(f(&v, "busy_since").unwrap() > since);
     let before_end = f(&v, "progress_at").unwrap();
@@ -212,7 +214,7 @@ fn record_carries_progress_and_the_oldest_running_operation() {
     set_busy_on_change(None);
     assert!(hook_hits.load(Ordering::Relaxed) >= 4, "busy hook fires on start and drop");
     rep.set_model("m");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert!(v.get("busy_since").is_none() && v.get("busy").is_none(), "nothing runs");
     assert!(f(&v, "progress_at").unwrap() > before_end, "an operation's end is progress");
 
@@ -274,12 +276,14 @@ fn an_engine_that_ends_leaves_the_record_to_the_lock() {
     let (root, dir) = lock_root("two");
     hold(&root, OWNER);
     let a = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
+    a.flush_for_test();
     {
         let b = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         b.set_model("Qwen3-8B");
     }
     assert!(root.join("holder").exists());
     a.set_model("Qwen3.8-27B");
+    a.flush_for_test();
     assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=Qwen3.8-27B"));
     drop(a);
     assert!(root.join("holder").exists());
@@ -430,9 +434,11 @@ fn the_note_is_written_only_under_the_tools_meta_lock() {
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         rep.set_model("Qwen3.8-27B");
+        rep.flush_for_test();
         assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
         meta.unlock().unwrap();
         rep.set_model("Qwen3-8B");
+        rep.flush_for_test();
         assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=Qwen3-8B"));
     }
     fs::remove_file(root.join(".meta")).unwrap();
@@ -507,7 +513,7 @@ fn device_child() {
     rep.set_model("example");
     let path = rep.path().unwrap();
     assert!(!path.file_name().unwrap().to_string_lossy().starts_with('.'));
-    assert_eq!(read_record(path).get("model").unwrap().as_str(), Some("example"));
+    assert_eq!(read_record(&rep, path).get("model").unwrap().as_str(), Some("example"));
     let copy = Path::new("job").join(path.file_name().unwrap());
     assert_eq!(copy.exists(), env::var("GAUDI_LIVE").as_deref() == Ok("1"));
     if copy.exists() { assert_eq!(fs::read(path).unwrap(), fs::read(copy).unwrap()); }
@@ -523,7 +529,7 @@ fn joining_lanes_keep_decode_samples_count_all_first_tokens_and_model_the_batch(
         view[i] = LaneView { state: "prefill", busy: true, prompt_tokens: 32, ..Default::default() };
         rep.lane_view(&view);
         rep.begin_lane(i, 32, "draft K=3", i + 1);
-        let record = read_record(rep.path().unwrap());
+        let record = read_record(&rep, rep.path().unwrap());
         assert_eq!(record.get("requests_running").unwrap().as_u64(), Some((i + 1) as u64));
         thread::sleep(Duration::from_millis(2));
         rep.prefill_tile(32, 1, 9, || tiny_traffic(1e6));
@@ -537,8 +543,7 @@ fn joining_lanes_keep_decode_samples_count_all_first_tokens_and_model_the_batch(
         for v in &mut view[..=i] { v.generated += 2; }
         rep.lane_view(&view);
     }
-    flush(rep.shared.as_ref().unwrap(), true, false);
-    let v = read_record(rep.path().unwrap());
+    let v = read_record(&rep, rep.path().unwrap());
     let val = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap();
     assert_eq!((val("requests_running"), val("gen_tokens"), val("context_pos")), (4, 24, 41));
     assert_eq!(v.get("tok_per_launch").unwrap().as_f64(), Some(5.0));
@@ -589,9 +594,9 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
     // ---- load -> idle
     rep.set_model("Qwen3-8B");
     rep.set_phase("loading", "uploading weights to HBM");
-    assert_eq!(st(&read_record(&path), "phase").as_deref(), Some("loading"));
+    assert_eq!(st(&read_record(&rep, &path), "phase").as_deref(), Some("loading"));
     rep.set_phase("idle", "ready");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("idle"));
     assert_eq!(u(&v, "requests_running"), Some(0));
     assert_eq!(u(&v, "request_seq"), Some(0));
@@ -602,7 +607,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
 
     // ---- request 1: prefill of 1000 tokens in tiles of 256
     rep.begin_request(1000, "K=0 BF16 greedy", "");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("prefill"));
     assert_eq!(u(&v, "request_seq"), Some(1));
     assert_eq!(u(&v, "gen_tokens"), Some(0));
@@ -621,7 +626,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
             builds += 1;
             tiny_traffic(1e9)
         });
-        let v = read_record(&path);
+        let v = read_record(&rep, &path);
         assert_eq!(st(&v, "phase").as_deref(), Some("prefill"));
         assert_eq!(u(&v, "prefill_pos"), Some(done));
         assert_eq!(
@@ -657,7 +662,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
 
     // ---- first token: prefill -> decode
     rep.first_token(Some(500.0), 1);
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("decode"));
     assert_eq!(f(&v, "ttft_ms"), Some(500.0));
     assert_eq!(u(&v, "gen_tokens"), Some(1));
@@ -695,7 +700,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
     rep.launch_submitted();
     thread::sleep(Duration::from_millis(2));
     rep.step(1, 0, 0);
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("decode"));
     assert_eq!(u(&v, "gen_tokens"), Some(42));
     assert_eq!(u(&v, "context_pos"), Some(1042));
@@ -749,7 +754,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
 
     // ---- end: decode -> idle, last numbers kept
     rep.end_request();
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("idle"));
     assert_eq!(u(&v, "requests_running"), Some(0));
     assert_eq!(st(&v, "outcome").as_deref(), Some("done"));
@@ -759,7 +764,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
 
     // ---- request 2: speculative steps, then cancelled
     rep.begin_request(10, "spec-chain K=4", "story");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("prefill"));
     assert_eq!(u(&v, "request_seq"), Some(2));
     assert_eq!(u(&v, "context_pos"), Some(0), "nothing prefilled yet");
@@ -779,7 +784,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
     }
     rep.set_method("spec-chain K=2");
     rep.end_request_with("cancelled");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("idle"));
     assert_eq!(st(&v, "outcome").as_deref(), Some("cancelled"));
     assert_eq!(st(&v, "method").as_deref(), Some("spec-chain K=2"));
@@ -794,7 +799,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
     rep.begin_request(5000, "K=0 BF16 greedy", "");
     rep.prefill_progress(256);
     rep.end_request_with("cancelled");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(st(&v, "phase").as_deref(), Some("idle"));
     assert_eq!(u(&v, "prefill_pos"), Some(256));
     assert_eq!(
@@ -1051,13 +1056,13 @@ fn engines_without_progress_reports_keep_the_base_protocol_fields() {
     let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
     let path = rep.path().unwrap().to_path_buf();
     rep.begin_request(300, "greedy", "explain");
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(v.get("context_pos").and_then(|x| x.as_u64()), Some(300));
     assert!(v.get("prefill_pos").is_none());
     rep.first_token(Some(100.0), 1);
     rep.step(1, 0, 0);
     rep.end_request();
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     assert_eq!(v.get("context_pos").and_then(|x| x.as_u64()), Some(302));
     assert!(
         v.get("profile").is_none(),
@@ -1081,37 +1086,16 @@ fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
 }
 
 #[test]
-fn status_writes_go_to_the_writer_thread_when_there_is_one() {
-    // today's routing (the laws only bound it)
-    assert!(matches!(live_write_route(true, true), LiveWrite::LwWake));
-    assert!(matches!(live_write_route(true, false), LiveWrite::LwDefer));
-    assert!(matches!(
-        live_write_route(false, true),
-        LiveWrite::LwInline
-    ));
-    assert!(matches!(
-        live_write_route(false, false),
-        LiveWrite::LwInline
-    ));
-}
-
-#[test]
-fn a_reporter_with_a_writer_thread_never_writes_on_the_reporting_thread() {
-    let root = env::temp_dir().join(format!("gaudium_live_writer_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let dir = root.join("live");
-    fs::create_dir_all(&dir).unwrap();
+fn startup_and_request_updates_are_written_by_the_worker() {
+    let (root, dir) = lock_root("writer");
     let me = thread::current().id();
     hold(&root, OWNER);
 
     let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
     let path = rep.path().unwrap().to_path_buf();
-    let shared = Arc::clone(rep.shared.as_ref().unwrap());
-    // the first record and the holder note are written before the constructor returns
-    assert!(path.exists());
-    assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=gaudium-rust"));
-    assert_eq!(*shared.last_writer.lock().unwrap(), Some(me));
-    assert!(shared.has_writer.load(Ordering::Acquire));
+    let writer = rep.shared.as_ref().unwrap().writer.as_ref().unwrap().clone();
+    assert!(wait_for(|| path.is_file()), "the worker publishes the first record");
+    assert_ne!(writer.last_writer(), Some(me));
 
     // one whole request, every call of it on this thread
     rep.set_model("Qwen3.8-27B");
@@ -1136,35 +1120,114 @@ fn a_reporter_with_a_writer_thread_never_writes_on_the_reporting_thread() {
             && v.get("outcome").and_then(|x| x.as_str()) == Some("done")
     };
     assert!(wait_for(newest), "the writer thread writes the newest state");
-    let writer = shared.last_writer.lock().unwrap().expect("a write");
-    assert_ne!(writer, me, "a request's thread does no file write");
+    assert_ne!(writer.last_writer(), Some(me), "a request's thread does no file write");
 
     drop(rep);
     assert!(!path.exists(), "the record is removed on drop");
-    assert!(!shared.has_writer.load(Ordering::Acquire));
     let _ = fs::remove_dir_all(&root);
 }
 
+// A FIFO with no reader makes the writer's open of the holder metadata block inside the
+// filesystem. Opening a reader resumes it. No sleeps are needed to keep the disk blocked.
+fn stalled_metadata(name: &str) -> (PathBuf, PathBuf) {
+    let (root, dir) = lock_root(name);
+    hold(&root, OWNER);
+    let meta = root.join(".meta");
+    fs::remove_file(&meta).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&meta).status().unwrap().success());
+    (root, dir)
+}
+
 #[test]
-fn a_reporter_without_a_writer_thread_writes_on_the_reporting_thread() {
-    let root = env::temp_dir().join(format!("gaudium_live_inline_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let dir = root.join("live");
-    fs::create_dir_all(&dir).unwrap();
-    let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
-    let path = rep.path().unwrap().to_path_buf();
-    let shared = Arc::clone(rep.shared.as_ref().unwrap());
-    assert!(!shared.has_writer.load(Ordering::Acquire));
-    rep.set_phase("load", "weights");
-    // written before the call returned
-    let v = read_record(&path);
-    assert_eq!(v.get("phase").and_then(|x| x.as_str()), Some("load"));
-    assert_eq!(
-        *shared.last_writer.lock().unwrap(),
-        Some(thread::current().id())
-    );
-    drop(rep);
-    let _ = fs::remove_dir_all(&root);
+fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state() {
+    use std::sync::mpsc;
+
+    let (root, dir) = stalled_metadata("stall-request");
+    let (opened, path) = mpsc::channel();
+    let (begin, wait) = mpsc::channel();
+    let (answered, answer) = mpsc::channel();
+    let (stop, retire) = mpsc::channel();
+    let writer_root = root.clone();
+    let caller = thread::spawn(move || {
+        let rep = LiveReporter::in_dir_as(&dir, &writer_root, Some(OWNER), false);
+        if opened.send(rep.path().unwrap().to_owned()).is_err() || wait.recv().is_err() {
+            return;
+        }
+        rep.begin_request(39, "K=0 BF16", "superseded");
+        rep.first_token(Some(10.0), 1);
+        rep.step(1, 0, 0);
+        rep.end_request_with("done");
+        let _ = answered.send(());
+        let _ = retire.recv();
+    });
+
+    let started = path.recv_timeout(Duration::from_secs(2));
+    let reader = || {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = 0o4000;
+        fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(root.join(".meta")).unwrap()
+    };
+    let Ok(path) = started else {
+        drop(begin);
+        let _reader = reader();
+        caller.join().unwrap();
+        panic!("reporter construction waited for the destination");
+    };
+    assert!(wait_for(|| path.is_file()), "the writer reached the slow destination");
+    begin.send(()).unwrap();
+    let result = answer.recv_timeout(Duration::from_secs(2));
+    let old = fs::read_to_string(&path).unwrap();
+    let _reader = reader();
+    assert!(result.is_ok(), "the reporting caller waited for the destination");
+    assert!(!old.contains(r#""request_seq":1"#), "the writer was still in its first write");
+
+    assert!(wait_for(|| {
+        fs::read_to_string(&path).is_ok_and(|s| {
+            s.contains(r#""outcome":"done""#) && s.contains(r#""gen_tokens":2"#)
+        })
+    }), "the final state was stranded after the destination recovered");
+    stop.send(()).unwrap();
+    caller.join().unwrap();
+    assert!(wait_for(|| !path.exists()));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_stalled_destination_does_not_block_reporter_teardown() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+
+    let (root, dir) = stalled_metadata("stall-drop");
+    let (opened, path) = mpsc::channel();
+    let (stop, retire) = mpsc::channel();
+    let (closed, done) = mpsc::channel();
+    let writer_root = root.clone();
+    let caller = thread::spawn(move || {
+        let rep = LiveReporter::in_dir_as(&dir, &writer_root, Some(OWNER), true);
+        if opened.send(rep.path().unwrap().to_owned()).is_ok() && retire.recv().is_ok() {
+            rep.set_phase("closing", "device released");
+            drop(rep);
+            let _ = closed.send(());
+        }
+    });
+
+    let path = path.recv_timeout(Duration::from_secs(2));
+    let result = if let Ok(path) = &path {
+        assert!(wait_for(|| path.is_file()));
+        stop.send(()).unwrap();
+        done.recv_timeout(Duration::from_millis(250))
+    } else {
+        drop(stop);
+        Err(mpsc::RecvTimeoutError::Timeout)
+    };
+    const O_NONBLOCK: i32 = 0o4000;
+    let _reader = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK)
+        .open(root.join(".meta")).unwrap();
+    caller.join().unwrap();
+    assert!(result.is_ok(), "reporter teardown waited for the blocked writer");
+    let path = path.unwrap();
+    assert!(wait_for(|| !path.exists()), "the writer never removed the closed record");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1220,7 +1283,7 @@ fn step_timed_with_records_busy_pct_and_clamps_queue_ahead() {
     rep.step_timed_with(2, 1, 1, t0_b, sub_b, lane_key(&1u64), mk_tr);
     rep.end_request();
 
-    let v = read_record(&path);
+    let v = read_record(&rep, &path);
     let prof = v.get("profile").expect("profile block present");
     let step_ms = prof.get("step_ms").and_then(|x| x.as_f64()).expect("step_ms");
     let dev_ms = prof.get("dev_ms").and_then(|x| x.as_f64()).expect("dev_ms");
