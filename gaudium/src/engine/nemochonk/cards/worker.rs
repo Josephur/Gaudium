@@ -9,7 +9,7 @@ pub use crate::engine::multi_card::worker::{
     WorkerOpenSpec, WorkerReply, write_cmd, write_open_spec, write_reply,
 };
 use std::path::Path;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 /// CLI flag passed to `/proc/self/exe` to enter the NemoChonk per-card worker loop.
 pub const CARD_WORKER_FLAG: &str = "--nemochonk-card-worker";

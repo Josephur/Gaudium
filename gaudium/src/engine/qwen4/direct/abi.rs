@@ -22,6 +22,18 @@ pub(super) struct Signature {
     space: IndexSpace,
 }
 
+// The tables must outlive the program. Name their storage explicitly so
+// neither frontend needs to promote temporary nested arrays in macro calls.
+macro_rules! signature {
+    ($operands:expr, $dims:expr, $scalars:expr, $space:expr $(,)?) => {{
+        const OPERANDS: &[g2cf_exec::tpc::Operand] = $operands;
+        const DIMS: &[&[u32]] = $dims;
+        const SCALARS: &[u32] = $scalars;
+        $crate::engine::qwen4::direct::abi::Signature::new(OPERANDS, DIMS, SCALARS, $space)
+    }};
+}
+pub(super) use signature;
+
 impl Signature {
     pub(super) const fn new(
         operands: &'static [Operand],
@@ -39,7 +51,7 @@ impl Signature {
     }
 
     pub(super) fn program(
-        &'static self,
+        &self,
         file: &'static str,
         text_sha384: [u8; 48],
         validate: fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>,
@@ -105,7 +117,7 @@ pub(super) fn check_views(
 macro_rules! program {
     ($file:expr, $hash:expr, $space:expr, $scalars:expr,
      $($op:expr => $dims:expr),+ $(,)?) => {{
-        const ABI: super::abi::Signature = super::abi::Signature::new(
+        const ABI: super::abi::Signature = super::abi::signature!(
             &[$($op),+], &[$(&$dims),+], &$scalars, $space,
         );
         ABI.program($file, const { super::abi::pin($hash) },
