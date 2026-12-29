@@ -445,7 +445,8 @@ impl AppState {
         let idle_for_s = s.last_activity.elapsed().as_secs();
         let active_reqs = s.active_requests;
         let waiting_total: u64 = s.waiting.iter().sum();
-        let state_str = s.lifecycle.as_str();
+        let shown = s.shown();
+        let state_str = shown.as_str();
         let detail = s.detail.clone();
         let hold = s.hold;
         let switch_hold_left_s = match s.lifecycle {
@@ -461,7 +462,7 @@ impl AppState {
         let switches = s.switches;
         let last_switch_s = s.last_switch_s;
         let last_warmup_s = s.last_warmup_s;
-        let last_error = match &s.lifecycle {
+        let last_error = match &shown {
             Lifecycle::Failed(err) => err.clone(),
             _ => String::new(),
         };
@@ -480,13 +481,13 @@ impl AppState {
             if i > 0 {
                 models_arr.push(',');
             }
-            let mstate = match &s.lifecycle {
+            let mstate = match &shown {
                 Lifecycle::Ready(r) if *r == i => "ready",
                 Lifecycle::Loading(r) if *r == i => "loading",
                 Lifecycle::Failed(_) if s.resident_idx == Some(i) => "failed",
                 _ => "parked",
             };
-            let is_res = s.resident_idx == Some(i) && matches!(s.lifecycle, Lifecycle::Ready(_));
+            let is_res = s.resident_idx == Some(i) && matches!(shown, Lifecycle::Ready(_));
             models_arr.push_str(&format!(
                 "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{}}}",
                 jq(&m.id),
@@ -739,7 +740,7 @@ impl AppState {
         let facts = self.run_facts(idx);
         let (greedy, sampled, _, _) = readout::method_set(facts.drafter.as_ref());
         let s = self.slot.lock().unwrap();
-        let (status_val, resident) = match &s.lifecycle {
+        let (status_val, resident) = match &s.shown() {
             Lifecycle::Ready(r) if *r == idx => ("loaded", true),
             Lifecycle::Loading(r) if *r == idx => ("loading", false),
             Lifecycle::Failed(_) if s.resident_idx == Some(idx) => ("failed", false),

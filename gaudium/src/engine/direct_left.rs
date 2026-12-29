@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 
 /// The process name of a worker that ends with an error (Linux keeps 15 bytes).
 const FAULT: &str = "gaudium-fault";
+/// The process name of a worker behind a fault signal. It may still close its card in order.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const PANIC: &str = crate::panic_guard::NAME;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const PANIC: &str = FAULT;
 /// How long the server waits for a worker that told no error. Longer than [`LEAVES`]: a healthy one still
 /// finishes the step under way, drains the card, closes it and gives its memory back, and a wrong verdict
 /// keeps the card closed until the server starts again.
@@ -30,7 +35,7 @@ const LEAVES: Duration = Duration::from_secs(30);
 // TODO(rusty-bends-overhaul): the packaged service gives a stop at least 30 s more than this.
 pub const STOP: Duration = Duration::from_secs(320);
 /// How much longer than the stop itself the guard of a panic in Rattle waits for the way out behind it.
-#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const BEHIND_STOP: Duration = Duration::from_secs(30);
 /// The seconds `--stop-limit` takes.
 pub const STOP_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
@@ -49,7 +54,7 @@ static STOPS_BY: OnceLock<(Instant, usize)> = OnceLock::new();
 /// `--stop-limit`, before the server starts.
 // TODO(rusty-bends-overhaul): the guard of a panic never ends a server before the server's own stop is over.
 pub fn set_stop_limit(longest: Duration) {
-    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::set_limit(longest + BEHIND_STOP);
     let _ = LIMIT.set(longest);
 }
@@ -138,7 +143,7 @@ pub struct Launched {
     /// This start alone, unlike the number of the process, which is used again.
     id: u64,
     held: Option<Held>,
-    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     note: Option<crate::panic_guard::Note>,
 }
 
@@ -156,7 +161,7 @@ impl Launched {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             held: Some(held),
-            #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             note: None,
         }
     }
@@ -173,7 +178,7 @@ impl Launched {
     }
 
     fn unnote(&mut self) {
-        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(note) = self.note.take() {
             crate::panic_guard::worker_ended(note);
         }
@@ -181,7 +186,7 @@ impl Launched {
 
     /// Notes for the guard of a panic that the worker ends when `connection` does.
     fn note(&mut self, connection: BorrowedFd<'_>) {
-        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let pid = self.id();
             self.unnote();
@@ -210,6 +215,7 @@ impl Drop for Launched {
         // collector: once the owner is gone, keeping that copy open would keep a socket or
         // listener alive and prevent the worker from exiting.
         self.unnote();
+        owned().retain(|w| w.0 != self.id);
         let Some(mut held) = self.held.take() else { return };
         if gone(&held.try_wait()) {
             return unlist(self.id);
@@ -254,6 +260,8 @@ impl Worker {
 }
 
 static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
+/// The workers that have an owner, each by its start and its number, also those that have ended.
+static OWNED: Mutex<Vec<(u64, u32, Presence)>> = Mutex::new(Vec::new());
 /// The closes under way ([`Closing`]).
 static CLOSING: AtomicUsize = AtomicUsize::new(0);
 
@@ -301,8 +309,32 @@ fn collect_later(id: u64, look: impl FnOnce() + Send + 'static) {
 pub(crate) fn started(child: Child, connection: BorrowedFd<'_>) -> Launched {
     let mut worker = Launched::new(child);
     worker.note(connection);
-    entry(&mut workers(), worker.id, &worker);
+    let presence = entry(&mut workers(), worker.id, &worker).presence.clone();
+    owned().push((worker.id, worker.id(), presence));
     worker
+}
+
+fn owned() -> MutexGuard<'static, Vec<(u64, u32, Presence)>> {
+    OWNED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// This process of a test is one server, as the program is.
+#[cfg(test)]
+pub(crate) static ONE_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a worker of this server has failed: it says so by its name while it is there, or it ended with an error and
+/// its owner does not know yet. For the server's status between two requests; a request finds out by itself.
+// TODO(rusty-bends-overhaul): a worker that runs or has ended with code 0 has never failed.
+pub(crate) fn one_failed() -> bool {
+    // (the workers of all tests are in one list, and most tests let theirs fail)
+    #[cfg(test)]
+    if !ONE_SERVER.load(Ordering::Relaxed) {
+        return false;
+    }
+    let bad = |pid| of(pid, "comm").is_some_and(|c| [FAULT, PANIC].contains(&c.trim_end()));
+    // (the number of a worker is its own until its owner has collected it)
+    owned().iter().any(|(_, pid, p)| if p.there() { bad(*pid) } else { p.failed() })
+        || workers().iter().any(|w| w.failed || w.held.is_some() && bad(w.pid))
 }
 
 /// A worker that was [`started`] with the listener it finds this process by has connected.
@@ -398,7 +430,7 @@ fn wait_with(
         // (its number may be another worker's by now)
         unlist(id);
     }
-    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if left.is_err() {
         crate::panic_guard::close_failed();
     }

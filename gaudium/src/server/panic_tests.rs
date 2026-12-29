@@ -1,4 +1,5 @@
-//! What a panic in Rattle does to a server and its Direct worker, each in a process of its own (`rattle-trial`).
+//! What a panic in Rattle, or a fault in a build without it, does to a server and its Direct worker, each in a process
+//! of its own.
 //!
 //! The server is the real one from its accept loop to its exit code, and so are the worker's client, its process, its
 //! protocol and its end. Only the card is made up: the worker opens a file that is named like one, which the guard
@@ -10,6 +11,7 @@ use crate::engine::direct_close::{Left, Teardown};
 use crate::engine::mem_report::MemReport;
 use crate::engine::EngineConfig;
 use crate::panic_guard::{self, EXIT_CODE, EXIT_NOT_IN_ORDER};
+#[cfg(feature = "rattle-trial")]
 use gaudium_base::both::{self, Part};
 use crate::engine::multi_card::describe::{LaneStepSlice, TileArgs};
 use crate::engine::multi_card::pci::parse_pci_list;
@@ -67,7 +69,14 @@ pub(crate) fn peer(arg: &str) {
         // the program's own workers, as `main` starts them
         _ if std::env::var_os(CASE).is_some() => {
             panic_guard::install().unwrap();
+            #[cfg(feature = "rattle-trial")]
             both::panic_in(Part::Json);
+            // (without Rattle the fault comes on a thread beside the worker's own, at the same time)
+            #[cfg(not(feature = "rattle-trial"))]
+            {
+                panic_guard::this_is_a_worker();
+                thread::spawn(|| gaudium_base::trial_panic(0));
+            }
             match crate::engine::serve_direct_worker(arg) {
                 Some(code) => code,
                 None => return,
@@ -94,6 +103,9 @@ impl LaneServer for MadeUp {
     }
     fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, cancels: &[usize], _: HostRows<'_>) -> Stepped {
         thread::sleep(Duration::from_millis(20));
+        if self.case.how == "owner" && self.out.len() == 3 {
+            gaudium_base::trial_panic(0);
+        }
         if !cancels.is_empty() {
             let end = GenReport { stopped_by_cancel: true, generated_tokens: self.out.clone(), method: "made up".into(), ..Default::default() };
             return Ok(BatchLaneStepResult { dones: vec![(0, end)], ..Default::default() });
@@ -108,6 +120,9 @@ impl BatchLaneServer for MadeUp {
         let case = Case::of_process();
         gaudium_base::before_a_card()?;
         let card = std::fs::File::open(case.dir.join("accel/accel0")).unwrap();
+        if case.how == "owner" {
+            panic_guard::set_limit(Duration::from_secs(1));
+        }
         if case.how.starts_with("worker") {
             let how = case.how.clone();
             let freed = case.dir.join("freed");
@@ -237,6 +252,7 @@ fn server() -> i32 {
     assert_eq!(panic_guard::limit(), Duration::from_secs(case.limit) + crate::engine::direct_left::BEHIND_STOP);
     crate::signals::install();
     panic_guard::install().unwrap();
+    crate::engine::direct_left::ONE_SERVER.store(true, Ordering::Relaxed);
     if how == "old-limit" {
         // the guard's limit as it was: shorter than the drain
         panic_guard::set_limit(Duration::from_secs(1));
@@ -265,8 +281,8 @@ fn server() -> i32 {
     match how {
         // as a request does while it reads its body
         "request" | "old-limit" => parks(move || std::mem::forget(state.fault_exit.answering())),
-        // another request has the card at that time
-        "busy" => {
+        // another request has the card at that time (`owner`: its worker panics on the thread that drives the card)
+        "busy" | "owner" => {
             let (runs, is) = std::sync::mpsc::channel();
             let other = Arc::clone(&state);
             thread::spawn(move || {
@@ -284,7 +300,9 @@ fn server() -> i32 {
                 other.slot.lock().unwrap().engine = Some(engine);
             });
             is.recv().unwrap();
-            parks(|| ());
+            if how == "busy" {
+                parks(|| ());
+            }
         }
         // the parked thread has a lock that the way out needs, so nobody asks the worker to close
         "lock" | "helper" | "cluster" => {
@@ -311,6 +329,7 @@ fn server() -> i32 {
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
+    eprintln!("PORT {}", listener.local_addr().unwrap().port());
     super::super::accept_requests(&h.state, &listener);
     let served = super::super::shut_down(&h.state, &listener, None);
     eprintln!("CLOSED {served:?} {:?}", teardown.lock().unwrap());
@@ -358,6 +377,19 @@ impl Run {
             assert!(self.child.try_wait().unwrap().is_none() && self.start.elapsed() < Duration::from_secs(40), "{}", self.err());
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// What `GET path` answers.
+    fn get(&mut self, path: &str) -> String {
+        self.until(|r| r.err().contains("PORT "));
+        let err = self.err();
+        let port: u16 = err.split_once("PORT ").unwrap().1.lines().next().unwrap().parse().unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut all = String::new();
+        c.read_to_string(&mut all).unwrap();
+        all
     }
 
     /// Its code, what it wrote, whether its worker closed the card, and how long it took.
@@ -439,7 +471,22 @@ fn a_panic_in_a_worker_ends_that_worker_in_order() {
         for (how, code) in [("worker", EXIT_CODE), ("worker-child", EXIT_NOT_IN_ORDER)] {
             s.spawn(move || {
                 let mut run = Run::new(how, 20, 1500, None);
+                // the worker waits in a read for the next request: it closes the card, and the server is not well meanwhile
+                run.until(|r| r.err().contains("gaudium: a panic"));
+                let shown = |run: &mut Run| {
+                    let health = run.get("/health");
+                    assert!(health.contains(" 503 ") && health.contains(r#""reason":"worker_failed""#), "{how}: {health}");
+                    let models = run.get("/v1/models");
+                    assert!(models.contains(r#""failed""#) && !models.contains(r#""loaded""#), "{how}: {models}");
+                };
+                shown(&mut run);
+                assert!(!run.dir.join("drained").exists(), "{how}: too late to see it");
                 run.until(|r| r.dir.join("drained").exists());
+                // nor behind it, whether the worker has ended or not
+                for _ in 0..20 {
+                    shown(&mut run);
+                    thread::sleep(Duration::from_millis(20));
+                }
                 if how == "worker-child" {
                     run.until(|r| r.err().contains("a child process is still there"));
                 }
@@ -464,6 +511,28 @@ fn a_panic_in_a_worker_ends_that_worker_in_order() {
             assert!(err.contains(&format!("unix_wait_status({})", EXIT_NOT_IN_ORDER << 8)), "{err}");
         });
     });
+}
+
+/// A worker whose own card thread is parked cannot close the card. It stays, says which card it has and that nothing else
+/// may open it, and the server does not call it well.
+#[test]
+fn a_worker_that_cannot_close_its_card_says_so() {
+    let mut run = Run::new("owner", 5, 0, None);
+    run.until(|r| r.err().contains("in docs/server.md"));
+    let err = run.err();
+    let pid = err.split_once("gaudium: process ").unwrap().1.split(' ').next().unwrap().to_string();
+    for words in ["NOT IN ORDER", "Do not kill it", " may still hold card /dev/accel/accel0. Let nothing else open it"] {
+        assert!(err.contains(words), "{words}: {err}");
+    }
+    let health = run.get("/health");
+    assert!(health.contains(" 503 ") && health.contains("worker_failed"), "{health}");
+    // the server ends at its limit, without the worker
+    assert!(crate::signals::stop_child(&mut run.child));
+    let (code, err, drained, _) = run.end();
+    let there = Path::new("/proc").join(&pid).exists();
+    // (no card is there: the test ends its own process)
+    let _ = Command::new("kill").args(["-KILL", &pid]).status();
+    assert!(code == Some(0) && !drained && there && err.contains(&format!("worker {pid} (state ")), "{code:?} {there}: {err}");
 }
 
 /// Only a start that is counted on disk may follow a panic by itself, and not a third one within the window.

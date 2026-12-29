@@ -1,8 +1,9 @@
-//! What ends the process in order when code compiled with OpenRattle panics (`rattle` or `openrattle-native`).
+//! What ends the process in order when a fault signal reaches it, in every build for Linux on x86-64.
 //!
-//! A panic there does not unwind: it raises a signal on its thread, SIGILL for a panic, a bad index, an
-//! overflow or a division by zero, SIGTRAP for a full stack or OOM, SIGABRT for a panic or abort of C/Rust
-//! code below it. By default the process then dies at once, with work on the card still running. Here the
+//! A panic of code compiled with OpenRattle (`rattle` or `openrattle-native`) does not unwind: it raises a signal on its
+//! thread, SIGILL for a panic, a bad index, an overflow or a division by zero, SIGTRAP for a full stack or OOM, SIGABRT
+//! for a panic or abort of C/Rust code below it. In a build of Rust alone the same signals come from `abort()`, from an
+//! instruction that this processor does not have, or from outside. All of them are called a panic here. By default the process then dies at once, with work on the card still running. Here the
 //! handler parks that thread for good, so what it has lent out stays valid, and an ordinary thread asks the
 //! process to stop as SIGTERM does: the owner of the card finishes its step, drains and closes.
 //!
@@ -1443,7 +1444,7 @@ pub fn this_is_a_worker_on(connection: std::os::fd::BorrowedFd<'_>) {
 /// Call before taking a card in native builds where `both::close_for_a_card` is not compiled in.
 // TODO(rusty-bends-overhaul): no card is taken behind a panic, and once taken `no_way_out`
 // waits for the owner's drain and close rather than ending at once.
-#[cfg(all(feature = "openrattle-native", not(feature = "rattle")))]
+#[cfg(not(feature = "rattle"))]
 pub(crate) fn before_a_card() -> Result<(), String> {
     STATE.safe_to_exit.store(0, SeqCst);
     CARD_TAKEN.fetch_add(1, SeqCst);
@@ -1723,6 +1724,26 @@ pub fn may_have_a_card() -> Option<&'static str> {
     }
 }
 
+/// The cards whose device this process has had open behind a panic, one bit for each number.
+static CARDS_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Writes which cards those are.
+fn cards_seen(line: &mut Line) {
+    let seen = CARDS_SEEN.load(SeqCst);
+    if seen == 0 {
+        line.text("a card through a child process, or one whose number is not known");
+    }
+    for (i, n) in (0..64).filter(|n| seen >> n & 1 != 0).enumerate() {
+        line.text(if i == 0 { "card " } else { ", card " }).text("/dev/accel/accel").number(n);
+    }
+}
+
+/// The number of the card whose device `path` is (`None`: none, or one that has no bit in [`CARDS_SEEN`]).
+fn number_of_a_card(path: &[u8]) -> Option<u32> {
+    let digits = path.rsplit(|&b| b == b'/').next()?.strip_prefix(b"accel")?;
+    std::str::from_utf8(digits).ok()?.parse().ok().filter(|&n| n < 64)
+}
+
 /// `.../accel/accel<N>`, the device of a card. Its control device can hold no work.
 fn names_a_card(path: &[u8]) -> bool {
     const NAME: &[u8] = b"/accel/accel";
@@ -1762,7 +1783,12 @@ fn device_is_open() -> bool {
                 let mut path = [0u8; 4096];
                 let got = readlinkat(dir, name.as_ptr(), path.as_mut_ptr(), path.len());
                 // (`.` and `..` are no links, and a file may have been closed meanwhile)
-                found |= got > 0 && names_a_card(&path[..got as usize]);
+                if got > 0 && names_a_card(&path[..got as usize]) {
+                    found = true;
+                    if let Some(n) = number_of_a_card(&path[..got as usize]) {
+                        CARDS_SEEN.fetch_or(1 << n, SeqCst);
+                    }
+                }
                 at += len.max(1);
             }
         }
@@ -1867,7 +1893,13 @@ pub fn hold_the_process() {
         collect();
         // now and then a line, since it may take for ever
         if turns.is_multiple_of(600) {
+            // (another line, so that what a person has to know is not cut)
             Line::default().text("gaudium: NOT IN ORDER: ").text(why).text(". The process stays until that has ended. Do not kill it: with work under way that can reset the card\n").say();
+            // SAFETY: no arguments.
+            let (pid, mut line) = (unsafe { getpid() }, Line::default());
+            line.text("gaudium: process ").number(pid as usize).text(" may still hold ");
+            cards_seen(&mut line);
+            line.text(". Let nothing else open it. If it does not end by itself, see \"When a process keeps the card\" in docs/server.md\n").say();
         }
         turns = turns.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(100));
@@ -1953,6 +1985,23 @@ fn no_way_out() -> Option<&'static str> {
         .then_some("the parked thread is the program's first, which nobody else can end in order")
 }
 
+/// The name of a worker's process behind a panic, by which its server sees that it is not well (Linux keeps 15 bytes).
+pub const NAME: &str = "gaudium-panic";
+
+/// Takes no lock and no memory.
+#[allow(unsafe_code)]
+fn tell_by_name() {
+    const O_WRONLY: i32 = 1;
+    // SAFETY: a path that ends in a zero, and the bytes of a constant.
+    unsafe {
+        let fd = open(c"/proc/self/comm".as_ptr(), O_WRONLY | O_CLOEXEC);
+        if fd >= 0 {
+            write(fd, NAME.as_ptr().cast(), NAME.len());
+            close(fd);
+        }
+    }
+}
+
 /// The guard's thread. Behind the panic it takes no lock and no memory, since the parked thread may hold either.
 // TODO(rusty-bends-overhaul): it ends the process only when no card can be open, and never with EXIT_CODE.
 #[allow(unsafe_code)]
@@ -1969,7 +2018,10 @@ fn watch(bell: i32) {
     }
     ASKED.store(true, SeqCst);
     crate::signals::ask_for_stop();
+    // (its number is for a person, and by the time that is needed only a mapping of it may be left)
+    device_is_open();
     if WORKER.load(SeqCst) {
+        tell_by_name();
         // the owner of the card may wait for the next request, which no signal ends. As if the server had gone it
         // drains and closes now; what it still has to say reaches the server.
         // TODO(rusty-bends-overhaul): behind a panic a worker reads no request any more.
@@ -2070,6 +2122,7 @@ mod tests {
         for card in ["/dev/accel/accel0", "/dev/accel/accel17", "7f00-7f01 rw-s 0 00:06 9 /dev/accel/accel3\nnext"] {
             assert!(names_a_card(card.as_bytes()), "{card}");
         }
+        assert_eq!(["/dev/accel/accel0", "/dev/accel/accel17", "/dev/accel/accel64", "/dev/accel/accel_controlD0", "/dev/accel/accel", "/dev/null"].map(|p| number_of_a_card(p.as_bytes())), [Some(0), Some(17), None, None, None, None]);
         for other in ["", "/dev/accel/accel", "/dev/accel/accel_controlD0", "/dev/null", "/sys/class/accel/x"] {
             assert!(!names_a_card(other.as_bytes()), "{other}");
         }

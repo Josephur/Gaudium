@@ -455,7 +455,7 @@ mod cases {
     }
 
     /// The server of the test below, in a process of its own. A request's thread panics in Rattle code.
-    #[cfg(all(feature = "rattle-trial", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn rattle_panic_server_peer() {
         if std::env::var_os("RATTLE_PANIC_TEST").is_none() {
@@ -480,7 +480,7 @@ mod cases {
         std::process::exit(crate::server::fault_exit::end_code(served.is_err()));
     }
 
-    #[cfg(all(feature = "rattle-trial", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn a_panic_in_rattle_code_of_a_request_shuts_the_server_down_in_order() {
         let start = Instant::now();
@@ -493,7 +493,10 @@ mod cases {
         println!("{:?} after {:?}\n{err}", out.status, start.elapsed());
         // (nothing counts the starts of this server, so it stays down; one that is counted is in `panic_tests`)
         assert_eq!(out.status.code(), Some(crate::panic_guard::EXIT_NOT_IN_ORDER), "{err}");
-        for words in ["index out of bounds", "shut down in order: true", "nothing counts how often", "no card is open"] {
+        if cfg!(feature = "rattle-trial") {
+            assert!(err.contains("index out of bounds"), "{err}");
+        }
+        for words in ["shut down in order: true", "nothing counts how often", "no card is open"] {
             assert!(err.contains(words), "{words}: {err}");
         }
         assert!(start.elapsed() < Duration::from_secs(40), "{:?}", start.elapsed());
@@ -694,17 +697,20 @@ mod cases {
     #[test]
     fn a_server_that_stops_says_what_it_waits_for() {
         use crate::server::fault_exit::Waits;
-        let reason = |closed, waits: Option<Waits>| {
-            let (status, body) = crate::server::health(closed, waits.map(|w| (Instant::now(), w)));
+        let reason = |closed, failed, waits: Option<Waits>| {
+            let (status, body) = crate::server::health(closed, failed, waits.map(|w| (Instant::now(), w)));
             let v = json::parse_json(&body).unwrap();
             (status, s(&v, &["status"]).to_string(), v.get("reason").map(|_| s(&v, &["reason"]).to_string()))
         };
         let is = |code, status: &str, reason: &str| (code, status.to_string(), Some(reason.to_string()));
-        assert_eq!(reason(false, None), (200, "ok".into(), None));
-        assert_eq!(reason(true, None), is(503, "error", "card_closed"));
+        assert_eq!(reason(false, false, None), (200, "ok".into(), None));
+        assert_eq!(reason(false, true, None), is(503, "error", "worker_failed"));
+        for failed in [false, true] {
+            assert_eq!(reason(true, failed, None), is(503, "error", "card_closed"));
+        }
         for closed in [false, true] {
             for (waits, name) in [(Waits::Close, "card_closing"), (Waits::Load, "load_ending"), (Waits::Request, "request_ending"), (Waits::Rest, "stopping")] {
-                assert_eq!(reason(closed, Some(waits)), is(503, "stopping", name));
+                assert_eq!(reason(closed, closed, Some(waits)), is(503, "stopping", name));
             }
         }
     }

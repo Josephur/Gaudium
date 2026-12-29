@@ -2,8 +2,8 @@
 //! while it may have a card. Each case runs in a process of its own: this test program again, with the case in its
 //! environment.
 // (not `required-features`: a runner that asks for every test program by name would then fail without the feature)
-#![cfg(feature = "rattle-trial")]
-use gaudium_base::{panic_guard, signals};
+#![cfg(all(any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+use gaudium_both::{panic_guard, signals};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -16,11 +16,21 @@ const SHORT: Duration = Duration::from_millis(500);
 
 extern "C" fn foreign(_: i32) {}
 
+/// A file, for a run by hand: the runtime's own logger, whose loader takes the handlers in place of the stand-in here.
+const LOGGER: &str = "GAUDIUM_TEST_LOGGER_LIBRARY";
+
 /// What the loader of the card's runtime does to the handlers.
 #[allow(unsafe_code)]
 fn take_the_handlers() {
     extern "C" {
         fn signal(sig: i32, handler: usize) -> usize;
+        fn dlopen(file: *const std::ffi::c_char, flags: i32) -> *mut std::ffi::c_void;
+    }
+    if let Ok(file) = std::env::var(LOGGER) {
+        let file = std::ffi::CString::new(file).unwrap();
+        // SAFETY: a library whose constructor may run in this process of a case.
+        assert!(!unsafe { dlopen(file.as_ptr(), 0x102) }.is_null());
+        return;
     }
     for sig in [4, 5, 6, 15] {
         // SAFETY: the handler does nothing.
@@ -183,7 +193,7 @@ fn child() {
             ran_after_raise_w.store(true, SeqCst);
             return;
         }
-        gaudium_rattle::trial_panic(kind);
+        gaudium_both::trial_panic(kind);
         println!("no panic");
         std::process::abort();
     });
@@ -318,11 +328,11 @@ impl Case {
 
 #[test]
 fn every_kind_of_panic_ends_in_order() {
-    let runs: Vec<_> = (0..gaudium_rattle::TRIAL_PANICS.len()).map(|k| Case::new("ordered", k)).collect();
+    let runs: Vec<_> = (0..gaudium_both::TRIAL_PANICS.len()).map(|k| Case::new("ordered", k)).collect();
     let signal = ["SIGILL", "SIGILL", "SIGTRAP", "SIGILL", "SIGILL", "SIGABRT"];
     for (k, r) in runs.into_iter().enumerate() {
         let (code, err, out, took) = r.end();
-        let name = gaudium_rattle::TRIAL_PANICS[k];
+        let name = gaudium_both::TRIAL_PANICS[k];
         println!("{name}: {code:?} after {took:?}: {}", err.lines().find(|l| l.contains("gaudium: a panic")).unwrap_or("-"));
         assert_eq!(code, Some(panic_guard::EXIT_CODE), "{name}: {err}{out}");
         assert!(out.contains("the owner is through") && !out.contains("no panic"), "{name}: {out}");

@@ -328,3 +328,40 @@ fn the_steering_tool_measures_with_the_rows_a_server_captures() {
     let kl = |dose: &str| num(&card, &["doses", dose, "kl"]);
     assert!(kl("0.0") == 0.0 && kl("1.0") > 0.0, "{} {}", kl("0.0"), kl("1.0"));
 }
+
+/// A fault signal ends the whole program as SIGTERM does, with a code of its own: 70 where the starts are counted, else 71.
+#[test]
+fn a_fault_signal_ends_the_program_in_order() {
+    let site = Site::new("fault");
+    let (dir, h6, count) = (site.model("q3", QWEN3), site.at("h6"), site.at("count"));
+    std::fs::create_dir(&count).unwrap();
+    let model = format!("a={dir}");
+    let args = ["--mock-engine", "--mock-speed", "10000", "--q3-direct", &h6, "--q3-direct-model", "a", "--model", &model, "--max-ctx", "8192", "--parallel", "1"];
+    let counted = [&args[..], &["--exit-on-card-fault", &count]].concat();
+    std::thread::scope(|s| {
+        for (signal, args, code, word) in [
+            ("ILL", &counted[..], 70, "went well: no card is open"),
+            ("ILL", &args, 71, "nothing counts how often"),
+            ("TRAP", &args, 71, "nothing counts how often"),
+            ("ABRT", &args, 71, "nothing counts how often"),
+            ("TERM", &args, 0, ""),
+        ] {
+            let site = &site;
+            s.spawn(move || {
+                let mut server = site.serve(false, args);
+                assert!(server.up(), "{}", server.log());
+                // (a load has its handlers taken and set again)
+                server.ask("/v1/completions", Some(r#"{"model":"a","prompt":"hi","max_tokens":4}"#));
+                let begun = Instant::now();
+                assert!(Command::new("kill").args([&format!("-{signal}"), &server.child.id().to_string()]).status().unwrap().success());
+                while server.child.try_wait().unwrap().is_none() {
+                    assert!(begun.elapsed() < Duration::from_secs(60), "{signal}: {}", server.log());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let (ended, log) = (server.child.wait().unwrap(), server.log());
+                assert!(ended.code() == Some(code) && log.contains(word), "{signal}: {ended:?} {log}");
+                assert_eq!(log.contains("gaudium: a panic"), signal != "TERM", "{signal}: {log}");
+            });
+        }
+    });
+}

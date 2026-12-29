@@ -978,7 +978,7 @@ pub fn serve_card_worker_with<B: CardStageBackend, T: CardTransport>(
         // the card drains and closes cleanly even if the parent socket stays open.
         // Do NOT stop on an ordinary SIGTERM service stop: the parent finishes
         // in-flight replies and sends `WorkerCmd::Close`.
-        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if crate::panic_guard::hit().is_some() {
             return Err(format!("card {} panic guard triggered", spec.pci));
         }
