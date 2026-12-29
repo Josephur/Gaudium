@@ -97,6 +97,17 @@ stream_check=$(tools/rattle/native stream-check)
 
 Both builds exercise the same copy routine on disjoint buffers around the 16 KiB cutoff, on all 4,096 source and destination alignments modulo 64, and on large transfers. The native build uses an assembly loop for whole lines. The guard bytes check for writes outside the destination. These are unproved host checks and do not measure DMA or device throughput.
 
+## Isolated video decoder checks
+
+Run `cargo test --locked -p gaudium-video --features test-support --test decoder_process` from `gaudium/`. To run the same checks with native OpenRattle, use the repository root.
+
+```sh
+decoder_check=$(tools/rattle/native decoder-check)
+"$decoder_check"
+```
+
+The decoder runs in a child with a fixed data limit plus its frame budget. OpenRattle counts its generic code tables against this limit at startup. The decoder check reserves 16 MiB for those tables and leaves the sandbox limits intact. It exercises valid and damaged video, cancellation, descriptor isolation and termination on excess memory use. The test-only child commands are confined to this contract. The native link is unproved.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
