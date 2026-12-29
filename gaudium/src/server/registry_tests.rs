@@ -475,6 +475,54 @@ mod direct_binding {
         assert!(mg_opts.started.is_some());
     }
 
+    #[test]
+    fn restored_direct_alias_keeps_its_formats_and_dfusion_file() {
+        use crate::dfusion::{Arguments, Origin, Saved};
+        use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+
+        let (root, reg, _, _, q3_h6, common_h6, mut cfg) = direct_site("alias-head");
+        let q4_dir = root.0.join("models/q4");
+        let heads = root.0.join("heads");
+        let file = heads.join("saved.dfusion");
+        fs::create_dir(&heads).unwrap();
+
+        let mut args = Arguments::default();
+        args.set("--dfusion-file", heads.join("default.dfusion").display().to_string()).unwrap();
+        let options = args.finish().unwrap().unwrap();
+        cfg.dfusion = Some(options.clone());
+
+        let mut seed = crate::engine::EngineConfig::new(q4_dir.clone(), root.0.clone());
+        (seed.max_ctx, seed.lanes) = (8192, 2);
+        seed.precision = WeightPrecision::Bf16;
+        let fit = crate::server::fusion::fit(options, &seed, 1).unwrap();
+        fit.save_new(&file);
+
+        let formats = r#"{"formats":{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none","draft":null},"id":"saved"}"#;
+        let head = r#"{"head":"saved.dfusion","id":"saved"}"#;
+        let add = format!(r#"{{"id":"saved","path":"{}","draft":"","context":8192,"parallel":2}}"#, q4_dir.display());
+        publish(&reg, "active", &format!("{add}\n{formats}\n{head}\n")).unwrap();
+
+        let ids = ["first".into()];
+        let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+        let mut sel = Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults, None, None);
+        assert_eq!(restore_from_with(&mut cfg, &reg, Some(&mut sel)), Ok(false));
+        assert_eq!(ids_of(&cfg), ["first", "saved"]);
+        assert_eq!(sel.owner_for("first"), Some((ModelFamily::Qwen35Dense, q3_h6, None)));
+        assert_eq!(sel.owner_for("saved"), Some((ModelFamily::Qwen4Moe, common_h6, None)));
+
+        let load = engine_of(&cfg, "saved");
+        assert_eq!((load.precision, load.kv_dtype, load.lanes), (WeightPrecision::Bf16, KvDtype::KvBf16, 2));
+        assert_eq!(load.max_ctx, 8192);
+        assert!(load.spec.is_none());
+        let options = cfg.dfusion.as_ref().unwrap();
+        assert_eq!(options.model.as_deref(), Some("saved"));
+        assert_eq!(options.file, file);
+        assert!(options.origin == Origin::Kept);
+        assert_eq!(options.off, None);
+        let saved = Saved::read(&file, options).unwrap().unwrap();
+        crate::server::fusion::fit(options.clone(), &load, 1).unwrap().check(&saved).unwrap();
+    }
+
     /// Without a common H6 override, a registry trial adding another family fails and rolls back
     /// instead of borrowing another family's H6; Qwen4 never borrows stock_nic.
     #[test]

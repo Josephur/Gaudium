@@ -70,7 +70,7 @@ impl Site {
     fn serve(&self, port: u16, managed: bool, args: &[&str]) -> Server {
         let log = self.0.join(format!("log-{port}"));
         let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
-        for name in ["GAUDIUM_MODEL", "GAUDIUM_H6", "GAUDIUM_KERNELS", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_CARDS", "IG_PCI"] {
+        for name in ["GAUDIUM_MODEL", "GAUDIUM_H6", "GAUDIUM_KERNELS", "GAUDIUM_FP8_ACT", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_CARDS", "IG_PCI"] {
             run.env_remove(name);
         }
         if managed {
@@ -167,10 +167,19 @@ fn two_aliases_of_one_checkpoint_keep_their_own_settings_through_a_switch_and_ba
     let site = Site::new("settings");
     let (dir, h6) = (site.model("q3", QWEN3), site.at("h6"));
     let (a, b) = (format!("a={dir}"), format!("b={dir}"));
+    let table = site.at("scales.act");
+    let spec = gaudium::engine::model_spec(Path::new(&dir)).unwrap();
+    let scales = (0..spec.n_layers).flat_map(|layer| ["h", "core", "h2", "m"].map(move |site| {
+        (format!("L{layer}_{site}"), gaudium::fp8::ActScale { k: 2, amax: 30.0, rms: 1.0 })
+    })).collect();
+    gaudium::engine::fp8_pack::Q3Source::of(Path::new(&dir)).unwrap()
+        .store(Path::new(&dir), Path::new(&table), &scales, &Default::default(), "test").unwrap();
+    gaudium::engine::fp8_pack::load_act_table(Path::new(&table), &spec).unwrap();
+    let fp8_act = format!("b={table}");
     let mut server = site.serve(free_port(), false, &[
         "--mock-engine", "--mock-speed", "10000", "--h6", &h6, "--model", &a, "--model", &b, "--max-ctx", "32768",
-        "--model-ctx", "a=8192", "--parallel", "a=1", "--kv-cache", "a=bf16",
-        "--model-ctx", "b=32768", "--parallel", "b=2", "--kv-cache", "b=fp8",
+        "--model-ctx", "a=8192", "--parallel", "a=1", "--kv-cache", "a=bf16", "--precision", "a=bf16",
+        "--model-ctx", "b=32768", "--parallel", "b=2", "--kv-cache", "b=fp8", "--precision", "b=fp8", "--fp8-act", &fp8_act,
     ]);
     assert!(server.up(), "{}", server.log());
     let offered = server.ask("/v1/models", None);
@@ -183,6 +192,7 @@ fn two_aliases_of_one_checkpoint_keep_their_own_settings_through_a_switch_and_ba
         let info = field(&engine, &["info"]);
         assert_eq!(text(info, &["model"]), id);
         assert_eq!(text(info, &["model_desc", "precision", "kv"]), kv);
+        assert_eq!(text(info, &["model_desc", "precision", "weights"]), kv);
         for budget in [field(info, &["context_budget"]), field(listed, &["meta", "context_budget"])] {
             assert_eq!(field(budget, &["total"]).as_u64(), Some(total), "{id}");
             assert_eq!(field(budget, &["slots"]).as_u64(), Some(slots), "{id}");
