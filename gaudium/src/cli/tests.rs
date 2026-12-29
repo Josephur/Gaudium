@@ -53,6 +53,169 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_calibration_writes_and_reports_only_after_a_clean_close() {
+    use gaudium::engine::fp8_graph::ActCalibrator;
+    use gaudium::engine::{GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Work { Whole, Fails, Cancelled, NoSite }
+
+    /// Measures one site of largest value 1. Its drop checks that nothing was written before it.
+    struct Measurer {
+        spec: ModelSpec,
+        work: Work,
+        close_error: Option<&'static str>,
+        teardown: Arc<Mutex<Option<String>>>,
+        closed: Arc<AtomicBool>,
+        out: PathBuf,
+        before: Option<Vec<u8>>,
+    }
+
+    impl Drop for Measurer {
+        fn drop(&mut self) {
+            assert_eq!(fs::read(&self.out).ok(), self.before, "the table was touched before the close");
+            if let Some(e) = self.close_error {
+                *self.teardown.lock().unwrap() = Some(e.into());
+            }
+            self.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl GenEngine for Measurer {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn generate_cancellable(
+            &mut self, _: &[i32], _: &GenParams, _: Option<&AtomicBool>, _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            match self.work {
+                Work::Fails => Err("prefill failed".into()),
+                work => Ok(GenReport { stopped_by_cancel: work == Work::Cancelled, ..GenReport::default() }),
+            }
+        }
+        fn fp8_calibration(&self) -> Option<ActCalibrator> {
+            let mut all = ActCalibrator::new();
+            if self.work != Work::NoSite {
+                all.observe_bytes("L0_h", &0x3f80u16.to_le_bytes());
+            }
+            Some(all)
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+    }
+
+    const CLOSE: &str = "Direct worker did not drain D2H";
+    const POISONED: &str = "Direct-SCAL teardown status poisoned";
+    const MISFIT: &str = "the table does not fit these texts: calibrate again with texts like them";
+    let dir = std::env::temp_dir().join(format!("gaudium-calibrate-close-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type":"qwen3", "architectures":["Qwen3ForCausalLM"],
+            "hidden_size":1024, "intermediate_size":3072, "vocab_size":512,
+            "num_hidden_layers":2, "num_attention_heads":8,
+            "num_key_value_heads":2, "head_dim":128
+        }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("model.safetensors"), b"test").unwrap();
+    let ids = dir.join("ids.txt");
+    fs::write(&ids, "1,2,3").unwrap();
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let out = dir.join("made").join("act.txt");
+    let run = |table: &str, work, close_error, poison: bool| {
+        let teardown = Arc::new(Mutex::new(None));
+        if poison {
+            let _ = std::panic::catch_unwind(|| {
+                let _guard = teardown.lock().unwrap();
+                panic!("poison teardown status");
+            });
+        }
+        let args = [
+            "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels", "--q3-direct", "unused-h6",
+            "--prompt-ids-file", ids.to_str().unwrap(), table, out.to_str().unwrap(),
+        ].map(str::to_owned);
+        let closed = Arc::<AtomicBool>::default();
+        let mut told = Vec::new();
+        let mut turn = super::Turn::new(None, Default::default(), |_| {});
+        let result = turn.offer(&["--fp8-calibrate"], |turn| {
+            super::commands::run_fp8_calibrate_with(&args, turn, &mut told, |cfg, _| {
+                assert!(cfg.fp8_calibrate);
+                let engine: Box<dyn GenEngine> = Box::new(Measurer {
+                    spec: spec.clone(), work, close_error, teardown: teardown.clone(), closed: closed.clone(),
+                    out: out.clone(), before: fs::read(&out).ok(),
+                });
+                Ok(Box::new(engine))
+            })
+        }).unwrap();
+        assert!(closed.load(Ordering::Relaxed), "the load closes however the run ends");
+        (result, String::from_utf8(told).unwrap())
+    };
+
+    // (scales that hold a value of 1, and scales that clip it)
+    let (fits, clips) = (b"L0_h 2 30 1\n".as_slice(), b"L0_h 9 0.1 1\n".as_slice());
+    for before in [None, Some(fits), Some(b"no table".as_slice())] {
+        for (work, close_error, poison, want) in [
+            (Work::Whole, Some(CLOSE), false, CLOSE.to_owned()),
+            (Work::Whole, None, true, POISONED.to_owned()),
+            (Work::Fails, None, false, "prefill failed".to_owned()),
+            (Work::Fails, Some(CLOSE), false, format!("prefill failed (teardown: {CLOSE})")),
+            (Work::Cancelled, Some(CLOSE), false, format!("cancelled before every prompt was measured: no table written (teardown: {CLOSE})")),
+            (Work::NoSite, Some(CLOSE), false, format!("calibration measured no site (prompts of one token run no prefill) (teardown: {CLOSE})")),
+        ] {
+            let _ = fs::remove_dir_all(out.parent().unwrap());
+            if let Some(bytes) = before {
+                fs::create_dir(out.parent().unwrap()).unwrap();
+                fs::write(&out, bytes).unwrap();
+            }
+            let (result, told) = run("--out", work, close_error, poison);
+            assert_eq!(result, Err(want));
+            assert_eq!(told, "", "reported despite a failure");
+            assert_eq!(fs::read(&out).ok().as_deref(), before);
+            // no folder for a table that was not made, and no part of one beside an older table
+            assert_eq!(fs::read_dir(out.parent().unwrap()).map_or(0, Iterator::count), usize::from(before.is_some()));
+        }
+        // a clean close writes the table, also over an older one
+        let (result, told) = run("--out", Work::Whole, None, false);
+        assert_eq!(result, Ok(()));
+        assert!(told.contains("FP8 CALIBRATION OK: 1 sites from 1 prompts (3 rows)"), "{told}");
+        assert_eq!(told.contains("0 of 1 sites clip"), before == Some(fits), "{told}");
+        let (made, _) = gaudium::engine::fp8_pack::read_q3_sites(&out, &dir).unwrap();
+        assert_eq!((made.len(), made["L0_h"].amax), (1, 1.0));
+    }
+
+    // --check writes nothing and says that a table fits only after a clean close
+    for (table, close_error, want) in [
+        (fits, None, Ok(())),
+        (fits, Some(CLOSE), Err(CLOSE.to_owned())),
+        (clips, None, Err(MISFIT.to_owned())),
+        (clips, Some(CLOSE), Err(format!("{MISFIT} (teardown: {CLOSE})"))),
+    ] {
+        fs::write(&out, table).unwrap();
+        let (result, told) = run("--check", Work::Whole, close_error, false);
+        assert_eq!(result, want);
+        assert_eq!(told.contains("0 of 1 sites clip"), result.is_ok(), "{told}");
+        assert_eq!(told.contains("1 of 1 sites clip"), table == clips, "{told}");
+        assert_eq!(fs::read(&out).unwrap(), table);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_calibration_makes_room_for_its_longest_prompt() {
     let prompts = |lens: &[usize]| lens.iter().map(|&n| (String::new(), vec![0; n])).collect::<Vec<_>>();

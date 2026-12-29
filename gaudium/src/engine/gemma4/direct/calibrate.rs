@@ -5,6 +5,7 @@ use super::engine::{admit, card_bytes};
 use super::plan::TILE;
 use super::runtime::{Beside, Resident};
 use crate::engine::direct_calibrate::Calibration;
+use crate::engine::direct_close::{keep_closed, Teardown};
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
 use crate::engine::fp8_graph::{ActCalibrator, MeasuresScales, WeightPrecision};
@@ -27,6 +28,7 @@ struct Measure {
     cal: Calibration,
     ctx: usize,
     vocab: usize,
+    teardown: Teardown,
 }
 
 /// Opens the calibration load `cfg` asks for.
@@ -41,7 +43,7 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
     let beside = Beside { bytes: adm.beside_bytes(), ..Default::default() };
     let res = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
-    let mut m = Measure { res: Some(res), own: vec![], owner, cal, ctx: adm.ctx as usize, vocab: adm.d.vocab as usize };
+    let mut m = Measure { res: Some(res), own: vec![], owner, cal, ctx: adm.ctx as usize, vocab: adm.d.vocab as usize, teardown: Teardown::default() };
     let res = m.res.as_mut().ok_or("the load is closed")?;
     let made = res.probes(&cfg.kernels_dir, Resident::observers(&adm.d, res.layout.chunks()));
     let made = made.map_err(|e| format!("Gemma 4 Direct calibration at a context of {} (--max-ctx needs no more than the longest prompt): {e}", adm.ctx))?;
@@ -69,6 +71,10 @@ impl MeasuresScales for Measure {
     fn measured(&self) -> Option<ActCalibrator> {
         Some(self.cal.measured())
     }
+
+    fn teardown_status(&self) -> Option<Teardown> {
+        Some(self.teardown.clone())
+    }
 }
 
 impl Drop for Measure {
@@ -76,7 +82,7 @@ impl Drop for Measure {
         let Some(mut res) = self.res.take() else { return };
         let released = std::mem::take(&mut self.own).into_iter().try_for_each(|p| res.release(p));
         if let Err(e) = released.and(res.close()) {
-            eprintln!("[gaudium] Gemma 4 Direct calibration close: {e}");
+            eprintln!("[gaudium] {}", keep_closed(&self.teardown, format!("Gemma 4 Direct calibration close: {e}")));
         }
         self.owner.live.set_phase("idle", "closed");
     }

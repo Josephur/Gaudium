@@ -24,7 +24,7 @@
 //! BF16 / f32.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 
 use crate::engine::{GenEngine, GenParams, GenReport};
@@ -541,6 +541,8 @@ pub trait MeasuresScales {
     fn measure(&mut self, prompt: &[i32], cancel: &AtomicBool) -> Result<GenReport, String>;
     /// What was measured so far (`None`: this load measures nothing).
     fn measured(&self) -> Option<ActCalibrator>;
+    /// Where the drop of this load says that it did not close cleanly, as [`GenEngine::teardown_status`].
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>>;
 }
 
 impl MeasuresScales for Box<dyn GenEngine> {
@@ -551,6 +553,10 @@ impl MeasuresScales for Box<dyn GenEngine> {
 
     fn measured(&self) -> Option<ActCalibrator> {
         self.fp8_calibration()
+    }
+
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+        (**self).teardown_status()
     }
 }
 

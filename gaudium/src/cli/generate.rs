@@ -3,6 +3,7 @@
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gaudium::engine::fp8_graph::WeightPrecision;
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
@@ -2132,12 +2133,25 @@ fn check_scored_to_the_end(scoring: bool, cancelled: bool) -> Result<(), String>
 }
 
 pub(super) fn run_loaded_generation<T>(
-    mut engine: Box<dyn GenEngine>,
+    engine: Box<dyn GenEngine>,
     generate: impl FnOnce(&mut dyn GenEngine) -> Result<T, String>,
 ) -> Result<T, String> {
-    let generated = generate(engine.as_mut());
+    run_and_close(engine, |engine| engine.teardown_status(), |engine| generate(engine))
+}
 
-    match (generated, close_direct_engine(engine)) {
+/// Runs `work` on a load and closes it, however the work ended. The output is returned only after a
+/// clean close, and an error of the work stays first. `status`: where the load's drop tells its failure.
+pub(super) fn run_and_close<E: ?Sized, T>(
+    mut engine: Box<E>,
+    status: impl FnOnce(&E) -> Option<Arc<Mutex<Option<String>>>>,
+    work: impl FnOnce(&mut E) -> Result<T, String>,
+) -> Result<T, String> {
+    let done = work(engine.as_mut());
+    // TODO(rusty-bends-overhaul): read teardown status only after the engine finishes dropping.
+    let status = status(&engine);
+    drop(engine);
+
+    match (done, closed(status)) {
         // Some request errors already include the shutdown diagnostic.
         (Err(error), Err(close)) if !error.contains(&close) => {
             Err(format!("{error} (teardown: {close})"))
@@ -2147,10 +2161,8 @@ pub(super) fn run_loaded_generation<T>(
     }
 }
 
-fn close_direct_engine(engine: Box<dyn GenEngine>) -> Result<(), String> {
-    // TODO(rusty-bends-overhaul): read teardown status only after the engine finishes dropping.
-    let status = engine.teardown_status();
-    drop(engine);
+/// What the drop of a load left in its teardown status.
+fn closed(status: Option<Arc<Mutex<Option<String>>>>) -> Result<(), String> {
     if let Some(status) = status {
         if let Some(err) = status
             .lock()
