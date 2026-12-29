@@ -188,7 +188,7 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
         let closed = Arc::<AtomicBool>::default();
         let told = |broken| Told { text: vec![], broken, after, out: out.clone(), before: fs::read(&out).ok() };
         let (mut stdout, mut stderr) = (told(stdout), told(stderr));
-        let mut turn = super::Turn::new(None, Default::default(), |_| {});
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| {});
         let result = turn.offer(&["--fp8-calibrate"], |turn| {
             super::commands::run_fp8_calibrate_with(&args, turn, (&mut stdout, &mut stderr), |cfg, _| {
                 assert!(cfg.fp8_calibrate);
