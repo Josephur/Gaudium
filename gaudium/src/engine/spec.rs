@@ -663,24 +663,6 @@ impl SpecRuntime {
         self.mtp.as_ref().map(|m| m.first_graph(spec, self.lmax, nch, &self.elf_hashes))
     }
 
-    /// The verification graphs that a normal load leaves on disk or for first use.
-    pub(super) fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
-        let keys = self.step_keys();
-        let families: &[bool] = if self.sampled_steps { &[false, true] } else { &[false] };
-        let mut jobs = Vec::new();
-        for nch in crate::core::chunks::recipe_chunk_counts(max_chunks) {
-            for &key in &keys {
-                for &sampled in families {
-                    let loaded = if sampled { &self.ssteps } else { &self.steps };
-                    if self.step_runs_at(key, nch) && !loaded.contains_key(&(key, nch)) {
-                        jobs.push(crate::engine::DecodeRecipe::Verify(key, nch, sampled));
-                    }
-                }
-            }
-        }
-        jobs
-    }
-
     /// Keys of the step recipes a load compiled (greedy family) and whether the sampled family
     /// exists.
     pub(super) fn loaded_step_keys(&self) -> (Vec<u64>, bool) {

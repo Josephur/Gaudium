@@ -4836,69 +4836,6 @@ impl Inkling2Engine {
         }
     }
 
-    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        use super::DecodeRecipe::*;
-        let mut jobs = Vec::new();
-        if self.samp_ready && self.head_samp.is_none() {
-            jobs.push(InklingSampledHead);
-        }
-        if self.mtp.is_some() && !self.mtp_has_ctx(self.spec_rows) {
-            jobs.push(InklingDraftContext(self.spec_rows));
-        }
-        let mut widths = vec![1, self.spec_rows.max(1)];
-        widths.dedup();
-        for bucket in crate::engine::graph_shared::step_buckets(self.max_chunks) {
-            for &rows in &widths {
-                if !self.step_recipes.contains_key(&(rows, bucket)) {
-                    jobs.push(InklingStep { rows, bucket, sampled: false });
-                }
-                if self.samp_ready && !self.step_samp_recipes.contains_key(&(rows, bucket)) {
-                    jobs.push(InklingStep { rows, bucket, sampled: true });
-                }
-            }
-            jobs.extend(self.mtp_block_jobs(bucket));
-            if let Some(rt) = &self.lanes {
-                for b in 2..=rt.n {
-                    for &rows in &widths {
-                        let ts = vec![rows; b];
-                        let keep_taps = self.mtp.is_some() && rows > 1;
-                        if !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
-                            ts: ts.clone(),
-                            nch: bucket,
-                            sampled: false,
-                            keep_taps,
-                        }) {
-                            jobs.push(Lane(ts.clone(), bucket, false));
-                        }
-                        if self.samp_ready
-                            && !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
-                                ts: ts.clone(),
-                                nch: bucket,
-                                sampled: true,
-                                keep_taps,
-                            })
-                        {
-                            jobs.push(Lane(ts, bucket, true));
-                        }
-                    }
-                }
-            }
-        }
-        jobs
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        super::recipe_prepare::prepare(
-            || self.describe_decode_recipe(job),
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
     fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         use super::DecodeRecipe::*;
         Ok(match job {
@@ -4908,31 +4845,6 @@ impl Inkling2Engine {
             InklingStep { rows, bucket, sampled: false } => {
                 try_build_step_graph(&self.dims, self.max_ctx, *bucket, *rows, &self.elf_hashes)?
             }
-            Lane(ts, bucket, sampled) => {
-                let hashes = if *sampled {
-                    &self.samp_elf_hashes
-                } else {
-                    &self.elf_hashes
-                };
-                let keep_taps =
-                    self.mtp.is_some() && ts.first().copied().unwrap_or(1) > 1;
-                let cap = self
-                    .lanes
-                    .as_ref()
-                    .and_then(|rt| self.dims.routed.then_some(rt.plan.routed_plan_cap));
-                lanes::try_build_batched_step_graph_with_cap(
-                    &self.dims,
-                    self.max_ctx,
-                    *bucket,
-                    ts,
-                    hashes,
-                    *sampled,
-                    keep_taps,
-                    cap,
-                )?
-            }
-            InklingDraft(bucket, sampled) => self.mtp_block_graph(*bucket, *sampled),
-            InklingDraftContext(rows) => self.mtp_ctx_graph(*rows),
             InklingSampledHead => build_head_graph_samp(&self.dims, &self.samp_elf_hashes),
             _ => return Err("invalid Inkling 2 decode recipe key".into()),
         })

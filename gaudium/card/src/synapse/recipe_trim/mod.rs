@@ -18,7 +18,7 @@
 //! kept or removed) and the count of the bytes still held. This file scans, reads
 //! times and removes files.
 //!
-//! Running beside a server on the same directory is safe: a trim that removes an entry a load is
+//! Trimming while another process reads the directory is safe: a trim that removes an entry a load is
 //! reading makes that load a cache miss. The load reads the sidecar, then the recipe, and hashes
 //! the bytes it read: a file that is gone fails the read, and a file that was read whole matches
 //! its hash (a removed file's bytes stay readable to whoever has it open; nothing truncates them).
@@ -31,12 +31,7 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
-pub use walk::{spawn_server_trim, trim, trim_at, ServerTrim};
-
-/// Default keep window of `--cache-keep-days`, in days.
-pub const DEFAULT_KEEP_DAYS: f64 = 1.0;
-/// Default period of the server's trim (`--cache-trim-every`), in minutes.
-pub const DEFAULT_TRIM_EVERY_MIN: u64 = 60;
+pub use walk::{trim, trim_at};
 
 /// What a trim aims for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

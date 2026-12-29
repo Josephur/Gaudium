@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::synapse::recipe_cache::{in_use_registry, refresh_recency, RECIPE_EXT, SHA256_EXT};
+use crate::synapse::recipe_cache::{in_use_registry, RECIPE_EXT, SHA256_EXT};
 use crate::verified::{
     rt_after, rt_count_add, rt_entry_bytes, rt_evict_before, rt_gone_after, rt_gone_bytes,
     rt_last_used, rt_may_remove_recipe, rt_off_disk_bytes, rt_on_disk_bytes, rt_protected,
@@ -282,53 +282,4 @@ pub(super) fn walk(
     }
     rep.bytes_after = held;
     Ok(rep)
-}
-
-/// The server's trim settings (`--cache-max-gb` with `--serve`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ServerTrim {
-    pub dir: PathBuf,
-    pub opts: TrimOptions,
-    pub every: Duration,
-}
-
-/// Trims in a thread of its own: once when `start` fires (or its sender is dropped), then every
-/// `every`. Before each trim it refreshes the recency of the entries this process holds, so they
-/// still count as recent after a restart. Request handling never waits for it.
-pub fn spawn_server_trim(
-    cfg: ServerTrim,
-    start: std::sync::mpsc::Receiver<()>,
-) -> io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("gaudium-cache-trim".into())
-        .spawn(move || {
-            let _ = start.recv();
-            let mut first = true;
-            loop {
-                if crate::signals::term_requested() {
-                    break;
-                }
-                refresh_recency(&cfg.dir);
-                match trim(&cfg.dir, &cfg.opts) {
-                    // the first trim always says what it found, later ones only when they act
-                    Ok(rep) if first || rep.evicted > 0 || !rep.errors.is_empty() => {
-                        eprintln!("[server] {}", rep.summary(&cfg.dir, &cfg.opts))
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!(
-                        "[server] recipe cache trim of {} failed: {e}",
-                        cfg.dir.display()
-                    ),
-                }
-                first = false;
-                // sleep in short steps so a stop request is not held up
-                let until = std::time::Instant::now() + cfg.every;
-                while std::time::Instant::now() < until {
-                    if crate::signals::term_requested() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_secs(1).min(cfg.every));
-                }
-            }
-        })
 }

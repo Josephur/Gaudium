@@ -621,9 +621,11 @@ pub(super) fn print_operator_reference() {
          \x20                       of a model's --parallel slots, each of which gets an equal\n\
          \x20                       share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:\n\
          \x20                       262144 per slot); an embedding model's input limit is not split\n\
-         \x20 --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;\n\
-         \x20                       Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)\n\
+         \x20                       and cache DSpine tables for Qwen. Serving ignores the legacy\n\
+         \x20                       GAUDIUM_RECIPE_CACHE setting for recipe preparation and trim.\n\
+         \x20 --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.\n\
+         \x20                       Edited weight views still use --cache-dir.\n\
          \x20 --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.\n\
          \x20 --cache-keep-days <D> Retired. Direct serving compiles no Synapse recipe cache.\n\
          \x20 --cache-trim-every <M> Retired. Direct serving compiles no Synapse recipe cache.\n\
@@ -631,9 +633,7 @@ pub(super) fn print_operator_reference() {
          \x20                       counted from the load) of a model served with --parallel\n\
          \x20                       lanes: prints each launch's split by node family (a slot's\n\
          \x20                       nodes fold together as s#_) and engine; :file also writes the\n\
-         \x20                       raw events. Repeatable. The batched recipes compile fresh\n\
-         \x20                       (the others load from the recipe cache); a profiled run is\n\
-         \x20                       not a timing result\n\
+         \x20                       raw events. Repeatable. Exclude profiled runs from timing results.\n\
          \x20 --lazy                Start without holding Gaudi 2; load on first chat/start\n\
          \x20 --mock-engine         Test tool, never for serving: every model is served by a\n\
          \x20                       card-free stand-in engine (the card is never opened, nothing\n\
@@ -649,8 +649,8 @@ pub(super) fn print_operator_reference() {
          \x20                       100000); the prefill takes 20 ms + 4000 prompt tokens a second\n\
          \x20 --build-cache         Retired. Direct serving compiles no Synapse recipes.\n\
          \x20 --build-cache-only <id>  Retired. Direct serving compiles no Synapse recipes.\n\
-         \x20 --prepare-recipes <on-demand|eager|idle>\n\
-         \x20                       Retired. Direct serving compiles no deferred Synapse decode recipes.\n\
+         \x20 --prepare-recipes <mode>  Retired. The server rejects all recipe preparation modes.\n\
+         \x20                       Idle DFusion runs independently when configured.\n\
          \x20 --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)\n\
          \x20 --exit-on-card-fault <dir>\n\
          \x20                       When a fault closes the card for good, answer the waiting\n\
@@ -935,10 +935,7 @@ pub(super) fn print_operator_reference() {
          \x20                       whose context no load can run is refused at the start, with\n\
          \x20                       the numbers: the server serves its other models and answers\n\
          \x20                       requests for this one with the reason, and does not start if\n\
-         \x20                       no model is left (a Qwen4-MoE model: one past what its block selection\n\
-         \x20                       ranks, or whose memory plan for the served lanes, counted with\n\
-         \x20                       the workspace of its recipes already in the recipe cache, is\n\
-         \x20                       larger than the card's HBM); the exact plan is checked at load\n\
+         \x20                       no model is left. The server checks the exact memory plan at load.\n\
          \x20 --embeddings          Force embedding mode for checkpoints without auto-detected\n\
          \x20                       embedding metadata (POST /v1/embeddings and /embeddings).\n\
          \x20                       A model with a vision tower on a Direct engine also takes\n\
@@ -1261,7 +1258,7 @@ pub(super) fn print_operator_reference() {
          \x20                       the same token. off: no reply is watched. A request sets its\n\
          \x20                       own with gaudium_loop_guard (false, true, or\n\
          \x20                       {{\"repeats\": R, \"tokens\": T}}); docs/server.md 7.9\n\
-         \x20 --verbose             Print server, HBM, and recipe diagnostics\n\
+         \x20 --verbose             Print server and HBM diagnostics\n\
          \x20 --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the\n\
          \x20                       last 64 chat requests (job, reply id, endpoint, model,\n\
          \x20                       streamed or not, still running or not, and the newest request\n\

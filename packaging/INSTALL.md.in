@@ -73,8 +73,8 @@ bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 <h6_
 ```
 
 Set `GAUDIUM_H6` (or pass `--h6`) to the Direct coefficient file for your SDK installation.
-Direct engines compile no Synapse recipes (`--cache-dir` is only needed as a scratch directory
-when using `--weight-patch`).
+The server stages `--weight-patch` views in a temporary directory by default. Use `--cache-dir <dir>`
+to choose a staging directory and cache Qwen DSpine tables there.
 
 ## HTTPS
 
