@@ -81,6 +81,9 @@ FITS(posix_spawn_file_actions_t);
 FITS(sigset_t);
 _Static_assert(F_DUPFD_CLOEXEC == 1030 && F_SETFD == 2 && FD_CLOEXEC == 1, "descriptor flags");
 _Static_assert(SYS_pidfd_send_signal == 424 && _IOWR(0xFF, 11, char[64]) == 0xC040FF0B, "process handles");
+_Static_assert(SYS_pidfd_open == 434 && O_CLOEXEC == 02000000 && sizeof(off_t) == 8, "own handle and its place");
+_Static_assert(ENOTSUP == 95 && EINTR == 4, "errors");
+_Static_assert(SIG_BLOCK == 0 && sizeof(sigset_t) == 128, "signal masks");
 #ifdef PIDFD_GET_INFO
 _Static_assert(_IOC_TYPE(PIDFD_GET_INFO) == 0xFF && _IOC_NR(PIDFD_GET_INFO) == 11, "handle information");
 _Static_assert(PIDFD_INFO_SIZE_VER0 == 64 && PIDFD_INFO_PID == 1, "handle information");

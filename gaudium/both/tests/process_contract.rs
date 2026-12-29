@@ -83,6 +83,19 @@ fn process_contract() {
         .unwrap()
         .success());
     assert!(Command::new("true").env_clear().status().unwrap().success());
+
+    // A child starts with exactly the blocked signals of the thread that
+    // launches it. SIGPIPE, which a Rust program ignores, has its default.
+    let before = block(&[SIGUSR1]);
+    let status = Command::new("/bin/cat").arg("/proc/self/status").output();
+    restore(&before);
+    let status = status.unwrap();
+    assert!(status.status.success());
+    assert_eq!(
+        signal_set(&status.stdout, "SigBlk:"),
+        before[0] | bit(SIGUSR1)
+    );
+    assert!(!has(signal_set(&status.stdout, "SigIgn:"), SIGPIPE));
     let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     sleeper.kill().unwrap();
     assert_eq!(sleeper.wait().unwrap().code(), None);
@@ -101,6 +114,49 @@ fn process_contract() {
     let mut ready = handles_a_stop();
     assert!(stop_child(&ready));
     assert_eq!(ready.wait().unwrap().code(), Some(7));
+}
+
+unsafe extern "C" {
+    fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
+}
+
+const SIGUSR1: u32 = 10;
+const SIGPIPE: u32 = 13;
+#[cfg(not(test))]
+const SIGTERM: u32 = 15;
+
+fn bit(signal: u32) -> u64 {
+    1 << (signal - 1)
+}
+
+fn has(set: u64, signal: u32) -> bool {
+    set & bit(signal) != 0
+}
+
+/// Blocks these signals in this thread and returns the mask it had.
+fn block(signals: &[u32]) -> [u64; 16] {
+    const SIG_BLOCK: i32 = 0;
+    let (mut set, mut old) = ([0u64; 16], [0u64; 16]);
+    set[0] = signals.iter().fold(0, |set, &signal| set | bit(signal));
+    // SAFETY: two signal sets of the C library's size.
+    assert_eq!(unsafe { pthread_sigmask(SIG_BLOCK, &set, &mut old) }, 0);
+    old
+}
+
+fn restore(mask: &[u64; 16]) {
+    const SIG_SETMASK: i32 = 2;
+    // SAFETY: a signal set of the C library's size and no place for the old one.
+    assert_eq!(
+        unsafe { pthread_sigmask(SIG_SETMASK, mask, std::ptr::null_mut()) },
+        0
+    );
+}
+
+/// One signal set from the text of a process's status in procfs.
+fn signal_set(status: &[u8], name: &str) -> u64 {
+    let text = String::from_utf8_lossy(status);
+    let set = text.lines().find_map(|line| line.strip_prefix(name));
+    u64::from_str_radix(set.unwrap().trim(), 16).unwrap()
 }
 
 /// A child that has said that its handler for the stop signal is in place.
@@ -129,6 +185,45 @@ fn handles_a_stop() -> Child {
 fn main() {
     gaudium_both::process::run_queue_waiter();
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("fixture-mark") {
+        // The first thing this target does is to show that it runs.
+        std::fs::File::create(std::env::args_os().nth(2).unwrap()).unwrap();
+        return;
+    }
+    if arg.as_deref() == Some("fixture-first") {
+        first_launch();
+        return;
+    }
+    if arg.as_deref() == Some("fixture-unnamed") {
+        unnamed();
+        return;
+    }
+    if arg.as_deref() == Some("fixture-old") {
+        // Everything again as a kernel before Linux 6.13 answers, where
+        // only procfs tells the number of a new child.
+        forget_handle_numbers();
+        process_contract();
+        graceful();
+        descriptors();
+        for case in [
+            "fixture-closed",
+            "fixture-reaped",
+            "fixture-first",
+            "fixture-signals",
+            "fixture-unnamed",
+        ] {
+            assert!(Command::new("/proc/self/exe")
+                .arg(case)
+                .status()
+                .unwrap()
+                .success());
+        }
+        return;
+    }
+    if arg.as_deref() == Some("fixture-signals") {
+        signals_of_children();
+        return;
+    }
     if arg.as_deref() == Some("fixture-closed") {
         // SAFETY: this isolated fixture owns the standard streams and exits
         // without using them again. Its Unix socket pair must land at 0, 1.
@@ -179,16 +274,25 @@ fn main() {
             .success());
         return;
     }
-    if arg.as_deref() == Some("fixture-parent") {
-        // An inherited ignored SIGTERM must not outlive the queue owner.
-        const SIG_IGN: usize = 1;
-        assert_ne!(unsafe { signal(15, SIG_IGN) }, usize::MAX);
+    if let Some(case @ ("fixture-parent" | "fixture-parent-blocked")) = arg.as_deref() {
+        // Neither an ignored nor a blocked SIGTERM of the queue owner may
+        // keep its waiter alive after it.
+        if case == "fixture-parent" {
+            assert_ne!(unsafe { signal(SIGTERM as i32, SIG_IGN) }, usize::MAX);
+        } else {
+            block(&[SIGTERM]);
+        }
         let mut waiter = Command::new("/proc/self/exe");
         waiter.queue_waiter();
         let _ = waiter.args(["lock", "fixture-sleeper"]).status().unwrap();
         std::process::exit(92);
     }
     if arg.as_deref() == Some("lock") {
+        if std::env::args().nth(2).as_deref() == Some("fixture-signals") {
+            // What this program was started with.
+            print!("{}", std::fs::read_to_string("/proc/self/status").unwrap());
+            return;
+        }
         assert_eq!(std::env::args().nth(2).as_deref(), Some("fixture-sleeper"));
         println!("{}", std::process::id());
         std::io::stdout().flush().unwrap();
@@ -202,7 +306,14 @@ fn main() {
         .status()
         .unwrap()
         .success());
-    for case in ["fixture-closed", "fixture-reaped", "fixture-descriptors"] {
+    for case in [
+        "fixture-closed",
+        "fixture-reaped",
+        "fixture-descriptors",
+        "fixture-first",
+        "fixture-signals",
+        "fixture-old",
+    ] {
         assert!(Command::new("/proc/self/exe")
             .arg(case)
             .status()
@@ -210,7 +321,8 @@ fn main() {
             .success());
     }
     graceful();
-    parent_death();
+    parent_death("fixture-parent");
+    parent_death("fixture-parent-blocked");
     // The launching thread dies, without killing this process. Returning
     // from spawn before the waiter is armed would leave the sleeper alive.
     let mut orphan = std::thread::spawn(|| {
@@ -293,6 +405,7 @@ unsafe extern "C" {
     fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
     fn alarm(seconds: u32) -> u32;
     fn getpid() -> i32;
+    fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
     fn syscall(number: i64, ...) -> i64;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
@@ -318,6 +431,8 @@ fn handle_tells_number() -> bool {
 
 #[cfg(not(test))]
 const ESRCH: i32 = 3;
+#[cfg(not(test))]
+const SIG_IGN: usize = 1;
 
 /// Waits until this child of the process has exited and leaves it unreaped.
 #[cfg(not(test))]
@@ -332,6 +447,271 @@ fn exited_unreaped(child: &Child) {
         0
     );
     assert_eq!(info[4] as u32, child.id());
+}
+
+/// Makes this process and its children see a kernel that does not know the
+/// request by which a handle tells its number, as before Linux 6.13.
+#[cfg(not(test))]
+fn forget_handle_numbers() {
+    const IOCTL: u32 = 16;
+    const GET_INFO: u32 = 0xC040_FF0B;
+    const ENOTTY: u32 = 25;
+    refuse(IOCTL, Some(GET_INFO), ENOTTY);
+    assert!(!handle_tells_number());
+}
+
+/// Makes one system call fail with this error for this process and its
+/// children, or only the calls that have `second` as their second argument.
+#[cfg(not(test))]
+fn refuse(call: u32, second: Option<u32>, error: u32) {
+    #[repr(C)]
+    struct Step {
+        code: u16,
+        yes: u8,
+        no: u8,
+        value: u32,
+    }
+    #[repr(C)]
+    struct Program {
+        len: u16,
+        steps: *const Step,
+    }
+    const LOAD: u16 = 0x20;
+    const EQUAL: u16 = 0x15;
+    const RETURN: u16 = 0x06;
+    const X86_64: u32 = 0xC000_003E;
+    const ERROR: u32 = 0x0005_0000;
+    const ALLOW: u32 = 0x7FFF_0000;
+    const PR_SET_SECCOMP: i32 = 22;
+    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    const FILTER: usize = 2;
+    let step = |code, yes, no, value| Step {
+        code,
+        yes,
+        no,
+        value,
+    };
+    // The system call's architecture is at offset 4 of what the filter
+    // sees, its number at 0 and the low half of its second argument at 24.
+    // A comparison that fails skips to the last step.
+    let more = if second.is_some() { 2 } else { 0 };
+    let mut steps = vec![
+        step(LOAD, 0, 0, 4),
+        step(EQUAL, 0, 3 + more, X86_64),
+        step(LOAD, 0, 0, 0),
+        step(EQUAL, 0, 1 + more, call),
+    ];
+    if let Some(second) = second {
+        steps.push(step(LOAD, 0, 0, 24));
+        steps.push(step(EQUAL, 0, 1, second));
+    }
+    steps.push(step(RETURN, 0, 0, ERROR | error));
+    steps.push(step(RETURN, 0, 0, ALLOW));
+    let program = Program {
+        len: steps.len() as u16,
+        steps: steps.as_ptr(),
+    };
+    // SAFETY: a complete filter that only this call reads. It refuses one
+    // request and changes nothing else.
+    unsafe {
+        assert_eq!(
+            prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize),
+            0
+        );
+        assert_eq!(prctl(PR_SET_SECCOMP, FILTER, &program as *const Program), 0);
+    }
+}
+
+/// A launch where only procfs could tell the number of its child and does
+/// not. Found out before the launch, no target starts. A failure after it
+/// cannot take back the start, so the child stays its owner's to end.
+#[cfg(not(test))]
+fn unnamed() {
+    const PREAD: u32 = 17;
+    const DUP3: u32 = 292;
+    const EIO: u32 = 5;
+    unsafe { alarm(30) };
+    assert!(!handle_tells_number());
+    let mark = Mark::new();
+    mark.starts();
+
+    refuse(DUP3, None, EIO);
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    assert_eq!(child.id(), i32::MAX as u32);
+    assert!(!stop_child(&child));
+    assert!(child.try_wait().unwrap().is_none());
+    child.terminate().unwrap();
+    assert_eq!(child.wait().unwrap().to_string(), "signal: 15");
+
+    refuse(PREAD, None, EIO);
+    let used = children_used();
+    let mut lock = Command::new("/proc/self/exe");
+    lock.queue_waiter();
+    lock.args(["lock", "fixture-sleeper"]);
+    for mut command in [mark.target(), lock] {
+        let error = command.spawn().err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(EIO as i32));
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
+    assert_eq!(children_used(), used);
+    assert!(!mark.started());
+}
+
+/// What all children that this process has waited for have used. Any child
+/// that existed and was reaped, however briefly it ran, changes it.
+#[cfg(not(test))]
+fn children_used() -> [i64; 18] {
+    const RUSAGE_CHILDREN: i32 = -1;
+    let mut usage = [0i64; 18];
+    // SAFETY: storage of the size of the C library's `struct rusage`.
+    assert_eq!(unsafe { getrusage(RUSAGE_CHILDREN, &mut usage) }, 0);
+    usage
+}
+
+/// A target that shows in the file system that it has started to run.
+#[cfg(not(test))]
+struct Mark(std::path::PathBuf);
+
+#[cfg(not(test))]
+impl Mark {
+    fn new() -> Self {
+        let name = format!("gaudium-process-check-{}.mark", unsafe { getpid() });
+        let mark = Self(std::env::temp_dir().join(name));
+        let _ = std::fs::remove_file(&mark.0);
+        mark
+    }
+
+    fn target(&self) -> Command {
+        let mut command = Command::new("/proc/self/exe");
+        command.arg("fixture-mark").arg(&self.0);
+        command
+    }
+
+    /// Whether a target has run. This takes no descriptor.
+    fn started(&self) -> bool {
+        std::fs::metadata(&self.0).is_ok()
+    }
+
+    /// A launch with enough descriptors does start the same target.
+    fn starts(&self) {
+        assert!(self.target().status().unwrap().success());
+        assert!(self.started());
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+/// Lowers the descriptor limit and takes every descriptor that is left.
+#[cfg(not(test))]
+fn fill_table() -> Vec<std::fs::File> {
+    const RLIMIT_NOFILE: i32 = 7;
+    let mut limit = [0u64; 2];
+    assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
+    limit[0] = limit[1].min(64);
+    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
+    let mut fill = Vec::new();
+    full(&mut fill);
+    fill
+}
+
+/// Takes every free descriptor.
+#[cfg(not(test))]
+fn full(fill: &mut Vec<std::fs::File>) {
+    loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => fill.push(file),
+            Err(e) => return assert_eq!(e.raw_os_error(), Some(EMFILE)),
+        }
+    }
+}
+
+#[cfg(not(test))]
+const EMFILE: i32 = 24;
+
+/// The descriptors a launch needs: the handle of its child and, where only
+/// procfs tells the child's number, two more until the child has it.
+#[cfg(not(test))]
+fn launch_takes() -> usize {
+    if handle_tells_number() {
+        1
+    } else {
+        3
+    }
+}
+
+/// The first launch of a process finds out how the kernel numbers a child.
+/// With too few descriptors it fails like any other, and no target starts.
+#[cfg(not(test))]
+fn first_launch() {
+    unsafe { alarm(30) };
+    let (mark, takes) = (Mark::new(), launch_takes());
+    let mut fill = fill_table();
+    let mut status = 0;
+    let none = children_used();
+    for free in 0..takes {
+        fill.truncate(fill.len() - free);
+        let error = mark.target().spawn().err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(EMFILE));
+        assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
+        assert!(!mark.started());
+        // No child was created and ended either: none has used anything.
+        assert_eq!(children_used(), none);
+        full(&mut fill);
+    }
+    fill.truncate(fill.len() - takes);
+    mark.starts();
+    assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
+}
+
+/// What children get from a thread that blocks SIGUSR1 and SIGTERM and
+/// ignores SIGTERM. A worker gets all of it, as from the Rust library. A
+/// queue waiter gets it without what would keep SIGTERM from ending it.
+#[cfg(not(test))]
+fn signals_of_children() {
+    unsafe { alarm(30) };
+    assert_ne!(unsafe { signal(SIGTERM as i32, SIG_IGN) }, usize::MAX);
+    let mine = block(&[SIGUSR1, SIGTERM])[0] | bit(SIGUSR1) | bit(SIGTERM);
+    let report = |waiter: bool| {
+        let mut command = Command::new("/proc/self/exe");
+        if waiter {
+            command.queue_waiter();
+        }
+        let output = command.args(["lock", "fixture-signals"]).output().unwrap();
+        assert!(output.status.success());
+        (
+            signal_set(&output.stdout, "SigBlk:"),
+            signal_set(&output.stdout, "SigIgn:"),
+        )
+    };
+    let (blocked, ignored) = report(false);
+    assert_eq!(blocked, mine);
+    assert!(has(ignored, SIGTERM));
+    let (blocked, ignored) = report(true);
+    assert_eq!(blocked, mine & !bit(SIGTERM));
+    assert!(!has(ignored, SIGTERM));
+
+    // So the owner's stop ends a waiter at once, while the same signal
+    // stays pending for a worker until the worker opens its mask.
+    let sleeper = |waiter: bool| {
+        let mut command = Command::new("/proc/self/exe");
+        if waiter {
+            command.queue_waiter();
+        }
+        command
+            .args(["lock", "fixture-sleeper"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut waiter = sleeper(true);
+    waiter.terminate().unwrap();
+    assert_eq!(waiter.wait().unwrap().to_string(), "signal: 15");
+    let mut worker = sleeper(false);
+    worker.terminate().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(worker.try_wait().unwrap().is_none());
+    worker.kill().unwrap();
+    assert_eq!(worker.wait().unwrap().to_string(), "signal: 9");
 }
 
 /// The stop signal through the handle of the launch: sent whether or not
@@ -365,12 +745,9 @@ fn graceful() {
 }
 
 /// A process at its descriptor limit can still end and reap every child it
-/// has, and a launch there fails before any child exists.
+/// has. A launch there fails while no child exists, so its target never runs.
 #[cfg(not(test))]
 fn descriptors() {
-    use std::fs::File;
-    const RLIMIT_NOFILE: i32 = 7;
-    const EMFILE: i32 = 24;
     // The fault this guards against is a wait that never returns.
     unsafe { alarm(30) };
     // This worker ends only when its socket closes, which this process
@@ -382,25 +759,14 @@ fn descriptors() {
         .spawn()
         .unwrap();
     let mut plain = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    let told = handle_tells_number();
-
-    let mut limit = [0u64; 2];
-    assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
-    limit[0] = limit[1].min(64);
-    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
-    let mut fill = Vec::new();
-    let full = |fill: &mut Vec<File>| loop {
-        match File::open("/dev/null") {
-            Ok(file) => fill.push(file),
-            Err(e) => return assert_eq!(e.raw_os_error(), Some(EMFILE)),
-        }
-    };
-    full(&mut fill);
+    let (mark, takes) = (Mark::new(), launch_takes());
+    let mut fill = fill_table();
 
     // No launch can get its handle: it fails and leaves no process.
     let refused = |mut command: Command| command.spawn().err().unwrap().raw_os_error();
     assert_eq!(refused(Command::new("/bin/true")), Some(EMFILE));
     assert_eq!(refused(Command::new("true")), Some(EMFILE));
+    assert_eq!(refused(mark.target()), Some(EMFILE));
     assert_eq!(
         Command::new("/bin/true")
             .output()
@@ -413,6 +779,7 @@ fn descriptors() {
     waiter.queue_waiter();
     waiter.arg("lock");
     assert_eq!(refused(waiter), Some(EMFILE));
+    assert!(!mark.started());
 
     // Both children are ended and reaped with no descriptor to spare.
     // Each reaped child gives exactly its handle back.
@@ -427,26 +794,31 @@ fn descriptors() {
     full(&mut fill);
     assert_eq!(fill.len(), filled + 2);
 
+    // With fewer descriptors than a launch takes, it fails while its child
+    // does not exist: nothing is there to wait for, the target has not
+    // started and every descriptor is back.
     let mut status = 0;
-    let free = |fill: &mut Vec<File>, count: usize| fill.truncate(fill.len() - count);
-    if !told {
-        // With one free descriptor this kernel creates the child and cannot
-        // tell its number. The launch ends that child, reaps it and fails:
-        // no child is left, running or exited, and the descriptor is back.
-        for program in ["/bin/sleep", "/bin/true"] {
-            free(&mut fill, 1);
-            let mut unnamed = Command::new(program);
-            unnamed.arg("30");
-            assert_eq!(refused(unnamed), Some(EMFILE));
-            assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
-            full(&mut fill);
-            assert_eq!(fill.len(), filled + 2);
-        }
+    let free = |fill: &mut Vec<std::fs::File>, count: usize| fill.truncate(fill.len() - count);
+    let used = children_used();
+    for short in 1..takes {
+        free(&mut fill, short);
+        assert_eq!(refused(mark.target()), Some(EMFILE));
+        assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
+        assert!(!mark.started());
+        // No child was created and ended either: none has used anything more.
+        assert_eq!(children_used(), used);
+        full(&mut fill);
+        assert_eq!(fill.len(), filled + 2);
     }
-    // A launch takes one descriptor, the handle of its child. Where only
-    // procfs tells the child's number, it needs a second one for a moment.
-    let spare = if told { 1 } else { 2 };
-    free(&mut fill, spare);
+    // With exactly as many, the same target starts.
+    free(&mut fill, takes);
+    mark.starts();
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    // The child keeps one descriptor, its handle, and is known by its own
+    // number.
+    free(&mut fill, takes);
     let mut last = Command::new("/bin/sh")
         .args(["-c", "exit 3"])
         .spawn()
@@ -457,12 +829,12 @@ fn descriptors() {
     assert_eq!(last.wait().unwrap().code(), Some(3));
     full(&mut fill);
     assert_eq!(fill.len(), filled + 2);
-    // A launch that fails in the child returns its descriptor as well.
-    free(&mut fill, spare);
+    // A launch that fails in the child returns its descriptors as well.
+    free(&mut fill, takes);
     assert_eq!(refused(Command::new("/dev/null/missing")), Some(20));
     full(&mut fill);
     assert_eq!(fill.len(), filled + 2);
-    free(&mut fill, spare);
+    free(&mut fill, takes);
     let mut ended = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     full(&mut fill);
     assert_eq!(fill.len(), filled + 1);
@@ -477,7 +849,7 @@ fn descriptors() {
 }
 
 #[cfg(not(test))]
-fn parent_death() {
+fn parent_death(case: &str) {
     use std::io::{BufRead, BufReader};
 
     // Adopt the orphan so we can check its actual cause of death without
@@ -488,7 +860,7 @@ fn parent_death() {
         0
     );
     let mut parent = Command::new("/proc/self/exe")
-        .arg("fixture-parent")
+        .arg(case)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

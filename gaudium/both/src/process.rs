@@ -5,6 +5,11 @@
 //! Every launch returns the kernel's handle to its child together with the
 //! child. Signals and waits go through that handle, so they need no new
 //! descriptor later and never reach a process that took over the number.
+//!
+//! The target may open a device as soon as it runs, so whatever a launch
+//! needs is secured before its child exists, and no launch fails and ends a
+//! target that has started. Only a queue waiter that could not become the
+//! queue tool is ended by its launch: its target never ran.
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
@@ -224,21 +229,20 @@ impl Command {
                 }
             };
         }
-        // A full descriptor table fails here, before any child exists.
-        let handle = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
+        // A target that cannot be started or numbered fails the launch here,
+        // before it runs.
+        let (handle, number) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
-        // TODO(rusty-bends-overhaul): a running child always has its handle and its own number.
-        let (pid, state) = match linux::identify(&handle) {
-            Ok(Some(pid)) => (pid, State::Running(handle)),
+        // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
+        let (pid, state) = match number {
+            linux::Number::Known(pid) => (pid, State::Running(handle)),
             // Reaped by somebody else already: nothing is left to own.
-            Ok(None) => (NO_PROCESS, State::Lost),
-            Err(e) => {
-                let _ = linux::signal(&handle, linux::SIGKILL);
-                let _ = linux::reap(&handle, true);
-                return Err(e);
-            }
+            linux::Number::Reaped => (NO_PROCESS, State::Lost),
+            // The target runs and may hold a device. It stays under its
+            // handle for its owner to end in order, without a number.
+            linux::Number::Untold => (NO_PROCESS, State::Running(handle)),
         };
         let mut child = Child {
             pid,
@@ -250,6 +254,7 @@ impl Command {
         if let Some((reader, writer)) = handoff {
             drop(writer);
             if let Err(e) = await_exec(reader) {
+                // The child is still this program's own image, not the queue tool.
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e);
@@ -289,8 +294,9 @@ enum State {
     Lost,
 }
 
-/// The number of a child that was lost before the launch returned. It is
-/// above every number Linux gives a process, so it can reach none.
+/// The number of a child whose own number is not known: it was lost before
+/// the launch returned, or the kernel did not tell it. It is above every
+/// number Linux gives a process, so it can reach none.
 const NO_PROCESS: i32 = i32::MAX;
 
 #[derive(Clone, Copy, Debug)]

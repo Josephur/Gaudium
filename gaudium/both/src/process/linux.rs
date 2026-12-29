@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 // The native build checks size and alignment against the host's spawn.h and
 // signal.h. The contents are opaque and only libc reads or writes them.
@@ -32,6 +33,8 @@ unsafe extern "C" {
     fn posix_spawnattr_setflags(p: *mut Storage, flags: i16) -> i32;
     fn sigemptyset(set: *mut Storage) -> i32;
     fn sigaddset(set: *mut Storage, sig: i32) -> i32;
+    fn sigdelset(set: *mut Storage, sig: i32) -> i32;
+    fn pthread_sigmask(how: i32, set: *const Storage, old: *mut Storage) -> i32;
     // The kernel creates the child and its handle in one step: no child
     // exists without a handle, and the handle never names another process.
     fn pidfd_spawn(
@@ -47,6 +50,9 @@ unsafe extern "C" {
     fn write(fd: i32, bytes: *const u8, len: usize) -> isize;
     fn waitid(kind: i32, id: u32, info: *mut [i32; 32], flags: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn getpid() -> i32;
+    fn dup3(from: i32, to: i32, flags: i32) -> i32;
+    fn pread(fd: i32, bytes: *mut u8, len: usize, offset: i64) -> isize;
 }
 
 fn check(code: i32) -> io::Result<()> {
@@ -101,7 +107,7 @@ pub(super) fn start(
     stdio: &[i32; 3],
     pass: &[i32],
     waiter: bool,
-) -> io::Result<File> {
+) -> io::Result<(File, Number)> {
     const SETSIGDEF: i16 = 4;
     const SETSIGMASK: i16 = 8;
     const SIGPIPE: i32 = 13;
@@ -120,6 +126,8 @@ pub(super) fn start(
     }
     let argv = pointers(args);
     let env = pointers(vars);
+    // Everything that can still fail is acquired here, while no child exists.
+    let naming = Naming::prepare()?;
     let mut handle = -1;
     let mut actions = Storage([0; 64]);
     let mut attr = Storage([0; 64]);
@@ -131,23 +139,30 @@ pub(super) fn start(
         let mut actions = Actions(actions);
         check(posix_spawnattr_init(&mut attr))?;
         let mut attr = Attributes(attr);
-        if sigemptyset(&mut signals) != 0 {
+        // A child starts with the blocked signals of the thread that
+        // launches it, as a child of the Rust library does. Only SIGPIPE,
+        // which this process ignores, returns to its default.
+        let mut flags = SETSIGDEF;
+        if sigemptyset(&mut signals) != 0 || sigaddset(&mut signals, SIGPIPE) != 0 {
             return Err(errno());
         }
-        check(posix_spawnattr_setsigmask(&mut attr.0, &signals))?;
-        if sigaddset(&mut signals, SIGPIPE) != 0 {
-            return Err(errno());
-        }
-        // An ignored disposition survives exec. Never allow the parent's
-        // SIGTERM policy to defeat the queue waiter's parent-death signal.
-        if waiter && sigaddset(&mut signals, SIGTERM) != 0 {
-            return Err(errno());
+        if waiter {
+            // The one exception. A queue waiter ends by SIGTERM, from its
+            // owner or from the kernel when the launching thread dies. An
+            // ignored disposition survives exec and a blocked signal stays
+            // pending for good, so the waiter gets the default action and
+            // an open mask for SIGTERM, whatever the launching thread has.
+            // Every other blocked signal stays blocked.
+            let mut mask = Storage([0; 64]);
+            check(pthread_sigmask(0, ptr::null(), &mut mask))?;
+            if sigdelset(&mut mask, SIGTERM) != 0 || sigaddset(&mut signals, SIGTERM) != 0 {
+                return Err(errno());
+            }
+            check(posix_spawnattr_setsigmask(&mut attr.0, &mask))?;
+            flags |= SETSIGMASK;
         }
         check(posix_spawnattr_setsigdefault(&mut attr.0, &signals))?;
-        check(posix_spawnattr_setflags(
-            &mut attr.0,
-            SETSIGDEF | SETSIGMASK,
-        ))?;
+        check(posix_spawnattr_setflags(&mut attr.0, flags))?;
         // TODO(rusty-bends-overhaul): descriptor remapping is child-only and no source aliases a target.
         for (i, &fd) in stdio.iter().enumerate() {
             let target = i as i32;
@@ -228,7 +243,9 @@ pub(super) fn start(
         return Err(bad_input());
     }
     // SAFETY: a successful spawn stores one new close-on-exec descriptor.
-    Ok(unsafe { File::from_raw_fd(handle) })
+    let handle = unsafe { File::from_raw_fd(handle) };
+    let number = naming.number(&handle);
+    Ok((handle, number))
 }
 
 pub(super) const ESRCH: i32 = 3;
@@ -236,46 +253,156 @@ pub(super) const ECHILD: i32 = 10;
 pub(super) const SIGKILL: i32 = 9;
 pub(super) const SIGTERM: i32 = 15;
 
-/// The number of the child behind the handle of a launch, or `None` once
-/// somebody else has reaped it: no number names that process any more.
-pub(super) fn identify(handle: &File) -> io::Result<Option<i32>> {
+/// What the kernel told about the number of a new child.
+pub(super) enum Number {
+    Known(i32),
+    /// Somebody else has reaped the child: no number names it any more.
+    Reaped,
+    /// The kernel gave no answer for a child that runs.
+    Untold,
+}
+
+/// How this kernel tells the number of a new child. A launch settles it
+/// before it creates the child. The target of a launch may open a device as
+/// soon as it runs, so nothing may be left that could fail and force the
+/// launch to end it.
+enum Naming {
+    /// The child's handle answers by itself. Linux 6.13 and later.
+    Handle,
+    /// procfs answers. `entry` is the open procfs entry of the descriptor
+    /// number that `place` holds. It shows whatever is at that number when
+    /// it is read, so the child's handle is put there and no new descriptor
+    /// is needed once the child exists.
+    Procfs { place: File, entry: File },
+}
+
+/// Whether a handle tells its number: 0 not asked yet, 1 yes, 2 no.
+static BY_HANDLE: AtomicU8 = AtomicU8::new(0);
+
+/// A handle of this process itself.
+fn own_handle() -> io::Result<(File, i32)> {
+    const PIDFD_OPEN: i64 = 434;
+    // SAFETY: Linux x86-64, the number of this process and no flags. A
+    // successful open returns an owned close-on-exec descriptor.
+    unsafe {
+        let me = getpid();
+        let fd = syscall(PIDFD_OPEN, me, 0u32);
+        if fd < 0 {
+            return Err(errno());
+        }
+        Ok((File::from_raw_fd(fd as i32), me))
+    }
+}
+
+/// The number behind a handle, or `None` once its process is reaped.
+fn told_by_handle(handle: &File) -> io::Result<Option<i32>> {
     // PIDFD_GET_INFO with the first, 64-byte layout: the mask in word 0 and
-    // the process number in the low half of word 2. Linux 6.13 and later.
+    // the process number in the low half of word 2.
     const GET_INFO: u64 = 0xC040_FF0B;
     const INFO_PID: u64 = 1;
-    // The kernel's own entry for the descriptor: the number, or -1 once the
-    // process is reaped. Reading it takes a descriptor for a moment. Like
-    // every reader of /proc/<number> above this module, it counts on a
-    // procfs of this process's own PID namespace.
-    let entry = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", handle.as_raw_fd()));
-    let first = match entry {
-        Ok(text) => {
-            let number = text.lines().find_map(|line| line.strip_prefix("Pid:"));
-            return match number.and_then(|n| n.trim().parse::<i32>().ok()) {
-                Some(-1) => Ok(None),
-                Some(pid) if pid > 0 => Ok(Some(pid)),
-                _ => Err(bad_input()),
-            };
-        }
-        Err(error) => error,
-    };
-    // A full descriptor table or no procfs: ask the handle itself.
     let mut info = [0u64; 8];
     info[0] = INFO_PID;
     // SAFETY: the request carries the size of `info`, which the kernel fills.
     if unsafe { ioctl(handle.as_raw_fd(), GET_INFO, info.as_mut_ptr()) } != 0 {
-        // A kernel that does not know the request leaves the first error.
-        return if errno().raw_os_error() == Some(ESRCH) {
+        let e = errno();
+        return if e.raw_os_error() == Some(ESRCH) {
             Ok(None)
         } else {
-            Err(first)
+            Err(e)
         };
     }
     let pid = info[2] as u32 as i32;
     if info[0] & INFO_PID != 0 && pid > 0 {
         Ok(Some(pid))
     } else {
-        Err(first)
+        Err(bad_input())
+    }
+}
+
+/// The number in an open procfs entry of a descriptor that holds a handle,
+/// or `None` where the kernel shows -1: the process is reaped.
+fn told_by_procfs(entry: &File) -> io::Result<Option<i32>> {
+    let mut text = [0u8; 512];
+    let len = loop {
+        // SAFETY: writable storage of the given length. Offset 0 makes
+        // the kernel write the entry anew.
+        let n = unsafe { pread(entry.as_raw_fd(), text.as_mut_ptr(), text.len(), 0) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = errno();
+        if e.raw_os_error() != Some(4) {
+            return Err(e);
+        }
+    };
+    let number = std::str::from_utf8(&text[..len])
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("Pid:")))
+        .and_then(|number| number.trim().parse::<i32>().ok());
+    match number {
+        Some(-1) => Ok(None),
+        Some(pid) if pid > 0 => Ok(Some(pid)),
+        _ => Err(bad_input()),
+    }
+}
+
+impl Naming {
+    // TODO(rusty-bends-overhaul): every descriptor a launch needs to number its child exists before the child does.
+    fn prepare() -> io::Result<Self> {
+        const ENOTSUP: i32 = 95;
+        let known = BY_HANDLE.load(Ordering::Relaxed);
+        if known == 1 {
+            return Ok(Self::Handle);
+        }
+        let (place, me) = own_handle()?;
+        if known == 0 {
+            // Asked once, of the handle of this process, whose number is known.
+            let told = matches!(told_by_handle(&place), Ok(Some(pid)) if pid == me);
+            BY_HANDLE.store(if told { 1 } else { 2 }, Ordering::Relaxed);
+            if told {
+                return Ok(Self::Handle);
+            }
+        }
+        // The entry of this thread: it stays readable when the first
+        // thread of the process has ended.
+        let entry = File::open(format!("/proc/thread-self/fdinfo/{}", place.as_raw_fd()))?;
+        // The same reading that will number the child must number this
+        // process now. A procfs of another PID namespace does not.
+        if told_by_procfs(&entry)? != Some(me) {
+            return Err(io::Error::from_raw_os_error(ENOTSUP));
+        }
+        Ok(Self::Procfs { place, entry })
+    }
+
+    /// The number of the child behind the handle of a launch.
+    fn number(self, handle: &File) -> Number {
+        const O_CLOEXEC: i32 = 0o2000000;
+        let told = match &self {
+            Self::Handle => told_by_handle(handle),
+            Self::Procfs { place, entry } => loop {
+                // SAFETY: two owned descriptors. The copy takes the place
+                // of this process's own handle in one step and is closed
+                // with `place`.
+                if unsafe { dup3(handle.as_raw_fd(), place.as_raw_fd(), O_CLOEXEC) } >= 0 {
+                    // SAFETY: no failure of `getpid`.
+                    let me = unsafe { getpid() };
+                    // Never the number of this process for a child.
+                    break told_by_procfs(entry).and_then(|told| match told {
+                        Some(pid) if pid == me => Err(bad_input()),
+                        told => Ok(told),
+                    });
+                }
+                let e = errno();
+                if e.raw_os_error() != Some(4) {
+                    break Err(e);
+                }
+            },
+        };
+        match told {
+            Ok(Some(pid)) => Number::Known(pid),
+            Ok(None) => Number::Reaped,
+            Err(_) => Number::Untold,
+        }
     }
 }
 
