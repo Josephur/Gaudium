@@ -545,7 +545,7 @@ impl Q4Plan {
     }
 
     /// Every persistent tensor of a whole-model recipe (per-layer names `L<l>_...`).
-    fn add_model_graph(&mut self, gb: &GraphBuilder) {
+    fn add_model_graph(&mut self, gb: &crate::graph::GraphBuilder) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
             if name == "R_last" || mme_moe::is_mme_wave_ctrl_tensor(&name) {
                 continue;
@@ -559,7 +559,7 @@ impl Q4Plan {
     }
 
     /// Every persistent tensor of the speculative step ([`classify_step`]).
-    fn add_step_graph(&mut self, gb: &GraphBuilder) {
+    fn add_step_graph(&mut self, gb: &crate::graph::GraphBuilder) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
             if mme_moe::is_mme_wave_ctrl_tensor(&name) {
                 continue;
@@ -579,7 +579,7 @@ impl Q4Plan {
     /// Every persistent tensor of a generic per-layer prefill recipe: an `L_<x>` name is the
     /// buffer `L<l>_<x>` of each layer `l` it serves when that is a weight, a cache or state, or
     /// when a whole-model recipe already has it; otherwise one shared `L_<x>` activation.
-    fn add_layer_graph(&mut self, gb: &GraphBuilder, layers: &[usize]) {
+    fn add_layer_graph(&mut self, gb: &crate::graph::GraphBuilder, layers: &[usize]) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
             if LAUNCH_BOUND.contains(&name.as_str()) || mme_moe::is_mme_wave_ctrl_tensor(&name) {
                 continue;
@@ -4543,41 +4543,6 @@ impl Qwen4Engine {
         }
     }
 
-    pub(super) fn decode_recipes(&self) -> Vec<crate::engine::DecodeRecipe> {
-        self.lanes
-            .as_ref()
-            .map_or_else(Vec::new, |rt| rt.deferred_steps(self.nch))
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &crate::engine::DecodeRecipe,
-    ) -> Result<crate::engine::PreparedDecodeRecipe, String> {
-        let rt = self
-            .lanes
-            .as_ref()
-            .ok_or("qwen4: no deferred batched decode recipes")?;
-        let (rows, nch, sampled) = match job {
-            crate::engine::DecodeRecipe::Lane(rows, nch, sampled) => (rows, *nch, *sampled),
-            _ => return Err("qwen4: unexpected decode recipe kind".into()),
-        };
-        crate::engine::recipe_prepare::prepare(
-            || {
-                rt.describe_deferred(
-                    &self.spec,
-                    self.lmax,
-                    rows,
-                    nch,
-                    sampled,
-                    &self.elf_hashes,
-                )
-            },
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
     /// Compiles the recipes of tile width `t` (with initial QSA bucket `qsa_nch`) on first use
     /// (into the sealed shared workspace) and prepares per-lane launch descriptors for the
     /// active lane.
@@ -6352,15 +6317,6 @@ impl GenEngine for Qwen4Engine {
         Some(self.dev.device_id())
     }
 
-    fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        Qwen4Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        Qwen4Engine::prepare_decode_recipe(self, job)
-    }
     fn lanes(&self) -> usize {
         Qwen4Engine::lanes(self)
     }

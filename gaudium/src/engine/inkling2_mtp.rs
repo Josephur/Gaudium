@@ -376,7 +376,7 @@ impl MtpGeom {
 // Graph builders (host-testable without the card)
 // ============================================================================
 
-pub(super) fn rope(gb: &mut GraphBuilder, g: &MtpGeom) -> (TensorId, TensorId) {
+pub(super) fn rope(gb: &mut NeutralGraph, g: &MtpGeom) -> (TensorId, TensorId) {
     let f = SynDataType::Float;
     (
         gb.get_or_add_persistent_tensor("mtw_rope_hi", f, &[DH, 2, g.rope_hi]),
@@ -385,7 +385,7 @@ pub(super) fn rope(gb: &mut GraphBuilder, g: &MtpGeom) -> (TensorId, TensorId) {
 }
 
 /// A layer's context keys / values (of the stream `place`): a ring of `ring` slots, or the cache's first `nch` chunks.
-fn state(gb: &mut GraphBuilder, g: &MtpGeom, l: usize, nch: u64, place: &str) -> (TensorId, TensorId, u64, u64) {
+fn state(gb: &mut NeutralGraph, g: &MtpGeom, l: usize, nch: u64, place: &str) -> (TensorId, TensorId, u64, u64) {
     let (c, b, nx) = if g.c.local[l] {
         (g.ring, g.c.nkv, 1)
     } else {
@@ -402,7 +402,7 @@ fn state(gb: &mut GraphBuilder, g: &MtpGeom, l: usize, nch: u64, place: &str) ->
 }
 
 pub(super) fn rms_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w: &str,
     y: &str,
@@ -428,7 +428,7 @@ pub(super) fn rms_as(
 }
 
 fn rms(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w: &str,
     y: &str,
@@ -441,7 +441,7 @@ fn rms(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mtp_linear_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     use_fp8: bool,
     x: TensorId,
     w_name: &str,
@@ -462,7 +462,7 @@ pub(super) fn mtp_linear_as(
 }
 
 fn mtp_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     use_fp8: bool,
     x: TensorId,
     w_name: &str,
@@ -476,7 +476,7 @@ fn mtp_linear(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layer_linear_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     g: &MtpGeom,
     x: TensorId,
     w_name: &str,
@@ -491,7 +491,7 @@ pub(super) fn layer_linear_as(
 
 /// The linear of a layer's weight `w` over `t` rows, in the drafter layers' precision.
 fn layer_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     g: &MtpGeom,
     x: TensorId,
     w_name: &str,
@@ -502,12 +502,11 @@ fn layer_linear(
     layer_linear_as(gb, g, x, w_name, w, t, y_name, true)
 }
 
-/// Context recipe `g_ikd_ctx_T{t}`: the four taps `mti_tap0..3 {hid, t}` of rows at positions
-/// `mti_ccur + row` -> every layer's context keys / values, and the Markov head's mixes `mt_c3`.
-pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+/// Neutral context graph `g_ikd_ctx_T{t}`.
+pub(crate) fn build_ctx_graph_ir(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
     let c = &g.c;
     let bf = SynDataType::Bf16;
-    let mut gb = ik_graph(
+    let mut gb = ik_graph_ir(
         format!(
             "g_ikd_ctx{}_T{t}_C{}_R{}",
             if g.fp8_layers { "_F8" } else { "" },
@@ -558,10 +557,16 @@ pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> 
     gb
 }
 
+/// Context recipe `g_ikd_ctx_T{t}`: the four taps `mti_tap0..3 {hid, t}` of rows at positions
+/// `mti_ccur + row` -> every layer's context keys / values, and the Markov head's mixes `mt_c3`.
+pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_ctx_graph_ir(g, t, elf_hashes).into()
+}
+
 /// The attention of lane `j` of `lanes`: the `block` rows of its queries `q` and keys and values `kv`
 /// over its context and themselves -> `{heads, block}`.
 #[allow(clippy::too_many_arguments)]
-fn append_attention(gb: &mut GraphBuilder, g: &MtpGeom, q: TensorId, kv: TensorId, l: usize, nch: u64, ctl: TensorId, lanes: usize, j: usize) -> TensorId {
+fn append_attention(gb: &mut NeutralGraph, g: &MtpGeom, q: TensorId, kv: TensorId, l: usize, nch: u64, ctl: TensorId, lanes: usize, j: usize) -> TensorId {
     let c = &g.c;
     let (bf, f32t) = (SynDataType::Bf16, SynDataType::Float);
     let t = c.block;
@@ -625,7 +630,7 @@ fn append_attention(gb: &mut GraphBuilder, g: &MtpGeom, q: TensorId, kv: TensorI
 
 /// One drafter layer over the block rows at positions `ctl[0] + row`.
 fn append_layer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     g: &MtpGeom,
     x: TensorId,
     l: usize,
@@ -730,7 +735,7 @@ fn append_layer(
 /// (global) and `mt_ctl[2]` (windowed) (the global layer reads `nch` chunks of its cache), the
 /// Markov context from column `mt_fidx` of `mt_c3` -> `mt_drafts {1, block - 1}`.
 pub fn build_block_graph(g: &MtpGeom, nch: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    build_block_graph_inner(g, nch, elf_hashes, false, g.c.block - 1, 1)
+    build_block_graph_inner(g, nch, elf_hashes, false, g.c.block - 1, 1).into()
 }
 
 /// [`build_block_graph`] up to its first `drafts` drafts: each takes a pass of the Markov head, and a
@@ -738,7 +743,7 @@ pub fn build_block_graph(g: &MtpGeom, nch: u64, elf_hashes: &[(String, String)])
 /// its own words, states and drafts, named with its place (`s0_ids`); the rows of the other tensors are
 /// the streams' behind one another, so the matrix products read their weights once for all.
 // TODO(rusty-bends-overhaul): 1 <= drafts < block, and draft i depends on none behind it.
-pub fn build_short_block_graph(g: &MtpGeom, nch: u64, drafts: u64, lanes: usize) -> GraphBuilder {
+pub fn build_short_block_graph(g: &MtpGeom, nch: u64, drafts: u64, lanes: usize) -> NeutralGraph {
     build_block_graph_inner(g, nch, &[], false, drafts, lanes)
 }
 
@@ -750,7 +755,7 @@ pub fn build_block_graph_samp(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    build_block_graph_inner(g, nch, elf_hashes, true, g.c.block - 1, 1)
+    build_block_graph_inner(g, nch, elf_hashes, true, g.c.block - 1, 1).into()
 }
 
 fn build_block_graph_inner(
@@ -760,14 +765,14 @@ fn build_block_graph_inner(
     sampled: bool,
     drafts_made: u64,
     lanes: usize,
-) -> GraphBuilder {
+) -> NeutralGraph {
     let c = &g.c;
     let (bf, i32t) = (SynDataType::Bf16, SynDataType::Int32);
     let b = c.block;
     // the rows of all lanes
     let all = b * lanes as u64;
     let pfx = |j: usize, name: &str| ik_lane_pfx(lanes, j, name);
-    let mut gb = ik_graph(
+    let mut gb = ik_graph_ir(
         format!(
             "g_ikd_{}{}_B{b}_C{nch}_R{}_X{}{}",
             if sampled { "sblk" } else { "blk" },
@@ -789,7 +794,7 @@ fn build_block_graph_inner(
     // stream scores the anchor's row too.)
     let made = drafts_made.min(b - 1);
     let (skip, used) = if lanes == 1 && made == b - 1 { (0, b) } else { (1, made) };
-    let host = |gb: &mut GraphBuilder, name: &str, n: u64| -> Vec<TensorId> { (0..lanes).map(|j| gb.add_persistent_tensor(pfx(j, name), i32t, &[n])).collect() };
+    let host = |gb: &mut NeutralGraph, name: &str, n: u64| -> Vec<TensorId> { (0..lanes).map(|j| gb.add_persistent_tensor(pfx(j, name), i32t, &[n])).collect() };
     let anchors = host(&mut gb, "mt_anchor", 1);
     let fidx = host(&mut gb, "mt_fidx", used);
     let ctls = host(&mut gb, "mt_ctl", 8);
@@ -1802,10 +1807,6 @@ impl Inkling2Engine {
         Ok(())
     }
 
-    pub(super) fn mtp_has_ctx(&self, rows: u64) -> bool {
-        self.mtp_ref().ctx_recipes.contains_key(&rows)
-    }
-
     pub(super) fn mtp_ctx_graph(&self, rows: u64) -> GraphBuilder {
         let st = self.mtp_ref();
         build_ctx_graph(&st.g, rows, &st.elf_hashes)
@@ -1871,18 +1872,6 @@ impl Inkling2Engine {
     /// the row of the last committed position before the next anchor (`row` of a pass of `rows`).
     pub(super) fn mtp_set_frnn(&mut self, row: u64, rows: u64) {
         self.mtp_mut().fidx = mtp_frnn_row(row, rows);
-    }
-
-    pub(super) fn mtp_block_jobs(&self, nch: u64) -> Vec<crate::engine::DecodeRecipe> {
-        let Some(st) = &self.mtp else { return Vec::new() };
-        let mut jobs = Vec::new();
-        if !st.blk.contains_key(&nch) {
-            jobs.push(crate::engine::DecodeRecipe::InklingDraft(nch, false));
-        }
-        if self.samp_ready && !st.samp_elf_hashes.is_empty() && !st.blk_samp.contains_key(&nch) {
-            jobs.push(crate::engine::DecodeRecipe::InklingDraft(nch, true));
-        }
-        jobs
     }
 
     pub(super) fn mtp_block_graph(&self, nch: u64, sampled: bool) -> GraphBuilder {

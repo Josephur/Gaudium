@@ -1,0 +1,17 @@
+//! Isolated test-only host assembly/reference fixture.
+//!
+//! `sum_bias_u32` computes `(lhs + rhs + 0x1357_2468) mod 2^32`.
+//! Its `x86-64-v3` machine-code body executes the addition in AVX2 vector
+//! registers (`vmovd` + `vpaddd` on `%ymm` + `vzeroupper`), while its
+//! reference body uses ordinary scalar `wrapping_add`.
+
+#![targets("x86_64-linux")]
+
+/// Adds `lhs`, `rhs`, and `0x1357_2468` modulo 2^32.
+#[total]
+pub asm fn sum_bias_u32(lhs: u32, rhs: u32) -> u32
+    ensures { result ≡ specs.biased_sum lhs rhs }
+    for "x86-64-v3" { specs.avx2_sum_bias }
+{
+    lhs.wrapping_add(rhs).wrapping_add(0x1357_2468)
+}

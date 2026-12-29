@@ -3821,40 +3821,6 @@ impl Gemma4Engine {
         }
     }
 
-    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        let mut jobs = Vec::new();
-        if self.samp_ready && self.head_samp.is_none() {
-            jobs.push(super::DecodeRecipe::GemmaSampledHead);
-        }
-        for nch in recipes::step_buckets(self.max_chunks) {
-            if !self.step_recipes.contains_key(&nch) {
-                jobs.push(super::DecodeRecipe::Plain(nch));
-            }
-            if self.samp_ready && !self.step_samp_recipes.contains_key(&nch) {
-                jobs.push(super::DecodeRecipe::Sampled(nch));
-            }
-            if let Some(rt) = &self.specrt {
-                jobs.extend(rt.decode_jobs(nch, nch == self.max_chunks));
-            }
-        }
-        if let Some(rt) = &self.lanes {
-            jobs.extend(rt.deferred_steps(self.max_chunks));
-        }
-        jobs
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        super::recipe_prepare::prepare(
-            || self.describe_decode_recipe(job),
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
     fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         Ok(match *job {
             super::DecodeRecipe::Plain(nch) => {
@@ -3871,50 +3837,6 @@ impl Gemma4Engine {
                     return Err("Gemma 4 on-card sampler unavailable".into());
                 }
                 build_head_samp_graph(&self.dims, &self.samp_elf_hashes)
-            }
-            super::DecodeRecipe::Lane(ref rows, nch, sampled) => {
-                let rt = self
-                    .lanes
-                    .as_ref()
-                    .ok_or("no Gemma 4 batched lane recipe runtime")?;
-                let key = lanes_rt::G4StepKey {
-                    b: rows.len() as u64,
-                    t: 1,
-                    kd: 0,
-                    nch,
-                    sampled,
-                };
-                rt.family.graph(
-                    &self.dims,
-                    self.specrt.as_ref().map(|r| r.cfg()),
-                    self.max_ctx,
-                    &key,
-                )?
-            }
-            super::DecodeRecipe::GemmaLane {
-                b,
-                t,
-                kd,
-                nch,
-                sampled,
-            } => {
-                let rt = self
-                    .lanes
-                    .as_ref()
-                    .ok_or("no Gemma 4 batched speculative lane recipe runtime")?;
-                let key = lanes_rt::G4StepKey {
-                    b,
-                    t,
-                    kd,
-                    nch,
-                    sampled,
-                };
-                rt.family.graph(
-                    &self.dims,
-                    self.specrt.as_ref().map(|r| r.cfg()),
-                    self.max_ctx,
-                    &key,
-                )?
             }
             _ => self.specrt.as_ref()
                 .and_then(|rt| rt.decode_graph(&self.dims, self.max_ctx, job))

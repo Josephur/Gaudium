@@ -326,7 +326,7 @@ impl GroupRing {
 /// Views of `src {d0, d1, NKV * nch}` per chunk group along the outermost axis (no copies).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn group_views(
-    gb: &mut GraphBuilder,
+    gb: &mut crate::graph::GraphBuilder,
     src: TensorId,
     name: &str,
     dtype: SynDataType,
@@ -639,11 +639,11 @@ fn append_attn_first_tile(
         let mut sts = Vec::with_capacity(gsz.len());
         // Let concat place each group directly in the joined output. A single group
         // feeds combine directly and keeps its own planned scratch buffer.
-        let group_output: fn(&mut GraphBuilder, String, SynDataType, &[u64]) -> TensorId =
+        let group_output: fn(&mut crate::graph::GraphBuilder, String, SynDataType, &[u64]) -> TensorId =
             if crate::verified::attn_group_omit_part_buffers(output_plan) {
-                GraphBuilder::add_intermediate
+                crate::graph::GraphBuilder::add_intermediate
             } else {
-                GraphBuilder::add_persistent_tensor
+                crate::graph::GraphBuilder::add_persistent_tensor
             };
         let ring = GroupRing::new(gb, form.ring, &gsz, KV_CHUNK * r * nkv, sdt, pdt);
         let mut c0 = 0u64;

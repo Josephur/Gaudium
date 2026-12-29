@@ -40,10 +40,10 @@ use crate::engine::packer::WeightPacker;
 use crate::engine::shared::wave_graph::add_linear_bf16_interm;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
 use crate::synapse::device::{HpuDevice, PinnedBuf};
-use crate::synapse::ffi::{SynDataType, SynapseApi};
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::synapse::ffi::SynapseApi;
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
@@ -92,7 +92,7 @@ const CONV_GROUP: u64 = 16;
 const CONV_TAPS: u64 = 2;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
 pub use super::draft_context::ROPE_PAD;
-use super::draft_context::{rope_tables, write_slots, context_inputs};
+use super::draft_context::{context_inputs, context_inputs_graph, rope_tables, write_slots};
 /// Window value of a checkpoint without a sliding window (no context key is ever below it).
 pub(in crate::engine) const NO_WINDOW: u64 = (u32::MAX / 4) as u64;
 
@@ -441,7 +441,7 @@ pub fn is_drafter_weight(name: &str) -> bool {
 // ============================================================================
 
 fn d_rmsnorm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     y_name: &str,
@@ -458,7 +458,7 @@ fn d_rmsnorm(
 /// A convolution's coefficients for `t` rows: the kernel projection of `h` as f32 `{kp, t}`
 /// (the projection's bf16 result converted, as the checkpoint's own arithmetic rounds it).
 fn conv_coef(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     dc: &DFlash2Cfg,
     h: TensorId,
     w_name: &str,
@@ -491,7 +491,7 @@ pub(in crate::engine) fn conv_blocks(t: u64, block: u64) -> Option<u32> {
 /// the second tap absent on a block's first row (`t` rows are blocks of [`DFlash2Cfg::block`]).
 #[allow(clippy::too_many_arguments)]
 fn conv(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     dc: &DFlash2Cfg,
     x: TensorId,
     coef: TensorId,
@@ -531,7 +531,7 @@ fn conv(
 /// Context K/V of every drafter layer for `t` target rows (`hs[i]` = output residual of tap `i`).
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     dc: &DFlash2Cfg,
     hs: &[TensorId],
     t: u64,
@@ -557,7 +557,7 @@ pub fn append_ctx_pass(
 /// without a prefix this is the single-stream pass.
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     dc: &DFlash2Cfg,
     hs: &[TensorId],
     slots: &[CtxSlot],
@@ -579,7 +579,7 @@ pub fn append_ctx_pass_slots(
     let kvd = dc.kv_dim();
     for l in 0..dc.nl {
         let lp = format!("D{l}_");
-        let proj = |gb: &mut GraphBuilder, what: &str| {
+        let proj = |gb: &mut NeutralGraph, what: &str| {
             let x = add_linear_bf16_interm(
                 gb,
                 cn,
@@ -627,7 +627,7 @@ pub struct BlkSlot {
 /// lane's context caches. With one slot without a prefix this is the single-stream layer.
 #[allow(clippy::too_many_arguments)]
 fn append_layer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     dc: &DFlash2Cfg,
     slots: &[BlkSlot],
     x: TensorId,
@@ -649,7 +649,7 @@ fn append_layer(
     let lp = format!("D{l}_");
 
     // a product of one of the layer's large matrices, whose input is one of `FP8_SITES`
-    let linear = |gb: &mut GraphBuilder, x: TensorId, what: &str, [k, n]: [u64; 2], y: &str, site: &str| {
+    let linear = |gb: &mut NeutralGraph, x: TensorId, what: &str, [k, n]: [u64; 2], y: &str, site: &str| {
         let (w, y) = (format!("{lp}W_{what}"), format!("{lp}{y}"));
         if dc.fp8 {
             append_fp8_linear(gb, "", x, &w, k, n, t, &y, &fp8_site(l, site), false)
@@ -672,7 +672,7 @@ fn append_layer(
         t,
     );
     // a projection of the block rows, and its columns per slot
-    let proj = |gb: &mut GraphBuilder, what: &str, d: u64| {
+    let proj = |gb: &mut NeutralGraph, what: &str, d: u64| {
         let p = linear(gb, hc, what, [hid, d], what, "hc");
         split_slot_cols(
             gb,
@@ -849,7 +849,7 @@ pub struct BlockOut {
 /// The block `[anchor, mask x (block - 1)]` at positions `cur_blk + t` -> `block - 1` drafts.
 #[allow(clippy::too_many_arguments)]
 pub fn append_block_pass(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     ids_blk: TensorId,
@@ -874,7 +874,7 @@ pub fn append_block_pass(
 /// the layers' matrices, the readout and the top-16 run once over every slot's rows; each slot
 /// scores and walks its own lattice. One block's drafts per slot.
 pub fn append_block_pass_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     slots: &[BlkSlot],
@@ -968,7 +968,7 @@ pub fn append_block_pass_slots(
 /// rows, the next block anchored on the bonus token at `cursor_out`, and the next step's ids.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     taps: &[TensorId],
@@ -997,7 +997,7 @@ pub fn append_step_drafter(
 /// (`taps[i]` = tap `i` over every slot's rows, slot by slot). With one slot without a prefix
 /// this is the single-stream drafter section.
 pub fn append_step_drafter_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     taps: &[TensorId],
@@ -1063,6 +1063,22 @@ pub fn append_step_drafter_slots(
     }
 }
 
+/// Neutral drafter context graph for a prefill tile of `t` rows.
+pub fn build_ctx_graph_ir(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    t: u64,
+    lmax: u64,
+    elf_hashes: &[(String, String)],
+) -> NeutralGraph {
+    context_inputs_graph(
+        format!("g_spec_df2ctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
+        |gb, hs, cursor, depth, nofix, rc, rs| {
+            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
+        },
+    )
+}
+
 /// Drafter context for a prefill tile of `t` rows (`df_tap{i}` = the tile's tap outputs).
 pub fn build_ctx_graph(
     spec: &ModelSpec,
@@ -1079,14 +1095,14 @@ pub fn build_ctx_graph(
     )
 }
 
-/// The first draft block after the prefill (anchor = the prefill's token at position `P`).
-pub fn build_block0_graph(
+/// Neutral first draft block graph after prefill (anchor = the prefill's token at position `P`).
+pub fn build_block0_graph_ir(
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     lmax: u64,
     elf_hashes: &[(String, String)],
-) -> GraphBuilder {
-    let mut gb = GraphBuilder::new("g_spec_df2blk0");
+) -> NeutralGraph {
+    let mut gb = NeutralGraph::new("g_spec_df2blk0");
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -1096,6 +1112,16 @@ pub fn build_block0_graph(
     let (rc, rs) = rope_tables(&mut gb, lmax);
     let _ = append_block_pass(&mut gb, spec, dc, ids_blk, cur_blk, nofix, rc, rs, lmax);
     gb
+}
+
+/// The first draft block after the prefill (anchor = the prefill's token at position `P`).
+pub fn build_block0_graph(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    lmax: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    build_block0_graph_ir(spec, dc, lmax, elf_hashes).into()
 }
 
 // ============================================================================

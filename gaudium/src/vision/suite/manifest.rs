@@ -23,9 +23,17 @@ pub struct Method {
     /// The suite file marks the method as an opt-in mode that may fork from K=0 at a traced
     /// tie (AGENTS.md section 7.2); see [`Method::opt_in`].
     pub opt_in_forks: bool,
+    /// Optional non-empty reason when this row is tracked visibly as deferred on Direct rather
+    /// than spawned as a live child process (for example pending checkpoint MTP, #784).
+    pub deferred: Option<String>,
 }
 
 impl Method {
+    /// Whether this method is visibly deferred instead of runnable on the current Direct runtime.
+    pub fn is_deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
     /// The method counts as opt-in only when the suite file marks it so AND its own options
     /// select an opt-in form (a draft tree, or the DeltaNet verify on the MME): a default mode
     /// labelled opt-in by mistake is still held to exact identity. The shell reads the form off
@@ -36,6 +44,15 @@ impl Method {
             .args
             .windows(2)
             .any(|w| w[0] == "--gdn-verify" && w[1] == "mme");
+        vs_method_opt_in(self.opt_in_forks, tree || mme)
+    }
+
+    /// Like [`Method::opt_in`], but uses the option flags extracted by the real `--generate`
+    /// parser so option values that look like flags (e.g. `--system --tree`) cannot relax
+    /// identity judging.
+    pub fn opt_in_with_flags(&self, parsed_flags: &[String]) -> bool {
+        let tree = parsed_flags.iter().any(|a| a == "--tree");
+        let mme = parsed_flags.iter().any(|a| a == "--gdn-verify=mme");
         vs_method_opt_in(self.opt_in_forks, tree || mme)
     }
 }
@@ -145,12 +162,28 @@ impl Suite {
             let mut methods = Vec::new();
             for k in m.get("methods").and_then(JsonValue::as_array).unwrap_or(&[]) {
                 let mname = text(k, "name", &what)?;
+                let deferred = match k.get("deferred") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(v) => {
+                        let why = v
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                format!(
+                                    "{what} method '{mname}': 'deferred' must be a non-empty string"
+                                )
+                            })?;
+                        Some(why.to_string())
+                    }
+                };
                 methods.push(Method {
                     args: strs(k.get("args"), &format!("{what} method '{mname}'"))?,
                     opt_in_forks: k
                         .get("opt_in_forks")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false),
+                    deferred,
                     name: mname,
                 });
             }

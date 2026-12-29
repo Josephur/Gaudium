@@ -3,16 +3,58 @@ use super::*;
 /// NemoChonk's `params.json` has one reader, whichever language asks: both root keys name it, however they are written.
 #[test]
 fn a_params_json_goes_to_its_own_reader() {
-    let nano = crate::engine::nemochonk::spec::tests::NANO_PARAMS;
+    let nano = super::nemochonk::tests::NANO_PARAMS;
     let of = |t: &str| ModelSpec::from_config_json(t);
     let s = of(nano).unwrap();
     assert!(s.family == ModelFamily::NemoChonk && s.nemochonk.is_some() && s.indexer_kv_dtype.is_some());
+    assert_eq!(s.nemochonk.as_deref(), Some(&super::nemochonk::tests::nano_spec_for_tests()));
+    let flash = of(super::nemochonk::tests::FLASH_PARAMS).unwrap();
+    assert_eq!(flash.family, ModelFamily::NemoChonk);
+    assert_eq!(flash.nemochonk.as_deref(), Some(&super::nemochonk::tests::flash_spec_for_tests()));
     let escaped = nano.replacen("\"gdp\"", "\"g\\u0064p\"", 1);
     assert!(escaped != nano && format!("{:?}", of(&escaped).unwrap()) == format!("{s:?}"));
     // without one of the two keys, or with a fault in it, there is one answer too
     for (key, other) in [("\"gdp\"", "\"gdq\""), ("\"hybrid_layer_pattern\"", "\"hybrid\""), ("\"dim\"", "\"dom\"")] {
         assert!(nano.contains(key) && of(&nano.replacen(key, other, 1)).is_err(), "{key}");
     }
+}
+
+#[test]
+fn nemochonk_spec_opaque_attachment_preserves_clone_eq_and_debug() {
+    use std::sync::Arc;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DummyCensus(u64);
+
+    impl super::nemochonk::SpecAttachment for DummyCensus {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn eq_attachment(&self, other: &dyn super::nemochonk::SpecAttachment) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some_and(|o| self == o)
+        }
+    }
+
+    let mut a = super::nemochonk::tests::nano_spec_for_tests();
+    let mut b = a.clone();
+    assert!(a.v2_census_attachment::<DummyCensus>().is_none());
+    assert_eq!(a, b);
+
+    a.set_v2_census_attachment(Some(Arc::new(DummyCensus(42))));
+    assert_eq!(a.v2_census_attachment::<DummyCensus>(), Some(&DummyCensus(42)));
+    assert_ne!(a, b);
+    assert!(format!("{a:?}").contains("DummyCensus(42)"));
+
+    let cloned = a.clone();
+    assert_eq!(a, cloned);
+    b.set_v2_census_attachment(Some(Arc::new(DummyCensus(42))));
+    assert_eq!(a, b);
+    b.set_v2_census_attachment(Some(Arc::new(DummyCensus(7))));
+    assert_ne!(a, b);
+
+    a.set_v2_census_attachment::<DummyCensus>(None);
+    assert!(a.v2_census_attachment::<DummyCensus>().is_none());
 }
 
 #[test]

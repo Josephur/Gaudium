@@ -422,6 +422,38 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_fixtures_qwen4_reads_two_projections_and_a_four_stream_hidden_norm() {
+        use crate::engine::checkpoint_fixtures::bf16s;
+        use crate::engine::test_dir::{write_st, TestDir};
+
+        let dir = TestDir::new("q4head");
+        let mut spec = ModelSpec::from_config_json(&Dims::tiny().config_json(false)).unwrap();
+        spec.text_prefix = "mtp.".into();
+        spec.hidden = 2;
+        write_st(
+            &dir.join("model.safetensors"),
+            &[
+                ("mtp.fc_embedding.weight".into(), "BF16", vec![2, 2], bf16s(&[1, 2, 3, 4])),
+                ("mtp.fc_hidden.weight".into(), "F32", vec![2, 2], f32_bytes(&[5., 6., 7., 8.])),
+                ("mtp.pre_fc_norm_hidden.weight".into(), "BF16", vec![8], bf16s(&[1, 2, 3, 4, 5, 6, 7, 8])),
+                ("mtp.pre_fc_norm_embedding.weight".into(), "BF16", vec![8], bf16s(&[1; 8])),
+            ],
+        );
+        let store = SafetensorsStore::open(&*dir).unwrap();
+        // Use the same host tensor reader as the Direct trunk. No MTP graph or
+        // device naming convention is needed to check the checkpoint layout.
+        let reader = Qwen4Packer::new(&store, &spec);
+        let (h, streams, width) = reader.hc_dims().unwrap();
+        assert_eq!((h, streams, width), (2, 4, 8));
+        assert_eq!(&*reader.bf16("fc_embedding.weight", &[h, h]).unwrap(), bf16s(&[1, 2, 3, 4]));
+        assert_eq!(&*reader.bf16("fc_hidden.weight", &[h, h]).unwrap(), bf16s(&[5, 6, 7, 8]));
+        let hidden = reader.bf16("pre_fc_norm_hidden.weight", &[width]).unwrap();
+        assert_eq!(&*hidden, bf16s(&[1, 2, 3, 4, 5, 6, 7, 8]));
+        let err = reader.bf16("pre_fc_norm_embedding.weight", &[h]).unwrap_err();
+        assert!(err.contains("mtp.pre_fc_norm_embedding") && err.contains("expected [2]"), "{err}");
+    }
+
+    #[test]
     fn scale_pow2_is_exact_and_keeps_specials() {
         let vals: [u16; 8] = [
             0x3F80, // 1

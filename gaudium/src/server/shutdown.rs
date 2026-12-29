@@ -156,16 +156,6 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     if let Some(dir) = &cfg.exit_on_card_fault {
         crate::engine::direct_restarts::keep_in(dir, cfg.port);
     }
-    let cache = server_recipe_cache(&cfg);
-    validate_recipe_preparation(
-        cfg.recipe_preparation,
-        cfg.mock_engine.is_some(),
-        cache.is_enabled(),
-        crate::synapse::placement::dir().is_some(),
-    )?;
-    if cfg.mock_engine.is_none() {
-        reclaim_recipe_staging(&cache);
-    }
     // Settings that can refuse the start are checked before anything is loaded.
     let mut proxy = proxy::McpProxy::new(&cfg.mcp_proxy, cfg.api_key.is_some())?;
     let tls = start_tls(&cfg)?;
@@ -547,7 +537,6 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             prefix: None,
             host_tier: None,
             idle_due: false,
-            decode_recipes: VecDeque::new(),
             insight_off: vec![None; n_models],
             teardown_failed: None,
         }),
@@ -619,33 +608,15 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         turn_prefill::spawn(Arc::clone(&state), crate::signals::term_requested).map_err(|e| format!("start the turn prefill: {e}"))?;
     }
 
-    let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle || state.dfusion.is_some() {
-        Some(spawn_idle_recipe_worker(Arc::clone(&state), crate::signals::term_requested)?)
-    } else {
-        None
-    };
-
-    // The recipe-cache trim starts once the first load has taken (and marked) its recipes, so it
-    // never races that load for an entry; with --lazy it starts now.
-    let (trim_start, trim_wait) = std::sync::mpsc::channel::<()>();
-    if let Some(trim) = cfg.cache_trim.clone() {
-        if let Err(e) = crate::synapse::recipe_trim::spawn_server_trim(trim, trim_wait) {
-            eprintln!("[server] recipe cache trim not started: {e}");
-        }
-    }
+    let fusion_worker = fusion::spawn_idle_worker(&state, crate::signals::term_requested)?;
 
     // Optional eager warm-up in a background thread so HTTP/UI responds immediately!
     if let Some(first) = state.ask_first_load(first_load::restored(), cfg.lazy) {
         let st = Arc::clone(&state);
         thread::Builder::new()
             .name("gaudium-eager-load".into())
-            .spawn(move || {
-                st.load_first(first);
-                let _ = trim_start.send(());
-            })
+            .spawn(move || st.load_first(first))
             .ok();
-    } else {
-        drop(trim_start);
     }
 
     // Card power, temperature and utilization for the readout (`--card-telemetry`), sampled
@@ -737,12 +708,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     );
 
     accept_requests(&state, &listener);
-    shut_down(&state, &listener, recipe_worker)
+    shut_down(&state, &listener, fusion_worker)
 }
 
 /// The end of a server that was asked to stop, or leaves. It says how it is until then, and ends by its
 /// limit whatever hangs.
-pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
     let stopped = state.fault_exit.stop();
     let deadline = fault_exit::Deadline::new(state, stopped);
     let ends = AtomicBool::new(false);
@@ -757,7 +728,7 @@ pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, recipe_wo
             }
         }
         let _ends = Ends(&ends);
-        let released = close_all(state, recipe_worker);
+        let released = close_all(state, fusion_worker);
         // (before the server leaves the queue of the card: its worker may still hold it)
         crate::engine::direct_left::outlive();
         deadline.waited();
@@ -779,10 +750,10 @@ pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, recipe_wo
 
 /// Closes the engine and whatever else the server runs. A panic in it, or a request that a panic ended,
 /// leaves no engine open: its worker would never be asked to close the card.
-pub(super) fn close_all(state: &Arc<AppState>, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let failed = |_| Err("the shutdown failed with a panic".to_string());
-    let released = catch_unwind(AssertUnwindSafe(|| close_in_order(state, recipe_worker))).unwrap_or_else(failed);
+    let released = catch_unwind(AssertUnwindSafe(|| close_in_order(state, fusion_worker))).unwrap_or_else(failed);
     if released.is_err() {
         let last = catch_unwind(AssertUnwindSafe(|| {
             let _stop = state.held(&state.turn.load_stop).claim();
@@ -802,18 +773,17 @@ pub(super) fn close_all(state: &Arc<AppState>, recipe_worker: Option<thread::Joi
     released
 }
 
-pub(super) fn close_in_order(state: &Arc<AppState>, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
     state.fault_exit.begin();
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
-    // A recipe worker may be running turn prefill. Signal its cancellation before joining
-    // the worker, which still finishes any recipe compile already in progress.
+    // Interrupt any lesson or turn prefill before joining the DFusion worker.
     let _shutdown_claim = state.cancel_turn_prefill();
     state.hub.close();
     if let Some(cq) = &state.card {
         // no load starts from here on (the park below waits for one that runs)
         cq.stop();
     }
-    if let Some(worker) = recipe_worker {
+    if let Some(worker) = fusion_worker {
         let _ = worker.join();
     }
     let released = state.park(false, "server shutdown");

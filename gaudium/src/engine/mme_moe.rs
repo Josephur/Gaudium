@@ -31,10 +31,9 @@ use crate::mme::recipe_map::{
     WaveKernelDigests, WaveLayerExpectation, WaveTpcLayout,
 };
 use crate::model_spec::{ModelFamily, ModelSpec};
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, NodeId, TensorId};
 use crate::synapse::device::HpuDevice;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, NodeId, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::synapse::graph::CompiledRecipe;
 use crate::verified as v;
 
 /// Maximum batch width `T` lowered through BF16 Wave MME (`T <= 64`).

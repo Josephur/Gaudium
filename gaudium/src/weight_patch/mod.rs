@@ -16,6 +16,8 @@ pub mod view;
 
 #[derive(Default)]
 pub struct Options {
+    /// What the command line names and [`Options::install`] reads: the flag, the model id and the file.
+    named: Vec<(&'static str, Option<String>, String)>,
     live: BTreeMap<Option<String>, Vec<Arc<Patch>>>,
     files: BTreeMap<Option<String>, Arc<Patch>>,
 }
@@ -31,6 +33,8 @@ pub fn options() -> &'static Options {
 }
 
 impl Options {
+    /// Takes one option from the front of `args`. Its file is read by [`Options::install`],
+    /// so a command line that asks for help reads none.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
         let Some(flag @ (FLAG | LIVE)) = args.get(1).map(String::as_str) else {
             return Ok(false);
@@ -44,23 +48,32 @@ impl Options {
             Some((id, f)) => (Some(id.to_owned()), f),
             None => (None, arg.as_str()),
         };
-        let patch = Patch::read(Path::new(file)).map_err(|e| format!("{flag} {file}: {e}"))?;
-        if flag == LIVE {
-            let list = self.live.entry(id).or_default();
-            if list.iter().any(|p| p.name == patch.name) {
-                return Err(format!("{LIVE}: duplicate patch name '{}'", patch.name));
-            }
-            list.push(Arc::new(patch));
-        } else if self.files.insert(id, Arc::new(patch)).is_some() {
-            return Err(format!(
-                "{flag}: give at most one file per model and one default"
-            ));
-        }
+        self.named.push((if flag == LIVE { LIVE } else { FLAG }, id, file.to_owned()));
         args.drain(1..=2);
         Ok(true)
     }
 
-    pub fn install(self, mode: Option<&str>) -> Result<(), String> {
+    /// Reads the named files in the order of the command line.
+    fn read(&mut self) -> Result<(), String> {
+        for (flag, id, file) in std::mem::take(&mut self.named) {
+            let patch = Patch::read(Path::new(&file)).map_err(|e| format!("{flag} {file}: {e}"))?;
+            if flag == LIVE {
+                let list = self.live.entry(id).or_default();
+                if list.iter().any(|p| p.name == patch.name) {
+                    return Err(format!("{LIVE}: duplicate patch name '{}'", patch.name));
+                }
+                list.push(Arc::new(patch));
+            } else if self.files.insert(id, Arc::new(patch)).is_some() {
+                return Err(format!(
+                    "{flag}: give at most one file per model and one default"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn install(mut self, mode: Option<&str>) -> Result<(), String> {
+        self.read()?;
         if self.files.is_empty() && self.live.is_empty() {
             return Ok(());
         }

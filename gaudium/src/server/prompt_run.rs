@@ -754,7 +754,7 @@ pub(super) fn run_prompt(
             }
             // (while it waited, the same request may have been refused)
             not_again()?;
-            state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled).map_err(busy)?;
+            state.ensure_loaded_with(idx, false, &gave_up).map_err(busy)?;
             if device_media && !request_cancelled() {
                 let sized = media.as_ref().ok_or_else(|| busy("missing media sizes at admission".into()))?;
                 let pixels = state.decode_on_resident(idx, &prompt, &prompt_ids, sized, &gave_up)?;

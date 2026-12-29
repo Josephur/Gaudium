@@ -5,6 +5,9 @@ use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
 use std::path::PathBuf;
 
+use super::arguments::Arguments;
+use super::options::DirectFront;
+
 #[derive(Default)]
 pub(super) struct DirectArgs {
     common: Option<PathBuf>,
@@ -19,6 +22,22 @@ pub(super) struct Selection {
 
 pub const RETIRED_STEP: &str =
     "--q4-step-prefill has been retired. Use Qwen4 Direct generation or serving";
+pub const RETIRED_BUILD_CACHE: &str =
+    "--build-cache has been retired: Direct engines compile no Synapse recipes. Run --generate, --serve, --embed or --vision-suite directly with --h6 FILE (or GAUDIUM_H6), or inspect checkpoints offline with --inspect-model";
+pub const RETIRED_BUILD_CACHE_CHUNKS: &str =
+    "--build-cache-chunks has been retired: Direct engines compile no Synapse recipes. Run --generate directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_BUILD_CACHE_ONLY: &str =
+    "--build-cache-only has been retired: Direct serving compiles no Synapse recipes. Start --serve directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_PREPARE_RECIPES: &str =
+    "--prepare-recipes has been retired: Direct serving compiles no deferred Synapse decode recipes. Omit --prepare-recipes";
+pub const RETIRED_TRIM_CACHE: &str =
+    "--trim-cache has been retired: Direct engines compile no Synapse recipe cache. Remove any obsolete *.recipe files manually if an old cache directory remains";
+pub const RETIRED_CACHE_TRIM: &str =
+    "--cache-max-gb, --cache-keep-days and --cache-trim-every have been retired: Direct serving compiles no Synapse recipe cache. Omit them";
+pub const RETIRED_CHECK_PLACEMENT: &str =
+    "--check-placement has been retired: Direct engines compile no Synapse graph recipes. Direct memory layout is validated automatically before opening the card";
+pub const RETIRED_MME_BUCKETS_V2: &str =
+    "--mme-buckets-v2 has been retired: Qwen4 runs on Direct without Wave MME bucket graphs. Pass --h6 FILE or set GAUDIUM_H6";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -33,6 +52,17 @@ impl Selection {
 }
 
 impl DirectArgs {
+    /// Reads the option `options` stands at, if it is one of these. An alias is one occurrence
+    /// per model, as every option that names one.
+    pub fn read(&mut self, options: &mut Arguments, flag: &str, serve: bool) -> Result<bool, String> {
+        let alias = FAMILIES.iter().any(|t| flag == t.alias);
+        let taken = self.parse(flag, serve, || if alias { options.alias() } else { options.value() })?;
+        if taken {
+            options.finish_option()?;
+        }
+        Ok(taken)
+    }
+
     pub fn parse(
         &mut self,
         flag: &str,
@@ -61,11 +91,11 @@ impl DirectArgs {
 
     /// Check explicit deployments before reading any input files. A flag name
     /// in a prompt, an alias, or a file name cannot affect this decision.
-    pub fn check_front(&self, allowed: bool, q4_profile: bool, stock_profile: bool) {
+    pub fn check_front(&self, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
         if self.ids.iter().all(Vec::is_empty) {
             for (target, file) in FAMILIES.into_iter().zip(&self.h6) {
                 if file.is_some() {
-                    check_controls(target.engine, allowed, q4_profile, stock_profile);
+                    check_controls(target.engine, front, q4_profile, stock_profile);
                 }
             }
         }
@@ -87,25 +117,29 @@ impl DirectArgs {
         })
     }
 
+    pub fn check_single(&self) -> Result<(), String> {
+        let explicit = self.h6.iter().filter(|h6| h6.is_some()).count();
+        if explicit > 1 || (explicit == 1 && self.common.is_some()) {
+            return Err("select only one Direct backend and H6 file for this checkpoint".into());
+        }
+        Ok(())
+    }
+
     pub fn single(
         &self,
         detect: impl FnOnce() -> Result<DirectTarget, String>,
     ) -> Result<Selection, String> {
-        let mut explicit = FAMILIES
+        self.check_single()?;
+        if let Some(selected) = FAMILIES
             .into_iter()
             .zip(&self.h6)
-            .filter_map(|(target, h6)| {
+            .find_map(|(target, h6)| {
                 h6.as_ref().map(|path| Selection {
                     target,
                     h6: path.clone(),
                 })
-            });
-        if let Some(selected) = explicit.next() {
-            if explicit.next().is_some() || self.common.is_some() {
-                return Err(
-                    "select only one Direct backend and H6 file for this checkpoint".into(),
-                );
-            }
+            })
+        {
             return Ok(selected);
         }
         let target = detect()?;
@@ -158,15 +192,15 @@ impl DirectArgs {
     }
 }
 
-/// Explicit and inferred standalone loads have identical tap requirements.
-pub fn check_controls(engine: DirectEngine, allowed: bool, q4_profile: bool, stock_profile: bool) {
+/// Explicit and inferred standalone loads have identical tap requirements. The parsed front
+/// decides them, so a refusal comes before any global option takes effect.
+pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     use DirectEngine::*;
-    let taps = gaudium::nic::options::get();
-    if !allowed || (taps.asks_steer() && !matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)) {
+    if !front.standalone() || (front.steers() && !matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)) {
         eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls");
         std::process::exit(2);
     }
-    if taps.radar || taps.asks_probes() || taps.observatory {
+    if front.taps() {
         let (profile, flag) = if engine == Qwen4 {
             (q4_profile, "--q4-direct-nic")
         } else {

@@ -1,0 +1,2 @@
+"""The Direct planner as an OpenRattle program, for its proofs: tools/rattle/planner prove."""
+bazel_dep(name = "rattle")
