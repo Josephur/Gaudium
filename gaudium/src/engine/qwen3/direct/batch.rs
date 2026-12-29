@@ -8,6 +8,7 @@
 //! verify the drafts of all of them, and [`drafts`] runs the load's drafter for each.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use crate::engine::direct_abi::leak_slice;
 use super::abi::{space, Program, Sig, Texts};
 use super::product::keeps_rows;
 use super::catalog::{
@@ -776,10 +777,6 @@ fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>>
         (Input(F32), &[GDN_DL, g.heads, joint]), (Input(Bf16), &[g.qkvz, joint]), (Input(F32), &[GDN_DL]), (Input(F32), &[1]), (Output(Fp8_143), &[g.out, joint]),
     ])).transpose()?);
     Ok(out)
-}
-
-fn leak_slice<T>(v: Vec<T>) -> &'static [T] {
-    Box::leak(v.into_boxed_slice())
 }
 
 /// The kernels of a step in `slots` order, each at the sizes of a step of `each` rows a lane. The recurrence has none

@@ -13,7 +13,7 @@
 //!   (`RV[32]`, 32-row chunks);
 //! - QSA preserves exact causal Top-512 block selection across `1..=256` 4K chunks.
 use super::{
-    abi::{pin, program, Signature},
+    abi::{pin, program, signature, Signature},
     hc, point,
     replay::{boxes, row_box, split},
     Program,
@@ -166,7 +166,7 @@ macro_rules! base_contracts {
                 // Eight rows share a cache line of the BF16 weights, so a box holds whole eights.
                 "gaudium_moe_route" => {
                     let one = point::contract("gaudium_moe_route")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[
                             Input(F32),
                             Input(Bf16),
@@ -193,7 +193,7 @@ macro_rules! base_contracts {
                 // (reads the unrounded sums of its product: `wide_sums` in the planner)
                 "silu_fwd_bf16" => {
                     let one = point::contract("silu_fwd_bf16")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[Input(F32), Output(Bf16)],
                         &[&[256 * $rows, 1], &[256 * $rows, 1]],
                         &[],
@@ -203,7 +203,7 @@ macro_rules! base_contracts {
                 }
                 "gaudium_moe_act" => {
                     let one = point::contract("gaudium_moe_act")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)],
                         &[&[512, $rows], &[512, $rows], &[192, 2, $rows], &[512, $rows]],
                         &[512, 256],
@@ -214,7 +214,7 @@ macro_rules! base_contracts {
                 // The FP8 form folds the weight scales in and casts for the W_down product.
                 "gaudium_moe_act_fp8" => {
                     let one = point::contract("gaudium_moe_act_fp8")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[
                             Input(Bf16),
                             Input(Bf16),
@@ -240,7 +240,7 @@ macro_rules! base_contracts {
                 }
                 "gaudium_hc_norm" => {
                     let one = hc::contract("gaudium_hc_norm")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[Input(Bf16), Input(Bf16), Output(Bf16)],
                         &[&[8192, $rows], &[2048, 4], &[8192, $rows]],
                         &[2048],
@@ -250,7 +250,7 @@ macro_rules! base_contracts {
                 }
                 "gaudium_hc_comb_norm" => {
                     let one = hc::contract("gaudium_hc_comb_norm")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[
                             Input(Bf16),
                             Input(Bf16),
@@ -275,7 +275,7 @@ macro_rules! base_contracts {
                 // The FP8 form scales the raw W_o product by its channel table.
                 "gaudium_hc_comb_norm_fp8" => {
                     let one = point::contract("gaudium_hc_comb_norm_fp8")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[
                             Input(Bf16),
                             Input(Bf16),
@@ -301,7 +301,7 @@ macro_rules! base_contracts {
                 }
                 "gaudium_hc_mix" => {
                     let one = hc::contract("gaudium_hc_mix")?;
-                    const ABI: Signature = Signature::new(
+                    const ABI: Signature = signature!(
                         &[Input(Bf16), Input(Bf16), Output(Bf16)],
                         &[&[8192, $rows], &[8192, $rows], &[2048, $rows]],
                         &[2048, 4],

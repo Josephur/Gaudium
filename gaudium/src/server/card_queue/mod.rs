@@ -16,7 +16,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use gaudium_base::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -178,7 +178,7 @@ struct Inner {
     waiter: Option<Child>,
     /// A waiter told to leave the queue that has not ended yet (it may have been granted the
     /// card just before).
-    leaving: Option<Child>,
+    leaving: Option<client::Leaving>,
     /// Why the last attempt failed (shown to the requests that waited).
     error: Option<String>,
     /// Bumped at every refusal: a request that waited across one fails with `error`.
