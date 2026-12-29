@@ -1553,6 +1553,7 @@ fn qwen4_direct_refuses_repeat_with_force_tokens_before_loading() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
