@@ -32,12 +32,46 @@ impl StagePairs {
     }
 }
 
+/// Planned staging copies for one pair list: pitched transfers via the shared checked planner
+/// when enclosing allocations are supplied (Gemma, Inkling, Qwen3, Qwen4), or the separate
+/// linear fallback otherwise (Muse).
+enum StagePlan<'a> {
+    Pitched(Vec<direct_prefix::Transfer>),
+    Linear(&'a [(Span, Span)]),
+}
+
+impl<'a> StagePlan<'a> {
+    #[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
+    fn new(pairs: &'a [(Span, Span)], within: Option<[Span; 2]>) -> Result<Self> {
+        Ok(match within {
+            Some(within) => Self::Pitched(direct_prefix::transfers(pairs, within)?),
+            None => Self::Linear(pairs),
+        })
+    }
+
+    fn pages(&self) -> Result<usize> {
+        match self {
+            Self::Pitched(transfers) => Ok(transfers.len()),
+            Self::Linear(pairs) => Ok(stage_pieces(pairs, true)?.len()),
+        }
+    }
+
+    fn prepare(&self, session: &mut DagSession, save: bool) -> Result<Vec<PreparedDag>> {
+        match self {
+            Self::Pitched(transfers) => direct_prefix::programs(session, transfers, save),
+            Self::Linear(pairs) => linear_stage_programs(session, pairs, save),
+        }
+    }
+
+    fn prepare_both(&self, session: &mut DagSession) -> Result<[Vec<PreparedDag>; 2]> {
+        direct_prefix::both_ways(session, |s, is_save| self.prepare(s, is_save))
+    }
+}
+
 /// Command pages of the copies of `pairs`, one way.
+#[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
 pub(in crate::engine) fn copy_pages(pairs: &[(Span, Span)], within: Option<[Span; 2]>) -> Result<usize> {
-    Ok(match within {
-        Some(within) => direct_prefix::transfers(pairs, within)?.len(),
-        None => stage_pieces(pairs, true)?.len(),
-    })
+    StagePlan::new(pairs, within)?.pages()
 }
 
 /// Copy programs between the staging and one lane, one way: the state in each form, then one set
@@ -79,11 +113,7 @@ pub(in crate::engine) fn stage_pieces(pairs: &[(Span, Span)], save: bool) -> Res
     Ok(out)
 }
 
-/// The copies of `pairs`, one way (`save`: from the first of each to the second).
-pub(in crate::engine) fn stage_programs(session: &mut DagSession, pairs: &[(Span, Span)], within: Option<[Span; 2]>, save: bool) -> Result<Vec<PreparedDag>> {
-    if let Some(within) = within {
-        return direct_prefix::programs(session, &direct_prefix::transfers(pairs, within)?, save);
-    }
+fn linear_stage_programs(session: &mut DagSession, pairs: &[(Span, Span)], save: bool) -> Result<Vec<PreparedDag>> {
     direct_prefix::each(
         session,
         stage_pieces(pairs, save)?.chunks(STAGE_COPIES_PER_PROGRAM),
@@ -101,6 +131,17 @@ pub(in crate::engine) fn stage_programs(session: &mut DagSession, pairs: &[(Span
         },
         |s, p| direct_prefix::release(s, [p]),
     )
+}
+
+/// The copies of `pairs`, one way (`save`: from the first of each to the second).
+pub(in crate::engine) fn stage_programs(session: &mut DagSession, pairs: &[(Span, Span)], within: Option<[Span; 2]>, save: bool) -> Result<Vec<PreparedDag>> {
+    StagePlan::new(pairs, within)?.prepare(session, save)
+}
+
+/// The `[save, load]` copies of `pairs`, planning once and reusing the planned transfers for both
+/// directions.
+pub(in crate::engine) fn stage_both(session: &mut DagSession, pairs: &[(Span, Span)], within: Option<[Span; 2]>) -> Result<[Vec<PreparedDag>; 2]> {
+    StagePlan::new(pairs, within)?.prepare_both(session)
 }
 
 /// The staging of one engine: which lane's rows it holds, and per lane the copies out of it
@@ -137,17 +178,22 @@ impl LaneStage {
             if p.save.iter().chain(&p.load).chain(&p.chunks).flatten().chain(&p.spared).any(|(a, b)| a.bytes() != b.bytes()) {
                 return Err("a staging copy changes size".into());
             }
+            let chunks: Vec<StagePlan<'_>> = p.chunks.iter().map(|list| StagePlan::new(list, p.within)).collect::<Result<_>>()?;
+            let spared = StagePlan::new(&p.spared, p.within)?;
             for (way, state, is_save) in [(&mut save, &p.save, true), (&mut load, &p.load, false)] {
-                let mut all = |lists: &[Vec<(Span, Span)>]| lists.iter().map(|pairs| stage_programs(session, pairs, p.within, is_save)).collect::<Result<Vec<_>>>();
-                let (state, chunks) = (all(state)?, all(&p.chunks)?);
-                way.push(StageCopies { state, chunks, spared: stage_programs(session, &p.spared, p.within, is_save)? });
+                let state = state.iter().map(|pairs| stage_programs(session, pairs, p.within, is_save)).collect::<Result<Vec<_>>>()?;
+                let chunks = chunks.iter().map(|plan| plan.prepare(session, is_save)).collect::<Result<Vec<_>>>()?;
+                way.push(StageCopies { state, chunks, spared: spared.prepare(session, is_save)? });
             }
         }
         let forms = if kept.is_empty() { 0 } else { forms };
         let (of_lanes, of_shelves) = kept.split_at(kept.len().checked_sub(shelves * forms).ok_or("shelves without places for a state")?);
         let mut kept = of_lanes
             .iter()
-            .map(|pairs| Ok([stage_programs(session, pairs, within, true)?, stage_programs(session, pairs, within, false)?]))
+            .map(|pairs| {
+                let plan = StagePlan::new(pairs, within)?;
+                Ok([plan.prepare(session, true)?, plan.prepare(session, false)?])
+            })
             .collect::<Result<Vec<_>>>()?;
         let (parked, full) = direct_prefix::as_many(session, shelves as u64, |session, i| {
             let p = pairs(lanes + i)?;
@@ -155,7 +201,8 @@ impl LaneStage {
             lists.extend(of_shelves[i * forms..][..forms].iter().map(|s| (s.as_slice(), within)));
             let mut done = Vec::new();
             for (list, within) in lists {
-                match direct_prefix::both_ways(session, |s, is_save| stage_programs(s, list, within, is_save)) {
+                let plan = StagePlan::new(list, within)?;
+                match plan.prepare_both(session) {
                     Ok(both) => done.push(both),
                     Err(e) => {
                         direct_prefix::release(session, done.into_iter().flatten().flatten())?;
