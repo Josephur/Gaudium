@@ -148,7 +148,8 @@ pub(super) fn image_runs(prompt: &[i32], pad: impl Fn(i32) -> bool, images: &[im
     if runs.len() != images.len() {
         return Err(format!("prompt holds {} image placeholder runs for {} encoder inputs", runs.len(), images.len()));
     }
-    for (im, &(start, len)) in images.iter().map(Borrow::borrow).zip(&runs) {
+    for (image, &(start, len)) in images.iter().zip(&runs) {
+        let im: &PreparedImage = image.borrow();
         if im.n_tokens() != len {
             return Err(format!("the image placeholder run of {len} tokens at row {start} does not match its image of {} tokens", im.n_tokens()));
         }
