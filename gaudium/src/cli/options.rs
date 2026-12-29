@@ -21,6 +21,8 @@ pub(super) struct DirectFront {
     edit: usize,
     live_edit: usize,
     load: usize,
+    mme_buckets_v2: bool,
+    check_placement: bool,
     firmware: bool,
     observatory: bool,
     observatory_trace: bool,
@@ -77,10 +79,31 @@ impl DirectFront {
         self.observatory
     }
 
+    /// What a retired option among them is refused with.
+    fn retired(&self) -> Option<&'static str> {
+        if self.mme_buckets_v2 {
+            Some(super::direct::RETIRED_MME_BUCKETS_V2)
+        } else if self.check_placement {
+            Some(super::direct::RETIRED_CHECK_PLACEMENT)
+        } else {
+            None
+        }
+    }
+
+    /// A retired option is refused by its own name before any other rule speaks of the options.
+    // TODO(rusty-bends-overhaul): no command takes effect behind a retired global option.
+    pub(super) fn refuse_retired(&self) {
+        if let Some(e) = self.retired() {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
+
     /// Side-effect-free front-option-vs-mode checks so incompatible mode combinations fail
     /// before reading checkpoints, checking required paths, or installing process-wide state.
     pub(super) fn check_mode(&self, mode: &str, live: bool) {
-        if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate") && self.firmware {
+        self.refuse_retired();
+        if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite") && self.firmware {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
             process::exit(2);
         }
@@ -112,7 +135,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut observatory = false;
     let mut observatory_trace = false;
     let mut comm_layer_off = false;
-    let mut placement_dir = None;
+    let mut check_placement = false;
     let mut busy_wait = None;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut load_threads = None;
@@ -229,8 +252,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             }
         }
         match gaudium::synapse::placement::take_flag(args) {
-            Ok(Some(d)) => {
-                placement_dir = Some(d);
+            Ok(Some(_)) => {
+                check_placement = true;
                 continue;
             }
             Ok(None) => {}
@@ -296,28 +319,41 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         println!("gaudium {}", gaudium::version());
         return None;
     }
+    let front_count = original_count - args.len();
     let front = DirectFront {
-        count: original_count - args.len(),
+        count: front_count,
         taps: direct_tap_args,
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,
         live_edit: live_edit_args,
         load: direct_load_args,
-        firmware: mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some(),
+        mme_buckets_v2,
+        check_placement,
+        firmware: mme_firmware.is_some() || nic_firmware.is_some(),
         observatory,
         observatory_trace,
         generation_first,
     };
     let load_only = front.load_only();
+    let retired = front.retired();
     let setup = move |mode: Option<&str>, live: bool| {
+        if let Some(e) = retired {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
         // Direct never stages compute firmware through the graph runtime. This guard also
-        // applies when checkpoint metadata selects every owner. An offline recipe build keeps
-        // its options until #795 retires it.
-        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate"))
-            && (mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some())
+        // applies when checkpoint metadata selects every owner. The mock engine opens none.
+        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
+            && (mme_firmware.is_some() || nic_firmware.is_some())
         {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+            process::exit(2);
+        }
+        if mode == Some("--vision-suite")
+            && front_count != direct_tap_args + direct_steer_args + direct_load_args
+        {
+            eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer) and --load-threads; watchdog, wait, recorder and other global runtime controls are unsupported");
             process::exit(2);
         }
         if live && matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
@@ -348,13 +384,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(n) = load_threads {
             if let Err(e) = gaudium::engine::direct_load::packing::configure(n) {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
-        if let Some(dir) = placement_dir {
-            // before any mode loads the runtime library, while the process is single-threaded
-            if let Err(e) = gaudium::synapse::placement::configure(dir) {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
@@ -407,14 +436,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 process::exit(2);
             }
         }
-        if mme_buckets_v2 && mme_firmware.is_none() {
-            eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
-            process::exit(2);
-        }
         if let Some(image) = mme_firmware {
             // SAFETY: called during single-threaded startup before any worker thread or
             // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-            if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
+            if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
