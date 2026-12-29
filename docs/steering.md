@@ -994,7 +994,7 @@ refusal and judge rates, which still count every reply that has text.
   shapes (`src/engine/insight/`), the server contract (`src/server/insight.rs`), and the Web UI's numbers
   (`ui/test/steer.test.mjs`).
 - `tools/steer/dimmer.py` without a card: its arithmetic on recorded rows (`tools/steer/test_dimmer.py`), and
-  `draft`, `reading` and `card` against a server with the mock engine (`gaudium/tests/cli_mode.rs`).
+  `draft`, `reading` and `card` against a server with the mock engine (`gaudium/tests/direct_routes.rs`).
 - On the card: the measurements above.
 
 ## What remains
