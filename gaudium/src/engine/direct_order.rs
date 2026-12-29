@@ -13,7 +13,8 @@
 
 use std::ops::Range;
 
-#[cfg(test)]
+// The Rust planner integration test counts scans. The native proof harness does not use TLS.
+#[cfg(all(test, not(feature = "proved-bounds")))]
 std::thread_local! {
     pub(crate) static PREDECESSOR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -88,7 +89,7 @@ fn chain_nodes(nodes: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
 // (shares a byte one of them writes) or (i, j) is a control edge, or i reaches some k that reaches
 // j; no listed predecessor is implied by another.
 pub(crate) fn predecessors(ops: &[Access], control: &[(usize, usize)]) -> Result<Vec<Vec<usize>>, String> {
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "proved-bounds")))]
     PREDECESSOR_SCANS.with(|scans| scans.set(scans.get() + 1));
 
     let n = ops.len();
