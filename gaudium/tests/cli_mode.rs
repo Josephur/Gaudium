@@ -2219,14 +2219,24 @@ fn refused_registry_start(model: &Checkpoint, args: &[&str]) -> String {
 }
 
 #[test]
+fn restored_qwen4_options_take_precedence_over_an_unreadable_stock_card() {
+    let model = saved_qwen3("registry-option-before-card");
+    let err = refused_registry_start(&model, &[
+        "serve", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token",
+    ]);
+    assert!(err.contains("Direct-SCAL server options require a Qwen4 Direct model"), "{err}");
+}
+
+#[test]
 fn registry_direct_observatory_checks_the_restored_stock_profile() {
     let model = saved_qwen3("registry-observer");
     let active = std::fs::read_to_string(model.0.join("registry/active")).unwrap();
     let trial = active.replace("reg-q3", "trial-q3");
     for mode in ["serve", "--serve"] {
-        // A directory passes selection. The deliberately short H6 must still fail authentication.
+        // Preserve the restored stock owner when its card is unreadable. The routed startup
+        // authentication check uses a readable-card fixture in server::http_tests::registry_tests.
         let err = refused_registry_start(&model, &["--observatory", mode, "--direct-nic", model.path()]);
-        assert!(err.contains("invalid Direct H6 extent"), "{err}");
+        assert!(err.contains("the driver did not answer on") && !err.contains("skipped"), "{err}");
         model.write("registry/pending", trial.as_bytes());
         let err = refused_registry_start(&model, &[
             "--observatory", "--weight-patch", "absent.json", mode,
@@ -2249,17 +2259,14 @@ fn registry_direct_weight_patches_check_names_and_tensors_before_calibration() {
     let active = std::fs::read_to_string(model.0.join("registry/active")).unwrap();
     let trial = active.replace("reg-q3", "trial-q3");
     let cli = format!("cli={}", model.path());
-    // Stop ordinary lazy BF16 startup at bind, before the first request can load a model.
-    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let addr = reservation.local_addr().unwrap();
-    let port = addr.port().to_string();
     for (mode, flag) in [("serve", "--weight-patch"), ("--serve", "--allow-runtime-patch")] {
         let run = |value: &str| refused_registry_start(&model, &[
-            flag, value, mode, "--precision", "reg-q3=bf16", "--host", "127.0.0.1", "--port", &port,
+            flag, value, mode, "--precision", "reg-q3=bf16",
         ]);
         for patch in ["reg-q3=valid.json", "valid.json"] {
             let err = run(patch);
-            assert!(err.contains(&format!("bind {addr}:")), "{err}");
+            // The patches pass, so the start gets as far as the unreadable card and keeps the alias.
+            assert!(err.contains("the driver did not answer on") && !err.contains("skipped"), "{err}");
         }
         let err = run("typo=valid.json");
         assert!(err.contains("weight patches: unknown model 'typo'"), "{err}");

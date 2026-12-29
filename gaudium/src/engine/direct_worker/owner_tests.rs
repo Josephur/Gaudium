@@ -441,11 +441,12 @@ fn reporter_peer() {
     let file = Path::new(&dir)
         .join("live")
         .join(format!("worker.{}.json", std::process::id()));
+    live.flush_for_test();
     assert!(std::fs::read_to_string(&file)
         .unwrap()
         .contains("direct-test"));
     drop(live);
-    assert!(!file.exists());
+    LiveReporter::wait_for_removal_for_test(&file);
 }
 
 #[test]

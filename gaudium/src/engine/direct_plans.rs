@@ -38,7 +38,7 @@ impl<T: Clone> Plans<T> {
 /// and the kernels, of the probes and of `files`. The memory that is free on the card is no part of
 /// a plan: each load asks for it when it opens the card (`direct_hbm::check_free`).
 pub(crate) fn made_of(cfg: &EngineConfig, files: &[PathBuf]) -> String {
-    made_on(cfg, files, &format!("{:?} {:?}", crate::nic::options::get(), super::direct_hbm::limit()))
+    made_on(cfg, files, &format!("{:?} {:?}", crate::nic::options::get(), super::direct_hbm::limit_opt_for(cfg)))
 }
 
 // TODO(rusty-bends-overhaul): no field left out here changes a plan.

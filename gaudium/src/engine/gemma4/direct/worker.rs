@@ -53,16 +53,21 @@ pub(super) const METHODS: [&str; 4] = ["k0", "assistant", "dflash2", "assistant+
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     if let Some(store) = &cfg.prompt_store {
         crate::prompt_store::Store::check_dir(store)?;
     }
-    let Admitted { spec, report, total, kept, taps, images, audio, draft, more, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    let card = card_bytes(cfg)?;
+    let Admitted { spec, report, total, kept, taps, images, audio, draft, more, .. } = admit(cfg, card, nic.is_some())?;
     if let Some(note) = super::codes::quality_note(&spec) {
         eprintln!("[gaudium] Gemma 4 Direct: {note}");
     }
     let ask = taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = card;
+    }
     cfg.prefix_slots = kept.slots;
     cfg.park_told = Some(kept.parked());
     let vision = images.map(|(geo, _)| {
@@ -682,7 +687,7 @@ impl LaneServer for Server {
 pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<(Admitted, Owner, Resident)> {
     let profile = direct_owner::staged_profile();
     // (the parent settled the room for commands, and started this process on a profile that has it)
-    let mut adm = admit(&EngineConfig { more_commands: Some(direct_owner::own_more_commands(false)?), ..cfg.clone() }, card_bytes(), profile.is_some())?;
+    let mut adm = admit(&EngineConfig { more_commands: Some(direct_owner::own_more_commands(false)?), ..cfg.clone() }, card_bytes(cfg)?, profile.is_some())?;
     // (all together: the load, its pictures and its clips take the room of the same host)
     let lanes = adm.images.as_ref().filter(|_| cfg.lanes > 1);
     let pictures = lanes.map(|(geo, _)| LaneImages::stage(cfg, &geo.spec));
@@ -859,5 +864,16 @@ mod tests {
         assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW04"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
+    }
+
+    #[test]
+    fn standalone_load_refuses_multi_card_without_replica_seat() {
+        let mut cfg = EngineConfig::new("missing-model".into(), "kernels".into());
+        cfg.cards = Some("01:00.0,02:00.0".into());
+        let err = load(&cfg, Path::new("h6"), None).err().expect("multi-card load without seat must fail");
+        assert!(
+            err.contains("single-worker") && err.contains("2 cards"),
+            "expected multi-card single-worker refusal before admission: {err}"
+        );
     }
 }
