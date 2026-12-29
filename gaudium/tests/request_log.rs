@@ -69,67 +69,68 @@ const AT_LOAD: &[&str] = &["attach", "build", "close", "drop", "load", "new", "o
 /// ... and by the first word of a longer one.
 const AT_LOAD_WORDS: &[&str] = &["build_", "load_", "open_", "prepare_"];
 
-/// Other functions that run before the first request, or behind the last one: file and functions.
-const NO_REQUEST_WAITS: &[(&str, &[&str])] = &[
-    ("src/engine/direct_close.rs", &["closed"]),
-    ("src/engine/direct_experts/reports.rs", &["begin"]),
-    ("src/engine/direct_files.rs", &["with_slots"]),
-    ("src/engine/direct_hbm.rs", &["room_for"]),
-    ("src/engine/direct_host.rs", &["lanes_of", "share_now"]),
-    ("src/engine/direct_left.rs", &["collect_later", "look_after", "outlive", "wait_within"]),
-    ("src/engine/direct_load/packing.rs", &["buffers"]),
-    ("src/engine/direct_owner.rs", &["choose_for_lanes"]),
-    ("src/engine/direct_prefix.rs", &["with_parking"]),
-    ("src/engine/direct_state.rs", &["disk"]),
-    ("src/engine/direct_worker.rs", &["settings_for"]),
-    ("src/engine/first_scales.rs", &["ensure_by"]),
-    ("src/engine/gemma4/direct/runtime.rs", &["stage"]),
-    ("src/engine/gemma4/direct/worker.rs", &["start_with_grant"]),
-    ("src/engine/insight/direct.rs", &["report"]),
-    ("src/engine/insight/direct/observer/gather.rs", &["skip"]),
-    ("src/engine/insight/direct/stock.rs", &["nic_profile"]),
-    ("src/engine/mem_report.rs", &["matches_plan"]),
-    ("src/engine/mod.rs", &["run_direct_worker"]),
-    ("src/engine/multi_card/seat.rs", &["on_each"]),
-    ("src/engine/multi_card/worker/serve.rs", &["serve_card_worker_with"]),
-    ("src/engine/muse_glimmer/direct/batch.rs", &["bind_taps", "run_cli"]),
-    ("src/engine/muse_glimmer/direct/engine.rs", &["park_for"]),
-    ("src/engine/muse_glimmer/direct/joint.rs", &["all"]),
-    ("src/engine/muse_glimmer/direct/runtime.rs", &["fill_in_place", "profile_decode", "profile_prefill", "profile_programs", "upload_layer", "upload_lbf16_weights"]),
-    ("src/engine/nemochonk/cards/dag_sched.rs", &["automatic"]),
-    ("src/engine/nemochonk/cards/stage_loader/formats.rs", &["place_with_draft"]),
-    ("src/engine/nemochonk/cards/stage_loader/live/stage.rs", &["upload_stage_weights_with_v2"]),
-    ("src/engine/nemochonk/runtime/engine.rs", &["with_admitted_tiles"]),
-    ("src/engine/nemochonk/runtime/engine/commands.rs", &["plan_commands"]),
-    ("src/engine/qwen3/direct/batch.rs", &["fill"]),
-    ("src/engine/qwen3/direct/engine.rs", &["descriptor"]),
-    ("src/engine/qwen3/direct/reuse.rs", &["disk"]),
-    ("src/engine/qwen3/direct/runtime.rs", &["run"]),
-    ("src/engine/qwen3/direct/stream.rs", &["pack"]),
-    ("src/engine/qwen4/direct/batch_worker.rs", &["start_with_grant"]),
-    ("src/engine/qwen4/direct/decode.rs", &["configure_readback", "configure_token", "note_engine", "run"]),
-    ("src/engine/qwen4/direct/decode/speculative.rs", &["run"]),
-    ("src/engine/qwen4/direct/mod.rs", &["save_private"]),
-    ("src/engine/qwen4/direct/multi/live.rs", &["add_block", "add_front", "add_short_forms", "add_width", "keep_on_disk", "kernels", "note_widths", "of"]),
-    ("src/engine/qwen4/direct/multi/live/block.rs", &["add_readout", "plan"]),
-    ("src/engine/qwen4/direct/multi/live/lanes.rs", &["apart", "feed", "own_step", "serve", "shared_pair", "shared_step"]),
-    ("src/engine/qwen4/direct/multi/live/speculate.rs", &["joint"]),
-    ("src/engine/qwen4/direct/resident.rs", &["log_schedules"]),
-    ("src/engine/qwen4/direct/weights/packed.rs", &["each_weight", "upload_with"]),
-    ("src/engine/qwen4_ple_ram.rs", &["background_load_and_scrub"]),
-    ("src/engine/qwen_image/direct_flow/replay.rs", &["report"]),
-    ("src/engine/restore_or_read.rs", &["within"]),
-    ("src/engine/shared/nic_profile.rs", &["probe"]),
-    ("src/engine/step_opts.rs", &["apply_lookup_options"]),
-    ("src/server/admission.rs", &["check_bucket_targets", "host_cache_of", "lanes_of", "launch_checks_with"]),
-    ("src/server/direct/aliases.rs", &["check_memory", "check_restored_targets", "choose_probes", "log_prefill_commit", "routes_of"]),
-    ("src/server/first_load.rs", &["remember"]),
-    ("src/server/fusion.rs", &["idle_fusion_tick", "settle"]),
-    ("src/server/images.rs", &["preload"]),
-    ("src/server/lifecycle.rs", &["ensure_loaded_using", "finish_failed_load"]),
-    ("src/server/mod.rs", &["say_build"]),
-    ("src/server/registry.rs", &["restore_lines", "restore_with"]),
-    ("src/server/shutdown.rs", &["accept_connections", "close_all", "close_in_order", "log_cert_expiry", "start_tls"]),
+/// Other functions that run before the first request, or behind the last one: file, functions and how many
+/// lines each writes. Some of them go on to serve, so a line more needs a look.
+const NO_REQUEST_WAITS: &[(&str, &[(&str, usize)])] = &[
+    ("src/engine/direct_close.rs", &[("closed", 1)]),
+    ("src/engine/direct_experts/reports.rs", &[("begin", 1)]),
+    ("src/engine/direct_files.rs", &[("with_slots", 1)]),
+    ("src/engine/direct_hbm.rs", &[("room_for", 1)]),
+    ("src/engine/direct_host.rs", &[("lanes_of", 1), ("share_now", 1)]),
+    ("src/engine/direct_left.rs", &[("collect_later", 1), ("look_after", 1), ("outlive", 1), ("wait_within", 1)]),
+    ("src/engine/direct_load/packing.rs", &[("buffers", 1)]),
+    ("src/engine/direct_owner.rs", &[("choose_for_lanes", 1)]),
+    ("src/engine/direct_prefix.rs", &[("with_parking", 1)]),
+    ("src/engine/direct_state.rs", &[("disk", 1)]),
+    ("src/engine/direct_worker.rs", &[("settings_for", 1)]),
+    ("src/engine/first_scales.rs", &[("ensure_by", 2)]),
+    ("src/engine/gemma4/direct/runtime.rs", &[("stage", 1)]),
+    ("src/engine/gemma4/direct/worker.rs", &[("start_with_grant", 1)]),
+    ("src/engine/insight/direct.rs", &[("report", 1)]),
+    ("src/engine/insight/direct/observer/gather.rs", &[("skip", 1)]),
+    ("src/engine/insight/direct/stock.rs", &[("nic_profile", 1)]),
+    ("src/engine/mem_report.rs", &[("matches_plan", 1)]),
+    ("src/engine/mod.rs", &[("run_direct_worker", 1)]),
+    ("src/engine/multi_card/seat.rs", &[("on_each", 1)]),
+    ("src/engine/multi_card/worker/serve.rs", &[("serve_card_worker_with", 1)]),
+    ("src/engine/muse_glimmer/direct/batch.rs", &[("bind_taps", 1), ("run_cli", 1)]),
+    ("src/engine/muse_glimmer/direct/engine.rs", &[("park_for", 1)]),
+    ("src/engine/muse_glimmer/direct/joint.rs", &[("all", 1)]),
+    ("src/engine/muse_glimmer/direct/runtime.rs", &[("fill_in_place", 1), ("profile_decode", 1), ("profile_prefill", 2), ("profile_programs", 6), ("upload_layer", 1), ("upload_lbf16_weights", 1)]),
+    ("src/engine/nemochonk/cards/dag_sched.rs", &[("automatic", 1)]),
+    ("src/engine/nemochonk/cards/stage_loader/formats.rs", &[("place_with_draft", 1)]),
+    ("src/engine/nemochonk/cards/stage_loader/live/stage.rs", &[("upload_stage_weights_with_v2", 1)]),
+    ("src/engine/nemochonk/runtime/engine.rs", &[("with_admitted_tiles", 1)]),
+    ("src/engine/nemochonk/runtime/engine/commands.rs", &[("plan_commands", 1)]),
+    ("src/engine/qwen3/direct/batch.rs", &[("fill", 3)]),
+    ("src/engine/qwen3/direct/engine.rs", &[("descriptor", 1)]),
+    ("src/engine/qwen3/direct/reuse.rs", &[("disk", 1)]),
+    ("src/engine/qwen3/direct/runtime.rs", &[("run", 22)]),
+    ("src/engine/qwen3/direct/stream.rs", &[("pack", 3)]),
+    ("src/engine/qwen4/direct/batch_worker.rs", &[("start_with_grant", 1)]),
+    ("src/engine/qwen4/direct/decode.rs", &[("configure_readback", 2), ("configure_token", 1), ("note_engine", 1), ("run", 5)]),
+    ("src/engine/qwen4/direct/decode/speculative.rs", &[("run", 1)]),
+    ("src/engine/qwen4/direct/mod.rs", &[("save_private", 1)]),
+    ("src/engine/qwen4/direct/multi/live.rs", &[("add_block", 3), ("add_front", 2), ("add_short_forms", 1), ("add_width", 2), ("keep_on_disk", 1), ("kernels", 1), ("note_widths", 3), ("of", 1)]),
+    ("src/engine/qwen4/direct/multi/live/block.rs", &[("add_readout", 1), ("plan", 1)]),
+    ("src/engine/qwen4/direct/multi/live/lanes.rs", &[("apart", 1), ("feed", 3), ("own_step", 2), ("serve", 1), ("shared_pair", 1), ("shared_step", 1)]),
+    ("src/engine/qwen4/direct/multi/live/speculate.rs", &[("joint", 1)]),
+    ("src/engine/qwen4/direct/resident.rs", &[("log_schedules", 1)]),
+    ("src/engine/qwen4/direct/weights/packed.rs", &[("each_weight", 1), ("upload_with", 1)]),
+    ("src/engine/qwen4_ple_ram.rs", &[("background_load_and_scrub", 2)]),
+    ("src/engine/qwen_image/direct_flow/replay.rs", &[("report", 1)]),
+    ("src/engine/restore_or_read.rs", &[("within", 1)]),
+    ("src/engine/shared/nic_profile.rs", &[("probe", 1)]),
+    ("src/engine/step_opts.rs", &[("apply_lookup_options", 1)]),
+    ("src/server/admission.rs", &[("check_bucket_targets", 1), ("host_cache_of", 3), ("lanes_of", 1), ("launch_checks_with", 3)]),
+    ("src/server/direct/aliases.rs", &[("check_memory", 2), ("check_restored_targets", 2), ("choose_probes", 1), ("log_prefill_commit", 1), ("routes_of", 2)]),
+    ("src/server/first_load.rs", &[("remember", 1)]),
+    ("src/server/fusion.rs", &[("idle_fusion_tick", 1), ("settle", 1)]),
+    ("src/server/images.rs", &[("preload", 1)]),
+    ("src/server/lifecycle.rs", &[("ensure_loaded_using", 2), ("finish_failed_load", 1)]),
+    ("src/server/mod.rs", &[("say_build", 1)]),
+    ("src/server/registry.rs", &[("restore_lines", 4), ("restore_with", 1)]),
+    ("src/server/shutdown.rs", &[("accept_connections", 1), ("close_all", 1), ("close_in_order", 1), ("log_cert_expiry", 4), ("start_tls", 2)]),
 ];
 
 /// What a person must find in the log even if the process ends hard: file, function, writes, what they tell.
@@ -210,6 +211,8 @@ fn code_that_serves_requests_does_not_wait_for_the_log() {
     let mut files = Vec::new();
     ROOTS.iter().for_each(|r| sources(&root.join(r), &mut files));
     assert!(files.len() > 300, "{} files", files.len());
+    let listed: Vec<_> = NO_REQUEST_WAITS.iter().flat_map(|&(path, f)| f.iter().map(move |&(function, n)| (path, function, n)))
+        .chain(FAULTS.iter().map(|&(path, function, n, _)| (path, function, n))).collect();
     let (mut problems, mut used, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for file in &files {
         let path = file.strip_prefix(root.to_str().unwrap()).unwrap().trim_start_matches('/');
@@ -220,18 +223,18 @@ fn code_that_serves_requests_does_not_wait_for_the_log() {
             continue;
         }
         for (function, n) in writes(&fs::read_to_string(file).unwrap()) {
-            if at_load(&function) || NO_REQUEST_WAITS.iter().any(|(p, f)| *p == path && f.contains(&function.as_str())) {
+            if at_load(&function) {
                 continue;
             }
-            let fault = FAULTS.iter().find(|f| f.0 == path && f.1 == function);
-            used.extend(fault);
-            if fault.is_none_or(|f| f.2 != n) {
-                problems.push(format!("{path}: {function} writes {n} line(s) to the log directly, {} allowed", fault.map_or(0, |f| f.2)));
+            let known = listed.iter().find(|l| l.0 == path && l.1 == function);
+            used.extend(known);
+            if known.is_none_or(|l| l.2 != n) {
+                problems.push(format!("{path}: {function} writes {n} line(s) to the log directly, {} allowed", known.map_or(0, |l| l.2)));
             }
         }
     }
     problems.extend(WAVE.iter().chain(COMMANDS).filter(|p| !skipped.contains(p)).map(|p| format!("{p} is in the list and writes nothing")));
-    problems.extend(FAULTS.iter().filter(|f| !used.contains(f)).map(|f| format!("{}: {} is in the list and writes nothing", f.0, f.1)));
+    problems.extend(listed.iter().filter(|l| !used.contains(l)).map(|l| format!("{}: {} is in the list and writes nothing", l.0, l.1)));
     assert!(problems.is_empty(), "use log_behind! where a request waits, or say in this test why not:\n{}", problems.join("\n"));
 }
 
