@@ -5,6 +5,7 @@
 //! of `engine::direct_pages::row_pipe` (the single-lane form, see [`lane_context`]).
 //! Greedy + temperature/top-k/top-p sampling and continuous batching (interleaved per-lane
 //! prompt + decode rows) for high-throughput DSpine trajectory generation.
+use crate::engine::direct_abi::leak_slice;
 use crate::engine::direct_windows::Stager;
 use super::super::vision::card::CardVision;
 use super::{
@@ -352,13 +353,13 @@ pub(super) fn dyn_prog(
         3 => validate_batch_tpc_outputs::<3>,
         _ => panic!("unsupported batch TPC output count {n_out}"),
     };
-    let ops: &'static [g2cf_exec::tpc::Operand] = Box::leak(entries.iter().map(|(op, _)| *op).collect::<Vec<_>>().into_boxed_slice());
+    let ops: &'static [g2cf_exec::tpc::Operand] = leak_slice(entries.iter().map(|(op, _)| *op).collect::<Vec<_>>());
     let dims_vec: Vec<&'static [u32]> = entries
         .into_iter()
-        .map(|(_, d)| &*Box::leak(d.into_boxed_slice()))
+        .map(|(_, d)| leak_slice(d))
         .collect();
-    let dims: &'static [&'static [u32]] = Box::leak(dims_vec.into_boxed_slice());
-    let sc: &'static [u32] = Box::leak(scalars.into_boxed_slice());
+    let dims: &'static [&'static [u32]] = leak_slice(dims_vec);
+    let sc: &'static [u32] = leak_slice(scalars);
     let sig: &'static Sig = Box::leak(Box::new(Sig { ops, dims, space: sp, scalars: sc }));
     Program {
         file,

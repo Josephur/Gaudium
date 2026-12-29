@@ -5,7 +5,7 @@ use super::{direct_left::tell, fp8_graph::WeightPrecision, fp8_pack, EngineConfi
 use crate::model_spec::ModelFamily;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 
 /// The texts, each read as one conversation: prose, code in two languages, a question, and the short
 /// requests of the probe calibration in five languages. They stay as they are: the task scores in

@@ -15,7 +15,8 @@ pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
 /// options (`turn.rs`): only its parser tells a request for help from a value. It is told the
-/// options that parser read as well, so that the value of one never passes for another.
+/// options that parser read as well, so that the value of one never passes for another. The
+/// setup owns what it read (`'static`): newer editions otherwise hold `args` borrowed with it.
 pub(super) fn parse_front(args: &mut Vec<String>) -> Option<super::Turn<'static>> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it

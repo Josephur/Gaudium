@@ -3,35 +3,65 @@
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 
 sys.dont_write_bytecode = True
 import identity  # noqa: E402
+import native_sdk  # noqa: E402
 
-ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
+DRIVER = Path(__file__).resolve()
+ENGINE = DRIVER.parents[2] / "gaudium"
 # Dependency order. The last crate is the entry point. Use the original Rust
 # edition for shared sources and the file's dialect for OpenRattle sources.
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
-PROCESS_ASM = ENGINE / "both/src/process/spawn_x86_64.S"
-STREAM_ASM = ENGINE / "card/src/synapse/xfer/stream_x86_64.s"
+PROCESS_ASM = "both/src/process/spawn_x86_64.S"
+STREAM_ASM = "card/src/synapse/xfer/stream_x86_64.s"
+TEXT = ("gaudium_text", "text/src/lib.rs")
+PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
+VIDEO = ("gaudium_video", "video/src/lib.rs")
+ENGINE_LIB = "gaudium"
+CLI = "gaudium_cli"
+# Each leaf is listed under the crate that declares its symbols. The link,
+# source digest and manifest all derive their assembly from this table.
+ASSEMBLY = {
+    BOTH[0]: (PROCESS_ASM,),
+    "gaudium_card": (STREAM_ASM,),
+    "gaudium_stream": (STREAM_ASM,),
+    ENGINE_LIB: (
+        "src/prompt_store/crc_x86_64.S",
+        "src/engine/w4/pack/tile_x86_64.S",
+        "src/vision/cpu_x86_64.S",
+        "src/vision/resize_x86_64.S",
+        "src/vision/host_vit/microkernel_x86_64.S",
+    ),
+}
+TABLE_BYTES = 16 << 20
 MEDIA = [
     SNAPSHOT,
     FILES,
     BOTH,
     ("gaudium_base", "base/src/openrattle_media.rs"),
-    ("gaudium_pictures", "pictures/src/lib.rs"),
+    PICTURES,
 ]
 DECODER_CHECK = "gaudium_decoder_check"
 PROGRAMS = {
     "environment-check": [BOTH, ("gaudium_environment_check", "both/tests/environment_contract.rs")],
+    "gaudium": [
+        SNAPSHOT, FILES, TEXT, BOTH,
+        ("gaudium_base", "base/src/lib.rs"),
+        PICTURES, VIDEO,
+        ("gaudium_card", "card/src/lib.rs"),
+        (ENGINE_LIB, "src/lib.rs"),
+        (CLI, "src/main.rs"),
+    ],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "stream-check": [
         ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
@@ -40,35 +70,76 @@ PROGRAMS = {
     "checkpoint": [
         SNAPSHOT,
         FILES,
-        ("gaudium_text", "text/src/lib.rs"),
+        TEXT,
         ("gaudium_tokens", "src/cli/tokens.rs"),
         ("gaudium_checkpoint", "checkpoint/src/main.rt"),
     ],
     "host-check": [*MEDIA, ("gaudium_host_check", "pictures/tests/host_contract.rs")],
     "decoder-check": [
         *MEDIA,
-        ("gaudium_video", "video/src/lib.rs"),
+        VIDEO,
         (DECODER_CHECK, "video/tests/decoder_process.rs"),
     ],
 }
 
 
-def source_hash(crates):
-    digest = hashlib.sha256()
-    for name, entry in crates:
-        root = ENGINE / entry
-        files = [root] if name in {"gaudium_tokens", "gaudium_stream", "gaudium_stream_check"} else sorted(
-            p for p in root.parent.rglob("*") if p.suffix in {".rs", ".rt"} and p.is_file()
-        )
-        if name == "gaudium_pictures":
-            files.append(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
-        if name == BOTH[0]:
-            files.append(PROCESS_ASM)
-        if name == "gaudium_stream":
-            files.append(STREAM_ASM)
-        for path in files:
-            digest.update(f"{identity.sha256_file(path)}  {path.relative_to(ENGINE.parent)}\n".encode())
-    return digest.hexdigest()
+def module_files(directory):
+    # Path.rglob can silently skip unreadable directories and directory links.
+    # Reject links and special files, and propagate every traversal error.
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise identity.IdentityError(f"expected source directory: {directory}")
+    for path in directory.iterdir():
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            yield from module_files(path)
+        elif stat.S_ISREG(mode):
+            yield path
+        else:
+            raise identity.IdentityError(f"unsupported source input: {path}")
+
+
+def crate_files(name, entry):
+    root = ENGINE / entry
+    if name in {"gaudium_tokens", "gaudium_stream"} or root.parent.name == "tests":
+        yield root
+    else:
+        yield from module_files(root.parent)
+    yield from (ENGINE / path for path in ASSEMBLY.get(name, ()))
+    if name == "gaudium_pictures":
+        yield ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs"
+    if name == ENGINE_LIB:
+        yield ENGINE / "Cargo.toml"
+        yield ENGINE.parent / "third_party/gguf-iq-grids/grids.rs"
+        yield ENGINE.parent / "ui/observatory/replay.json"
+
+
+def snapshot(root, paths):
+    """Read each file once, including the individual hashes for the report."""
+    files = {}
+    directories = {root}
+    for path in paths:
+        rel = path.relative_to(root)
+        if rel in files:
+            continue
+        for parent in path.parents:
+            if parent in directories:
+                break
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                raise identity.IdentityError(f"expected input directory: {parent}")
+            directories.add(parent)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise identity.IdentityError(f"expected input file: {path}")
+        files[rel] = identity.sha256_file(path)
+    return files
+
+
+def source_snapshot(crates):
+    return snapshot(ENGINE.parent, (path for crate in crates for path in crate_files(*crate)))
+
+
+def driver_snapshot():
+    names = [DRIVER.name, "native_sdk.py", "identity.py", "openrattle.pin"]
+    return snapshot(DRIVER.parent, (DRIVER.parent / name for name in names))
 
 
 def check_process_abi(cc):
@@ -110,14 +181,25 @@ _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, 
 """)
 
 
-def compile_program(crates, tool, work, binary):
+def assembly_inputs(crates):
+    return [path for name, _ in crates for path in ASSEMBLY.get(name, ())]
+
+
+def compile_program(crates, tool, work, binary, sdk=None):
     compiler = tool["RATTLE_COMPILER"]
     cc = os.environ.get("CC", "cc")
-    assembly = []
     if BOTH in crates:
         check_process_abi(cc)
-        assembly.append(PROCESS_ASM)
     interfaces, objects, exports = [], [], []
+    host_objects = [Path("gaudium") / path for path in assembly_inputs(crates)]
+    if sdk is not None:
+        host_objects.insert(0, sdk / native_sdk.ADAPTER)
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            sys.exit("The native gaudium build needs Python 3.11 or later to read Cargo.toml")
+        with (ENGINE / "Cargo.toml").open("rb") as manifest:
+            version = tomllib.load(manifest)["package"]["version"]
 
     def include(path):
         interfaces.extend(["--interface", path.with_suffix(".rti"),
@@ -126,24 +208,30 @@ def compile_program(crates, tool, work, binary):
         exports.append(path.with_suffix(".rtg"))
 
     def run(*command):
-        subprocess.run(command, cwd=ENGINE, check=True)
+        subprocess.run(command, cwd=ENGINE.parent, check=True)
 
     for name in tool["RATTLE_STD_CRATES"].split():
         include(Path(tool["RATTLE_LIBRARY"]) / name / name)
     for name, entry in crates:
+        if sdk is not None and name == BOTH[0]:
+            for lib in native_sdk.CRATES:
+                include(sdk / lib)
         print(f"OpenRattle {name}", file=sys.stderr)
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
-        if name in {"gaudium_base", "gaudium_both", "gaudium_stream"}:
+        # Keep the explicit ./ prefix. The frontend checks it against the
+        # source folder as written, and embeds input paths in the object.
+        args.extend(["--source-folder", f"{name}/."])
+        entry = f"./gaudium/{entry}"
+        if name in {"gaudium_base", "gaudium_both", "gaudium_card", "gaudium_stream", ENGINE_LIB, CLI}:
             args.extend(["--feature", f"{name}/openrattle-native"])
-        if name == "gaudium_stream":
-            assembly.append(STREAM_ASM)
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
             # Only the contract can spawn intentionally misbehaving decoders.
             args.extend(["--feature", f"{name}/test-support"])
-        if name == "gaudium_pictures":
-            # Core14 metrics are shared data under the repository root.
-            args.extend(["--source-folder", f"{name}/{ENGINE.parent}"])
-            entry = ENGINE / entry
+        if sdk is not None:
+            args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}",
+                         "--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
+        if name == CLI and os.environ.get("GAUDIUM_BUILD_COMMIT"):
+            args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
         base = work / name
         run(compiler, "interface", *args, "--codegen-output", base.with_suffix(".rtc"),
             "--output", base.with_suffix(".rti"), entry)
@@ -158,10 +246,10 @@ def compile_program(crates, tool, work, binary):
     name = crates[-1][0]
     imports, image = work / "imports.o", work / "host"
     run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
-    run(cc, "-fPIE", "-pie", imports, *assembly, "-lm", "-ldl", "-pthread", "-o", image)
+    run(cc, "-fPIE", "-pie", imports, *host_objects, "-lm", "-ldl", "-pthread", "-o", image)
     # The default 256 MiB table counts against the decoder's data limit
     # before it can allocate its first frame. Keep the sandbox unchanged.
-    limits = ["--table-space", str(16 << 20)] if name == DECODER_CHECK else []
+    limits = ["--table-space", str(TABLE_BYTES)] if name in {DECODER_CHECK, CLI} else []
     run(compiler, "link", "--unproved", *limits, "--crate-name", name, "--image", image,
         "--output", binary, *objects)
 
@@ -169,26 +257,46 @@ def compile_program(crates, tool, work, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", choices=PROGRAMS)
+    parser.add_argument("--sdk", type=Path, help="directory produced by the G2CFirm OpenRattle SDK build")
     args = parser.parse_args()
+    if (args.program == "gaudium") != (args.sdk is not None):
+        parser.error("--sdk is required only for gaudium")
     report, tool = identity.inspect_toolchain(mode="build")
+    print("Native OpenRattle binaries require a Linux x86-64-v3 host", file=sys.stderr)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
-    sources = source_hash(crates)
+    sources = source_snapshot(crates)
+    driver = driver_snapshot()
     with tempfile.TemporaryDirectory(dir=target) as tmp:
         work = Path(tmp)
-        binary = work / f"gaudium-{args.program}"
-        compile_program(crates, tool, work, binary)
-        if sources != source_hash(crates):
+        sdk = native_sdk.stage(args.sdk, tool, work) if args.sdk is not None else None
+        binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
+        compile_program(crates, tool, work, binary, sdk)
+        current, _ = identity.inspect_toolchain(mode="build")
+        if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")):
+            raise identity.IdentityError("OpenRattle inputs changed during compilation")
+        if sources != source_snapshot(crates) or driver != driver_snapshot():
             raise SystemExit("source changed during compilation, retry the build")
         info = {
             "program": args.program,
+            "processor": "x86-64-v3",
             "link": "openrattle-native-unproved",
-            "source_sha256": sources,
+            "source_sha256": identity.sha256_records(sources.items()),
             "binary_sha256": identity.sha256_file(binary),
-            "driver_sha256": identity.sha256_file(Path(__file__)),
+            "driver_sha256": driver[Path(DRIVER.name)],
+            "recipe_sha256": identity.sha256_records(driver.items()),
             "toolchain": {key: report[key] for key in ("source", "compiler", "stdlib")},
         }
+        if sdk:
+            info["sdk"] = {"source_sha256": native_sdk.SOURCE,
+                           "artifacts_sha256": native_sdk.ARTIFACTS}
+            info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
+        assembly = assembly_inputs(crates)
+        if assembly:
+            info["assembly"] = {path: sources[Path("gaudium") / path] for path in assembly}
+        if crates[-1][0] in {CLI, DECODER_CHECK}:
+            info["table_bytes"] = TABLE_BYTES
         manifest = binary.with_suffix(".json")
         manifest.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n")
         # Concurrent builders may share a target. Serialize the two renames

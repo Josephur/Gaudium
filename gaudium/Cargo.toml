@@ -16,7 +16,7 @@ edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
-# Only OpenRattle enables the native prompt store assembly and planner proof contracts.
+# Only OpenRattle selects the native host adapters and the planner proof contracts.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native", "proved-bounds"))'] }
 

@@ -85,7 +85,7 @@ pub fn started() -> Option<&'static Started> {
 /// Restores [`OVERRIDE_ENV`] and [`BIN_PATH_ENV`] to their pre-[`prepare`] values for a child
 /// process spawned without `--mme-firmware`. When both `--nic-firmware` and `--mme-firmware` are
 /// active, call this before `crate::nic::start::restore_for_child` (reverse order of `prepare`).
-pub fn restore_for_child(cmd: &mut std::process::Command) {
+pub fn restore_for_child(cmd: &mut gaudium_base::process::Command) {
     let Some(s) = started() else {
         return;
     };

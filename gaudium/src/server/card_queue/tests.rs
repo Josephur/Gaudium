@@ -433,6 +433,36 @@ fn a_cancelled_wait_leaves_the_queue() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// The waiter gets the blocked signals of the thread that starts it, and has to leave all the same.
+#[test]
+#[allow(unsafe_code)]
+fn a_cancelled_wait_leaves_the_queue_where_its_thread_blocks_the_stop() {
+    unsafe extern "C" {
+        fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
+    }
+    let (mut stop, mut before) = ([0u64; 16], [0u64; 16]);
+    stop[0] = 1 << 14;
+    // SAFETY: two signal sets of the C library's size, and the mask of this thread alone. The member's thread is
+    // started with it.
+    let (d, q) = unsafe {
+        assert_eq!(pthread_sigmask(0, &stop, &mut before), 0);
+        let made = queue("blocked");
+        assert_eq!(pthread_sigmask(2, &before, std::ptr::null_mut()), 0);
+        made
+    };
+    let w = q.want();
+    until("a ticket", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 1
+    });
+    drop(w);
+    until("the ticket is gone", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 0
+    });
+    q.shutdown();
+    assert!(q.lock().leaving.is_none(), "the waiter is still there");
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_grant_that_comes_after_the_cancel_is_given_back_unopened() {
     let (d, q) = queue("late");

@@ -14,8 +14,16 @@ pub mod c_error;
 /// Subprocesses below the engine and decoder. Cargo keeps its OS backend.
 #[cfg(not(feature = "openrattle-native"))]
 pub mod process {
+    #[cfg(target_os = "linux")]
+    pub use crate::queue_waiter::QueueWaiter;
     pub use std::process::{Child, Command, ExitStatus, Output, Stdio};
 }
+
+#[cfg(all(target_os = "linux", not(feature = "openrattle-native")))]
+mod queue_waiter;
+
+#[cfg(target_os = "linux")]
+pub mod presence;
 
 #[cfg(feature = "openrattle-native")]
 pub mod process;
