@@ -289,6 +289,33 @@ fn only_the_button_of_a_page_says_what_a_person_wants() {
     assert!(!by_person(&from("same-origin"), &v(r#"{"action":"load","model":"a"}"#)));
 }
 
+#[test]
+fn single_slot_context_alignment_saturates_before_it_overflows() {
+    use crate::server::KV_CHUNK;
+    let harness = build_embed_harness(&[("first", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+    let mut cfg = harness.h.state.cfg.clone();
+    let largest = u64::MAX / KV_CHUNK * KV_CHUNK;
+    let cap = 32768;
+    for embeds in [false, true] {
+        let model = Dir(make_temp_model("ctx-overflow", embeds, None));
+        let path = model.0.join("config.json");
+        let capped = fs::read_to_string(&path).unwrap();
+        let uncapped = capped.replace(",\n            \"max_position_embeddings\": 32768", "");
+        assert_ne!(capped, uncapped);
+        for (config, expected) in [(capped, cap), (uncapped, largest)] {
+            fs::write(&path, config).unwrap();
+            for requested in [largest, largest + 1, u64::MAX] {
+                cfg.max_ctx = requested;
+                assert_eq!(served_max_ctx(&cfg, "m", &model.0), expected, "embeds={embeds} requested={requested}");
+            }
+        }
+        if !embeds {
+            cfg.max_ctx = 0;
+            assert_eq!(served_max_ctx(&cfg, "m", &model.0), KV_CHUNK);
+        }
+    }
+}
+
 /// Registration and the Direct routes read the one split of the context (`ctx_budget`).
 #[test]
 fn real_admission_and_direct_route_callers_use_the_shared_split() {
