@@ -50,7 +50,7 @@ pub(in crate::engine) enum CompactReply {
 }
 
 pub(in crate::engine) struct Link {
-    pub(in crate::engine) read: BufReader<UnixStream>,
+    pub(in crate::engine) read: BufReader<crate::engine::direct_left::PeerSocket>,
     pub(in crate::engine) write: BufWriter<UnixStream>,
     /// Token ids of the served model, and values of a full row.
     pub(in crate::engine) vocab: usize,
@@ -76,11 +76,23 @@ impl Link {
     pub(in crate::engine) fn new(socket: UnixStream) -> io::Result<Self> {
         socket.peer_addr()?;
         Ok(Self {
-            read: BufReader::new(socket.try_clone()?),
+            read: BufReader::new(crate::engine::direct_left::PeerSocket::new(socket.try_clone()?)),
             write: BufWriter::new(socket),
             vocab: VOCAB,
             wait: Wait::default(),
         })
+    }
+    /// Associates this parent-side link with its worker child so blocking reads fail immediately if
+    /// the worker stops behind a fault signal or exits without closing the socket.
+    pub(in crate::engine) fn watch_peer(&mut self, child: &crate::engine::direct_left::Launched) {
+        self.read.get_mut().watch(child.peer());
+    }
+    /// Fails immediately if the watched worker has already faulted or exited.
+    pub(in crate::engine) fn check_peer(&self) -> io::Result<()> {
+        match self.read.get_ref().peer() {
+            Some(peer) => peer.check(),
+            None => Ok(()),
+        }
     }
     /// Whether this side looks for the peer's next message before it sleeps for it ([`Wait`]).
     pub(in crate::engine) fn stay_awake(&mut self, on: bool) {

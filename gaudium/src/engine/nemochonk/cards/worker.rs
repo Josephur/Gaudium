@@ -8,6 +8,7 @@ pub use crate::engine::multi_card::worker::{
     read_open_spec, read_reply, Scores, serve_card_worker, StepOutput, TileBreak, WorkerCmd, WorkerHandle,
     WorkerOpenSpec, WorkerReply, write_cmd, write_open_spec, write_reply,
 };
+pub(crate) use crate::engine::multi_card::worker::pump_card_peer;
 use std::path::Path;
 use gaudium_base::process::Command;
 

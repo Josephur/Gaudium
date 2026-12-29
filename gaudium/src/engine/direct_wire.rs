@@ -17,7 +17,7 @@ pub(super) fn bad(why: impl Into<String>) -> io::Error {
 type Drafter = (super::qwen3::spec::SpecConfig, Option<bool>, Option<PathBuf>);
 
 pub(super) struct Link {
-    pub(super) read: BufReader<UnixStream>,
+    pub(super) read: BufReader<super::direct_left::PeerSocket>,
     pub(super) write: BufWriter<UnixStream>,
     pub(super) wait: Wait,
 }
@@ -25,10 +25,22 @@ pub(super) struct Link {
 impl Link {
     pub(super) fn new(socket: UnixStream) -> io::Result<Self> {
         Ok(Self {
-            read: BufReader::new(socket.try_clone()?),
+            read: BufReader::new(super::direct_left::PeerSocket::new(socket.try_clone()?)),
             write: BufWriter::new(socket),
             wait: Wait::default(),
         })
+    }
+    /// Associates this parent-side link with its worker child so blocking reads fail immediately if
+    /// the worker stops behind a fault signal or exits without closing the socket.
+    pub(super) fn watch_peer(&mut self, child: &super::direct_left::Launched) {
+        self.read.get_mut().watch(child.peer());
+    }
+    /// Fails immediately if the watched worker has already faulted or exited.
+    pub(super) fn check_peer(&self) -> io::Result<()> {
+        match self.read.get_ref().peer() {
+            Some(peer) => peer.check(),
+            None => Ok(()),
+        }
     }
     /// Whether this side looks for the peer's next message before it sleeps for it ([`Wait`]).
     pub(super) fn stay_awake(&mut self, on: bool) {
@@ -37,11 +49,11 @@ impl Link {
     /// Whether the peer has sent something that is not read yet, or has gone.
     // TODO(rusty-bends-overhaul): no byte is lost, and the socket blocks again afterwards.
     pub(super) fn waiting(&mut self) -> bool {
-        if !self.read.buffer().is_empty() || self.read.get_ref().set_nonblocking(true).is_err() {
+        if !self.read.buffer().is_empty() || self.read.get_mut().set_nonblocking(true).is_err() {
             return true;
         }
         let quiet = matches!(self.read.fill_buf(), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
-        self.read.get_ref().set_nonblocking(false).is_err() || !quiet
+        self.read.get_mut().set_nonblocking(false).is_err() || !quiet
     }
     pub(super) fn tag(&mut self, code: u8) -> io::Result<()> {
         self.write.write_all(&[code])

@@ -101,9 +101,17 @@ impl LaneServer for MadeUp {
     fn clear_all(&mut self) {
         self.out.clear();
     }
+    fn idle(&mut self, _: &mut dyn FnMut() -> bool) -> Result<(), String> {
+        if self.case.how == "http-stuck-idle" {
+            gaudium_base::trial_panic(0);
+        }
+        Ok(())
+    }
     fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, cancels: &[usize], _: HostRows<'_>) -> Stepped {
         thread::sleep(Duration::from_millis(20));
-        if self.case.how == "owner" && self.out.len() == 3 {
+        if (self.case.how == "owner" && self.out.len() == 3)
+            || (self.case.how == "http-stuck-active" && self.out.len() == 2)
+        {
             gaudium_base::trial_panic(0);
         }
         if !cancels.is_empty() {
@@ -120,7 +128,7 @@ impl BatchLaneServer for MadeUp {
         let case = Case::of_process();
         gaudium_base::before_a_card()?;
         let card = std::fs::File::open(case.dir.join("accel/accel0")).unwrap();
-        if case.how == "owner" {
+        if matches!(case.how.as_str(), "owner" | "http-stuck-active" | "http-stuck-idle") {
             panic_guard::set_limit(Duration::from_secs(1));
         }
         if case.how.starts_with("worker") {
@@ -156,6 +164,9 @@ impl CardStageBackend for MadeUp {
         Err("no stream".into())
     }
     fn exec_step(&mut self, _: &[i32], _: &[LaneStepSlice], _: bool) -> Result<Vec<i32>, String> {
+        if self.case.how == "cluster-stuck" {
+            gaudium_base::trial_panic(0);
+        }
         Err("no step".into())
     }
     fn exec_tile(&mut self, _: &[i32], _: TileArgs) -> Result<Option<i32>, String> {
@@ -177,6 +188,9 @@ impl CardStageBackend for MadeUp {
 fn card_worker() -> Result<(), String> {
     gaudium_base::before_a_card()?;
     let case = Case::of_process();
+    if case.how == "cluster-stuck" {
+        panic_guard::set_limit(Duration::from_secs(1));
+    }
     let mut sock = UnixStream::connect(case.dir.join("sock")).unwrap();
     let open = read_open_spec(&mut sock).unwrap();
     let card = std::fs::File::open(case.dir.join("accel/accel0")).unwrap();
@@ -271,6 +285,21 @@ fn server() -> i32 {
         eprintln!("LOAD {} s: {e}; {:?}", start.elapsed().as_secs(), teardown.lock().unwrap());
         return 0;
     }
+    if how == "cluster-stuck" {
+        let mut c = cluster(&case);
+        let worker_pid = match &c.members[0].handle {
+            WorkerHandle::Process(w) => w.id(),
+            WorkerHandle::Thread(_) => unreachable!(),
+        };
+        eprintln!("CLUSTER_WORKER {worker_pid}");
+        let slices = [LaneStepSlice { lane: 0, row_offset: 0, row_count: 1, start_pos: 0 }];
+        let first = c.run_step(1, &[1], &slices, false);
+        eprintln!("STEP1 {first:?}");
+        let healthy = c.is_healthy();
+        let second = c.run_step(2, &[1], &slices, false);
+        eprintln!("STEP2 healthy={healthy} {second:?}");
+        return 0;
+    }
     // (its owner never closes it: a server that is parked in a lock does not get there either)
     let _cluster = (how == "cluster").then(|| std::mem::ManuallyDrop::new(cluster(&case)));
     if how != "cluster" {
@@ -324,7 +353,7 @@ fn server() -> i32 {
             gaudium_base::trial_panic(0);
         }
         // the worker panics with the card open; the server is asked to stop later, by the test
-        "worker" | "worker-child" => eprintln!("OPEN"),
+        "worker" | "worker-child" | "http-stuck-active" | "http-stuck-idle" => eprintln!("OPEN"),
         _ => panic!("{how}"),
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -387,6 +416,24 @@ impl Run {
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut all = String::new();
+        c.read_to_string(&mut all).unwrap();
+        all
+    }
+
+    /// What `POST path` with JSON `body` answers.
+    fn post_json(&mut self, path: &str, body: &str) -> String {
+        self.until(|r| r.err().contains("PORT "));
+        let err = self.err();
+        let port: u16 = err.split_once("PORT ").unwrap().1.lines().next().unwrap().parse().unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        write!(
+            c,
+            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
         let mut all = String::new();
         c.read_to_string(&mut all).unwrap();
         all
@@ -533,6 +580,86 @@ fn a_worker_that_cannot_close_its_card_says_so() {
     // (no card is there: the test ends its own process)
     let _ = Command::new("kill").args(["-KILL", &pid]).status();
     assert!(code == Some(0) && !drained && there && err.contains(&format!("worker {pid} (state ")), "{code:?} {there}: {err}");
+}
+
+/// `#1131` Part 2: an HTTP request waiting on a Direct worker whose owner thread hangs behind a
+/// fault signal (either mid-generation or while idle before the request arrives) ends promptly
+/// with a clear error, leaves the stuck worker alive holding its card, and later requests to that
+/// model also fail immediately with a clear error.
+#[test]
+fn requests_to_a_worker_stuck_behind_a_fault_signal_end_with_clear_error() {
+    let req_body = r#"{"model":"tags","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"stream":false}"#;
+    for how in ["http-stuck-active", "http-stuck-idle"] {
+        let mut run = Run::new(how, 5, 0, None);
+        if how == "http-stuck-idle" {
+            run.until(|r| r.err().contains("in docs/server.md"));
+        }
+        let first = run.post_json("/v1/chat/completions", req_body);
+        assert!(
+            (first.contains(" 500 ") || first.contains(" 503 "))
+                && (first.contains("stopped behind a fault signal")
+                    || first.contains("card is closed after a fault")),
+            "{how}: first reply={first}\nstderr={}",
+            run.err()
+        );
+        run.until(|r| r.err().contains("in docs/server.md"));
+        let err = run.err();
+        let pid = err
+            .split_once("gaudium: process ")
+            .unwrap()
+            .1
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string();
+        // Worker stays alive (never killed while holding its card).
+        assert!(Path::new("/proc").join(&pid).exists(), "{how}: stuck worker {pid} vanished");
+        // Later requests to the same model also end immediately with a clear error.
+        let second = run.post_json("/v1/chat/completions", req_body);
+        assert!(
+            (second.contains(" 500 ") || second.contains(" 503 "))
+                && second.contains("card is closed after a fault"),
+            "{how}: second reply={second}\nstderr={}",
+            run.err()
+        );
+        let health = run.get("/health");
+        assert!(health.contains(" 503 "), "{how}: health={health}");
+        assert!(crate::signals::stop_child(&mut run.child));
+        let (code, err, drained, _) = run.end();
+        let there = Path::new("/proc").join(&pid).exists();
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        assert!(
+            code == Some(0) && !drained && there,
+            "{how}: code={code:?} drained={drained} there={there}\n{err}"
+        );
+    }
+}
+
+/// `#1131` Part 2: a multi-card `CardCluster` step waiting on a card worker whose owner thread
+/// hangs behind a fault signal ends promptly with a clear error and poisons the cluster for later
+/// steps without killing the stuck worker.
+#[test]
+fn cluster_step_waiting_on_a_stuck_card_worker_ends_with_clear_error() {
+    let (code, err, drained, took) = Run::new("cluster-stuck", 5, 0, None).end();
+    let pid = err
+        .split_once("CLUSTER_WORKER ")
+        .and_then(|(_, rest)| rest.lines().next())
+        .unwrap_or("")
+        .to_string();
+    let there = !pid.is_empty() && Path::new("/proc").join(&pid).exists();
+    if there {
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+    }
+    assert!(
+        code == Some(0)
+            && !drained
+            && there
+            && took < Duration::from_secs(15)
+            && err.contains("STEP1 Err(")
+            && err.contains("stopped behind a fault signal")
+            && err.contains("STEP2 healthy=false Err("),
+        "code={code:?} drained={drained} there={there} took={took:?}\n{err}"
+    );
 }
 
 /// Only a start that is counted on disk may follow a panic by itself, and not a third one within the window.

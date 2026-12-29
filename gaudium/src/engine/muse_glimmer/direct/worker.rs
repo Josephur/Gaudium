@@ -197,6 +197,14 @@ impl Link {
     /// side that stays awake). Only the wait is timed: a frame's body is always read without one.
     fn wait_code(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
         if !self.wait.socket(&self.read) {
+            if self.read.buffer().is_empty() {
+                if let Some(peer) = self.read.get_ref().peer() {
+                    if !peer.wait_readable(std::os::fd::AsRawFd::as_raw_fd(self.read.get_ref()), Some(timeout))? {
+                        return Ok(None);
+                    }
+                    return self.code().map(Some);
+                }
+            }
             self.read.get_ref().set_read_timeout(Some(timeout))?;
             let filled = self.read.fill_buf().map(|b| b.len());
             self.read.get_ref().set_read_timeout(None)?;
@@ -225,9 +233,9 @@ impl Link {
         if self.read.buffer().is_empty() {
             // The flag is on the socket both halves share; this thread is
             // the only user of either and restores it before any write.
-            self.read.get_ref().set_nonblocking(true)?;
+            self.read.get_mut().set_nonblocking(true)?;
             let filled = self.read.fill_buf().map(|b| b.len());
-            self.read.get_ref().set_nonblocking(false)?;
+            self.read.get_mut().set_nonblocking(false)?;
             match filled {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(_) => {}
@@ -525,7 +533,7 @@ pub(crate) fn start_with_grant(
     // Only the worker that actually owns the card publishes live progress.
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
-    let link = Link::new(parent).map_err(|e| e.to_string())?;
+    let mut link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = seat::program(cfg)?;
     // A worker that is given the staged NIC profile opens through it, taps
     // or none, and verifies it against its own environment before the card
@@ -549,7 +557,8 @@ pub(crate) fn start_with_grant(
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Muse Glimmer Direct worker: {e}"))?;
-    let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&**link.read.get_ref()));
+    link.watch_peer(&child);
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let vision_spec = super::engine::image_spec(cfg, &spec);
@@ -1104,6 +1113,15 @@ impl GenEngine for Proxy {
     ) -> Reply<GenReport> {
         if self.broken {
             return Err("closed Muse Glimmer Direct worker".into());
+        }
+        if let Err(e) = self.link.check_peer() {
+            self.broken = true;
+            let msg = format!("Muse Glimmer Direct worker link: {e}");
+            self.repeats.ended(&msg);
+            if let Some(tap) = &p.insight {
+                tap.no_readout("the Direct worker did not finish the request");
+            }
+            return Err(msg);
         }
         self.generate_one_lane(prompt, p, cancel, on_token)
     }

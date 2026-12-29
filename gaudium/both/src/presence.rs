@@ -71,6 +71,18 @@ impl Presence {
         matches!(self.look(), Look::Ended { well: false })
     }
 
+    /// The child's kernel `pidfd` when available: becomes readable (`POLLIN`) once the child exits,
+    /// without reaping it.
+    pub fn raw_fd(&self) -> Option<i32> {
+        match &self.0 {
+            By::Handle(handle) => Some(handle.as_raw_fd()),
+            #[cfg(not(feature = "openrattle-native"))]
+            By::Number(_) => None,
+            #[cfg(feature = "openrattle-native")]
+            By::Gone => None,
+        }
+    }
+
     fn look(&self) -> Look {
         // WNOHANG | WEXITED | WNOWAIT | __WALL
         const LOOK: i32 = 1 | 4 | 0x0100_0000 | 0x4000_0000;
