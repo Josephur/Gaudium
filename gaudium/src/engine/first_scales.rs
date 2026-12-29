@@ -66,7 +66,7 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&probe, "")).and_then(|()| std::fs::remove_file(&probe)).map_err(|e| {
         format!("FP8 weights need a table of activation scales and {} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act", dir.display())
     })?;
-    eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
+    tell(format_args!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once"));
     let start = std::time::Instant::now();
     let mut run = Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?);
     run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(&table);
