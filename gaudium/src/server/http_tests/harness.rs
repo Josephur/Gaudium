@@ -1477,6 +1477,22 @@ pub(super) mod inner {
     }
 
 
+    /// The stop has marked this reply and released the lock it holds through generation cancellation.
+    pub(in crate::server::http_tests) fn stop_finished(entry: &crate::server::prompt_prep::CancelEntry) -> bool {
+        entry.ended_by_stop() && entry.engine.try_lock().is_ok()
+    }
+
+    #[test]
+    fn stop_finished_waits_for_the_generation_cancel() {
+        let entry = crate::server::prompt_prep::CancelEntry::rounds();
+        assert!(!stop_finished(&entry));
+        let cancelling = entry.engine.lock().unwrap();
+        entry.by_stop.store(true, Ordering::SeqCst);
+        assert!(!stop_finished(&entry));
+        drop(cancelling);
+        assert!(stop_finished(&entry));
+    }
+
     /// The replies of a server that was asked to stop `ago`, while `during` runs.
     pub fn stops_replies<T>(h: &Harness, ago: u64, during: impl FnOnce() -> T) -> T {
         let ends = AtomicBool::new(false);

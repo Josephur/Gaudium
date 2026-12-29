@@ -75,13 +75,12 @@ impl DirectStageBackend {
         let target = if self.arena.lanes > PACKED_MAX_LANES {
             DEFAULT_PACKED_MAX_COMMAND_PAGES / 2
         } else { usize::MAX };
-        if let Err((uninserted, msg)) = decode::retain_program(
+        let gone = Released::default();
+        let kept = decode::retain_program(
             cache, &live.sram_guard, key, compiled, beside, target, pages,
-            |old| old.release(&mut live.session),
-        ) {
-            uninserted.release(&mut live.session);
-            return Err(format!("mtp_cache insert failed: {msg}"));
-        }
+            |old| gone.note(old.release(&mut live.session)),
+        );
+        inserted("mtp_cache", kept, &gone, |p| p.release(&mut live.session))?;
         if self.profile_enabled {
             let (kind, rows, lanes) = match key.kind {
                 MtpProgramKind::Prime { rows } => ("prime", rows, 1),
@@ -1223,7 +1222,7 @@ impl DirectStageBackend {
                     )?;
                     let bank_ref = &self.bank;
                     let mut dags = Vec::with_capacity(sched.program_count());
-                    for pi in 0..sched.program_count() {
+                    let built = (0..sched.program_count()).try_for_each(|pi| {
                         let dag = live
                             .session
                             .prepare_tiled_mixed_pipeline(|b| {
@@ -1232,20 +1231,13 @@ impl DirectStageBackend {
                                     .emit_program(pi, &launcher, &moe_cfg, &moe_w, cur_x, s_r1, s_r2)
                                     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
                             })
-                            .map_err(|e| {
-                                for prev in dags.drain(..) {
-                                    let _ = live.session.release(prev);
-                                }
-                                format!("uncached WideMtp layer {li} T={rows} p={pi}: {e}")
-                            })?;
-                        if let Err(e) = live.session.verify_program(&dag) {
-                            let _ = live.session.release(dag);
-                            for prev in dags.drain(..) {
-                                let _ = live.session.release(prev);
-                            }
-                            return Err(format!("verify uncached WideMtp layer {li} T={rows} p={pi}: {e}"));
-                        }
+                            .map_err(|e| format!("uncached WideMtp layer {li} T={rows} p={pi}: {e}"))?;
                         dags.push(dag);
+                        live.session.verify_program(&dags[dags.len() - 1])
+                            .map_err(|e| format!("verify uncached WideMtp layer {li} T={rows} p={pi}: {e}"))
+                    });
+                    if let Err(e) = built {
+                        return Err(undone(e, release(&mut live.session, dags)));
                     }
                     let t_p1 = Instant::now();
                     let refs: Vec<&PreparedDag> = dags.iter().collect();
@@ -1254,21 +1246,13 @@ impl DirectStageBackend {
                         .run_sequence_streamed(&refs)
                         .map_err(|e| format!("run uncached WideMtp layer {li} T={rows}: {e}"));
                     let t_p2 = Instant::now();
-                    let mut rel_res = Ok(());
-                    for dag in dags {
-                        if let Err(e) = live.session.release(dag) {
-                            if rel_res.is_ok() {
-                                rel_res = Err(format!("release uncached WideMtp: {e}"));
-                            }
-                        }
-                    }
+                    let rel_res = release(&mut live.session, dags).map_err(|e| format!("release uncached WideMtp: {e}"));
                     let t_p3 = Instant::now();
                     self.step_profile.prepare_us += (t_p1 - t_p0).as_secs_f64() * 1e6;
                     self.step_profile.run_us += (t_p2 - t_p1).as_secs_f64() * 1e6;
                     self.step_profile.release_us += (t_p3 - t_p2).as_secs_f64() * 1e6;
                     self.step_profile.dag_count += sched.program_count() as u32;
-                    run_res?;
-                    rel_res?;
+                    both(run_res, rel_res).map_err(|e| e.to_string())?;
                 } else {
                     let moe_sc = MtpMoeScratchLayout::plan(&moe_cfg, rows)?;
                     let mut m_sc = ScratchBump::new(layer_work);

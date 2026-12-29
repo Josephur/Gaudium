@@ -106,7 +106,7 @@ fn pipeline(
     maps: [AnonMap; 2],
     mut write: impl FnMut(usize, u64, u64, PrefixBytes) -> Result<(), String>,
 ) -> Result<Transfer, String> {
-    let attempt = std::thread::scope(|scope| -> Result<Option<Transfer>, String> {
+    let attempt = crate::threads::scope_result(|scope| -> Result<Option<Transfer>, String> {
         let (free, empty) = mpsc::channel();
         let recycle = Recycle(free);
         for map in maps {
@@ -114,12 +114,10 @@ fn pipeline(
         }
         let (filled, ready) = mpsc::sync_channel(1);
         let input = &mut *reader;
-        let producer = std::thread::Builder::new()
-            .name("prefix-copy".into())
-            .stack_size(256 << 10)
-            .spawn_scoped(scope, move || {
+        let builder = std::thread::Builder::new().name("prefix-copy".into()).stack_size(256 << 10);
+        let producer = crate::threads::spawn_scoped_on(builder, scope, move || {
                 for (rank, offset, size, len) in frames(sizes) {
-                    let Ok(Some(mut map)) = empty.recv() else {
+                    let Ok(Some(mut map)) = crate::threads::recv(&empty) else {
                         return;
                     };
                     if cancel.load(Ordering::Relaxed) {
@@ -138,7 +136,7 @@ fn pipeline(
             return Ok(None);
         }
         let mut sent = 0u64;
-        for (rank, offset, size, len, map) in ready {
+        while let Ok((rank, offset, size, len, map)) = crate::threads::recv(&ready) {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(Some(Transfer::Cancelled));
             }

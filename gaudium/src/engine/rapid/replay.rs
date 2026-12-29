@@ -203,7 +203,7 @@ impl Cluster {
             compute: vec![0.; size],
         };
         let cards = &self.cards;
-        std::thread::scope(|scope| {
+        crate::threads::scope_result(|scope| {
             let (done, replies) = mpsc::channel();
             let mut inputs = Vec::with_capacity(size);
             for (rank, member) in cards.members.iter().enumerate() {
@@ -253,7 +253,7 @@ impl Cluster {
                         }
                     }
                     let (rank, i, reply) =
-                        replies.recv().map_err(|_| "missing prefill reply")??;
+                        crate::threads::recv(&replies).map_err(|_| "missing prefill reply")??;
                     pending.ack(i, rank)?;
                     let WorkerReply::TileDone {
                         step_seq,

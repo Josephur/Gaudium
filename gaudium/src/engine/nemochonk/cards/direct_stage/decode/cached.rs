@@ -122,13 +122,12 @@ impl DirectStageBackend {
                 Err(PrepareError::Full(_)) => break 'outer,
                 Err(e) => return Err(e.message()),
             };
-            if let Err((uninserted, msg)) = self
+            let gone = Released::default();
+            let kept = self
                 .decode_cache
-                .try_insert_miss(key, prog, &[], |old| old.release(&mut live.session))
-            {
-                uninserted.release(&mut live.session);
-                return Err(format!("prewarm decode_cache insert failed: {msg}"));
-            }
+                .try_insert_miss(key, prog, &[], |old| gone.note(old.release(&mut live.session)))
+                .map(drop);
+            inserted("prewarm decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
             compiled_count += 1;
         }
 
@@ -275,14 +274,13 @@ impl DirectStageBackend {
         let target = if self.packed_step_enabled && self.arena.lanes > PACKED_MAX_LANES {
             trunk_page_shares(self.arena.lanes).0
         } else { usize::MAX };
-        if let Err((uninserted, msg)) = retain_program(
+        let gone = Released::default();
+        let kept = retain_program(
             &mut self.decode_cache, &live.sram_guard, key, compiled, &[], target,
             |p| p.dags.iter().map(PreparedDag::command_pages).sum(),
-            |old| old.release(&mut live.session),
-        ) {
-            uninserted.release(&mut live.session);
-            return Err(format!("decode_cache insert failed: {msg}"));
-        }
+            |old| gone.note(old.release(&mut live.session)),
+        );
+        inserted("decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
         if self.profile_enabled {
             let ak = key.ctx_bucket.min(self.arena.lane_state.capacity_len as u32);
             let raw_bf16 = self.dsa_geom.decode_raw_bf16(ak);

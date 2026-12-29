@@ -36,10 +36,8 @@ use crate::{
     live_report::LiveReporter,
     safetensors::SafetensorsStore,
 };
-use g2cf_exec::{
-    runtime::dag::{DagConfig, RunReport as Ran},
-    tpc::H6_BYTES,
-};
+use g2cf_exec::runtime::dag::{DagConfig, DagReservation, RunReport as Ran};
+use crate::engine::shared::session_size;
 use std::time::Instant;
 pub(in crate::engine::qwen4::direct) use taps::Taps;
 
@@ -1323,7 +1321,7 @@ impl Session<'_, '_> {
         }
         let active_rows = valid.unwrap_or(t);
         // TODO(rusty-bends-overhaul): the reader ends inside the step, also when a program fails.
-        let (done, ahead) = std::thread::scope(|scope| {
+        let (done, ahead) = crate::threads::scope(|scope| {
             let reader = next.map(|tokens| {
                 let mut ctx = l.ctx.clone();
                 ctx.advance(&input[..valid.unwrap_or(t)]);
@@ -1337,8 +1335,8 @@ impl Session<'_, '_> {
                 marked.into_iter().for_each(|m| m.finish(&format!("a lane's own step of {t} rows")));
                 Ok(())
             })();
-            (done, reader.and_then(|r| r.join().ok()).flatten())
-        });
+            (done, reader.and_then(|r| crate::threads::wait(r).ok()).flatten())
+        })?;
         done?;
         self.ahead = ahead;
         if let Some(st) = self.steer.as_mut().filter(|st| st.verify && (valid.is_some() || st.arena.slots == 1)) {
@@ -1568,7 +1566,7 @@ impl Chosen {
             _ => &[512, 128],
         };
         let likely = [1, 2, 4, 8, 32, 64].into_iter().chain(extra.iter().copied());
-        widths.ahead(&likely.map(|t| (t, false)).collect::<Vec<_>>());
+        widths.ahead(&likely.map(|t| (t, false)).collect::<Vec<_>>())?;
         let mut plans = [1, 2, 4, 8].into_iter().map(|t| widths.plan((t, false))).collect::<std::result::Result<Vec<_>, _>>()?;
         // The order in which rows are added decides the last bits of a reply, a prompt tile only how fast
         // it is read: room for the first comes before the tiles.
@@ -2034,7 +2032,7 @@ fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &P
         }
         Ok::<_, Box<dyn std::error::Error>>(lib)
     };
-    let libraries = in_parallel(plans, |p| library(p).map_err(|e| e.to_string())).into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
+    let libraries = in_parallel(plans, |p| library(p).map_err(|e| e.to_string()))?.into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
     Ok((in_place, libraries))
 }
 
@@ -2091,6 +2089,7 @@ struct Memory {
     /// Bytes of one kept prompt position.
     slot: u64,
     config: DagConfig,
+    taken: DagReservation,
     report: MemReport,
     /// Several lanes have the room to add in the order of the prompt tiles.
     ordered: bool,
@@ -2115,7 +2114,7 @@ impl Memory {
         // (max rows, dose slots) for activation steering ((0, 0): steering off).
         steer: (u64, u32),
     ) -> Result<Self> {
-        use super::super::decode::{COMPACT, SETUP};
+        use super::super::decode::{reserved, scal_lines};
         use crate::verified::HbmCat::*;
         let layout = &plans.first().ok_or("missing target widths")?.layout;
         let banks = packed::catalog(&plans[0])?;
@@ -2189,8 +2188,8 @@ impl Memory {
         let config = DagConfig {
             hbm_bytes,
             shared_bytes: arena,
-        }
-        .validate_compact()?;
+        };
+        let taken = reserved(config)?;
         let mut report = MemReport::new();
         for (cat, part, label, bytes) in [
             (CatWeights, "target", "weights and tables", layout.weights),
@@ -2216,17 +2215,11 @@ impl Memory {
             ),
             (CatOther, "reset", "zero source", reset::BYTES),
             (CatOther, "model", "page padding", config.hbm_bytes - used),
-            (
-                CatOther,
-                "SCAL",
-                "commands and kernels",
-                config.shared_bytes,
-            ),
-            (CatOther, "SCAL", "setup pages", SETUP),
-            (CatOther, "SCAL", "H6 coefficients", H6_BYTES),
-            (CatOther, "SCAL", "Compact tables", COMPACT),
         ] {
             report.add(cat, part, label, bytes)
+        }
+        for (label, bytes) in scal_lines(&taken) {
+            report.add(CatOther, "SCAL", label, bytes)
         }
         for (cat, part, label, bytes) in lanes.map(|l| l.lines(layout)).into_iter().flatten() {
             report.add(cat, part, label, bytes)
@@ -2236,18 +2229,17 @@ impl Memory {
             report.add(CatScratch, "steer workspace", "dose cell and steering residual buffers", steer_work);
         }
         report.set_source("SCAL", if lanes.is_some() { "Direct-SCAL lanes" } else if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL block verifier" });
-        if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
+        if !report.matches_plan(session_size::bytes(&taken))
             || !report.unclassified().is_empty()
         {
             return Err("incomplete Direct verifier memory plan".into());
         }
-        Ok(Self { draft, scratch, slot, config, report, ordered: false })
+        Ok(Self { draft, scratch, slot, config, taken, report, ordered: false })
     }
 
     /// Every byte the plan takes on the card, SDK reservations included.
     fn planned(&self) -> u64 {
-        use super::super::decode::{COMPACT, SETUP};
-        self.config.hbm_bytes + self.config.shared_bytes + SETUP + H6_BYTES + COMPACT
+        session_size::bytes(&self.taken)
     }
 }
 
