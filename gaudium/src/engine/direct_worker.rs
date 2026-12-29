@@ -47,7 +47,7 @@ pub use owner::{serve_dspine_worker, serve_worker};
 const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERK");
 const H6: &str = "/proc/self/fd/1";
 
-fn command(profile: Option<&Path>) -> Command {
+pub(crate) fn command(profile: Option<&Path>) -> Command {
     // Executing this inode keeps both ends on the same protocol version.
     settings(Command::new("/proc/self/exe"), profile)
 }
@@ -69,7 +69,13 @@ fn settings(command: Command, profile: Option<&Path>) -> Command {
             eprintln!("[direct] {key} is set in the parent only. The isolated Qwen worker ignores it.");
         }
     }
-    settings_from(command, profile, |key| std::env::var_os(key))
+    settings_from(command, profile, |key| {
+        if key == crate::engine::direct_load::packing::ENV {
+            crate::engine::direct_load::packing::inherited_env()
+        } else {
+            std::env::var_os(key)
+        }
+    })
 }
 
 fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Command {

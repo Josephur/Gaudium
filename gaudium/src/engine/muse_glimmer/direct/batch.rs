@@ -778,13 +778,28 @@ impl BatchLayout {
     // each holds a lane's ring block or whole chunks of its paged caches.
     fn keeping(mut self, keep: LaneKeep) -> Result<Self> {
         let Some(m) = self.model.as_ref().filter(|_| keep.slots > 0) else { return Ok(self) };
-        let plan = keep.retention(self.lanes.into(), slot_bytes(&m.rings), KV_CHUNK.into())?;
-        let mut sizes = Vec::new();
-        for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
+        // One chunk of K and of V of every full layer, in the order of the shelves. A chunk that cannot be
+        // read ends the list, and is the refusal once the sizes before it have had theirs.
+        let (mut chunk_bytes, mut unread) = (Vec::new(), None);
+        'layers: for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
             let layer = &m.layers[l];
-            sizes.push((plan.cache_bytes(layer.k_chunk(0)?.bytes())?, plan.cache_bytes(layer.v_chunk(0)?.bytes())?));
+            for chunk in [layer.k_chunk(0), layer.v_chunk(0)] {
+                match chunk {
+                    Ok(chunk) => chunk_bytes.push(chunk.bytes()),
+                    Err(e) => {
+                        unread = Some(e);
+                        break 'layers;
+                    }
+                }
+            }
         }
-        let bytes = plan.packed_bytes(sizes.iter().flat_map(|&(k, v)| [k, v]))?;
+        let plan = keep.retention(self.lanes.into(), slot_bytes(&m.rings), KV_CHUNK.into(), &chunk_bytes)?;
+        let held = (0..chunk_bytes.len()).map(|cache| plan.cache_bytes(cache)).collect::<std::result::Result<Vec<u64>, _>>()?;
+        if let Some(e) = unread {
+            return Err(e);
+        }
+        let sizes: Vec<(u64, u64)> = held.chunks_exact(2).map(|kv| (kv[0], kv[1])).collect();
+        let bytes = plan.packed_bytes()?;
         let all = Arena::hbm(self.base + self.total_bytes, bytes)?.backing();
         let mut at = 0;
         let mut take = |bytes: u64| -> Result<Span> {
@@ -4067,6 +4082,71 @@ mod tests {
         let bytes = single.total_bytes;
         let single = single.keeping(LaneKeep { slots: 4, ..LaneKeep::default() }).unwrap();
         assert_eq!((single.total_bytes, single.kept.len()), (bytes, 0));
+    }
+
+    /// What the lanes keep, as the load laid it out before its sizes had one owner (befd9c99a): the rings of
+    /// every kept position, lane after lane and then the shelves', and behind them each shelf's K and V
+    /// chunks, layer after layer, by offset and size from the end of the lanes' own layout on. Any other
+    /// order, gap or size fails.
+    #[test]
+    fn the_kept_places_of_the_lanes_are_those_of_the_recorded_layouts() {
+        use crate::engine::direct_lanes::retention_mark;
+        let keep = |slots, shelves, rows| LaneKeep { slots, shelves, rows };
+        let chunk = u64::from(KV_CHUNK);
+        let cases = [
+            ("BF16", 3u32, 40_960u32, false, Drafter::Absent, keep(4, 0, 0)),
+            ("BF16 shelves", 3, 40_960, false, Drafter::Absent, keep(4, 2, 2 * chunk)),
+            ("FP8 values", 3, 40_960, true, Drafter::Absent, keep(4, 2, 2 * chunk)),
+            ("FP8 one row more", 2, 32_768, true, Drafter::Absent, keep(1, 3, chunk + 1)),
+            ("BF16 one row less", 2, 32_768, false, Drafter::Absent, keep(2, 1, chunk - 1)),
+            ("FP8 drafting", 2, 32_768, true, Drafter::Fp8, keep(2, 1, chunk)),
+            ("BF16 drafting", 4, 65_536, false, Drafter::Bf16, keep(1, 2, 3 * chunk)),
+        ];
+        let mut found = vec![];
+        for (name, lanes, ctx, fp8, drafter, kept) in cases {
+            let load = |kept| LaneLoad { drafter, ..LaneLoad::text(lanes, ctx, fp8, kept) }.planned().unwrap();
+            let (bare, l) = (load(LaneKeep::default()), load(kept));
+            let first = bare.base + bare.total_bytes;
+            let places: Vec<(u64, u64)> = l.kept.iter().chain(l.shelves.iter().flatten().flat_map(|(k, v)| [k, v])).map(|s| (s.address() - first, s.bytes())).collect();
+            // without gaps, in this order
+            let mut at = 0;
+            for &(offset, bytes) in &places {
+                assert_eq!(offset, at, "{name}");
+                at += bytes;
+            }
+            assert_eq!(l.total_bytes, (bare.total_bytes + at).next_multiple_of(4096), "{name}");
+            found.push((name, l.kept.len(), l.shelves.iter().map(Vec::len).sum::<usize>(), at, l.shelf_bytes(), retention_mark(places)));
+        }
+        let recorded: Vec<(&str, usize, usize, u64, u64, u64)> = vec![
+            ("BF16", 12, 0, 1_226_833_920, 0, 1_249_127_090_513_632_842),
+            ("BF16 shelves", 14, 26, 2_303_721_472, 1_076_887_552, 2_941_343_801_960_006_804),
+            ("FP8 values", 14, 26, 1_727_791_104, 807_665_664, 1_209_385_474_598_663_634),
+            ("FP8 one row more", 5, 39, 1_364_852_736, 1_211_498_496, 18_354_571_483_595_143_243),
+            ("BF16 one row less", 5, 13, 729_284_608, 320_339_968, 6_553_820_156_506_314_651),
+            ("FP8 drafting", 5, 13, 809_107_456, 292_683_776, 722_698_750_924_094_403),
+            ("BF16 drafting", 6, 26, 2_236_612_608, 1_617_952_768, 3_311_250_150_157_293_209),
+        ];
+        assert_eq!(found, recorded);
+    }
+
+    /// Lanes that keep no position keep nothing, whatever else is asked, and neither does a single-shot layout;
+    /// sizes that do not fit are refused before any place is taken.
+    #[test]
+    fn nothing_is_kept_without_positions_and_sizes_that_do_not_fit_are_refused() {
+        let planned = |kept| LaneLoad::text(3, 40_960, true, kept).planned();
+        let bare = planned(LaneKeep::default()).unwrap();
+        let off = planned(LaneKeep { slots: 0, shelves: 2, rows: 8192 }).unwrap();
+        assert_eq!((off.total_bytes, off.kept.len(), off.shelves.len()), (bare.total_bytes, 0, 0));
+        let single = || BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None, Drafter::Absent).unwrap();
+        let kept = single().keeping(LaneKeep { slots: u64::MAX, shelves: 2, rows: u64::MAX }).unwrap();
+        assert_eq!((kept.total_bytes, kept.kept.len(), kept.shelves.len()), (single().total_bytes, 0, 0));
+        const SIZES: &str = "Direct lane prefix retention exceeds the addressable size";
+        for kept in [LaneKeep { slots: u64::MAX, shelves: 0, rows: 0 }, LaneKeep { slots: u64::MAX / 3, shelves: 1, rows: 4096 }, LaneKeep { slots: 1 << 50, shelves: 0, rows: 0 }, LaneKeep { slots: 1, shelves: 1, rows: u64::MAX }, LaneKeep { slots: 1, shelves: 1 << 40, rows: 1 << 40 }] {
+            assert_eq!(planned(kept).err().map(|e| e.to_string()).as_deref(), Some(SIZES), "{kept:?}");
+        }
+        // a load that is sized and has no room in the card's memory is the allocator's to refuse
+        let far = planned(LaneKeep { slots: 1 << 28, shelves: 0, rows: 0 }).err().map(|e| e.to_string());
+        assert_eq!(far.as_deref(), Some("unrecognized SRAM size or invalid HBM allocation"));
     }
 
     /// The rows of a drafted step of several lanes: behind every other span, each lane's a part of its own

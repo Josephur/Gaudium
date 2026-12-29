@@ -4,12 +4,16 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 -- here in the order of the names.
 pub mod Base64
 pub mod Gguf
+pub mod Hostmem
 pub mod Json
 pub mod Media
+pub mod Retention
 pub mod Safety
 
 pub from Rattle.gaudium_rt.crate.invariants.Base64 use *
 pub from Rattle.gaudium_rt.crate.invariants.Gguf use *
+pub from Rattle.gaudium_rt.crate.invariants.Hostmem use *
 pub from Rattle.gaudium_rt.crate.invariants.Json use *
 pub from Rattle.gaudium_rt.crate.invariants.Media use *
+pub from Rattle.gaudium_rt.crate.invariants.Retention use *
 pub from Rattle.gaudium_rt.crate.invariants.Safety use *

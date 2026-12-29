@@ -1,12 +1,15 @@
 """Compile a locally authored scheduling function into data, with no executable on the card host."""
+from contextlib import contextmanager, ExitStack
 from copy import deepcopy
+from functools import cache, partial
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
 
-from . import captures
+from . import captures, placement
 
 
 def sha(data):
@@ -36,19 +39,67 @@ def graphs(path):
     return result
 
 
+@contextmanager
+def validation(check=None):
+    """Share one lazy planner connection across all orders of a preparation."""
+    if check is not None:
+        yield check
+        return
+    program = os.environ.get("GAUDIUM_DIRECT_PLANNER")
+    if program is None:
+        yield _validate
+        return
+    path = Path(program).absolute()
+    with ExitStack() as stack:
+        @cache
+        def client():
+            return stack.enter_context(placement.connect(path))
+
+        yield partial(_validate, client=client)
+
+
 def validate(nodes, order):
-    if (not isinstance(order, list) or any(type(x) is not int for x in order)
-            or sorted(order) != list(range(len(nodes)))):
-        raise ValueError("return every original index exactly once in a list")
-    seen = set()
-    for nxt in order:
-        for prior in nodes[nxt]["after"]:
-            if prior not in seen:
-                raise ValueError(f"operation {nxt} needs {prior} first")
-        seen.add(nxt)
+    with validation() as check:
+        check(nodes, order)
 
 
-def read(obj, base):
+def _validate(nodes, order, client=None):
+    # A bad permutation anywhere takes precedence over the first bad edge.
+    n = len(nodes)
+    error = "return every original index exactly once in a list"
+    if not isinstance(order, list) or len(order) != n:
+        raise ValueError(error)
+    at = [None] * n
+    for i, op in enumerate(order):
+        if type(op) is not int or not 0 <= op < n or at[op] is not None:
+            raise ValueError(error)
+        at[op] = i
+
+    # The first operation in issue order with an unmet wait, and that wait.
+    unmet = next(((op, prior) for op in order for prior in nodes[op]["after"]
+                  if not 0 <= prior < n or at[prior] >= at[op]), None)
+    if unmet:
+        error = "operation {} needs {} first".format(*unmet)
+
+    # Python-only clients and graphs outside the wire format end here. A reply repeats
+    # the order but not the edges, so the planner has to agree with the edges above.
+    if (client is not None and n <= placement.OPERATIONS
+            and sum(len(node["after"]) for node in nodes) <= placement.EDGES):
+        try:
+            refused = placement.place(client(), nodes, order, at)
+        except (OSError, ValueError) as exc:
+            if unmet:
+                raise ValueError(f"{error}. {exc}") from exc
+            raise
+        expected = unmet[0] if unmet else None
+        if refused != expected:
+            said = "no unmet dependency" if refused is None else f"an unmet dependency of operation {refused}"
+            raise ValueError((f"{error}. " if unmet else "") + f"The Direct planner disagrees and reports {said}")
+    if unmet:
+        raise ValueError(error)
+
+
+def read(obj, base, check=None):
     keys = {"source", "source_sha256", "graphs", "file", "pin"}
     if not isinstance(obj, dict) or set(obj) != keys or not all(isinstance(v, str) for v in obj.values()):
         raise ValueError("use tools/rapid order to compile your scheduler")
@@ -61,16 +112,17 @@ def read(obj, base):
     blob = (base / obj["file"]).read_bytes()
     if not 0 < len(blob) <= 4 << 20 or sha(blob) != obj["pin"]:
         raise ValueError("order file is empty, oversized or changed")
-    seen = set()
-    for line in blob.decode().splitlines():
-        key, seq = line.split("\t")
-        if key not in catalog or key in seen:
-            raise ValueError("stale or duplicate graph key")
-        columns=list(map(int, seq.split(",")))
-        validate(catalog[key], columns)
-        if columns == list(range(len(columns))):
-            raise ValueError("order file contains a no-op. Use tools/rapid order to regenerate it")
-        seen.add(key)
+    with validation(check) as check:
+        seen = set()
+        for line in blob.decode().splitlines():
+            key, seq = line.split("\t")
+            if key not in catalog or key in seen:
+                raise ValueError("stale or duplicate graph key")
+            columns=list(map(int, seq.split(",")))
+            check(catalog[key], columns)
+            if columns == list(range(len(columns))):
+                raise ValueError("order file contains a no-op. Use tools/rapid order to regenerate it")
+            seen.add(key)
     return obj["pin"], blob
 
 
@@ -84,6 +136,13 @@ def build(args):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         dest = Path(tmp)/"orders"
+        _write(args, capture, catalog, dest)
+        dest.rename(out)
+    print(f"Use --variants {out/'variants.json'} at the same phase, width and prefix.")
+
+
+def _write(args, capture, catalog, dest):
+    with validation() as check:
         dest.mkdir()
         (dest/"graphs.tsv").write_bytes(capture.read_bytes())
         variants = []
@@ -106,7 +165,7 @@ def build(args):
                     seq = fn(deepcopy(nodes))
                     if seq is None:
                         continue
-                    validate(nodes,seq)
+                    check(nodes,seq)
                     if seq != list(range(len(nodes))):
                         lines.append(key+"\t"+",".join(map(str,seq))+"\n")
                 if not lines:
@@ -125,5 +184,3 @@ def build(args):
         if len(variants) > 64:
             raise ValueError("maximum 64 planners per batch")
         (dest/"variants.json").write_text(json.dumps(variants,indent=2)+"\n")
-        dest.rename(out)
-    print(f"Use --variants {out/'variants.json'} at the same phase, width and prefix.")
