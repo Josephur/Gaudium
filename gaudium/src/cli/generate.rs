@@ -1657,9 +1657,9 @@ pub(super) fn run_generate_with(
         cfg.cards = Some(cards);
     }
     cfg.nemochonk_transport = nc_transport;
-    // Check the destination before requesting the device. Publication after
-    // generation is exclusive even if another writer arrives first.
-    if let Some(p) = &score_rows_path {
+    // Check and stage the destination before requesting the device (including hard-link support).
+    // Publication after generation is exclusive even if another writer arrives first.
+    let score_rows = if let Some(p) = &score_rows_path {
         let parent = p.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let metadata = std::fs::metadata(parent)
             .map_err(|e| format!("--score-rows {}: parent {}: {e}", p.display(), parent.display()))?;
@@ -1671,7 +1671,13 @@ pub(super) fn run_generate_with(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("--score-rows {}: {e}", p.display())),
         }
-    }
+        Some(
+            gaudium::logprobs::StagedRows::beside(p)
+                .map_err(|e| format!("--score-rows {}: {e}", p.display()))?,
+        )
+    } else {
+        None
+    };
     let nic = match selection.target.engine {
         DirectEngine::Qwen3 | DirectEngine::Qwen3Embed => &q3_nic,
         DirectEngine::Qwen4 => &direct_nic,
@@ -1720,19 +1726,12 @@ pub(super) fn run_generate_with(
         DirectOpened::Checked => return Ok(()),
         DirectOpened::Engine(engine) => engine,
     };
-    let score_rows = run_loaded_generation(engine, |engine| {
+    run_loaded_generation(engine, |engine| {
         if let Some(v) = vision_in {
             engine.set_request_images(v.images.clone())?;
         }
         engine.set_request_audio(audio_clips.clone())?;
 
-        let score_rows = score_rows_path
-            .as_deref()
-            .map(|p| {
-                gaudium::logprobs::StagedRows::beside(p)
-                    .map_err(|e| format!("--score-rows {}: {e}", p.display()))
-            })
-            .transpose()?;
         let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
         let mut replies: Vec<Vec<i32>> = Vec::new();
         // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only
@@ -2144,7 +2143,7 @@ pub(super) fn run_generate_with(
             runtime.finish_cli(engine)?;
             eprintln!("[DFusion] {}", runtime.status());
         }
-        Ok(score_rows)
+        Ok(())
     })?;
     // TODO(rusty-bends-overhaul): publish complete reference rows only after a clean Direct close.
     if let (Some(staged), Some(path)) = (score_rows, score_rows_path) {
