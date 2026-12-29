@@ -32,7 +32,7 @@ use crate::engine::direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLa
 use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_lane_drafts::{line, round_reply, round_words, Drafting};
-use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way};
+use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified, Way};
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_state::PromptState;
 use crate::engine::direct_spare::{ByWidth, LeftOut};
@@ -45,7 +45,7 @@ use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The copies between the staging, the caches of `layout`, and the lanes. `within`: the buffers of both.
 pub(super) fn prepare_stage(session: &mut DagSession, layout: &Layout, l: &LaneLayout, within: [Span; 2]) -> Result<LaneStage> {
@@ -827,20 +827,11 @@ impl LaneEngine for Engine {
         }
     }
 
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.owner.admit(lane, prompt_len);
-    }
-
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.owner.drafted(drafts);
-    }
-
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        self.owner.advanced(lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        self.owner.progress()
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.owner.retire(lane);
         if let Some(st) = &mut self.steer {
             let resident = &mut self.resident;
             st.retire_lane(lane, || resident.steer_set_lane(lane, 0.0).map(|_| ()));
@@ -871,10 +862,6 @@ impl LaneEngine for Engine {
         } else {
             Ok(false)
         }
-    }
-
-    fn lanes_stepped(&mut self) {
-        self.owner.completed();
     }
 
     fn lanes_cleared(&mut self) {

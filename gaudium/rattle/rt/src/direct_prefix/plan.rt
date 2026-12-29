@@ -1,0 +1,719 @@
+//! Checked two-sided pitched extent, offset, limit, coalescing and split decisions for the
+//! shared Direct prefix transfer planner (`gaudium/src/engine/direct_prefix.rs` and
+//! `gaudium/src/engine/direct_lanes/staging.rs`).
+//!
+//! No function takes a `requires`: Rust calls across the C ABI with arbitrary `u64` inputs and
+//! slices, and `#![never_panics]` holds across all inputs.
+//!
+//! Hardware and policy limits are fixed constants matching `direct_prefix.rs` and are never
+//! altered or inferred from proofs:
+//! - `PITCHED_ROWS = 64`
+//! - `PITCHED_BYTES = 256 MiB`
+//! - `LARGEST_COPY = 32 MiB`
+//! - strict 4 GiB extent limit `< 2^32` on both sides.
+//!
+//! Loop invariants live in `proofs/Invariants/DirectPrefix.antt`.
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+/// Rows of one pitched transfer at most (matches `direct_prefix::PITCHED_ROWS`).
+pub(crate) const PITCHED_ROWS: u64 = 64;
+/// Bytes of one pitched transfer at most (256 MiB, matches `direct_prefix::PITCHED_BYTES`).
+pub(crate) const PITCHED_BYTES: u64 = 256 << 20;
+/// Bytes of one linear / contiguous transfer at most (32 MiB, matches `direct_prefix::LARGEST_COPY`).
+pub(crate) const LARGEST_COPY: u64 = 32 << 20;
+/// Strict upper bound on either side's pitched byte extent (4 GiB: extent < 2^32).
+pub(crate) const STRICT_EXTENT_LIMIT: u64 = 1 << 32;
+
+/// Side check outcomes.
+pub(crate) const SIDE_OK: u8 = 0;
+pub(crate) const SIDE_INVALID: u8 = 1;
+pub(crate) const SIDE_OVERFLOW: u8 = 2;
+pub(crate) const SIDE_EXTENT_LIMIT: u8 = 3;
+pub(crate) const SIDE_OUT_OF_RANGE: u8 = 4;
+
+/// Single-move step outcomes (0..=2 are legal decisions; 3..=5 are hard failures).
+pub(crate) const STEP_START_NEW: u8 = 0;
+pub(crate) const STEP_EXTEND: u8 = 1;
+pub(crate) const STEP_SPLIT_LARGE: u8 = 2;
+pub(crate) const STEP_REJECT_SIZE: u8 = 3;
+pub(crate) const STEP_REJECT_OUT_OF_RANGE: u8 = 4;
+pub(crate) const STEP_REJECT_OVERFLOW: u8 = 5;
+
+/// Whole-list planner outcomes.
+pub(crate) const PLAN_OK: u8 = 0;
+pub(crate) const PLAN_BUFFER_TOO_SMALL: u8 = 1;
+pub(crate) const PLAN_REJECT_SIZE: u8 = 3;
+pub(crate) const PLAN_REJECT_OUT_OF_RANGE: u8 = 4;
+pub(crate) const PLAN_REJECT_OVERFLOW: u8 = 5;
+
+/// Enclosing allocation `[base, base + bytes)` of one side.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Region {
+    pub(crate) base: u64,
+    pub(crate) bytes: u64,
+}
+
+/// One requested move `(side 0, side 1)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MovePair {
+    pub(crate) addr0: u64,
+    pub(crate) bytes0: u64,
+    pub(crate) addr1: u64,
+    pub(crate) bytes1: u64,
+}
+
+/// One accepted linear or pitched transfer, carrying checked offsets and pitched byte extents
+/// inside `within0` and `within1`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PlannedTransfer {
+    pub(crate) off0: u64,
+    pub(crate) len0: u64,
+    pub(crate) off1: u64,
+    pub(crate) len1: u64,
+    pub(crate) rows: u64,
+    pub(crate) width: u64,
+    pub(crate) pitch0: u64,
+    pub(crate) pitch1: u64,
+}
+
+/// Checked single-side offset and byte extent.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SideCheck {
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+    pub(crate) status: u8,
+}
+
+/// Result of checking a candidate two-sided transfer against all policy and extent limits.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TransferCheck {
+    pub(crate) transfer: PlannedTransfer,
+    pub(crate) status: u8,
+}
+
+/// Result of advancing the planner by one `MovePair`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StepDecision {
+    pub(crate) transfer: PlannedTransfer,
+    pub(crate) pieces: u64,
+    pub(crate) split_off0: u64,
+    pub(crate) split_off1: u64,
+    pub(crate) split_bytes: u64,
+    pub(crate) decision: u8,
+}
+
+/// Summary of `plan_transfers`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PlanSummary {
+    pub(crate) count: u64,
+    pub(crate) status: u8,
+}
+
+pub(crate) const ZERO_TRANSFER: PlannedTransfer = PlannedTransfer {
+    off0: 0,
+    len0: 0,
+    off1: 0,
+    len1: 0,
+    rows: 0,
+    width: 0,
+    pitch0: 0,
+    pitch1: 0,
+};
+
+fn side_err(status: u8) -> SideCheck
+    ensures { (result.status ≡ status) × (result.offset ≡ 0) × (result.len ≡ 0) }
+{
+    SideCheck { offset: 0, len: 0, status }
+}
+
+fn step_reject(decision: u8) -> StepDecision
+    ensures {
+        (result.decision ≡ decision) × (result.pieces ≡ 0) ×
+        (result.split_off0 ≡ 0) × (result.split_off1 ≡ 0) × (result.split_bytes ≡ 0)
+    }
+{
+    StepDecision {
+        transfer: ZERO_TRANSFER,
+        pieces: 0,
+        split_off0: 0,
+        split_off1: 0,
+        split_bytes: 0,
+        decision,
+    }
+}
+
+/// Checks that `[addr, addr + bytes)` is non-empty, `within` does not wrap `u64`, and the range
+/// stays inside `[within.base, within.base + within.bytes)`.
+pub(crate) fn check_range(within: Region, addr: u64, bytes: u64) -> SideCheck
+    ensures status_range { result.status ≤ 4 }
+    ensures ok_exact {
+        result.status ≡ 0 →
+        (0 < bytes) ×
+        (within.base + within.bytes ≤ 18446744073709551615) ×
+        (within.base ≤ addr) ×
+        (within.base + result.offset ≡ addr) ×
+        (result.len ≡ bytes) ×
+        (result.offset + bytes ≤ within.bytes) ×
+        (addr + bytes ≤ within.base + within.bytes) ×
+        (addr + bytes ≤ 18446744073709551615)
+    }
+    ensures rejected_zero { 0 < result.status → (result.offset ≡ 0) × (result.len ≡ 0) }
+    ensures invalid_reason { result.status ≡ 1 → bytes ≡ 0 }
+    ensures overflow_reason { result.status ≡ 2 → (0 < bytes) × (18446744073709551615 < within.base + within.bytes) }
+    ensures not_extent_limit { result.status ≢ 3 }
+    ensures out_of_range_reason {
+        result.status ≡ 4 →
+        (0 < bytes) × (within.base + within.bytes ≤ 18446744073709551615) ×
+        ((addr < within.base) ⊎ (within.base + within.bytes < addr + bytes))
+    }
+    ensures complete {
+        (0 < bytes) →
+        (within.base + within.bytes ≤ 18446744073709551615) →
+        (within.base ≤ addr) →
+        (addr + bytes ≤ within.base + within.bytes) →
+        result.status ≡ 0
+    }
+{
+    if bytes == 0 {
+        return side_err(SIDE_INVALID);
+    }
+    if within.base.checked_add(within.bytes).is_none() {
+        return side_err(SIDE_OVERFLOW);
+    }
+    let Some(offset) = addr.checked_sub(within.base) else {
+        return side_err(SIDE_OUT_OF_RANGE);
+    };
+    if offset > within.bytes || bytes > within.bytes - offset {
+        return side_err(SIDE_OUT_OF_RANGE);
+    }
+    SideCheck { offset, len: bytes, status: SIDE_OK }
+}
+
+/// Checks one side's checked offset and pitched byte extent `(rows - 1) * pitch + width`:
+/// non-empty, `rows == 1 || width <= pitch`, exact no-overflow extent `< 4 GiB`, and contained
+/// inside `[within.base, within.base + within.bytes)`.
+pub(crate) fn check_side(within: Region, first_addr: u64, rows: u64, width: u64, pitch: u64) -> SideCheck
+    ensures status_range { result.status ≤ 4 }
+    ensures ok_geometry { result.status ≡ 0 → (0 < rows) × (0 < width) × ((rows ≡ 1) ⊎ (width ≤ pitch)) }
+    ensures ok_extent {
+        result.status ≡ 0 →
+        (result.len ≡ (rows - 1) * pitch + width) ×
+        (result.len < 4294967296)
+    }
+    ensures ok_within {
+        result.status ≡ 0 →
+        (within.base + within.bytes ≤ 18446744073709551615) ×
+        (within.base ≤ first_addr) ×
+        (within.base + result.offset ≡ first_addr) ×
+        (result.offset + result.len ≤ within.bytes) ×
+        (first_addr + result.len ≤ within.base + within.bytes) ×
+        (first_addr + result.len ≤ 18446744073709551615)
+    }
+    ensures rejected_zero { 0 < result.status → (result.offset ≡ 0) × (result.len ≡ 0) }
+    ensures overflow_reason {
+        result.status ≡ 2 →
+        (18446744073709551615 < within.base + within.bytes) ⊎
+        (18446744073709551615 < (rows - 1) * pitch + width)
+    }
+    ensures extent_limit_reason {
+        result.status ≡ 3 →
+        (4294967296 ≤ (rows - 1) * pitch + width) ×
+        ((rows - 1) * pitch + width ≤ 18446744073709551615)
+    }
+    ensures out_of_range_reason {
+        result.status ≡ 4 →
+        (first_addr < within.base) ⊎
+        (within.base + within.bytes < first_addr + (rows - 1) * pitch + width)
+    }
+    ensures complete {
+        (0 < rows) → (0 < width) → ((rows ≡ 1) ⊎ (width ≤ pitch)) →
+        (within.base + within.bytes ≤ 18446744073709551615) →
+        ((rows - 1) * pitch + width < 4294967296) →
+        (within.base ≤ first_addr) →
+        (first_addr + (rows - 1) * pitch + width ≤ within.base + within.bytes) →
+        result.status ≡ 0
+    }
+{
+    if rows == 0 || width == 0 || (rows > 1 && pitch < width) {
+        return side_err(SIDE_INVALID);
+    }
+    if within.base.checked_add(within.bytes).is_none() {
+        return side_err(SIDE_OVERFLOW);
+    }
+    let Some(span) = (rows - 1).checked_mul(pitch) else {
+        return side_err(SIDE_OVERFLOW);
+    };
+    let Some(len) = span.checked_add(width) else {
+        return side_err(SIDE_OVERFLOW);
+    };
+    if len >= STRICT_EXTENT_LIMIT {
+        return side_err(SIDE_EXTENT_LIMIT);
+    }
+    check_range(within, first_addr, len)
+}
+
+/// Checks a complete two-sided transfer against row, payload, contiguous, strict 4 GiB extent,
+/// and allocation bounds on both sides.
+pub(crate) fn check_transfer(
+    within0: Region,
+    within1: Region,
+    addr0: u64,
+    addr1: u64,
+    rows: u64,
+    width: u64,
+    pitch0: u64,
+    pitch1: u64,
+) -> TransferCheck
+    ensures status_range { result.status ≤ 4 }
+    ensures ok_limits {
+        result.status ≡ 0 →
+        (0 < result.transfer.rows) × (result.transfer.rows ≤ 64) ×
+        (0 < result.transfer.width) × (result.transfer.width ≤ 33554432) ×
+        (result.transfer.rows * result.transfer.width ≤ 268435456) ×
+        (result.transfer.width ≤ result.transfer.pitch0) ×
+        (result.transfer.width ≤ result.transfer.pitch1) ×
+        (result.transfer.rows ≡ rows) × (result.transfer.width ≡ width) ×
+        (result.transfer.pitch0 ≡ pitch0) × (result.transfer.pitch1 ≡ pitch1)
+    }
+    ensures ok_contiguous {
+        result.status ≡ 0 →
+        ((result.transfer.rows ≡ 1) ⊎ ((result.transfer.pitch0 ≡ result.transfer.width) × (result.transfer.pitch1 ≡ result.transfer.width))) →
+        result.transfer.rows * result.transfer.width ≤ 33554432
+    }
+    ensures ok_side0 {
+        result.status ≡ 0 →
+        (result.transfer.len0 ≡ (result.transfer.rows - 1) * result.transfer.pitch0 + result.transfer.width) ×
+        (result.transfer.len0 < 4294967296) ×
+        (within0.base + result.transfer.off0 ≡ addr0) ×
+        (result.transfer.off0 + result.transfer.len0 ≤ within0.bytes)
+    }
+    ensures ok_side1 {
+        result.status ≡ 0 →
+        (result.transfer.len1 ≡ (result.transfer.rows - 1) * result.transfer.pitch1 + result.transfer.width) ×
+        (result.transfer.len1 < 4294967296) ×
+        (within1.base + result.transfer.off1 ≡ addr1) ×
+        (result.transfer.off1 + result.transfer.len1 ≤ within1.bytes)
+    }
+    ensures complete {
+        (0 < rows) → (rows ≤ 64) → (0 < width) → (width ≤ 33554432) →
+        (rows * width ≤ 268435456) →
+        (width ≤ pitch0) → (width ≤ pitch1) →
+        (((rows ≡ 1) ⊎ ((pitch0 ≡ width) × (pitch1 ≡ width))) → rows * width ≤ 33554432) →
+        (within0.base + within0.bytes ≤ 18446744073709551615) →
+        ((rows - 1) * pitch0 + width < 4294967296) →
+        (within0.base ≤ addr0) →
+        (addr0 + (rows - 1) * pitch0 + width ≤ within0.base + within0.bytes) →
+        (within1.base + within1.bytes ≤ 18446744073709551615) →
+        ((rows - 1) * pitch1 + width < 4294967296) →
+        (within1.base ≤ addr1) →
+        (addr1 + (rows - 1) * pitch1 + width ≤ within1.base + within1.bytes) →
+        result.status ≡ 0
+    }
+{
+    if rows == 0 || rows > PITCHED_ROWS || width == 0 || width > LARGEST_COPY || pitch0 < width || pitch1 < width {
+        return TransferCheck { transfer: ZERO_TRANSFER, status: SIDE_INVALID };
+    }
+    let payload = rows * width;
+    if payload > PITCHED_BYTES {
+        return TransferCheck { transfer: ZERO_TRANSFER, status: SIDE_EXTENT_LIMIT };
+    }
+    let contiguous = rows == 1 || (pitch0 == width && pitch1 == width);
+    if contiguous && payload > LARGEST_COPY {
+        return TransferCheck { transfer: ZERO_TRANSFER, status: SIDE_EXTENT_LIMIT };
+    }
+    let s0 = check_side(within0, addr0, rows, width, pitch0);
+    if s0.status != SIDE_OK {
+        return TransferCheck { transfer: ZERO_TRANSFER, status: s0.status };
+    }
+    let s1 = check_side(within1, addr1, rows, width, pitch1);
+    if s1.status != SIDE_OK {
+        return TransferCheck { transfer: ZERO_TRANSFER, status: s1.status };
+    }
+    TransferCheck {
+        transfer: PlannedTransfer {
+            off0: s0.offset,
+            len0: s0.len,
+            off1: s1.offset,
+            len1: s1.len,
+            rows,
+            width,
+            pitch0,
+            pitch1,
+        },
+        status: SIDE_OK,
+    }
+}
+
+/// Decides how one requested `MovePair` updates the transfer plan:
+/// - hard failure (`STEP_REJECT_SIZE`, `STEP_REJECT_OUT_OF_RANGE`, `STEP_REJECT_OVERFLOW`) if the
+///   move changes size, is empty, exceeds either allocation, or an allocation wraps `u64`;
+/// - legal split (`STEP_SPLIT_LARGE`) if `bytes > LARGEST_COPY` and both sides fit;
+/// - legal coalesce (`STEP_EXTEND`) if `has_prev`, the move extends `prev` with uniform rising
+///   pitches `>= width`, and the resulting transfer fits row, byte, contiguous, strict 4 GiB, and
+///   allocation bounds on both sides;
+/// - legal new 1-row transfer (`STEP_START_NEW`) otherwise.
+pub(crate) fn step_move(
+    within0: Region,
+    within1: Region,
+    has_prev: bool,
+    prev: PlannedTransfer,
+    m: MovePair,
+) -> StepDecision
+    ensures decision_range { result.decision ≤ 5 }
+    ensures legal_never_rejected {
+        (0 < m.bytes0) → (m.bytes0 ≡ m.bytes1) →
+        (within0.base + within0.bytes ≤ 18446744073709551615) →
+        (within0.base ≤ m.addr0) → (m.addr0 + m.bytes0 ≤ within0.base + within0.bytes) →
+        (within1.base + within1.bytes ≤ 18446744073709551615) →
+        (within1.base ≤ m.addr1) → (m.addr1 + m.bytes1 ≤ within1.base + within1.bytes) →
+        result.decision ≤ 2
+    }
+    ensures illegal_always_rejected {
+        result.decision ≤ 2 →
+        (0 < m.bytes0) × (m.bytes0 ≡ m.bytes1) ×
+        (within0.base + within0.bytes ≤ 18446744073709551615) ×
+        (within0.base ≤ m.addr0) × (m.addr0 + m.bytes0 ≤ within0.base + within0.bytes) ×
+        (within1.base + within1.bytes ≤ 18446744073709551615) ×
+        (within1.base ≤ m.addr1) × (m.addr1 + m.bytes1 ≤ within1.base + within1.bytes)
+    }
+    ensures accepted_transfer_valid {
+        result.decision ≤ 2 →
+        (0 < result.transfer.rows) × (result.transfer.rows ≤ 64) ×
+        (0 < result.transfer.width) × (result.transfer.width ≤ 33554432) ×
+        (result.transfer.rows * result.transfer.width ≤ 268435456) ×
+        (result.transfer.width ≤ result.transfer.pitch0) ×
+        (result.transfer.width ≤ result.transfer.pitch1) ×
+        (((result.transfer.rows ≡ 1) ⊎ ((result.transfer.pitch0 ≡ result.transfer.width) × (result.transfer.pitch1 ≡ result.transfer.width))) →
+            result.transfer.rows * result.transfer.width ≤ 33554432) ×
+        (result.transfer.len0 ≡ (result.transfer.rows - 1) * result.transfer.pitch0 + result.transfer.width) ×
+        (result.transfer.len0 < 4294967296) ×
+        (result.transfer.off0 + result.transfer.len0 ≤ within0.bytes) ×
+        (result.transfer.len1 ≡ (result.transfer.rows - 1) * result.transfer.pitch1 + result.transfer.width) ×
+        (result.transfer.len1 < 4294967296) ×
+        (result.transfer.off1 + result.transfer.len1 ≤ within1.bytes)
+    }
+    ensures extend_exact {
+        result.decision ≡ 1 →
+        (has_prev ≡ true) ×
+        (result.transfer.rows ≡ prev.rows + 1) ×
+        (result.transfer.width ≡ m.bytes0) ×
+        (result.transfer.off0 ≡ prev.off0) ×
+        (result.transfer.off1 ≡ prev.off1) ×
+        (within0.base + prev.off0 + prev.rows * result.transfer.pitch0 ≡ m.addr0) ×
+        (within1.base + prev.off1 + prev.rows * result.transfer.pitch1 ≡ m.addr1)
+    }
+    ensures start_new_exact {
+        result.decision ≡ 0 →
+        (result.pieces ≡ 1) ×
+        (result.transfer.rows ≡ 1) ×
+        (result.transfer.width ≡ m.bytes0) ×
+        (within0.base + result.transfer.off0 ≡ m.addr0) ×
+        (within1.base + result.transfer.off1 ≡ m.addr1)
+    }
+    ensures split_large_exact {
+        result.decision ≡ 2 →
+        (33554432 < m.bytes0) ×
+        (2 ≤ result.pieces) ×
+        (result.split_bytes ≡ m.bytes0) ×
+        (within0.base + result.split_off0 ≡ m.addr0) ×
+        (within1.base + result.split_off1 ≡ m.addr1) ×
+        (result.split_off0 + result.split_bytes ≤ within0.bytes) ×
+        (result.split_off1 + result.split_bytes ≤ within1.bytes) ×
+        ((result.pieces - 1) * 33554432 < result.split_bytes) ×
+        (result.split_bytes ≤ result.pieces * 33554432) ×
+        ((result.pieces - 1) * 33554432 + result.transfer.width ≡ result.split_bytes)
+    }
+{
+    if m.bytes0 != m.bytes1 || m.bytes0 == 0 {
+        return step_reject(STEP_REJECT_SIZE);
+    }
+    let w = m.bytes0;
+    let r0 = check_range(within0, m.addr0, w);
+    if r0.status == SIDE_OVERFLOW {
+        return step_reject(STEP_REJECT_OVERFLOW);
+    }
+    if r0.status != SIDE_OK {
+        return step_reject(STEP_REJECT_OUT_OF_RANGE);
+    }
+    let r1 = check_range(within1, m.addr1, w);
+    if r1.status == SIDE_OVERFLOW {
+        return step_reject(STEP_REJECT_OVERFLOW);
+    }
+    if r1.status != SIDE_OK {
+        return step_reject(STEP_REJECT_OUT_OF_RANGE);
+    }
+    if w > LARGEST_COPY {
+        let full = (w - 1) / LARGEST_COPY;
+        let pieces = full + 1;
+        let prefix = full * LARGEST_COPY;
+        let last_w = w - prefix;
+        let last = PlannedTransfer {
+            off0: r0.offset + prefix,
+            len0: last_w,
+            off1: r1.offset + prefix,
+            len1: last_w,
+            rows: 1,
+            width: last_w,
+            pitch0: last_w,
+            pitch1: last_w,
+        };
+        return StepDecision {
+            transfer: last,
+            pieces,
+            split_off0: r0.offset,
+            split_off1: r1.offset,
+            split_bytes: w,
+            decision: STEP_SPLIT_LARGE,
+        };
+    }
+    if has_prev && prev.width == w && prev.rows >= 1 && prev.rows < PITCHED_ROWS {
+        let new_rows = prev.rows + 1;
+        if let Some(gap0) = r0.offset.checked_sub(prev.off0) {
+            if let Some(gap1) = r1.offset.checked_sub(prev.off1) {
+                let p0 = if prev.rows == 1 { gap0 } else { prev.pitch0 };
+                let p1 = if prev.rows == 1 { gap1 } else { prev.pitch1 };
+                let ok0 = match p0.checked_mul(prev.rows) {
+                    Some(g) => g == gap0,
+                    None => false,
+                };
+                let ok1 = match p1.checked_mul(prev.rows) {
+                    Some(g) => g == gap1,
+                    None => false,
+                };
+                if ok0 && ok1 {
+                    if let Some(prev_addr0) = within0.base.checked_add(prev.off0) {
+                        if let Some(prev_addr1) = within1.base.checked_add(prev.off1) {
+                            let checked = check_transfer(within0, within1, prev_addr0, prev_addr1, new_rows, w, p0, p1);
+                            if checked.status == SIDE_OK {
+                                return StepDecision {
+                                    transfer: checked.transfer,
+                                    pieces: 0,
+                                    split_off0: 0,
+                                    split_off1: 0,
+                                    split_bytes: 0,
+                                    decision: STEP_EXTEND,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    StepDecision {
+        transfer: PlannedTransfer {
+            off0: r0.offset,
+            len0: w,
+            off1: r1.offset,
+            len1: w,
+            rows: 1,
+            width: w,
+            pitch0: w,
+            pitch1: w,
+        },
+        pieces: 1,
+        split_off0: 0,
+        split_off1: 0,
+        split_bytes: 0,
+        decision: STEP_START_NEW,
+    }
+}
+
+/// Writes `val` into `out[idx]` when `idx < out.len()`, preserving slice length and every other
+/// element.
+fn write_slot(out: &mut [PlannedTransfer], idx: usize, val: PlannedTransfer)
+    ensures length_same { length out.new ≡ length out.old }
+    ensures untouched { (at : ℕ) → at ≢ idx → get_elem? out.new at ≡ get_elem? out.old at }
+    ensures at_any {
+        (at : ℕ) → (t : _) → get_elem? out.new at ≡ Some t →
+        ((at ≡ idx) × (t ≡ val)) ⊎ ((at ≢ idx) × (get_elem? out.old at ≡ Some t))
+    }
+{
+    if idx < out.len() {
+        out[idx] = val;
+    }
+}
+
+/// Emits the `pieces` linear split transfers of a legal oversized move (`bytes > LARGEST_COPY`)
+/// into `out[start .. start + pieces]`. Returns `start + pieces` when emitted, else `start`.
+pub(crate) fn emit_split_pieces(
+    within0: Region,
+    within1: Region,
+    off0: u64,
+    off1: u64,
+    bytes: u64,
+    pieces: u64,
+    out: &mut [PlannedTransfer],
+    start: usize,
+) -> usize
+    ensures length_same { length out.new ≡ length out.old }
+    ensures bounds { start ≤ length out.old → (start ≤ result) × (result ≤ length out.new) }
+    ensures exact_written {
+        (0 < bytes) → (0 < pieces) → (start ≤ length out.old) →
+        (off0 + bytes ≤ within0.bytes) → (off1 + bytes ≤ within1.bytes) →
+        ((pieces - 1) * 33554432 < bytes) → (bytes ≤ pieces * 33554432) →
+        (start + pieces ≤ length out.old) →
+        result ≡ start + pieces
+    }
+    ensures untouched_before {
+        (at : ℕ) → at < start → get_elem? out.new at ≡ get_elem? out.old at
+    }
+    ensures written_valid {
+        (at : ℕ) → (t : _) → start ≤ at → at < result →
+        get_elem? out.new at ≡ Some t →
+        (t.rows ≡ 1) × (0 < t.width) × (t.width ≤ 33554432) ×
+        (t.pitch0 ≡ t.width) × (t.pitch1 ≡ t.width) ×
+        (t.len0 ≡ t.width) × (t.len1 ≡ t.width) ×
+        (t.off0 + t.len0 ≤ within0.bytes) ×
+        (t.off1 + t.len1 ≤ within1.bytes)
+    }
+{
+    if bytes == 0 || pieces == 0 || start > out.len() {
+        return start;
+    }
+    if off0 > within0.bytes || bytes > within0.bytes - off0 {
+        return start;
+    }
+    if off1 > within1.bytes || bytes > within1.bytes - off1 {
+        return start;
+    }
+    let Some(prefix) = (pieces - 1).checked_mul(LARGEST_COPY) else {
+        return start;
+    };
+    if prefix >= bytes || bytes - prefix > LARGEST_COPY {
+        return start;
+    }
+    let room = (out.len() - start) as u64;
+    if pieces > room {
+        return start;
+    }
+    let count = pieces as usize;
+    let mut k: usize = 0;
+    while k < count {
+        let delta = (k as u64) * LARGEST_COPY;
+        let rem = bytes - delta;
+        let w = if rem > LARGEST_COPY { LARGEST_COPY } else { rem };
+        write_slot(
+            out,
+            start + k,
+            PlannedTransfer {
+                off0: off0 + delta,
+                len0: w,
+                off1: off1 + delta,
+                len1: w,
+                rows: 1,
+                width: w,
+                pitch0: w,
+                pitch1: w,
+            },
+        );
+        k += 1;
+    }
+    start + count
+}
+
+/// Plans all `moves` inside `[within0, within1]` in one pass, writing accepted transfers into `out`.
+///
+/// - `PLAN_OK`: every move succeeded and `out[0..result.count]` holds every planned transfer, each
+///   proved to satisfy row, payload, contiguous, strict 4 GiB extent, and both-side allocation bounds.
+/// - `PLAN_BUFFER_TOO_SMALL`: every move succeeded, `result.count` is the exact required length
+///   (`out.len() < result.count`), and the caller should allocate `result.count` slots and re-call.
+/// - `PLAN_REJECT_SIZE` / `PLAN_REJECT_OUT_OF_RANGE` / `PLAN_REJECT_OVERFLOW`: hard failure.
+pub(crate) fn plan_transfers(
+    within0: Region,
+    within1: Region,
+    moves: &[MovePair],
+    out: &mut [PlannedTransfer],
+) -> PlanSummary
+    ensures length_same { length out.new ≡ length out.old }
+    ensures status_range { result.status ≤ 5 }
+    ensures empty_ok { length moves.now ≡ 0 → (result.status ≡ 0) × (result.count ≡ 0) }
+    ensures ok_fits_out { result.status ≡ 0 → result.count ≤ length out.new }
+    ensures too_small_exceeds { result.status ≡ 1 → length out.new < result.count }
+    ensures rejected_zero { 3 ≤ result.status → result.count ≡ 0 }
+    ensures every_emitted_valid {
+        result.status ≡ 0 →
+        (at : ℕ) → (t : _) → at < result.count →
+        get_elem? out.new at ≡ Some t →
+        (0 < t.rows) × (t.rows ≤ 64) ×
+        (0 < t.width) × (t.width ≤ 33554432) ×
+        (t.rows * t.width ≤ 268435456) ×
+        (t.width ≤ t.pitch0) × (t.width ≤ t.pitch1) ×
+        (((t.rows ≡ 1) ⊎ ((t.pitch0 ≡ t.width) × (t.pitch1 ≡ t.width))) → t.rows * t.width ≤ 33554432) ×
+        (t.len0 ≡ (t.rows - 1) * t.pitch0 + t.width) ×
+        (t.len0 < 4294967296) ×
+        (t.off0 + t.len0 ≤ within0.bytes) ×
+        (t.len1 ≡ (t.rows - 1) * t.pitch1 + t.width) ×
+        (t.len1 < 4294967296) ×
+        (t.off1 + t.len1 ≤ within1.bytes)
+    }
+{
+    let mut written: usize = 0;
+    let mut needed: u64 = 0;
+    let mut truncated = false;
+    let mut has_prev = false;
+    let mut prev = ZERO_TRANSFER;
+    let mut i: usize = 0;
+    while i < moves.len() {
+        let step = step_move(within0, within1, has_prev, prev, moves[i]);
+        if step.decision >= STEP_REJECT_SIZE {
+            return PlanSummary { count: 0, status: step.decision };
+        }
+        if step.decision == STEP_EXTEND {
+            prev = step.transfer;
+            if !truncated && written > 0 {
+                write_slot(out, written - 1, step.transfer);
+            }
+        } else if step.decision == STEP_START_NEW {
+            let Some(next_needed) = needed.checked_add(1) else {
+                return PlanSummary { count: 0, status: PLAN_REJECT_OVERFLOW };
+            };
+            needed = next_needed;
+            prev = step.transfer;
+            has_prev = true;
+            if !truncated && written < out.len() {
+                write_slot(out, written, step.transfer);
+                written += 1;
+            } else {
+                truncated = true;
+            }
+        } else {
+            let Some(next_needed) = needed.checked_add(step.pieces) else {
+                return PlanSummary { count: 0, status: PLAN_REJECT_OVERFLOW };
+            };
+            needed = next_needed;
+            let room = (out.len() - written) as u64;
+            if !truncated && step.pieces <= room {
+                written = emit_split_pieces(
+                    within0,
+                    within1,
+                    step.split_off0,
+                    step.split_off1,
+                    step.split_bytes,
+                    step.pieces,
+                    out,
+                    written,
+                );
+            } else {
+                truncated = true;
+            }
+            prev = step.transfer;
+            has_prev = true;
+        }
+        i += 1;
+    }
+    if truncated {
+        PlanSummary { count: needed, status: PLAN_BUFFER_TOO_SMALL }
+    } else {
+        PlanSummary { count: needed, status: PLAN_OK }
+    }
+}
