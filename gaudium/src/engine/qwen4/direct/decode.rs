@@ -1250,20 +1250,79 @@ fn run(
     live.set_phase("closing", "releasing Direct-SCAL");
     let looked = reports::last_look(&mut session);
     let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
-    let outcome = match taps.map(|t| t.close(None)).transpose() {
-        Ok(_) => outcome,
-        Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
-    };
-    if let Err(e) = reports::end(session, looked) {
-        // The load can fail before there is an Engine to drop. In either
-        // case the server must suppress further card acquisition on failure.
-        let reason = match outcome {
-            Ok(()) => format!("Direct-SCAL close: {e}"),
-            Err(problem) => format!("{problem}, Direct-SCAL close: {e}"),
-        };
-        return Err(direct_close::keep_closed(&load.teardown, reason).into());
+    let retired = taps.map_or(Ok(()), |t| t.close(None));
+    let outcome = closed_behind(outcome, "Direct NIC", retired, &load.teardown);
+    // The load can fail before there is an Engine to drop. In either
+    // case the server must suppress further card acquisition on failure.
+    closed_behind(outcome, "Direct-SCAL", reports::end(session, looked), &load.teardown)
+}
+
+/// What an owner comes to behind the step `what` of its close, which ended as `closed`: every error once,
+/// the earlier ones first ([`direct_close::both`]). A step that failed keeps the card closed and is noted at
+/// once, ahead of the next step. Behind one that did not, `outcome` stays as it is, with its type.
+// TODO(rusty-bends-overhaul): no step of a close takes an earlier error back, and none fails without a note.
+fn closed_behind(outcome: Result<()>, what: &str, closed: std::result::Result<(), impl std::fmt::Display>, teardown: &Teardown) -> Result<()> {
+    let Err(e) = closed else { return outcome };
+    direct_close::both(outcome, Err(format!("{what} close: {e}"))).map_err(|e| direct_close::keep_closed(teardown, e.to_string()).into())
+}
+
+/// Every way the work, the readers and the session of an owner can end together: each error is told once and
+/// in order, to the caller as in the note, and only a failed close leaves a note.
+#[cfg(test)]
+#[test]
+fn an_owner_tells_its_own_error_and_those_of_its_close() {
+    use crate::engine::direct_experts::reports::tests::Fake;
+    const WORK: &str = "Direct verifier readback mismatch";
+    const NIC: &str = "mailbox did not settle";
+    // (the session's own: its engines never answer)
+    const SESSION: &str = "a report is missing";
+    for case in 0u8..8 {
+        let [work, nic, lost] = [1, 2, 4].map(|bit| case & bit != 0);
+        let teardown = Teardown::default();
+        let mut session = if lost { Fake::silent() } else { Fake::default() };
+        let looked = reports::look_within(&mut session, Duration::ZERO);
+        let outcome = if work { Err(Failed::step_refused(WORK).into()) } else { Ok(()) };
+        let outcome = closed_behind(outcome, "Direct NIC", if nic { Err(NIC) } else { Ok(()) }, &teardown);
+        assert_eq!(teardown.lock().unwrap().is_some(), nic, "noted before the session closes");
+        let outcome = closed_behind(outcome, "Direct-SCAL", reports::end(session, looked), &teardown);
+        let steps = [
+            work.then(|| Failed::step_refused(WORK).to_string()),
+            nic.then(|| format!("Direct NIC close: {NIC}")),
+            lost.then(|| format!("Direct-SCAL close: {SESSION}")),
+        ];
+        let told = steps.into_iter().flatten().collect::<Vec<_>>().join("; then ");
+        assert_eq!(outcome.as_ref().map_err(|e| e.to_string()).err().unwrap_or_default(), told);
+        let note = teardown.lock().unwrap().clone();
+        assert_eq!(note, (nic || lost).then(|| told.clone()));
+        // (an error that is still typed can be told apart by its kind, a joined one cannot)
+        if let Err(e) = outcome {
+            assert_eq!(e.is::<Failed>(), !(nic || lost), "a clean close keeps the type");
+            direct_close::owner_ended(Ok(Err(e.to_string())), "Direct-SCAL", &teardown);
+            assert_eq!(teardown.lock().unwrap().as_deref(), Some(told.as_str()), "the owner's end adds nothing");
+        }
     }
-    outcome
+}
+
+/// A cause that several steps give is not told again without its step.
+#[cfg(test)]
+#[test]
+fn an_owner_tells_a_cause_that_its_close_repeats_once() {
+    const LOST: &str = "completion timeout";
+    let close = |work: &str, nic: Option<&str>, session: Option<&str>| {
+        // (a load notes a failed session before it closes)
+        let teardown = Teardown::default();
+        direct_close::keep_closed(&teardown, work);
+        let ends = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
+        let outcome = closed_behind(Err(work.into()), "Direct NIC", ends(nic), &teardown);
+        let outcome = closed_behind(outcome, "Direct-SCAL", ends(session), &teardown).unwrap_err().to_string();
+        assert_eq!(teardown.lock().unwrap().as_deref(), Some(outcome.as_str()));
+        outcome
+    };
+    assert_eq!(close(LOST, Some(LOST), None), "Direct NIC close: completion timeout");
+    assert_eq!(close(LOST, None, Some(LOST)), "Direct-SCAL close: completion timeout");
+    assert_eq!(close(LOST, Some(LOST), Some(LOST)), "Direct NIC close: completion timeout; then Direct-SCAL close: completion timeout");
+    let nested = "verify, Direct NIC close: completion timeout";
+    assert_eq!(close(nested, Some(LOST), Some("free")), "verify, Direct NIC close: completion timeout; then Direct-SCAL close: free");
 }
 
 #[cfg(test)]
