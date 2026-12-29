@@ -33,6 +33,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod crc;
+pub(crate) use crc::crc32c;
+
 pub const FLAG_DIR: &str = "--prompt-store";
 pub const FLAG_SAVE: &str = "--prompt-save";
 pub const FLAG_LIMIT: &str = "--prompt-store-gb";
@@ -1144,40 +1147,6 @@ pub(crate) fn free_bytes(dir: &Path) -> Result<u64, String> {
     Ok(s.bavail.saturating_mul(s.frsize))
 }
 
-/// CRC-32C (Castagnoli) of `data`, going on from `crc`.
-pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("sse4.2") {
-        // SAFETY: the processor has the instruction.
-        return unsafe { crc32c_sse(crc, data) };
-    }
-    crc32c_bytes(crc, data)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse(crc: u32, data: &[u8]) -> u32 {
-    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
-    let (words, tail) = data.as_chunks::<8>();
-    let mut c = u64::from(!crc);
-    for w in words {
-        c = _mm_crc32_u64(c, u64::from_le_bytes(*w));
-    }
-    let mut c = c as u32;
-    for &b in tail {
-        c = _mm_crc32_u8(c, b);
-    }
-    !c
-}
-
-fn crc32c_bytes(crc: u32, data: &[u8]) -> u32 {
-    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        std::array::from_fn(|i| (0..8).fold(i as u32, |c, _| (c >> 1) ^ if c & 1 != 0 { 0x82F6_3B78 } else { 0 }))
-    });
-    !data.iter().fold(!crc, |c, &b| (c >> 8) ^ table[((c ^ u32::from(b)) & 255) as usize])
-}
-
 /// What `f` returns, which a hanging drive must not hold up (a test that fails, not one that never ends).
 #[cfg(test)]
 pub(crate) fn at_once<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -1651,9 +1620,9 @@ mod tests {
     fn both_checksums_are_crc32c() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 31) as u8).collect();
         assert_eq!(crc32c(0, b"123456789"), 0xE306_9283);
-        assert_eq!(crc32c_bytes(0, b"123456789"), 0xE306_9283);
+        assert_eq!(crc::crc32c_bytes(0, b"123456789"), 0xE306_9283);
         for n in [0, 1, 7, 8, 9, 999] {
-            assert_eq!(crc32c(crc32c(0, &data[..n]), &data[n..]), crc32c_bytes(0, &data));
+            assert_eq!(crc32c(crc32c(0, &data[..n]), &data[n..]), crc::crc32c_bytes(0, &data));
         }
     }
 

@@ -1,0 +1,123 @@
+#!/bin/bash
+# The shared Direct planner as a native OpenRattle program (gaudium/rattle/planner):
+#   RATTLE_HOME=/path/to/openrattle/rattle tools/rattle/planner build OUT
+#   RATTLE_HOME=/path/to/openrattle/rattle tools/rattle/planner check [PROGRAM]
+#   RATTLE_HOME=... RATTLE_PROOFS=... tools/rattle/planner prove [LOG]
+#
+# build  compiles the engine's planner files and the program's words with `rattle build --unproved`,
+#        with the checks of `bounds.rt` compiled in. No proof runs: OUT is a skipped-proof binary.
+#        OUT.unproved (the same bytes) and OUT.rattle-link.json say so, in the form that
+#        `tools/rattle/verify --inspect-binary OUT --provenance OUT.rattle-link.json` reads.
+# check  gives the requests of gaudium/tests/direct_planner.rs to PROGRAM and takes no answer but
+#        the one Rust gives. With no PROGRAM it builds one first. PROGRAM may be the proved program
+#        of the Bazel target //:direct_planner.program.
+# prove  checks the library theorem of the same files with tools/rattle/prove. It emits no binary.
+#
+# The three are distinct evidence (docs/rattle.md, docs/direct-planner.md).
+set -euo pipefail
+
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+engine=$(cd "$here/../../gaudium" && pwd)
+crate=$engine/rattle/planner
+name=direct_planner
+feature=proved-bounds
+test_name=the_native_planner_answers_as_rust_does
+die() { echo "tools/rattle/planner: $*" >&2; exit 2; }
+
+build() {
+  local out=$1 identity_env compiler library std=() below=() crates=() before="" c
+  [ -n "$out" ] || die "build: which output file?"
+  mkdir -p "$(dirname "$out")"
+  out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
+
+  # Fail closed unless RATTLE_HOME points to a verified OpenRattle checkout with the pinned library.
+  identity_env=$("$here/identity.py" --mode build --format shell) || exit $?
+  eval "$identity_env"
+  compiler=$RATTLE_COMPILER
+  library=$RATTLE_LIBRARY
+  read -r -a std <<< "$RATTLE_STD_CRATES"
+
+  # Each crate of the library is given with those before it, which are all it may name.
+  for c in "${std[@]}"; do
+    crates+=("$c=$library/$c/$c.rti$before")
+    before+=",$c"
+    below+=("$c")
+  done
+  [ "${#below[@]}" -gt 0 ] || die "the OpenRattle identity names no library crate"
+
+  # Nothing of an earlier build stays beside a new one, least of all a claim of another kind.
+  rm -f "$out" "$out.unproved" "$out.verdict" "$out.verdict.axioms" "$out.rattle-link.json"
+  (cd "$crate" && "$compiler" build --unproved --crate-name "$name" --edition "$name/2021" \
+    --feature "$name/$feature" --output "$out.new" --library-crates "$(IFS=,; echo "${below[*]}")" \
+    "${crates[@]}" "$name=src/main.rs,core,std") || { rm -f "$out.new"; die "rattle build --unproved failed"; }
+  mv -f "$out.new" "$out"
+  cp -f "$out" "$out.unproved"
+
+  python3 - "$out" "$crate" "$name" "$feature" "$compiler" "$RATTLE_SOURCE_COMMIT" "$RATTLE_STDLIB_SHA256" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+
+out, crate, name, feature, compiler, commit, stdlib_sha = sys.argv[1:8]
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+# The links of src/ are read as the engine's files that they name.
+sources = sorted(p for p in Path(crate, "src").iterdir() if p.is_file())
+record = {
+    "schema_version": 1,
+    "link_mode": "rattle build --unproved",
+    "proof_status": "skipped_proof_binary",
+    "asm_selection": "reference_body_only",
+    "crate_name": name,
+    "crate_edition": "2021",
+    "crate_features": [feature],
+    "output_name": Path(out).name,
+    "output_sha256": sha256_file(Path(out)),
+    "compiler_sha256": sha256_file(Path(compiler)),
+    "source_commit": commit,
+    "stdlib_sha256": stdlib_sha,
+    "sources": [{"name": p.name, "sha256": sha256_file(p)} for p in sources],
+    "note": "No proof ran for this binary. tools/rattle/planner prove checks the library theorem of "
+            "the same files and emits no binary; neither certifies the other.",
+}
+tmp = Path(f"{out}.rattle-link.json.tmp.{os.getpid()}")
+tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+os.replace(tmp, f"{out}.rattle-link.json")
+PY
+  echo "    Compiled the Direct planner (unproved, with $feature): $out" >&2
+}
+
+check() {
+  local program=${1:-}
+  if [ -z "$program" ]; then
+    program=${CARGO_TARGET_DIR:-$engine/target}/rattle-planner/$name
+    build "$program"
+  fi
+  [ -x "$program" ] || die "check: not a program: $program"
+  program=$(cd "$(dirname "$program")" && pwd)/$(basename "$program")
+  check_log=$(mktemp)
+  trap 'rm -f "$check_log"' EXIT
+  (cd "$engine" && GAUDIUM_DIRECT_PLANNER=$program "${RATTLE_CARGO:-cargo}" test --locked --test "$name" -- \
+    --ignored --exact "$test_name" --nocapture) 2>&1 | tee "$check_log"
+  # A filter that matches no test gives no evidence.
+  grep -q "^test $test_name \.\.\. ok$" "$check_log" || die "check: $test_name did not pass"
+  grep -q "^test result: ok\. 1 passed; 0 failed" "$check_log" || die "check: expected exactly one passing test"
+}
+
+prove() {
+  RATTLE_PROVE_DIR=$crate RATTLE_PROVE_TARGET=//:$name exec "$here/prove" "$@"
+}
+
+command=${1:-}
+[ $# -gt 0 ] && shift
+case $command in
+  build) [ $# -eq 1 ] || die "usage: planner build OUT"; build "$1" ;;
+  check) [ $# -le 1 ] || die "usage: planner check [PROGRAM]"; check "$@" ;;
+  prove) [ $# -le 1 ] || die "usage: planner prove [LOG]"; prove "$@" ;;
+  *) die "usage: planner build OUT | check [PROGRAM] | prove [LOG]" ;;
+esac

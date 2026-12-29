@@ -1,8 +1,10 @@
 #!/bin/bash
-# Checks the OpenRattle library theorem for gaudium/rattle/rt and reports its scope.
+# Checks OpenRattle proofs in three distinct modes and reports their exact scope.
 #
 # Usage:
-#   RATTLE_HOME=/path/to/openrattle/rattle RATTLE_PROOFS=/path/to/bazel-root tools/rattle/prove [LOG]
+#   RATTLE_HOME=/path/to/openrattle/rattle RATTLE_PROOFS=/path/to/bazel-root \
+#     tools/rattle/prove [--mode library|program|test] [LOG]
+#   Keeps each run's log under RATTLE_PROOFS/logs and optionally copies it to LOG.
 #
 # Optional environment variables:
 #   BAZEL               Path to Bazelisk/Bazel binary
@@ -10,12 +12,22 @@
 #   JOBS                Max Bazel jobs (default: 3)
 #   BAZEL_MEMORY_MB     Bazel local memory resource limit in MB (default: 16000)
 #   RATTLE_PROVE_DIR    Bazel workspace directory (default: gaudium/rattle/rt)
-#   RATTLE_PROVE_TARGET Bazel target to build (default: //:gaudium_rt)
+#   RATTLE_PROVE_TARGET Bazel target to check (default: //:gaudium_rt)
+#   RATTLE_PROVE_MODE   Proof mode: library (default), program, or test
 #   RATTLE_PROVE_REPORT Optional path to write a JSON proof report
 #
-# Note: `gaudium_rt` is a `rattle_library` target. Passing here establishes a
-# library theorem (`proof_kind=library_theorem_only`), NOT an executable verdict
-# and NOT the unproved mixed-host binary linked by tools/rattle/cargo.
+# Modes stay strictly distinct in both checks and reports:
+#   library  builds a `rattle_library` and checks `<name>.typing` + `<name>.theorem`
+#            (`proof_kind=library_theorem_only`, emits no executable).
+#   program  builds a proved `rattle_binary` and checks byte-identical `<name>.verdict`,
+#            no `.unproved`/`.unjoined`, empty/missing `.verdict.axioms`, and checked
+#            `<name>.theorem` (`proof_kind=proved_verdict_binary`).
+#   test     runs a proved `rattle_test` via `bazel test --nocache_test_results`, checks
+#            the proved harness verdict/theorem, the tested crate's linked theorem, and
+#            the real passed test count (`proof_kind=proved_test_verdict`).
+# A partial result can exit 0 when some artifacts could not be bound to this run.
+# Require status "passed" and the intended verified_proof_kind in the JSON report.
+# None of these modes certifies an unproved mixed-host binary linked by tools/rattle/cargo.
 set -uo pipefail
 
 here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
@@ -23,15 +35,81 @@ repo_root=$(cd "$here/../.." && pwd)
 default_prove_dir="$repo_root/gaudium/rattle/rt"
 prove_dir=${RATTLE_PROVE_DIR:-$default_prove_dir}
 prove_target=${RATTLE_PROVE_TARGET:-//:gaudium_rt}
+prove_mode=${RATTLE_PROVE_MODE:-library}
 expected_compiler_label="@rattle//:bootstrapped"
 
 die() { echo "tools/rattle/prove: $*" >&2; exit 2; }
+
+# Never leave a stale passing report from an earlier run if this invocation fails early.
+prove_report=""
+if [ -n "${RATTLE_PROVE_REPORT:-}" ]; then
+  case "$RATTLE_PROVE_REPORT" in
+    /*) prove_report=$RATTLE_PROVE_REPORT ;;
+    *) prove_report="$PWD/$RATTLE_PROVE_REPORT" ;;
+  esac
+fi
+
+clear_previous_report() {
+  if [ -n "$prove_report" ]; then
+    rm -f -- "$prove_report" || die "cannot clear previous proof report"
+  fi
+}
+# Help leaves prior evidence alone. A malformed build request must invalidate it.
+usage_error() { clear_previous_report; die "$@"; }
+
+log_arg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode)
+      [ $# -ge 2 ] || usage_error "--mode requires an argument (library, program, or test)"
+      prove_mode=$2
+      shift 2
+      ;;
+    --mode=*)
+      prove_mode=${1#--mode=}
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,/^[^#]/{ /^#/p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit $?
+      ;;
+    --)
+      shift
+      [ $# -le 1 ] || usage_error "unexpected extra arguments: $*"
+      [ $# -eq 1 ] && log_arg=$1
+      break
+      ;;
+    -*)
+      usage_error "unknown option: $1"
+      ;;
+    *)
+      [ -z "$log_arg" ] || usage_error "unexpected extra argument: $1"
+      log_arg=$1
+      shift
+      ;;
+  esac
+done
+
+clear_previous_report
+case "$log_arg" in
+  "") log_dest="" ;;
+  /*) log_dest=$log_arg ;;
+  *) log_dest="$PWD/$log_arg" ;;
+esac
+
+case "$prove_mode" in
+  library|program) bazel_cmd="build" ;;
+  test) bazel_cmd="test" ;;
+  *) die "unsupported mode '$prove_mode' (expected library, program, or test)" ;;
+esac
 
 # Fail closed unless RATTLE_HOME points to a verified OpenRattle checkout.
 identity_env=$("$here/identity.py" --mode prove --format shell) || exit $?
 eval "$identity_env"
 
 [ -n "${RATTLE_PROOFS:-}" ] || die "RATTLE_PROOFS must be set to a Bazel output_user_root directory"
+# Resolve once, before changing workspaces, so relative roots also share actions.
+RATTLE_PROOFS=$(realpath -m -- "$RATTLE_PROOFS") || die "cannot resolve RATTLE_PROOFS"
 cd "$prove_dir" || die "cannot cd to $prove_dir"
 prove_dir_abs=$(pwd)
 
@@ -45,14 +123,25 @@ fi
 
 jobs=${JOBS:-3}
 mem_mb=${BAZEL_MEMORY_MB:-16000}
-log=${1:-$RATTLE_PROOFS/last.log}
-mkdir -p "$RATTLE_PROOFS/tmp" "$(dirname "$log")"
 export TMPDIR=$RATTLE_PROOFS/tmp
-bep_file="$RATTLE_PROOFS/tmp/prove-bep.$$.json"
-rm -f "$bep_file"
-trap 'rm -f "$bep_file"' EXIT
+mkdir -p -- "$TMPDIR" "$RATTLE_PROOFS/logs" || die "cannot create proof directories"
+bep_file=$(mktemp -- "$TMPDIR/prove-bep.XXXXXXXXXX.json") || die "cannot create build event file"
+staged_report=""
+if [ -n "$prove_report" ]; then
+  staged_report=$(mktemp -- "$TMPDIR/prove-report.XXXXXXXXXX.json") || die "cannot create staged report file"
+fi
+cleanup() {
+  [ -n "${bep_file:-}" ] && rm -f -- "$bep_file"
+  [ -n "${staged_report:-}" ] && rm -f -- "$staged_report"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# The log determines the open-goal count. Never read a caller-shared destination.
+log=$(mktemp -- "$RATTLE_PROOFS/logs/prove.XXXXXXXXXX.log") || die "cannot create proof log"
 
 bazel_args=(
+  "--disk_cache=$RATTLE_PROOFS/proof-actions"
   "--override_module=rattle=$RATTLE_HOME"
   "--@rattle//bazel:rattle=$expected_compiler_label"
   "--build_event_json_file=$bep_file"
@@ -65,320 +154,53 @@ bazel_args=(
 if [ -n "${RATTLE_REPO_CACHE:-}" ]; then
   bazel_args+=("--repository_cache=$RATTLE_REPO_CACHE")
 fi
+if [ "$prove_mode" = "test" ]; then
+  bazel_args+=(
+    "--nocache_test_results"
+    "--test_output=all"
+  )
+fi
 
 s=$(date +%s%N)
+sources_before=$(python3 "$here/verdict.py" --fingerprint-workspace "$prove_dir_abs") || die "cannot fingerprint workspace sources"
 nice -n 10 "$bazel_bin" \
+  --bazelrc="$here/proof-cache.bazelrc" \
   --output_user_root="$RATTLE_PROOFS" \
   --host_jvm_args=-Xmx3g \
   --max_idle_secs=900 \
-  build "${bazel_args[@]}" "$prove_target" > "$log" 2>&1
+  "$bazel_cmd" "${bazel_args[@]}" "$prove_target" > "$log" 2>&1
 r=$?
 elapsed_ms=$((($(date +%s%N) - s) / 1000000))
 echo "exit $r in ${elapsed_ms} ms, log $log"
 
-python3 - "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
+python3 "$here/verdict.py" \
+  "$prove_mode" "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
   "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
-  "${RATTLE_PROVE_REPORT:-}" "$RATTLE_COMPILER_STAMP" <<'PY'
-import hashlib
-import json
-import re
-import sys
-from pathlib import Path
-from urllib.parse import unquote, urlparse
+  "$staged_report" "$RATTLE_COMPILER_STAMP" "$sources_before"
+result=$?
 
-(
-    log_path,
-    bep_path,
-    rc_str,
-    target,
-    prove_dir_str,
-    repo_root_str,
-    commit,
-    compiler_sha,
-    expected_compiler_label,
-    report_path,
-    compiler_stamp,
-) = sys.argv[1:12]
-rc = int(rc_str)
-prove_dir = Path(prove_dir_str)
-repo_root = Path(repo_root_str)
+publish_file() {
+  local src=$1 dst=$2 label=$3
+  local dst_dir copy
+  dst_dir=$(dirname -- "$dst")
+  mkdir -p -- "$dst_dir" || die "cannot create $label directory $dst_dir"
+  if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+    cat -- "$src" > "$dst" || die "cannot write $label to $dst"
+  else
+    copy=$(mktemp -- "$dst_dir/.prove.XXXXXXXXXX") || die "cannot stage $label in $dst_dir"
+    if ! cp -- "$src" "$copy" || ! mv -fT -- "$copy" "$dst"; then
+      rm -f -- "$copy"
+      die "cannot publish $label to $dst"
+    fi
+  fi
+}
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-def sha256_workspace_inputs(root: Path) -> str:
-    h = hashlib.sha256()
-    exts = {".rt", ".rs", ".antt"}
-    names = {"BUILD.bazel", "MODULE.bazel", "BUILD"}
-    files = sorted(
-        p.relative_to(root)
-        for p in root.rglob("*")
-        if p.is_file() and (p.suffix in exts or p.name in names)
-    )
-    for rel in files:
-        digest = sha256_file(root / rel)
-        h.update(f"{digest}  {rel.as_posix()}\n".encode("utf-8"))
-    return h.hexdigest()
-
-def normalize_label(label: str) -> str:
-    lbl = label.strip()
-    if lbl.startswith("@@//"):
-        lbl = lbl[2:]
-    elif lbl.startswith("@//"):
-        lbl = lbl[1:]
-    if ":" not in lbl and lbl.startswith("//"):
-        pkg = lbl[2:]
-        if pkg:
-            lbl = f"//{pkg}:{pkg.rsplit('/', 1)[-1]}"
-    return lbl
-
-def expected_crate_and_package(label: str) -> tuple[str, str]:
-    norm = normalize_label(label)
-    if not norm.startswith("//") or ":" not in norm:
-        raise ValueError(f"unsupported target label format: {label!r}")
-    pkg, name = norm[2:].split(":", 1)
-    return pkg, name
-
-def uri_to_path(uri: str) -> Path | None:
-    if not uri:
-        return None
-    if uri.startswith("file://"):
-        return Path(unquote(urlparse(uri).path))
-    if uri.startswith("/"):
-        return Path(uri)
-    return None
-
-def parse_bep(path: Path, want_label: str) -> dict:
-    events = []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        events.append(json.loads(raw))
-
-    named_sets: dict[str, dict] = {}
-    target_completed = None
-    compiler_flags = []
-    output_group_flags = []
-    want_norm = normalize_label(want_label)
-
-    for ev in events:
-        ev_id = ev.get("id", {})
-        if "namedSet" in ev_id and "namedSetOfFiles" in ev:
-            named_sets[ev_id["namedSet"]["id"]] = ev["namedSetOfFiles"]
-        if "optionsParsed" in ev:
-            for opt in ev["optionsParsed"].get("cmdLine", []) + ev["optionsParsed"].get("explicitCmdLine", []):
-                if opt.startswith("--@rattle//bazel:rattle="):
-                    compiler_flags.append(opt.split("=", 1)[1])
-                if opt.startswith("--output_groups="):
-                    output_group_flags.append(opt.split("=", 1)[1])
-        if "targetCompleted" in ev_id and "completed" in ev:
-            lbl = normalize_label(ev_id["targetCompleted"].get("label", ""))
-            if lbl == want_norm:
-                target_completed = ev["completed"]
-
-    def collect_fileset(set_id: str, seen: set[str]) -> list[Path]:
-        if set_id in seen or set_id not in named_sets:
-            return []
-        seen.add(set_id)
-        node = named_sets[set_id]
-        out: list[Path] = []
-        for f in node.get("files", []):
-            p = uri_to_path(f.get("uri", ""))
-            if p is not None:
-                out.append(p)
-        for child in node.get("fileSets", []):
-            cid = child.get("id")
-            if cid:
-                out.extend(collect_fileset(cid, seen))
-        return out
-
-    target_files: list[Path] = []
-    if target_completed is not None:
-        for f in target_completed.get("importantOutput", []):
-            p = uri_to_path(f.get("uri", ""))
-            if p is not None:
-                target_files.append(p)
-        seen: set[str] = set()
-        for og in target_completed.get("outputGroup", []):
-            for fs in og.get("fileSets", []):
-                fid = fs.get("id")
-                if fid:
-                    target_files.extend(collect_fileset(fid, seen))
-
-    # Deduplicate preserving order
-    unique_files = list(dict.fromkeys(target_files))
-    return {
-        "target_completed": target_completed,
-        "target_success": bool(target_completed and target_completed.get("success", False)),
-        "target_files": unique_files,
-        "compiler_flags": compiler_flags,
-        "output_group_flags": output_group_flags,
-    }
-
-sys.path.insert(0, str(repo_root / "tools" / "rattle"))
-from theorem import parse_checked_library_proof
-
-goals = 0
-errors = []
-with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-    for line in fh:
-        if m := re.match(r"error: (.*)", line):
-            errors.append(m.group(1)[:200])
-            print(m.group(1)[:200])
-        if re.match(r"\s+goal ", line):
-            goals += 1
-            print("   ", line.strip()[:420])
-
-print(goals, "open goals")
-
-failure_reasons = []
-theorem_summary = None
-typing_sha = None
-theorem_sha = None
-compiler_substituted = False
-proof_kind = "library_theorem_only"
-
-try:
-    pkg, crate_name = expected_crate_and_package(target)
-except ValueError as exc:
-    pkg, crate_name = "", ""
-    failure_reasons.append(str(exc))
-
-if rc != 0:
-    failure_reasons.append(f"bazel exited with status {rc}")
-if goals != 0:
-    failure_reasons.append(f"{goals} open goals")
-
-bep_file = Path(bep_path)
-bep_info = None
-if rc == 0:
-    if not bep_file.is_file() or bep_file.stat().st_size == 0:
-        failure_reasons.append("missing or empty Bazel build event JSON (--build_event_json_file); cannot verify target outputs")
-    else:
-        try:
-            bep_info = parse_bep(bep_file, target)
-        except Exception as exc:
-            failure_reasons.append(f"failed to parse Bazel build event JSON: {exc}")
-
-if rc == 0 and bep_info is not None:
-    if not bep_info["target_success"]:
-        failure_reasons.append(f"BEP did not record successful completion of target {target}")
-    if bep_info["compiler_flags"]:
-        final_compiler_flag = bep_info["compiler_flags"][-1]
-        if final_compiler_flag != expected_compiler_label:
-            compiler_substituted = True
-            failure_reasons.append(
-                f"compiler label substituted: expected {expected_compiler_label}, got {final_compiler_flag}"
-            )
-    if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
-        failure_reasons.append("output_groups=code requested (skips proofs)")
-
-    # Match ONLY the exact target's `<crate_name>.typing`, excluding external dependency artifacts.
-    target_typing_matches = []
-    for p in bep_info["target_files"]:
-        if p.name != f"{crate_name}.typing":
-            continue
-        posix = p.as_posix()
-        if "/external/" in posix:
-            continue
-        if pkg:
-            if not posix.endswith(f"/{pkg}/{crate_name}.typing"):
-                continue
-        else:
-            if not posix.endswith(f"/bin/{crate_name}.typing"):
-                continue
-        target_typing_matches.append(p)
-
-    if len(target_typing_matches) == 0:
-        failure_reasons.append(
-            f"target {target} produced no non-external {crate_name}.typing artifact in BEP (proof may have been skipped)"
-        )
-    elif len(target_typing_matches) > 1:
-        failure_reasons.append(
-            f"ambiguous {crate_name}.typing artifacts for {target}: {len(target_typing_matches)} matches"
-        )
-    else:
-        typing_file = target_typing_matches[0]
-        theorem_file = typing_file.with_suffix(".theorem")
-        if not typing_file.is_file() or typing_file.stat().st_size == 0:
-            failure_reasons.append(f"target {crate_name}.typing is missing or empty")
-        elif not theorem_file.is_file() or theorem_file.stat().st_size == 0:
-            failure_reasons.append(f"target {crate_name}.theorem beside {crate_name}.typing is missing or empty")
-        else:
-            typing_sha = sha256_file(typing_file)
-            theorem_sha = sha256_file(theorem_file)
-            try:
-                theorem_summary = parse_checked_library_proof(
-                    theorem_file, typing_file, crate_name, expected_stamp=compiler_stamp
-                )
-            except ValueError as exc:
-                failure_reasons.append(f"invalid or unbound proof artifacts for {crate_name}: {exc}")
-            else:
-                if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
-                    failure_reasons.append(f"missing or incomplete checked link theorem for {crate_name}")
-                if theorem_summary["proved_claims"] == 0:
-                    failure_reasons.append(
-                        f"theorem for {crate_name} contains 0 proved Rattle-{crate_name}-crate-link-claims "
-                        f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
-                    )
-                if theorem_summary["axioms_count"] > 0:
-                    failure_reasons.append(
-                        f"unexpected axioms in {crate_name} theorem: "
-                        f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms'] + theorem_summary['logic_axioms']}"
-                    )
-
-status = "passed" if not failure_reasons else "failed"
-if status == "passed":
-    print(
-        f"proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
-        f"claims={theorem_summary['proved_claims']} axioms={theorem_summary['axioms_count']} "
-        f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
-    )
-else:
-    for reason in failure_reasons:
-        print(f"tools/rattle/prove: FAIL: {reason}", file=sys.stderr)
-
-try:
-    workspace_rel = prove_dir.resolve().relative_to(repo_root.resolve()).as_posix()
-except ValueError:
-    workspace_rel = "<external>"
-
-is_default_target = (
-    workspace_rel == "gaudium/rattle/rt" and normalize_label(target) == "//:gaudium_rt"
-)
-
-if report_path:
-    report = {
-        "schema_version": 2,
-        "proof_kind": proof_kind,
-        "produces_executable": False,
-        "certifies_unproved_mixed_host_binary": False,
-        "workspace_rel": workspace_rel,
-        "target": normalize_label(target),
-        "crate_name": crate_name,
-        "is_default_gaudium_rt_target": is_default_target,
-        "compiler_label": expected_compiler_label,
-        "compiler_substituted": compiler_substituted,
-        "status": status,
-        "bazel_exit_code": rc,
-        "open_goals": goals,
-        "errors": errors,
-        "failure_reasons": failure_reasons,
-        "openrattle_commit": commit,
-        "compiler_sha256": compiler_sha,
-        "compiler_stamp": compiler_stamp,
-        "workspace_sources_sha256": sha256_workspace_inputs(prove_dir),
-        "typing_sha256": typing_sha,
-        "theorem_sha256": theorem_sha,
-        "theorem": theorem_summary,
-    }
-    Path(report_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(report_path).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-sys.exit(0 if status == "passed" else (rc if rc != 0 else 1))
-PY
+# Publish optional log copy BEFORE publishing the JSON report so a log publication
+# failure can never exit nonzero while leaving a passing report behind.
+if [ -n "$log_dest" ]; then
+  publish_file "$log" "$log_dest" "log"
+fi
+if [ -n "$prove_report" ] && [ -s "$staged_report" ]; then
+  publish_file "$staged_report" "$prove_report" "report"
+fi
+exit "$result"

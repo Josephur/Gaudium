@@ -8,10 +8,7 @@ use super::{
     super::{abi::grid, point::rows::Rows, Program},
     bytes, Kind, Node,
 };
-use crate::synapse::{
-    ffi::SynDataType,
-    graph::{GraphBuilder, NodeIoView, TensorId},
-};
+use crate::graph::{DataType as SynDataType, GraphBuilder, NodeIoView, TensorId};
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,

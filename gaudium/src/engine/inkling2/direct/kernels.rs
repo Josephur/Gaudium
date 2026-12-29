@@ -14,7 +14,7 @@
 //! 24 cores.
 
 use crate::engine::direct_abi::{pin, tensor, TableKernel, HALVES};
-use crate::synapse::ffi::SynDataType as Ty;
+use crate::graph::DataType as Ty;
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,

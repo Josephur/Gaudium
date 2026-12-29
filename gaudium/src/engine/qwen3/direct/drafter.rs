@@ -4,7 +4,7 @@
 //! passes of their graphs.
 use super::{program_context, whole_pages, ModelSpec, KV_CHUNK, LOOK_BACK};
 use crate::engine::qwen3::spec::{self, dflash2::DFlash2Cfg, dspine::DSpineCfg};
-use crate::synapse::graph::{GraphBuilder, TensorId};
+use crate::graph::{GraphBuilder, TensorId};
 
 type Reply<T> = std::result::Result<T, String>;
 
@@ -121,8 +121,8 @@ impl Drafter {
     /// The step that verifies `rows` rows and proposes the next block.
     pub fn step(&self, s: &ModelSpec, ctx: u64, rows: u64, slots: u64, kernels: &[(String, String)]) -> GraphBuilder {
         match self {
-            Self::DSpine(d) => spec::build_spec_step_graph(s, ctx, 1, rows, slots, Some(d), kernels),
-            Self::DFlash2(d) => spec::dflash2_step::build_step_graph(s, d, ctx, 1, rows, slots, kernels),
+            Self::DSpine(d) => spec::build_spec_step_graph_ir(s, ctx, 1, rows, slots, Some(d), kernels),
+            Self::DFlash2(d) => spec::dflash2_step::build_step_graph_ir(s, d, ctx, 1, rows, slots, kernels),
         }
     }
 
