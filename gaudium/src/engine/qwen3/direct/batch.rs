@@ -5576,7 +5576,7 @@ mod tests {
             let report = runtime::plans(&cfg, spec, &Proposals::Plain, false, Some(false)).unwrap();
             assert_eq!(report.len(), 1);
             let alone = runtime::plans(&config(1, ctx), spec, &Proposals::Plain, false, Some(false)).unwrap();
-            let (with, without) = (report[0].totals(), alone.last().unwrap().totals());
+            let (with, without) = (report[0].report.totals(), alone.last().unwrap().report.totals());
             assert_eq!([0, 1, 2].map(|i| with[i] - without[i]), [0, p.bytes[0], p.bytes[1]]);
             // Shelves are billed on top, in memory and in command pages, and change nothing else.
             let told = |rows| EngineConfig { park_told: Some((2, rows)), prefix_slots: 1, ..cfg.clone() };
@@ -5587,12 +5587,12 @@ mod tests {
             let pages = shelved.commands.command_pages - bare.commands.command_pages;
             assert!((1..=64).contains(&pages), "{lanes} x {ctx}: two shelves of {} rows take {pages} pages", shelved.keep.rows);
             let parked = runtime::plans(&told(1000), spec, &Proposals::Plain, false, Some(false)).unwrap();
-            assert_eq!(parked[0].part_bytes("kv-park"), shelved.bytes[3]);
+            assert_eq!(parked[0].report.part_bytes("kv-park"), shelved.bytes[3]);
             // So are the lanes' readers, with the rows kept for them (a plan ends on a whole page).
             let taps = readers(spec, lanes, ctx);
             // (the programs that write the radar's rows can take a larger command memory)
             let [with, without] = [Some(&taps), None].map(|t| {
-                let r = runtime::lanes_plan(&cfg, spec, &one, &[], None, t).unwrap();
+                let r = runtime::lanes_plan(&cfg, spec, &one, &[], None, t).unwrap().report;
                 r.total_bytes() - r.part_bytes("SCAL command memory")
             });
             let tapped = &Plan::of(&cfg, spec, &one, &[], Tapped::of(Some(&taps))).unwrap()[0];
@@ -5741,7 +5741,7 @@ mod tests {
         for (lanes, ctx) in [(4, 16_384), (2, 131_072)] {
             let (one, _) = shared(&spec, ctx);
             let images = EngineConfig { vision_max_patches: 4096, ..config(lanes, ctx) };
-            let plan = |cfg: &EngineConfig, vs| runtime::lanes_plan(cfg, &spec, &one, &[], vs, None).unwrap();
+            let plan = |cfg: &EngineConfig, vs| runtime::lanes_plan(cfg, &spec, &one, &[], vs, None).unwrap().report;
             let text = plan(&config(lanes, ctx), None);
             assert_eq!(plan(&images, None).totals(), text.totals(), "a load that takes text alone");
             let card = plan(&images, Some(&vs));

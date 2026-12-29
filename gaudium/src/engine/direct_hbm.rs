@@ -2,30 +2,29 @@
 //!
 //! SCAL's Gaudi 2 configuration gives its `global_hbm` pool "all the HBM that is not used for
 //! other pools" and fixes the other HBM pools (`hbm_shared`, `hbm_binary`). A session's data,
-//! private storage and command memory all come from those pools, so the plan's limit is the HBM
-//! the driver gives a user less the fixed pools. Planning and admission read the stated size,
-//! so every process decides the same; the open reads the driver's free count and refuses, with
-//! numbers, when something else still holds device memory.
+//! private storage and commands must fit their own pools. A plan using the whole shared pool may
+//! budget against the combined capacity of both pools. For an open, the driver's free count tells
+//! how much memory SCAL can partition into those pools; the SDK checks their actual free space.
 
 use super::multi_card::pci::{self, CardDeviceInfo, PciAddr};
 use super::EngineConfig;
 use crate::media::probe;
+use g2cf_exec::runtime::dag::{DagProfile, DagReservation};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// HBM SCAL's fixed pools take before `global_hbm` gets the rest: `hbm_shared` (128 MiB) and
-/// `hbm_binary` (32 MiB) in the Gaudi 2 configuration; the release override adds no HBM pool.
-/// Measured on an HL-225 (evidence A): `global_hbm` totals the driver's free bytes less 160 MiB
-/// and one 4 KiB page, and keeps 224 bytes of its own, so two pages more cover both.
-pub(crate) const SCAL_POOLS: u64 = (160 << 20) + 2 * 4096;
+/// The fixed binary pool and the allocator allowance, outside both session pools.
+/// Measured on an HL-225: the global pool is one page smaller than the driver's free count less
+/// both fixed pools, and keeps 224 bytes of its own. Two pages cover both deductions.
+pub(crate) const SCAL_OVERHEAD: u64 = (32 << 20) + 2 * 4096;
 
 /// The user HBM of the card that host tests and the mock engine plan for (an HL-225's stated size).
 pub(crate) const TEST_CARD_BYTES: u64 = 102_273_908_736;
 
-/// The most a session may plan on a card stating `card` user bytes.
-// TODO(rusty-bends-overhaul): limit(card) + SCAL_POOLS == card when card >= SCAL_POOLS, else 0.
+/// The combined global and shared budget on a card stating `card` user bytes.
+// TODO(rusty-bends-overhaul): limit(card) + SCAL_OVERHEAD == card when card >= SCAL_OVERHEAD, else 0.
 pub(crate) fn limit_of(card: u64) -> u64 {
-    card.saturating_sub(SCAL_POOLS)
+    card.saturating_sub(SCAL_OVERHEAD)
 }
 
 /// Usable HBM on a card of this size, tightened by the load's cap when present.
@@ -219,7 +218,7 @@ pub(crate) fn resolve_pci_cards_dram_with(
     Ok(out)
 }
 
-/// Resolves the stated user DRAM size (bytes, before subtracting [`SCAL_POOLS`]) for `placement`.
+/// Resolves the stated user DRAM size (bytes, before subtracting [`SCAL_OVERHEAD`]) for `placement`.
 ///
 /// - `Placement::Pci(list)`: parses and resolves every selected card, refusing any invalid,
 ///   duplicate, missing, or unreadable card, and returns the minimum DRAM across all selected cards.
@@ -393,7 +392,7 @@ pub(crate) fn check_single_worker_placement(cfg: &EngineConfig) -> Result<(), St
     Ok(())
 }
 
-/// Stated user DRAM size (bytes, before [`SCAL_POOLS`]) for `placement` on the active host
+/// Stated user DRAM size (bytes, before [`SCAL_OVERHEAD`]) for `placement` on the active host
 /// (or scoped [`TestFixture`] in tests).
 pub(crate) fn card_dram_for(placement: Placement<'_>) -> Result<Option<u64>, String> {
     #[cfg(test)]
@@ -542,12 +541,23 @@ pub(crate) fn is_no_room(why: &str) -> bool {
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Refuses a session of `planned` bytes that this card cannot hold, or whose memory another
-/// process still holds. Call before the open. The driver frees a context's memory when its last
-/// reference goes, which can be after the owner's close returned, so a shortage is waited out
-/// for up to [`WAIT`] (a stop request ends the wait).
-pub(crate) fn check_free(planned: u64) -> Result<(), String> {
-    CHECKS.note(room_for(planned))
+/// With the configured shared pool set aside, this many driver bytes must be free for an open.
+// TODO(rusty-bends-overhaul): global demand fits exactly when the driver's free count pays for it
+// beside the full shared pool, binary pool and allocator allowance.
+pub(crate) fn required_free(reservation: &DagReservation, profile: DagProfile) -> u64 {
+    reservation.need.global_hbm + profile.limits().hbm_shared + SCAL_OVERHEAD
+}
+
+/// Refuses an open whose pools the card cannot hold. The driver can release a context's memory
+/// after close returns. Wait up to [`WAIT`] for that release, or until a stop request.
+pub(crate) fn check_free(reservation: &DagReservation, profile: DagProfile) -> Result<(), String> {
+    if reservation.need.hbm_shared > profile.limits().hbm_shared {
+        return CHECKS.note(Err("Direct session needs more than the configured shared HBM pool".into()));
+    }
+    CHECKS.note(room_for(
+        super::shared::session_size::bytes(reservation),
+        required_free(reservation, profile),
+    ))
 }
 
 /// What [`check_free`] answered in this process.
@@ -583,19 +593,19 @@ pub(crate) fn refused_before_open() -> bool {
     CHECKS.never_opened()
 }
 
-fn room_for(planned: u64) -> Result<(), String> {
+fn room_for(planned: u64, required: u64) -> Result<(), String> {
     let node = probe::control_node()?;
-    if let Ok(limit) = limit() {
-        if planned > limit {
+    if let Ok(Some(card)) = card_dram_for(Placement::Default) {
+        if required > card {
             return Err(format!(
-                "this load plans {:.2} GiB, exceeds the card's {:.2} GiB budget",
-                gib(planned),
-                gib(limit)
+                "this load needs {:.2} GiB with the configured SCAL pools, exceeds the card's {:.2} GiB",
+                gib(required),
+                gib(card)
             ));
         }
     }
     let (looks, free) = wait_free(
-        planned,
+        required,
         (WAIT.as_millis() / LOOK.as_millis()) as u32,
         || node.as_deref().and_then(probe::dram_usage_at).map(|u| u.free_bytes),
         crate::signals::term_requested,
@@ -620,7 +630,7 @@ fn room_for(planned: u64) -> Result<(), String> {
 /// Returns the waits taken and the count that was enough (`None`: the driver gives no count).
 // TODO(rusty-bends-overhaul): takes at most `looks` waits, and returns Ok only on a count that passes check_free_of.
 fn wait_free(
-    planned: u64,
+    required: u64,
     looks: u32,
     mut read: impl FnMut() -> Option<u64>,
     stop: impl Fn() -> bool,
@@ -629,7 +639,7 @@ fn wait_free(
     let mut waited = 0;
     loop {
         let free = read();
-        let Err(short) = check_free_of(planned, free) else {
+        let Err(short) = check_free_of(required, free) else {
             return Ok((waited, free));
         };
         if stop() {
@@ -643,11 +653,11 @@ fn wait_free(
     }
 }
 
-// TODO(rusty-bends-overhaul): with a driver count, Ok iff planned + SCAL_POOLS <= free.
-fn check_free_of(planned: u64, free: Option<u64>) -> Result<(), String> {
+// TODO(rusty-bends-overhaul): with a driver count, Ok iff required <= free.
+fn check_free_of(required: u64, free: Option<u64>) -> Result<(), String> {
     match free {
-        Some(free) if planned.saturating_add(SCAL_POOLS) > free => Err(format!(
-            "the card has {free} HBM bytes free ({:.2} GiB) and this load needs {planned} plus {SCAL_POOLS} for SCAL's pools: another process holds device memory",
+        Some(free) if required > free => Err(format!(
+            "the card has {free} HBM bytes free ({:.2} GiB) and this load needs {required} with the configured SCAL pools: another process holds device memory",
             gib(free)
         )),
         _ => Ok(()),
@@ -660,8 +670,8 @@ mod tests {
 
     #[test]
     fn the_limit_leaves_scal_its_fixed_pools() {
-        assert_eq!(limit_of(TEST_CARD_BYTES) + SCAL_POOLS, TEST_CARD_BYTES);
-        assert_eq!(limit_of(SCAL_POOLS - 1), 0);
+        assert_eq!(limit_of(TEST_CARD_BYTES) + SCAL_OVERHEAD, TEST_CARD_BYTES);
+        assert_eq!(limit_of(SCAL_OVERHEAD - 1), 0);
         assert_eq!(limit(), Ok(limit_of(TEST_CARD_BYTES)));
     }
 
@@ -736,10 +746,31 @@ mod tests {
     #[test]
     fn the_open_refuses_a_plan_the_drivers_free_count_cannot_hold() {
         let card = TEST_CARD_BYTES;
-        assert!(check_free_of(limit_of(card), Some(card)).is_ok());
-        assert!(check_free_of(limit_of(card) + 1, Some(card)).is_err());
+        assert!(check_free_of(card, Some(card)).is_ok());
+        assert!(check_free_of(card + 1, Some(card)).is_err());
         assert!(check_free_of(1 << 30, Some(0)).unwrap_err().contains("another process"));
         assert!(check_free_of(u64::MAX, None).is_ok());
+    }
+
+    #[test]
+    fn shared_hbm_is_set_aside_once_even_when_only_part_of_it_is_used() {
+        use crate::engine::shared::session_size::{bytes, profile, reserved};
+        use g2cf_exec::runtime::dag::DagConfig;
+
+        for (routed, wide) in [(false, false), (false, true), (true, false), (true, true)] {
+            let profile = profile(routed, wide);
+            let limits = profile.limits();
+            let config = DagConfig { hbm_bytes: 80 << 30, shared_bytes: limits.commands };
+            let full = reserved(config, profile).unwrap();
+            let partial = reserved(DagConfig { shared_bytes: 32 << 20, ..config }, profile).unwrap();
+            let required = required_free(&full, profile);
+
+            assert_eq!(required, bytes(&full) + SCAL_OVERHEAD);
+            assert_eq!(required, required_free(&partial, profile));
+            assert!(required > bytes(&partial) + SCAL_OVERHEAD);
+            assert!(check_free_of(required, Some(required)).is_ok());
+            assert!(check_free_of(required, Some(required - 1)).is_err());
+        }
     }
 
     #[test]

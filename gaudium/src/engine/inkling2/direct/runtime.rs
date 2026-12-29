@@ -949,8 +949,7 @@ impl Engine {
         owner.live.set_phase("loading", "opening Direct Inkling 2");
         let lease = &owner.lease;
         // (reads the card's free memory, so only once this process owns the card)
-        let wide = crate::engine::direct_owner::wide_commands(o.lanes);
-        let config = crate::engine::direct_owner::routed_config(total + kept.bytes() + model.plan.taps.bytes - wide, wide)?;
+        let config = crate::engine::direct_owner::routed_config(model.plan.session_arena(kept.bytes())?, model.plan.more_commands)?;
         let (arcs, taps) = (VerifiedArcs::default(), model.taps.take());
         let mut session = images.open(&[config.into()], lease, &arcs).map_err(|e| format!("open Direct SCAL: {e}"))?;
         let loaded = (|| -> Result<(Counters, Kernels, Routes, ResidentBuffer)> {

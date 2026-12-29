@@ -3495,7 +3495,7 @@ mod direct_binding {
     /// between them without invoking the calibration callback.
     #[test]
     fn first_load_preflight_checks_the_bf16_calibration_plan_before_accepting_or_calibrating() {
-        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::direct_hbm::{limit_of, SCAL_OVERHEAD, TEST_CARD_BYTES};
         use crate::engine::first_scales::{needed, table_to_make};
         use crate::engine::fp8_graph::WeightPrecision;
         use crate::server::direct::measure_first;
@@ -3553,7 +3553,7 @@ mod direct_binding {
         );
         // Inject a capacity strictly between the provisional FP8 serving plan and the BF16 calibration plan.
         let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
-        let mid_card = mid_usable + SCAL_POOLS;
+        let mid_card = mid_usable + SCAL_OVERHEAD;
         assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
 
         let measured = Cell::new(0);
@@ -3846,7 +3846,7 @@ mod direct_binding {
     /// nor `--direct-nic`), never failing calibration preflight with "needs a staged NIC profile".
     #[test]
     fn first_load_gemma_calibration_preflight_ignores_serving_observatory_options() {
-        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::direct_hbm::{limit_of, SCAL_OVERHEAD, TEST_CARD_BYTES};
         use crate::engine::first_scales::needed;
         use crate::engine::fp8_graph::WeightPrecision;
         use crate::server::direct::measure_first_unpreflighted;
@@ -3912,7 +3912,7 @@ mod direct_binding {
             crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().unwrap().bytes
         };
         let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
-        let mid_card = mid_usable + SCAL_POOLS;
+        let mid_card = mid_usable + SCAL_OVERHEAD;
         assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
 
         let measured = Cell::new(0);
@@ -4968,7 +4968,7 @@ mod direct_binding {
 
     #[test]
     fn removing_the_last_cli_override_checks_the_load_before_accepting_the_trial() {
-        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::engine::direct_hbm::SCAL_OVERHEAD;
         use crate::server::direct::{plan, scope_selection};
         use crate::server::registry::restore_from_with_capacity;
         if alone_with(&[(ALONE_KEY, "last-cli-override")]).is_some() {
@@ -4987,7 +4987,7 @@ mod direct_binding {
         };
         let (small, large) = (bytes(8192), bytes(32_768));
         assert!(small < large);
-        let card = SCAL_POOLS + small + (large - small) / 2;
+        let card = SCAL_OVERHEAD + small + (large - small) / 2;
         cli.per_model[0].1.max_ctx = Some(32_768);
         let saved = "{\"context\":8192,\"id\":\"first\"}\n";
         publish(&reg, "active", saved).unwrap();

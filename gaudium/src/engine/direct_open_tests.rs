@@ -1393,6 +1393,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
         })
     };
     let four = "01:00.0,02:00.0,03:00.0,04:00.0";
+    let border_buffers = crate::engine::nemochonk::cards::direct_stage::border_buffers_from_env().unwrap();
     for lookup_env in [Some("0"), None] {
         let _env = EnvGuard::set(&[
             ("GAUDIUM_CARDS", None),
@@ -1409,7 +1410,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                     (cfg.cards, cfg.precision, cfg.spec) = (Some(cards.into()), precision, spec);
                     cfg.max_ctx = 32_768;
                     let drafts = cfg.spec.is_some();
-                    let what = format!("{name}, lookup={lookup_env:?}, {precision:?}, drafts {drafts}");
+                    let what = format!("{name}, lookup={lookup_env:?}, {border_buffers} transport banks, {precision:?}, drafts {drafts}");
                     let bytes = DirectLoad::with_h6(&h6)
                         .preflight(&cfg)
                         .and_then(|p| p.serving_bytes_for_dram(dram))
@@ -1444,7 +1445,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                             include_vision: false,
                             include_mtp: launch.include_mtp,
                             kernel_code_bytes_per_card: 16 << 20,
-                            border_buffers: 2,
+                            border_buffers,
                         },
                         budgets(),
                         launch.readers,
