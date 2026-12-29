@@ -9,6 +9,92 @@ use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
 
+/// The parts of the caller's HBM arena that belong to this rank.
+fn stage_hbm_report(
+    arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
+) -> Result<crate::engine::mem_report::MemReport, String> {
+    use crate::engine::mem_report::MemReport;
+    use crate::verified::HbmCat;
+
+    let mut report = MemReport::new();
+    let summary = arena.lane_state.summary;
+    let kv = u64::from(summary.lanes)
+        * (summary.trunk_kv_bytes_per_lane + summary.trunk_indexer_bytes_per_lane + summary.mtp_bytes_per_lane);
+    let state = arena.state_bytes.checked_sub(kv).ok_or("stage cache exceeds its lane state")?;
+    let kept_scores = arena.kept_scores.map_or(0, |span| span.bytes);
+    let (step_scratch, step_rx, step_tx) = arena.step_mem.as_ref().map_or((0, 0, 0), |m| {
+        (m.scratch.bytes, m.border_rx.bytes, m.border_tx.bytes)
+    });
+
+    report.add(HbmCat::CatWeights, "target-weights", "embeddings, trunk, head and drafter", arena.weight_bytes);
+    report.add(HbmCat::CatKv, "kv-target", "attention, indexer and drafter caches", kv);
+    report.add(HbmCat::CatCheckpoints, "gdp-state", "recurrent and causal convolution state", state);
+    report.add(HbmCat::CatScratch, "prefill-scratch", "prompt tile workspace", arena.scratch_bytes);
+    report.add(HbmCat::CatScratch, "decode-scratch", "writing step workspace", step_scratch);
+    report.add(HbmCat::CatScratch, "kept-scores", "retained writing scores", kept_scores);
+    report.add(HbmCat::CatOther, "transport", "arena borders", arena.border_bytes + step_rx + step_tx);
+    // The earlier arena sections already include their alignment from the layout cursor.
+    let line_padding: u64 = [kept_scores, step_scratch, step_rx, step_tx]
+        .into_iter().map(|bytes| bytes.next_multiple_of(CACHE_LINE) - bytes).sum();
+    // TODO(rusty-bends-overhaul): no unnamed HBM span counts as arena alignment or SDK headroom.
+    if report.total_bytes() + line_padding != arena.layout_hbm_bytes {
+        return Err("stage HBM report does not enumerate the arena layout".into());
+    }
+    let page_padding = arena.total_hbm_bytes - arena.layout_hbm_bytes;
+    report.add(HbmCat::CatOther, "session", "arena alignment", line_padding + page_padding);
+    report.add(HbmCat::CatOther, "transport", "separate border banks", transport);
+    report.add(HbmCat::CatOther, "vision", "tower and workspace", vision);
+    report.add(HbmCat::CatOther, "direct-insight", "reader workspace", readers);
+    Ok(report)
+}
+
+#[test]
+fn every_nano_and_flash_rank_accounts_for_its_aligned_arena() {
+    use crate::engine::nemochonk::{
+        cards::{pci::parse_pci_list, placement::{plan_placement, CardBudget, PlacementRequest, SpecPlacementOpts}},
+        spec::tests::{flash_spec_for_tests, nano_spec_for_tests},
+    };
+
+    let nano = nano_spec_for_tests();
+    let flash = flash_spec_for_tests();
+    let one = "01:00.0";
+    let two = "01:00.0,02:00.0";
+    let four = "01:00.0,02:00.0,03:00.0,04:00.0";
+    for (spec, list) in [(&nano, one), (&nano, two), (&flash, four)] {
+        let cards: Vec<_> = parse_pci_list(list).unwrap().into_iter().map(CardBudget::test_hl225).collect();
+        for lanes in [1, 2] {
+            let state = spec.default_state_opts(8192, lanes);
+            for target_head in [DensePrecision::Bf16, DensePrecision::Fp8] {
+                let formats = StageFormats { target_head, ..StageFormats::BF16 };
+                let req = PlacementRequest::from_spec_with_formats(
+                    spec,
+                    SpecPlacementOpts {
+                        state, max_step_rows: 8, tile_rows: 1024, prefix_slots: 0,
+                        include_vision: false, include_mtp: true,
+                        kernel_code_bytes_per_card: 16 << 20, border_buffers: 2,
+                    },
+                    cards.clone(),
+                    &formats,
+                ).unwrap();
+                let plan = plan_placement(&req).unwrap();
+                for stage in &plan.stages {
+                    let mut arena = StageArenaPlan::plan_with_formats(
+                        spec, &plan, stage, state, 1024, 2, 8, &formats,
+                    ).unwrap();
+                    let report = stage_hbm_report(&arena, 0, 0, 0).unwrap();
+                    assert_eq!(report.total_bytes(), arena.total_hbm_bytes, "{list} rank {}", stage.rank);
+                    if target_head == DensePrecision::Fp8 && stage.has_final_head {
+                        assert!(arena.kept_scores.is_some());
+                        assert!(report.detail_json().contains("kept-scores"));
+                    }
+                    arena.layout_hbm_bytes += CACHE_LINE;
+                    assert!(stage_hbm_report(&arena, 0, 0, 0).is_err(), "an unnamed span was counted as padding");
+                }
+            }
+        }
+    }
+}
+
 impl CardStageBackend for DirectStageBackend {
     #[cfg(feature = "rapid-stage")]
     fn rapid(&mut self, operation: &str) -> Result<(String, Vec<f32>), String> {
