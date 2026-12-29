@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """train_probes.py --model <model dir> --prompts <prompt dir> --out <probes.json> --report <report.md>
                    [--x-base 128] [--layer <l>] [--uncertain-below <p>] [--only <probe,..>]
-                   <capture dir> [<capture dir> ...]
+                   <capture dir or file> [<capture dir or file> ...]
 
 Trains the mind reader's linear probes on the CPU from tap captures (`gaudium --tap-capture`) of the prompt set
 of make_prompts.py, and writes the probes file the engine loads with `--mind-reader`.
@@ -37,7 +37,9 @@ import zlib
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from taps import Capture, Tokens, dec16
+from taps import Capture, Tokens, capture_path, dec16
+
+MISSING_UNCERTAINTY = "capture has no selected-token log-probabilities"
 
 X_MAX_SHIFT = 3
 
@@ -203,6 +205,9 @@ def train_layer(recs, key, x_base, names):
         else:
             lab = np.array([r["labels"].get(name, -1) for r in recs])
         use = lab >= 0
+        if name == "uncertain" and not use.any():
+            out.append({"name": name, "skipped": MISSING_UNCERTAINTY})
+            continue
         tr, te = use & ~test, use & test
         if tr.sum() < 50 or te.sum() < 50 or lab[tr].min() == lab[tr].max() or lab[te].min() == lab[te].max():
             out.append({"name": name, "skipped": "too few labelled rows of both classes"})
@@ -257,21 +262,25 @@ def main():
     ap.add_argument("--layer", type=int, default=None, help="write this layer's probes (default: the layer with the best mean held-out AUC)")
     ap.add_argument("--uncertain-below", type=float, default=0.5, help="'uncertain' = the token that follows had a top-1 probability below this")
     ap.add_argument("--only", default=None, help="train only these probes (comma separated), e.g. to try a label's definition")
-    ap.add_argument("captures", nargs="+")
+    ap.add_argument("--allow-legacy-taps", action="store_true", help="read old files without request end records")
+    ap.add_argument("captures", nargs="+", help="capture directories or exact taps-N.bin files")
     a = ap.parse_args()
     tok = Tokens(a.model)
     files = sorted(glob.glob(f"{a.prompts}/probes/*.txt"))
     recs, layers, hidden = [], None, 0
     for d in a.captures:
-        cap = Capture(f"{d}/taps.bin")
+        source = capture_path(d)
+        cap = Capture(source, allow_legacy=a.allow_legacy_taps)
         assert len(cap.requests) == len(files), f"{d}: {len(cap.requests)} requests, {len(files)} prompts"
         # each layer's output rows under the capture's own tensor name (L<l>_out, or L<l>_R_out
         # for a model whose residual is several streams wide)
         hidden_name = {l: name for name, kind, l in cap.tensors if kind == 0}
         layers = sorted(hidden_name)
         hidden = cap.hidden
-        recs += rows_of(cap, tok, files, with_think="think" in os.path.basename(d.rstrip("/")), unsure_below=a.uncertain_below)
+        recs += rows_of(cap, tok, files, with_think="think" in source.parent.name, unsure_below=a.uncertain_below)
     names = [n for n in TITLES if a.only is None or n in a.only.split(",")]
+    if names == ["uncertain"] and not any("uncertain" in r["labels"] for r in recs):
+        ap.error(f"cannot train the uncertainty probe: {MISSING_UNCERTAINTY}")
     per_layer = {}
     lines = ["# Mind reader probes: held-out results", "",
              f"{len(recs)} token states of {len(set(r['req'] for r in recs))} replies to {len(set(r['prompt'] for r in recs))} prompts; "

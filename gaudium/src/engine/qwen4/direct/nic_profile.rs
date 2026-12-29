@@ -28,8 +28,11 @@ pub fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
                 );
             }
             [op] if op == "preflight-lanes" => check_lanes(super::multi::batch::firmware()?, preflight_worker)?,
+            [op, mme] if op == "preflight-own" && ["stock", "reports"].contains(&mme.as_str()) => {
+                crate::engine::first_scales::check_own_images(mme == "reports")?
+            }
             [op, dest, h6] if op == "probe" => probe(Path::new(dest), Path::new(h6))?,
-            _ => return Err("see --help for --q4-nic-profile stage, preflight, preflight-lanes or probe".into()),
+            _ => return Err("see --help for --q4-nic-profile stage, preflight, preflight-lanes, preflight-own or probe".into()),
         }
         Ok(())
     }

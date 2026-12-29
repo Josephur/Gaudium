@@ -34,7 +34,11 @@ stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir>
 --mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`. When FP8 weights are asked for and
 that table does not exist, `--serve` and `--generate` on any Direct engine make it at their first start
 from built-in texts. This holds for published FP8 files too, which bring no scales of this kind: the table
-is measured from the file itself, so the BF16 model is not needed. The table gets its
+is measured from the file itself, so the BF16 model is not needed. A load that the card does not hold,
+or whose BF16 measurement it does not hold, is refused with the sizes before anything is measured. The
+measurement runs on the firmware images of the model's own worker (`--direct-nic`, `--q4-direct-nic`, else
+those of the program). They are checked first, and a start without the right ones says which option to add.
+The table gets its
 name only after the measuring process ended well and the table passed the check of the load, and it never
 replaces one that another start made meanwhile. A server that gets its card from a
 queue (`--card-queue`) does not measure; it prints the command to run once.

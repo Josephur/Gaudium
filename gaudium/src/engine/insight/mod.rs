@@ -1228,11 +1228,6 @@ impl Taps {
         }
     }
 
-    /// The tapped tensors' names (what a launch binds).
-    pub fn tensor_names(&self) -> Vec<String> {
-        self.taps.iter().map(|t| t.name.clone()).collect()
-    }
-
     fn addr(&self, path: Path, name: &str, slot: u64) -> Option<u64> {
         self.addrs.get(&(path, name.to_string())).and_then(|a| a.get(slot as usize).copied())
     }

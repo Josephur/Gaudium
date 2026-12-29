@@ -1,8 +1,10 @@
 //! GDMTAPS1 framing shared by the capture paths. Callers choose which rows to
 //! read and how to lay out each tensor before passing the bytes here.
 
-use crate::nic::options::TapKind;
+use crate::nic::options::{capture_file_name, TapKind};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 pub const GDMTAPS_MAGIC: &[u8; 8] = b"GDMTAPS1";
 pub const RECORD_KIND_STEP: u32 = 2;
@@ -11,6 +13,20 @@ pub const TAP_KIND_HIDDEN: u32 = 0;
 
 const RECORD_KIND_REQUEST: u32 = 1;
 const TAP_KIND_QUERY: u32 = 1;
+
+/// Reserve the next capture file without truncating an earlier load's output, including when
+/// separate Direct worker processes open in the same directory.
+pub(crate) fn open_numbered(dir: &Path) -> io::Result<(PathBuf, File)> {
+    for load in 0..u64::MAX {
+        let path = dir.join(capture_file_name(load));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("capture file numbering exhausted"))
+}
 
 pub(crate) struct Geometry {
     pub(crate) hidden: u32,

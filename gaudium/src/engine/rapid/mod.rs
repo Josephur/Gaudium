@@ -350,8 +350,7 @@ fn event(line: &str) {
 
 /// The transport banks a stage opens beside its arena, counted as the worker counts them.
 fn border_banks(a: &StageArenaPlan) -> Result<u64, String> {
-    let wanted = std::env::var_os(ASYNC_BORDERS_ENV);
-    let buffers = border_buffers_wanted(wanted.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
+    let buffers = border_buffers_from_env()?;
     Ok(BorderBanksLayout::plan(a, buffers)?.map_or(0, |x| x.total_bytes))
 }
 

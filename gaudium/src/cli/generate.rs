@@ -1861,6 +1861,7 @@ pub(super) fn run_generate_with(
             // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
             let (mut tapped, mut insight_tap, nll_tap) = tapped_params(
                 params, score_rows.as_ref().map(|staged| &staged.rows), dump_logprobs.unwrap_or(0),
+                nemo,
             );
             // Direct manual steering runs on TPC without a NIC readout tap unless radar/probes/NIC were requested.
             let o = gaudium::nic::options::get();

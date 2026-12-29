@@ -77,6 +77,18 @@ mod vision;
 
 pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 
+/// Adaptive DFlash2 draft widths announced by Direct Qwen4 loads (widest first).
+pub(crate) const DIRECT_DFLASH2_WIDTHS: [u64; 3] = [7, 3, 1];
+
+/// Family-owned Direct drafting facts shared between loaded workers and pre-load server planning.
+pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
+    crate::engine::shared::spec::DirectDrafting {
+        samples: true,
+        multi_lane_width: None,
+        fixed_widths: &[("dflash2", &DIRECT_DFLASH2_WIDTHS)],
+        beside_widths: None,
+    };
+
 use graphs::{
     build_q4_decode_step_graph_mode, build_q4_embed_graph, build_q4_hc_expand_graph,
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph_mode,

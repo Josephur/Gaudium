@@ -14,7 +14,7 @@ sys.path.insert(0, str(TOOLS / "nic_insight"))
 import taps  # noqa: E402
 
 
-def build_capture(requests, *, include_end=None, hidden=4, nkv=1, gq=2, dh=4, elem=2):
+def build_capture(requests, *, include_end=None, hidden=4, nkv=1, gq=2, dh=4, elem=2, layer=0):
     """Build a synthetic GDMTAPS1 capture buffer.
 
     `include_end`: optional list of booleans per request controlling whether tag 3 (0 key dumps)
@@ -25,8 +25,8 @@ def build_capture(requests, *, include_end=None, hidden=4, nkv=1, gq=2, dh=4, el
     buf = bytearray()
     buf += b"GDMTAPS1"
     buf += struct.pack("<6I", hidden, nkv, gq, dh, elem, 1)
-    name = b"L0_out"
-    buf += struct.pack("<I", len(name)) + name + struct.pack("<2I", 0, 0)
+    name = f"L{layer}_out".encode()
+    buf += struct.pack("<I", len(name)) + name + struct.pack("<2I", 0, layer)
     for req_steps, end_mark in zip(requests, include_end):
         buf += struct.pack("<II", 1, 2) + struct.pack("<2i", 10, 11)
         for cursor, tin, tout in req_steps:
@@ -46,6 +46,25 @@ class TestTapsReader(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def check_direct_capture(self, family, layer):
+        path = self.root / f"{family}.bin"
+        complete = build_capture([[(2, 11, 12)]], layer=layer)
+        path.write_bytes(complete)
+        capture = taps.Capture(path)
+        self.assertTrue(capture.requests[0]["finished"])
+        self.assertEqual(capture.tensors, [(f"L{layer}_out", 0, layer)])
+        self.assertEqual(len(capture.requests[0]["steps"]), 1)
+
+        path.write_bytes(complete[:-8])
+        with self.assertRaisesRegex(ValueError, "missing tag-3 end record"):
+            taps.Capture(path)
+
+    def test_finished_qwen3_direct_capture_reads_and_cut_capture_is_refused(self):
+        self.check_direct_capture("qwen3", 30)
+
+    def test_finished_gemma4_direct_capture_reads_and_cut_capture_is_refused(self):
+        self.check_direct_capture("gemma4", 47)
 
     def test_complete_capture_with_zero_key_dumps_reads_cleanly(self):
         path = self.root / "complete.bin"
