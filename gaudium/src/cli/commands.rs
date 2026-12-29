@@ -827,7 +827,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         i += 1;
     }
-    turn.begin()?;
+    turn.begin_as(!build_cache && !mock_engine)?;
 
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;

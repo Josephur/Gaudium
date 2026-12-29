@@ -23,6 +23,34 @@ fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() 
     assert!(run(&store[2..4]).contains("--prompt-save needs --prompt-store"));
 }
 
+/// The offline recipe build opens no Direct owner, so it keeps the firmware and the other options
+/// that stand before the command until #795 retires it.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn an_offline_recipe_build_keeps_its_global_options() {
+    let run = |front: &[&str], command: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env_remove("GAUDIUM_H6")
+            .args(front)
+            .args(command)
+            .args(["--model", "missing-model", "--kernels", "missing"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let firmware = ["--mme-firmware", "missing-image", "--mme-buckets-v2"];
+    for command in [&["--serve"][..], &["--generate"], &["--embed", "x"]] {
+        assert!(run(&firmware, command).contains("without global runtime options"), "{command:?}");
+        let offline = [command, &["--build-cache"]].concat();
+        // the image is read, and other options take effect
+        let read = run(&firmware, &offline);
+        assert!(read.contains("--mme-firmware: read missing-image"), "{offline:?} {read}");
+        let built = run(&["--no-comm-layer"], &offline);
+        assert!(!built.contains("Direct") && built.contains("communication layer off"), "{offline:?} {built}");
+    }
+}
+
 /// Every Direct family takes `--weight-patch` before `--generate`, as the help says.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -43,7 +43,7 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let mut turn = super::Turn::new(Default::default(), |_| {});
+    let mut turn = super::Turn::new(Default::default(), |_, _| {});
     let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
     fs::remove_dir_all(dir).unwrap();
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
@@ -249,7 +249,7 @@ fn generate_with(
         Option<&std::path::Path>,
     ) -> Result<Box<dyn gaudium::engine::GenEngine>, String>,
 ) -> Result<(), String> {
-    super::Turn::new(Default::default(), |_| {})
+    super::Turn::new(Default::default(), |_, _| {})
         .offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, load))
         .unwrap()
 }
@@ -674,7 +674,7 @@ fn a_command_is_named_by_an_option_of_its_own_parser_never_by_a_value() {
     let began = std::cell::Cell::new(0);
     let read = |line: &str| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(Default::default(), |mode| {
+        let mut turn = super::Turn::new(Default::default(), |mode, _| {
             assert_eq!(mode, Some("--toy"));
             began.set(began.get() + 1);
         });
@@ -711,7 +711,7 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
 fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
     let asked = |line: &str, placed: bool| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(Default::default(), |_| unreachable!("no command begins"));
+        let mut turn = super::Turn::new(Default::default(), |_, _| unreachable!("no command begins"));
         assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
         turn.asked_without_a_parser(&args, placed)
     };
