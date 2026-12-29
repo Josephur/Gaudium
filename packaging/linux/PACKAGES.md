@@ -15,7 +15,7 @@ install the Intel Gaudi driver, firmware and SDK from Intel, then build the kern
 | `/var/lib/gaudium/kernels/` | The built kernels (made by `gaudium-build-kernels`, not by the package). |
 | `/var/cache/gaudium/` | Add `--cache-dir /var/cache/gaudium` to `GAUDIUM_SERVE_ARGS` to stage `--weight-patch` views and cache Qwen DSpine tables here. |
 | `/var/log/gaudium/` | The SDK runtime's logs of the service (the server logs to the journal). |
-| `/usr/share/doc/gaudium/` | This file, `INSTALL.md`, `BUILD-INFO.txt`, the licence and `docs/` (`docs/reference.md` is the full `--help`). |
+| `/usr/share/doc/gaudium/` | This file, `INSTALL.md`, `BUILD-INFO.txt` (with the processor this build needs), the licences and `docs/` (`docs/reference.md` is the full `--help`). |
 
 ## Steps
 

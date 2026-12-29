@@ -1390,6 +1390,12 @@ fn the_35b_is_admitted_for_text_without_a_drafter() {
     let mut cfg = seed_config(KV_CHUNK, &[]);
     (cfg.spec, cfg.precision) = (None, WeightPrecision::Bf16);
     assert!(engine::qualify(other, &cfg, "Qwen3").unwrap_err().contains("has no kernels for a model of"));
+    // the size is right, but no packer here reads the weights
+    let mut packed = model_35b(false);
+    engine::qualify(packed.clone(), &cfg, "Qwen3").unwrap();
+    let quantized = crate::json::parse_json(r#"{"quantization_config": {"quant_method": "auto-round", "bits": 4}}"#).unwrap();
+    packed.autoround = crate::engine::moe_autoround::AutoRoundConfig::from_config_root(&quantized).unwrap();
+    assert!(engine::qualify(packed, &cfg, "Qwen3").unwrap_err().contains("AutoRound weights"));
 }
 
 #[test]

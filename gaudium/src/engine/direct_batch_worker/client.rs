@@ -72,8 +72,13 @@ pub(crate) struct Features<'a> {
 
 /// Refuses what no K=0 text worker can be told: it opens a fresh configuration from paths, context,
 /// lanes and kept prompt positions. The caller has settled the formats.
+// TODO(rusty-bends-overhaul): options the batch worker wire does not carry (including
+// `--profile-steps`) are refused before calibration or worker startup.
 pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
     use crate::verified::IkMoeForm::{IkMoeAuto, IkMoeRouted};
+    if !cfg.step.profile.is_empty() {
+        return Err(format!("{what} does not support --profile-steps"));
+    }
     if cfg.spec.is_some() || cfg.embed_mode || cfg.vision_max_patches != 0
         || cfg.audio_max_tokens != 0 || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some() || cfg.moe_cache_mb != 0 || cfg.moe_cache_host_mb != 0
@@ -82,6 +87,20 @@ pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
         return Err(format!("{what} requires text-only K=0 without patches, steering, expert caching, dense expert layout or PLE tiering"));
     }
     Ok(())
+}
+
+/// Refuses what the worker of several lanes cannot be told ([`text_only`]), for an owner that admits its
+/// drafter, images and formats itself. The lanes convert weights to FP8, beside a BF16 K/V and head.
+/// `ple`: the model has a per-layer table, which stays off the card; `steer`: its lanes steer.
+// TODO(rusty-bends-overhaul): an option the worker is not told is refused before the worker starts.
+pub(crate) fn lanes_options(cfg: &EngineConfig, ple: bool, steer: bool) -> Reply<()> {
+    super::super::fp8_graph::require_bf16_or_converted(cfg, "Direct batch")?;
+    if ple && cfg.ple_tier.is_some_and(|t| t.requests_hbm()) {
+        return Err("--ple-tier HBM placement is not supported on Direct Qwen4 (use auto, ram, ram:<size>,nvme or nvme)".into());
+    }
+    let ple_tier = cfg.ple_tier.filter(|_| !ple);
+    let steer_file = cfg.steer_file.clone().filter(|_| !steer);
+    text_only(&EngineConfig { ple_tier, steer_file, ..cfg.clone() }, "Direct batch")
 }
 
 /// Starts a worker with `features`.
