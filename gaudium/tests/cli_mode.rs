@@ -2155,12 +2155,20 @@ fn serve_accepts_registry_only_models_and_validates_their_options() {
     let mut cmd = command(&["serve", "--model-ctx", "saved=8192"]);
     cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
     assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    // An accepted model whose folder is gone is skipped, and its options stop no other model.
+    let lost = format!(r#"{{"id":"lost","path":"{}/absent","draft":"","context":4096}}"#, model.path());
+    model.write("registry/active", format!("{record}\n{stale}\n{lost}\n").as_bytes());
+    for mode in ["serve", "--serve"] {
+        let mut cmd = command(&[mode, "--model-ctx", "saved=8192", "--model-ctx", "lost=4096", "--parallel", "lost=1"]);
+        cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
+        assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    }
     // An unregistered name must fail after restore, before the listener binds, also one that
     // only a stale record knows.
     let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = reservation.local_addr().unwrap().port().to_string();
-    for name in ["typo", "gone"] {
-        let result = command(&["serve", "--mock-engine", "--model-ctx", &format!("{name}=4096")])
+    for (mode, name) in [("serve", "typo"), ("serve", "gone"), ("--serve", "typo"), ("--serve", "gone")] {
+        let result = command(&[mode, "--mock-engine", "--model-ctx", &format!("{name}=4096")])
             .env("GAUDIUM_MODEL_REGISTRY", &registry)
             .args(["--host", "127.0.0.1", "--port", &port])
             .output()
