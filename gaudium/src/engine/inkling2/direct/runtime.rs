@@ -2178,7 +2178,7 @@ impl Engine {
     }
 
     /// Writes every non-weight buffer of the step (the head of a K/V cache, ring or history) to
-    /// `dir/<name>.bin`, as the graph-compiler path's `GAUDIUM_IK_DUMP` does.
+    /// `dir/<name>.bin`.
     pub(crate) fn dump(&mut self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         // In the order the step first touches them, so the first file that differs from a

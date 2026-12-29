@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::IkDims;
-use crate::core::gemma4::{lane_in_block, natural_channel};
+use crate::core::gemma4::lane_in_block;
 use crate::engine::w4::{self, W4Format};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::{SafetensorsStore, TensorMeta};
@@ -909,22 +909,6 @@ pub fn split_table_v(natural: &[f32], kv_fp8: bool) -> Vec<f32> {
     out
 }
 
-/// The same for a BF16 tensor whose rows are in lane order: after the converting load, lane
-/// `j` of vector `h` holds the channel at position `2 j + h` of the lane-ordered block.
-#[cfg(test)]
-fn split_table_lane(natural: &[f32]) -> Vec<f32> {
-    assert_eq!(natural.len() % 128, 0, "a channel table is whole blocks of 128");
-    let mut out = vec![0f32; natural.len()];
-    for (b, blk) in natural.chunks(128).enumerate() {
-        for h in 0..2u64 {
-            for j in 0..64u64 {
-                out[128 * b + 64 * h as usize + j as usize] = blk[natural_channel(h, j) as usize];
-            }
-        }
-    }
-    out
-}
-
 /// Rows of `row_bytes` bytes in value-projection order inside each block of 128 rows
 /// ([`ikf_kv_v_row`]): lane order for BF16 KV, `kv8_vpos128(lane128(c))` for FP8 KV.
 pub fn v_rows(src: &[u8], row_bytes: usize, kv_fp8: bool) -> Vec<u8> {
@@ -1344,6 +1328,22 @@ impl<'a> IkPacker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::gemma4::natural_channel;
+
+    /// [`split_table_v`] of a BF16 tensor whose rows are in lane order: after the converting load, lane
+    /// `j` of vector `h` holds the channel at position `2 j + h` of the lane-ordered block.
+    fn split_table_lane(natural: &[f32]) -> Vec<f32> {
+        assert_eq!(natural.len() % 128, 0, "a channel table is whole blocks of 128");
+        let mut out = vec![0f32; natural.len()];
+        for (b, blk) in natural.chunks(128).enumerate() {
+            for h in 0..2u64 {
+                for j in 0..64u64 {
+                    out[128 * b + 64 * h as usize + j as usize] = blk[natural_channel(h, j) as usize];
+                }
+            }
+        }
+        out
+    }
 
     #[test]
     fn e4m3_values() {
