@@ -180,11 +180,10 @@ pub(super) fn print_operator_reference() {
          \x20 gaudium --q4-direct-hc <capture> <model> <kernels> <H6>\n\
          \x20                                           Replay BF16 hyper-connections with a private\n\
          \x20                                           H6 table under a separate stock SCAL lease.\n\
-         \x20 GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data\n\
-         \x20                                           for --q4-direct-hot or --q4-direct-hc.\n\
-         \x20 GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16\n\
-         \x20                                           --generate run with Wave MME and no draft.\n\
-         \x20                                           Contains weights and prompt-derived data.\n\
+         \x20 GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12\n\
+         \x20                                           Retired: a start that has one says so and goes\n\
+         \x20                                           on. No build records a <capture> of the Qwen4\n\
+         \x20                                           replays above any more. They read existing files.\n\
          \x20 gaudium --probe-copy [GiB]                Measure copies between the card and host memory\n\
          \x20                                           (both directions, through the pinned transfer ring\n\
          \x20                                           the host-RAM prefix cache uses; opens the card;\n\

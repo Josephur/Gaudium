@@ -58,8 +58,6 @@ const LOCAL_DIAGNOSTICS: &[&str] = &[
     "GAUDIUM_DIRECT_SKIP",
     "GAUDIUM_DIRECT_OP_PROF",
     "GAUDIUM_DIRECT_PROMPT_ROWS",
-    "GAUDIUM_Q4_CAPTURE_W12",
-    "GAUDIUM_Q4_CAPTURE_HOT",
 ];
 
 /// `command` with the settings of a worker and no others. When `pci_selected` is true (a worker

@@ -246,7 +246,7 @@ pub fn validate_dflash2_taps(taps: &[u64], n_layers: u64) -> Result<(), String> 
 pub fn validate_q4_mtp_layers(mtp_layers: u64, max_layers: u64) -> Result<(), String> {
     if !q4_mtp_layers_ok(mtp_layers, max_layers) {
         return Err(format!(
-            "Qwen4Engine --spec mtp: checkpoint has {mtp_layers} MTP layer(s); supported range is 1..={max_layers}"
+            "Qwen4-MoE --spec mtp: checkpoint has {mtp_layers} MTP layer(s); supported range is 1..={max_layers}"
         ));
     }
     Ok(())
@@ -256,7 +256,7 @@ pub fn validate_q4_mtp_layers(mtp_layers: u64, max_layers: u64) -> Result<(), St
 pub fn validate_q4_mtp_drafts(kd: u64, max_drafts: u64, fresh_slots: u64) -> Result<(), String> {
     if !q4_mtp_drafts_fit(kd, max_drafts, fresh_slots) {
         return Err(format!(
-            "Qwen4Engine --spec mtp: draft count {kd} does not fit engine cap {max_drafts} and fresh window {fresh_slots}"
+            "Qwen4-MoE --spec mtp: draft count {kd} does not fit engine cap {max_drafts} and fresh window {fresh_slots}"
         ));
     }
     Ok(())

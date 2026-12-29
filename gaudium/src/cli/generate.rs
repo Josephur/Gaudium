@@ -1652,11 +1652,6 @@ pub(super) fn run_generate_with(
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
     }
-    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
-        if params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
-            return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
-        }
-    }
 
     if let Some(cards) = nc_cards {
         cfg.cards = Some(cards);
