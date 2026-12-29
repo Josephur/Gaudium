@@ -1649,7 +1649,8 @@ Engine environment variables:
                         prints the tensor shapes of a node it refuses
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
-                        version (release builds set it; unset = the version alone)
+                        version (release builds set it; unset = the version alone).
+                        A native OpenRattle build also names OpenRattle there
 SDK environment variables the engine reads and completes:
   GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries
                         already there and adds the SDK's TPC kernel library

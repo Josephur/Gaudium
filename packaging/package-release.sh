@@ -2,8 +2,14 @@
 # Builds the release archive of Gaudium from an already built tree.
 #
 #   packaging/package-release.sh --sdk-version <apt version of the Intel Gaudi SDK packages>
-#                                [--bin <gaudium binary>]   default: gaudium/target/release/gaudium
-#                                [--out <dir>]              default: dist
+#                                [--builder cargo|native]   default: cargo
+#                                [--bin <gaudium binary>]   default: gaudium/target/release/gaudium,
+#                                                           native: gaudium/target/openrattle/gaudium
+#                                [--out <dir>]              default: dist, native: dist/native
+#
+# `--builder` says what made the binary. `native` is `tools/rattle/native gaudium` (OpenRattle, an unproved link):
+# the archive has the same layout and also carries the build record, which is checked against the binary and this
+# checkout, and the licence texts of OpenRattle. It needs RATTLE_HOME and Python 3.11.
 #
 # Writes into the output directory:
 #   gaudium-<version>-linux-x86_64.tar.gz           the archive
@@ -22,31 +28,53 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 sdk_version=""
-bin="$root/gaudium/target/release/gaudium"
-out="$root/dist"
+builder=cargo
+bin=""
+out=""
 
 die() { echo "package-release: $*" >&2; exit 1; }
 
 while (($#)); do
   case "$1" in
     --sdk-version) sdk_version=${2:?--sdk-version needs a value}; shift 2 ;;
+    --builder) builder=${2:?--builder needs a value}; shift 2 ;;
     --bin) bin=${2:?--bin needs a value}; shift 2 ;;
     --out) out=${2:?--out needs a value}; shift 2 ;;
     *) die "unknown argument '$1' (see the head of this script)" ;;
   esac
 done
 
+# What depends on the builder: where the binary is, and what the documents say about it (no "|" or "&" in the texts).
+case $builder in
+  cargo)
+    bin=${bin:-$root/gaudium/target/release/gaudium}; out=${out:-$root/dist}
+    made="cargo build --release --features release in gaudium/"
+    built_with="Built with Cargo and Rust."
+    processor="any x86-64 (faster paths are chosen at run time)"
+    processor_need="Any x86-64 processor. The engine chooses its faster paths at run time." ;;
+  native)
+    bin=${bin:-$root/gaudium/target/openrattle/gaudium}; out=${out:-$root/dist/native}
+    made="tools/rattle/native gaudium"
+    level=$(sed -n 's/^default_processor=//p' "$root/tools/rattle/openrattle.pin")
+    built_with="Built with OpenRattle for $level processors. The link of the executable is unproved."
+    processor="$level with OS support for AVX state (no other code path: SIGILL without it)"
+    processor_need="An **$level** processor, and an operating system that supports its AVX state. The whole executable uses these instructions and stops with \`SIGILL\` without them. Where \`ld.so --help\` lists hardware capabilities, look for \`$level (supported, searched)\`." ;;
+  *) die "--builder is cargo or native (got '$builder')" ;;
+esac
+
 [[ $sdk_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] \
   || die "--sdk-version must look like 1.24.2-481 (got '$sdk_version')"
 sdk_release=${sdk_version%%-*}
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "the archive is built on Linux x86_64 only"
-[[ -x $bin ]] || die "no engine binary at $bin (cargo build --release in gaudium/)"
+[[ -x $bin ]] || die "no engine binary at $bin ($made)"
 git -C "$root" rev-parse --git-dir >/dev/null 2>&1 || die "$root is not a git checkout"
 
 version=$("$root/packaging/crate-version.sh")
 reported=$("$bin" --version)
 [[ $reported == "gaudium $version" || $reported == "gaudium $version ("*")" ]] \
   || die "$bin reports '$reported', and gaudium/Cargo.toml says $version: rebuild the binary"
+is=cargo; [[ $reported != *OpenRattle* ]] || is=native
+[[ $is == "$builder" ]] || die "$bin reports '$reported', which is a $is build, not the $builder build asked for"
 
 name="gaudium-$version-linux-x86_64"
 mkdir -p "$out"
@@ -62,6 +90,9 @@ install -m 0755 "$bin" "$stage/bin/gaudium"
 # --- tracked files only: the kernel sources, the Web UI without its tests, the documents ---
 git -C "$root" ls-files -z -- kernels ui ':(exclude)ui/test' docs LICENSE THIRD_PARTY_NOTICES.md README.md \
   | tar -C "$root" --null -T - -cf - | tar -C "$stage" -xf -
+# the licence files that THIRD_PARTY_NOTICES.md names outside those folders
+git -C "$root" ls-files -z -- ':(glob)third_party/**/LICENSE*' \
+  | tar -C "$root" --null -T - -cf - | tar -C "$stage" -xf -
 [[ -f $stage/ui/index.html ]] || die "the Web UI bundle is missing from the checkout"
 [[ -f $stage/kernels/Makefile && -d $stage/kernels/tpc && -d $stage/kernels/glue ]] \
   || die "the kernel sources are missing from the checkout"
@@ -72,24 +103,32 @@ epoch=${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct)}
 first_line() { { "$@" 2>/dev/null || true; } | head -n 1; }
 or_unknown() { local v; v=$(cat); echo "${v:-unknown}"; }
 # the newest glibc symbol version the binary asks for: it runs on that glibc or a later one
-glibc_min=$({ objdump -T "$stage/bin/gaudium" 2>/dev/null || true; } | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
+glibc_min=$({ objdump -T "$stage/bin/gaudium" 2>/dev/null || true; } | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
   | sort -Vu | tail -n 1 | sed 's/^GLIBC_//' | or_unknown)
 os_name=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") | or_unknown)
+if [[ $builder == native ]]; then
+  tools=$(python3 -B "$root/packaging/native-record.py" "$bin" "$stage") || die "the native build is not packed (see above)"
+else
+  tools="rustc             $(first_line rustc --version | or_unknown)
+bend              $(first_line bend version | or_unknown)
+lean              $(first_line lean --version | or_unknown)"
+fi
 cat > "$stage/BUILD-INFO.txt" <<INFO
 Gaudium $version
 commit            $commit
 commit date       $(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)
 target            linux x86_64 (needs glibc $glibc_min or later)
+processor         $processor
 built on          $os_name
-rustc             $(first_line rustc --version | or_unknown)
-bend              $(first_line bend version | or_unknown)
-lean              $(first_line lean --version | or_unknown)
+builder           $builder: $built_with
+$tools
 Intel Gaudi SDK   $sdk_version: the release this build was tested with. Not included.
 kernels           sources only (kernels/): build them with your own SDK installation, see INSTALL.md
                   (this build compiled them as a check with: $(first_line "${TPC_CC:-tpc-clang}" --version | or_unknown))
 INFO
 
 sed -e "s|@VERSION@|$version|g" -e "s|@SDK_VERSION@|$sdk_version|g" -e "s|@SDK_RELEASE@|$sdk_release|g" \
+    -e "s|@PROCESSOR@|$processor_need|g" -e "s|@BUILT_WITH@|$built_with|g" \
     -e "s|@GLIBC_MIN@|$glibc_min|g" -e "s|@OS_NAME@|$os_name|g" -e "s|@NAME@|$name|g" \
     "$root/packaging/INSTALL.md.in" > "$stage/INSTALL.md"
 if grep -n '@[A-Z_]*@' "$stage/INSTALL.md"; then die "INSTALL.md.in has a placeholder this script does not fill"; fi
@@ -133,6 +172,8 @@ The same files come as Linux packages, laid out for the system with a service un
 \`gaudium_${version}-1_amd64.deb\`, \`gaudium-${version}-1.x86_64.rpm\` and
 \`gaudium-${version}-1-x86_64.pkg.tar.zst\` (Arch), each with its \`.sha256\`. After installing one,
 build the kernels with \`sudo gaudium-build-kernels\`; \`/usr/share/doc/gaudium/PACKAGES.md\` has the steps.
+
+$built_with $processor_need
 
 Built on $os_name; the binary needs glibc $glibc_min or later.
 

@@ -13,6 +13,14 @@ This repository vendors the following open-source libraries under `ui/vendor/` f
 | PDF.js | `ui/vendor/pdfjs/` | Apache-2.0 (`ui/vendor/pdfjs/LICENSE`) |
 | JetBrains Mono | `ui/vendor/fonts/` | SIL Open Font License 1.1 (`ui/vendor/fonts/LICENSE-JetBrainsMono`) |
 
+## Libraries linked into the executable
+
+| Component | Used by | License |
+|---|---|---|
+| [G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK) host libraries | every build | MIT or Apache-2.0, used under MIT (`third_party/g2cfirm-sdk/LICENSE`) |
+| [Rust standard library](https://github.com/rust-lang/rust) | builds made with Cargo | MIT or Apache-2.0, used under MIT (`third_party/rust-std/LICENSE`) |
+| [OpenRattle](https://github.com/openrattleorg/rattle) runtime and standard library | native builds (`tools/rattle/native`) | Apache-2.0. Packages of a native build hold its `LICENSE` and `NOTICE` and the licence texts of the work it adapts under `third_party/openrattle/`, copied from the pinned commit |
+
 ## Engine data tables
 
 | Component | Path | License |

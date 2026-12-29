@@ -15,7 +15,7 @@ install the Intel Gaudi driver, firmware and SDK from Intel, then build the kern
 | `/var/lib/gaudium/kernels/` | The built kernels (made by `gaudium-build-kernels`, not by the package). |
 | `/var/cache/gaudium/` | The compiled-recipe cache of the service. |
 | `/var/log/gaudium/` | The SDK runtime's logs of the service (the server logs to the journal). |
-| `/usr/share/doc/gaudium/` | This file, `INSTALL.md`, `BUILD-INFO.txt`, the licence and `docs/` (`docs/reference.md` is the full `--help`). |
+| `/usr/share/doc/gaudium/` | This file, `INSTALL.md`, `BUILD-INFO.txt` (with the processor this build needs), the licences and `docs/` (`docs/reference.md` is the full `--help`). |
 
 ## Steps
 

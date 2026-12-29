@@ -36,8 +36,33 @@ If the run fails, fix the cause on `main` through a pull request, delete the tag
 `packaging/package-release.sh` builds it: `bin/gaudium`, `ui/` without its tests, the
 **sources** of the kernels (`kernels/`: `Makefile`, `tpc/`, `glue/`), `docs/`, `README.md`,
 `LICENSE`, `THIRD_PARTY_NOTICES.md`, `INSTALL.md` (from `packaging/INSTALL.md.in`),
-`BUILD-INFO.txt` (commit and tool versions) and `SHA256SUMS`. Only files tracked by git go in,
-plus the binary.
+`BUILD-INFO.txt` (commit, builder, processor and tool versions), the licence files that the notices
+name under `third_party/`, and `SHA256SUMS`. Only files tracked by git go in, plus the binary.
+
+### An archive of a native OpenRattle build
+
+The ordinary release is made with Cargo. The same scripts pack a native build when
+`--builder native` says so. Build and pack with `RATTLE_HOME` set
+([prerequisites](reference.md#native-openrattle-prerequisites)):
+
+```bash
+GAUDIUM_BUILD_COMMIT=$(git rev-parse --short=12 HEAD) \
+  tools/rattle/native gaudium --sdk <G2CFirm SDK build> --no-cache
+packaging/package-release.sh --builder native --sdk-version 1.24.2-481   # writes dist/native/
+packaging/build-packages.sh --archive dist/native/<archive>.tar.gz
+```
+
+The archive and package names and the layout are those of the ordinary release. A native archive
+adds `BUILD-RECORD.json` and the licence texts of OpenRattle under `third_party/openrattle/`.
+`packaging/native-record.py` refuses a build whose record does not fit the executable, this commit,
+its sources, the release features, the SDK or the pinned toolchain. The script also refuses a
+native executable under `--builder cargo` and the reverse.
+
+A native executable needs an **x86-64-v3** processor, which `BUILD-INFO.txt`, `INSTALL.md`, the
+release notes and the package description say. `gaudium --version` and the web page name OpenRattle.
+**The link is unproved:** proofs of selected decisions cover neither the linked executable nor its
+assembly, the device or firmware. Do not publish a native archive as the release before the card
+qualification in issue #974.
 
 ## Cargo features of a release
 

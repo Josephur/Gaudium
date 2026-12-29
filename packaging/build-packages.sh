@@ -12,7 +12,7 @@
 #   /usr/bin/gaudium-build-kernels           builds the kernels with the host's Intel Gaudi SDK into /var/lib/gaudium/kernels
 #   /usr/share/gaudium/ui/                   the Web UI
 #   /usr/share/gaudium/kernels/              the kernel SOURCES (no compiled kernel: docs/releasing.md)
-#   /usr/share/doc/gaudium/                  README, INSTALL, PACKAGES, BUILD-INFO, LICENSE, notices, docs/
+#   /usr/share/doc/gaudium/                  README, INSTALL, PACKAGES, BUILD-INFO, LICENSE, notices and licence texts, docs/
 #   /usr/lib/systemd/system/gaudium.service  the server as a service, not enabled
 #   /etc/gaudium/gaudium.env                 its settings (a configuration file: an upgrade keeps local changes)
 #   /var/lib/gaudium/                        where gaudium-build-kernels puts the kernels
@@ -59,6 +59,8 @@ reported=$("$src/bin/gaudium" --version)
 # the oldest glibc the binary runs on (package-release.sh measured it)
 glibc_min=$(sed -n -E 's/^target .*needs glibc ([0-9.]+) or later.*/\1/p' "$src/BUILD-INFO.txt")
 [[ $glibc_min =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "BUILD-INFO.txt names no glibc version"
+built_with=$(sed -n -E 's/^builder +(cargo|native): (.+)$/\2/p' "$src/BUILD-INFO.txt")
+[[ -n $built_with && $built_with != *[\|\&]* ]] || die "BUILD-INFO.txt names no builder"
 
 # --- the system layout ---
 st="$work/stage"
@@ -68,6 +70,8 @@ mkdir -p "$st/usr/share/gaudium" "$st/usr/share/doc/gaudium"
 cp -a "$src/ui" "$src/kernels" "$st/usr/share/gaudium/"
 cp -a "$src/docs" "$st/usr/share/doc/gaudium/docs"
 for f in README.md INSTALL.md BUILD-INFO.txt LICENSE THIRD_PARTY_NOTICES.md; do cp -a "$src/$f" "$st/usr/share/doc/gaudium/"; done
+cp -a "$src/third_party" "$st/usr/share/doc/gaudium/third_party"
+if [[ -f $src/BUILD-RECORD.json ]]; then cp -a "$src/BUILD-RECORD.json" "$st/usr/share/doc/gaudium/"; fi
 install -m 0644 "$here/linux/PACKAGES.md" "$st/usr/share/doc/gaudium/PACKAGES.md"
 install -D -m 0644 "$here/linux/gaudium.service" "$st/usr/lib/systemd/system/gaudium.service"
 install -D -m 0640 "$here/linux/gaudium.env" "$st/etc/gaudium/gaudium.env"
@@ -81,6 +85,7 @@ while IFS= read -r -d '' f; do
 done < <(find "$st" -type f -print0)
 
 sed -e "s|@VERSION@|$version|g" -e "s|@STAGE@|$st|g" -e "s|@SCRIPTS@|$here/linux|g" -e "s|@GLIBC_MIN@|$glibc_min|g" \
+  -e "s|@BUILT_WITH@|$built_with|g" \
   "$here/linux/nfpm.yaml.in" > "$work/nfpm.yaml"
 if grep -n '@[A-Z_]*@' "$work/nfpm.yaml"; then die "nfpm.yaml.in has a placeholder this script does not fill"; fi
 
