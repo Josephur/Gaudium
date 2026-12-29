@@ -42,6 +42,7 @@ class DriverCli(unittest.TestCase):
         "gaudium": ["--sdk", "sdk"],
         "checkpoint": [],
         "host-check": [],
+        "environment-check": [],
         "process-check": [],
         "stream-check": [],
         "decoder-check": [],
@@ -349,7 +350,8 @@ class ClientBuild(unittest.TestCase):
         tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
                 "RATTLE_LIBRARY": "lib",
                 "RATTLE_DEFAULT_PROCESSOR": identity.load_pin()["default_processor"]}
-        leaves = dict.fromkeys(("process-check", "host-check", "decoder-check"), [native.PROCESS_ASM])
+        leaves = dict.fromkeys(("environment-check", "process-check", "host-check", "decoder-check"),
+                               [native.PROCESS_ASM])
         leaves |= {"stream-check": [native.STREAM_ASM], "checkpoint": []}
         self.assertEqual(set(leaves), set(native.PROGRAMS) - {"gaudium"})
         for program, required in leaves.items():

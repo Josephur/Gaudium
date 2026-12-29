@@ -75,6 +75,14 @@ and records the result by package under `features` in its JSON build record. A f
 native build cannot take, for example one that adds an optional package, stops that build with the
 feature's name. `tools/tests/test_native.py` compares the native set with the one Cargo resolves.
 
+## Cargo features of a release
+
+The feature `release` in `gaudium/Cargo.toml` is the only list of the features a release is built
+with. CI builds with `--features release`, and `tools/rattle/native gaudium` reads the same list
+and records the result by package under `features` in its JSON build record. A feature that the
+native build cannot take, for example one that adds an optional package, stops that build with the
+feature's name. `tools/tests/test_native.py` compares the native set with the one Cargo resolves.
+
 ## The Linux packages
 
 `packaging/build-packages.sh` builds a `.deb`, an `.rpm` and an Arch package from the archive

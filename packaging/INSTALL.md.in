@@ -66,17 +66,18 @@ Build the kernels again after installing another SDK release.
 
 ```bash
 bin/gaudium --version
-bin/gaudium --help                       # every flag and environment variable
+bin/gaudium --help-all                   # every flag and environment variable
 bin/gaudium                              # verified-core self-check (no card needed)
 bin/gaudium --doctor                     # host readiness preflight (no card opened)
 bin/gaudium --hpu-smoke                  # small live test on the card
 
-bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --ui-dir "$PWD/ui" \
-            --cache-dir <cache_dir> --max-ctx 32768    # API + Web UI on port 8090
+bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 <h6_file> \
+            --ui-dir "$PWD/ui" --max-ctx 32768    # API + Web UI on port 8090
 ```
 
-`--cache-dir` keeps the compiled recipes between starts; without it every start compiles them
-again. Use a new cache directory after installing another SDK release.
+Set `GAUDIUM_H6` (or pass `--h6`) to the Direct coefficient file for your SDK installation.
+The server stages `--weight-patch` views in a temporary directory by default. Use `--cache-dir <dir>`
+to choose a staging directory and cache Qwen DSpine tables there.
 
 ## HTTPS
 

@@ -14,7 +14,6 @@ pub mod placement;
 pub mod preflight;
 pub mod profiler;
 pub mod recipe_cache;
-pub mod recipe_trim;
 pub mod scal_fw;
 pub mod upload;
 pub mod wait_poll;

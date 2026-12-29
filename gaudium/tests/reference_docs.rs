@@ -1,11 +1,11 @@
-//! Keeps `gaudium --help` and `docs/reference.md` true to the code.
+//! Keeps `gaudium --help-all` and `docs/reference.md` true to the code.
 //!
 //! The test reads the sources of the engine (`src/`, `build.rs`, the kernel glue under
 //! `../kernels`) and of its tests, takes every command-line flag and every environment variable
 //! they name, and fails when one of them is not documented:
 //!
 //! - a flag the binary compares its arguments with (a string literal that is exactly `--name`,
-//!   outside test code) is in the text `gaudium --help` prints, and the help names no flag the
+//!   outside test code) is in the text `gaudium --help-all` prints, and the help names no flag the
 //!   code no longer has;
 //! - an environment variable the engine reads is in that text too, and the help names no
 //!   `GAUDIUM_*` / `GAUDI_*` variable the engine no longer reads;
@@ -177,12 +177,12 @@ fn scan_sources(manifest: &Path) -> Found {
 
 fn help_text() -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-        .arg("--help")
+        .arg("--help-all")
         .output()
-        .expect("gaudium --help runs");
+        .expect("gaudium --help-all runs");
     assert!(
         out.status.success(),
-        "gaudium --help failed: {:?}",
+        "gaudium --help-all failed: {:?}",
         out.status
     );
     String::from_utf8(out.stdout).expect("the help text is UTF-8")
@@ -216,18 +216,18 @@ fn every_flag_and_environment_variable_is_documented() {
 
     let help_flags = flags_in(&help);
     for f in found.flags.difference(&help_flags) {
-        problems.push(format!("flag {f} is read by the code and is not in `gaudium --help` (print_usage in src/main.rs)"));
+        problems.push(format!("flag {f} is read by the code and is not in `gaudium --help-all` (src/cli/usage.rs and usage_generate.rs)"));
     }
     for f in help_flags.difference(&found.flags) {
         problems.push(format!(
-            "`gaudium --help` names {f}, and no code compares an argument with it"
+            "`gaudium --help-all` names {f}, and no code compares an argument with it"
         ));
     }
 
     let help_names = names_in(&help);
     for v in found.engine_env.difference(&help_names) {
         problems.push(format!(
-            "environment variable {v} is read by the engine and is not in `gaudium --help`"
+            "environment variable {v} is read by the engine and is not in `gaudium --help-all`"
         ));
     }
     for v in help_names
@@ -239,7 +239,7 @@ fn every_flag_and_environment_variable_is_documented() {
         } else {
             "no code reads it"
         };
-        problems.push(format!("`gaudium --help` names {v}, and {why}"));
+        problems.push(format!("`gaudium --help-all` names {v}, and {why}"));
     }
 
     let want = help_block(&help);
@@ -254,7 +254,7 @@ fn every_flag_and_environment_variable_is_documented() {
                     .unwrap_or_else(|e| panic!("{}: {e}", doc_path.display()));
             } else {
                 problems.push(format!(
-                    "the help block of docs/reference.md is not what `gaudium --help` prints: run this test once with {UPDATE_VAR}=1 and commit the file"
+                    "the help block of docs/reference.md differs from `gaudium --help-all`. Run this test once with {UPDATE_VAR}=1 and commit the file"
                 ));
             }
         }
