@@ -54,6 +54,11 @@ pub(crate) fn both<T>(first: Result<T, impl Into<Boxed>>, then: Result<(), impl 
     }
 }
 
+/// Runs every cleanup in order and keeps the errors of the ones that fail.
+pub(crate) fn all<E: Into<Boxed>>(results: impl IntoIterator<Item = Result<(), E>>) -> Result<(), Boxed> {
+    results.into_iter().fold(Ok(()), both)
+}
+
 /// What the last request leaves of the session an owner closes as usual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -346,6 +351,19 @@ pub(crate) fn telling<'a>(failed: &[&'a String]) -> Option<&'a String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_errors_keep_running_through_every_release() {
+        let mut tried = Vec::new();
+        let dropped = all([Err("first release"), Ok(()), Err("last release")].into_iter().enumerate().map(|(index, result)| {
+            tried.push(index);
+            result
+        }));
+        assert_eq!(tried, [0, 1, 2]);
+        assert_eq!(dropped.unwrap_err().to_string(), "first release; then last release");
+        assert!(all([Ok::<_, &str>(())]).is_ok());
+        assert_eq!(all([Ok(()), Err("one release")]).unwrap_err().to_string(), "one release");
+    }
 
     #[test]
     fn a_request_ends_with_the_choice_that_costs_a_load() {

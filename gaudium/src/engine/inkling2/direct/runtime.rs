@@ -41,7 +41,7 @@ use crate::engine::inkling2::{
     try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK,
 };
 use crate::engine::direct_lanes::LaneKeep;
-use crate::engine::{direct_close::{both, Failed, Left}, direct_owner::Owner};
+use crate::engine::{direct_close::{all, both, Failed, Left}, direct_owner::Owner};
 use crate::engine::direct_prefix::Kept;
 use crate::engine::shared::lease::Lease;
 use crate::engine::shared::spec::WidthPolicy;
@@ -684,9 +684,9 @@ impl Step {
 
     /// Releases its programs.
     fn release(self, session: &mut DagSession, routes: &mut Routes) -> Result<()> {
-        let all = self.programs.into_iter().map(|p| p.dag).chain(self.lists);
-        let gone = all.fold(Ok(()), |done, p| done.and(session.release(p).map_err(s)));
-        self.words.into_iter().fold(gone, |done, at| done.and(routes.release(session, at).map_err(s)))
+        let programs = self.programs.into_iter().map(|p| p.dag).chain(self.lists);
+        let released = all(programs.map(|p| session.release(p)));
+        self.words.into_iter().fold(released, |done, at| both(done, routes.release(session, at))).map_err(s)
     }
 }
 
@@ -739,8 +739,37 @@ fn issued(nodes: Vec<Node>, step_order: Option<StepOrder>) -> Result<Vec<Node>> 
     Ok(nodes)
 }
 
+// TODO(rusty-bends-overhaul): preparation retries only where rollback left no program or route table allocated by the attempt.
+enum PrepareError {
+    Build(String),
+    Rollback(String),
+}
+
+impl PrepareError {
+    fn after_rollback(why: String, rolled_back: Result<()>) -> Self {
+        match rolled_back {
+            Ok(()) => Self::Build(why),
+            Err(e) => Self::Rollback(both(Err::<(), _>(why), Err(e)).unwrap_err().to_string()),
+        }
+    }
+}
+
+impl From<String> for PrepareError {
+    fn from(why: String) -> Self {
+        Self::Build(why)
+    }
+}
+
+impl From<PrepareError> for String {
+    fn from(e: PrepareError) -> Self {
+        match e {
+            PrepareError::Build(why) | PrepareError::Rollback(why) => why,
+        }
+    }
+}
+
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
-/// its intermediates in `scratch`. On failure none stays prepared.
+/// its intermediates in `scratch`. Reports a failed rollback separately so callers can stop retrying.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     session: &mut DagSession,
@@ -751,7 +780,7 @@ fn prepare(
     scratch: Span,
     what: &str,
     step_order: Option<StepOrder>,
-) -> Result<Step> {
+) -> std::result::Result<Step, PrepareError> {
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
     // (a buffer that stays has room for the step with the most rows)
@@ -761,14 +790,15 @@ fn prepare(
     let programs = program::programs(l, &spans)?;
     program::own_bytes(l, &spans, &programs)?;
     for (i, p) in programs.into_iter().enumerate() {
-        check_stop()?;
+        if let Err(e) = check_stop() {
+            return Err(PrepareError::after_rollback(e, step.release(session, routes)));
+        }
         let what = format!("{what} program {i}");
         step.nodes += p.nodes;
         let (census, words) = match program::place(l, &spans, &p, routes) {
             Ok(v) => v,
             Err(e) => {
-                let _ = step.release(session, routes);
-                return Err(format!("{what}: {e}"));
+                return Err(PrepareError::after_rollback(format!("{what}: {e}"), step.release(session, routes)));
             }
         };
         step.words.extend(words.map(|w| w.table));
@@ -782,8 +812,7 @@ fn prepare(
         let dag = match built {
             Ok(dag) => dag,
             Err(e) => {
-                let _ = step.release(session, routes);
-                return Err(format!("{what}: {e}"));
+                return Err(PrepareError::after_rollback(format!("{what}: {e}"), step.release(session, routes)));
             }
         };
         // TODO(rusty-bends-overhaul): no completion window overflows its group.
@@ -797,9 +826,8 @@ fn prepare(
             }
         });
         if let Err(e) = checked {
-            let _ = session.release(dag);
-            let _ = step.release(session, routes);
-            return Err(format!("{what}: {e}"));
+            let released = both(session.release(dag), step.release(session, routes)).map_err(s);
+            return Err(PrepareError::after_rollback(format!("{what}: {e}"), released));
         }
         step.programs.push(Ready { dag, census });
     }
@@ -1313,7 +1341,7 @@ impl Engine {
             sent.map_err(s)?;
             let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", None)?;
             let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "expert banks");
-            ran.and(made.release(session, &mut self.routes).map_err(Into::into))?;
+            both(ran, made.release(session, &mut self.routes)).map_err(s)?;
         }
         if let Some(g) = &model.drafter {
             let run_rows = |session: &mut DagSession, routes: &mut Routes, rows: std::ops::Range<u64>| -> Result<()> {
@@ -1323,9 +1351,9 @@ impl Engine {
                     names.insert(name.into(), bufs[name].subspan(rows.start * width, (rows.end - rows.start) * width).map_err(s)?);
                 }
                 let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", None)?;
-                owner.lease.before_program().map_err(s)?;
-                let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold");
-                Ok(ran.and(made.release(session, routes).map_err(Into::into))?)
+                let ran = owner.lease.before_program().map_err(Failed::from)
+                    .and_then(|()| run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold"));
+                both(ran, made.release(session, routes)).map_err(s)
             };
             draft::windows(g.vocab_pad).try_for_each(|rows| run_rows(session, &mut self.routes, rows))?;
         }
@@ -1494,7 +1522,7 @@ impl Engine {
                 let mark = crate::engine::rapid_family::checkpoint();
                 match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}"), Some(self.model.step_order)) {
                     Ok(step) => break step,
-                    Err(e) if no_room(&e) => {
+                    Err(PrepareError::Build(e)) if no_room(&e) => {
                         #[cfg(feature = "rapid-family")]
                         crate::engine::rapid_family::rollback(mark);
                         if !self.make_room(uses, need)? {
@@ -1502,7 +1530,7 @@ impl Engine {
                         }
                         need *= 2;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 }
             };
             self.sizes.insert(key.shape(), step.pages());
@@ -1599,8 +1627,8 @@ impl Engine {
                 self.prompt.insert(key, step);
                 Ok(None)
             }
-            Err(e) if no_room(&e) => Ok(Some(e)),
-            Err(e) => Err(e),
+            Err(PrepareError::Build(e)) if no_room(&e) => Ok(Some(e)),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -2336,10 +2364,8 @@ impl Engine {
             readers,
             lanes,
             |session| {
-                if let Some(vision) = vision {
-                    vision.release(session);
-                }
-                steps.fold(Ok(()), |released, step| both(released, step.release(session, &mut self.routes))).map_err(s)
+                let released = vision.map_or(Ok(()), |vision| vision.release(session));
+                steps.fold(released, |released, step| both(released, step.release(session, &mut self.routes))).map_err(s)
             },
             |session| reports::end(session, looked).map_err(s),
         );
@@ -2378,6 +2404,18 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_errors_keep_inkling_from_retrying_a_failed_rollback() {
+        let no_pages = "insufficient free shared HBM command pages";
+        let rolled_back = PrepareError::after_rollback(no_pages.into(), Ok(()));
+        assert!(matches!(rolled_back, PrepareError::Build(why) if no_room(&why)));
+
+        let released = all([Err("DAG release failed"), Err("route release failed")]).map_err(s);
+        let rolled_back = PrepareError::after_rollback(no_pages.into(), released);
+        assert!(matches!(rolled_back, PrepareError::Rollback(_)));
+        assert_eq!(String::from(rolled_back), format!("{no_pages}; then DAG release failed; then route release failed"));
+    }
 
     #[test]
     fn cleanup_errors_from_inkling_readers_releases_and_session() {

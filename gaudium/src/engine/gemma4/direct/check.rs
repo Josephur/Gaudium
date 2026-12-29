@@ -9,7 +9,7 @@ use super::plan::{prompt_layers, Layout, CHUNK, TILE};
 use super::{kernels::Bind, program::Emit};
 use super::program::{groups, units, Prog, Unit};
 use super::runtime::{Beside, Builder, Probe, Resident};
-use crate::engine::direct_close::both;
+use crate::engine::direct_close::{all, both};
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
 use crate::engine::shared::lease::Lease;
@@ -296,6 +296,15 @@ fn finish_check(ran: Reply<()>, closed: super::runtime::Result<()>) -> Reply<()>
     both(ran, closed.map_err(|e| format!("close: {e}"))).map_err(|e| e.to_string())
 }
 
+/// Releases every temporary probe after the run or a partial preparation.
+pub(super) fn finish_probes<T, P>(
+    ran: super::runtime::Result<T>,
+    probes: Vec<(P, Vec<String>)>,
+    mut release: impl FnMut(P) -> super::runtime::Result<()>,
+) -> super::runtime::Result<T> {
+    both(ran, all(probes.into_iter().map(|(probe, _)| release(probe))))
+}
+
 /// The layers the check runs alone: a sliding and a global one with keys of their own, and on a model
 /// with shared-key layers, one of each kind that reads the keys the first two just wrote.
 pub(super) fn checked(d: &G4Dims) -> Reply<Vec<usize>> {
@@ -407,10 +416,7 @@ fn check_tail(res: &mut Resident, cfg: &EngineConfig, d: &G4Dims, prompt: &[u32]
     };
     let ran = run();
     res.short_tiles = true;
-    for (p, _) in progs {
-        let _ = res.release(p);
-    }
-    ran.map(|()| failed)
+    finish_probes(ran.map(|()| failed).map_err(Into::into), progs, |p| res.release(p)).map_err(e)
 }
 
 /// The logits behind a prompt whose rest runs on a tile of fewer rows, and those of the step after it,
@@ -541,10 +547,7 @@ fn run(res: &mut Resident, owner: &Owner, (cfg, store): (&EngineConfig, &Safeten
     if measured.is_ok() {
         trace(res, lease, &progs);
     }
-    for (p, _) in progs {
-        let _ = res.release(p);
-    }
-    let measured = measured?;
+    let measured = finish_probes(measured.map_err(Into::into), progs, |p| res.release(p)).map_err(|e| e.to_string())?;
     let w = Weights { store, prefix: &spec.text_prefix };
     let x = embed(&w, d, ids)?;
     let mut failed = Vec::new();
@@ -625,6 +628,31 @@ fn run(res: &mut Resident, owner: &Owner, (cfg, store): (&EngineConfig, &Safeten
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_errors_from_temporary_gemma_probes() {
+        let finish = |ran, fail_release| {
+            let mut released = Vec::new();
+            let programs = (0..3).map(|id| (id, Vec::new())).collect();
+            let result = finish_probes(ran, programs, |id| {
+                released.push(id);
+                match (fail_release, id) {
+                    (true, 0) => Err("release first probe".into()),
+                    (true, 2) => Err("release last probe".into()),
+                    _ => Ok(()),
+                }
+            });
+            assert_eq!(released, [0, 1, 2]);
+            result.map_err(|e| e.to_string())
+        };
+        assert_eq!(finish(Ok(42), false), Ok(42));
+        assert_eq!(finish(Err("run probe".into()), false), Err("run probe".into()));
+        assert_eq!(finish(Ok(42), true), Err("release first probe; then release last probe".into()));
+        assert_eq!(
+            finish(Err("prepare next probe".into()), true),
+            Err("prepare next probe; then release first probe; then release last probe".into())
+        );
+    }
 
     #[test]
     fn cleanup_errors_from_running_and_closing_the_gemma_check() {

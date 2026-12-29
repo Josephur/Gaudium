@@ -29,6 +29,7 @@ pub(crate) use load::{AdapterWeights, Bounds, LayerWeights, Norm, Projection, Sa
 pub(crate) use plan::{Form, Hold, Tower};
 
 use crate::engine::direct_abi::TableTexts;
+use crate::engine::direct_close::all;
 use crate::engine::direct_dense;
 use crate::engine::direct_graph::{copies, prepare, rows_of, rows_space, space, Bind, Graph, CORES};
 pub(crate) use crate::engine::direct_graph::{Error, Result};
@@ -538,10 +539,14 @@ impl DirectVit {
 
     /// Release the programs, before the session closes.
     pub(crate) fn release(self, session: &mut DagSession) {
-        let sizes = self.sizes.into_iter().flat_map(|s| [s.start].into_iter().chain(s.layer).chain(s.adapter));
-        for program in self.fetch.into_iter().chain(self.fetch_set).chain(sizes) {
-            let _ = session.release(program);
+        if let Err(e) = self.release_checked(session) {
+            eprintln!("[gaudium] Direct vision release: {e}");
         }
+    }
+
+    pub(crate) fn release_checked(self, session: &mut DagSession) -> Result<()> {
+        let sizes = self.sizes.into_iter().flat_map(|s| [s.start].into_iter().chain(s.layer).chain(s.adapter));
+        all(self.fetch.into_iter().chain(self.fetch_set).chain(sizes).map(|program| session.release(program)))
     }
 
     /// Run the layers on up to [`Tower::slots`] patches of one or more images. Returns every

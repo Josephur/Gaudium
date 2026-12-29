@@ -1747,12 +1747,7 @@ impl Resident {
             let mut labels = Vec::new();
             match prepare_named(&mut self.session, &emit, &what, |p, b| f(&emit, p, b), Some(&mut labels)) {
                 Ok(d) => out.push((d, labels)),
-                Err(e) => {
-                    for (d, _) in out {
-                        let _ = self.session.release(d);
-                    }
-                    return Err(format!("prepare {what}: {e}").into());
-                }
+                Err(e) => return super::check::finish_probes(Err(format!("prepare {what}: {e}").into()), out, |d| self.session.release(d)),
             }
         }
         Ok(out)

@@ -1,6 +1,7 @@
 //! Drop the two lazy program caches while keeping the native load and its staged kernels.
 use super::super::reuse;
 use super::{check_host, describe, s, zero_spans, Engine, Left, Model, Options, Result};
+use crate::engine::direct_close::all;
 use crate::engine::direct_prefix::Kept;
 use crate::engine::direct_schedule::{StepOrder, STEP_ORDER_ENV};
 use crate::engine::direct_state::{
@@ -200,9 +201,7 @@ impl rapid_family::Resident for Adapter {
         let old = std::mem::take(&mut e.steps)
             .into_values()
             .chain(std::mem::take(&mut e.prompt).into_values());
-        old.fold(Ok(()), |done, step| {
-            done.and(step.release(session, &mut e.routes))
-        })?;
+        all(old.map(|step| step.release(session, &mut e.routes))).map_err(s)?;
         e.sizes.clear();
         e.pages.clear();
         e.seen.clear();
