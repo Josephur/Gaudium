@@ -6,23 +6,19 @@
 //! chain buffers. The soft tokens land in the decoder's feature buffer (`vis_feat`) at the clip's
 //! own columns, behind the soft tokens of the prompt's earlier images and clips.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
-use super::graphs::{graphs, is_weight, BOUNDS, CHAIN_TENSORS, CLAMPED, LAYER_WEIGHTS};
-use super::{audio_model, encoder_inputs, AudioBudget, G4aDims, G4aKind, RAW_ROWS};
-use crate::audio::ClipFeatures;
+use super::graphs::{graphs, is_weight, CHAIN_TENSORS};
+#[cfg(test)]
+use super::graphs::{BOUNDS, CLAMPED, LAYER_WEIGHTS};
+use super::{audio_model, AudioBudget, G4aDims, G4aKind, RAW_ROWS};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{g4_lane, g4a_piece_at, g4a_piece_have, g4a_s1_row, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
-
-/// Pinned host stage for a clip's inputs (uploaded in pieces of this size).
-const STAGE_BYTES: usize = 4 * 1024 * 1024;
+use crate::verified::{g4_lane, g4a_s1_row, g4v_add_part};
 
 /// Sizes the encoder is planned for.
 #[derive(Debug, Clone)]
@@ -323,6 +319,7 @@ pub fn pack_weight(store: &SafetensorsStore, d: &G4aDims, name: &str) -> Result<
 }
 
 /// Every per-layer weight name the encoder binds.
+#[cfg(test)]
 pub fn layer_kinds(d: &G4aDims) -> Vec<String> {
     let mut v: Vec<String> = LAYER_WEIGHTS.iter().map(|s| s.to_string()).collect();
     if d.clipped {
@@ -335,67 +332,15 @@ pub fn layer_kinds(d: &G4aDims) -> Vec<String> {
     v
 }
 
-// ============================================================================
-// Runtime
-// ============================================================================
-
-/// Encoder timings of a request.
-#[derive(Debug, Clone, Default)]
-pub struct AudioReport {
-    pub clips: usize,
-    pub tokens: u64,
-    pub compile_ms: f64,
-    pub prep_ms: f64,
-    pub encode_ms: f64,
-}
-
+/// Audio recipe planner kept for the `#895` offline cache builder (`gemma4::build_cache`).
 pub struct G4Audio {
     pub geo: G4aGeo,
     elf: Vec<(String, String)>,
-    recipes: HashMap<u64, Vec<CompiledRecipe>>,
-    w_addr: BTreeMap<String, u64>,
-    act_addr: BTreeMap<String, u64>,
-    /// Planned bytes of each activation buffer (what an upload may fill).
-    act_size: BTreeMap<String, u64>,
-    xbuf: [u64; 2],
-    feat: u64,
-    feat_cols: u64,
-    stage: Option<PinnedBuf>,
-    pending: Vec<ClipFeatures>,
-    report: Option<AudioReport>,
-    /// Feature columns and tokens of the last request's clips.
-    last: Vec<(u64, u64)>,
 }
 
 impl G4Audio {
-    /// Keeps the staging buffer mapped (no `synHostFree`) when teardown cannot prove the streams
-    /// drained.
-    pub fn leak_pinned_for_device_teardown(&mut self) {
-        if let Some(stage) = self.stage.as_mut() {
-            stage.leak_for_device_teardown();
-        }
-    }
-
     pub fn new(geo: G4aGeo, elf: Vec<(String, String)>) -> Self {
-        Self {
-            geo,
-            elf,
-            recipes: HashMap::new(),
-            w_addr: BTreeMap::new(),
-            act_addr: BTreeMap::new(),
-            act_size: BTreeMap::new(),
-            xbuf: [0; 2],
-            feat: 0,
-            feat_cols: 0,
-            stage: None,
-            pending: Vec::new(),
-            report: None,
-            last: Vec::new(),
-        }
-    }
-
-    pub fn elf(&self) -> &[(String, String)] {
-        &self.elf
+        Self { geo, elf }
     }
 
     fn compile_rows(&self, rows: u64, api: &Arc<SynapseApi>, cache: &RecipeCache, driver: &str) -> Result<Vec<CompiledRecipe>, String> {
@@ -414,253 +359,7 @@ impl G4Audio {
     pub fn compile_planned(&mut self, api: &Arc<SynapseApi>, cache: &RecipeCache, driver: &str) -> Result<u64, String> {
         let rows = self.geo.planned_rows();
         let v = self.compile_rows(rows, api, cache, driver)?;
-        let ws = v.iter().map(|r| r.ws_size).max().unwrap_or(0);
-        self.recipes.insert(rows, v);
-        Ok(ws)
-    }
-
-    /// Recipes of further clip sizes for `--build-cache` (dropped after compiling).
-    pub fn compile_sizes(&self, sizes: &[u64], api: &Arc<SynapseApi>, cache: &RecipeCache, driver: &str) -> Result<usize, String> {
-        let mut n = 0;
-        for &rows in sizes {
-            n += self.compile_rows(rows, api, cache, driver)?.len();
-        }
-        Ok(n)
-    }
-
-    pub fn bind_workspaces(&mut self, dev: &HpuDevice) -> Result<(), String> {
-        for rs in self.recipes.values_mut() {
-            for r in rs.iter_mut() {
-                r.bind_shared_workspace(dev)
-                    .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Assigns the plan's buffers (allocated by the engine).
-    pub fn attach(
-        &mut self,
-        dev: &HpuDevice,
-        w_addr: BTreeMap<String, u64>,
-        act_addr: BTreeMap<String, u64>,
-        xbuf: [u64; 2],
-        feat: u64,
-        feat_cols: u64,
-    ) -> Result<(), String> {
-        self.w_addr = w_addr;
-        self.act_addr = act_addr;
-        self.act_size = self.geo.plan_bytes().acts;
-        self.xbuf = xbuf;
-        self.feat = feat;
-        self.feat_cols = feat_cols;
-        self.stage = Some(
-            dev.alloc_pinned(STAGE_BYTES)
-                .map_err(|e| format!("alloc audio stage: {e}"))?,
-        );
-        Ok(())
-    }
-
-    /// Takes the clips of the next request, in prompt order (refused with the numbers when the
-    /// plan does not hold them).
-    pub fn set_request_clips(&mut self, clips: Vec<ClipFeatures>) -> Result<(), String> {
-        let tokens: Vec<u64> = clips.iter().map(|c| c.tokens as u64).collect();
-        self.geo.budget.admit(&tokens)?;
-        self.pending = clips;
-        Ok(())
-    }
-
-    /// The pending clips (taken by the request's start, also when it fails).
-    pub fn take_pending(&mut self) -> Vec<ClipFeatures> {
-        self.report = None;
-        self.last.clear();
-        std::mem::take(&mut self.pending)
-    }
-
-    pub fn last_report(&self) -> Option<AudioReport> {
-        self.report.clone()
-    }
-
-    /// Runs the encoder over one clip into the feature buffer at column `col` (synced).
-    pub fn encode_clip(
-        &mut self,
-        dev: &HpuDevice,
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver: &str,
-        clip: &ClipFeatures,
-        col: u64,
-    ) -> Result<(), String> {
-        let tokens = clip.tokens as u64;
-        let rows = self.geo.budget.admit(&[tokens])?[0];
-        if self.geo.d.kind == G4aKind::Raw {
-            return self.encode_raw(dev, clip, col, rows);
-        }
-        let t0 = Instant::now();
-        if !self.recipes.contains_key(&rows) {
-            let mut v = self.compile_rows(rows, api, cache, driver)?;
-            for r in v.iter_mut() {
-                if r.ws_size > dev.shared_workspace().1 {
-                    return Err(format!(
-                        "audio recipe {} needs a workspace of {} bytes, more than the planned {}",
-                        r.name,
-                        r.ws_size,
-                        dev.shared_workspace().1
-                    ));
-                }
-                r.bind_shared_workspace(dev)
-                    .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-            }
-            self.recipes.insert(rows, v);
-        }
-        let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if !ikv_feat_write_safe(col, rows, self.feat_cols) {
-            return Err(format!(
-                "audio features at column {col} (+{rows}) leave the feature buffer of {} columns",
-                self.feat_cols
-            ));
-        }
-        let t1 = Instant::now();
-        let inp = encoder_inputs(&self.geo.d, &clip.mel, clip.frames, rows)?;
-        self.upload("a_im", &u16_bytes(inp.im.iter().copied()), dev)?;
-        self.upload("a_idx", &inp.idx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), dev)?;
-        let prep_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        let t2 = Instant::now();
-        self.launch_chain(dev, rows, col)?;
-        // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("sync audio encoder: {e}"))?;
-        let rep = self.report.get_or_insert_with(AudioReport::default);
-        rep.clips += 1;
-        rep.tokens += tokens;
-        rep.compile_ms += compile_ms;
-        rep.prep_ms += prep_ms;
-        rep.encode_ms += t2.elapsed().as_secs_f64() * 1000.0;
-        self.last.push((col, tokens));
-        Ok(())
-    }
-
-    /// The raw form: the clip's frames in pieces of `RAW_ROWS` rows (the last zero-filled), each
-    /// run of the one recipe writing its rows at the next `RAW_ROWS` columns; `rows` (the clip's
-    /// tokens rounded up to whole pieces) columns in all.
-    fn encode_raw(&mut self, dev: &HpuDevice, clip: &ClipFeatures, col: u64, rows: u64) -> Result<(), String> {
-        let d = self.geo.d;
-        let spt = d.spt as usize;
-        let tokens = clip.tokens as u64;
-        if Some(clip.mel.len() as u64) != tokens.checked_mul(d.spt) {
-            return Err(format!("a raw audio clip of {tokens} tokens has {} samples, not {} x {spt}", clip.mel.len(), tokens));
-        }
-        if !ikv_feat_write_safe(col, rows, self.feat_cols) {
-            return Err(format!(
-                "audio features at column {col} (+{rows}) leave the feature buffer of {} columns",
-                self.feat_cols
-            ));
-        }
-        let t2 = Instant::now();
-        let r = RAW_ROWS as usize;
-        let mut piece = vec![0u16; r * spt];
-        // pieces at the verified starts (`g4a_piece_at_first` / `_abut`: from the clip's first row,
-        // one after the other) while they start inside the clip; each holds the clip's rows
-        // `g4a_piece_have` gives (`_within` / `_covers`: inside the clip and the piece, none
-        // skipped); its columns start at `col + at`, checked below
-        let mut k = 0u64;
-        loop {
-            let at = g4a_piece_at(k, RAW_ROWS);
-            if at >= tokens {
-                break;
-            }
-            let first = at as usize;
-            let have = g4a_piece_have(tokens, at, RAW_ROWS) as usize;
-            piece.fill(0);
-            for (k, v) in clip.mel[first * spt..(first + have) * spt].iter().enumerate() {
-                piece[k] = crate::fp8::f32_to_bf16_rne(*v);
-            }
-            if !ikv_feat_write_safe(col + at, RAW_ROWS, self.feat_cols) {
-                return Err(format!(
-                    "audio features at column {} (+{RAW_ROWS}) leave the feature buffer of {} columns",
-                    col + at,
-                    self.feat_cols
-                ));
-            }
-            self.upload("a_raw", &u16_bytes(piece.iter().copied()), dev)?;
-            let rs = &self.recipes[&RAW_ROWS];
-            let feat = self.feat + (col + at) * d.dec_hid * 2;
-            self.launch(dev, &rs[0], &self.pool_for(&[("a_feat", feat)]))?;
-            // the next piece reuses the input buffer
-            // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
-            unsafe { dev.sync_stream(dev.compute_stream()) }
-                .map_err(|e| format!("sync audio embedder: {e}"))?;
-            k += 1;
-        }
-        let rep = self.report.get_or_insert_with(AudioReport::default);
-        rep.clips += 1;
-        rep.tokens += tokens;
-        rep.encode_ms += t2.elapsed().as_secs_f64() * 1000.0;
-        self.last.push((col, tokens));
-        Ok(())
-    }
-
-    fn upload(&mut self, name: &str, bytes: &[u8], dev: &HpuDevice) -> Result<(), String> {
-        let addr = *self
-            .act_addr
-            .get(name)
-            .ok_or_else(|| format!("no audio buffer {name}"))?;
-        let planned = self.act_size.get(name).copied().unwrap_or(0);
-        if !vis_rows_fit(0, bytes.len() as u64, planned) {
-            return Err(format!(
-                "audio input {name} of {} bytes is larger than its planned buffer of {planned}",
-                bytes.len()
-            ));
-        }
-        let stage = self.stage.as_mut().ok_or("audio stage missing")?;
-        dev.upload_h2d_chunked(bytes, addr, stage)
-            .map_err(|e| format!("upload {name}: {e}"))
-    }
-
-    fn pool_for(&self, extra: &[(&str, u64)]) -> BTreeMap<String, u64> {
-        let mut pool = self.act_addr.clone();
-        for (k, &v) in &self.w_addr {
-            pool.insert(k.clone(), v);
-        }
-        for &(k, v) in extra {
-            pool.insert(k.to_string(), v);
-        }
-        pool
-    }
-
-    fn launch(&self, dev: &HpuDevice, r: &CompiledRecipe, pool: &BTreeMap<String, u64>) -> Result<(), String> {
-        let bind = crate::engine::gemma4::select_exact_bindings(r, pool)?;
-        r.launch_checked(dev, &bind)
-            .map_err(|e| format!("launch {}: {e}", r.name))
-    }
-
-    fn launch_chain(&self, dev: &HpuDevice, rows: u64, col: u64) -> Result<(), String> {
-        let rs = &self.recipes[&rows];
-        let d = &self.geo.d;
-        self.launch(dev, &rs[0], &self.pool_for(&[("a_x0", self.xbuf[0])]))?;
-        let kinds = layer_kinds(d);
-        for l in 0..d.layers as usize {
-            let mut pool = self.pool_for(&[("ab_x_in", self.xbuf[l % 2]), ("ab_x_out", self.xbuf[(l + 1) % 2])]);
-            for k in &kinds {
-                let a = *self
-                    .w_addr
-                    .get(&format!("A{l}_{k}"))
-                    .ok_or_else(|| format!("no audio weight A{l}_{k}"))?;
-                pool.insert(format!("ab_{k}"), a);
-            }
-            self.launch(dev, &rs[1], &pool)?;
-        }
-        let feat = self.feat + col * d.dec_hid * 2;
-        let pool = self.pool_for(&[("ao_x_in", self.xbuf[d.layers as usize % 2]), ("a_feat", feat)]);
-        self.launch(dev, &rs[2], &pool)
-    }
-
-    /// The soft tokens of the last request's clips (`tokens x decoder width` BF16 each, in
-    /// prompt order), read back from HBM.
-    pub fn read_features(&self, dev: &HpuDevice) -> Result<Vec<u8>, String> {
-        crate::engine::graph_shared::read_features(
-            dev, self.feat, self.geo.d.dec_hid * 2, &self.last, "audio",
-        )
+        Ok(v.iter().map(|r| r.ws_size).max().unwrap_or(0))
     }
 }
 

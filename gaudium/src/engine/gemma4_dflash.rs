@@ -23,9 +23,6 @@
 
 use super::*;
 
-// the 128-channel block-drafter tables (RoPE rows, per-channel parameters in lane order)
-use crate::engine::shared::drafts::dflash2::packer_dflash2 as tables;
-
 /// Kernel ELFs of the drafter passes.
 pub(in super::super) const DFLASH_ELFS: &[&str] = &[
     "GAUDIUM_DFAPREP_ELF",
@@ -81,6 +78,7 @@ pub(in super::super) fn is_state(name: &str) -> bool {
 }
 
 /// Partially written block buffers, separate from the drafter's context state.
+#[cfg(test)]
 pub(in super::super) fn is_block_cache(name: &str) -> bool {
     matches!(layer_suffix(name), Some((_, "kblk" | "vblk")))
 }
@@ -955,74 +953,6 @@ pub fn build_ctx_graph(
     let depth = gb.get_or_add_persistent_tensor("sp_depth", SynDataType::Int32, &[t]);
     append_ctx(&mut gb, c, &hs, t, cursor, depth, lmax, ring);
     gb
-}
-
-/// Device byte image of drafter weight / table tensor `name` (`bytes`: the graph tensor's size,
-/// which sizes the tables).
-pub(in super::super) fn pack_weight(
-    store: &SafetensorsStore,
-    c: &G4DFlash,
-    name: &str,
-    bytes: u64,
-) -> Result<Vec<u8>, String> {
-    let i32s = |vals: Vec<i32>| {
-        vals.iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>()
-    };
-    let need = |full: &str, shape: &[u64]| -> Result<&[u8], String> {
-        let t = store
-            .get(full)
-            .map_err(|e| format!("drafter tensor '{full}': {e}"))?;
-        if t.dtype != "BF16" || t.shape != shape {
-            return Err(format!(
-                "drafter tensor '{full}' is {} {:?}, expected BF16 {shape:?}",
-                t.dtype, t.shape
-            ));
-        }
-        store
-            .tensor_bytes(full)
-            .map_err(|e| format!("read '{full}': {e}"))?
-            .ok_or_else(|| format!("drafter tensor '{full}' is not mapped"))
-    };
-    let raw = |full: &str, shape: &[u64]| need(full, shape).map(<[u8]>::to_vec);
-    let (hid, inter) = (c.hid, c.inter);
-    match name {
-        "df_W_fc" => return raw("fc.weight", &[hid, hid * c.taps.len() as u64]),
-        "df_w_hn" => return raw("hidden_norm.weight", &[hid]),
-        "df_w_final" => return raw("norm.weight", &[hid]),
-        "df_nofix" => return Ok(i32s(vec![-1, -1])),
-        "df_one" => return Ok(i32s(vec![1])),
-        "df_masks" => return Ok(i32s(vec![c.mask_id; (bytes / 4) as usize])),
-        "rope128_c" | "rope128_s" => {
-            let (rc, rs) = tables::rope128_tables(c.theta, (bytes / (128 * 4)) as usize);
-            return Ok(tables::f32_bytes(if name == "rope128_c" {
-                &rc
-            } else {
-                &rs
-            }));
-        }
-        _ => {}
-    }
-    let Some((l, what)) = layer_suffix(name).filter(|&(l, _)| l < c.full.len()) else {
-        return Err(format!("block drafter: no packing rule for '{name}'"));
-    };
-    let lp = format!("layers.{l}.");
-    let lane = |full: &str| need(full, &[D_DH]).map(tables::lane_f32);
-    match what {
-        "w_in" => raw(&format!("{lp}input_layernorm.weight"), &[hid]),
-        "w_post" => raw(&format!("{lp}post_attention_layernorm.weight"), &[hid]),
-        "W_q" => raw(&format!("{lp}self_attn.q_proj.weight"), &[D_QD, hid]),
-        "W_k" => raw(&format!("{lp}self_attn.k_proj.weight"), &[D_KVD, hid]),
-        "W_v" => raw(&format!("{lp}self_attn.v_proj.weight"), &[D_KVD, hid]),
-        "W_o" => raw(&format!("{lp}self_attn.o_proj.weight"), &[hid, D_QD]),
-        "W_gate" => raw(&format!("{lp}mlp.gate_proj.weight"), &[inter, hid]),
-        "W_up" => raw(&format!("{lp}mlp.up_proj.weight"), &[inter, hid]),
-        "W_down" => raw(&format!("{lp}mlp.down_proj.weight"), &[hid, inter]),
-        "qn_w" => lane(&format!("{lp}self_attn.q_norm.weight")),
-        "kn_w" => lane(&format!("{lp}self_attn.k_norm.weight")),
-        _ => Err(format!("block drafter: no packing rule for '{name}'")),
-    }
 }
 
 #[cfg(test)]

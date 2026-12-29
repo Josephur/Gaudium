@@ -11,9 +11,6 @@
 //!   global: "proportional", the leading pairs only, the rest `cos 1 / sin 0`).
 //! - Every other matrix is borrowed unchanged from the checkpoint (`Cow::Borrowed`).
 
-#[path = "gemma4_live.rs"]
-pub(crate) mod live;
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -119,6 +116,7 @@ impl<'a> Gemma4Packer<'a> {
             .ok_or_else(|| format!("weight '{name}' is lazy/unmapped (expected mapped tensor)"))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_images(mut self, patched: &'a Images) -> Self {
         self.patched = Some(patched);
         self
@@ -169,6 +167,7 @@ impl<'a> Gemma4Packer<'a> {
 
     // TODO(rusty-bends-overhaul): each expanded selector resolves to exactly one planned
     // checkpoint weight. Validate the entire staged set before uploading any of it.
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         patch: &crate::weight_patch::Patch,
@@ -347,27 +346,6 @@ pub(crate) fn ple_scales(d: &G4Dims) -> [f32; 3] {
     [(d.hid as f64).powf(-0.5) as f32, (d.ple as f32).sqrt(), 2.0f64.powf(-0.5) as f32]
 }
 
-// TODO(rusty-bends-overhaul): every patch destination is aligned and contained in the
-// reserved weight arena. The arena suballocator gives each name an exclusive interval.
-pub(crate) fn validate_destination(
-    arena: &crate::synapse::device::HbmArena,
-    addr: u64,
-    bytes: u64,
-) -> Result<(), String> {
-    let end = addr
-        .checked_sub(arena.base())
-        .and_then(|n| n.checked_add(bytes));
-    if addr == 0
-        || addr % crate::verified::g4v_arena_step() != 0
-        || bytes == 0
-        || addr.checked_add(bytes).is_none()
-        || end.is_none_or(|e| e > arena.used())
-    {
-        return Err("invalid weight patch destination".into());
-    }
-    Ok(())
-}
-
 pub(crate) type Images = BTreeMap<String, Vec<u8>>;
 
 #[derive(Clone, Copy)]
@@ -512,22 +490,6 @@ mod tests {
         // the other matrices of the layer are missing
         assert!(packer(&fp8).check_matrices().unwrap_err().contains("missing"));
         std::fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn weight_patch_destinations_are_bounded_and_aligned() {
-        let mut a = crate::synapse::device::HbmArena::new(4096, 2048);
-        a.suballoc(512, 256).unwrap();
-        assert!(validate_destination(&a, 4352, 256).is_ok());
-        for (address, n) in [
-            (4096, 0),
-            (4098, 2),
-            (3840, 256),
-            (4352, 257),
-            (4096, u64::MAX),
-        ] {
-            assert!(validate_destination(&a, address, n).is_err());
-        }
     }
 
     fn rd(b: &[u8], i: usize) -> f32 {

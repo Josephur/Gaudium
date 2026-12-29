@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
-pub(super) use crate::engine::insight::{chain_out, Handing, Launch, Path, SlotStep, Want};
+pub(super) use crate::engine::insight::Want;
 use crate::core::kv_cache::KvDtype;
 use crate::verified as v;
 
@@ -46,143 +46,9 @@ pub(super) fn tap_model(d: &G4Dims) -> TapModel {
 }
 
 /// The name of the key cache a global layer's attention reads (its source layer's).
+#[cfg(test)]
 pub(super) fn kcache_of(d: &G4Dims, unit: u64) -> String {
     format!("L{}_kcache", d.kv_source(unit as usize))
-}
-
-/// A key-cache map in which every global layer is found under its own name
-/// (`TapModel::kcache_name`), also one that reads its source layer's cache.
-fn kcache_view(d: &G4Dims, kv: &BTreeMap<String, (u64, u64)>) -> BTreeMap<String, (u64, u64)> {
-    let mut out = kv.clone();
-    for l in (0..d.n_layers).filter(|&l| d.is_global(l)) {
-        if let Some(&e) = kv.get(&kcache_of(d, l as u64)) {
-            out.entry(format!("L{l}_kcache")).or_insert(e);
-        }
-    }
-    out
-}
-
-/// Counts a decode-step launch of the single stream, before it is submitted (`Taps::launch`).
-/// Without taps: the tensors' own buffers, nothing counted.
-pub(super) fn launch(eng: &mut Gemma4Engine, ahead: bool, parity: usize) -> Launch {
-    match eng.insight.as_mut() {
-        Some(t) => t.launch(ahead, parity),
-        None => Launch { n: 0, slot: 0, second: false, ahead },
-    }
-}
-
-/// Counts a launch of the lanes, before it is submitted. A speculative group may queue its next
-/// launch ahead at any step, so every lane launch takes its buffer from the ring of four in turn
-/// (`Taps::launch_turn`, `it_turn_slot`). Without taps: the tensors' own buffers.
-pub(super) fn launch_lanes(eng: &mut Gemma4Engine) -> Launch {
-    match eng.insight.as_mut() {
-        Some(t) => t.launch_turn(true),
-        None => Launch { n: 0, slot: 0, second: false, ahead: true },
-    }
-}
-
-/// The first prompt row of an image or an audio clip (`u64::MAX`: none). Its rows' keys depend
-/// on the media, not on the placeholder ids, so the radar keeps no summary from there on.
-fn first_media(eng: &Gemma4Engine, ids: &[i32]) -> u64 {
-    let image_pads = eng.vision.as_ref().map_or([-1; 2], |v| v.spec().pads());
-    let audio_pad = eng.audio.as_ref().and_then(|_| eng.spec.gemma4.as_ref()).map(|g| g.audio_token_id);
-    audio::media_runs(ids, &image_pads, audio_pad).iter().map(|r| r.start as u64).min().unwrap_or(u64::MAX)
-}
-
-/// A request begins on `lane` (`Taps::begin_request`), before its prefill writes the lane's
-/// caches.
-pub(super) fn begin_request_on(
-    eng: &mut Gemma4Engine,
-    lane: usize,
-    prompt_ids: &[i32],
-    tap: Option<crate::nic::insight::InsightTap>,
-    ask: Option<crate::steer::Ask>,
-    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
-) -> Result<(), String> {
-    if eng.insight.is_none() {
-        return Ok(());
-    }
-    let fm = first_media(eng, prompt_ids);
-    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fm, tap, ask, breaker)
-}
-
-/// The lane whose caches the engine's own buffers hold: lane 0 without lanes, else the active
-/// lane. The single-stream path runs on it as it is, and a lane's prefill runs with its lane
-/// active, so every single-stream hook and the prefill take their lane from here.
-pub(super) fn active_lane(eng: &Gemma4Engine) -> usize {
-    eng.lanes.as_ref().map_or(0, |rt| rt.active)
-}
-
-/// The prefill of the active lane (the single stream's, or a lane's, which runs the same prefill
-/// with its lane active) has written the key rows `[0, rows)`.
-pub(super) fn prefill_rows(eng: &Gemma4Engine, rows: u64) {
-    let lane = active_lane(eng);
-    if let Some(t) = eng.insight.as_ref() {
-        t.prefill_rows(lane, rows);
-    }
-}
-
-/// Steering armed at the boundary of a prompt of several tiles: the prefill of the active lane
-/// starts again from the prompt's first row (its key rows are written anew).
-pub(super) fn prefill_restart(eng: &Gemma4Engine) {
-    let lane = active_lane(eng);
-    if let Some(t) = eng.insight.as_ref() {
-        t.prefill_restart(lane);
-    }
-}
-
-/// One collected chain step of the single stream (on `active_lane`), launched as `tl`: `trows`
-/// rows at `cursor`, which read `tok` and emitted `em`, of which the loop handed the first
-/// `handed` over (`chain_out`: only those give readouts).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn step(eng: &mut Gemma4Engine, path: Path, tl: Launch, trows: u64, cursor: u64, tok: i32, em: &[i32], handed: usize) -> Result<(), String> {
-    if eng.insight.is_none() {
-        return Ok(());
-    }
-    let slot = SlotStep { lane: active_lane(eng), trows, out: (handed > 0).then(|| chain_out(cursor, tok, em, handed)) };
-    step_slots(eng, path, tl, &[slot])
-}
-
-/// One collected launch of the lanes on `path` (`Taps::step_slots`), `slots` in the launch's
-/// slot order (slot `j`'s query block `s<j>_L<l>_qb`).
-pub(super) fn step_slots(eng: &mut Gemma4Engine, path: Path, tl: Launch, slots: &[SlotStep]) -> Result<(), String> {
-    let Some(t) = eng.insight.as_mut() else {
-        return Ok(());
-    };
-    let pfx = |j: u64| if path == Path::Batched { lanes_rt::slot_pfx(j) } else { String::new() };
-    t.step_slots(&eng.dev, path, tl, slots, &pfx)
-}
-
-/// Whether the taps want lane `lane`'s steps (a readout or the watchdog asked for them).
-pub(super) fn reads(eng: &Gemma4Engine, lane: usize) -> bool {
-    eng.insight.as_ref().is_some_and(|t| t.reads(lane))
-}
-
-/// The request of lane `lane` ends (the lane is active: its caches are the engine's).
-pub(super) fn end_request_on(eng: &mut Gemma4Engine, lane: usize) -> Result<(), String> {
-    if eng.insight.is_none() {
-        return Ok(());
-    }
-    let kv = kcache_view(&eng.dims, &eng.kv_addr);
-    eng.insight.as_mut().expect("taps").end_request(lane, &eng.dev, &kv)
-}
-
-/// The key caches the radar reads, one per lane (lane 0's are the engine's own at load, the
-/// others' the lane sessions').
-pub(super) fn radar_kcaches(d: &G4Dims, w: &Want, kv_addr: &BTreeMap<String, (u64, u64)>, lanes: Option<&lanes_rt::G4LaneRt>) -> Result<Vec<(u64, u64)>, String> {
-    let Some(r) = w.radar else {
-        return Ok(Vec::new());
-    };
-    let name = kcache_of(d, r.unit);
-    (0..r.lanes as usize)
-        .map(|lane| {
-            let kv = match lanes {
-                Some(rt) if lane != rt.active => &rt.bufs[lane].kv_addr,
-                _ => kv_addr,
-            };
-            kv.get(&name).copied().ok_or_else(|| format!("no key cache {name} of lane {lane}"))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -206,9 +72,6 @@ mod tests {
         assert_eq!(m.gq * m.nkv, d.nh);
         // a layer without keys of its own reads its source layer's cache
         assert_eq!(kcache_of(&d, u), format!("L{}_kcache", d.kv_source(u as usize)));
-        let mut kv = BTreeMap::new();
-        kv.insert(kcache_of(&d, u), (4096u64, 8192u64));
-        assert_eq!(kcache_view(&d, &kv).get(&format!("L{u}_kcache")), Some(&(4096, 8192)));
     }
 
     /// The radar's answer for each Gemma 4 model, with its real dims (layer layout, shared

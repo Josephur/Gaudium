@@ -16,8 +16,7 @@
 //! BF16: the tied embedding / readout table, the per-layer-input matrices, every norm weight and
 //! the drafter (its drafts never decide a token).
 //!
-//! The four sites of a layer are calibrated on the model's own BF16 graphs
-//! ([`calibrate_g4_layer`], `gaudium --fp8-calibrate`).
+//! The four sites of a layer are calibrated on the model's own BF16 activation scale table.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -25,15 +24,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::engine::fp8_graph::{
-    site_of_cast_scale, split_layer_name, ActCalibrator, FP8_MATRIX_SUFFIXES,
-};
+use crate::engine::fp8_graph::{site_of_cast_scale, split_layer_name, FP8_MATRIX_SUFFIXES};
 use crate::engine::gemma4::{G4Dims, G4NormMode};
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::fp8::{cache_load_fp8, cache_store_fp8, quantize_rows_bf16, ActScale};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::device::HpuDevice;
 
 /// `(output channels N, inputs K)` of layer `l`'s matrix `what` (device layout `{K, N}`).
 pub fn g4_matrix_shape(d: &G4Dims, l: usize, what: &str) -> Option<(u64, u64)> {
@@ -224,34 +220,4 @@ impl<'a, 'p> G4Fp8Packer<'a, 'p> {
         }
         self.base.pack_weight(name)
     }
-}
-
-/// Reads the four GEMM input sites of prefill layer `l` (`h`, `core`, `h2`, `m`: the first `rows`
-/// rows of the generic layer recipe's scratch buffers) into the calibrator. The caller has
-/// synchronised the compute stream after the layer's launch.
-pub(crate) fn calibrate_g4_layer(
-    cal: &mut ActCalibrator,
-    dev: &HpuDevice,
-    d: &G4Dims,
-    scratch: &BTreeMap<String, u64>,
-    l: usize,
-    rows: u64,
-) -> Result<(), String> {
-    let (_, dh) = d.heads(d.is_global(l));
-    for (site, features) in [
-        ("h", d.hid),
-        ("core", d.nh * dh),
-        ("h2", d.hid),
-        ("m", d.layer_inter(l)),
-    ] {
-        let key = format!("L_{site}");
-        let &addr = scratch
-            .get(&key)
-            .ok_or_else(|| format!("calibration: prefill scratch has no buffer '{key}'"))?;
-        cal.observe(dev, &format!("L{l}_{site}"), addr, features, rows)?;
-    }
-    if l == 0 {
-        cal.add_rows(rows);
-    }
-    Ok(())
 }

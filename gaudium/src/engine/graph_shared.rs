@@ -302,26 +302,6 @@ pub(super) fn read_i32s(
         .collect())
 }
 
-pub(super) fn read_features(
-    dev: &HpuDevice,
-    feat: u64,
-    row: u64,
-    spans: &[(u64, u64)],
-    media: &str,
-) -> Result<Vec<u8>, String> {
-    if spans.is_empty() {
-        return Err(format!("no {media} request has run on this engine"));
-    }
-    let mut out = Vec::new();
-    for &(col, tokens) in spans {
-        let mut b = vec![0u8; (tokens * row) as usize];
-        dev.copy_d2h_sync(feat + col * row, &mut b)
-            .map_err(|e| format!("read {media} features: {e}"))?;
-        out.extend_from_slice(&b);
-    }
-    Ok(out)
-}
-
 pub(crate) fn sync_compute(dev: &HpuDevice, what: &str) -> Result<(), String> {
     // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
     unsafe { dev.sync_stream(dev.compute_stream()) }.map_err(|e| format!("sync {what}: {e}"))

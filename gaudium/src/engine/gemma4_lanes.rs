@@ -1,33 +1,16 @@
-//! Parallel lanes (`--parallel N`) for [`Gemma4Engine`]: multiple independent requests at
-//! once, each with its own unshared K/V caches, sliding rings, optional DFlash state, and
-//! speculative step buffers, decoded together in batched K=0, Assistant, or DFlash steps.
-//!
-//! This is a child module of `engine::gemma4` (declared there with `#[path]`), so it shares
-//! `Gemma4Engine`'s graph builders and device state without widening public visibility.
-//! Prompts are prefilled slice by slice through the shared driver (`engine::lane_slices`), so
-//! decoding lanes keep stepping while another lane's prompt is in.
+//! Parallel-lane graph builders, memory planning, and `--build-cache` support for Gemma 4
+//! (`--parallel N`).
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
-use crate::core::budget::SequenceBudget;
-use crate::core::lanes::{
-    batch_chunks, plan_check, run_done, slot_fits, stage_cursor, step_chunk_counts, step_chunks,
-    LaneTable,
-};
+use crate::core::lanes::step_chunk_counts;
 use crate::engine::sampler as sg;
-use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
-use crate::sampler::{DevSampleParams, SampleParams};
-use crate::synapse::device::DeviceEvent;
 use crate::verified::g4v_add_part;
-use crate::engine::graph_shared;
-use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
 
 const IO_SCALAR: u64 = 256;
-const LAUNCH_CACHE: usize = 64;
 
 /// Name prefix of slot `j`'s tensors in a batched Gemma 4 step.
 pub fn slot_pfx(j: u64) -> String {
@@ -53,6 +36,7 @@ fn slot_tensor(name: &str) -> Option<(usize, &str)> {
     Some((slot.parse().ok()?, own))
 }
 
+#[cfg(test)]
 fn is_slot_block_cache(name: &str) -> bool {
     slot_tensor(name).is_some_and(|(_, own)| spec::dflash::is_block_cache(own))
 }
@@ -154,7 +138,6 @@ pub(super) enum G4LaneFamily {
         hashes: Vec<(String, String)>,
         samp_hashes: Vec<(String, String)>,
         lane_kd: u64,
-        drafter_label: &'static str,
     },
 }
 
@@ -193,7 +176,6 @@ impl G4LaneFamily {
                     hashes: c.elf_hashes.clone(),
                     samp_hashes: spec_samp,
                     lane_kd: c.lane_width(),
-                    drafter_label: c.method_name(),
                 })
             }
         }
@@ -290,23 +272,6 @@ impl G4LaneFamily {
     }
 }
 
-/// Per-lane device buffers parked when another lane is active.
-pub(super) struct G4LaneBufs {
-    pub kv_addr: BTreeMap<String, (u64, u64)>,
-    pub pf_prepared: Vec<Option<(u64, u64, PreparedLaunch)>>,
-    pub sp_addr: BTreeMap<String, u64>,
-}
-
-impl G4LaneBufs {
-    fn active_placeholder(n_layers: usize) -> Self {
-        Self {
-            kv_addr: BTreeMap::new(),
-            pf_prepared: (0..n_layers).map(|_| None).collect(),
-            sp_addr: BTreeMap::new(),
-        }
-    }
-}
-
 /// Device-memory specifications for `n` parallel Gemma 4 lanes beside the single-stream base
 /// plan (CPU-only `GraphBuilder` inspection, zero recipe compilation).
 #[derive(Clone)]
@@ -317,18 +282,12 @@ pub(super) struct G4LaneSpecs {
     pub act_specs: BTreeMap<String, u64>,
     pub io_specs: Vec<(String, u64)>,
     pub sp_lane_specs: Vec<(String, u64)>,
-    /// Step taps: the batched steps' tapped tensors, and the buffers a NIC core reads with
-    /// their room in `act_specs` (`add_tap_buffers`; empty without taps).
-    pub tap_tensors: Vec<String>,
-    pub tap_lens: crate::engine::insight::CoreRead,
 }
 
-/// Device-memory plan and compiled eager recipes for `n` parallel Gemma 4 lanes.
+/// Device-memory plan and workspace summary for `n` parallel Gemma 4 lanes (`--build-cache`).
 pub(super) struct G4LanePlan {
     pub specs: G4LaneSpecs,
-    pub eager: Vec<(G4StepKey, CompiledRecipe)>,
     pub max_ws: u64,
-    pub fresh: bool,
 }
 
 /// Verified byte breakdown returned by [`plan_multilane_bytes`] / [`check_multilane_fit`] and
@@ -496,8 +455,6 @@ impl G4LaneSpecs {
             act_specs,
             io_specs,
             sp_lane_specs,
-            tap_tensors: Vec::new(),
-            tap_lens: crate::engine::insight::CoreRead::new(),
         })
     }
 
@@ -512,9 +469,8 @@ impl G4LaneSpecs {
                 return Err(format!("the batched steps of the lanes have no tensor {t} to tap"));
             }
         }
-        self.tap_lens = crate::engine::insight::plan_alternates(&names, &mut self.act_specs)
+        let _ = crate::engine::insight::plan_alternates(&names, &mut self.act_specs)
             .map_err(|e| format!("lanes: {e}"))?;
-        self.tap_tensors = names;
         Ok(())
     }
 
@@ -580,8 +536,6 @@ impl G4LanePlan {
         cache: &RecipeCache,
         driver_version: &str,
         verbose: bool,
-        compile_all: bool,
-        fresh: bool,
     ) -> Result<Self, String> {
         if !specs.sampled && verbose {
             eprintln!(
@@ -591,17 +545,11 @@ impl G4LanePlan {
         }
         let n = specs.n;
         let kd = specs.family.spec_rows().1;
-        let off = RecipeCache::disabled();
-        let cache = if fresh { &off } else { cache };
-
-        let resident_keys = lane_recipe_keys(&specs.family, n, max_chunks, specs.sampled, false);
-        let cache_keys =
-            compile_all.then(|| lane_recipe_keys(&specs.family, n, max_chunks, specs.sampled, true));
-        let keys = cache_keys.as_deref().unwrap_or(&resident_keys);
+        let keys = lane_recipe_keys(&specs.family, n, max_chunks, specs.sampled, true);
 
         let t0 = Instant::now();
         let mut gbs = Vec::with_capacity(keys.len());
-        for k in keys {
+        for k in &keys {
             gbs.push(specs.family.graph(dims, sc, max_ctx, k)?);
         }
         let mut cached = crate::synapse::graph::load_cached_parallel(
@@ -613,7 +561,6 @@ impl G4LanePlan {
             |i| gbs[i].clone(),
         );
         let (mut hits, mut built, mut max_ws) = (0u64, 0u64, 0u64);
-        let mut eager = Vec::with_capacity(resident_keys.len());
         for (i, key) in keys.iter().enumerate() {
             let r = match std::mem::replace(&mut cached[i], Ok(None)) {
                 Ok(Some(r)) => r,
@@ -630,9 +577,6 @@ impl G4LanePlan {
                 built += 1;
             }
             max_ws = max_ws.max(r.ws_size);
-            if cache_keys.is_none() || resident_keys.contains(key) {
-                eager.push((*key, r));
-            }
         }
         if verbose {
             eprintln!(
@@ -641,12 +585,38 @@ impl G4LanePlan {
                 mib(max_ws)
             );
         }
-        Ok(Self {
-            specs,
-            eager,
-            max_ws,
-            fresh,
-        })
+        Ok(Self { specs, max_ws })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_cache_recipes(
+        &self,
+        dims: &G4Dims,
+        sc: Option<&spec::G4SpecCfg>,
+        max_ctx: u64,
+        max_chunks: u64,
+        api: &Arc<SynapseApi>,
+        cache: &RecipeCache,
+        driver_version: &str,
+        note: &mut impl FnMut(&CompiledRecipe),
+    ) -> Result<(), String> {
+        for key in lane_recipe_keys(
+            &self.specs.family,
+            self.specs.n,
+            max_chunks,
+            self.specs.sampled,
+            true,
+        ) {
+            let what = self.specs.family.name(sc, &key);
+            let r = self
+                .specs
+                .family
+                .graph(dims, sc, max_ctx, &key)?
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile batched step {what}: {e}"))?;
+            note(&r);
+        }
+        Ok(())
     }
 }
 
@@ -783,1794 +753,10 @@ pub(super) fn plan_multilane_bytes(
     })
 }
 
-/// Verifies that the multi-lane Gemma 4 memory plan fits within `usable_hbm` (`free - headroom`)
-/// using the verified `g4l_*` and `ln_plan_*` arithmetic. Returns the verified allocation plan
-/// on success, or a comprehensive breakdown on refusal.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn check_multilane_fit(
-    d: &G4Dims,
-    n_lanes: usize,
-    kv_per_lane: &BTreeMap<String, u64>,
-    rings_per_lane: &BTreeMap<String, u64>,
-    lane_specs: Option<&G4LaneSpecs>,
-    weights_bytes: u64,
-    single_act_base: u64,
-    ws_bytes: u64,
-    free_hbm: u64,
-    headroom: u64,
-) -> Result<G4MultiLanePlan, String> {
-    let ml = plan_multilane_bytes(
-        d,
-        n_lanes,
-        kv_per_lane,
-        rings_per_lane,
-        lane_specs,
-        weights_bytes,
-        single_act_base,
-        ws_bytes,
-    )?;
-    let (unshared_target_kv, unshared_target_rings, dflash_kv, dflash_rings) =
-        lane_kv_accounting(d, kv_per_lane, rings_per_lane);
-    let dflash_state = dflash_kv.saturating_add(dflash_rings);
-    let n = n_lanes.max(1) as u64;
-    let usable = free_hbm.saturating_sub(headroom);
-    if let Err(shortfall) = plan_check(n, ml.lane_bytes, ml.shared_bytes, usable) {
-        return Err(format!(
-            "HBM plan for {n} Gemma 4 lane(s) does not fit: total {:.2} GiB (weights {:.2} GiB, target KV {:.2} GiB, rings {:.2} GiB, drafter state {:.2} GiB, activations & lanes {:.2} GiB, workspace {:.2} GiB; per lane {:.2} GiB, shared {:.2} GiB) exceeds {:.2} GiB usable ({:.2} GiB free - {:.2} GiB headroom) by {:.2} GiB shortfall",
-            gib(ml.total),
-            gib(weights_bytes),
-            gib(unshared_target_kv * n),
-            gib(unshared_target_rings * n),
-            gib(dflash_state * n),
-            gib(ml.act_bytes),
-            gib(ws_bytes),
-            gib(ml.lane_bytes),
-            gib(ml.shared_bytes),
-            gib(usable),
-            gib(free_hbm),
-            gib(headroom),
-            gib(shortfall),
-        ));
-    }
-    Ok(ml)
-}
-
-/// A batched launch: its recipe, its lanes and their parities, and the buffer of the tapped
-/// tensors it writes (step taps; 0 without).
-type G4LaunchKey = (G4StepKey, Vec<usize>, Vec<usize>, u64);
-
-pub(super) struct G4LaneRt {
-    pub n: usize,
-    pub active: usize,
-    pub bufs: Vec<G4LaneBufs>,
-    pub samp_bufs: Vec<(u64, u64)>,
-    pub io_ids: u64,
-    pub io_tokens: u64,
-    pub io_cursor: Vec<u64>,
-    /// Steering: each lane's dose cell (`io_steer<j>`; empty without steering). Lane 0's is not
-    /// read: lane 0 keeps the one-lane graphs' cell (`steer_rt::lane_cells`).
-    pub steer_cells: Vec<u64>,
-    pub samp_rsel: Option<u64>,
-    pub base: BTreeMap<String, u64>,
-    /// Address and size of each block buffer to zero at load, including slot zero.
-    block_caches: Vec<(u64, u64)>,
-    pub family: G4LaneFamily,
-    pub sampled: bool,
-    pub recipes: HashMap<G4StepKey, CompiledRecipe>,
-    pub launches: HashMap<G4LaunchKey, PreparedLaunch>,
-    pub table: LaneTable,
-    pub events: Vec<(DeviceEvent, DeviceEvent)>,
-    pub next_event: usize,
-    pub launched: u64,
-    pub fresh: bool,
-    /// Step taps: the batched steps' tapped tensors, whose buffer a launch picks by its turn.
-    pub tap_tensors: Vec<String>,
-}
-
-impl G4LaneRt {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        plan: G4LanePlan,
-        kv_per_lane: &BTreeMap<String, u64>,
-        rings_per_lane: &BTreeMap<String, u64>,
-        n_layers: usize,
-        suballoc_kv: &mut dyn FnMut(u64) -> Result<u64, String>,
-        suballoc_ring: &mut dyn FnMut(u64) -> Result<u64, String>,
-        suballoc_act: &mut dyn FnMut(u64) -> Result<u64, String>,
-    ) -> Result<Self, String> {
-        let specs = plan.specs;
-        let n = specs.n;
-        let extra_sp_copies = specs.extra_sp_copies();
-        assert_eq!(n.saturating_sub(1), extra_sp_copies);
-        let mut bufs = Vec::with_capacity(n);
-        bufs.push(G4LaneBufs::active_placeholder(n_layers));
-        for _ in 0..extra_sp_copies {
-            let mut kv_addr = BTreeMap::new();
-            for (name, &bytes) in kv_per_lane {
-                kv_addr.insert(name.clone(), (suballoc_kv(bytes)?, bytes));
-            }
-            for (name, &bytes) in rings_per_lane {
-                kv_addr.insert(name.clone(), (suballoc_ring(bytes)?, bytes));
-            }
-            let mut sp_addr = BTreeMap::new();
-            for (name, bytes) in &specs.sp_lane_specs {
-                sp_addr.insert(name.clone(), suballoc_act(*bytes)?);
-            }
-            bufs.push(G4LaneBufs {
-                kv_addr,
-                pf_prepared: (0..n_layers).map(|_| None).collect(),
-                sp_addr,
-            });
-        }
-
-        let mut io_addrs = HashMap::new();
-        for (name, bytes) in &specs.io_specs {
-            io_addrs.insert(name.clone(), suballoc_act(*bytes)?);
-        }
-
-        let io_ids = io_addrs["io_ids"];
-        let io_tokens = io_addrs["io_tokens"];
-        let io_cursor: Vec<u64> = (0..n).map(|j| io_addrs[&format!("io_cursor{j}")]).collect();
-        let samp_bufs: Vec<(u64, u64)> = (0..n)
-            .map(|j| {
-                (
-                    io_addrs[&format!("io_samp_f{j}")],
-                    io_addrs[&format!("io_samp_i{j}")],
-                )
-            })
-            .collect();
-        let samp_rsel = io_addrs.get(sg::SAMP_RSEL).copied();
-        let steer_cells: Vec<u64> = (0..n).map_while(|j| io_addrs.get(&format!("io_steer{j}")).copied()).collect();
-
-        let mut base = BTreeMap::new();
-        for (name, &bytes) in &specs.act_specs {
-            base.insert(name.clone(), suballoc_act(bytes)?);
-        }
-        // step taps: each buffer a core reads is placed in its room, in one window
-        crate::engine::insight::place(&specs.tap_lens, &mut base).map_err(|e| format!("lanes: {e}"))?;
-        // TODO(rusty-bends-overhaul): zero exactly the planned range of each batched block.
-        let block_caches = specs
-            .act_specs
-            .iter()
-            .filter(|(name, _)| is_slot_block_cache(name))
-            .map(|(name, &bytes)| (base[name], bytes))
-            .collect();
-        if let Some(rsel) = samp_rsel {
-            base.insert(sg::SAMP_RSEL.to_string(), rsel);
-        }
-
-        Ok(Self {
-            n,
-            active: 0,
-            bufs,
-            samp_bufs,
-            io_ids,
-            io_tokens,
-            io_cursor,
-            steer_cells,
-            samp_rsel,
-            base,
-            block_caches,
-            family: specs.family,
-            sampled: specs.sampled,
-            recipes: plan.eager.into_iter().collect(),
-            launches: HashMap::new(),
-            table: LaneTable::new(n),
-            events: Vec::new(),
-            next_event: 0,
-            launched: 0,
-            fresh: plan.fresh,
-            tap_tensors: specs.tap_tensors,
-        })
-    }
-
-    pub fn finish(
-        &mut self,
-        dev: &HpuDevice,
-        weights_addr: &BTreeMap<String, u64>,
-        step_act_addr: &BTreeMap<String, u64>,
-    ) -> Result<(), String> {
-        for r in self.recipes.values_mut() {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-        }
-        for (k, &v) in weights_addr {
-            self.base.entry(k.clone()).or_insert(v);
-        }
-        // Speculative constant tables (`sp_parent`, `sp_depth`, `df_masks`, `df_one`, `df_nofix`)
-        // reside in `weights_addr` or `step_act_addr`.
-        for name in ["sp_parent", "sp_depth", "df_masks", "df_one", "df_nofix"] {
-            if let Some(&addr) = step_act_addr.get(name) {
-                self.base.entry(name.to_string()).or_insert(addr);
-            }
-        }
-        if matches!(self.family, G4LaneFamily::Spec { .. }) {
-            let ev = || {
-                dev.create_event(true)
-                    .map_err(|e| format!("gemma4 lanes: create step event: {e}"))
-            };
-            for _ in 0..2 {
-                self.events.push((ev()?, ev()?));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn zero_inactive(&self, dev: &HpuDevice, stage: &PinnedBuf) -> Result<(), String> {
-        for b in self.bufs.iter().skip(1) {
-            for &(addr, bytes) in b.kv_addr.values() {
-                dev.zero_hbm_chunked(addr, bytes, stage)
-                    .map_err(|e| format!("zero inactive lane KV/ring: {e}"))?;
-            }
-        }
-        if let Some(rsel) = self.samp_rsel {
-            dev.zero_hbm_chunked(rsel, IO_SCALAR, stage)
-                .map_err(|e| format!("zero samp_rsel: {e}"))?;
-        }
-        for &(addr, bytes) in &self.block_caches {
-            dev.zero_hbm_chunked(addr, bytes, stage)
-                .map_err(|e| format!("zero drafter block cache: {e}"))?;
-        }
-        Ok(())
-    }
-
-    pub fn build_cache_recipes(
-        plan: &G4LanePlan,
-        dims: &G4Dims,
-        sc: Option<&spec::G4SpecCfg>,
-        max_ctx: u64,
-        max_chunks: u64,
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        note: &mut impl FnMut(&CompiledRecipe),
-    ) -> Result<(), String> {
-        for key in lane_recipe_keys(
-            &plan.specs.family,
-            plan.specs.n,
-            max_chunks,
-            plan.specs.sampled,
-            true,
-        ) {
-            let what = plan.specs.family.name(sc, &key);
-            let r = plan
-                .specs
-                .family
-                .graph(dims, sc, max_ctx, &key)?
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile batched step {what}: {e}"))?;
-            note(&r);
-        }
-        Ok(())
-    }
-
-    pub fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
-        if self.fresh {
-            return Vec::new();
-        }
-        lane_recipe_keys(&self.family, self.n, max_chunks, self.sampled, true)
-            .into_iter()
-            .filter(|key| !self.recipes.contains_key(key))
-            .map(|k| {
-                if k.t == 1 && k.kd == 0 {
-                    crate::engine::DecodeRecipe::Lane(vec![1; k.b as usize], k.nch, k.sampled)
-                } else {
-                    crate::engine::DecodeRecipe::GemmaLane {
-                        b: k.b,
-                        t: k.t,
-                        kd: k.kd,
-                        nch: k.nch,
-                        sampled: k.sampled,
-                    }
-                }
-            })
-            .collect()
-    }
-}
-
-fn swap_sp_addrs(
-    active_step_act: &mut BTreeMap<String, u64>,
-    next_sp: BTreeMap<String, u64>,
-) -> BTreeMap<String, u64> {
-    let mut parked = BTreeMap::new();
-    for (name, next_addr) in next_sp {
-        if let Some(eng_addr) = active_step_act.get_mut(&name) {
-            parked.insert(name, *eng_addr);
-            *eng_addr = next_addr;
-        }
-    }
-    parked
-}
-
-/// Swaps `lane`'s KV caches, sliding rings, prefill launch cache, and speculative step buffers
-/// into `eng`.
-pub(super) fn activate(eng: &mut Gemma4Engine, lane: usize) {
-    let Some(mut rt) = eng.lanes.take() else {
-        return;
-    };
-    if rt.active != lane {
-        let cur = rt.active;
-        std::mem::swap(&mut eng.kv_addr, &mut rt.bufs[cur].kv_addr);
-        std::mem::swap(&mut eng.kv_addr, &mut rt.bufs[lane].kv_addr);
-        std::mem::swap(&mut eng.pf_prepared, &mut rt.bufs[cur].pf_prepared);
-        std::mem::swap(&mut eng.pf_prepared, &mut rt.bufs[lane].pf_prepared);
-        // The active lane's `bufs[cur].sp_addr` is an empty placeholder while its addresses live
-        // in `eng.step_act_addr`; swap directly into `parked` instead of iterating an empty map.
-        debug_assert!(rt.bufs[cur].sp_addr.is_empty());
-        let next_sp = std::mem::take(&mut rt.bufs[lane].sp_addr);
-        rt.bufs[cur].sp_addr = swap_sp_addrs(&mut eng.step_act_addr, next_sp);
-        rt.active = lane;
-    }
-    eng.lanes = Some(rt);
-}
-
-pub(crate) struct Run {
-    id: u64,
-    params: GenParams,
-    cancel: Arc<AtomicBool>,
-    out: Box<dyn FnMut(LaneOut) + Send>,
-    has_images: bool,
-    prompt_len: u64,
-    budget: SequenceBudget,
-    eos: Vec<i32>,
-    cursor: u64,
-    cur_tok: i32,
-    parity: usize,
-    sampled: bool,
-    generated: Vec<i32>,
-    stopped_by_eos: bool,
-    stopped_by_cancel: bool,
-    ttft_ms: f64,
-    prefill_tok_s: f64,
-    t_decode: Option<Instant>,
-    steps: u64,
-    drafted: u64,
-    accepted: u64,
-    /// The decode launches reported to the request so far (`LaneOut::Step`).
-    lane_steps: crate::engine::LaneSteps,
-    /// `--circuit-breaker`: the request's watcher (its loop detector, the host's logits rows of
-    /// its prefill and the NIC watchdog's scans of the lane's rows). A request it ends stops as
-    /// a cancelled one does and fails with its reason.
-    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
-    /// Penalties, `logit_bias`, a grammar: the request's own pick from its kept rows (it runs
-    /// batched `K = 0` steps).
-    pick: Option<graph_shared::LanePick>,
-}
-
-impl Run {
-    graph_shared::lane_run_common!(emit);
-
-    fn done(&self) -> bool {
-        run_done(
-            self.stopped_by_eos,
-            self.stopped_by_cancel,
-            self.budget.remaining(),
-        )
-    }
-
-    fn advance(&mut self, emitted: u64, rows: u64) {
-        // the launch before this one is reported first (one `Step` per launch)
-        self.report_steps();
-        self.cursor = crate::verified::ln_lane_cursor_next(self.cursor, emitted, rows);
-        self.parity = crate::verified::ln_lane_parity_next(self.parity as u64) as usize;
-        self.steps += 1;
-    }
-
-}
-
-/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
-fn report_steps(runs: &mut [Option<Run>]) {
-    for run in runs.iter_mut().flatten() {
-        run.report_steps();
-    }
-}
-
-fn view(rt: &G4LaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
-    graph_shared::lane_views(&rt.table, rt.n, |i| {
-        // (a lane whose prompt is being prefilled holds its run in `pre`)
-        let r = runs[i]
-            .as_ref()
-            .or_else(|| pre.get(i).and_then(Option::as_ref).map(|p| &p.run));
-        r.map(|r| graph_shared::LaneJobView {
-            id: r.id,
-            prompt_tokens: r.prompt_len,
-            generated: r.generated.len() as u64,
-            reused: 0,
-        })
-    })
-}
-
-fn publish(eng: &Gemma4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>], pre: &[Option<Prefilling>]) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
-    eng.live.lane_view(&v);
-    feed.lanes(&v);
-}
-
-fn live_alone(eng: &Gemma4Engine) -> bool {
-    eng.lanes.as_ref().is_none_or(|rt| rt.table.busy() <= 1)
-}
-
-fn done_event(report: Result<GenReport, String>, eng: &Gemma4Engine, has_images: bool) -> LaneOut {
-    LaneOut::Done(Box::new(LaneDone {
-        report,
-        vision: if has_images {
-            eng.last_vision_report()
-        } else {
-            None
-        },
-        prefix: None,
-        host_tier: None,
-    }))
-}
-
-fn dev_sample_params(params: &GenParams, vocab: u64) -> DevSampleParams {
-    SampleParams {
-        temperature: params.temperature,
-        top_k: params.top_k,
-        top_p: params.top_p,
-        min_p: params.min_p,
-        seed: params.seed,
-        coupled: true,
-        draft_trunc: true,
-    }
-    .to_dev(vocab)
-}
-
-/// A lane's request while its prompt is prefilled, tile by tile (the lane is in its prefill
-/// state): its run as `begin_lane` set it up, its media, and where the prefill stands.
-pub(crate) struct Prefilling {
-    run: Run,
-    prompt: Vec<i32>,
-    /// The request's images and audio clips (an exclusive request), encoded in its first slice.
-    media: Vec<(MediaItem, u64)>,
-    st: G4Prefill,
-}
-
-/// Admits `job` into the free lane `lane`: checks it, writes its sampler parameters and begins
-/// its taps and steering. No prompt tile runs yet. `Ok(None)`: the request already ended (its
-/// `Done` is sent).
-fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Option<Prefilling>, String> {
-    let has_images = job.images.as_ref().is_some_and(|v| !v.is_empty());
-    let has_media = has_images || job.audio.as_ref().is_some_and(|v| !v.is_empty());
-    let LaneJob {
-        id,
-        prompt,
-        params,
-        images,
-        audio,
-        cancel,
-        mut out,
-    } = job;
-    activate(eng, lane);
-    out(LaneOut::Started { lane, steps: true });
-    if prompt.is_empty() {
-        out(done_event(
-            Err("prompt must contain at least 1 token".into()),
-            eng,
-            false,
-        ));
-        return Ok(None);
-    }
-    let budget = match SequenceBudget::admit(prompt.len() as u64, Some(params.max_new), eng.max_ctx) {
-        Ok(b) => b,
-        Err(e) => {
-            out(done_event(
-                Err(format!("SequenceBudget rejected prompt/max_new: {e:?}")),
-                eng,
-                false,
-            ));
-            return Ok(None);
-        }
-    };
-    let sampled = params.temperature > 0.0;
-    let can_sample = eng.lanes.as_ref().is_some_and(|rt| rt.sampled);
-    if !crate::verified::sampling_request_admitted(can_sample, sampled) {
-        out(done_event(
-            Err("a sampled request in a lane needs the on-card sampler, which this model or kernel directory lacks".into()),
-            eng,
-            false,
-        ));
-        return Ok(None);
-    }
-    if let Some(why) = crate::engine::option_support::lane_refusal(&params) {
-        out(done_event(Err(why.into()), eng, false));
-        return Ok(None);
-    }
-    // A batched step runs every slot with the engine's drafter or none (no per-request opt-out),
-    // so a request that opted out of speculation (`gaudium_method: "0"`) can not be served in a
-    // lane of a speculative engine (the server refuses it first: `engine::spec_off_per_request`).
-    if !crate::verified::spec_off_admitted(
-        eng.specrt.is_some() && eng.spec_on,
-        false,
-        params.non_speculative,
-    ) {
-        out(done_event(
-            Err("a request without speculation can not run in a lane of a Gemma 4 engine loaded with a drafter: serve the model without --parallel to use it".into()),
-            eng,
-            false,
-        ));
-        return Ok(None);
-    }
-    if let Some(&bad) = prompt.iter().find(|&&id| id < 0 || (id as u64) >= eng.spec.vocab) {
-        out(done_event(
-            Err(format!("prompt token id {bad} is outside the vocabulary (0..{})", eng.spec.vocab)),
-            eng,
-            false,
-        ));
-        return Ok(None);
-    }
-    if let Err(e) = eng.set_request_images(images.unwrap_or_default()) {
-        out(done_event(Err(e), eng, false));
-        return Ok(None);
-    }
-    if let Err(e) = eng.set_request_audio(audio.unwrap_or_default()) {
-        let _ = eng.set_request_images(Vec::new());
-        out(done_event(Err(e), eng, false));
-        return Ok(None);
-    }
-    // `--circuit-breaker`: the request's watcher (from here on, a failure is its fault event:
-    // `fail_start`), also the engine's during its prefill (the host's read of its first logits
-    // row). A request refused above never had one.
-    let breaker = crate::circuit_breaker::Breaker::begin();
-    // Neighbouring requests can switch the batch to the sampled graph at any step.
-    // TODO(rusty-bends-overhaul): every slot has its own request's parameters before
-    // the first launch, including F_GREEDY when reusing a previously sampled slot.
-    if can_sample {
-        let d = dev_sample_params(&params, eng.spec.vocab);
-        let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
-        let buf = eng.stage_io.as_mut_slice();
-        for (i, v) in d.f.iter().enumerate() {
-            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (i, v) in d.i.iter().enumerate() {
-            buf[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        if let Err(e) = eng
-            .dev
-            .copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 32, af), (64, 32, ai)])
-        {
-            let _ = eng.set_request_images(Vec::new());
-            let _ = eng.set_request_audio(Vec::new());
-            let msg = format!("write lane sampler parameters H2D: {e}");
-            fail_start(eng, lane, breaker.as_deref(), &msg);
-            out(done_event(Err(msg.clone()), eng, false));
-            return Err(msg);
-        }
-    }
-
-    let mut eos = eng.eos_ids.clone();
-    for &tok in &params.extra_eos_ids {
-        if !eos.contains(&tok) {
-            eos.push(tok);
-        }
-    }
-    let wprec = eng.precision_label();
-    let label = if let Some(rt) = eng.specrt.as_ref().filter(|_| eng.spec_on) {
-        rt.method_label(eng.dims.fp8, params.temperature)
-    } else if sampled {
-        format!("K=0 {wprec} T={:.2}", params.temperature)
-    } else {
-        format!("K=0 {wprec} greedy")
-    };
-    let running = eng.lanes.as_ref().map_or(1, |rt| rt.table.busy() as usize);
-    eng.live.begin_lane(lane, prompt.len() as u64, &label, running);
-
-    eng.breaker = breaker.clone();
-    // step taps: every request tells them its lane's prompt before the prefill writes the lane's
-    // caches, also one that asks for no readout
-    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), params.steer_ask(), breaker.clone()) {
-        fail_start(eng, lane, breaker.as_deref(), &e);
-        let _ = eng.set_request_images(Vec::new());
-        let _ = eng.set_request_audio(Vec::new());
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
-        out(done_event(Err(e), eng, false));
-        return Ok(None);
-    }
-    // steering: the lane's control and the dose its prefill starts with (no launch is queued:
-    // the lanes' queued step was landed before this request was taken)
-    if let Err(e) = eng.steer_begin(&prompt, has_media, params.steer.clone()) {
-        fail_start(eng, lane, breaker.as_deref(), &e);
-        let _ = eng.set_request_images(Vec::new());
-        let _ = eng.set_request_audio(Vec::new());
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
-        out(done_event(Err(e), eng, false));
-        return Ok(None);
-    }
-    let media = match eng.begin_media(&prompt) {
-        Ok(m) => m,
-        Err(e) => {
-            fail_start(eng, lane, breaker.as_deref(), &e);
-            if live_alone(eng) {
-                eng.live.end_request();
-            }
-            out(done_event(Err(e), eng, false));
-            return Ok(None);
-        }
-    };
-    // (each prefill slice gives the engine the lane's breaker again)
-    eng.breaker = None;
-    let st = eng.prefill_begin(Instant::now());
-    let pick = graph_shared::LanePick::new(&params, prompt.len());
-    let run = Run {
-        id,
-        params,
-        cancel,
-        out,
-        has_images,
-        prompt_len: prompt.len() as u64,
-        budget,
-        eos,
-        cursor: prompt.len() as u64,
-        cur_tok: 0,
-        parity: 0,
-        sampled,
-        generated: Vec::new(),
-        stopped_by_eos: false,
-        stopped_by_cancel: false,
-        ttft_ms: 0.0,
-        prefill_tok_s: 0.0,
-        t_decode: None,
-        steps: 0,
-        drafted: 0,
-        accepted: 0,
-        lane_steps: crate::engine::LaneSteps::default(),
-        breaker,
-        pick,
-    };
-    Ok(Some(Prefilling {
-        run,
-        prompt,
-        media,
-        st,
-    }))
-}
-
-/// Lane `lane`'s next prefill slice: one tile (a request with media: its media and its whole
-/// prompt), and after the prompt's last tile the readout of its last row. A request cancelled
-/// since the slice before runs no tile. Each tile is synchronised: nothing is in flight after a
-/// slice; a failed one drains the streams.
-fn prefill_slice(eng: &mut Gemma4Engine, lane: usize, p: &mut Prefilling) -> Result<Slice<G4PrefillOut>, String> {
-    activate(eng, lane);
-    let is_cancelled =
-        || p.run.cancel.load(Ordering::Relaxed) || p.run.breaker.as_ref().is_some_and(|b| b.ended());
-    let cancelled = || G4PrefillOut::Cancelled {
-        ttft_ms: p.st.t_prefill.elapsed().as_secs_f64() * 1000.0,
-    };
-    if is_cancelled() {
-        return Ok(Slice::Ready(cancelled()));
-    }
-    eng.live.select_prefill_lane(lane);
-    // (the engine's breaker during the prefill: the host's read of its first logits row)
-    eng.breaker = p.run.breaker.clone();
-    let res = (|| {
-        if !p.media.is_empty() {
-            let media = std::mem::take(&mut p.media);
-            if !eng.prefill_media(&mut p.st, &p.prompt, &media, &is_cancelled)? {
-                return Ok(Slice::Ready(G4PrefillOut::Cancelled {
-                    ttft_ms: p.st.t_prefill.elapsed().as_secs_f64() * 1000.0,
-                }));
-            }
-        } else if p.st.tiles_left(p.prompt.len()) > 0 {
-            eng.prefill_run_tile(&mut p.st, &p.prompt)?;
-        }
-        if p.st.tiles_left(p.prompt.len()) > 0 {
-            return Ok(Slice::More);
-        }
-        eng.prefill_readout(&mut p.st, &p.prompt, &p.run.params).map(Slice::Ready)
-    })();
-    eng.breaker = None;
-    if res.is_err() {
-        let _ = eng.dev.sync_all();
-    }
-    res
-}
-
-/// After lane `lane`'s last prefill slice: its first token and, for a speculative lane, its
-/// first block staged. `Ok(None)`: the request already ended (its `Done` is sent).
-fn finish_prefill(eng: &mut Gemma4Engine, lane: usize, p: Prefilling, out: G4PrefillOut) -> Result<Option<Run>, String> {
-    activate(eng, lane);
-    if let Some(v) = eng.vision.as_mut() {
-        v.req = None;
-    }
-    let mut run = p.run;
-    match out {
-        G4PrefillOut::Cancelled { ttft_ms } => {
-            run.stopped_by_cancel = true;
-            run.ttft_ms = ttft_ms;
-            Ok(Some(run))
-        }
-        G4PrefillOut::Done {
-            mut first_tok,
-            h_addr,
-            ttft_ms,
-            prefill_tok_s,
-        } => {
-            run.ttft_ms = ttft_ms;
-            run.prefill_tok_s = prefill_tok_s;
-            run.t_decode = Some(Instant::now());
-            run.observe_cancel();
-            if run.budget.remaining() > 0 && !run.stopped_by_cancel {
-                eng.live.lane_first(ttft_ms);
-                let logits = eng.pf_scratch["logits"];
-                let taken = match run.pick.as_mut() {
-                    Some(pick) => {
-                        let (vocab, sp) = (eng.spec.vocab, dev_sample_params(&run.params, eng.spec.vocab));
-                        pick.take(&eng.dev, &mut eng.stage_io, &run.params, logits, vocab, 0.0, &sp, run.prompt_len - 1)
-                    }
-                    None => eng.push_logprob(logits, &run.params, first_tok).map(|()| Some(first_tok)),
-                };
-                match taken {
-                    Err(e) => {
-                        let _ = eng.dev.sync_all();
-                        fail_start(eng, lane, run.breaker.as_deref(), &e);
-                        if live_alone(eng) {
-                            eng.live.end_request();
-                        }
-                        (run.out)(done_event(Err(e.clone()), eng, false));
-                        return Err(e);
-                    }
-                    Ok(Some(tok)) => {
-                        first_tok = tok;
-                        run.emit(tok);
-                    }
-                    // the request's pick failed: it ends with the reason (`end_lane`)
-                    Ok(None) => run.stopped_by_cancel = true,
-                }
-            }
-            let spec_active = eng.specrt.is_some() && eng.spec_on;
-            let lane_kd = eng.lanes.as_ref().expect("lanes").family.spec_rows().1;
-            if !run.done()
-                && spec_active
-                && lane_kd > 0
-                && draft_rope_len(eng, lane_kd).is_some_and(|rope_len| {
-                    crate::verified::g4l_spec_step_fits(
-                        run.cursor,
-                        lane_kd + 1,
-                        eng.max_ctx,
-                        rope_len,
-                    )
-                })
-            {
-                let bucket = step_bucket((run.cursor + lane_kd + 1).div_ceil(G4_CHUNK), eng.max_chunks);
-                if let Err(e) =
-                    spec::stage_block_for_lane(eng, first_tok, run.cursor, lane_kd, bucket, h_addr)
-                {
-                    let _ = eng.dev.sync_all();
-                    fail_start(eng, lane, run.breaker.as_deref(), &e);
-                    if live_alone(eng) {
-                        eng.live.end_request();
-                    }
-                    (run.out)(done_event(Err(e.clone()), eng, false));
-                    return Err(e);
-                }
-            }
-            Ok(Some(run))
-        }
-    }
-}
-
-impl SlicedLanes for Gemma4Engine {
-    type Pre = Prefilling;
-    type Ready = G4PrefillOut;
-    type Run = Run;
-
-    fn lane_table(&self) -> &LaneTable {
-        &self.lanes.as_ref().expect("lanes").table
-    }
-
-    fn lane_table_mut(&mut self) -> &mut LaneTable {
-        &mut self.lanes.as_mut().expect("lanes").table
-    }
-
-    fn tiles_left(p: &Prefilling) -> u64 {
-        // (the media path runs a whole prompt in one slice)
-        if !p.media.is_empty() {
-            return 1;
-        }
-        p.st.tiles_left(p.prompt.len())
-    }
-
-    fn prefill_slice(&mut self, lane: usize, p: &mut Prefilling) -> Result<Slice<G4PrefillOut>, String> {
-        prefill_slice(self, lane, p)
-    }
-
-    fn finish_prefill(&mut self, lane: usize, p: Prefilling, out: G4PrefillOut) -> Result<Option<Run>, String> {
-        finish_prefill(self, lane, p, out)
-    }
-
-    fn fail_prefill(&mut self, lane: usize, p: Prefilling, e: String) -> Result<Option<Run>, String> {
-        activate(self, lane);
-        if let Some(v) = self.vision.as_mut() {
-            v.req = None;
-        }
-        let mut run = p.run;
-        let _ = self.dev.sync_all();
-        fail_start(self, lane, run.breaker.as_deref(), &e);
-        if live_alone(self) {
-            self.live.end_request();
-        }
-        (run.out)(done_event(Err(e), self, false));
-        Ok(None)
-    }
-
-    fn drain_prefill(&mut self) -> Result<(), String> {
-        // (every tile is synchronised: nothing is in flight)
-        Ok(())
-    }
-
-    fn run_done(run: &Run) -> bool {
-        run.done()
-    }
-}
-
-/// A lane request that fails after its breaker began and before it decodes: the failure is the
-/// breaker's fault event (as a failure during its decode is, in `end_lane`), the engine forgets
-/// the breaker, and the taps' request on `lane` ends (also when it never began).
-fn fail_start(eng: &mut Gemma4Engine, lane: usize, breaker: Option<&crate::circuit_breaker::Breaker>, e: &str) {
-    if let Some(b) = breaker {
-        b.fault(e);
-    }
-    eng.breaker = None;
-    let _ = ins_rt::end_request_on(eng, lane);
-}
-
-fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
-    activate(eng, lane);
-    // a request its circuit breaker ended fails with the breaker's reason, one whose step taps
-    // fail at its end (a `--tap-capture` write) with theirs
-    let taps = ins_rt::end_request_on(eng, lane);
-    let failed = if run.broken() {
-        Some(run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into()))
-    } else if let Some(e) = run.pick.as_ref().and_then(|p| p.failed()) {
-        Some(e.to_string())
-    } else {
-        taps.err()
-    };
-    if let Some(e) = failed {
-        if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
-            b.fault(&e);
-        }
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
-        run.report_steps();
-        let ev = done_event(Err(e), eng, run.has_images);
-        (run.out)(ev);
-        return;
-    }
-    let decode_ms = run
-        .t_decode
-        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
-    let wprec = eng.precision_label();
-    let n_dec = run.generated.len().saturating_sub(1) as u64;
-    let rates = graph_shared::step_rates(n_dec, run.steps, decode_ms);
-    let method = match (eng.lanes.as_ref().map(|rt| &rt.family), run.sampled) {
-        (Some(G4LaneFamily::Spec { drafter_label, lane_kd, .. }), true) if eng.spec_on => format!(
-            "{drafter_label} K={lane_kd} {wprec} T={:.2}",
-            run.params.temperature
-        ),
-        (Some(G4LaneFamily::Spec { drafter_label, lane_kd, .. }), false) if eng.spec_on => {
-            format!("{drafter_label} K={lane_kd} {wprec} greedy")
-        }
-        (_, true) => format!("K=0 {wprec} T={:.2}", run.params.temperature),
-        (_, false) => format!("K=0 {wprec} greedy"),
-    };
-    let report = GenReport {
-        prompt_tokens: run.prompt_len as usize,
-        generated_tokens: std::mem::take(&mut run.generated),
-        ttft_ms: run.ttft_ms,
-        prefill_tok_s: run.prefill_tok_s,
-        decode_ms,
-        decode_tok_s: rates.decode_tok_s,
-        ms_per_step: rates.ms_per_step,
-        stopped_by_eos: run.stopped_by_eos,
-        stopped_by_cancel: run.stopped_by_cancel,
-        launches: run.steps,
-        tokens_per_launch: rates.tokens_per_launch,
-        drafted: run.drafted,
-        draft_accepted: run.accepted,
-        method,
-        ..GenReport::default()
-    };
-    if live_alone(eng) {
-        eng.live.end_request();
-    }
-    run.report_steps();
-    let ev = done_event(Ok(report), eng, run.has_images);
-    (run.out)(ev);
-}
-
-fn ensure_recipe(eng: &mut Gemma4Engine, key: &G4StepKey) -> Result<(), String> {
-    if eng
-        .lanes
-        .as_ref()
-        .is_some_and(|rt| rt.recipes.contains_key(key))
-    {
-        return Ok(());
-    }
-    let sc_opt = eng.specrt.as_ref().map(|rt| rt.cfg());
-    let gb = eng
-        .lanes
-        .as_ref()
-        .expect("lanes")
-        .family
-        .graph(&eng.dims, sc_opt, eng.max_ctx, key)?;
-    let what = eng.lanes.as_ref().expect("lanes").family.name(sc_opt, key);
-    let mut recipe = gb
-        .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
-        .map_err(|e| format!("compile {what}: {e}"))?;
-    recipe
-        .bind_shared_workspace(&eng.dev)
-        .map_err(|e| format!("bind {what} ws: {e}"))?;
-    eng.lanes
-        .as_mut()
-        .expect("lanes")
-        .recipes
-        .insert(*key, recipe);
-    Ok(())
-}
-
-fn prepare_launch(
-    eng: &mut Gemma4Engine,
-    key: &G4StepKey,
-    lanes: &[usize],
-    parities: &[usize],
-    tap_slot: u64,
-) -> Result<(), String> {
-    let lk: G4LaunchKey = (*key, lanes.to_vec(), parities.to_vec(), tap_slot);
-    let rt = eng.lanes.as_ref().expect("lanes");
-    if rt.launches.contains_key(&lk) {
-        return Ok(());
-    }
-    let is_spec = !(key.t == 1 && key.kd == 0);
-    let mut pool = rt.base.clone();
-    if !is_spec {
-        pool.insert("ids".into(), rt.io_ids);
-        pool.insert("tokens".into(), rt.io_tokens);
-    }
-    for (j, (&lane, &p)) in lanes.iter().zip(parities).enumerate() {
-        let sp = slot_pfx(j as u64);
-        let q = crate::verified::ln_lane_parity_next(p as u64) as usize;
-        pool.insert(format!("{sp}samp_f"), rt.samp_bufs[lane].0);
-        pool.insert(format!("{sp}samp_i"), rt.samp_bufs[lane].1);
-        // steering: the slot's rows are projected with its lane's dose
-        if let Some(cell) = eng.steer.as_ref().and_then(|s| s.cell(lane)) {
-            pool.insert(format!("{sp}{}", steer_rt::STEER_DOSE), cell);
-        }
-        let kv = if rt.active == lane {
-            &eng.kv_addr
-        } else {
-            &rt.bufs[lane].kv_addr
-        };
-        for (name, &(addr, _)) in kv {
-            pool.insert(format!("{sp}{name}"), addr);
-        }
-        if is_spec {
-            let own = |name: &str| -> u64 {
-                if rt.active == lane {
-                    eng.step_act_addr[name]
-                } else {
-                    rt.bufs[lane].sp_addr[name]
-                }
-            };
-            pool.insert(format!("{sp}ids"), own(&format!("sp_ids{p}")));
-            pool.insert(format!("{sp}next_ids"), own(&format!("sp_ids{q}")));
-            pool.insert(format!("{sp}cursor"), own(&format!("sp_cur{p}")));
-            pool.insert(format!("{sp}cursor_out"), own(&format!("sp_cur{q}")));
-            pool.insert(format!("{sp}emitted"), own(&format!("sp_emit{p}")));
-        } else {
-            pool.insert(format!("{sp}cursor"), rt.io_cursor[lane]);
-        }
-    }
-    // step taps: the launch writes buffer `tap_slot` of the tapped tensors
-    crate::engine::insight::bind_slot(&rt.tap_tensors, &rt.base, tap_slot, &mut pool);
-    let recipe = &rt.recipes[key];
-    let exact = select_exact_bindings(recipe, &pool)?;
-    let prepared = recipe
-        .prepare_launch(&exact)
-        .map_err(|e| format!("prepare {}: {e}", recipe.name))?;
-    let rt = eng.lanes.as_mut().expect("lanes");
-    // (with taps every launch exists once per buffer of the tapped tensors)
-    let cap = LAUNCH_CACHE * if rt.tap_tensors.is_empty() { 1 } else { crate::engine::insight::tap_slots() as usize };
-    if rt.launches.len() >= cap {
-        rt.launches.clear();
-    }
-    rt.launches.insert(lk, prepared);
-    Ok(())
-}
-
-/// Logprobs: slot `slot` of the `b`-slot batched `K = 0` step just synchronised gave `tok` to
-/// `run` (nothing is read when the request does not ask).
-fn k0_logprob(eng: &mut Gemma4Engine, run: &Run, slot: usize, b: usize, tok: i32) -> Result<(), String> {
-    let Some(tap) = run.params.logprobs.as_ref() else {
-        return Ok(());
-    };
-    let base = eng.lanes.as_ref().expect("lanes").base.get("logits").copied();
-    let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
-    let sp = dev_sample_params(&run.params, eng.spec.vocab);
-    let vocab = eng.spec.vocab;
-    // (the head graph soft-capped the rows)
-    graph_shared::push_lane_logprob(&eng.dev, &mut eng.stage_io, Some(tap), base, (slot as u64, b as u64), (vocab, vocab), 0.0, &sp, tok)
-}
-
-/// Slot `slot` of the `b`-slot batched `K = 0` step just synchronised (input position `pos`)
-/// gave `tok` to `run`: the token the request takes. A request with its own pick takes that, from
-/// the slot's kept row (`None`: the pick failed, and the request stops); another takes `tok`,
-/// with its logprobs when it asks.
-fn k0_take(eng: &mut Gemma4Engine, run: &mut Run, slot: usize, b: usize, pos: u64, tok: i32) -> Result<Option<i32>, String> {
-    let Some(pick) = run.pick.as_mut() else {
-        k0_logprob(eng, run, slot, b, tok)?;
-        return Ok(Some(tok));
-    };
-    let base = eng.lanes.as_ref().expect("lanes").base.get("logits").copied();
-    let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
-    let vocab = eng.spec.vocab;
-    let addr = graph_shared::lane_row_addr(base, slot as u64, b as u64, vocab, vocab)?;
-    let sp = dev_sample_params(&run.params, vocab);
-    // (the head graph soft-capped the rows)
-    let got = pick.take(&eng.dev, &mut eng.stage_io, &run.params, addr, vocab, 0.0, &sp, pos)?;
-    if got.is_none() {
-        run.stopped_by_cancel = true;
-    }
-    Ok(got)
-}
-
-fn k0_step(
-    eng: &mut Gemma4Engine,
-    lanes: &[usize],
-    runs: &[Option<Run>],
-    sampled: bool,
-) -> Result<(Vec<i32>, ins_rt::Launch), String> {
-    let b = lanes.len() as u64;
-    let slots: Vec<(u64, u64)> = lanes
-        .iter()
-        .map(|&l| (runs[l].as_ref().expect("decoding lane").cursor, 1))
-        .collect();
-    let nch = step_chunks(batch_chunks(&slots, G4_CHUNK), eng.max_chunks);
-    for (j, &(c, r)) in slots.iter().enumerate() {
-        if !slot_fits(c, r, nch, G4_CHUNK, eng.max_chunks) {
-            return Err(format!(
-                "gemma4 batched K=0 step: slot {j} (lane {}, rows to {}) does not fit {nch} chunks of {} max chunks",
-                lanes[j],
-                c + r,
-                eng.max_chunks
-            ));
-        }
-    }
-    let key = G4StepKey {
-        b,
-        t: 1,
-        kd: 0,
-        nch,
-        sampled,
-    };
-    ensure_recipe(eng, &key)?;
-    let parities: Vec<usize> = lanes
-        .iter()
-        .map(|&l| runs[l].as_ref().expect("decoding lane").parity)
-        .collect();
-    let tl = ins_rt::launch_lanes(eng);
-    prepare_launch(eng, &key, lanes, &parities, tl.slot)?;
-
-    let (io_ids, io_tokens, io_cursor) = {
-        let rt = eng.lanes.as_ref().expect("lanes");
-        (rt.io_ids, rt.io_tokens, rt.io_cursor.clone())
-    };
-    let mut copies = vec![(0usize, 4 * lanes.len(), io_ids)];
-    {
-        let last = stage_cursor(b, b.saturating_sub(1)) as usize + 4;
-        if last > eng.stage_io.len() {
-            return Err(format!(
-                "gemma4 batched step: {b} slots need {last} staging bytes, stage_io has {}",
-                eng.stage_io.len()
-            ));
-        }
-        let buf = eng.stage_io.as_mut_slice();
-        for (j, &l) in lanes.iter().enumerate() {
-            let r = runs[l].as_ref().expect("decoding lane");
-            buf[4 * j..4 * j + 4].copy_from_slice(&r.cur_tok.to_le_bytes());
-            let off = stage_cursor(b, j as u64) as usize;
-            buf[off..off + 4].copy_from_slice(&(r.cursor as i32).to_le_bytes());
-            copies.push((off, 4, io_cursor[l]));
-        }
-    }
-    eng.dev
-        .copy_h2d_pinned_batch_sync(&eng.stage_io, &copies)
-        .map_err(|e| format!("write batched step inputs H2D: {e}"))?;
-
-    let lk = (key, lanes.to_vec(), parities, tl.slot);
-    // the live record's mark of this launch, with its byte model (report-only)
-    eng.live
-        .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
-    {
-        let rt = eng.lanes.as_mut().expect("lanes");
-        rt.launched += 1;
-        rt.recipes[&key]
-            .launch_prepared(&eng.dev, &rt.launches[&lk])
-            .map_err(|e| format!("launch {}: {e}", batched_step_name(b, nch, sampled)))?;
-    }
-    eng.live.launch_submitted();
-    eng.sync_compute("gemma4 batched K=0 step")?;
-    eng.dev
-        .copy_d2h_pinned_sync(io_tokens, &mut eng.stage_io, 4 * lanes.len())
-        .map_err(|e| format!("read batched step tokens D2H: {e}"))?;
-    let raw = &eng.stage_io.as_slice()[..4 * lanes.len()];
-    let toks: Vec<i32> = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_le_bytes(*c))
-        .collect();
-    // (step taps: reported once the lanes have taken the tokens, `taps_after`)
-    Ok((toks, tl))
-}
-
-/// Step taps: what each lane of a launch had before the lanes take the launch's tokens
-/// (`ins_rt::Handing`), for the report after (`taps_after`); `None` for a lane whose request has
-/// ended or that reads nothing.
-type TapsBefore = Vec<Option<ins_rt::Handing>>;
-
-fn taps_before(eng: &Gemma4Engine, runs: &[Option<Run>], lanes: &[usize]) -> TapsBefore {
-    if eng.insight.is_none() {
-        return Vec::new();
-    }
-    lanes
-        .iter()
-        .map(|&lane| {
-            runs[lane]
-                .as_ref()
-                .filter(|r| !r.done() && ins_rt::reads(eng, lane))
-                .map(|r| ins_rt::Handing { cursor: r.cursor, tok: r.cur_tok, had: r.generated.len() })
-        })
-        .collect()
-}
-
-/// Step taps: reports launch `tl` of `lanes` (slots of `trows` rows; slot `j` emitted `em[j]`)
-/// once the lanes have taken its tokens. A lane's readouts are those of the tokens it handed
-/// over (`chain_out` with the lane's own count): none past its budget, after its end-of-text
-/// token, or where its circuit breaker stopped it.
-fn taps_after(
-    eng: &mut Gemma4Engine,
-    runs: &[Option<Run>],
-    lanes: &[usize],
-    trows: u64,
-    tl: ins_rt::Launch,
-    before: &TapsBefore,
-    em: &[Vec<i32>],
-) -> Result<(), String> {
-    if eng.insight.is_none() {
-        return Ok(());
-    }
-    let slots: Vec<ins_rt::SlotStep> = lanes
-        .iter()
-        .zip(before)
-        .zip(em)
-        .map(|((&lane, b), e)| {
-            let out = b.and_then(|h| h.out(runs[lane].as_ref().map_or(h.had, |r| r.generated.len()), e));
-            ins_rt::SlotStep { lane, trows, out }
-        })
-        .collect();
-    ins_rt::step_slots(eng, ins_rt::Path::Batched, tl, &slots)
-}
-
-fn draft_rope_len_for(
-    drafter: crate::verified::G4LaneDrafter,
-    max_ctx: u64,
-    kd: u64,
-) -> Option<u64> {
-    crate::verified::g4l_draft_rope_limit(drafter, max_ctx, spec::dflash::ROPE_PAD, kd)
-}
-
-fn draft_rope_len(eng: &Gemma4Engine, kd: u64) -> Option<u64> {
-    let drafter = match eng.specrt.as_ref() {
-        Some(rt) if rt.cfg().reads_prompt_rows() => crate::verified::G4LaneDrafter::G4LdDFlash,
-        Some(_) => crate::verified::G4LaneDrafter::G4LdAssist,
-        None => crate::verified::G4LaneDrafter::G4LdNone,
-    };
-    draft_rope_len_for(drafter, eng.max_ctx, kd)
-}
-
-struct G4LaneLaunch {
-    lanes: Vec<usize>,
-    parities: Vec<usize>,
-    /// Step taps: the launch's buffer of the tapped tensors.
-    tl: ins_rt::Launch,
-    t: u64,
-    /// The batched step recipe it runs.
-    key: G4StepKey,
-    event: usize,
-}
-
-/// The live record's traffic-cache key of batched step `key`.
-fn lane_traffic_key(key: &G4StepKey) -> u64 {
-    crate::live_report::lane_key(&("gemma4", key.b, key.t, key.kd, key.nch, key.sampled))
-}
-
-/// The byte model of one launch of batched step `key`, from the graph description its recipe is
-/// compiled from (`ensure_recipe`; no compile, no device). Report-only: it feeds the live
-/// record's HBM flow and step split, and is built once per key.
-fn lane_traffic(eng: &Gemma4Engine, key: &G4StepKey) -> crate::live_profile::Traffic {
-    let sc_opt = eng.specrt.as_ref().map(|rt| rt.cfg());
-    eng.lanes
-        .as_ref()
-        .and_then(|rt| rt.family.graph(&eng.dims, sc_opt, eng.max_ctx, key).ok())
-        .map(|gb| super::readout::lane_step(&gb, &vec![key.t; key.b as usize], key.nch))
-        .unwrap_or_default()
-}
-
-fn spec_launch(
-    eng: &mut Gemma4Engine,
-    lanes: &[usize],
-    cursors: &[u64],
-    parities: &[usize],
-    t: u64,
-    kd: u64,
-    sampled: bool,
-) -> Result<G4LaneLaunch, String> {
-    let Some(rope_len) = draft_rope_len(eng, kd) else {
-        return Err(format!(
-            "gemma4 batched speculative step: draft RoPE limit overflows u64 for max_ctx={} draft_k={kd}",
-            eng.max_ctx
-        ));
-    };
-    let slots: Vec<(u64, u64)> = cursors.iter().map(|&c| (c, t)).collect();
-    for (j, &(c, r)) in slots.iter().enumerate() {
-        if !crate::verified::g4l_spec_step_fits(c, r, eng.max_ctx, rope_len) {
-            return Err(format!(
-                "gemma4 batched speculative step: slot {j} (lane {}, cursor={c}, verify_rows={r}, draft_k={kd}) violates context/RoPE bound max_ctx={} draft_rope_len={rope_len}",
-                lanes[j], eng.max_ctx
-            ));
-        }
-    }
-    let nch = step_chunks(batch_chunks(&slots, G4_CHUNK), eng.max_chunks);
-    for (j, &(c, r)) in slots.iter().enumerate() {
-        if !slot_fits(c, r, nch, G4_CHUNK, eng.max_chunks) {
-            return Err(format!(
-                "gemma4 batched speculative step: slot {j} (lane {}, rows to {}) does not fit {nch} chunks of {}",
-                lanes[j],
-                c + r,
-                eng.max_chunks
-            ));
-        }
-    }
-    let key = G4StepKey {
-        b: lanes.len() as u64,
-        t,
-        kd,
-        nch,
-        sampled,
-    };
-    ensure_recipe(eng, &key)?;
-    let tl = ins_rt::launch_lanes(eng);
-    prepare_launch(eng, &key, lanes, parities, tl.slot)?;
-    let lk = (key, lanes.to_vec(), parities.to_vec(), tl.slot);
-    let rt = eng.lanes.as_mut().expect("lanes");
-    rt.launched += 1;
-    let event = rt.next_event;
-    if let Some((ev, _)) = rt.events.get(event) {
-        ev.record_compute(&eng.dev)
-            .map_err(|e| format!("record lane step start event: {e}"))?;
-    }
-    rt.recipes[&key]
-        .launch_prepared(&eng.dev, &rt.launches[&lk])
-        .map_err(|e| format!("launch batched spec step: {e}"))?;
-    if let Some((_, ev)) = rt.events.get(event) {
-        ev.record_compute(&eng.dev)
-            .map_err(|e| format!("record lane step end event: {e}"))?;
-    }
-    rt.next_event = (event + 1) % rt.events.len().max(1);
-    Ok(G4LaneLaunch {
-        lanes: lanes.to_vec(),
-        parities: parities.to_vec(),
-        tl,
-        t,
-        key,
-        event,
-    })
-}
-
-fn spec_collect(eng: &mut Gemma4Engine, l: &G4LaneLaunch) -> Result<Vec<Vec<i32>>, String> {
-    {
-        let rt = eng.lanes.as_ref().expect("lanes");
-        match rt.events.get(l.event) {
-            Some((_, ev)) => ev
-                .synchronize()
-                .map_err(|e| format!("wait gemma4 batched spec step: {e}"))?,
-            None => eng.sync_compute("gemma4 batched spec step")?,
-        }
-    }
-    let mut out = Vec::with_capacity(l.lanes.len());
-    for (&lane, &p) in l.lanes.iter().zip(&l.parities) {
-        let name = format!("sp_emit{p}");
-        let addr = {
-            let rt = eng.lanes.as_ref().expect("lanes");
-            if rt.active == lane {
-                eng.step_act_addr[&name]
-            } else {
-                rt.bufs[lane].sp_addr[&name]
-            }
-        };
-        out.push(spec::read_lane_i32s(eng, addr, l.t as usize)?);
-    }
-    Ok(out)
-}
-
-/// Waits for launch `l`, reads every slot's emitted tokens (`spec_collect`), applies them to its
-/// lanes (`apply_spec`; with `live_only`, only to the lanes whose requests go on) and then reports
-/// to the step taps what each lane handed over (`taps_after`). A slot's accepted rows are its
-/// first `n` (the chain's): row 0 read the lane's token at its cursor, row `i` the draft the step
-/// accepted as its token `i - 1`.
-fn land_spec(eng: &mut Gemma4Engine, runs: &mut [Option<Run>], l: &G4LaneLaunch, live_only: bool) -> Result<(), String> {
-    let em = spec_collect(eng, l)?;
-    let before = taps_before(eng, runs, &l.lanes);
-    let landing = l
-        .lanes
-        .iter()
-        .zip(&em)
-        .filter(|(&lane, _)| !live_only || runs[lane].as_ref().is_some_and(|r| !r.done()))
-        .map(|(&lane, e)| (lane, l.t, e.clone()))
-        .collect();
-    apply_spec(eng, runs, landing, &l.key)?;
-    taps_after(eng, runs, &l.lanes, l.t, l.tl, &before, &em)
-}
-
-/// A batched speculative launch's results (`launched`: its step recipe), applied to its lanes
-/// and reported to the live record.
-fn apply_spec(
-    eng: &mut Gemma4Engine,
-    runs: &mut [Option<Run>],
-    emitted: Vec<(usize, u64, Vec<i32>)>,
-    launched: &G4StepKey,
-) -> Result<(), String> {
-    // the launch's totals over its lanes, for the live record (report-only)
-    let (mut live_emitted, mut live_drafted, mut live_kept) = (0u64, 0u64, 0u64);
-    let landed = !emitted.is_empty();
-    for (lane, rows, em) in emitted {
-        let run = runs[lane].as_mut().expect("decoding lane");
-        let n_emit = em.iter().take_while(|&&v| v >= 0).count();
-        if n_emit == 0 {
-            return Err(format!(
-                "lane {lane}: accept kernel emitted no token at cursor {} ({em:?})",
-                run.cursor
-            ));
-        }
-        run.advance(n_emit as u64, rows);
-        let n_out = n_emit as u64;
-        let (drafted, kept) = (
-            crate::verified::ln_step_drafted(rows),
-            crate::verified::ln_step_kept(rows, n_out),
-        );
-        run.drafted += drafted;
-        run.accepted += kept;
-        live_drafted += drafted;
-        live_kept += kept;
-        run.observe_cancel();
-        for &tok in &em[..n_emit] {
-            if run.done() {
-                break;
-            }
-            run.emit(tok);
-            live_emitted += 1;
-        }
-        if run.done() {
-            eng.lanes
-                .as_mut()
-                .expect("lanes")
-                .table
-                .finish(lane)
-                .map_err(|e| format!("lanes: {e}"))?;
-        }
-    }
-    if landed {
-        eng.live.step_with(
-            live_emitted,
-            live_drafted,
-            live_kept,
-            lane_traffic_key(launched),
-            || lane_traffic(eng, launched),
-        );
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spec_group_step(
-    eng: &mut Gemma4Engine,
-    runs: &mut [Option<Run>],
-    group: &[usize],
-    sampled: bool,
-    waiting: bool,
-    one_group: bool,
-    ahead: &mut Option<G4LaneLaunch>,
-) -> Result<(), String> {
-    let (t, kd) = eng.lanes.as_ref().expect("lanes").family.spec_rows();
-    let max_ctx = eng.max_ctx;
-    let rope_len_opt = draft_rope_len(eng, kd);
-    let parity = |runs: &[Option<Run>], l: usize| runs[l].as_ref().expect("decoding lane").parity;
-
-    if let Some(a) = ahead.take() {
-        let mut lanes_a = a.lanes.clone();
-        lanes_a.sort_unstable();
-        let mut lanes_g = group.to_vec();
-        lanes_g.sort_unstable();
-        let cursors_next: Vec<u64> = a
-            .lanes
-            .iter()
-            .map(|&l| runs[l].as_ref().expect("decoding lane").cursor + a.t)
-            .collect();
-        let same_buckets = a.lanes.iter().zip(&cursors_next).all(|(&l, &c_hi)| {
-            let c_lo = runs[l].as_ref().expect("decoding lane").cursor + 1;
-            step_bucket((c_lo + t).div_ceil(G4_CHUNK), eng.max_chunks)
-                == step_bucket((c_hi + t).div_ceil(G4_CHUNK), eng.max_chunks)
-        });
-        let next = if crate::core::lanes::queue_ahead(
-            waiting,
-            one_group && lanes_a == lanes_g && same_buckets,
-            rope_len_opt.is_some_and(|rope_len| {
-                cursors_next
-                    .iter()
-                    .all(|&c| crate::verified::g4l_spec_step_fits(c, t, max_ctx, rope_len))
-            }),
-        ) {
-            let parities: Vec<usize> = a
-                .parities
-                .iter()
-                .map(|&p| crate::verified::ln_lane_parity_next(p as u64) as usize)
-                .collect();
-            Some(spec_launch(
-                eng,
-                &a.lanes,
-                &cursors_next,
-                &parities,
-                t,
-                kd,
-                sampled,
-            )?)
-        } else {
-            None
-        };
-        land_spec(eng, runs, &a, false)?;
-        if let Some(b) = next {
-            let ended = b
-                .lanes
-                .iter()
-                .any(|&l| runs[l].as_ref().is_none_or(|r| r.done()));
-            if crate::core::lanes::ahead_lands(ended) {
-                land_spec(eng, runs, &b, true)?;
-            } else {
-                *ahead = Some(b);
-            }
-        }
-        return Ok(());
-    }
-
-    // a slot asking for logprobs or picking its own tokens runs batched `K = 0` steps, whose
-    // logits rows are kept
-    let (stepping, single): (Vec<usize>, Vec<usize>) = group.iter().copied().partition(|&l| {
-        let run = runs[l].as_ref().expect("decoding lane");
-        run.params.logprobs.is_none()
-            && run.pick.is_none()
-            && rope_len_opt.is_some_and(|rope_len| {
-                crate::verified::g4l_spec_step_fits(run.cursor, t, max_ctx, rope_len)
-            })
-    });
-
-    if !stepping.is_empty() {
-        let cursors: Vec<u64> = stepping
-            .iter()
-            .map(|&l| runs[l].as_ref().expect("decoding lane").cursor)
-            .collect();
-        let parities: Vec<usize> = stepping.iter().map(|&l| parity(runs, l)).collect();
-        let same_buckets = cursors.iter().all(|&c| {
-            let c_lo = c + 1;
-            let c_hi = c + t;
-            step_bucket((c_lo + t).div_ceil(G4_CHUNK), eng.max_chunks)
-                == step_bucket((c_hi + t).div_ceil(G4_CHUNK), eng.max_chunks)
-        });
-        let launch = spec_launch(eng, &stepping, &cursors, &parities, t, kd, sampled)?;
-        if crate::core::lanes::queue_ahead(waiting, one_group && single.is_empty() && same_buckets, true) {
-            *ahead = Some(launch);
-            return Ok(());
-        }
-        land_spec(eng, runs, &launch, false)?;
-    }
-    if !single.is_empty() {
-        let (mut toks, tl) = k0_step(eng, &single, runs, sampled)?;
-        let before = taps_before(eng, runs, &single);
-        // (its launch, marked by `k0_step`, reported to the live record)
-        eng.live.step(single.len() as u64, 0, 0);
-        for (j, &lane) in single.iter().enumerate() {
-            let run = runs[lane].as_mut().expect("decoding lane");
-            let pos = run.cursor;
-            run.advance(1, 1);
-            run.observe_cancel();
-            if !run.done() {
-                if let Some(tok) = k0_take(eng, run, j, single.len(), pos, toks[j])? {
-                    toks[j] = tok;
-                    run.emit(tok);
-                }
-            }
-            if run.done() {
-                eng.lanes
-                    .as_mut()
-                    .expect("lanes")
-                    .table
-                    .finish(lane)
-                    .map_err(|e| format!("lanes: {e}"))?;
-            }
-        }
-        let em: Vec<Vec<i32>> = toks.iter().map(|&t| vec![t]).collect();
-        taps_after(eng, runs, &single, 1, tl, &before, &em)?;
-    }
-    Ok(())
-}
-
-/// Serves concurrent Gemma 4 lane requests from `feed`.
-pub(super) fn serve(eng: &mut Gemma4Engine, feed: &mut dyn LaneFeed) -> Result<(), String> {
-    let n = eng.lanes.as_ref().expect("lanes").n;
-    let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
-    let mut pre: Vec<Option<Prefilling>> = (0..n).map(|_| None).collect();
-    let res = serve_loop(eng, feed, &mut runs, &mut pre);
-    if let Err(e) = &res {
-        let _ = eng.dev.sync_all();
-        // (the requests whose prompts were still being prefilled end with the same error)
-        let prefilling = pre.iter_mut().map(|p| p.take().map(|p| p.run));
-        for (lane, slot) in runs.iter_mut().map(Option::take).zip(prefilling).enumerate() {
-            if let Some(mut run) = slot.0.or(slot.1) {
-                activate(eng, lane);
-                let _ = ins_rt::end_request_on(eng, lane);
-                if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
-                    b.fault(e);
-                }
-                let ev = done_event(Err(e.clone()), eng, run.has_images);
-                (run.out)(ev);
-            }
-        }
-        let rt = eng.lanes.as_mut().expect("lanes");
-        if let Err(le) = rt.table.fail_all() {
-            eprintln!("[gaudium] internal: gemma4 lanes: {le}; resetting lane table");
-            rt.table = LaneTable::new(n);
-        }
-        let v = view(rt, &runs, &pre);
-        eng.live.lane_view(&v);
-        feed.lanes(&v);
-    }
-    res
-}
-
-fn serve_loop(
-    eng: &mut Gemma4Engine,
-    feed: &mut dyn LaneFeed,
-    runs: &mut [Option<Run>],
-    pre: &mut [Option<Prefilling>],
-) -> Result<(), String> {
-    let mut ahead: Option<G4LaneLaunch> = None;
-    let mut drv = SliceDriver::new(runs.len());
-    loop {
-        let spec_active = eng.specrt.is_some() && eng.spec_on;
-        let mut waiting = false;
-        loop {
-            let idle = eng.lanes.as_ref().expect("lanes").table.busy() == 0;
-            let exclusive = match feed.head(idle) {
-                FeedHead::End => {
-                    if let Some(a) = ahead.take() {
-                        spec_collect(eng, &a)?;
-                    }
-                    return Ok(());
-                }
-                FeedHead::Empty => break,
-                FeedHead::Job { exclusive } => exclusive,
-            };
-            waiting = true;
-            if !eng
-                .lanes
-                .as_ref()
-                .expect("lanes")
-                .table
-                .can_admit(exclusive)
-            {
-                break;
-            }
-            if let Some(a) = ahead.take() {
-                land_spec(eng, runs, &a, true)?;
-                if !eng
-                    .lanes
-                    .as_ref()
-                    .expect("lanes")
-                    .table
-                    .can_admit(exclusive)
-                {
-                    break;
-                }
-            }
-            let Some(job) = feed.take() else { break };
-            // (every tile is synchronised, so this only charges the last slice to the schedule)
-            drv.settle(eng, None, pre)?;
-            let lane = match eng
-                .lanes
-                .as_ref()
-                .expect("lanes")
-                .table
-                .route(|_| crate::core::lanes::Offer::default())
-            {
-                Some(l) => l,
-                None => {
-                    let msg = "internal: lane gate admitted a request with no free lane".to_string();
-                    let mut out = job.out;
-                    out(done_event(Err(msg.clone()), eng, false));
-                    return Err(msg);
-                }
-            };
-            if let Err(e) = eng
-                .lanes
-                .as_mut()
-                .expect("lanes")
-                .table
-                .admit(lane, exclusive)
-            {
-                let msg = format!("lanes: {e}");
-                let mut out = job.out;
-                out(done_event(Err(msg.clone()), eng, false));
-                return Err(msg);
-            }
-            publish(eng, feed, runs, pre);
-            match begin_lane(eng, lane, job)? {
-                None => {
-                    let t = &mut eng.lanes.as_mut().expect("lanes").table;
-                    t.fail(lane).map_err(|e| format!("lanes: {e}"))?;
-                    t.release(lane).map_err(|e| format!("lanes: {e}"))?;
-                }
-                // (its prompt runs slice by slice from the next pass on)
-                Some(p) => {
-                    pre[lane] = Some(p);
-                    drv.admitted(lane);
-                }
-            }
-            publish(eng, feed, runs, pre);
-        }
-
-        if let Some(a) = ahead.take() {
-            let mut queued = a.lanes.clone();
-            queued.sort_unstable();
-            let mut now = eng.lanes.as_ref().expect("lanes").table.batch();
-            now.sort_unstable();
-            if queued == now {
-                ahead = Some(a);
-            } else {
-                land_spec(eng, runs, &a, true)?;
-            }
-        }
-
-        // steering: a lane whose dose the live control changed gets it between two launches,
-        // once the launch queued ahead (which reads the lanes' cells) has landed
-        if eng.steer.is_some() {
-            let due: Vec<usize> = eng
-                .lanes
-                .as_ref()
-                .expect("lanes")
-                .table
-                .batch()
-                .into_iter()
-                .filter(|&l| runs[l].as_ref().is_some_and(|r| !r.done()))
-                .filter(|&l| eng.steer_lane_changed(l))
-                .collect();
-            if !due.is_empty() {
-                if let Some(a) = ahead.take() {
-                    land_spec(eng, runs, &a, true)?;
-                }
-                for l in due {
-                    eng.steer_lane_apply(l)?;
-                }
-            }
-        }
-
-        // the card's turn: one prefill slice of one lane, or one step of all decoding lanes
-        let batch = eng.lanes.as_ref().expect("lanes").table.batch();
-        let turn = drv.turn(eng, pre, !batch.is_empty(), ahead.is_some())?;
-        if let Turn::Prefill(lane) = turn {
-            if drv.prefill(eng, runs, pre, lane)? {
-                publish(eng, feed, runs, pre);
-            }
-        }
-        let t_step = Instant::now();
-        let group: Vec<usize> = batch
-            .iter()
-            .copied()
-            .filter(|_| turn == Turn::Decode)
-            .filter(|&l| runs[l].as_ref().is_some_and(|r| !r.done()))
-            .collect();
-        let sampled = group.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
-        if !group.is_empty() && spec_active {
-            let one_group = batch.len() == group.len();
-            // no step is queued ahead while a lane prefills: its next tile waits for it
-            let hold = crate::core::lanes::ahead_held(waiting, any_prefilling(pre));
-            spec_group_step(eng, runs, &group, sampled, hold, one_group, &mut ahead)?;
-            report_steps(runs);
-        } else if !group.is_empty() {
-            let (mut toks, tl) = k0_step(eng, &group, runs, sampled)?;
-            let before = taps_before(eng, runs, &group);
-            for (j, &lane) in group.iter().enumerate() {
-                let run = runs[lane].as_mut().expect("decoding lane");
-                let pos = run.cursor;
-                run.advance(1, 1);
-                run.observe_cancel();
-                if !run.done() {
-                    if let Some(tok) = k0_take(eng, run, j, group.len(), pos, toks[j])? {
-                        toks[j] = tok;
-                        run.emit(tok);
-                    }
-                }
-                if run.done() {
-                    eng.lanes
-                        .as_mut()
-                        .expect("lanes")
-                        .table
-                        .finish(lane)
-                        .map_err(|e| format!("lanes: {e}"))?;
-                }
-            }
-            let em: Vec<Vec<i32>> = toks.iter().map(|&t| vec![t]).collect();
-            taps_after(eng, runs, &group, 1, tl, &before, &em)?;
-            eng.live.step(group.len() as u64, 0, 0);
-            report_steps(runs);
-        }
-        if turn == Turn::Decode {
-            drv.step_ended(t_step);
-        }
-
-        let drained = eng.lanes.as_ref().expect("lanes").table.drained();
-        for lane in drained.iter().copied() {
-            if let Some(run) = runs[lane].take() {
-                end_lane(eng, lane, run);
-            }
-            eng.lanes
-                .as_mut()
-                .expect("lanes")
-                .table
-                .release(lane)
-                .map_err(|e| format!("lanes: {e}"))?;
-        }
-        if !drained.is_empty() || (!batch.is_empty() && turn == Turn::Decode) {
-            publish(eng, feed, runs, pre);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
-
-    #[test]
-    fn a_reused_greedy_slot_clears_sampling_cuts_and_draft_noise() {
-        use crate::sampler::{F_COUPLED, F_DTRUNC, F_GREEDY, F_MINP, F_TOPP};
-        let vocab = e2b().vocab;
-        let mut request = GenParams {
-            temperature: 0.75,
-            top_k: 40,
-            top_p: 0.9,
-            min_p: 0.02,
-            seed: 0x1234_5678_9abc_def0,
-            ..GenParams::default()
-        };
-        let first = dev_sample_params(&request, vocab);
-        assert_eq!(first.i[3], F_COUPLED | F_DTRUNC | F_MINP | F_TOPP);
-        assert_eq!(first.i[0], 40);
-        request.temperature = 0.0;
-        request.seed = 17;
-        let greedy = dev_sample_params(&request, vocab);
-        assert_eq!(&greedy.i[..4], &[0, 17, 0, F_GREEDY]);
-        assert_eq!(&greedy.f[2..4], &[1.0, 0.0]);
-        request.temperature = 0.75;
-        let next = dev_sample_params(&request, vocab);
-        assert_eq!(next.i[3], first.i[3]);
-        assert_eq!(&next.i[1..3], &[17, 0]);
-        assert_eq!(next.f, first.f);
-    }
 
     fn e2b() -> ModelSpec {
         crate::engine::gemma4::tests::e2b()
@@ -2963,17 +1149,12 @@ mod tests {
                     hashes: vec![],
                     samp_hashes: vec![],
                     lane_kd: 7,
-                    drafter_label: "mtp",
                 },
                 act_specs: BTreeMap::new(),
                 io_specs: io_specs(4, true, false),
                 sp_lane_specs: spec::lane_state_specs(),
-                tap_tensors: Vec::new(),
-                tap_lens: BTreeMap::new(),
             },
-            eager: vec![],
             max_ws: MIN_SHARED_WORKSPACE_BYTES,
-            fresh: false,
         };
         let ws = MIN_SHARED_WORKSPACE_BYTES;
         let ml = plan_multilane_bytes(
@@ -3024,34 +1205,12 @@ mod tests {
         assert!(mr.part_bytes("workspace") == ws);
         assert!(mr.part_bytes("prefill-scratch") > 0);
 
-        check_multilane_fit(
-            &d_e2b,
-            4,
-            &p_e2b.kv,
-            &p_e2b.rings,
-            Some(&lp_e2b.specs),
-            p_e2b.weights_bytes(),
-            p_e2b.act_bytes_without_sp(&lp_e2b.specs.sp_lane_specs),
-            ws,
-            96 << 30,
-            HBM_HEADROOM_BYTES,
-        )
-        .unwrap();
-
-        let err = check_multilane_fit(
-            &d_e2b,
-            4,
-            &p_e2b.kv,
-            &p_e2b.rings,
-            Some(&lp_e2b.specs),
-            p_e2b.weights_bytes(),
-            p_e2b.act_bytes_without_sp(&lp_e2b.specs.sp_lane_specs),
-            ws,
-            4 << 30,
-            HBM_HEADROOM_BYTES,
-        )
-        .unwrap_err();
-        assert!(err.contains("shortfall") && err.contains("GiB"), "{err}");
+        use crate::core::hbm::HBM_HEADROOM_BYTES;
+        use crate::core::lanes::plan_check;
+        plan_check(4, ml.lane_bytes, ml.shared_bytes, (96u64 << 30) - HBM_HEADROOM_BYTES).unwrap();
+        let shortfall = plan_check(4, ml.lane_bytes, ml.shared_bytes, (4u64 << 30) - HBM_HEADROOM_BYTES)
+            .unwrap_err();
+        assert!(shortfall > 0);
 
         // 12B + DFlash verifies `kv-drafter-lanes` accounting in `MemReport`
         let spec_12 = b12();
@@ -3096,6 +1255,9 @@ mod tests {
 
     #[test]
     fn spec_step_fits_enforces_assistant_rope_headroom_and_dflash_pad() {
+        let draft_rope_len_for = |drafter, max_ctx, kd| {
+            crate::verified::g4l_draft_rope_limit(drafter, max_ctx, spec::dflash::ROPE_PAD, kd)
+        };
         let assist_rope = draft_rope_len_for(crate::verified::G4LaneDrafter::G4LdAssist, 8192, 3)
             .expect("assist limit");
         assert_eq!(assist_rope, 8192);
@@ -3150,13 +1312,10 @@ mod tests {
                 hashes: vec![],
                 samp_hashes: vec![],
                 lane_kd: 3,
-                drafter_label: "mtp",
             },
             act_specs: specs_act,
             io_specs: io_specs(4, true, false),
             sp_lane_specs: spec::lane_state_specs(),
-            tap_tensors: Vec::new(),
-            tap_lens: BTreeMap::new(),
         };
         let io_b: u64 = lane_specs.io_specs.iter().map(|(_, b)| g4v_part_bytes(*b)).sum();
         let act_b: u64 = lane_specs.act_specs.values().map(|&b| g4v_part_bytes(b)).sum();
@@ -3216,37 +1375,8 @@ mod tests {
         .unwrap();
         assert!(ml_narrow.total < ml_wide.total);
         let usable = ml_narrow.total;
-        let free = usable + HBM_HEADROOM_BYTES;
-        assert!(
-            check_multilane_fit(
-                &d_wide,
-                4,
-                &p_wide.kv,
-                &p_wide.rings,
-                Some(&lane_specs),
-                p_wide.weights_bytes(),
-                p_wide.act_bytes_without_sp(&lane_specs.sp_lane_specs),
-                MIN_SHARED_WORKSPACE_BYTES,
-                free,
-                HBM_HEADROOM_BYTES,
-            )
-            .is_err()
-        );
-        assert!(
-            check_multilane_fit(
-                &d_narrow,
-                4,
-                &p_narrow.kv,
-                &p_narrow.rings,
-                Some(&lane_specs),
-                p_narrow.weights_bytes(),
-                p_narrow.act_bytes_without_sp(&lane_specs.sp_lane_specs),
-                MIN_SHARED_WORKSPACE_BYTES,
-                free,
-                HBM_HEADROOM_BYTES,
-            )
-            .is_ok()
-        );
+        assert!(crate::core::lanes::plan_check(4, ml_wide.lane_bytes, ml_wide.shared_bytes, usable).is_err());
+        assert!(crate::core::lanes::plan_check(4, ml_narrow.lane_bytes, ml_narrow.shared_bytes, usable).is_ok());
     }
 
     #[test]
@@ -3272,41 +1402,6 @@ mod tests {
         assert_eq!(slot_bound("s1_samp_f"), Some((1, "samp_f")));
         assert_eq!(slot_bound("L0_W_qg"), None);
         assert_eq!(slot_bound("samp_rsel"), None);
-    }
-
-    #[test]
-    fn swap_sp_addrs_preserves_lane_zero_and_all_inactive_lanes() {
-        let specs = spec::lane_state_specs();
-        let make_lane_map = |base: u64| -> BTreeMap<String, u64> {
-            specs
-                .iter()
-                .enumerate()
-                .map(|(i, (name, _))| (name.clone(), base + (i as u64 + 1) * 0x100))
-                .collect()
-        };
-        let mut active_step_act = make_lane_map(0x10_000);
-        active_step_act.insert("sp_parent".into(), 0x99_0000);
-        let mut sp_bufs = vec![BTreeMap::new(), make_lane_map(0x20_000), make_lane_map(0x30_000)];
-        let expected = [make_lane_map(0x10_000), make_lane_map(0x20_000), make_lane_map(0x30_000)];
-        let mut active = 0usize;
-
-        for next in [1usize, 2, 0, 1, 2, 0] {
-            if active != next {
-                let next_sp = std::mem::take(&mut sp_bufs[next]);
-                sp_bufs[active] = swap_sp_addrs(&mut active_step_act, next_sp);
-                active = next;
-            }
-            assert!(sp_bufs[active].is_empty(), "active lane {active} buffer should be placeholder");
-            assert_eq!(active_step_act.get("sp_parent"), Some(&0x99_0000));
-            for (k, &v) in &expected[active] {
-                assert_eq!(active_step_act.get(k), Some(&v), "active={active} key={k}");
-            }
-            for lane in 0..3 {
-                if lane != active {
-                    assert_eq!(sp_bufs[lane], expected[lane], "inactive lane={lane} while active={active}");
-                }
-            }
-        }
     }
 
     #[test]

@@ -319,8 +319,7 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
         spec::build_cache_recipes(rt, d, c.max_ctx, &buckets, &rows, c.api, c.cache, c.driver, &mut note)?;
     }
     if let Some(lp) = c.lane_plan {
-        lanes_rt::G4LaneRt::build_cache_recipes(
-            lp,
+        lp.build_cache_recipes(
             d,
             c.spec_cfg,
             c.max_ctx,

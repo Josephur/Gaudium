@@ -416,6 +416,7 @@ impl Edit {
 
     // TODO(rusty-bends-overhaul): every selected element and factor lies in its checked shape,
     // outside bytes are unchanged and the rounded result is always finite.
+    #[cfg(test)]
     pub(crate) fn apply(&self, bytes: &mut [u8], shape: &[u64], dose: f64) -> Result<(), String> {
         self.check(None, shape)?;
         self.edit(bytes, shape, dose)

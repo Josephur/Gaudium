@@ -38,9 +38,10 @@
 //! stream of the same seed.
 
 use super::*;
-use crate::engine::shared::spec::{SpecConfig, SpecMethod, SpecStats, SPEC_MAX_ROWS};
+use crate::engine::shared::spec::{SpecConfig, SpecMethod, SPEC_MAX_ROWS};
 use crate::synapse::ops::GatherParams;
 pub use crate::engine::shared::spec::width::DraftWidths as G4Widths;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[path = "gemma4_dflash.rs"]
@@ -504,44 +505,6 @@ impl G4SpecCfg {
         match &self.drafter {
             G4Drafter::DFlash(c) => c.ring(self.tile.max(self.max_rows())),
             G4Drafter::Assist(_) => 0,
-        }
-    }
-
-    /// One line on the drafter for the load log.
-    pub(super) fn describe(&self, d: &G4Dims) -> String {
-        match &self.drafter {
-            G4Drafter::Assist(a) => format!(
-                "drafter {}: {} layers x {} (MLP {}, {} query heads), {} readout, {:.2} GiB; drafts per launch {:?}; reads the target's L{} ring and L{} cache",
-                a.dir.display(),
-                a.glob.len(),
-                a.hid,
-                a.inter,
-                a.nh,
-                if a.ordered.is_some() {
-                    "ordered-embedding"
-                } else {
-                    "full-table"
-                },
-                gib(a.weight_bytes()),
-                self.ks,
-                d.src_s.map_or(-1, |l| l as i64),
-                d.src_g.map_or(-1, |l| l as i64),
-            ),
-            G4Drafter::DFlash(c) => format!(
-                "block drafter {}: {} layers x {} (MLP {}), block {} (drafting {}), window {} in rings of {} slots, {} full-attention layer(s), taps {:?}, mask id {}, {:.2} GiB",
-                c.dir.display(),
-                c.full.len(),
-                c.hid,
-                c.inter,
-                c.block,
-                self.kmax(),
-                c.window,
-                self.df_ring(),
-                c.full.iter().filter(|&&f| f).count(),
-                c.taps,
-                c.mask_id,
-                gib(c.weight_bytes()),
-            ),
         }
     }
 
@@ -1686,47 +1649,17 @@ pub(crate) fn pack_assist_weight(
 pub const ASSISTANT_ALONE: [u64; 2] = [6, 3];
 
 // ============================================================================
-// Runtime
+// Build-cache planning runtime (#895)
 // ============================================================================
 
-struct StepRecipe {
-    recipe: CompiledRecipe,
-    launches: [PreparedLaunch; 2],
-    /// Step taps: the launches that write the tapped tensors' further buffers (buffer `1..`,
-    /// each in both parities; empty without taps).
-    taps: Vec<[PreparedLaunch; 2]>,
-}
-
-impl StepRecipe {
-    /// The launch of parity `p` that writes buffer `slot` of the tapped tensors.
-    fn launch(&self, p: usize, slot: u64) -> &PreparedLaunch {
-        match slot {
-            0 => &self.launches[p],
-            s => &self.taps[s as usize - 1][p],
-        }
-    }
-}
-
-/// Speculative decoding state of a loaded Gemma 4 engine: the drafter and the step recipes.
-///
-/// Built around the engine's allocation seal: [`G4SpecRt::prepare`] (drafter checkpoint, eager
-/// recipes and their workspace need, before any allocation) and [`G4SpecRt::finish`] (launch
-/// descriptors, after the seal). The device memory it needs is part of the engine's plan
-/// (`G4Plan::build`).
+/// Compiled-recipe summary of a Gemma 4 drafter configuration for `--build-cache`.
 pub struct G4SpecRt {
     cfg: G4SpecCfg,
-    /// The drafter checkpoint, kept mapped until its tensors are uploaded.
-    store: Option<SafetensorsStore>,
-    /// `(rows, drafts, chunks)` -> step recipe with both parities' launches.
-    steps: HashMap<(u64, u64, u64), StepRecipe>,
-    pending: Vec<((u64, u64, u64), CompiledRecipe)>,
-    /// `(drafts, chunks)` -> first-block recipe.
-    blk0: HashMap<(u64, u64), CompiledRecipe>,
-    /// Tile rows -> a block drafter's prefill context recipe.
-    ctx: HashMap<u64, CompiledRecipe>,
+    /// `(rows, drafts, chunks)` keys already compiled in [`G4SpecRt::prepare`].
+    steps: HashSet<(u64, u64, u64)>,
+    /// `(drafts, chunks)` first-block keys already compiled in [`G4SpecRt::prepare`].
+    blk0: HashSet<(u64, u64)>,
     max_ws: u64,
-    verbose: bool,
-    pub last_stats: SpecStats,
 }
 
 impl G4SpecRt {
@@ -1738,29 +1671,8 @@ impl G4SpecRt {
         self.max_ws
     }
 
-    pub fn method_name(&self) -> &'static str {
-        self.cfg.method_name()
-    }
-
-    pub fn method_label(&self, fp8: bool, temperature: f32) -> String {
-        let ks: Vec<String> = self.cfg.ks.iter().map(u64::to_string).collect();
-        format!(
-            "{} K={} {} {}",
-            self.cfg.method_name(),
-            ks.join(","),
-            if fp8 { "FP8" } else { "BF16" },
-            if temperature > 0.0 {
-                format!("T={temperature:.2}")
-            } else {
-                "greedy".to_string()
-            }
-        )
-    }
-
-    /// Opens the drafter checkpoint and compiles, for the first chunk bucket, every step recipe
-    /// a request of this width set launches, plus every reachable first-block recipe across the
-    /// Assistant chunk buckets (so neither workspace sizing nor runtime launch hits an unbudgeted
-    /// first-block bucket).
+    /// Compiles, for the first chunk bucket, every step recipe a request of this width set
+    /// launches, plus every reachable first-block recipe across the Assistant chunk buckets.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         cfg: G4SpecCfg,
@@ -1772,18 +1684,11 @@ impl G4SpecRt {
         driver_version: &str,
         verbose: bool,
     ) -> Result<Self, String> {
-        let store = SafetensorsStore::open(cfg.draft_dir())
-            .map_err(|e| format!("open drafter {}: {e}", cfg.draft_dir().display()))?;
         let mut rt = Self {
             cfg,
-            store: Some(store),
-            steps: HashMap::new(),
-            pending: Vec::new(),
-            blk0: HashMap::new(),
-            ctx: HashMap::new(),
+            steps: HashSet::new(),
+            blk0: HashSet::new(),
             max_ws: 0,
-            verbose,
-            last_stats: SpecStats::default(),
         };
         let ks = rt.cfg.ks.clone();
         let note = |r: &CompiledRecipe, t0: Instant| {
@@ -1805,7 +1710,7 @@ impl G4SpecRt {
                     .map_err(|e| format!("compile spec step T={} D={kd}: {e}", kv + 1))?;
                 note(&r, t0);
                 rt.max_ws = rt.max_ws.max(r.ws_size);
-                rt.pending.push(((kv + 1, kd, 1), r));
+                rt.steps.insert((kv + 1, kd, 1));
             }
         }
         let blk0_widths = Self::blk0_prepare_widths(&ks);
@@ -1818,7 +1723,7 @@ impl G4SpecRt {
                     .map_err(|e| format!("compile first block D={kd} C={}: {e}", key.1))?;
                 note(&r, t0);
                 rt.max_ws = rt.max_ws.max(r.ws_size);
-                rt.blk0.insert(key, r);
+                rt.blk0.insert(key);
             }
         }
         Ok(rt)
@@ -1842,56 +1747,6 @@ impl G4SpecRt {
             G4Drafter::DFlash(_) => vec![1],
         }
     }
-
-    /// Device byte image of one of this module's weight tensors (`bytes`: the size planned for
-    /// it, which sizes the tables).
-    pub(super) fn pack_weight(&self, name: &str, bytes: u64) -> Result<Vec<u8>, String> {
-        if name == "sp_depth" || name == "sp_parent" {
-            let off = i32::from(name == "sp_parent");
-            return Ok((0..(bytes / 4) as i32)
-                .flat_map(|i| (i - off).to_le_bytes())
-                .collect());
-        }
-        let store = self
-            .store
-            .as_ref()
-            .ok_or("the drafter checkpoint is already closed")?;
-        match &self.cfg.drafter {
-            G4Drafter::Assist(a) => pack_assist_weight(store, a, name),
-            G4Drafter::DFlash(c) => dflash::pack_weight(store, c, name, bytes),
-        }
-    }
-
-    /// Prefill routing of a block drafter's taps: a tapped layer writes its output to the tap's
-    /// buffer and the next layer reads it from there.
-    pub(super) fn prefill_io(
-        &self,
-        acts: &BTreeMap<String, u64>,
-        l: usize,
-        x_in: u64,
-        x_out: u64,
-    ) -> (u64, u64) {
-        let G4Drafter::DFlash(c) = &self.cfg.drafter else {
-            return (x_in, x_out);
-        };
-        let tap = |layer: usize| {
-            c.taps
-                .iter()
-                .position(|&t| t == layer)
-                .and_then(|i| acts.get(&format!("df_tap{i}")).copied())
-        };
-        let x_in = if l > 0 {
-            tap(l - 1).unwrap_or(x_in)
-        } else {
-            x_in
-        };
-        (x_in, tap(l).unwrap_or(x_out))
-    }
-
-    /// Unmaps the drafter checkpoint once its tensors are on the card.
-    pub(super) fn close_store(&mut self) {
-        self.store = None;
-    }
 }
 
 /// Per-lane speculative state buffer names (alternating by parity `0` and `1`).
@@ -1905,167 +1760,13 @@ pub(super) fn lane_state_specs() -> Vec<(String, u64)> {
     v
 }
 
-pub(super) fn stage_block_for_lane(
-    eng: &mut Gemma4Engine,
-    anchor: i32,
-    cursor: u64,
-    kd: u64,
-    nch: u64,
-    h_addr: u64,
-) -> Result<(), String> {
-    if kd > 0 {
-        ensure_block0(eng, kd, nch)?;
-    }
-    stage_block(eng, anchor, cursor, kd, nch, h_addr)?;
-    if kd > 0 {
-        eng.sync_compute("lane first block")?;
-    }
-    Ok(())
-}
-
-pub(super) fn read_lane_i32s(
-    eng: &mut Gemma4Engine,
-    addr: u64,
-    n: usize,
-) -> Result<Vec<i32>, String> {
-    read_i32s(eng, addr, n)
-}
-
 pub(super) fn is_bound_or_spec_state(name: &str) -> bool {
     is_bound_tensor(name) || is_spec_state(name)
 }
 
-/// Every buffer a speculative recipe can be bound to by its own tensor name.
-fn base_pool(eng: &Gemma4Engine) -> BTreeMap<String, u64> {
-    let mut pool: BTreeMap<String, u64> = eng.weights_addr.clone();
-    for (k, &(v, _)) in &eng.kv_addr {
-        pool.insert(k.clone(), v);
-    }
-    for (k, &v) in &eng.step_act_addr {
-        pool.insert(k.clone(), v);
-    }
-    pool
-}
-
-/// Pre-validates a step recipe's launches for both parities (parity `p` reads the buffers `p`
-/// and writes the buffers `1 - p`).
-fn install_step(
-    eng: &Gemma4Engine,
-    rt: &mut G4SpecRt,
-    key: (u64, u64, u64),
-    mut recipe: CompiledRecipe,
-) -> Result<(), String> {
-    recipe
-        .bind_shared_workspace(&eng.dev)
-        .map_err(|e| format!("bind {} workspace: {e}", recipe.name))?;
-    let base = base_pool(eng);
-    let prep = |p: usize, slot: u64| -> Result<PreparedLaunch, String> {
-        let q = 1 - p;
-        let mut pool = base.clone();
-        crate::engine::insight::bind_slot(&eng.step_tap_names, &eng.step_act_addr, slot, &mut pool);
-        pool.insert("ids".into(), base[&format!("sp_ids{p}")]);
-        pool.insert("next_ids".into(), base[&format!("sp_ids{q}")]);
-        pool.insert("cursor".into(), base[&format!("sp_cur{p}")]);
-        pool.insert("cursor_out".into(), base[&format!("sp_cur{q}")]);
-        pool.insert("emitted".into(), base[&format!("sp_emit{p}")]);
-        let exact = select_exact_bindings(&recipe, &pool)?;
-        recipe
-            .prepare_launch(&exact)
-            .map_err(|e| format!("prepare {} (parity {p}): {e}", recipe.name))
-    };
-    let launches = [prep(0, 0)?, prep(1, 0)?];
-    let taps = if eng.step_tap_names.is_empty() {
-        Vec::new()
-    } else {
-        (1..crate::engine::insight::tap_slots())
-            .map(|slot| Ok([prep(0, slot)?, prep(1, slot)?]))
-            .collect::<Result<Vec<_>, String>>()?
-    };
-    rt.steps.insert(key, StepRecipe { recipe, launches, taps });
-    Ok(())
-}
-
-/// After the seal and the uploads: binds workspaces and pre-validates the eager recipes.
-pub(super) fn finish(eng: &mut Gemma4Engine) -> Result<(), String> {
-    let Some(mut rt) = eng.specrt.take() else {
-        return Ok(());
-    };
-    rt.close_store();
-    let res = (|| -> Result<(), String> {
-        for (key, r) in std::mem::take(&mut rt.pending) {
-            install_step(eng, &mut rt, key, r)?;
-        }
-        for r in rt.blk0.values_mut() {
-            r.bind_shared_workspace(&eng.dev)
-                .map_err(|e| format!("bind {} workspace: {e}", r.name))?;
-        }
-        Ok(())
-    })();
-    eng.specrt = Some(rt);
-    res
-}
-
-/// After the decoder layers of one prefill tile: a block drafter's context K / V of the tile's
-/// `t` rows at positions `pos ..` (enqueued behind the layers; nothing is read back).
-pub(super) fn prefill_tile_hook(eng: &mut Gemma4Engine, pos: u64, t: u64) -> Result<(), String> {
-    if !matches!(
-        eng.specrt.as_ref().map(|rt| &rt.cfg.drafter),
-        Some(G4Drafter::DFlash(_))
-    ) {
-        return Ok(());
-    }
-    let mut rt = eng.specrt.take().expect("checked");
-    let res = (|| -> Result<(), String> {
-        let G4Drafter::DFlash(c) = &rt.cfg.drafter else {
-            return Ok(());
-        };
-        if !rt.ctx.contains_key(&t) {
-            let t0 = Instant::now();
-            let mut r = dflash::build_ctx_graph(
-                &eng.dims,
-                c,
-                t,
-                eng.max_ctx,
-                rt.cfg.df_ring(),
-                &rt.cfg.elf_hashes,
-            )
-            .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
-            .map_err(|e| format!("compile drafter context T={t}: {e}"))?;
-            r.bind_shared_workspace(&eng.dev)
-                .map_err(|e| format!("bind {} workspace: {e}", r.name))?;
-            if rt.verbose {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
-                    r.name,
-                    r.from_cache,
-                    mib(r.ws_size),
-                    t0.elapsed().as_secs_f64()
-                );
-            }
-            rt.ctx.insert(t, r);
-        }
-        let r = &rt.ctx[&t];
-        let mut pool = base_pool(eng);
-        pool.insert("ctx_cursor".into(), eng.pf_cursor);
-        let exact = select_exact_bindings(r, &pool)?;
-        r.launch_checked(&eng.dev, &exact)
-            .map_err(|e| format!("launch drafter context T={t} at {pos}: {e}"))
-    })();
-    eng.specrt = Some(rt);
-    res
-}
-
 /// `--build-cache`: compiles the drafter's recipes a decode launches at each chunk bucket of
 /// `buckets` (the last is the context's top bucket), and a block drafter's context recipes of the
-/// prefill tiles of `rows`. Each recipe goes to `note` and is dropped. The steps, `(t, kd)`:
-/// - a step verifies the drafts it was handed, `t - 1` of them: any count up to the widest width
-///   (a first block is narrowed by the request's budget, a step near the end of the context by
-///   its room);
-/// - it drafts one of the widths, or none (the verify-only step of a sampled decode);
-/// - near the end of the context, which only the top bucket reaches, it drafts as many as the
-///   room holds: any count up to the widest.
-///
-/// The first blocks draft any count up to the widest.
+/// prefill tiles of `rows`. Each recipe goes to `note` and is dropped.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_cache_recipes(
     rt: &G4SpecRt,
@@ -2105,14 +1806,14 @@ impl G4SpecRt {
         let kmax = self.cfg.ks.iter().copied().max().unwrap_or(0);
         let steps = build_steps(&self.cfg.ks, top)
             .into_iter()
-            .filter(|&(t, kd)| !self.steps.contains_key(&(t, kd, nch)))
+            .filter(|&(t, kd)| !self.steps.contains(&(t, kd, nch)))
             .map(|(t, kd)| GemmaVerify(t, kd, nch));
         let blocks = (1..=kmax).filter_map(|kd| {
             let key = Self::blk0_key(&self.cfg.drafter, kd, nch);
             if matches!(self.cfg.drafter, G4Drafter::DFlash(_)) && nch != key.1 {
                 return None;
             }
-            (!self.blk0.contains_key(&key)).then_some(GemmaDraft(key.0, key.1))
+            (!self.blk0.contains(&key)).then_some(GemmaDraft(key.0, key.1))
         });
         steps.chain(blocks).collect()
     }
@@ -2142,520 +1843,6 @@ fn build_steps(ks: &[u64], top: bool) -> Vec<(u64, u64)> {
         .flat_map(|t| (0..=kmax).map(move |kd| (t, kd)))
         .filter(|&(t, kd)| crate::verified::g4c_build_step(t, kd, kmax, ks.contains(&kd), top))
         .collect()
-}
-
-/// Compiles (or loads) the step recipe `(t, kd, nch)` on first use.
-fn ensure_step(eng: &mut Gemma4Engine, t: u64, kd: u64, nch: u64) -> Result<(), String> {
-    let mut rt = eng.specrt.take().expect("spec runtime");
-    let res = (|| -> Result<(), String> {
-        if rt.steps.contains_key(&(t, kd, nch)) {
-            return Ok(());
-        }
-        let t0 = Instant::now();
-        let job = crate::engine::DecodeRecipe::GemmaVerify(t, kd, nch);
-        let graph = rt.decode_graph(&eng.dims, eng.max_ctx, &job).expect("verify recipe");
-        let recipe = graph.compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
-            .map_err(|e| format!("compile spec step T={t} D={kd} C={nch}: {e}"))?;
-        if rt.verbose {
-            eprintln!(
-                "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
-                recipe.name,
-                recipe.from_cache,
-                mib(recipe.ws_size),
-                t0.elapsed().as_secs_f64()
-            );
-        }
-        install_step(eng, &mut rt, (t, kd, nch), recipe)
-    })();
-    eng.specrt = Some(rt);
-    res
-}
-
-/// Compiles (or loads) the first-block recipe `(kd, nch)` on first use.
-fn ensure_block0(eng: &mut Gemma4Engine, kd: u64, nch: u64) -> Result<(), String> {
-    let mut rt = eng.specrt.take().expect("spec runtime");
-    let key = G4SpecRt::blk0_key(&rt.cfg.drafter, kd, nch);
-    let res = (|| -> Result<(), String> {
-        if !rt.blk0.contains_key(&key) {
-            let job = crate::engine::DecodeRecipe::GemmaDraft(key.0, key.1);
-            let graph = rt.decode_graph(&eng.dims, eng.max_ctx, &job).expect("draft recipe");
-            let mut r = graph.compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
-                .map_err(|e| format!("compile first block D={} C={}: {e}", key.0, key.1))?;
-            r.bind_shared_workspace(&eng.dev)
-                .map_err(|e| format!("bind {} workspace: {e}", r.name))?;
-            rt.blk0.insert(key, r);
-        }
-        Ok(())
-    })();
-    eng.specrt = Some(rt);
-    res
-}
-
-/// Hands a step its inputs in the parity-0 buffers: row 0 = `anchor` at position `cursor`, and
-/// `kd` drafts made from it by the first-block recipe (`h_addr`: the final-norm row that
-/// predicted `anchor`). Enqueued, not waited for: the step launched next reads what it writes.
-fn stage_block(
-    eng: &mut Gemma4Engine,
-    anchor: i32,
-    cursor: u64,
-    kd: u64,
-    nch: u64,
-    h_addr: u64,
-) -> Result<(), String> {
-    let addr = |eng: &Gemma4Engine, name: &str| -> Result<u64, String> {
-        eng.step_act_addr
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("speculative buffer '{name}' is not allocated"))
-    };
-    let (cur0, ids0) = (addr(eng, "sp_cur0")?, addr(eng, "sp_ids0")?);
-    let (tok_val, cur_val) = ([anchor], [cursor as i32]);
-    if kd == 0 {
-        return write_i32s(eng, &[(ids0, &tok_val), (cur0, &cur_val)]);
-    }
-    // a block drafter's block: the token and the masks its rows start from
-    let blk = match &eng.specrt.as_ref().expect("spec runtime").cfg.drafter {
-        G4Drafter::DFlash(c) => {
-            let mut ids = vec![c.mask_id; kd as usize + 1];
-            ids[0] = anchor;
-            Some((addr(eng, "b0_blk")?, ids))
-        }
-        G4Drafter::Assist(_) => None,
-    };
-    let mut writes: Vec<(u64, &[i32])> = vec![(addr(eng, "b0_tok")?, &tok_val), (cur0, &cur_val)];
-    if let Some((a, ids)) = &blk {
-        writes.push((*a, ids));
-    }
-    write_i32s(eng, &writes)?;
-    launch_block0(eng, kd, nch, h_addr)
-}
-
-/// Launches the first block: `kd` drafts from the last prompt row into the parity-0 buffers.
-/// The host has written `b0_tok` and `sp_cur0`; nothing is read back.
-fn launch_block0(eng: &mut Gemma4Engine, kd: u64, nch: u64, h_addr: u64) -> Result<(), String> {
-    ensure_block0(eng, kd, nch)?;
-    let rt = eng.specrt.take().expect("spec runtime");
-    let key = G4SpecRt::blk0_key(&rt.cfg.drafter, kd, nch);
-    let res = (|| -> Result<(), String> {
-        let r = &rt.blk0[&key];
-        let mut pool = base_pool(eng);
-        pool.insert("b0_h".into(), h_addr);
-        pool.insert("b0_cur".into(), pool["sp_cur0"]);
-        pool.insert("b0_ids".into(), pool["sp_ids0"]);
-        let exact = select_exact_bindings(r, &pool)?;
-        r.launch_checked(&eng.dev, &exact)
-            .map_err(|e| format!("launch first block D={} C={}: {e}", key.0, key.1))
-    })();
-    eng.specrt = Some(rt);
-    res
-}
-
-fn write_i32s(eng: &mut Gemma4Engine, writes: &[(u64, &[i32])]) -> Result<(), String> {
-    crate::engine::graph_shared::write_i32s(&eng.dev, &mut eng.stage_io, writes)
-}
-
-fn read_i32s(eng: &mut Gemma4Engine, addr: u64, n: usize) -> Result<Vec<i32>, String> {
-    crate::engine::graph_shared::read_i32s(&eng.dev, &mut eng.stage_io, addr, n)
-}
-
-/// Result of the speculative decode phase, folded into the engine's report by the caller.
-pub(super) struct G4SpecOut {
-    pub decode_ms: f64,
-    pub decode_tokens: usize,
-    pub stopped_by_eos: bool,
-    pub stopped_by_cancel: bool,
-    pub stats: SpecStats,
-}
-
-/// Greedy speculative decode: continues after the prefill produced `generated[last]` at position
-/// `prompt_len`; `h_addr` is the final-norm row of the last prompt position.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn decode(
-    eng: &mut Gemma4Engine,
-    prompt_len: usize,
-    h_addr: u64,
-    params: &GenParams,
-    budget: &mut SequenceBudget,
-    is_eos: &impl Fn(i32) -> bool,
-    is_cancelled: &impl Fn() -> bool,
-    on_token: &mut impl FnMut(i32),
-    generated: &mut Vec<i32>,
-) -> Result<G4SpecOut, String> {
-    let first_tok = *generated.last().expect("prefill produced the first token");
-    let n0 = generated.len();
-    let mut cursor = prompt_len as u64;
-    let mut stopped_by_eos = false;
-    let mut stopped_by_cancel = false;
-
-    let ks = eng.specrt.as_ref().expect("spec runtime").cfg.ks.clone();
-    let mut stats = SpecStats::of_width(ks[0] as usize);
-    // [step] a measurement request may pin one of the loaded widths (`spec_k` / `force_draft_k`)
-    let mut policy = G4Widths::new(&crate::engine::option_support::pinned_widths(&ks, params)?);
-    let addr = |eng: &Gemma4Engine, name: &str| -> Result<u64, String> {
-        eng.step_act_addr
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("speculative buffer '{name}' is not allocated"))
-    };
-    let emit_addr = [addr(eng, "sp_emit0")?, addr(eng, "sp_emit1")?];
-    let max_chunks = eng.max_chunks;
-    let bucket = |end: u64| step_bucket(end.div_ceil(G4_CHUNK), max_chunks);
-
-    // ---- first block: drafts for the first step, from the last prompt row ----
-    // (recipes compiled on first use are not decode time: the clock starts after them)
-    let room0 = eng.max_ctx.saturating_sub(cursor);
-    let kd0 = policy
-        .choose()
-        .min(room0.saturating_sub(1))
-        .min(budget.remaining().saturating_sub(1));
-    let nch0 = bucket(cursor + kd0 + 1);
-    ensure_step(eng, kd0 + 1, policy.choose(), nch0)?;
-    if kd0 > 0 {
-        ensure_block0(eng, kd0, nch0)?;
-    }
-    let t_decode = Instant::now();
-    let mut compile_ms = 0.0f64;
-    stage_block(eng, first_tok, cursor, kd0, nch0, h_addr)?;
-    // drafts waiting on the card for the next step to enqueue
-    let mut avail = kd0;
-    let mut p = 0usize;
-
-    let mk_event = || {
-        eng.dev
-            .create_event(false)
-            .map_err(|e| format!("create step event: {e}"))
-    };
-    let events = [mk_event()?, mk_event()?];
-    struct Flight {
-        k: u64,
-        kd: u64,
-        p: usize,
-        launched: Instant,
-        /// Step taps: the launch's buffer of the tapped tensors.
-        tl: ins_rt::Launch,
-    }
-    let mut flights: std::collections::VecDeque<Flight> = std::collections::VecDeque::new();
-    let mut last_done = Instant::now();
-    // From here on a launch may be queued: every error path drains the device before returning.
-    macro_rules! tryd {
-        ($e:expr) => {
-            match $e {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = eng.dev.sync_all();
-                    return Err(e);
-                }
-            }
-        };
-    }
-
-    // steering: the live control changed the dose; nothing is launched until the queued steps are
-    // collected and the dose is written (the verify of the next launch then runs with it)
-    let mut dose_due = false;
-    loop {
-        dose_due = dose_due || eng.steer_changed();
-        if dose_due && flights.is_empty() {
-            tryd!(eng.steer_apply_change());
-            dose_due = false;
-        }
-        // ---- enqueue (two launches in flight: the host's work hides under device time) ----
-        while !dose_due && flights.len() < 2 {
-            if is_cancelled() {
-                stopped_by_cancel = true;
-                break;
-            }
-            let ahead: u64 = flights.iter().map(|f| f.k + 1).sum();
-            // never enqueue behind a step that may already complete the request's budget
-            if budget.remaining() <= ahead {
-                break;
-            }
-            // the cursor of the step to launch lies in [cur_lo, cur_hi] until the flights land
-            let cur_lo = cursor + flights.len() as u64;
-            let cur_hi = cursor + ahead;
-            let room = eng.max_ctx.saturating_sub(cur_hi);
-            if room == 0 {
-                break;
-            }
-            let t = (avail + 1).min(room);
-            let k = t - 1;
-            let kd = policy.choose().min(room.saturating_sub(t + 1));
-            let nch = bucket(cur_hi + t);
-            if bucket(cur_lo + t) != nch {
-                // the chunk bucket this step needs depends on a result still in flight
-                break;
-            }
-            let t_rec = Instant::now();
-            tryd!(ensure_step(eng, t, kd, nch));
-            let t_launch = Instant::now();
-            compile_ms += t_launch.duration_since(t_rec).as_secs_f64() * 1000.0;
-            let tl = ins_rt::launch(eng, true, p);
-            {
-                let step = &eng.specrt.as_ref().expect("spec runtime").steps[&(t, kd, nch)];
-                tryd!(step
-                    .recipe
-                    .launch_prepared(&eng.dev, step.launch(p, tl.slot))
-                    .map_err(|e| format!("launch spec step (cursor<={cur_hi}, T={t}): {e}")));
-            }
-            tryd!(events[p]
-                .record_compute(&eng.dev)
-                .map_err(|e| format!("record step event: {e}")));
-            stats.host_ms[0] += t_launch.elapsed().as_secs_f64() * 1000.0;
-            flights.push_back(Flight {
-                k,
-                kd,
-                p,
-                launched: t_launch,
-                tl,
-            });
-            p ^= 1;
-            avail = kd;
-        }
-        let Some(f) = flights.pop_front() else {
-            break;
-        };
-        if stopped_by_cancel {
-            flights.push_front(f);
-            break;
-        }
-
-        // ---- collect the oldest step ----
-        let t = f.k + 1;
-        let t_wait = Instant::now();
-        tryd!(events[f.p]
-            .synchronize()
-            .map_err(|e| format!("wait spec step (cursor={cursor}): {e}")));
-        stats.host_ms[1] += t_wait.elapsed().as_secs_f64() * 1000.0;
-        let t_read = Instant::now();
-        let emitted = tryd!(read_i32s(eng, emit_addr[f.p], t as usize));
-        let n_emit = emitted.iter().take_while(|&&v| v >= 0).count();
-        if n_emit == 0 {
-            let _ = eng.dev.sync_all();
-            return Err(format!(
-                "spec step at cursor {cursor}: the accept kernel emitted no token ({emitted:?})"
-            ));
-        }
-        let a = n_emit - 1;
-        // step taps: the step read the last token handed over, at the cursor (reported below,
-        // once the loop has handed its tokens over)
-        let tok_in = *generated.last().expect("the prefill's token");
-        stats.host_ms[2] += t_read.elapsed().as_secs_f64() * 1000.0;
-        // steady state: one step per completion interval; the first step counts from its launch
-        let now = Instant::now();
-        let step_ms = now.duration_since(last_done.max(f.launched)).as_secs_f64() * 1000.0;
-        last_done = now;
-
-        stats.verified_launch(f.k as usize, a);
-        policy.observe(f.k, a, (f.k == f.kd).then_some(step_ms));
-
-        let mut step_emitted = 0u64;
-        for &tok in &emitted[..n_emit] {
-            if budget.remaining() == 0 {
-                break;
-            }
-            budget.record_emitted(1);
-            generated.push(tok);
-            step_emitted += 1;
-            on_token(tok);
-            if params.stop_on_eos && is_eos(tok) {
-                stopped_by_eos = true;
-                break;
-            }
-        }
-        // step taps: a readout for each token handed over, none past the budget or an end
-        tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, t, cursor, tok_in, &emitted, step_emitted as usize));
-        stats.emitted += step_emitted;
-        eng.live.step(step_emitted, f.k, a as u64);
-        if stopped_by_eos || budget.remaining() == 0 {
-            break;
-        }
-        cursor += n_emit as u64;
-    }
-    // Decode time ends with the last token; a step enqueued ahead of an EOS / cancel still runs
-    // on the card: wait for it and drop its tokens.
-    let decode_ms = (t_decode.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0);
-    if !flights.is_empty() {
-        let t_drain = Instant::now();
-        eng.sync_compute("drain spec steps")?;
-        stats.drain_ms = t_drain.elapsed().as_secs_f64() * 1000.0;
-    }
-
-    let decode_tokens = generated.len() - n0;
-    if eng.verbose && stats.launches > 0 {
-        let n = stats.launches as f64;
-        eprintln!(
-            "[gaudium] spec host split per launch: enqueue {:.3} ms, wait {:.3} ms, read-back {:.3} ms; widths K:launches {:?}; first-use recipes {:.1} ms (not decode time); drained after the last token: {:.1} ms",
-            stats.host_ms[0] / n,
-            stats.host_ms[1] / n,
-            stats.host_ms[2] / n,
-            stats.widths,
-            compile_ms,
-            stats.drain_ms
-        );
-    }
-    if let Some(rt) = eng.specrt.as_mut() {
-        rt.last_stats = stats.clone();
-    }
-    Ok(G4SpecOut {
-        decode_ms,
-        decode_tokens,
-        stopped_by_eos,
-        stopped_by_cancel,
-        stats,
-    })
-}
-
-/// Speculative decode of a sampled request.
-///
-/// The verify recipe is the greedy one without drafter passes; the acceptance moves to the host.
-/// Per launch the host enqueues the drafts of the next block (first-block recipe, from the last
-/// sampled token and the final-norm row that predicted it) and the verify step behind them, then
-/// samples the verify rows in order with the engine's position-seeded sampler (row `i` samples
-/// the token after position `cursor + i`, exactly as the non-speculative loop does) and accepts
-/// drafts while they equal the samples. The stream is therefore the non-speculative stream of
-/// the same seed whatever the drafts are; the drafts themselves stay the greedy chain. One
-/// launch at a time: the next block needs the sampled token.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn decode_sampled(
-    eng: &mut Gemma4Engine,
-    prompt_len: usize,
-    h_addr: u64,
-    params: &GenParams,
-    budget: &mut SequenceBudget,
-    is_eos: &impl Fn(i32) -> bool,
-    is_cancelled: &impl Fn() -> bool,
-    on_token: &mut impl FnMut(i32),
-    generated: &mut Vec<i32>,
-) -> Result<G4SpecOut, String> {
-    let n0 = generated.len();
-    let mut cursor = prompt_len as u64;
-    let mut stopped_by_eos = false;
-    let mut stopped_by_cancel = false;
-
-    let ks = eng.specrt.as_ref().expect("spec runtime").cfg.ks.clone();
-    let mut stats = SpecStats::of_width(ks[0] as usize);
-    // [step] a measurement request may pin one of the loaded widths (`spec_k` / `force_draft_k`)
-    let mut policy = G4Widths::new(&crate::engine::option_support::pinned_widths(&ks, params)?);
-    let addr = |eng: &Gemma4Engine, name: &str| -> Result<u64, String> {
-        eng.step_act_addr
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("speculative buffer '{name}' is not allocated"))
-    };
-    let (ids0, logits, h_final) = (
-        addr(eng, "sp_ids0")?,
-        addr(eng, "logits")?,
-        addr(eng, "h_final")?,
-    );
-    let row_bytes = eng.dims.vocab * 2;
-    let hid_bytes = eng.dims.hid * 2;
-    let max_chunks = eng.max_chunks;
-    let bucket = |end: u64| step_bucket(end.div_ceil(G4_CHUNK), max_chunks);
-
-    let mut anchor = *generated.last().expect("prefill produced the first token");
-    let mut h_addr = h_addr;
-    let t_decode = Instant::now();
-    let mut compile_ms = 0.0f64;
-    while !stopped_by_eos && budget.remaining() > 0 {
-        if is_cancelled() {
-            stopped_by_cancel = true;
-            break;
-        }
-        // steering: a changed live control lands here (one launch at a time: nothing is queued)
-        if eng.steer_changed() {
-            eng.steer_apply_change()?;
-        }
-        let room = eng.max_ctx.saturating_sub(cursor);
-        if room == 0 {
-            break;
-        }
-        let kd = policy
-            .choose()
-            .min(room - 1)
-            .min(budget.remaining().saturating_sub(1));
-        let t = kd + 1;
-        let nch = bucket(cursor + t);
-        let t_rec = Instant::now();
-        ensure_step(eng, t, 0, nch)?;
-        if kd > 0 {
-            ensure_block0(eng, kd, nch)?;
-        }
-        let t_step = Instant::now();
-        compile_ms += t_step.duration_since(t_rec).as_secs_f64() * 1000.0;
-
-        // drafts for this step, and the verify behind them
-        stage_block(eng, anchor, cursor, kd, nch, h_addr)?;
-        // step taps: one launch at a time, the first pair of buffers in turn
-        let tl = ins_rt::launch(eng, false, (stats.launches & 1) as usize);
-        {
-            let step = &eng.specrt.as_ref().expect("spec runtime").steps[&(t, 0, nch)];
-            step.recipe
-                .launch_prepared(&eng.dev, step.launch(0, tl.slot))
-                .map_err(|e| format!("launch spec step (cursor={cursor}, T={t}): {e}"))?;
-        }
-        let t_launched = t_step.elapsed().as_secs_f64() * 1000.0;
-        eng.sync_compute("sampled spec step")?;
-        let t_synced = t_step.elapsed().as_secs_f64() * 1000.0;
-
-        // host-sampled accept: rows are read and sampled only up to the first mismatch
-        let ids = read_i32s(eng, ids0, t as usize)?;
-        let toks = crate::engine::shared::spec::chain_emit(&ids[..t as usize], |i| {
-            eng.sample_from_logits(logits + i as u64 * row_bytes, params, (cursor + i as u64) as u32)
-        })?;
-        let n_emit = toks.len();
-        let a = n_emit - 1;
-        let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-        stats.host_ms[0] += t_launched;
-        stats.host_ms[1] += t_synced - t_launched;
-        stats.host_ms[2] += step_ms - t_synced;
-        stats.verified_launch(kd as usize, a);
-        policy.observe(kd, a, Some(step_ms));
-
-        let mut step_emitted = 0u64;
-        for &tok in &toks {
-            if budget.remaining() == 0 {
-                break;
-            }
-            budget.record_emitted(1);
-            generated.push(tok);
-            step_emitted += 1;
-            on_token(tok);
-            if params.stop_on_eos && is_eos(tok) {
-                stopped_by_eos = true;
-                break;
-            }
-        }
-        // step taps: a readout for each token handed over, none past the budget or an end
-        ins_rt::step(eng, ins_rt::Path::Verify, tl, t, cursor, anchor, &toks, step_emitted as usize)?;
-        stats.emitted += step_emitted;
-        eng.live.step(step_emitted, kd, a as u64);
-        cursor += n_emit as u64;
-        anchor = toks[a];
-        h_addr = h_final + a as u64 * hid_bytes;
-    }
-
-    let decode_ms = (t_decode.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0);
-    let decode_tokens = generated.len() - n0;
-    if eng.verbose && stats.launches > 0 {
-        let n = stats.launches as f64;
-        eprintln!(
-            "[gaudium] spec host split per launch (sampled): stage + enqueue {:.3} ms, wait {:.3} ms, read + sample rows {:.3} ms; widths K:launches {:?}; first-use recipes {:.1} ms (not decode time)",
-            stats.host_ms[0] / n,
-            stats.host_ms[1] / n,
-            stats.host_ms[2] / n,
-            stats.widths,
-            compile_ms
-        );
-    }
-    if let Some(rt) = eng.specrt.as_mut() {
-        rt.last_stats = stats.clone();
-    }
-    Ok(G4SpecOut {
-        decode_ms,
-        decode_tokens,
-        stopped_by_eos,
-        stopped_by_cancel,
-        stats,
-    })
 }
 
 #[cfg(test)]
