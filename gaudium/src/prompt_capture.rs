@@ -39,9 +39,14 @@ fn steer_dir() -> Option<PathBuf> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn hand_to(cmd: &mut gaudium_base::process::Command) {
     match &options::get().prompt_capture {
-        Some(c) if c.steer => cmd.env(DIR, &c.dir),
-        _ => cmd.env_remove(DIR),
-    };
+        Some(c) if c.steer => {
+            cmd.env(DIR, &c.dir);
+        }
+        _ if std::env::var_os(DIR).is_some() => {
+            cmd.env_remove(DIR);
+        }
+        _ => {}
+    }
 }
 
 /// Makes the directory of the capture before anything is loaded, and its path one that every process
