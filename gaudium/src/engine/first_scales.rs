@@ -1,7 +1,7 @@
 //! The activation scales of a model that starts with FP8 weights and has no table yet: measured once by the
 //! shared calibration (`gaudium --fp8-calibrate`) over texts of our own, and kept beside the checkpoint. A
 //! published FP8 file brings no such scales, so whoever has only that file gets a table made from it.
-use super::{fp8_graph::WeightPrecision, fp8_pack, EngineConfig, ModelSpec};
+use super::{direct_left::tell, fp8_graph::WeightPrecision, fp8_pack, EngineConfig, ModelSpec};
 use crate::model_spec::ModelFamily;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,7 +76,7 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     if !status.success() || !table.is_file() {
         return Err(format!("the FP8 calibration of {model} did not finish ({status}); its messages are above. By hand: `{by_hand}`"));
     }
-    eprintln!("[gaudium] activation scales of {model} measured in {:.0} s, kept in {}", start.elapsed().as_secs_f64(), table.display());
+    tell(format_args!("[gaudium] activation scales of {model} measured in {:.0} s, kept in {}", start.elapsed().as_secs_f64(), table.display()));
     Ok(())
 }
 
@@ -86,6 +86,31 @@ mod tests {
 
     /// Characters of one text: a request of a few thousand tokens, with several prompt steps in it.
     const LONGEST: usize = 12_000;
+
+    #[cfg(unix)]
+    #[test]
+    fn calibration_diagnostics_are_best_effort_when_stderr_breaks() {
+        use std::io::{self, Write};
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::Stdio;
+
+        const CHILD: &str = "GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let error = io::stderr().write_all(b"check stderr").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            tell(format_args!("[gaudium] first-start calibration diagnostic"));
+            return;
+        }
+
+        let (writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let child = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .stderr(Stdio::from(OwnedFd::from(writer)))
+            .output().unwrap();
+        assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"), "{child:?}");
+    }
 
     /// Another text gives another table, and the task scores of the FP8 formats have to be measured again.
     #[test]
