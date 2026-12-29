@@ -6,7 +6,7 @@ use super::{
     spec::{readout::SpecInfo, SpecConfig, SpecMethod},
     Drafter, ModelSpec,
 };
-use crate::engine::qwen3::spec::{dflash2::DFlash2Cfg, dspine::DSpineCfg};
+use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
 use crate::{
     core::kv_cache::fp8_values_unasked,
     engine::direct_calibrate::Calibration,
@@ -28,7 +28,6 @@ use crate::{
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -629,7 +628,9 @@ fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, 
             return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
         }
         let model = target(cfg, "DFlash2", scales)?;
-        let mut dc = DFlash2Cfg::of_drafter(draft)?;
+        let opened = DFlash2::open(draft, &model)?;
+        opened.check_headers()?;
+        let mut dc = opened.cfg;
         // (FP8 where it is asked for, beside every format of the model: the target alone makes tokens)
         dc.fp8 = cfg.step.draft_fp8 == Some(true);
         if !dc.fp8 {
@@ -642,10 +643,7 @@ fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, 
         if !fp8 {
             bf16(&model, "DSpine");
         }
-        let mut dc = DSpineCfg::from_json(
-            &fs::read_to_string(draft.join("config.json"))
-                .map_err(|e| format!("Direct drafter: {e}"))?,
-        )?;
+        let mut dc = DSpine::admit_headers(draft, &model)?;
         dc.fp8 = fp8;
         dc.fp8_head = fp8;
         dc.nvd = if fp8 { model.vocab } else { 0 };

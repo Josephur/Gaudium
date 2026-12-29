@@ -1300,9 +1300,15 @@ fn the_plan_of_qwen4_lanes_is_the_plan_of_their_worker() {
 }
 
 /// Valid synthetic Qwen4 DFlash2 drafter directory (`config.json` + sparse `model.safetensors`
-/// headers derived from the production `DraftPlan` schema), optionally omitting one tensor `skip`.
+/// headers derived from the production `DraftPlan` schema), optionally omitting `skip` or
+/// corrupting `zero_bytes` to `data_offsets: [0, 0]`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn qwen4_dflash2_dir_with_skip(root: &TempDir, name: &str, skip: Option<&str>) -> PathBuf {
+fn qwen4_dflash2_dir_with(
+    root: &TempDir,
+    name: &str,
+    skip: Option<&str>,
+    zero_bytes: Option<&str>,
+) -> PathBuf {
     let dir = root.path().join(name);
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -1310,13 +1316,13 @@ fn qwen4_dflash2_dir_with_skip(root: &TempDir, name: &str, skip: Option<&str>) -
         r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
     )
     .unwrap();
-    crate::engine::qwen4::direct::draft_headers(&dir, skip);
+    crate::engine::qwen4::direct::draft_headers_with(&dir, skip, zero_bytes);
     dir
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn qwen4_dflash2_dir(root: &TempDir, name: &str) -> PathBuf {
-    qwen4_dflash2_dir_with_skip(root, name, None)
+    qwen4_dflash2_dir_with(root, name, None, None)
 }
 
 /// What a plan tells of a NemoChonk load is the placement its launch makes: in the formats it was
@@ -1587,7 +1593,9 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
     fs::write(dir.join("config.json"), qwen4_moe_json()).unwrap();
     let valid_drafter = qwen4_dflash2_dir(&root, "q4-dflash2");
     let missing_tensor_drafter =
-        qwen4_dflash2_dir_with_skip(&root, "q4-dflash2-missing-tensor", Some("layers.0.self_attn.q_proj.weight"));
+        qwen4_dflash2_dir_with(&root, "q4-dflash2-missing-tensor", Some("layers.0.self_attn.q_proj.weight"), None);
+    let zero_byte_drafter =
+        qwen4_dflash2_dir_with(&root, "q4-dflash2-zero-byte", None, Some("layers.0.self_attn.q_proj.weight"));
     let empty_header_drafter = root.path().join("q4-dflash2-empty-header");
     fs::create_dir_all(&empty_header_drafter).unwrap();
     fs::copy(valid_drafter.join("config.json"), empty_header_drafter.join("config.json")).unwrap();
@@ -1600,15 +1608,20 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
     let load = DirectLoad::with_h6(&h6);
 
     for lanes in [1u64, 2] {
-        // Missing directory, empty safetensors header, and missing required tensor all fail
-        // preflight/prepare before any scale dir is created.
-        for (label, bad_dir, needle) in [
-            ("missing dir", &missing_drafter, "config.json"),
-            ("empty header", &empty_header_drafter, "drafter tensor"),
+        // Missing directory, empty safetensors header, missing required tensor, and zero-byte
+        // mapped tensor all fail preflight/prepare before any scale dir is created.
+        for (label, bad_dir, needles) in [
+            ("missing dir", &missing_drafter, &["config.json"][..]),
+            ("empty header", &empty_header_drafter, &["drafter tensor"][..]),
             (
                 "missing required tensor",
                 &missing_tensor_drafter,
-                "layers.0.self_attn.q_proj.weight",
+                &["layers.0.self_attn.q_proj.weight"][..],
+            ),
+            (
+                "zero-byte mapped tensor",
+                &zero_byte_drafter,
+                &["layers.0.self_attn.q_proj.weight", "0 mapped bytes", "8388608"][..],
             ),
         ] {
             let mut missing = EngineConfig::new(dir.clone(), root.path().join("kernels"));
@@ -1620,9 +1633,13 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
             });
             let table = crate::engine::fp8_pack::act_path_of(&missing);
             let e1 = load.preflight(&missing).unwrap_err();
-            assert!(e1.contains(needle), "lanes={lanes} {label} preflight: {e1}");
+            for needle in needles {
+                assert!(e1.contains(needle), "lanes={lanes} {label} preflight missing {needle:?}: {e1}");
+            }
             let e2 = load.prepare(&missing).err().unwrap();
-            assert!(e2.contains(needle), "lanes={lanes} {label} prepare: {e2}");
+            for needle in needles {
+                assert!(e2.contains(needle), "lanes={lanes} {label} prepare missing {needle:?}: {e2}");
+            }
             assert!(!table.parent().unwrap().exists(), "lanes={lanes} {label}: calibration must not start");
         }
 
@@ -1689,6 +1706,110 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
             assert!(err.contains(flag), "nc {flag}: {err}");
             let lf_err = crate::engine::load_formats::loaded(&bad).unwrap_err();
             assert!(lf_err.contains(flag), "nc loaded {flag}: {lf_err}");
+        }
+    }
+}
+
+/// Qwen3.8-27B FP8 admission validates both DFlash2 and DSpine drafter checkpoints (shard open,
+/// required BF16 tensor headers, and mapped byte lengths) before FP8 calibration on both 1-lane
+/// and multi-lane loads, without touching tensor payloads.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen3_drafter_checkpoint_is_validated_before_calibration() {
+    use crate::engine::shared::drafts::{dflash2, dspine};
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_FP8_ACT", None), ("GAUDIUM_CARDS", None)]);
+    let root = TempDir::new("q3-drafter-admit");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let model = root.path().join("q38-27b");
+    fs::create_dir_all(&model).unwrap();
+    fs::write(model.join("config.json"), qwen35_dense_json()).unwrap();
+
+    let make_dir = |name: &str, cfg_json: &str| {
+        let d = root.path().join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("config.json"), cfg_json).unwrap();
+        d
+    };
+
+    let df_no_weights = make_dir("df-no-weights", dflash2::tests::CFG_27B);
+    let df_empty = make_dir("df-empty", dflash2::tests::CFG_27B);
+    fs::write(df_empty.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    let df_missing_tensor = make_dir("df-missing", dflash2::tests::CFG_27B);
+    dflash2::write_test_headers(&df_missing_tensor, Some("layers.0.self_attn.q_proj.weight"), None);
+    let df_zero_byte = make_dir("df-zero-byte", dflash2::tests::CFG_27B);
+    dflash2::write_test_headers(&df_zero_byte, None, Some("layers.0.self_attn.q_proj.weight"));
+    let df_valid = make_dir("df-valid", dflash2::tests::CFG_27B);
+    dflash2::write_test_headers(&df_valid, None, None);
+
+    let ds_no_weights = make_dir("ds-no-weights", dspine::tests::CFG_27B);
+    let ds_zero_byte = make_dir("ds-zero-byte", dspine::tests::CFG_27B);
+    dspine::write_test_headers(&ds_zero_byte, None, Some("layers.0.self_attn.q_proj.weight"));
+    let ds_valid = make_dir("ds-valid", dspine::tests::CFG_27B);
+    dspine::write_test_headers(&ds_valid, None, None);
+
+    let load = DirectLoad::with_h6(&h6);
+    for lanes in [1u64, 2] {
+        let bad_cases: [(&str, SpecMethod, &[&str]); 6] = [
+            (
+                "dflash2 no weights",
+                SpecMethod::DFlash2 { draft_model: df_no_weights.clone() },
+                &["open drafter safetensors"],
+            ),
+            (
+                "dflash2 empty header",
+                SpecMethod::DFlash2 { draft_model: df_empty.clone() },
+                &["drafter tensor", "fc.weight"],
+            ),
+            (
+                "dflash2 missing tensor",
+                SpecMethod::DFlash2 { draft_model: df_missing_tensor.clone() },
+                &["layers.0.self_attn.q_proj.weight"],
+            ),
+            (
+                "dflash2 zero-byte tensor",
+                SpecMethod::DFlash2 { draft_model: df_zero_byte.clone() },
+                &["layers.0.self_attn.q_proj.weight", "0 mapped bytes", "41943040"],
+            ),
+            (
+                "dspine no weights",
+                SpecMethod::DSpine { draft_model: ds_no_weights.clone() },
+                &["open drafter safetensors"],
+            ),
+            (
+                "dspine zero-byte tensor",
+                SpecMethod::DSpine { draft_model: ds_zero_byte.clone() },
+                &["layers.0.self_attn.q_proj.weight", "0 mapped bytes", "41943040"],
+            ),
+        ];
+        for (label, method, needles) in bad_cases {
+            let mut cfg = EngineConfig::new(model.clone(), root.path().join("kernels"));
+            cfg.lanes = lanes;
+            cfg.precision = WeightPrecision::Fp8;
+            cfg.spec = Some(SpecConfig { method, draft_k: vec![] });
+            let table = crate::engine::fp8_pack::act_path_of(&cfg);
+            let e1 = load.preflight(&cfg).unwrap_err();
+            for needle in needles {
+                assert!(e1.contains(needle), "lanes={lanes} {label} preflight missing {needle:?}: {e1}");
+            }
+            let e2 = load.prepare(&cfg).err().unwrap();
+            for needle in needles {
+                assert!(e2.contains(needle), "lanes={lanes} {label} prepare missing {needle:?}: {e2}");
+            }
+            assert!(!table.parent().unwrap().exists(), "lanes={lanes} {label}: calibration must not start");
+        }
+
+        // Complete sparse DFlash2 and DSpine fixtures pass preflight cleanly (no payload reads).
+        for (label, method) in [
+            ("dflash2 valid", SpecMethod::DFlash2 { draft_model: df_valid.clone() }),
+            ("dspine valid", SpecMethod::DSpine { draft_model: ds_valid.clone() }),
+        ] {
+            let mut cfg = EngineConfig::new(model.clone(), root.path().join("kernels"));
+            cfg.lanes = lanes;
+            cfg.precision = WeightPrecision::Bf16;
+            cfg.spec = Some(SpecConfig { method, draft_k: vec![] });
+            load.preflight(&cfg)
+                .unwrap_or_else(|e| panic!("lanes={lanes} {label} should pass preflight: {e}"));
         }
     }
 }

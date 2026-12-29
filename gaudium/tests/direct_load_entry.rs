@@ -807,42 +807,104 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
     }
 }
 
-/// Valid synthetic Qwen4 DFlash2 drafter checkpoint (`config.json` + sparse `model.safetensors`
-/// headers for every required BF16 slab tensor), optionally omitting `omit`.
+const QWEN38_27B_CONFIG: &str = r#"{
+  "model_type": "qwen3_5",
+  "architectures": ["Qwen3_5ForConditionalGeneration"],
+  "text_config": {
+    "model_type": "qwen3_5_text",
+    "hidden_size": 5120,
+    "intermediate_size": 17408,
+    "vocab_size": 248320,
+    "num_hidden_layers": 64,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 4,
+    "head_dim": 256,
+    "rms_norm_eps": 1e-6,
+    "full_attention_interval": 4,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 48,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "max_position_embeddings": 262144,
+    "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}
+  }
+}"#;
+
+const QWEN38_27B_DFLASH2_CONFIG: &str = r#"{
+  "architectures": ["DFlash2DraftModel"],
+  "is_causal": false,
+  "hidden_size": 5120,
+  "intermediate_size": 17408,
+  "vocab_size": 248320,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "dflash_config": {
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "mask_token_id": 248070,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "target_layer_ids": [5, 19, 33, 47, 61]
+  }
+}"#;
+
+/// Valid synthetic DFlash2 drafter checkpoint (`config.json` + sparse `model.safetensors`
+/// headers for every required BF16 slab tensor without writing payload pages), optionally
+/// omitting `omit` or corrupting `zero_bytes` to `data_offsets: [0, 0]`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn write_qwen4_dflash2_with_omit(s: &Scratch, name: &str, omit: Option<&str>) -> PathBuf {
+fn write_dflash2_sparse(
+    s: &Scratch,
+    name: &str,
+    config_json: &str,
+    hidden: u64,
+    inter: u64,
+    vocab: u64,
+    nl: usize,
+    n_heads: u64,
+    n_kv_heads: u64,
+    taps: usize,
+    omit: Option<&str>,
+    zero_bytes: Option<&str>,
+) -> PathBuf {
     use std::io::Write;
-    let dir = s.checkpoint(
-        name,
-        "config.json",
-        r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
-    );
+    let dir = s.checkpoint(name, "config.json", config_json);
+    let q_dim = n_heads * 128;
+    let kv_dim = n_kv_heads * 128;
+    let kp = hidden / 16 * 4;
     let mut tensors: Vec<(String, Vec<u64>)> = vec![
-        ("fc.weight".into(), vec![2048, 2048 * 5]),
-        ("hidden_norm.weight".into(), vec![2048]),
-        ("norm.weight".into(), vec![2048]),
-        ("candidate_selector.hidden_projection.weight".into(), vec![256, 2048]),
-        ("candidate_selector.predecessor_codebook".into(), vec![248320, 256]),
-        ("candidate_selector.successor_codebook".into(), vec![248320, 256]),
+        ("fc.weight".into(), vec![hidden, hidden * taps as u64]),
+        ("hidden_norm.weight".into(), vec![hidden]),
+        ("norm.weight".into(), vec![hidden]),
+        ("candidate_selector.hidden_projection.weight".into(), vec![256, hidden]),
+        ("candidate_selector.predecessor_codebook".into(), vec![vocab, 256]),
+        ("candidate_selector.successor_codebook".into(), vec![vocab, 256]),
     ];
-    for l in 0..5 {
+    for l in 0..nl {
         let lp = format!("layers.{l}.");
         tensors.extend([
-            (format!("{lp}input_layernorm.weight"), vec![2048]),
-            (format!("{lp}post_attention_layernorm.weight"), vec![2048]),
-            (format!("{lp}self_attn.q_proj.weight"), vec![2048, 2048]),
-            (format!("{lp}self_attn.k_proj.weight"), vec![256, 2048]),
-            (format!("{lp}self_attn.v_proj.weight"), vec![256, 2048]),
-            (format!("{lp}self_attn.o_proj.weight"), vec![2048, 2048]),
-            (format!("{lp}mlp.gate_proj.weight"), vec![6144, 2048]),
-            (format!("{lp}mlp.up_proj.weight"), vec![6144, 2048]),
-            (format!("{lp}mlp.down_proj.weight"), vec![2048, 6144]),
-            (format!("{lp}attention_conv.kernel_projection.weight"), vec![512, 2048]),
-            (format!("{lp}mlp_conv.kernel_projection.weight"), vec![512, 2048]),
+            (format!("{lp}input_layernorm.weight"), vec![hidden]),
+            (format!("{lp}post_attention_layernorm.weight"), vec![hidden]),
+            (format!("{lp}self_attn.q_proj.weight"), vec![q_dim, hidden]),
+            (format!("{lp}self_attn.k_proj.weight"), vec![kv_dim, hidden]),
+            (format!("{lp}self_attn.v_proj.weight"), vec![kv_dim, hidden]),
+            (format!("{lp}self_attn.o_proj.weight"), vec![hidden, q_dim]),
+            (format!("{lp}mlp.gate_proj.weight"), vec![inter, hidden]),
+            (format!("{lp}mlp.up_proj.weight"), vec![inter, hidden]),
+            (format!("{lp}mlp.down_proj.weight"), vec![hidden, inter]),
+            (format!("{lp}attention_conv.kernel_projection.weight"), vec![kp, hidden]),
+            (format!("{lp}mlp_conv.kernel_projection.weight"), vec![kp, hidden]),
             (format!("{lp}self_attn.q_norm.weight"), vec![128]),
             (format!("{lp}self_attn.k_norm.weight"), vec![128]),
-            (format!("{lp}attention_conv.base_kernel"), vec![2, 2, 2048]),
-            (format!("{lp}mlp_conv.base_kernel"), vec![2, 2, 2048]),
+            (format!("{lp}attention_conv.base_kernel"), vec![2, 2, hidden]),
+            (format!("{lp}mlp_conv.base_kernel"), vec![2, 2, hidden]),
         ]);
     }
     let mut at = 0u64;
@@ -850,9 +912,13 @@ fn write_qwen4_dflash2_with_omit(s: &Scratch, name: &str, omit: Option<&str>) ->
         .into_iter()
         .filter(|(key, _)| omit != Some(key.as_str()))
         .map(|(key, shape)| {
-            let from = at;
-            at += 2 * shape.iter().product::<u64>();
-            format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
+            if zero_bytes == Some(key.as_str()) {
+                format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[0,0]}}"#)
+            } else {
+                let from = at;
+                at += 2 * shape.iter().product::<u64>();
+                format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
+            }
         })
         .collect();
     let header = format!("{{{}}}", rows.join(","));
@@ -863,9 +929,35 @@ fn write_qwen4_dflash2_with_omit(s: &Scratch, name: &str, omit: Option<&str>) ->
     dir
 }
 
+/// Valid synthetic Qwen4 DFlash2 drafter checkpoint (`config.json` + sparse `model.safetensors`
+/// headers for every required BF16 slab tensor), optionally omitting `omit` or corrupting
+/// `zero_bytes` to `data_offsets: [0, 0]`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_qwen4_dflash2_with(
+    s: &Scratch,
+    name: &str,
+    omit: Option<&str>,
+    zero_bytes: Option<&str>,
+) -> PathBuf {
+    write_dflash2_sparse(
+        s,
+        name,
+        r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
+        2048,
+        6144,
+        248320,
+        5,
+        16,
+        2,
+        5,
+        omit,
+        zero_bytes,
+    )
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn write_qwen4_dflash2(s: &Scratch, name: &str) -> PathBuf {
-    write_qwen4_dflash2_with_omit(s, name, None)
+    write_qwen4_dflash2_with(s, name, None, None)
 }
 
 /// A load that has its activation scales measured first starts exactly one calibration, from the named
@@ -910,11 +1002,19 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
             assert!(diag.is_err(), "q4 diagnostic FP8 must fail closed");
             assert_eq!(children.started(), Vec::<String>::new(), "q4 diagnostic FP8");
 
-            // Nonexistent directory, valid metadata with empty header, and valid metadata with a
-            // missing required tensor must all be refused before calibration on 1-lane and 2-lane loads.
-            let missing_tensor_dir = write_qwen4_dflash2_with_omit(
+            // Nonexistent directory, empty header, missing required tensor, and zero-byte mapped
+            // tensor (`data_offsets: [0, 0]`) must all be refused before calibration on 1-lane
+            // and 2-lane loads.
+            let missing_tensor_dir = write_qwen4_dflash2_with(
                 &s,
                 "q4-dflash2-missing-qproj",
+                Some("layers.0.self_attn.q_proj.weight"),
+                None,
+            );
+            let zero_byte_dir = write_qwen4_dflash2_with(
+                &s,
+                "q4-dflash2-zero-qproj",
+                None,
                 Some("layers.0.self_attn.q_proj.weight"),
             );
             let empty_header_dir = s.checkpoint(
@@ -928,13 +1028,18 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
             )
             .unwrap();
             for lanes in [1u64, 2] {
-                for (label, bad_dir, needle) in [
-                    ("missing dir", s.0.join("missing-dflash2"), "config.json"),
-                    ("empty header", empty_header_dir.clone(), "drafter tensor"),
+                for (label, bad_dir, needles) in [
+                    ("missing dir", s.0.join("missing-dflash2"), &["config.json"][..]),
+                    ("empty header", empty_header_dir.clone(), &["drafter tensor"][..]),
                     (
                         "missing required tensor",
                         missing_tensor_dir.clone(),
-                        "layers.0.self_attn.q_proj.weight",
+                        &["layers.0.self_attn.q_proj.weight"][..],
+                    ),
+                    (
+                        "zero-byte mapped tensor",
+                        zero_byte_dir.clone(),
+                        &["layers.0.self_attn.q_proj.weight", "0 mapped bytes", "8388608"][..],
                     ),
                 ] {
                     let mut bad_draft = cfg.clone();
@@ -947,7 +1052,9 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
                         .prepare(&bad_draft)
                         .err()
                         .unwrap_or_else(|| panic!("q4 lanes={lanes} {label} must fail prepare"));
-                    assert!(err.contains(needle), "q4 lanes={lanes} {label}: {err}");
+                    for needle in needles {
+                        assert!(err.contains(needle), "q4 lanes={lanes} {label} missing {needle:?}: {err}");
+                    }
                     assert_eq!(
                         children.started(),
                         Vec::<String>::new(),
@@ -965,6 +1072,92 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         fs::remove_file(&children.log).unwrap();
         let _ = fs::remove_file(&children.env_log);
     }
+
+    // Qwen3.8-27B FP8 with no activation table must validate its DFlash2 drafter checkpoint
+    // (shard open, required tensors, and checked byte counts) before starting `--fp8-calibrate`.
+    let q38_dir = s.checkpoint("q38-27b", "config.json", QWEN38_27B_CONFIG);
+    let q38_df_no_weights = s.checkpoint("q38-df-no-weights", "config.json", QWEN38_27B_DFLASH2_CONFIG);
+    let q38_df_empty = s.checkpoint("q38-df-empty", "config.json", QWEN38_27B_DFLASH2_CONFIG);
+    fs::write(
+        q38_df_empty.join("model.safetensors"),
+        [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}'],
+    )
+    .unwrap();
+    let q38_df_zero = write_dflash2_sparse(
+        &s,
+        "q38-df-zero",
+        QWEN38_27B_DFLASH2_CONFIG,
+        5120,
+        17408,
+        248320,
+        5,
+        32,
+        8,
+        5,
+        None,
+        Some("layers.0.self_attn.q_proj.weight"),
+    );
+    let q38_df_valid = write_dflash2_sparse(
+        &s,
+        "q38-df-valid",
+        QWEN38_27B_DFLASH2_CONFIG,
+        5120,
+        17408,
+        248320,
+        5,
+        32,
+        8,
+        5,
+        None,
+        None,
+    );
+    for lanes in [1u64, 2] {
+        for (label, bad_dir, needles) in [
+            ("no weights", &q38_df_no_weights, &["open drafter safetensors"][..]),
+            ("empty header", &q38_df_empty, &["drafter tensor", "fc.weight"][..]),
+            (
+                "zero-byte mapped tensor",
+                &q38_df_zero,
+                &["layers.0.self_attn.q_proj.weight", "0 mapped bytes", "41943040"][..],
+            ),
+        ] {
+            let mut bad = EngineConfig::new(q38_dir.clone(), s.0.join("missing-kernels"));
+            bad.lanes = lanes;
+            bad.precision = WeightPrecision::Fp8;
+            bad.spec = Some(SpecConfig {
+                method: SpecMethod::DFlash2 { draft_model: bad_dir.clone() },
+                draft_k: vec![],
+            });
+            let err = DirectLoad::with_h6(&h6)
+                .prepare(&bad)
+                .err()
+                .unwrap_or_else(|| panic!("q38 lanes={lanes} {label} must fail prepare"));
+            for needle in needles {
+                assert!(err.contains(needle), "q38 lanes={lanes} {label} missing {needle:?}: {err}");
+            }
+            assert_eq!(
+                children.started(),
+                Vec::<String>::new(),
+                "q38 lanes={lanes} {label} must start no calibration"
+            );
+        }
+    }
+    let mut valid_q38 = EngineConfig::new(q38_dir.clone(), s.0.join("missing-kernels"));
+    valid_q38.precision = WeightPrecision::Fp8;
+    valid_q38.spec = Some(SpecConfig {
+        method: SpecMethod::DFlash2 { draft_model: q38_df_valid },
+        draft_k: vec![],
+    });
+    let e = DirectLoad::with_h6(&h6)
+        .open(&valid_q38)
+        .err()
+        .expect("recording child does not produce a scale table");
+    assert!(e.contains("calibration") && e.contains("did not finish"), "q38 valid: {e}");
+    let started = children.started();
+    assert_eq!(started.len(), 1, "q38 valid: {started:?}");
+    assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
+    fs::remove_file(&children.log).unwrap();
+    let _ = fs::remove_file(&children.env_log);
 }
 
 /// Parent drafter environment variables (e.g. `GAUDIUM_DRAFT_FP8=0` with a BF16 Qwen4 DFlash2

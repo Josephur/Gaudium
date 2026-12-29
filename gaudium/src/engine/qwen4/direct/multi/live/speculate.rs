@@ -301,10 +301,10 @@ pub(in crate::engine::qwen4::direct) fn admit_drafter(
 
 /// Writes a sparse `model.safetensors` into `dir` containing valid BF16 headers for every tensor
 /// required by Qwen4 Direct's DFlash2 weight slab (derived from the production `DraftPlan` and
-/// `DFlash2Cfg` schema), optionally omitting `skip`.
+/// `DFlash2Cfg` schema), optionally omitting `skip` or corrupting `zero_bytes` to
+/// `data_offsets: [0, 0]`.
 #[cfg(test)]
-pub(crate) fn draft_headers(dir: &Path, skip: Option<&str>) {
-    use std::io::Write;
+pub(crate) fn draft_headers_with(dir: &Path, skip: Option<&str>, zero_bytes: Option<&str>) {
     let spec = crate::engine::qwen4::tests::spec_35b();
     let dc = drafter::config(&spec, dir, 4096).unwrap();
     let plan = super::super::super::draft::DraftPlan::build(
@@ -315,21 +315,16 @@ pub(crate) fn draft_headers(dir: &Path, skip: Option<&str>) {
     .unwrap();
     let names: Vec<&str> = plan.weights().map(|(n, ..)| n).collect();
     let tensors = dc.required_tensors(names).unwrap();
-    let mut at = 0u64;
-    let rows: Vec<String> = tensors
-        .into_iter()
-        .filter(|(key, _)| skip != Some(key.as_str()))
-        .map(|(key, shape)| {
-            let from = at;
-            at += 2 * shape.iter().product::<u64>();
-            format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
-        })
-        .collect();
-    let header = format!("{{{}}}", rows.join(","));
-    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
-    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
-    file.write_all(header.as_bytes()).unwrap();
-    file.set_len(8 + header.len() as u64 + at).unwrap();
+    crate::engine::shared::drafts::dflash2::write_sparse_bf16_headers(
+        dir, &tensors, skip, zero_bytes,
+    );
+}
+
+/// Writes a sparse `model.safetensors` into `dir` containing valid BF16 headers for every tensor
+/// required by Qwen4 Direct's DFlash2 weight slab, optionally omitting `skip`.
+#[cfg(test)]
+pub(crate) fn draft_headers(dir: &Path, skip: Option<&str>) {
+    draft_headers_with(dir, skip, None);
 }
 
 impl Plans {
@@ -1092,5 +1087,38 @@ mod tests {
                 assert_eq!(a.address() - of[0].address(), i as u64 * 5 * drafter::KEPT * 4096);
             }
         }
+    }
+
+    #[test]
+    fn shared_slab_weight_names_match_draft_plan_weights() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let dir = std::env::temp_dir().join(format!("gaudium-q4-schema-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
+        )
+        .unwrap();
+        let dc = drafter::config(&spec, &dir, 4096).unwrap();
+        let plan = crate::engine::qwen4::direct::draft::DraftPlan::build(
+            &spec,
+            &dc,
+            crate::engine::qwen4::direct::draft::Geometry { rows: 8, lmax: 4096 },
+        )
+        .unwrap();
+        let plan_set: std::collections::BTreeSet<_> = dc
+            .required_tensors(plan.weights().map(|(n, ..)| n))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let slab_names = dc.slab_weight_names();
+        let shared_set: std::collections::BTreeSet<_> = dc
+            .required_tensors(slab_names.iter().map(String::as_str))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(plan_set, shared_set);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

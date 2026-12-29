@@ -602,6 +602,132 @@ impl DSpineCfg {
         }
         Ok(())
     }
+
+    /// Checkpoint-backed slab weight names required by a DSpine drafter of this config.
+    /// Shared by admission header validation and test fixture generation.
+    pub(crate) fn slab_weight_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(9 + self.nl * 11);
+        names.extend(
+            ["df_W_fc", "df_w_hn", "ds_nw", "ds_cb", "ds_gb", "ds_PW"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        names.push(format!("ds_R{}", self.nl - 1));
+        if self.nl > 1 {
+            names.push("ds_R0".to_owned());
+        }
+        names.push("ds_W0".to_owned());
+        for l in 0..self.nl {
+            for suffix in [
+                "w_in", "w_post", "W_q", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down", "qn_w",
+                "kn_w",
+            ] {
+                names.push(format!("D{l}_{suffix}"));
+            }
+        }
+        names
+    }
+
+    /// Visits every BF16 checkpoint `(tensor_name, shape)` required to produce slab weight `name`.
+    pub(crate) fn visit_weight_tensors(
+        &self,
+        name: &str,
+        visit: &mut impl FnMut(&str, &[u64]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (hid, inter, vocab, cs, r) = (
+            self.hidden,
+            self.intermediate,
+            self.vocab,
+            self.code_size,
+            self.rank,
+        );
+        let nl = self.nl as u64;
+        let b = "selected_prefix_bridge.";
+        match name {
+            "df_W_fc" => return visit("fc.weight", &[hid, hid * self.taps.len() as u64]),
+            "df_w_hn" => return visit("hidden_norm.weight", &[hid]),
+            "ds_nw" => return visit("norm.weight", &[hid]),
+            "ds_cb" => return visit(&format!("{b}codebook"), &[vocab, cs]),
+            "ds_gb" => return visit(&format!("{b}gate.bias"), &[r]),
+            "ds_PW" => {
+                for k in ["gate.weight", "predecessor_gate.weight", "prev.weight"] {
+                    visit(&format!("{b}{k}"), &[r, cs])?;
+                }
+                return Ok(());
+            }
+            "df_nofix" | "rope128_c" | "rope128_s" | GATE_CFG | "ds_TG" | "ds_TSV" => {
+                return Ok(());
+            }
+            _ => {}
+        }
+        if let Some(l) = name.strip_prefix("ds_wnext").and_then(|s| s.parse::<u64>().ok()) {
+            let src = if l + 1 < nl {
+                format!("layers.{}.input_layernorm.weight", l + 1)
+            } else {
+                "norm.weight".to_string()
+            };
+            return visit(&src, &[hid]);
+        }
+        if let Some(l) = name.strip_prefix("ds_R").and_then(|s| s.parse::<u64>().ok()) {
+            if l + 1 == nl {
+                return visit(&format!("{b}read_weight"), &[cs, hid]);
+            }
+            return visit(&format!("{b}early_read_weights"), &[nl - 1, cs, hid]);
+        }
+        if name.strip_prefix("ds_W").and_then(|s| s.parse::<u64>().ok()).is_some() {
+            return visit(&format!("{b}feature_write_weights"), &[nl, hid, r]);
+        }
+        let Some(what) = drafter_layer_suffix(name) else {
+            return Err(format!("dspine: no packing rule for '{name}'"));
+        };
+        let l = &name[1..name.find('_').unwrap()];
+        let lp = format!("layers.{l}.");
+        match what {
+            "w_in" => visit(&format!("{lp}input_layernorm.weight"), &[hid]),
+            "w_post" => visit(&format!("{lp}post_attention_layernorm.weight"), &[hid]),
+            "W_q" => visit(&format!("{lp}self_attn.q_proj.weight"), &[D_QD, hid]),
+            "W_k" => visit(&format!("{lp}self_attn.k_proj.weight"), &[D_KVD, hid]),
+            "W_v" => visit(&format!("{lp}self_attn.v_proj.weight"), &[D_KVD, hid]),
+            "W_o" => visit(&format!("{lp}self_attn.o_proj.weight"), &[hid, D_QD]),
+            "W_gate" => visit(&format!("{lp}mlp.gate_proj.weight"), &[inter, hid]),
+            "W_up" => visit(&format!("{lp}mlp.up_proj.weight"), &[inter, hid]),
+            "W_down" => visit(&format!("{lp}mlp.down_proj.weight"), &[hid, inter]),
+            "qn_w" => visit(&format!("{lp}self_attn.q_norm.weight"), &[D_DH]),
+            "kn_w" => visit(&format!("{lp}self_attn.k_norm.weight"), &[D_DH]),
+            _ => Err(format!("dspine: no packing rule for '{name}'")),
+        }
+    }
+
+    /// Deduplicated BF16 checkpoint `(tensor_name, shape)` pairs required by `names`, in visit order.
+    #[cfg(test)]
+    pub(crate) fn required_tensors<'b>(
+        &self,
+        names: impl IntoIterator<Item = &'b str>,
+    ) -> Result<Vec<(String, Vec<u64>)>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for name in names {
+            self.visit_weight_tensors(name, &mut |tensor, shape| {
+                if seen.insert(tensor.to_owned()) {
+                    out.push((tensor.to_owned(), shape.to_vec()));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+/// Writes a sparse `model.safetensors` into `dir` matching `dir/config.json`'s DSpine schema.
+#[cfg(test)]
+pub(crate) fn write_test_headers(dir: &Path, skip: Option<&str>, zero_bytes: Option<&str>) {
+    let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let cfg = DSpineCfg::from_json(&text).unwrap();
+    let names = cfg.slab_weight_names();
+    let tensors = cfg
+        .required_tensors(names.iter().map(String::as_str))
+        .unwrap();
+    super::dflash2::write_sparse_bf16_headers(dir, &tensors, skip, zero_bytes);
 }
 
 pub fn is_drafter_kv(name: &str) -> bool {
@@ -2358,6 +2484,25 @@ impl DSpine {
         Ok(d)
     }
 
+    /// Validates a DSpine drafter directory's `config.json`, target geometry, and every required
+    /// BF16 Safetensors tensor header + mapped byte count without reading any payload bytes.
+    // TODO(rusty-bends-overhaul): every tensor `DSpine::pack` reads from the checkpoint store is
+    // validated against its header and mapped byte count before calibration or card acquisition.
+    pub(crate) fn admit_headers(dir: &Path, spec: &ModelSpec) -> Result<DSpineCfg, String> {
+        let text = std::fs::read_to_string(dir.join("config.json"))
+            .map_err(|e| format!("Direct drafter: read {}/config.json: {e}", dir.display()))?;
+        let cfg = DSpineCfg::from_json(&text)?;
+        cfg.check_target(spec)?;
+        let store = SafetensorsStore::open(dir)
+            .map_err(|e| format!("open drafter safetensors in {}: {e}", dir.display()))?;
+        for name in cfg.slab_weight_names() {
+            cfg.visit_weight_tensors(&name, &mut |tensor, shape| {
+                super::dflash2::check_bf16_meta(&store, tensor, shape)
+            })?;
+        }
+        Ok(cfg)
+    }
+
     pub(crate) fn of(cfg: DSpineCfg, store: SafetensorsStore) -> Self {
         Self {
             cfg,
@@ -2436,16 +2581,7 @@ impl DSpine {
     }
 
     fn need(&self, name: &str, shape: &[u64]) -> Result<&[u8], String> {
-        let meta = self
-            .store()?
-            .get(name)
-            .map_err(|e| format!("drafter tensor '{name}': {e}"))?;
-        if meta.dtype != "BF16" || meta.shape != shape {
-            return Err(format!(
-                "drafter tensor '{name}' is {} {:?}, expected BF16 {shape:?}",
-                meta.dtype, meta.shape
-            ));
-        }
+        super::dflash2::check_bf16_meta(self.store()?, name, shape)?;
         self.bytes(name)
     }
 
@@ -3324,5 +3460,38 @@ pub(crate) mod tests {
         }
         assert!(n == 0 || gb.persistent_reuse_off(), "{}", gb.recipe_name());
         n
+    }
+
+    #[test]
+    fn dspine_admit_headers_validates_schema_and_mapped_byte_counts() {
+        let dir = std::env::temp_dir().join(format!("gaudium-dspine-admit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), CFG_27B).unwrap();
+        let spec = target_27b();
+
+        let err_missing = DSpine::admit_headers(&dir, &spec).unwrap_err();
+        assert!(err_missing.contains("open drafter safetensors"), "{err_missing}");
+
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+        let err_empty = DSpine::admit_headers(&dir, &spec).unwrap_err();
+        assert!(err_empty.contains("fc.weight"), "{err_empty}");
+
+        write_test_headers(&dir, Some("layers.0.self_attn.q_proj.weight"), None);
+        let err_omit = DSpine::admit_headers(&dir, &spec).unwrap_err();
+        assert!(err_omit.contains("layers.0.self_attn.q_proj.weight"), "{err_omit}");
+
+        write_test_headers(&dir, None, Some("layers.0.self_attn.q_proj.weight"));
+        let err_zero = DSpine::admit_headers(&dir, &spec).unwrap_err();
+        assert!(
+            err_zero.contains("layers.0.self_attn.q_proj.weight")
+                && err_zero.contains("0 mapped bytes")
+                && err_zero.contains("41943040"),
+            "{err_zero}"
+        );
+
+        write_test_headers(&dir, None, None);
+        DSpine::admit_headers(&dir, &spec).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

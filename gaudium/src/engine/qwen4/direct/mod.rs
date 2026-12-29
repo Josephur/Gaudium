@@ -40,7 +40,7 @@ pub(crate) use decode::{admit_load, admit_worker, resolve_formats, serving_bytes
 #[cfg(test)]
 pub(crate) use decode::{add_tower, fp8_request};
 #[cfg(test)]
-pub(crate) use multi::live::draft_headers;
+pub(crate) use multi::live::{draft_headers, draft_headers_with};
 pub use nic_profile::nic_profile;
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};

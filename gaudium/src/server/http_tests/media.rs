@@ -574,6 +574,7 @@ mod cases {
         std::fs::create_dir_all(&drafter).unwrap();
         std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
         std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::readout::tests::DSPINE_27B).unwrap();
+        crate::engine::shared::drafts::dspine::write_test_headers(&drafter, None, None);
         let plan = |lanes: u32, asked: &[u64]| {
             let mut cfg = harness().state.cfg.clone();
             let own = ModelRunOptions {
@@ -626,6 +627,7 @@ mod cases {
               "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
                 "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [5, 19, 33, 47, 61]}
             }"#).unwrap();
+            crate::engine::shared::drafts::dflash2::write_test_headers(&flash, None, None);
             for lanes in [1, 2, 4, 8] {
                 for (name, own) in [("DSpine", &drafter), ("DFlash2", &flash)] {
                     assert_eq!(start(lanes, own, false), Ok(()), "{lanes} lanes with {name}");
@@ -659,6 +661,7 @@ mod cases {
           "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077,
             "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37]}
         }"#).unwrap();
+        crate::engine::shared::drafts::dflash2::write_test_headers(&flash, None, None);
         let gemma = crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
         // (the BF16 checkpoint, which needs no table of scales)
         let routed = QWEN36_MOE_CONFIG.replacen(r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#, "", 1);

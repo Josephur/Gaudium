@@ -823,15 +823,8 @@ pub(super) fn check_draft_checkpoint(draft_dir: &Path) -> std::result::Result<()
     let store = SafetensorsStore::open(draft_dir)
         .map_err(|e| format!("DFlash2 drafter {}: {e}", draft_dir.display()))?;
     for (key, shape) in draft_tensor_shapes() {
-        let t = store
-            .get(&key)
+        crate::engine::shared::drafts::dflash2::check_bf16_meta(&store, &key, &shape)
             .map_err(|e| format!("DFlash2 drafter {}: {e}", draft_dir.display()))?;
-        if t.dtype != "BF16" || t.shape != shape {
-            return Err(format!(
-                "DFlash2 drafter {key}: expected BF16 {shape:?}, found {} {:?}",
-                t.dtype, t.shape
-            ));
-        }
     }
     Ok(())
 }

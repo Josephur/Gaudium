@@ -101,9 +101,11 @@ fn site() -> &'static Site {
             ("gemma", ModelFamily::Gemma4, vec![(Kind::DFlash2, gemma_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, gemma_draft)]),
             ("inkling", ModelFamily::Inkling2, vec![(Kind::DFlash2, q38_flash), (Kind::DSpine, spine), (Kind::Mtp, Drafter::Own)]),
         ];
-        for name in ["q3-dspine", "q3-dflash2", "q38-dspine", "q38-dflash2", "q36-dflash2"] {
-            // (weights a reader can open; none is there)
-            fs::write(dir.join(name).join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+        for name in ["q3-dspine", "q38-dspine"] {
+            crate::engine::shared::drafts::dspine::write_test_headers(&dir.join(name), None, None);
+        }
+        for name in ["q3-dflash2", "q38-dflash2", "q36-dflash2"] {
+            crate::engine::shared::drafts::dflash2::write_test_headers(&dir.join(name), None, None);
         }
         let e = build_embed_harness(&[("first", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
         let mut cfg = e.h.state.cfg.clone();

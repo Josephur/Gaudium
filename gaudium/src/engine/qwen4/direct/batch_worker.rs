@@ -45,7 +45,7 @@ pub(crate) fn shape(lanes: u64, ctx: u64, other: bool) -> Reply<()> {
 /// The options the lanes take: they have one form of positions, read images and may draft with DFlash2.
 // TODO(rusty-bends-overhaul): a drafter the lanes do not load is refused, never left out.
 pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
-    use crate::engine::qwen3::spec::SpecMethod;
+    use crate::engine::shared::spec::SpecMethod;
     let drafter = cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
     if !drafter {
         return Err("the Qwen4 Direct batch drafts with DFlash2 only".into());

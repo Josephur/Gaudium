@@ -1262,6 +1262,26 @@ impl DFlash2Cfg {
         }
     }
 
+    /// Checkpoint-backed slab weight names required by a DFlash2 drafter of this config.
+    /// Shared by admission header validation and test fixture generation.
+    pub(crate) fn slab_weight_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(6 + self.nl * 15);
+        names.extend(
+            ["df_W_fc", "df_w_hn", "df_w_final", "df_W_hp", "df_pred", "df_succ"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        for l in 0..self.nl {
+            for suffix in [
+                "w_in", "w_post", "W_q", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down", "W_ac",
+                "W_mc", "qn_w", "kn_w", "ac_base0", "mc_base0",
+            ] {
+                names.push(format!("D{l}_{suffix}"));
+            }
+        }
+        names
+    }
+
     /// Deduplicated BF16 checkpoint `(tensor_name, shape)` pairs required by `names`, in visit order.
     #[cfg(test)]
     pub(crate) fn required_tensors<'b>(
@@ -1282,25 +1302,106 @@ impl DFlash2Cfg {
     }
 }
 
+/// Checked byte count of a BF16 tensor of `shape` (`2 * prod(shape)`).
+pub(crate) fn checked_bf16_bytes(name: &str, shape: &[u64]) -> Result<u64, String> {
+    shape
+        .iter()
+        .try_fold(2u64, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| format!("drafter tensor '{name}' BF16 byte count overflows for shape {shape:?}"))
+}
+
+/// Validates that `name` exists in `store`'s header as BF16 with exact `shape` and matching
+/// mapped byte length (`2 * prod(shape)`), without touching payload bytes.
+///
+/// Lazy tensors without direct mapped BF16 bytes (for example quantised or F32-to-BF16 GGUF views
+/// where `LazyRows::mapped_bytes` returns `None`) preserve lazy decode while still verifying
+/// dtype, shape, and a non-overflowing BF16 byte count.
+// TODO(rusty-bends-overhaul): every mapped BF16 drafter tensor admitted by header validation has
+// exact dtype, shape, and checked `2 * prod(shape)` mapped bytes without reading payload pages.
+pub(crate) fn check_bf16_meta(
+    store: &SafetensorsStore,
+    name: &str,
+    shape: &[u64],
+) -> Result<(), String> {
+    let meta = store
+        .get(name)
+        .map_err(|e| format!("drafter tensor '{name}': {e}"))?;
+    if meta.dtype != "BF16" || meta.shape != shape {
+        return Err(format!(
+            "drafter tensor '{name}' is {} {:?}, expected BF16 {shape:?}",
+            meta.dtype, meta.shape
+        ));
+    }
+    let expected = checked_bf16_bytes(name, shape)?;
+    let mapped = match &meta.lazy {
+        None => Some(meta.nbytes as u64),
+        Some(lazy) => lazy.mapped_bytes().map(|b| b.len() as u64),
+    };
+    if let Some(actual) = mapped {
+        if actual != expected {
+            return Err(format!(
+                "drafter tensor '{name}' has {actual} mapped bytes, expected {expected} for BF16 {shape:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes a sparse `model.safetensors` into `dir` containing BF16 headers for `tensors` without
+/// writing payload pages, optionally omitting `skip` or corrupting `zero_bytes` to
+/// `data_offsets: [0, 0]`.
+#[cfg(test)]
+pub(crate) fn write_sparse_bf16_headers(
+    dir: &Path,
+    tensors: &[(String, Vec<u64>)],
+    skip: Option<&str>,
+    zero_bytes: Option<&str>,
+) {
+    use std::io::Write;
+    let mut at = 0u64;
+    let rows: Vec<String> = tensors
+        .iter()
+        .filter(|(key, _)| skip != Some(key.as_str()))
+        .map(|(key, shape)| {
+            if zero_bytes == Some(key.as_str()) {
+                format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[0,0]}}"#)
+            } else {
+                let from = at;
+                at = at
+                    .checked_add(checked_bf16_bytes(key, shape).unwrap())
+                    .unwrap();
+                format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
+            }
+        })
+        .collect();
+    let header = format!("{{{}}}", rows.join(","));
+    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + at).unwrap();
+}
+
+/// Writes a sparse `model.safetensors` into `dir` matching `dir/config.json`'s DFlash2 schema.
+#[cfg(test)]
+pub(crate) fn write_test_headers(dir: &Path, skip: Option<&str>, zero_bytes: Option<&str>) {
+    let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let cfg = DFlash2Cfg::from_json(&text).unwrap();
+    let names = cfg.slab_weight_names();
+    let tensors = cfg
+        .required_tensors(names.iter().map(String::as_str))
+        .unwrap();
+    write_sparse_bf16_headers(dir, &tensors, skip, zero_bytes);
+}
+
 impl<'a> Weights<'a> {
     pub(crate) fn of(cfg: &'a DFlash2Cfg, store: &'a SafetensorsStore) -> Self {
         Self { cfg, store }
     }
 
-    /// Validates that `name` exists in the drafter's Safetensors header as BF16 with exact `shape`,
-    /// without reading any payload bytes.
+    /// Validates that `name` exists in the drafter's header as BF16 with exact `shape` and
+    /// matching mapped byte count, without reading any payload bytes.
     fn need_meta(&self, name: &str, shape: &[u64]) -> Result<(), String> {
-        let meta = self
-            .store
-            .get(name)
-            .map_err(|e| format!("drafter tensor '{name}': {e}"))?;
-        if meta.dtype != "BF16" || meta.shape != shape {
-            return Err(format!(
-                "drafter tensor '{name}' is {} {:?}, expected BF16 {shape:?}",
-                meta.dtype, meta.shape
-            ));
-        }
-        Ok(())
+        check_bf16_meta(self.store, name, shape)
     }
 
     /// Verifies the Safetensors headers for every checkpoint tensor required by slab weight `name`
@@ -1446,6 +1547,18 @@ impl DFlash2 {
     /// What the weights are made from.
     pub(crate) fn weights(&self) -> Result<Weights<'_>, String> {
         Ok(Weights::of(&self.cfg, self.store()?))
+    }
+
+    /// Validates every BF16 checkpoint tensor header and mapped byte count required by this
+    /// drafter without touching payload bytes (preserving lazy GGUF views).
+    // TODO(rusty-bends-overhaul): every tensor `DFlash2::pack` reads from the checkpoint store
+    // is validated against its header and mapped byte count before calibration or card acquisition.
+    pub(crate) fn check_headers(&self) -> Result<(), String> {
+        let weights = self.weights()?;
+        for name in self.cfg.slab_weight_names() {
+            weights.check_header(&name)?;
+        }
+        Ok(())
     }
 
     /// Device bytes of one drafter weight tensor.
@@ -1803,6 +1916,11 @@ impl DFlash2 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+    use crate::safetensors::LazyRows;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     pub const CFG_27B: &str = r#"{
       "architectures": ["DFlash2DraftModel"], "is_causal": false,
       "dflash_config": {
@@ -1819,4 +1937,137 @@ pub(crate) mod tests {
       "vocab_size": 248320
     }"#;
 
+    struct TestLazy {
+        mapped: Option<Vec<u8>>,
+    }
+
+    impl LazyRows for TestLazy {
+        fn rows_bf16(&self, _: u64, _: u64, _: &mut [u16]) {
+            panic!("header admission must not decode lazy tensor payloads");
+        }
+        fn try_rows_bf16(&self, _: u64, _: u64, _: &mut [u16]) -> Result<(), String> {
+            panic!("header admission must not decode lazy tensor payloads");
+        }
+        fn mapped_bytes(&self) -> Option<&[u8]> {
+            self.mapped.as_deref()
+        }
+    }
+
+    fn scratch_dir(label: &str) -> std::path::PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-dflash2-{label}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bf16_header_validation_checks_mapped_bytes_and_preserves_lazy_gguf() {
+        assert!(checked_bf16_bytes("overflow", &[u64::MAX, 2]).is_err());
+
+        // Sparse Safetensors: valid [2048, 2048] passes, [0, 0] and truncated offsets fail.
+        let dir = scratch_dir("mapped-bytes");
+        let header = concat!(
+            r#"{"ok":{"dtype":"BF16","shape":[2048,2048],"data_offsets":[0,8388608]},"#,
+            r#""zero":{"dtype":"BF16","shape":[2048,2048],"data_offsets":[0,0]},"#,
+            r#""short":{"dtype":"BF16","shape":[2048,2048],"data_offsets":[0,16]}}"#
+        );
+        let mut f = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(header.as_bytes()).unwrap();
+        f.set_len(8 + header.len() as u64 + 8_388_608).unwrap();
+        drop(f);
+
+        let store = SafetensorsStore::open(&dir).unwrap();
+        check_bf16_meta(&store, "ok", &[2048, 2048]).unwrap();
+        let err_zero = check_bf16_meta(&store, "zero", &[2048, 2048]).unwrap_err();
+        assert!(
+            err_zero.contains("0 mapped bytes") && err_zero.contains("8388608"),
+            "{err_zero}"
+        );
+        let err_short = check_bf16_meta(&store, "short", &[2048, 2048]).unwrap_err();
+        assert!(
+            err_short.contains("16 mapped bytes") && err_short.contains("8388608"),
+            "{err_short}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Lazy GGUF views: quantized/F32 views (`mapped_bytes() == None`) stay lazy without
+        // decoding payloads; mapped BF16 views (`mapped_bytes() == Some(...)`) check exact length.
+        let mut lazy_store = SafetensorsStore::empty();
+        lazy_store.add_lazy(
+            "gguf_quant".into(),
+            "BF16".into(),
+            vec![2048, 2048],
+            Arc::new(TestLazy { mapped: None }),
+        );
+        lazy_store.add_lazy(
+            "gguf_bf16_ok".into(),
+            "BF16".into(),
+            vec![4],
+            Arc::new(TestLazy { mapped: Some(vec![0u8; 8]) }),
+        );
+        lazy_store.add_lazy(
+            "gguf_bf16_short".into(),
+            "BF16".into(),
+            vec![4],
+            Arc::new(TestLazy { mapped: Some(vec![0u8; 4]) }),
+        );
+        lazy_store.add_lazy(
+            "gguf_overflow".into(),
+            "BF16".into(),
+            vec![u64::MAX, 2],
+            Arc::new(TestLazy { mapped: None }),
+        );
+        check_bf16_meta(&lazy_store, "gguf_quant", &[2048, 2048]).unwrap();
+        check_bf16_meta(&lazy_store, "gguf_bf16_ok", &[4]).unwrap();
+        let err_lazy_short = check_bf16_meta(&lazy_store, "gguf_bf16_short", &[4]).unwrap_err();
+        assert!(
+            err_lazy_short.contains("4 mapped bytes") && err_lazy_short.contains("expected 8"),
+            "{err_lazy_short}"
+        );
+        let err_lazy_ovf = check_bf16_meta(&lazy_store, "gguf_overflow", &[u64::MAX, 2]).unwrap_err();
+        assert!(err_lazy_ovf.contains("overflows"), "{err_lazy_ovf}");
+    }
+
+    #[test]
+    fn dflash2_check_headers_accepts_sparse_schema_and_rejects_zero_byte_tensor() {
+        let spec = super::super::dspine::tests::target_27b();
+        let dir = scratch_dir("headers");
+        std::fs::write(dir.join("config.json"), CFG_27B).unwrap();
+
+        // Missing weights fail open.
+        assert!(DFlash2::open(&dir, &spec).is_err());
+
+        // Valid sparse schema passes check_headers without touching payloads.
+        write_test_headers(&dir, None, None);
+        DFlash2::open(&dir, &spec).unwrap().check_headers().unwrap();
+
+        // Zero-byte data_offsets:[0,0] on q_proj is rejected with exact byte count.
+        write_test_headers(&dir, None, Some("layers.0.self_attn.q_proj.weight"));
+        let err = DFlash2::open(&dir, &spec)
+            .unwrap()
+            .check_headers()
+            .unwrap_err();
+        assert!(
+            err.contains("layers.0.self_attn.q_proj.weight")
+                && err.contains("0 mapped bytes")
+                && err.contains("41943040"),
+            "{err}"
+        );
+
+        // Missing tensor is rejected by name.
+        write_test_headers(&dir, Some("layers.0.self_attn.q_proj.weight"), None);
+        let err = DFlash2::open(&dir, &spec)
+            .unwrap()
+            .check_headers()
+            .unwrap_err();
+        assert!(err.contains("layers.0.self_attn.q_proj.weight"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
