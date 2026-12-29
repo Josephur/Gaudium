@@ -102,7 +102,6 @@ mod typed_markers;
 mod penalty_fields;
 mod sampling_fields;
 mod proxy;
-mod recipe_prepare;
 mod fusion;
 mod direct;
 mod context;
@@ -114,13 +113,8 @@ pub use direct::{
     run_managed_server_with_defaults, run_routed_server, run_routed_server_with_defaults,
     DirectAliases, DirectDefaults,
 };
-pub use registry::managed as registry_managed;
+pub use registry::{managed as registry_managed, require_model_alias};
 mod media_lease;
-pub use recipe_prepare::RecipePreparation;
-use recipe_prepare::{
-    reclaim_recipe_staging, server_recipe_cache, spawn_idle_recipe_worker,
-    validate_recipe_preparation, PendingDecodeRecipe,
-};
 mod readout;
 mod requests;
 mod routes;
@@ -160,7 +154,6 @@ use stream_out::{ChunkForm, LpEntry, SseSink, StreamOut};
 
 pub use state::{DEFAULT_HSTS_MAX_AGE, hsts_max_age_for, DEFAULT_VISION_MAX_PATCHES, DEFAULT_VISION_MAX_TOKENS, DEFAULT_AUDIO_MAX_TOKENS, ModelSpecEntry, ServerConfig, MAX_SWITCH_HOLD_SECS, ModelRunOptions};
 use state::{MAX_REQUEST_BODY_BYTES, CANCEL_REPLY_WAIT, OWN_MTP_DRAFT_VOCAB, RegisteredModel, sampler_defaults_for_model, Lifecycle, EngineSlot, EventHub, AppState};
-pub use admission::build_cache;
 use admission::{host_cache_of, planned_drafter_of, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models, check_bucket_targets};
 #[cfg(test)]
 use admission::{check_draft_format, check_second_drafter, launch_checks};

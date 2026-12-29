@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+use Rattle.neg_mismatch.crate.assembly as assembly
+from RattleAssembly.Proofs.Running use begin
+from std.Path use refl
+
+pub const_tag_u32-asm-by_hand {𝓁} : assembly.const_tag_u32 {𝓁}
+const_tag_u32-asm-by_hand _ _ _ = record {
+  result = 0x1357_2468;
+  left = tt;
+  is_valid = (omega, tt);
+  is_allowed = refl;
+  is_only = λ _ _ _ allowed. (allowed, refl);
+  computes = begin omega λ entry _. (refl, refl, tt);
+}

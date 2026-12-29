@@ -137,7 +137,6 @@ pub(in crate::server) fn build_embed_harness(
         max_ctx,
         cache_dir: None,
         no_cache: true,
-        recipe_preparation: RecipePreparation::OnDemand,
         lazy: true,
         mock_engine: Some(10_000.0),
         idle_park_secs: 0,
@@ -172,7 +171,6 @@ pub(in crate::server) fn build_embed_harness(
         cache_ram_bytes: None,
         parallel,
         max_choices: DEFAULT_MAX_CHOICES,
-        cache_trim: None,
         profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
@@ -264,7 +262,6 @@ pub(in crate::server) fn build_embed_harness(
             prefix: None,
             host_tier: None,
             idle_due: false,
-            decode_recipes: VecDeque::new(),
             insight_off: vec![None; n],
             teardown_failed: None,
         }),
@@ -592,7 +589,7 @@ fn a_text_that_costs_a_load_is_not_to_be_sent_again() {
     for (why, last) in [(Failed::not_finite(false).to_string(), true), (NOT_FINITE.to_string(), false)] {
         let op = eh.h.state.card_op.lock().unwrap();
         let mut c = send_raw(&eh.h.state, "/v1/embeddings", r#"{"model":"emb","input":"hello"}"#);
-        await_recipe_case("request is queued", || eh.h.state.embeds.oldest(0).is_some());
+        wait_until("request is queued", || eh.h.state.embeds.oldest(0).is_some());
         eh.h.state.embeds.fail_waiting(0, &why);
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
@@ -612,7 +609,7 @@ fn an_embedding_request_ends_when_its_client_leaves() {
 
     let op = eh.h.state.card_op.lock().unwrap();
     let mut c = send();
-    await_recipe_case("request is queued", queued);
+    wait_until("request is queued", queued);
     c.shutdown(std::net::Shutdown::Write).unwrap();
     std::thread::sleep(super::super::conn::CLIENT_CHECK * 4);
     drop(op);
@@ -623,10 +620,10 @@ fn an_embedding_request_ends_when_its_client_leaves() {
 
     let _op = eh.h.state.card_op.lock().unwrap();
     let c = send();
-    await_recipe_case("request is queued", queued);
+    wait_until("request is queued", queued);
     assert!(eh.h.state.embeds.drop_cancelled(0), "its client waits");
     drop(c);
-    await_recipe_case("the request is cancelled", || !eh.h.state.embeds.drop_cancelled(0));
+    wait_until("the request is cancelled", || !eh.h.state.embeds.drop_cancelled(0));
 }
 
 #[test]

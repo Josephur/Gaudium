@@ -735,7 +735,7 @@ impl super::Options {
     /// for the taps itself).
     // TODO(rusty-bends-overhaul): a load that names no diagnostic option is a block verifier, so
     // no context, image or prompt reuse is refused for want of a drafter.
-    fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
+    pub fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
         [
             (readout, "--q4-save-readout"),
             (cfg.q4_save_prefill.is_some(), "--q4-save-prefill"),

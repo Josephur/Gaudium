@@ -166,7 +166,7 @@ mod tests {
     use super::*;
 
     fn op(ins: &[usize], outs: &[usize]) -> Op {
-        let v = |&b: &usize| Operand { buffer: b, offset: 0, dims: vec![64], bytes: 128, dtype: crate::synapse::ffi::SynDataType::Bf16 };
+        let v = |&b: &usize| Operand { buffer: b, offset: 0, dims: vec![64], bytes: 128, dtype: crate::graph::DataType::Bf16 };
         Op {
             node: String::new(),
             work: Work::Matrix(super::super::lower::Matrix {

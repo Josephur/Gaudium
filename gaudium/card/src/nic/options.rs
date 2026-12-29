@@ -223,6 +223,16 @@ impl FrontOptions {
     /// Takes one option (and its value) from `args[1..]`, and returns whether it took one.
     /// Later arguments are never looked at.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
+        self.take_one_before(args, |_| false)
+    }
+
+    /// The caller owns command words. An optional probes file may not
+    /// consume one. Required option values have no such ambiguity.
+    pub fn take_one_before(
+        &mut self,
+        args: &mut Vec<String>,
+        starts_command: impl Fn(&str) -> bool,
+    ) -> Result<bool, String> {
         let Some(name) = args.get(1).cloned() else {
             return Ok(false);
         };
@@ -248,7 +258,8 @@ impl FrontOptions {
             return Ok(false);
         }
         let value = match args.get(2) {
-            Some(v) if !v.is_empty() && !v.starts_with("--") => v.clone(),
+            Some(v) if !v.is_empty() && !v.starts_with("--")
+                && !(name == PROBES_FLAG && starts_command(v)) => v.clone(),
             // the mind reader alone: every model's probes are its own calibration
             _ if name == PROBES_FLAG => {
                 if self.o.probes_file.is_some() {

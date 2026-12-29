@@ -22,7 +22,7 @@ use crate::{
     },
     live_report::{LiveReporter, ProfileHandle},
     model_spec::ModelFamily,
-    synapse::ffi::SynDataType,
+    graph::DataType as SynDataType,
     verified::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
@@ -100,7 +100,7 @@ impl Proposals {
         cache: bool,
         tall: bool,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         self.layout_observed(model, ctx, cache, tall, crate::nic::options::get().observatory, super::nic::watched(model))
@@ -117,7 +117,7 @@ impl Proposals {
         observed: bool,
         watch: Option<u64>,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         self.layout_observed_steered(model, ctx, cache, tall, observed, watch, None)
@@ -138,7 +138,7 @@ impl Proposals {
         watch: Option<u64>,
         steer_layer: Option<usize>,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         let keep = |t: u32| t != 512 || tall || model.fp8_weights;

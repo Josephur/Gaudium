@@ -37,7 +37,7 @@ impl Config {
             method,
             draft_k: self.pinned.map_or_else(|| vec![7, 3, 1], |k| vec![k as u64]),
             samples: true, tree: None,
-            drafter_matrix: self.root().map(|_| crate::synapse::ffi::SynDataType::Bf16),
+            drafter_matrix: self.root().map(|_| crate::graph::DataType::Bf16),
         })
     }
     fn root(&self) -> Option<&Path> {

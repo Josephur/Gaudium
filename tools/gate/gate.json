@@ -144,6 +144,7 @@
    "kind": "generate",
    "model": "Qwen3.8-27B",
    "golden": "qwen3.8-27b-bf16",
+   "deferred": "Direct checkpoint MTP for Qwen is pending (#784)",
    "prompts": [
     "capital",
     "code",

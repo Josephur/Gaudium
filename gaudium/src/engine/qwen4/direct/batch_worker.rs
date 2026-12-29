@@ -39,7 +39,7 @@ pub(crate) fn start_with_grant(
     let mut cfg = cfg.clone();
     let drafter = cfg.spec.as_mut().map(|spec| {
         spec.draft_k = lanes::DRAFTS.to_vec();
-        SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::synapse::ffi::SynDataType::Bf16) }
+        SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::graph::DataType::Bf16) }
     });
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
     let taps = lanes::readers(&cfg, &spec, profile.is_some())?;

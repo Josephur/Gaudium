@@ -928,51 +928,6 @@ impl Q4LaneRt {
             b.leak_for_device_teardown();
         }
     }
-
-    pub fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
-        if self.fresh {
-            return Vec::new();
-        }
-        recipe_keys(&self.family, self.n, max_chunks, self.sampled, true)
-            .into_iter()
-            .filter(|k| !self.recipes.contains_key(k))
-            .map(|(kind, nch)| match kind {
-                Q4StepKind::K0 { b, sampled } => {
-                    crate::engine::DecodeRecipe::Lane(vec![1; b as usize], nch, sampled)
-                }
-                Q4StepKind::Spec { widths, .. } => {
-                    crate::engine::DecodeRecipe::Lane(widths, nch, false)
-                }
-                Q4StepKind::DFlashPlain { .. } => unreachable!("resident pair"),
-            })
-            .collect()
-    }
-
-    pub fn describe_deferred(
-        &self,
-        spec: &ModelSpec,
-        lmax: u64,
-        rows: &[u64],
-        nch: u64,
-        sampled: bool,
-        elf_hashes: &[(String, String)],
-    ) -> Result<GraphBuilder, String> {
-        let kind = if rows.iter().all(|&r| r == 1) {
-            Q4StepKind::K0 {
-                b: rows.len() as u64,
-                sampled,
-            }
-        } else {
-            if self.family.draft.is_none() {
-                return Err("qwen4: no drafter loaded for batched speculative recipe".into());
-            }
-            Q4StepKind::Spec {
-                widths: rows.to_vec(),
-                replay: self.family.replay,
-            }
-        };
-        Ok(self.family.graph(spec, lmax, &(kind, nch), elf_hashes))
-    }
 }
 
 /// Allocates lane buffers for lanes `1..n` and batched IO/scratch for all `0..n` lanes.
