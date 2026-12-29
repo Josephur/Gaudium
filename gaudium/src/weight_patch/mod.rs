@@ -137,13 +137,20 @@ impl Options {
             }
         }
         for m in models {
-            if direct.contains(&m.id) {
-                for patch in self.for_model(Some(&m.id)).iter().chain(&self.live_for(&m.id)) {
-                    view::check(&m.dir, patch).map_err(|e| format!("{}: {e}", m.id))?;
-                }
-            } else if self.for_model(Some(&m.id)).is_some() || !self.live_for(&m.id).is_empty() {
-                validate_model(&m.dir, &crate::engine::model_spec(&m.dir)?)?;
+            self.validate_alias(&m.id, &m.dir, direct.contains(&m.id))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_alias(&self, id: &str, dir: &Path, patched_view: bool) -> Result<(), String> {
+        let initial = self.for_model(Some(id));
+        let live = self.live_for(id);
+        if patched_view {
+            for patch in initial.iter().chain(&live) {
+                view::check(dir, patch).map_err(|e| format!("{id}: {e}"))?;
             }
+        } else if initial.is_some() || !live.is_empty() {
+            validate_model(dir, &crate::engine::model_spec(dir)?)?;
         }
         Ok(())
     }
