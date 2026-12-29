@@ -1627,6 +1627,9 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
         let addr = server_addr::wait_for_listening(&mut guard.0, &log)
             .unwrap_or_else(|e| panic!("routed {e}"));
         let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
 
         let body = r#"{"action":"setup"}"#;
         let req = format!(

@@ -110,13 +110,15 @@ impl Server {
     }
 
     /// Waits until the server answers (`true`) or has ended (`false`).
+    /// A hang timeout or unreadable log panics instead of being mistaken for a refusal.
     fn up(&mut self) -> bool {
         match server_addr::wait_for_listening(&mut self.child, &self.log) {
             Ok(addr) => {
                 self.addr = Some(addr);
                 true
             }
-            Err(_) => false,
+            Err(server_addr::WaitError::Exited(_)) => false,
+            Err(other) => panic!("{other}"),
         }
     }
 
