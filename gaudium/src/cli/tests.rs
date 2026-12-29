@@ -269,6 +269,134 @@ fn q4_direct_checks_the_score_parent_before_the_model_loader() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
+    let dir = q4_cli_checkpoint("score-admission");
+    let forced = dir.join("forced.txt");
+    let scores = dir.join("rows.bin");
+    for (prompt, id, sampling, expected) in [
+        ("17,19", "7", "0.7", "requires greedy sampling"),
+        ("-1", "7", "0", "prompt token ID -1"),
+        ("17,19", "248320", "0", "forced token ID 248320"),
+    ] {
+        std::fs::write(&forced, id).unwrap();
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--h6", "unused-h6", "--prompt-ids", prompt, "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+            "--sampling", sampling, "--max-new", "1",
+        ].map(str::to_owned);
+        let error = super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+            panic!("model loader reached for {expected}");
+        }).unwrap_err();
+        assert!(error.contains("--score-rows") && error.contains(expected), "{error}");
+        assert!(!scores.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_publishes_only_successful_greedy_score_rows() {
+    use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use gaudium::sampler::SampleParams;
+    use std::path::PathBuf;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    #[derive(Clone, Copy)]
+    enum Outcome { Empty, Error, Cancel, Collision, Success }
+
+    struct Scorer {
+        spec: ModelSpec,
+        destination: PathBuf,
+        outcome: Outcome,
+    }
+
+    impl GenEngine for Scorer {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(Arc::default())
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[i32],
+            params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            emit: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            assert!(!self.destination.exists());
+            assert_eq!(params.temperature, 0.0);
+            assert_eq!(params.force_tokens.as_deref(), Some(&[7][..]));
+            if matches!(self.outcome, Outcome::Empty) {
+                return Ok(GenReport::default());
+            }
+            let mut logits = [0; 8];
+            logits[7] = 0x3f80;
+            let tap = params.logprobs.as_ref().unwrap();
+            tap.push(tap.read_row(&logits, &SampleParams::default().to_dev(8), 7));
+            if matches!(self.outcome, Outcome::Error) {
+                return Err("generation rejected after one row".into());
+            }
+            if matches!(self.outcome, Outcome::Collision) {
+                std::fs::write(&self.destination, b"concurrent output").unwrap();
+            }
+            emit(7);
+            Ok(GenReport {
+                generated_tokens: vec![7],
+                stopped_by_cancel: matches!(self.outcome, Outcome::Cancel),
+                ..GenReport::default()
+            })
+        }
+    }
+
+    let dir = q4_cli_checkpoint("score-publication");
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let scores = dir.join("rows.bin");
+    let args = [
+        "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+        "--q4-direct", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+        "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        "--temperature", "0.7", "--sampling", "0", "--max-new", "1",
+    ].map(str::to_owned);
+    let run = |outcome| super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+        Ok(Box::new(Scorer { spec: spec.clone(), destination: scores.clone(), outcome }))
+    });
+    for (outcome, expected) in [
+        (Outcome::Empty, "no rows were scored"),
+        (Outcome::Error, "generation rejected after one row"),
+        (Outcome::Cancel, "generation cancelled"),
+    ] {
+        let error = run(outcome).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(!scores.exists());
+    }
+    let error = run(Outcome::Collision).unwrap_err();
+    assert!(error.contains("File exists"), "{error}");
+    assert_eq!(std::fs::read(&scores).unwrap(), b"concurrent output");
+    std::fs::remove_file(&scores).unwrap();
+
+    run(Outcome::Success).unwrap();
+    let mut expected = [0; 16];
+    expected[14..].copy_from_slice(&0x3f80u16.to_le_bytes());
+    assert_eq!(std::fs::read(&scores).unwrap(), expected);
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
+        !e.unwrap().file_name().to_string_lossy().starts_with(".gaudium-score-")
+    }));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
     use gaudium::engine::{GenEngine, GenParams, GenReport};
     use gaudium::engine::qwen4::direct::Options;

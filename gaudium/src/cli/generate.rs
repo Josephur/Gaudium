@@ -15,7 +15,7 @@ use gaudium::tokenizer::{
 };
 
 use super::options::{
-    check_direct_options, check_forced, check_note, use_builtin_chat_form,
+    can_score_rows, check_direct_options, check_forced, check_note, check_score_ids, use_builtin_chat_form,
     logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
     Forced, MAX_PREFIX_SLOTS,
@@ -1404,6 +1404,20 @@ pub(super) fn run_generate_with(
         let runs = if width_sweep || sweep_draft_k { 2 } else { samplings.len().max(1) };
         check_forced(&force_list, all_prompts.len(), runs)?;
     }
+    if score_rows_path.is_some() {
+        if settings.iter().any(|setting| !can_score_rows(setting)) {
+            return Err("--score-rows requires greedy sampling without penalties, bias or grammar".into());
+        }
+        for ids in all_prompts.iter().chain(after_ids.iter()) {
+            check_score_ids("prompt", ids, spec.vocab)?;
+        }
+        for ids in params.force_tokens.iter().chain(force_list.iter().filter_map(|f| match f {
+            Forced::Ids(ids) => Some(ids),
+            _ => None,
+        })) {
+            check_score_ids("forced", ids, spec.vocab)?;
+        }
+    }
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
@@ -1464,8 +1478,8 @@ pub(super) fn run_generate_with(
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
-    // Check the destination before requesting the device. Creation after
-    // admission still uses create_new to handle a concurrent writer.
+    // Check the destination before requesting the device. Publication after
+    // generation is exclusive even if another writer arrives first.
     if let Some(p) = &score_rows_path {
         let parent = p.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let metadata = std::fs::metadata(parent)
@@ -1545,7 +1559,7 @@ pub(super) fn run_generate_with(
     let score_rows = score_rows_path
         .as_deref()
         .map(|p| {
-            gaudium::logprobs::RowFile::create(p)
+            gaudium::logprobs::StagedRows::beside(p)
                 .map_err(|e| format!("--score-rows {}: {e}", p.display()))
         })
         .transpose()?;
@@ -1671,7 +1685,9 @@ pub(super) fn run_generate_with(
         let mut decoder = StreamDecoder::new(&tok);
         let stdout = io::stdout();
         // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
-        let (mut tapped, mut insight_tap, nll_tap) = tapped_params(params, score_rows.as_ref(), dump_logprobs.unwrap_or(0));
+        let (mut tapped, mut insight_tap, nll_tap) = tapped_params(
+            params, score_rows.as_ref().map(|staged| &staged.rows), dump_logprobs.unwrap_or(0),
+        );
         // Direct manual steering runs on TPC without a NIC readout tap unless radar/probes/NIC were requested.
         let o = gaudium::nic::options::get();
         // NemoChonk only exchanges committed layers for an explicitly tapped request.
@@ -1708,6 +1724,9 @@ pub(super) fn run_generate_with(
                 }
             },
         )?;
+        if score_rows.is_some() && report.stopped_by_cancel {
+            return Err("--score-rows: generation cancelled".into());
+        }
 
         let tail = decoder.flush();
         if !tail.is_empty() {
@@ -1756,7 +1775,7 @@ pub(super) fn run_generate_with(
             if let Some(f) = &score_rows {
                 // TODO(rusty-bends-overhaul): the file holds one row a scored position, in order.
                 scored_rows += report.teacher_nll_count;
-                let rows = f.flush().map_err(|e| format!("write --score-rows: {e}"))?;
+                let rows = f.rows.flush().map_err(|e| format!("write --score-rows: {e}"))?;
                 if rows != scored_rows {
                     return Err(format!("--score-rows: this engine wrote {rows} rows for {scored_rows} scored positions"));
                 }
@@ -1965,6 +1984,12 @@ pub(super) fn run_generate_with(
         {
             return Err(err);
         };
+    }
+    if let (Some(staged), Some(path)) = (score_rows, score_rows_path) {
+        if gaudium::signals::term_requested() {
+            return Err("--score-rows: generation cancelled".into());
+        }
+        staged.publish(&path).map_err(|e| format!("--score-rows {}: {e}", path.display()))?;
     }
     Ok(())
 }

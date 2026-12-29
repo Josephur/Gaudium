@@ -367,6 +367,10 @@ impl CliRequest {
     }
 }
 
+pub(super) fn can_score_rows(p: &Qwen3GenParams) -> bool {
+    p.temperature <= 0.0 && !p.host_picked()
+}
+
 /// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
 /// NIC cores is on, and with a log-probability tap when a capture wants each token's own
 /// log-probability as a label (greedy requests: the top-1 probability). A greedy teacher-forced
@@ -394,12 +398,12 @@ pub(super) fn tapped_params(
     // that readout is the model's own distribution: a greedy row with no penalty, bias or grammar
     // (a sampled row's readout is the sampler's tempered, truncated one)
     let mut nll_tap = None;
-    if p.force_tokens.is_some() && p.temperature <= 0.0 && !p.host_picked() {
-        nll_tap = Some(
-            p.logprobs
-                .get_or_insert_with(|| gaudium::logprobs::LogprobTap { rows: rows.cloned(), ..gaudium::logprobs::LogprobTap::new(top) })
-                .clone(),
-        );
+    if p.force_tokens.is_some() && can_score_rows(&p) {
+        let logprobs = p.logprobs.get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(top));
+        if let Some(rows) = rows {
+            logprobs.rows = Some(rows.clone());
+        }
+        nll_tap = Some(logprobs.clone());
     }
     (p, tap, nll_tap)
 }
@@ -715,6 +719,14 @@ pub(super) enum Forced {
     /// `@<n>`: the reply request `n` got earlier in this run.
     Reply(usize),
     Ids(Vec<i32>),
+}
+
+// TODO(rusty-bends-overhaul): Every static token of an admitted score request is within the model's vocabulary.
+pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(), String> {
+    if let Some((pos, &id)) = ids.iter().enumerate().find(|&(_, &id)| id < 0 || id as u64 >= vocab) {
+        return Err(format!("--score-rows: {kind} token ID {id} at position {pos} is outside 0..{vocab}"));
+    }
+    Ok(())
 }
 
 impl Forced {
