@@ -1,6 +1,5 @@
 //! Cargo host coverage of startup callers. No SDK library or device is opened.
 use gaudium::engine::direct_load::packing;
-use gaudium::kernels::{all_elf_mappings, KernelEnv};
 use gaudium::synapse::{comm_layer, placement, profiler};
 use std::{env, fs, process::Command};
 
@@ -15,8 +14,6 @@ fn main() {
             .env(packing::ENV, "3")
             .env("GC_KERNEL_PATH", "/existing")
             .env("HABANA_SCAL_BIN_PATH", "/images")
-            .env("HABANA_PLUGINS_LIB_PATH", "/plugins")
-            .env(&all_elf_mappings()[0].0, "/override")
             .status()
             .unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -36,13 +33,6 @@ fn main() {
     comm_layer::switch_off().unwrap();
     profiler::setup_env().unwrap();
     placement::configure(dir.clone()).unwrap();
-    let mappings = all_elf_mappings();
-    fs::write(dir.join("libgaudium_tpc.so"), []).unwrap();
-    for (_, file) in &mappings[..2] {
-        fs::write(dir.join(file), []).unwrap();
-    }
-    let kernels = KernelEnv::configure_from_dir(&dir).unwrap();
-    assert!(kernels.gc_kernel_path.contains(":/existing:"));
     let child = Command::new("/usr/bin/env").output().unwrap();
     assert!(child.status.success());
     let env = String::from_utf8(child.stdout).unwrap();
@@ -51,15 +41,11 @@ fn main() {
         (packing::ENV, "3"),
         (placement::DUMP_VAR, dir.to_str().unwrap()),
         ("HABANA_PROFILE", profiler::TEMPLATE),
-        ("GC_KERNEL_PATH", &kernels.gc_kernel_path),
+        // What the operator set for the SDK stays as it is.
+        ("GC_KERNEL_PATH", "/existing"),
         ("HABANA_SCAL_BIN_PATH", "/images"),
-        ("HABANA_PLUGINS_LIB_PATH", "/plugins"),
-        (&mappings[0].0, "/override"),
-        (&mappings[1].0, dir.join(&mappings[1].1).to_str().unwrap()),
     ]) {
         let pair = format!("{key}={value}");
         assert!(env.lines().any(|line| line == pair), "{key}");
     }
-    // a later check of the same kernels finds them in place
-    KernelEnv::configure_from_dir(&dir).unwrap();
 }

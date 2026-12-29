@@ -672,7 +672,7 @@ pub(super) fn engine_runs_tower(family: ModelFamily) -> bool {
 }
 
 /// Whether a model family's vision tower supports host-CPU execution (`VisDevice::VisHost`):
-/// Qwen4-MoE and Qwen3.5 / 3.8 (all of which share `vision::vit::VisionTower`).
+/// Qwen4-MoE and Qwen3.5 / 3.8 (all of which share `engine::direct_vit::qwen_vl`).
 pub(super) fn engine_supports_host_vision(family: ModelFamily) -> bool {
     matches!(
         family,

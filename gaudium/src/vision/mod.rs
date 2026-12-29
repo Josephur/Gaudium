@@ -37,7 +37,6 @@ pub mod packer;
 pub mod preprocess;
 mod resize;
 pub mod suite;
-pub mod vit;
 
 pub use mrope::{ImageSpan, PromptLayout};
 pub use preprocess::{PreparedImage, RgbImage};

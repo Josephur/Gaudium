@@ -580,12 +580,6 @@ pub trait GenEngine: Send {
         None
     }
 
-    /// Wall time of the device state reset that preceded the last request, in ms. It runs
-    /// before the prefill timer starts, so it is not part of the report's `ttft_ms`.
-    fn last_reset_ms(&self) -> f64 {
-        0.0
-    }
-
     /// Whether a fatal stream-drain failure poisoned this engine instance so it must be dropped.
     fn is_poisoned(&self) -> bool {
         false
@@ -619,10 +613,6 @@ pub trait GenEngine: Send {
     /// Releases per-request host vision embeddings once the request has finished (no-op for card
     /// vision or engines without vision).
     fn release_vision_embeddings(&mut self) {}
-    /// What the engine takes of audio when it was loaded with audio input (`None` otherwise).
-    fn audio_budget(&self) -> Option<gemma4::audio::AudioBudget> {
-        None
-    }
     /// Hands the audio clips of the NEXT `generate_cancellable` call to the engine, in prompt
     /// order (the prompt holds one expanded audio-placeholder run per clip).
     fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
@@ -644,15 +634,6 @@ pub trait GenEngine: Send {
     /// FP8 activation-scale table gathered by a calibration load (`EngineConfig::fp8_calibrate`):
     /// the running maxima over every prefill run so far. `None`: not a calibration load.
     fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
-        None
-    }
-    /// K/V calibration load (`EngineConfig::kv_calibrate`): reads the trunk's caches back after a
-    /// request whose prompt had `rows` positions and folds their per-head maxima in.
-    fn kv_measure(&mut self, _rows: u64) -> Result<(), String> {
-        Err("this engine has no K/V calibration pass".into())
-    }
-    /// The running K/V calibration of a calibration load (`None`: not one).
-    fn kv_calibration(&self) -> Option<crate::core::kv_cache::KvCalibration> {
         None
     }
     /// Prefix reuse across requests: the positions the engine keeps to resume a prefill from

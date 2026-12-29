@@ -745,12 +745,6 @@ pub fn rebind(map: &mut BTreeMap<String, u64>, names: &[String], addr: &BTreeMap
     }
 }
 
-/// The first image or video position of a prompt for a model with the vision tower `vision`
-/// (`u64::MAX`: none, or no vision tower).
-pub fn first_image(vision: Option<&crate::vision::vit::VisionTower>, ids: &[i32]) -> u64 {
-    vision.map_or(u64::MAX, |vt| first_media(ids, vt.spec().image_token_id, vt.spec().video_token_id))
-}
-
 /// The first position of `ids` holding the image token `img` or the video token `vid`
 /// (`u64::MAX`: none).
 pub fn first_media(ids: &[i32], img: i32, vid: i32) -> u64 {

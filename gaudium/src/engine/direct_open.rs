@@ -1083,9 +1083,6 @@ impl GenEngine for EditedEngine {
     fn spec_info(&self) -> Option<super::shared::spec::SpecInfo> {
         self.engine.spec_info()
     }
-    fn last_reset_ms(&self) -> f64 {
-        self.engine.last_reset_ms()
-    }
     fn is_poisoned(&self) -> bool {
         self.engine.is_poisoned()
     }
@@ -1110,9 +1107,6 @@ impl GenEngine for EditedEngine {
     fn release_vision_embeddings(&mut self) {
         self.engine.release_vision_embeddings()
     }
-    fn audio_budget(&self) -> Option<super::gemma4::audio::AudioBudget> {
-        self.engine.audio_budget()
-    }
     fn set_request_audio(
         &mut self,
         clips: Vec<crate::audio::ClipFeatures>,
@@ -1127,12 +1121,6 @@ impl GenEngine for EditedEngine {
     }
     fn fp8_calibration(&self) -> Option<super::fp8_graph::ActCalibrator> {
         self.engine.fp8_calibration()
-    }
-    fn kv_measure(&mut self, rows: u64) -> Result<(), String> {
-        self.engine.kv_measure(rows)
-    }
-    fn kv_calibration(&self) -> Option<crate::core::kv_cache::KvCalibration> {
-        self.engine.kv_calibration()
     }
     fn prefix_stats(&self) -> Option<super::shared::prefix_cache::PrefixStats> {
         self.engine.prefix_stats()

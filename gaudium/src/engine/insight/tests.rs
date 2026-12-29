@@ -377,7 +377,6 @@ fn first_media_is_the_first_image_or_video_token() {
     assert_eq!(first_media(&[1, 2, 9, 7, 9], 9, 7), 2);
     assert_eq!(first_media(&[1, 7, 9], 9, 7), 1);
     assert_eq!(first_media(&[1, 2], 9, 7), u64::MAX);
-    assert_eq!(first_image(None, &[9]), u64::MAX);
 }
 
 fn steering(hidden: usize, layers: &[u64]) -> Arc<Steering> {

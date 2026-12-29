@@ -61,7 +61,6 @@ pub mod ghost;
 pub mod gguf;
 pub mod grammar;
 pub mod shared_mem;
-pub mod kernels;
 pub mod logprobs;
 pub mod model_spec;
 pub mod model_text;
