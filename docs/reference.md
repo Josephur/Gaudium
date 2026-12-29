@@ -490,6 +490,10 @@ Usage:
   gaudium --help | -h                       Print the command overview
   gaudium --help-all                        Print this full reference
   gaudium --version | -V                    Print the version (and the commit of a release build)
+  gaudium --child-contract                  Print the contract of this build's worker and
+                                            calibration entries. A program that links Gaudium
+                                            asks the gaudium program it names with this
+                                            (GAUDIUM_CHILD_PROGRAM) before it starts a worker
 
 Options for every mode (first, before the mode, in any order:
 gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
@@ -1588,6 +1592,15 @@ Engine environment variables:
   GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for
                         --cards: {pci} and {module} in it stand for the card's address
                         and module number, and the program follows it (no default)
+  GAUDIUM_CHILD_PROGRAM  For a program that links Gaudium as a library: the absolute path
+                        of the gaudium program of the same build, which runs that
+                        program's workers, FP8 calibration and video decoder in processes
+                        of their own. A load that needs one and has no such program is
+                        refused before anything starts. gaudium itself runs them and
+                        reads no such variable (no default)
+  GAUDIUM_CHILD_CONTRACT_PROBE  Not a setting: Gaudium sets it for the one process it
+                        asks with --child-contract, so a program that is not gaudium and
+                        loads a model there is refused instead of asking itself again
   GAUDIUM_CARD_BOARD    A file in host memory, new for every start, over which 2 to 8
                         processes on a card each read the prompt of --generate
                         --q4-direct together, block by block in turn. All get the same

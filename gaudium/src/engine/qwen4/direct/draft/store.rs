@@ -237,6 +237,18 @@ impl Checkpoint {
         self.sources(self.drafter.store()?).weight(plan, spec, name, readout)
     }
 
+    /// Validates every checkpoint tensor required by `plan`'s slab against the drafter's
+    /// Safetensors header (BF16 dtype and exact shape) without reading tensor payloads.
+    // TODO(rusty-bends-overhaul): every drafter tensor `Checkpoint::stream` reads from `files`
+    // is validated against the Safetensors header before calibration or card acquisition.
+    pub fn check_weights(&self, plan: &DraftPlan) -> Result<()> {
+        let weights = dflash2::Weights::of(&self.drafter.cfg, self.drafter.store()?);
+        for (name, ..) in plan.weights() {
+            weights.check_header(name)?;
+        }
+        Ok(())
+    }
+
     /// Hands `write` every weight of `plan`'s slab once, made from `files` ([`Self::take_files`]), in address order (other threads make the next ones meanwhile):
     /// its name, its place in `slab` and its device bytes. `slab` is the
     /// buffer the plan is bound to, or the part of it for the weights. `readout` is the

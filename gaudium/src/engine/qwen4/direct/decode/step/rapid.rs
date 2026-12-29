@@ -51,7 +51,7 @@ fn load(c: &Config) -> Result<(ModelSpec, Load, EngineConfig)> {
 pub(crate) fn check(c: &Config) -> Reply<Budget> {
     (|| -> Result<_> {
         let (spec, load, cfg) = load(c)?;
-        let (_, report) = speculative::Planner::new(load.options, &spec, None).plan(&cfg)?;
+        let (_, report) = speculative::Planner::new(load.options, &spec, None, false).plan(&cfg)?;
         let total = report.total_bytes();
         let [weights, kv, state, scratch, _] = report.totals();
         let arena = weights + kv + state + scratch;
@@ -71,7 +71,7 @@ pub(crate) fn run(c: &Config) -> Reply<()> {
     crate::signals::register_direct()?;
     load(c)
         .and_then(|(spec, load, cfg)| {
-            let plan = speculative::verifier_config(load.options, &cfg)?;
+            let plan = speculative::verifier_config(load.options, &cfg, false)?;
             rapid_family::recording(|| {
                 speculative::run(
                     spec,
@@ -93,7 +93,7 @@ fn rapid_uses_the_serving_verifier_without_a_drafter() {
     assert_eq!(options, Options::TOKEN);
     assert!(options.diagnostic(&cfg, false, false, false).is_none());
     assert_eq!(
-        speculative::verifier_config(options, &cfg).unwrap().max_k(),
+        speculative::verifier_config(options, &cfg, false).unwrap().max_k(),
         0
     );
 }

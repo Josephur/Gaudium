@@ -253,6 +253,7 @@ impl Client {
         // TODO(rusty-bends-overhaul): the worker loads a DFlash2 drafter in the format the parent planned.
         w.tag(matches!(self.source, Source::Block { method: "dflash2", .. }) as u8)?;
         w.tag(matches!(self.source, Source::Block { method: "dflash2", fp8: true }) as u8)?;
+        w.path(cfg.step.draft_fp8_act.as_deref().unwrap_or(Path::new("")))?;
         w.send(self.park.0)?;
         w.send(self.park.1)?;
         embed::open(w, self.embeds, cfg)?;
@@ -349,8 +350,13 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     }
     // (a DSpine drafter's follows its files, which the worker reads as the parent did)
     cfg.step.draft_fp8 = dflash2.then_some(draft_fp8);
+    let draft_act = w.recv_path()?;
     // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
     let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
+    if !draft_act.as_os_str().is_empty() && (plain || seed || dflash2) {
+        return Err(bad("a drafter FP8 table without a DSpine drafter"));
+    }
+    cfg.step.draft_fp8_act = (!draft_act.as_os_str().is_empty()).then_some(draft_act);
     if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) || dflash2 && (seed || ks != [7]) {
         return Err(bad("invalid worker draft widths"));
     }
@@ -1987,6 +1993,28 @@ mod tests {
             assert_eq!(child.prompt_store, cfg.prompt_store);
         }
         assert_eq!(round(&dspine).unwrap().prompt_store, None);
+        // an explicit DSpine FP8 activation-scale table reaches the worker, and non-DSpine loads refuse one
+        {
+            let mut plain_client = seed_client();
+            (plain_client.seed, plain_client.widths) = (false, vec![]);
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.step.draft_fp8_act = Some(PathBuf::from("/tmp/dspine-act.txt"));
+            dspine.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!(child.step.draft_fp8_act.as_deref(), Some(Path::new("/tmp/dspine-act.txt")));
+            for bad_client in [&plain_client, &seed_client(), &dflash2] {
+                let (a, b) = UnixStream::pair().unwrap();
+                let mut w = Link::new(a).unwrap();
+                bad_client.open(&mut w, &cfg).unwrap();
+                w.flush().unwrap();
+                let mut child = EngineConfig::new("model".into(), "kernels".into());
+                assert!(configure(&mut Link::new(b).unwrap(), &mut child).is_err());
+            }
+        }
         // the parent's parking plan reaches the worker, and nothing else is parked there
         let child = round(&dspine).unwrap();
         assert_eq!((child.park_told, child.park), (Some((0, 0)), None));
