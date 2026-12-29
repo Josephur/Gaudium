@@ -1407,7 +1407,7 @@ def evaluate_prove_run(
     expected_compiler_label: str,
     compiler_stamp: str,
     workspace_sources_before: str | None = None,
-) -> tuple[dict[str, Any], list[str]]:
+) -> tuple[dict[str, Any], list[str], list[str]]:
     """Evaluate a `tools/rattle/prove` run across library, program, or test mode."""
     if mode not in PROVE_MODES:
         raise ValueError(f"unsupported prove mode {mode!r} (expected one of {PROVE_MODES})")
@@ -1996,7 +1996,8 @@ def evaluate_prove_run(
         if open_goals_value is not None
         else f"open goals not established (bazel exit {rc})"
     )
-    output_lines = [*errors, *goal_lines, goals_summary]
+    # Build diagnostics may themselves contain proof-like text.
+    output_lines = [goals_summary]
     if status == "passed":
         if mode == "library":
             assert theorem_summary is not None
@@ -2048,7 +2049,7 @@ def evaluate_prove_run(
             f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
         )
 
-    return report, output_lines
+    return report, output_lines, [*errors, *goal_lines]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2081,7 +2082,7 @@ def main(argv: list[str] | None = None) -> int:
     rc = int(rc_str)
     if report_path:
         Path(report_path).unlink(missing_ok=True)
-    report, output_lines = evaluate_prove_run(
+    report, output_lines, diagnostics = evaluate_prove_run(
         mode=mode,
         log_path=Path(log_path),
         bep_path=Path(bep_path),
@@ -2095,6 +2096,8 @@ def main(argv: list[str] | None = None) -> int:
         compiler_stamp=compiler_stamp,
         workspace_sources_before=sources_before,
     )
+    for line in diagnostics:
+        print(line, file=sys.stderr)
     try:
         for line in output_lines:
             sys.stdout.write(line + "\n")

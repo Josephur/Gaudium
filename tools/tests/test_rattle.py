@@ -896,6 +896,22 @@ class JoinCcAndCargoTests(unittest.TestCase):
 
 
 class ProveWrapperTests(unittest.TestCase):
+    def test_prove_help_explains_partial_results_and_preserves_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "previous.json"
+            report.write_text("existing report", encoding="utf-8")
+            result = subprocess.run(
+                [str(RATTLE_TOOLS / "prove"), "--mode", "program", "--help"],
+                env={**os.environ, "RATTLE_PROVE_REPORT": str(report)},
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("partial result", result.stdout)
+            self.assertIn('status "passed"', result.stdout)
+            self.assertIn("verified_proof_kind", result.stdout)
+            self.assertIn("unproved mixed-host binary", result.stdout)
+            self.assertNotIn("set -uo pipefail", result.stdout)
+            self.assertEqual(report.read_text(encoding="utf-8"), "existing report")
+
     def _run_prove_with_bep(
         self,
         base: Path,
@@ -3056,6 +3072,7 @@ class ProveWrapperTests(unittest.TestCase):
             p_partial, r_partial = self._run_prove_with_bep(
                 t / "prog_partial",
                 partial_events,
+                stdout_lines=["error: previous run proof_kind=proved_verdict_binary"],
                 extra_env={
                     "RATTLE_PROVE_DIR": str(ws),
                     "RATTLE_PROVE_TARGET": target,
@@ -3065,6 +3082,7 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(p_partial.returncode, 0, p_partial.stderr)
             self.assertNotIn("proof_kind=proved_verdict_binary", p_partial.stdout)
             self.assertIn("proof_kind=partial_proved_verdict_binary", p_partial.stdout.split())
+            self.assertIn("previous run proof_kind=proved_verdict_binary", p_partial.stderr)
             self.assertIn("status=partial", p_partial.stdout)
             self.assertIn("verified_proof_kind=none", p_partial.stdout)
             self.assertIn("PARTIAL:", p_partial.stderr)
@@ -3569,7 +3587,7 @@ class ProveWrapperTests(unittest.TestCase):
                 return res
 
             with mock.patch.object(verdict_mod, "check_standalone_theorem", side_effect=swap_after_parse):
-                rep_toctou, _ = verdict_mod.evaluate_prove_run(
+                rep_toctou, _, _ = verdict_mod.evaluate_prove_run(
                     mode="program",
                     log_path=toctou_log,
                     bep_path=toctou_bep,

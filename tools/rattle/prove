@@ -47,14 +47,21 @@ if [ -n "${RATTLE_PROVE_REPORT:-}" ]; then
     /*) prove_report=$RATTLE_PROVE_REPORT ;;
     *) prove_report="$PWD/$RATTLE_PROVE_REPORT" ;;
   esac
-  rm -f -- "$prove_report"
 fi
+
+clear_previous_report() {
+  if [ -n "$prove_report" ]; then
+    rm -f -- "$prove_report" || die "cannot clear previous proof report"
+  fi
+}
+# Help leaves prior evidence alone. A malformed build request must invalidate it.
+usage_error() { clear_previous_report; die "$@"; }
 
 log_arg=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --mode)
-      [ $# -ge 2 ] || die "--mode requires an argument (library, program, or test)"
+      [ $# -ge 2 ] || usage_error "--mode requires an argument (library, program, or test)"
       prove_mode=$2
       shift 2
       ;;
@@ -63,26 +70,27 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^[^#]/{ /^#/p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     --)
       shift
-      [ $# -le 1 ] || die "unexpected extra arguments: $*"
+      [ $# -le 1 ] || usage_error "unexpected extra arguments: $*"
       [ $# -eq 1 ] && log_arg=$1
       break
       ;;
     -*)
-      die "unknown option: $1"
+      usage_error "unknown option: $1"
       ;;
     *)
-      [ -z "$log_arg" ] || die "unexpected extra argument: $1"
+      [ -z "$log_arg" ] || usage_error "unexpected extra argument: $1"
       log_arg=$1
       shift
       ;;
   esac
 done
 
+clear_previous_report
 case "$log_arg" in
   "") log_dest="" ;;
   /*) log_dest=$log_arg ;;
