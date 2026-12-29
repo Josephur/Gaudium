@@ -106,8 +106,19 @@ The repository holds no probes file: it is made from captures of the model it is
 1. Write the prompts: `tools/nic_insight/make_prompts.py <dir>`.
 2. Capture hidden states on the card, once without and once with reasoning (no firmware needed):
    `gaudium --tap-capture <dir> --tap-capture-tensors L23_out,L35_out,L47_out,L59_out --generate --chat --spec dspine ...`
-   with every prompt. The capture file holds, per accepted token, the layers' rows and the log-probability of
-   the token the verify step chose. The capture slows decode; the tokens are those of a run without it.
+   with every prompt. The capture file (`GDMTAPS1`) holds, per committed decode token, the layers' rows and
+   the unmasked selected-token log-probability `ln p(tok_out)` (computed after model soft-cap and model
+   suppression, before any request-level bias, penalties, or grammar: whole-row temperature-1 softmax for
+   unmasked greedy `temperature <= 0`, and tempered `1 / T` support-truncated softmax for unmasked sampled
+   `temperature > 0` — the same unmasked definition NemoChonk Synapse captures use). Rows where no
+   probability was recorded (such as NemoChonk Direct today) or where a request mask (penalties,
+   `logit_bias`, or grammar) was active store `NaN`, so masked rows are never mixed with unmasked rows
+   without a mark and `train_probes.py` skips them (`tools/draft_distill/data.py` keeps the `float32`
+   column, including `NaN`, verbatim). By contrast, HTTP/CLI API `logprobs` always reports the post-mask distribution the sampler drew from: it agrees bit-for-bit (`logprob as f32`) with `GDMTAPS1`
+   for unmasked greedy and unmasked seeded requests, while masked requests keep their post-mask API values
+   and write `NaN` to the capture. The capture slows decode (on Gemma 4 Direct it downloads committed logits
+   rows to host and runs a vocabulary-wide log-probability pass, which is logged once at startup); the
+   tokens are those of a run without it.
 3. Train on the CPU (numpy only, a few minutes):
    `train_probes.py --model <model dir> --prompts <prompt dir> --out probes.json --report report.md --uncertain-below 0.9 <capture dir> ...`
 

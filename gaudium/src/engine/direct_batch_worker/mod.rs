@@ -255,7 +255,7 @@ pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<
     both(served.map(drop), closed.map_err(|e| format!("Direct batch close: {e}"))).map_err(|e| e.to_string())
 }
 
-use super::direct_batch_pick::{Control, HostRows, LANE_DRAFTS, LIST, ROW};
+use super::direct_batch_pick::{Control, HostRows, LANE_DRAFTS, LIST, ROW, ROW_LOGPROB};
 use super::direct_audio::{AudioInput, Clip};
 use super::direct_feed::{self, Feed, Launch};
 use super::direct_image::ImageLimits;

@@ -297,6 +297,7 @@ pub(super) fn serve_session(
                         mask,
                         lists,
                         link: Some(link),
+                        logprobs: None,
                     },
                 )?;
                 let send = (|| -> io::Result<()> {
@@ -414,6 +415,7 @@ pub(super) fn serve_one(
                 mask: u64::from(host),
                 lists,
                 link: Some(link),
+                logprobs: None,
             },
         )?;
         // (a server of several lanes has shown them itself)

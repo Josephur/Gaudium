@@ -677,7 +677,7 @@ impl GenEngine for Proxy {
                         }
                         self.link.flush()?;
                     }
-                    tag @ (ROW | LIST) => {
+                    tag @ (ROW | LIST | ROW_LOGPROB) => {
                         if self.link.recv_u64()? != 0 {
                             return Err(bad("invalid single lane"));
                         }
@@ -1060,7 +1060,7 @@ impl GenEngine for Proxy {
                         }
                         continue;
                     }
-                    if !matches!(tag, ROW | LIST) {
+                    if !matches!(tag, ROW | LIST | ROW_LOGPROB) {
                         break tag;
                     }
                     let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;

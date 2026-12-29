@@ -19,6 +19,8 @@ def build_capture(requests, *, include_end=None, hidden=4, nkv=1, gq=2, dh=4, el
 
     `include_end`: optional list of booleans per request controlling whether tag 3 (0 key dumps)
     is written after that request's steps (defaults to True for every request).
+    Each step entry is `(cursor, tin, tout)` (defaulting `lp` to `-0.25`) or
+    `(cursor, tin, tout, lp)` for explicit per-row log-probabilities (including `float("nan")`).
     """
     if include_end is None:
         include_end = [True] * len(requests)
@@ -29,9 +31,11 @@ def build_capture(requests, *, include_end=None, hidden=4, nkv=1, gq=2, dh=4, el
     buf += struct.pack("<I", len(name)) + name + struct.pack("<2I", 0, layer)
     for req_steps, end_mark in zip(requests, include_end):
         buf += struct.pack("<II", 1, 2) + struct.pack("<2i", 10, 11)
-        for cursor, tin, tout in req_steps:
+        for step in req_steps:
+            cursor, tin, tout = step[:3]
+            lp = step[3] if len(step) > 3 else -0.25
             buf += struct.pack("<5IQ", 2, 0, 0, 1, 1, cursor)
-            buf += struct.pack("<iif", tin, tout, -0.25)
+            buf += struct.pack("<iif", tin, tout, lp)
             raw = np.full((1, hidden), 0x3F80, dtype="<u2").tobytes()
             buf += struct.pack("<I", len(raw)) + raw
         if end_mark:
@@ -65,6 +69,33 @@ class TestTapsReader(unittest.TestCase):
 
     def test_finished_gemma4_direct_capture_reads_and_cut_capture_is_refused(self):
         self.check_direct_capture("gemma4", 47)
+
+    def test_unmasked_finite_and_masked_nan_logprobs_are_distinguished_by_probe_training(self):
+        import train_probes  # noqa: E402
+
+        path = self.root / "gemma4-lp.bin"
+        path.write_bytes(
+            build_capture(
+                [[(2, 11, 12, -0.1), (3, 12, 13, -1.5), (4, 13, 14, float("nan"))]],
+                layer=47,
+            )
+        )
+        cap = taps.Capture(path)
+        lps = [float(st["rows"]["lp"][0]) for st in cap.requests[0]["steps"]]
+        self.assertAlmostEqual(lps[0], -0.1, places=5)
+        self.assertAlmostEqual(lps[1], -1.5, places=5)
+        self.assertTrue(np.isnan(lps[2]))
+
+        class FakeTok:
+            id_of = {}
+
+            def bytes_of(self, _tid):
+                return b"word"
+
+        rows = train_probes.rows_of(cap, FakeTok(), ["00_en_test.txt"], False, unsure_below=0.5)
+        self.assertEqual(rows[0]["labels"]["uncertain"], 0)
+        self.assertEqual(rows[1]["labels"]["uncertain"], 1)
+        self.assertNotIn("uncertain", rows[2]["labels"])
 
     def test_complete_capture_with_zero_key_dumps_reads_cleanly(self):
         path = self.root / "complete.bin"

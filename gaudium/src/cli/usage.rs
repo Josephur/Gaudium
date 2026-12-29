@@ -503,8 +503,13 @@ pub(super) fn print_operator_reference() {
          \x20                       the earlier files as they are. One lane (--parallel 1). Slows\n\
          \x20                       decode. Give both capture options before --generate or --serve.\n\
          \x20                       Direct Qwen3 and Gemma 4 capture post-layer output rows\n\
-         \x20                       (L<l>_out) on one BF16 lane. A file error disables capture\n\
-         \x20                       for that load and is logged.\n\
+         \x20                       (L<l>_out) on one BF16 lane. Gemma 4 Direct also records\n\
+         \x20                       unmasked selected-token log-probabilities (greedy T=1 softmax\n\
+         \x20                       or sampled 1/T support softmax before any request bias,\n\
+         \x20                       penalties, or grammar; NaN when a request mask is active,\n\
+         \x20                       whereas API logprobs report the post-mask distribution) by\n\
+         \x20                       reading committed logits rows to host, which slows decode.\n\
+         \x20                       A file error disables capture for that load and is logged.\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture, each by the model's own name:\n\
          \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\

@@ -727,8 +727,13 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the earlier files as they are. One lane (--parallel 1). Slows
                         decode. Give both capture options before --generate or --serve.
                         Direct Qwen3 and Gemma 4 capture post-layer output rows
-                        (L<l>_out) on one BF16 lane. A file error disables capture
-                        for that load and is logged.
+                        (L<l>_out) on one BF16 lane. Gemma 4 Direct also records
+                        unmasked selected-token log-probabilities (greedy T=1 softmax
+                        or sampled 1/T support softmax before any request bias,
+                        penalties, or grammar; NaN when a request mask is active,
+                        whereas API logprobs report the post-mask distribution) by
+                        reading committed logits rows to host, which slows decode.
+                        A file error disables capture for that load and is logged.
   --tap-capture-tensors <a,b,..>
                         The step tensors to capture, each by the model's own name:
                         L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,
