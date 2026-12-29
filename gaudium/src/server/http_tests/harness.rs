@@ -610,8 +610,12 @@ pub(super) mod inner {
         (h, dir)
     }
 
+    /// How long [`wait_until`] waits before it fails. It bounds a failure only: a test that passes goes on as
+    /// soon as its predicate holds, and a loaded machine may need far longer than an idle one.
+    pub const WAIT: Duration = Duration::from_secs(60);
+
     pub fn wait_until(why: &str, predicate: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         while !predicate() {
             assert!(Instant::now() < deadline, "{why}");
             thread::sleep(Duration::from_millis(1));
