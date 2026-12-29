@@ -228,6 +228,46 @@ fn q4_direct_checks_effective_sample_check_for_repeat_and_verification() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn q4_cli_checkpoint(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gaudium-q4-cli-{label}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), include_str!("../../tests/data/qwen4-moe.json")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), gaudium_text::tokenizer::test_tokenizer_json(&[])).unwrap();
+    dir
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_checks_the_score_parent_before_the_model_loader() {
+    let dir = q4_cli_checkpoint("score-parent");
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let file_parent = dir.join("file-parent");
+    std::fs::write(&file_parent, "file\n").unwrap();
+
+    for (scores, expected) in [
+        (dir.join("missing-dir/rows.bin"), "No such file or directory"),
+        (file_parent.join("rows.bin"), "is not a directory"),
+        (dir.join("rows.bin"), "model loader reached"),
+    ] {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--h6", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        ].map(str::to_owned);
+        let error = super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+            Err("model loader reached".into())
+        }).unwrap_err();
+        assert!(error.contains(expected), "{}: {error}", scores.display());
+        if expected != "model loader reached" {
+            assert!(error.contains("--score-rows") && error.contains("parent"), "{error}");
+        }
+        assert!(!scores.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
     use gaudium::engine::{GenEngine, GenParams, GenReport};
@@ -272,10 +312,7 @@ fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("gaudium-q4-cli-dispatch-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("config.json"), include_str!("../../tests/data/qwen4-moe.json")).unwrap();
-    std::fs::write(dir.join("tokenizer.json"), gaudium_text::tokenizer::test_tokenizer_json(&[])).unwrap();
+    let dir = q4_cli_checkpoint("dispatch");
     let spec = gaudium::engine::model_spec(&dir).unwrap();
     let first = (0.7, 40, 0.95, 0.1, 7, false);
     let second = (0.8, 20, 0.9, 0.0, 13, true);

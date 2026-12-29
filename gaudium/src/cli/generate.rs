@@ -1464,9 +1464,15 @@ pub(super) fn run_generate_with(
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
-    // Refuse obvious collisions before requesting the device. Creation after
+    // Check the destination before requesting the device. Creation after
     // admission still uses create_new to handle a concurrent writer.
     if let Some(p) = &score_rows_path {
+        let parent = p.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let metadata = std::fs::metadata(parent)
+            .map_err(|e| format!("--score-rows {}: parent {}: {e}", p.display(), parent.display()))?;
+        if !metadata.is_dir() {
+            return Err(format!("--score-rows {}: parent {} is not a directory", p.display(), parent.display()));
+        }
         match std::fs::symlink_metadata(p) {
             Ok(_) => return Err(format!("--score-rows {}: file already exists", p.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
