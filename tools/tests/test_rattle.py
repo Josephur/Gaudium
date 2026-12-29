@@ -3258,17 +3258,21 @@ class ProveWrapperTests(unittest.TestCase):
                 self.assertIsNone(rep_mut["verified_proof_kind"], mode_name)
                 self.assertIsNone(rep_mut["evidence_scope"]["bep_artifact_bindings"], mode_name)
 
-            # Library mode with BEP digest ONLY on typing cryptographically binds theorem + logic.hashes
+            # Library mode with BEP digest ONLY on typing binds theorem interface/records + logic.hashes
             # (passes fully), whereas omitting typing's BEP digest fails closed. Also verify `.bzl`
-            # build-definition drift fails closed while `bazel-*` output dirs do not cause false drift.
+            # build-definition drift fails closed while workspace-root `bazel-out` convenience symlinks
+            # do not cause false drift.
             self._write_logic_hashes(lib_bin, PROOF_LOGIC)
             ws_bzl = t / "ws_bzl"
             ws_bzl.mkdir()
             bzl_file = ws_bzl / "defs.bzl"
             bzl_file.write_text("X = 1\n", encoding="utf-8")
+            ext_out = t / "external_bazel_out"
+            ext_out.mkdir()
+            (ext_out / "ignored.bzl").write_text("Z = 1\n", encoding="utf-8")
             bazel_out_hook = (
-                f"(Path({str(ws_bzl)!r}) / 'bazel-out').mkdir(exist_ok=True)\n"
-                f"(Path({str(ws_bzl)!r}) / 'bazel-out' / 'ignored.bzl').write_text('Z = 1\\n', encoding='utf-8')\n"
+                f"link = Path({str(ws_bzl)!r}) / 'bazel-out'\n"
+                f"if not link.exists() and not link.is_symlink(): link.symlink_to({str(ext_out)!r})\n"
             )
             p_lib_crypt, r_lib_crypt = self._run_prove_with_bep(
                 t / "lib_crypt_ok",
@@ -3284,7 +3288,7 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertTrue(rep_lc["evidence_scope"]["all_essential_artifacts_invocation_bound"])
             self.assertEqual(
                 rep_lc["evidence_scope"]["bep_artifact_bindings"]["theorem"]["binding_mechanism"],
-                "cryptographically_bound_to_bep_typing",
+                "interface_and_records_bound_to_bep_typing",
             )
             self.assertEqual(
                 rep_lc["evidence_scope"]["bep_artifact_bindings"]["logic_hashes"]["binding_mechanism"],
@@ -3318,6 +3322,318 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(p_lib_nodig.returncode, 1)
             self.assertIn("BEP did not record required digest and length", p_lib_nodig.stderr)
             self.assertEqual(json.loads(r_lib_nodig.read_text(encoding="utf-8"))["status"], "failed")
+
+    def test_evidence_attribution_regressions_claim_inflation_toctou_axioms_fixture_bzl(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "ws"
+            ws.mkdir()
+
+            # 1. Library claim inflation: BEP covers only `.typing`; inject an extra link-claim
+            #    declaration into sibling `.theorem` payload and regenerate its envelope.
+            #    Typing digest is unchanged, yet prove MUST fail closed and NEVER report 6 claims!
+            lib_bin = t / "lib_inf" / "bazel-out" / "k8-fastbuild" / "bin"
+            lib_bin.mkdir(parents=True)
+            typing_f, theorem_f = self._write_bound_pair(lib_bin, "gaudium_rt", 5)
+            lib_events = [
+                self._bep_cmdline_event(),
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [self._bep_file(typing_f)]},
+                },
+            ]
+            thm_env = validate_proof_envelope(theorem_f.read_bytes(), "gaudium_rt.theorem")
+            extra_claim = json_line(
+                {
+                    "axiom": False,
+                    "kernel": {"def": "Rattle-gaudium_rt-crate-link-claims.inflated"},
+                    "kind": "def",
+                    "name": "inflated",
+                }
+            )
+            inflated_layers = thm_env["payload"][:-17] + extra_claim
+            theorem_f.write_bytes(make_proof_file(inflated_layers, thm_env["tail"]))
+            # parse_theorem alone counts interface claims only (5, never 6) and flags payload claim.
+            parsed_inf = parse_theorem(theorem_f, "gaudium_rt")
+            self.assertEqual(parsed_inf["proved_claims"], 5)
+            self.assertEqual(parsed_inf["payload_link_claims"], 1)
+            p_inf, r_inf = self._run_prove_with_bep(
+                t / "run_inf", lib_events, extra_env={"RATTLE_PROVE_DIR": str(ws)}
+            )
+            self.assertEqual(p_inf.returncode, 1)
+            self.assertIn("unexpected link-claim declaration", p_inf.stderr)
+            rep_inf = json.loads(r_inf.read_text(encoding="utf-8"))
+            self.assertEqual(rep_inf["status"], "failed")
+            self.assertIsNone(rep_inf["theorem"])
+
+            # 2. Fixture promotion in verify.run_fixture_suite: executable-only BEP metadata MUST NOT
+            #    promote asm_probe_proved to proved_verdict_binary with all summary flags true.
+            fx_root = t / "verify_fx"
+            fx_bin = fx_root / "bazel-out" / "k8-fastbuild" / "bin"
+            fx_bin.mkdir(parents=True)
+            lib_typ, lib_thm = self._write_bound_pair(fx_bin, "asm_probe_lib", 2)
+            _ = lib_thm
+            neg_dir = fx_bin / "negative" / "control"
+            neg_dir.mkdir(parents=True)
+            neg_typ, _ = self._write_bound_pair(neg_dir, "neg_control", 2)
+            proved_fx = self._write_proved_program_fixture(
+                fx_bin, target_name="asm_probe_proved", crate="asm_probe_proved", claims=6
+            )
+            unproved_bin = fx_bin / "asm_probe_unproved"
+            unproved_bin.write_bytes(b"\x7fELF-unproved")
+            shutil.copyfile(unproved_bin, fx_bin / "asm_probe_unproved.unproved")
+
+            def make_mock_bep(target_label: str, files: list[dict[str, str]]) -> dict:
+                bep_f = t / f"mock_{target_label.replace('/', '_').replace(':', '_')}.bep.json"
+                write_bep(
+                    bep_f,
+                    [
+                        self._bep_cmdline_event(),
+                        {
+                            "id": {"targetCompleted": {"label": target_label}},
+                            "completed": {"success": True, "importantOutput": files},
+                        },
+                    ],
+                )
+                return verify_mod.parse_bep_file(bep_f, target_label)
+
+            def fake_run_bazel_build(*, target: str, include_proved_thm_digest: bool = False, **_kw):
+                if target == "//:asm_probe_lib":
+                    return 0, "", make_mock_bep(target, [self._bep_file(lib_typ)])
+                if target == "//:asm_probe_proved":
+                    outs = [self._bep_file(proved_fx["binary"])]
+                    if include_proved_thm_digest:
+                        outs.append(self._bep_file(proved_fx["theorem"]))
+                    return 0, "", make_mock_bep(target, outs)
+                if target == "//:asm_probe_unproved":
+                    return 0, "", make_mock_bep(target, [self._bep_file(unproved_bin)])
+                if target == "//negative/control:neg_control":
+                    return 0, "", make_mock_bep(target, [self._bep_file(neg_typ)])
+                return 1, "", {"compiler_flags": ["@rattle//:bootstrapped"], "failed_actions": []}
+
+            def fake_proved_check(proved_bin_arg, target_arg, scratch_arg, *, expected_stamp, checked_library, bep_info=None):
+                _ = scratch_arg, expected_stamp, checked_library, bep_info
+                b_raw = proved_bin_arg.read_bytes()
+                t_raw = proved_fx["theorem"].read_bytes()
+                return {
+                    "proof_kind": "proved_verdict_binary",
+                    "produces_executable": True,
+                    "target": target_arg,
+                    "binary_sha256": sha256_bytes(b_raw),
+                    "binary_size": len(b_raw),
+                    "verdict_sha256": sha256_bytes(b_raw),
+                    "theorem_sha256": sha256_bytes(t_raw),
+                    "theorem_size": len(t_raw),
+                    "asm_evidence": {"status": "verified_x86_64_v3_asm"},
+                }
+
+            def fake_skipped_check(unproved_bin_arg, target_arg, scratch_arg, *, bep_info=None):
+                _ = scratch_arg, bep_info
+                b_raw = unproved_bin_arg.read_bytes()
+                return {
+                    "proof_kind": "skipped_proof_binary",
+                    "produces_executable": True,
+                    "target": target_arg,
+                    "binary_sha256": sha256_bytes(b_raw),
+                    "binary_size": len(b_raw),
+                    "unproved_artifact_sha256": sha256_bytes(b_raw),
+                    "asm_evidence": {"status": "reference"},
+                }
+
+            fake_tc = (
+                {"schema_version": 2},
+                {"RATTLE_HOME": str(t), "RATTLE_COMPILER_STAMP": PROOF_STAMP},
+            )
+            for include_thm_dig in (False, True):
+                with (
+                    mock.patch.object(verify_mod.identity, "inspect_toolchain", return_value=fake_tc),
+                    mock.patch.object(verify_mod, "resolve_bazel", return_value="/bin/true"),
+                    mock.patch.object(
+                        verify_mod,
+                        "run_bazel_build",
+                        side_effect=lambda **kw: fake_run_bazel_build(
+                            include_proved_thm_digest=include_thm_dig, **kw
+                        ),
+                    ),
+                    mock.patch.object(verify_mod, "check_proved_verdict_binary", side_effect=fake_proved_check),
+                    mock.patch.object(verify_mod, "check_skipped_proof_binary", side_effect=fake_skipped_check),
+                    mock.patch.object(
+                        verify_mod,
+                        "build_and_check_mixed_host",
+                        return_value={"proof_kind": "unproved_mixed_host_link"},
+                    ),
+                    mock.patch.object(
+                        verify_mod,
+                        "diagnose_negative_failure",
+                        return_value={"rejected_as_expected": True, "diagnosis_failures": []},
+                    ),
+                ):
+                    suite_rep = verify_mod.run_fixture_suite(
+                        bazel_root=t / f"vroot_{include_thm_dig}",
+                        repo_cache=None,
+                        jobs=1,
+                        mem_mb=16000,
+                        work_dir=t,
+                        prove_gaudium_rt=False,
+                    )
+                pv = suite_rep["distinct_results"]["proved_verdict_binary"]
+                if not include_thm_dig:
+                    self.assertEqual(pv["proof_kind"], "partial_proved_verdict_binary")
+                    self.assertIsNone(pv["verified_proof_kind"])
+                    self.assertEqual(pv["verification_level"], "partial_unbound_artifacts")
+                    self.assertFalse(pv["all_essential_artifacts_invocation_bound"])
+                    self.assertEqual(pv["unbound_essential_artifacts"], ["theorem"])
+                    self.assertFalse(suite_rep["summary"]["proved_verdict_fully_verified"])
+                    self.assertFalse(suite_rep["summary"]["proved_verdict_all_artifacts_invocation_bound"])
+                    self.assertFalse(suite_rep["summary"]["proved_verdict_theorem_invocation_bound"])
+                else:
+                    self.assertEqual(pv["proof_kind"], "proved_verdict_binary")
+                    self.assertEqual(pv["verified_proof_kind"], "proved_verdict_binary")
+                    self.assertEqual(pv["verification_level"], "verified")
+                    self.assertTrue(pv["all_essential_artifacts_invocation_bound"])
+                    self.assertTrue(suite_rep["summary"]["proved_verdict_fully_verified"])
+
+            # 3. Mutation between parsing and hashing (TOCTOU): restore BEP-bound 4-claim theorem
+            #    immediately after parsing a 9-claim sibling -> single-read binding MUST fail closed!
+            import verdict as verdict_mod
+
+            toctou_bin = t / "toctou" / "bazel-out" / "k8-fastbuild" / "bin"
+            toctou_fx = self._write_proved_program_fixture(
+                toctou_bin, target_name="app", crate="app", claims=4
+            )
+            four_claim_bytes = toctou_fx["theorem"].read_bytes()
+            nine_claim_bytes = make_library_artifact("app", 9, kind="theorem")
+            toctou_bep = t / "toctou.bep.json"
+            write_bep(
+                toctou_bep,
+                [
+                    self._bep_cmdline_event(),
+                    {"id": {"targetConfigured": {"label": "//:app"}}, "configured": {"targetKind": "_binary rule"}},
+                    {
+                        "id": {"namedSet": {"id": "0"}},
+                        "namedSetOfFiles": {
+                            "files": [
+                                self._bep_file(toctou_fx["binary"]),
+                                self._bep_file(toctou_fx["theorem"]),
+                                self._bep_file(toctou_fx["logic_hashes"]),
+                            ]
+                        },
+                    },
+                    {
+                        "id": {"targetCompleted": {"label": "//:app"}},
+                        "completed": {"success": True, "importantOutput": [self._bep_file(toctou_fx["binary"])]},
+                    },
+                ],
+            )
+            toctou_log = t / "toctou.log"
+            toctou_log.write_text("INFO: Build completed successfully\n", encoding="utf-8")
+            toctou_fx["theorem"].write_bytes(nine_claim_bytes)
+            orig_check_standalone = verdict_mod.check_standalone_theorem
+
+            def swap_after_parse(*args, **kwargs):
+                res = orig_check_standalone(*args, **kwargs)
+                toctou_fx["theorem"].write_bytes(four_claim_bytes)
+                return res
+
+            with mock.patch.object(verdict_mod, "check_standalone_theorem", side_effect=swap_after_parse):
+                rep_toctou, _ = verdict_mod.evaluate_prove_run(
+                    mode="program",
+                    log_path=toctou_log,
+                    bep_path=toctou_bep,
+                    rc=0,
+                    target="//:app",
+                    prove_dir=ws,
+                    repo_root=REPO_ROOT,
+                    commit="a" * 40,
+                    compiler_sha="b" * 64,
+                    expected_compiler_label="@rattle//:bootstrapped",
+                    compiler_stamp=PROOF_STAMP,
+                    workspace_sources_before=verdict_mod.sha256_workspace_inputs(ws),
+                )
+            self.assertEqual(rep_toctou["status"], "failed")
+            self.assertTrue(
+                any("does not match BEP" in r for r in rep_toctou["failure_reasons"]),
+                rep_toctou["failure_reasons"],
+            )
+
+            # 4. Missing axiom evidence: record non-empty `.verdict.axioms` in BEP, then (a) delete
+            #    it or (b) truncate it to empty -> MUST fail closed in both cases!
+            ax_bin = t / "ax_ev" / "bazel-out" / "k8-fastbuild" / "bin"
+            ax_fx = self._write_proved_program_fixture(
+                ax_bin, target_name="app", crate="app", claims=4
+            )
+            ax_file = ax_fx["binary"].with_name("app.verdict.axioms")
+            ax_file.write_text("Prim.Axiom.lem\n", encoding="utf-8")
+            ax_events = [
+                self._bep_cmdline_event(),
+                {"id": {"targetConfigured": {"label": "//:app"}}, "configured": {"targetKind": "_binary rule"}},
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            self._bep_file(ax_fx["binary"]),
+                            self._bep_file(ax_fx["theorem"]),
+                            self._bep_file(ax_fx["logic_hashes"]),
+                            self._bep_file(ax_file),
+                        ]
+                    },
+                },
+                {
+                    "id": {"targetCompleted": {"label": "//:app"}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [self._bep_file(ax_fx["binary"]), self._bep_file(ax_file)],
+                    },
+                },
+            ]
+            # (a) Delete `.verdict.axioms` after BEP recorded it -> fails closed!
+            ax_file.unlink()
+            p_ax_del, r_ax_del = self._run_prove_with_bep(
+                t / "run_ax_del",
+                ax_events,
+                extra_env={"RATTLE_PROVE_DIR": str(ws), "RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertEqual(p_ax_del.returncode, 1)
+            self.assertIn("BEP recorded app.verdict.axioms which is missing on disk", p_ax_del.stderr)
+            self.assertEqual(json.loads(r_ax_del.read_text(encoding="utf-8"))["status"], "failed")
+
+            # (b) Replace `.verdict.axioms` with empty bytes -> fails closed via BEP binding!
+            ax_file.write_text("", encoding="utf-8")
+            p_ax_emp, r_ax_emp = self._run_prove_with_bep(
+                t / "run_ax_emp",
+                ax_events,
+                extra_env={"RATTLE_PROVE_DIR": str(ws), "RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertEqual(p_ax_emp.returncode, 1)
+            self.assertIn("does not match BEP", p_ax_emp.stderr)
+            self.assertEqual(json.loads(r_ax_emp.read_text(encoding="utf-8"))["status"], "failed")
+
+            # 5. Real `bazel-tools/defs.bzl` directory edit between fingerprints MUST fail closed!
+            ws_btools = t / "ws_btools"
+            (ws_btools / "bazel-tools").mkdir(parents=True)
+            btools_bzl = ws_btools / "bazel-tools" / "defs.bzl"
+            btools_bzl.write_text("TOOL = 1\n", encoding="utf-8")
+            # Restore clean theorem for lib_events check.
+            lib_typ2, _ = self._write_bound_pair(lib_bin, "gaudium_rt", 5)
+            lib_events2 = [
+                self._bep_cmdline_event(),
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [self._bep_file(lib_typ2)]},
+                },
+            ]
+            btools_mut = f"Path({str(btools_bzl)!r}).write_text('TOOL = 2\\n', encoding='utf-8')\n"
+            p_bt, r_bt = self._run_prove_with_bep(
+                t / "run_btools",
+                lib_events2,
+                after_output=btools_mut,
+                extra_env={"RATTLE_PROVE_DIR": str(ws_btools)},
+            )
+            self.assertEqual(p_bt.returncode, 1)
+            self.assertIn("workspace sources changed during proof run", p_bt.stderr)
+            self.assertFalse(json.loads(r_bt.read_text(encoding="utf-8"))["workspace_sources_stable"])
 
     def test_verify_and_prove_clear_stale_reports_on_bad_argv_and_closed_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

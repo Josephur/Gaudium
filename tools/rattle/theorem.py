@@ -275,15 +275,16 @@ def parse_theorem(
 
     # Large libraries split link claims into numbered submodules.
     own = re.compile(re.escape(prefix) + r"-claims(?:-'\.piece'[0-9]+(?:_[0-9]+)*)?\..+")
-    # Declarations are JSON objects in the payload and in the interface. Bound decoding to each
-    # object, including nested telescopes.
+    # Declarations are JSON objects in the interface (tail); payload is also scanned for
+    # axioms, holes, and any unexpected injected link-claim declarations.
     decoder = json.JSONDecoder()
     claims: set[str] = set()
     others: set[str] = set()
+    payload_link_claims: set[str] = set()
     axioms: set[str] = set()
     items = 0
     sealed = False
-    for part in (payload, tail):
+    for part_name, part in (("payload", payload), ("interface", tail)):
         for match in _ITEM_RE.finditer(part):
             start = match.start()
             width = 1024
@@ -298,20 +299,25 @@ def parse_theorem(
                             f"{path.name}: unreadable theorem declaration at {start}"
                         ) from None
                     width *= 2
-            items += 1
+            if part_name == "interface":
+                items += 1
             if item["axiom"] is not False:
                 axioms.add(str(item["kernel"]))
                 continue
             if item["kind"] != "def":
                 continue
             kernel = item["kernel"]
-            if kernel == {"sealed": prefix + ".theorem"} and item["name"] == "theorem":
-                sealed = True
             symbol = kernel.get("def", "")
-            if own.fullmatch(symbol):
-                claims.add(symbol)
-            elif "-crate-link-claims" in symbol:
-                others.add(symbol)
+            if part_name == "interface":
+                if kernel == {"sealed": prefix + ".theorem"} and item["name"] == "theorem":
+                    sealed = True
+                if own.fullmatch(symbol):
+                    claims.add(symbol)
+                elif "-crate-link-claims" in symbol:
+                    others.add(symbol)
+            else:
+                if own.fullmatch(symbol) or "-crate-link-claims" in symbol:
+                    payload_link_claims.add(symbol)
 
     listed: set[str] = set()
     holes = {"payload": 0, "interface": 0}
@@ -326,6 +332,8 @@ def parse_theorem(
     return {
         "expected_crate": expected_crate,
         "artifact_kind": kind,
+        "file_sha256": hashlib.sha256(data).hexdigest(),
+        "file_size": len(data),
         "header_stamp": env["stamp"],
         "envelope_complete": True,
         "head_checksum_valid": True,
@@ -343,6 +351,7 @@ def parse_theorem(
         "proved_claims": len(claims),
         "other_crate_claims": len(others),
         "other_crate_claim_samples": sorted(others)[:5],
+        "payload_link_claims": len(payload_link_claims),
         "item_axioms": sorted(axioms),
         "listed_axioms": sorted(listed),
         "logic_axioms": env["logic_axioms"],
@@ -378,6 +387,11 @@ def parse_checked_library_proof(
             f"{theorem_path.name} has no record of the checked module "
             f"Rattle-{expected_crate}-crate-link"
         )
+    if thm["payload_link_claims"]:
+        raise ValueError(
+            f"{theorem_path.name} contains {thm['payload_link_claims']} unexpected link-claim "
+            "declaration(s) in its payload outside the verified interface"
+        )
     if any(r not in typ["records"] for r in thm["records"]):
         raise ValueError(
             f"{typing_path.name} does not repeat the link records of {theorem_path.name}; "
@@ -386,23 +400,28 @@ def parse_checked_library_proof(
     if not typ["sealed_link_theorem"] or typ["hole_lists"]:
         raise ValueError(f"{typing_path.name} has missing or incomplete checked link theorem")
 
-    # Declarations of the shared interface are in both files, so count them once.
+    # Source all reported claim counts and interface metadata from the BEP-bound `.typing`
+    # artifact's verified interface; combine axioms/holes across both artifacts so neither can
+    # hide an axiom or open hole.
     axioms = sorted(set(thm["item_axioms"]) | set(typ["item_axioms"]))
     listed = sorted(set(thm["listed_axioms"]) | set(typ["listed_axioms"]))
-    summary = {
-        key: value
-        for key, value in thm.items()
-        if key not in ("artifact_kind", "records", "payload_hole_lists")
-    }
+    excluded = ("artifact_kind", "records", "payload_hole_lists", "payload_link_claims", "file_sha256", "file_size")
+    summary = {key: value for key, value in typ.items() if key not in excluded}
     return {
         **summary,
+        "head_bytes": thm["head_bytes"],
+        "tail_bytes": typ["tail_bytes"],
         "item_axioms": axioms,
         "listed_axioms": listed,
-        "axioms_count": len(axioms) + len(listed) + len(thm["logic_axioms"]),
+        "axioms_count": len(axioms) + len(listed) + len(typ["logic_axioms"]),
         "hole_lists": thm["hole_lists"] + typ["payload_hole_lists"],
         "typing_module_checked": True,
         "typing_bound_to_theorem": True,
         "theorem_and_typing_distinct": True,
         "typing_head_bytes": typ["head_bytes"],
         "typing_tail_bytes": typ["tail_bytes"],
+        "typing_sha256": typ["file_sha256"],
+        "typing_size": typ["file_size"],
+        "theorem_sha256": thm["file_sha256"],
+        "theorem_size": thm["file_size"],
     }

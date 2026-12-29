@@ -54,6 +54,7 @@ from verdict import (  # noqa: E402
     normalize_label,
     parse_bep_file,
     select_exact_target_file,
+    sha256_bytes,
     sha256_file,
     sha256_workspace_inputs as _sha256_workspace_inputs,
     target_pkg_and_name,
@@ -922,14 +923,17 @@ def _verify_library_target(
     if not thm["sealed_link_theorem"] or thm["axioms_count"] or thm["hole_lists"]:
         raise RuntimeError(f"{target} theorem check failed: {thm}")
 
-    typing_sha = sha256_file(typing_file)
-    theorem_sha = sha256_file(theorem_file)
+    typing_sha = thm["typing_sha256"]
+    typing_size = thm["typing_size"]
+    theorem_sha = thm["theorem_sha256"]
+    theorem_size = thm["theorem_size"]
     bep_bindings = {
         "typing": check_bep_file_binding(
             typing_file,
             bep,
             f"{target} typing",
             actual_sha256=typing_sha,
+            actual_size=typing_size,
             require_bep_digest=True,
         ),
         "theorem": check_bep_file_binding(
@@ -937,7 +941,8 @@ def _verify_library_target(
             bep,
             f"{target} theorem",
             actual_sha256=theorem_sha,
-            secondary_binding="cryptographically_bound_to_bep_typing",
+            actual_size=theorem_size,
+            secondary_binding="interface_and_records_bound_to_bep_typing",
         ),
     }
 
@@ -965,12 +970,23 @@ def _verify_library_target(
 
 
 def check_fixture_binary(
-    binary: Path, target: str, link_mode: str, proof_status: str, body: str, scratch_dir: Path
+    binary: Path,
+    target: str,
+    link_mode: str,
+    proof_status: str,
+    body: str,
+    scratch_dir: Path,
+    *,
+    bep_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check one standalone fixture executable: its proof evidence, output and executed body."""
-    binary_sha = sha256_file(binary)
+    binary_raw = binary.read_bytes()
+    binary_sha = sha256_bytes(binary_raw)
+    binary_size = len(binary_raw)
     try:
-        proof_evidence = check_proof_siblings(binary, binary_sha, link_mode, proof_status)
+        proof_evidence = check_proof_siblings(
+            binary, binary_sha, link_mode, proof_status, bep_info=bep_info
+        )
     except RuntimeError as exc:
         raise RuntimeError(f"{target}: {exc}") from None
     output = run_executable(binary)
@@ -988,6 +1004,7 @@ def check_fixture_binary(
         "compiler_label": EXPECTED_COMPILER_LABEL,
         "link_mode": link_mode,
         "binary_sha256": binary_sha,
+        "binary_size": binary_size,
         "proof_evidence": proof_evidence,
         "observed_elf": {
             "observed_layout": observe_elf_layout(sections),
@@ -1005,10 +1022,17 @@ def check_proved_verdict_binary(
     *,
     expected_stamp: str,
     checked_library: dict[str, Any],
+    bep_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A proved executable: its matching `.verdict`, an axiom-free theorem, and the x86-64-v3 body."""
     record = check_fixture_binary(
-        proved_bin, target, "rattle verdict", "proved_verdict_binary", "verified_x86_64_v3_asm", scratch_dir
+        proved_bin,
+        target,
+        "rattle verdict",
+        "proved_verdict_binary",
+        "verified_x86_64_v3_asm",
+        scratch_dir,
+        bep_info=bep_info,
     )
     theorem_file = proved_bin.with_name(f"{proved_bin.name}.theorem")
     theorem = check_standalone_theorem(
@@ -1026,11 +1050,18 @@ def check_proved_verdict_binary(
         "logic_sha256": theorem["logic_sha256"],
         "logic_bound_to_checked_library": checked_library["target"],
         "verdict_sha256": record["binary_sha256"],
-        "theorem_sha256": sha256_file(theorem_file),
+        "theorem_sha256": theorem["file_sha256"],
+        "theorem_size": theorem["file_size"],
     }
 
 
-def check_skipped_proof_binary(unproved_bin: Path, target: str, scratch_dir: Path) -> dict[str, Any]:
+def check_skipped_proof_binary(
+    unproved_bin: Path,
+    target: str,
+    scratch_dir: Path,
+    *,
+    bep_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """A proof-skipped executable: its matching `.unproved`, no verdict, and the reference body."""
     record = check_fixture_binary(
         unproved_bin,
@@ -1039,6 +1070,7 @@ def check_skipped_proof_binary(unproved_bin: Path, target: str, scratch_dir: Pat
         "skipped_proof_binary",
         "reference",
         scratch_dir,
+        bep_info=bep_info,
     )
     return {**record, "unproved_artifact_sha256": record["binary_sha256"]}
 
@@ -1100,13 +1132,17 @@ def run_fixture_suite(
         work_dir,
         expected_stamp=expected_stamp,
         checked_library=library_theorem_record,
+        bep_info=proved_bep,
     )
-    proved_verdict_record["bep_artifact_bindings"] = {
+    proved_bin_size = proved_verdict_record.pop("binary_size")
+    proved_thm_size = proved_verdict_record.pop("theorem_size")
+    proved_bindings = {
         "binary": check_bep_file_binding(
             proved_bin,
             proved_bep,
             f"{proved_target} executable",
             actual_sha256=proved_verdict_record["binary_sha256"],
+            actual_size=proved_bin_size,
             require_bep_digest=True,
         ),
         "verdict": check_bep_file_binding(
@@ -1114,6 +1150,7 @@ def run_fixture_suite(
             proved_bep,
             f"{proved_target} verdict",
             actual_sha256=proved_verdict_record["verdict_sha256"],
+            actual_size=proved_bin_size,
             secondary_binding="byte_identical_to_bep_binary",
         ),
         "theorem": check_bep_file_binding(
@@ -1121,8 +1158,24 @@ def run_fixture_suite(
             proved_bep,
             f"{proved_target} theorem",
             actual_sha256=proved_verdict_record["theorem_sha256"],
+            actual_size=proved_thm_size,
         ),
     }
+    proved_unbound = sorted(k for k, b in proved_bindings.items() if not b["invocation_bound"])
+    proved_all_bound = not proved_unbound
+    proved_verdict_record["bep_artifact_bindings"] = proved_bindings
+    proved_verdict_record["requested_proof_kind"] = "proved_verdict_binary"
+    proved_verdict_record["verified_proof_kind"] = (
+        "proved_verdict_binary" if proved_all_bound else None
+    )
+    proved_verdict_record["proof_kind"] = (
+        "proved_verdict_binary" if proved_all_bound else "partial_proved_verdict_binary"
+    )
+    proved_verdict_record["verification_level"] = (
+        "verified" if proved_all_bound else "partial_unbound_artifacts"
+    )
+    proved_verdict_record["all_essential_artifacts_invocation_bound"] = proved_all_bound
+    proved_verdict_record["unbound_essential_artifacts"] = proved_unbound
 
     # 3. Skipped-proof standalone binary (`//:asm_probe_unproved`)
     unproved_target = "//:asm_probe_unproved"
@@ -1147,13 +1200,16 @@ def run_fixture_suite(
         unproved_bin,
         unproved_target,
         work_dir,
+        bep_info=unproved_bep,
     )
+    unproved_bin_size = skipped_proof_record.pop("binary_size")
     skipped_proof_record["bep_artifact_bindings"] = {
         "binary": check_bep_file_binding(
             unproved_bin,
             unproved_bep,
             f"{unproved_target} executable",
             actual_sha256=skipped_proof_record["binary_sha256"],
+            actual_size=unproved_bin_size,
             require_bep_digest=True,
         ),
         "unproved": check_bep_file_binding(
@@ -1161,6 +1217,7 @@ def run_fixture_suite(
             unproved_bep,
             f"{unproved_target} unproved",
             actual_sha256=skipped_proof_record["unproved_artifact_sha256"],
+            actual_size=unproved_bin_size,
             secondary_binding="byte_identical_to_bep_binary",
         ),
     }
@@ -1228,6 +1285,9 @@ def run_fixture_suite(
         "summary": {
             "outputs_identical_across_all_three_executables": True,
             "proved_verdict_selects_x86_64_v3_asm": True,
+            "proved_verdict_all_artifacts_invocation_bound": proved_all_bound,
+            "proved_verdict_theorem_invocation_bound": proved_bindings["theorem"]["invocation_bound"],
+            "proved_verdict_fully_verified": proved_all_bound,
             "skipped_proof_executes_reference_body": True,
             "mixed_host_link_executes_reference_body": True,
             "negative_control_passed": True,

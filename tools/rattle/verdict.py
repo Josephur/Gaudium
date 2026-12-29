@@ -107,6 +107,10 @@ def _extract_command_line_flags(
         i += 1
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -128,12 +132,20 @@ def sha256_workspace_inputs(root: Path, *, include_c: bool = False) -> str:
         ".bazelrc",
         ".bazelversion",
     }
+    bazel_convenience = {
+        "bazel-bin",
+        "bazel-out",
+        "bazel-testlogs",
+        f"bazel-{root.resolve().name}",
+    }
     files: list[Path] = []
     for p in root.rglob("*"):
         if not p.is_file():
             continue
         rel = p.relative_to(root)
-        if any(part == ".git" or part.startswith("bazel-") for part in rel.parts):
+        if ".git" in rel.parts:
+            continue
+        if rel.parts[0] in bazel_convenience and (root / rel.parts[0]).is_symlink():
             continue
         if p.suffix in exts or p.name in names:
             files.append(rel)
@@ -258,14 +270,19 @@ def check_bep_file_binding(
     label: str,
     *,
     actual_sha256: str | None = None,
+    actual_size: int | None = None,
     require_bep_digest: bool = False,
     secondary_binding: str | None = None,
 ) -> dict[str, Any]:
     """Bind an on-disk artifact to any digest/length recorded for it in BEP."""
-    if not path.is_file():
-        raise RuntimeError(f"{label}: expected artifact {path.name} is missing")
-    actual_size = path.stat().st_size
-    actual_sha = actual_sha256 if actual_sha256 is not None else sha256_file(path)
+    if actual_sha256 is None or actual_size is None:
+        if not path.is_file():
+            raise RuntimeError(f"{label}: expected artifact {path.name} is missing")
+        raw = path.read_bytes()
+        actual_size = len(raw)
+        actual_sha = sha256_bytes(raw)
+    else:
+        actual_sha = actual_sha256
     meta = bep_info.get("file_metadata", {}).get(path.resolve())
     exp_len: int | None = None
     exp_digest: str | None = None
@@ -586,19 +603,25 @@ def resolve_bazel_bin_root(artifact_path: Path, target: str) -> Path:
 def read_checked_logic_hashes(bin_root: Path) -> dict[str, Any]:
     """Read Bazel's generated `@rattle//bazel:logic.hashes` and refuse axioms or missing files."""
     path = bin_root / "external" / "rattle+" / "bazel" / "logic.hashes"
-    if not path.is_file() or path.stat().st_size == 0:
+    if not path.is_file():
         raise RuntimeError(
             f"missing or empty checked logic list {path.relative_to(bin_root).as_posix()} "
             "under Bazel bin root; cannot verify theorem logic list"
         )
     data = path.read_bytes()
+    if not data:
+        raise RuntimeError(
+            f"missing or empty checked logic list {path.relative_to(bin_root).as_posix()} "
+            "under Bazel bin root; cannot verify theorem logic list"
+        )
     axioms = logic_axioms(data, path.name)
     if axioms:
         raise RuntimeError(f"logic list {path.name} unexpectedly accepts axioms: {axioms}")
     return {
         "path": path,
         "source": "@rattle//bazel:logic.hashes",
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha256": sha256_bytes(data),
+        "size": len(data),
     }
 
 
@@ -639,7 +662,30 @@ def verify_bep_compiler_and_groups(
         raise RuntimeError("; ".join(reasons))
 
 
-def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_status: str) -> list[str]:
+def _bep_records_file(bep_info: dict[str, Any] | None, path: Path) -> bool:
+    if not bep_info:
+        return False
+    resolved = path.resolve()
+    file_meta = bep_info.get("file_metadata", {})
+    if resolved in file_meta:
+        return True
+    for p in bep_info.get("target_files", []):
+        if p.resolve() == resolved or p.name == path.name:
+            return True
+    for p in file_meta:
+        if p.name == path.name:
+            return True
+    return False
+
+
+def check_proof_siblings(
+    binary: Path,
+    binary_sha: str,
+    link_mode: str,
+    proof_status: str,
+    *,
+    bep_info: dict[str, Any] | None = None,
+) -> list[str]:
     """Hold a proof claim about an executable to the files that the build leaves beside it.
 
     A Bazel `rattle_binary` publishes a copy of `<name>.verdict` when it was proved and of
@@ -665,24 +711,44 @@ def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_st
     evidence: list[str] = []
     suffix = rule["identical_sibling"]
     if suffix is not None:
-        if not sibling(suffix).is_file():
+        sib_path = sibling(suffix)
+        if not sib_path.is_file():
             raise RuntimeError(
                 f"{binary.name} is claimed as {proof_status}, but its evidence "
-                f"{sibling(suffix).name} is missing"
+                f"{sib_path.name} is missing"
             )
-        if sha256_file(sibling(suffix)) != binary_sha:
+        sib_raw = sib_path.read_bytes()
+        if sha256_bytes(sib_raw) != binary_sha:
             raise RuntimeError(
-                f"sibling {sibling(suffix).name} digest does not match {binary.name}"
+                f"sibling {sib_path.name} digest does not match {binary.name}"
             )
-        evidence.append(f"{sibling(suffix).name} is byte-identical to {binary.name}")
+        evidence.append(f"{sib_path.name} is byte-identical to {binary.name}")
     if proof_status == "proved_verdict_binary":
         axioms = sibling(".verdict.axioms")
-        if (axioms.exists() or axioms.is_symlink()) and (
-            not axioms.is_file() or axioms.read_text(errors="replace").strip()
-        ):
+        axioms_in_bep = _bep_records_file(bep_info, axioms)
+        if axioms_in_bep and not axioms.is_file():
             raise RuntimeError(
-                f"{binary.name} is claimed as {proof_status}, but {axioms.name} lists axioms"
+                f"{binary.name} is claimed as {proof_status}, but BEP recorded {axioms.name} "
+                "which is missing on disk (cannot verify axiom-free verdict)"
             )
+        if axioms.exists() or axioms.is_symlink():
+            if not axioms.is_file():
+                raise RuntimeError(
+                    f"{binary.name} is claimed as {proof_status}, but {axioms.name} lists axioms"
+                )
+            axioms_raw = axioms.read_bytes()
+            if bep_info is not None:
+                check_bep_file_binding(
+                    axioms,
+                    bep_info,
+                    f"{binary.name} axioms",
+                    actual_sha256=sha256_bytes(axioms_raw),
+                    actual_size=len(axioms_raw),
+                )
+            if axioms_raw.decode("utf-8", errors="replace").strip():
+                raise RuntimeError(
+                    f"{binary.name} is claimed as {proof_status}, but {axioms.name} lists axioms"
+                )
         evidence.append(f"{axioms.name} lists no axioms")
     evidence.extend(
         f"no {sibling(suffix).name}" for suffix in rule["forbidden_siblings"]
@@ -694,7 +760,18 @@ def compact_theorem_summary(theorem: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in theorem.items()
-        if key not in ("artifact_kind", "records", "payload_hole_lists")
+        if key not in (
+            "artifact_kind",
+            "records",
+            "payload_hole_lists",
+            "payload_link_claims",
+            "file_sha256",
+            "file_size",
+            "typing_sha256",
+            "typing_size",
+            "theorem_sha256",
+            "theorem_size",
+        )
     }
 
 
@@ -734,6 +811,11 @@ def check_standalone_theorem(
         raise RuntimeError(f"{target}: {exc}") from None
     if not theorem["sealed_link_theorem"] or theorem["hole_lists"]:
         raise RuntimeError(f"{target} lacks a complete crate link theorem")
+    if theorem["payload_link_claims"]:
+        raise RuntimeError(
+            f"{target}: {theorem_file.name} contains {theorem['payload_link_claims']} unexpected "
+            "link-claim declaration(s) in its payload outside the verified interface"
+        )
     if theorem["axioms_count"] > 0:
         raise RuntimeError(
             f"{target} unexpectedly contains axioms: "
@@ -756,14 +838,19 @@ def check_proved_program_artifacts(
     expected_logic_sha256: str,
     logic_source: str,
     crate_name: str | None = None,
+    bep_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate a proved standalone executable's `.verdict`, siblings, and `.theorem`."""
-    if not binary.is_file() or binary.stat().st_size == 0:
+    if not binary.is_file():
         raise RuntimeError(f"{target}: published executable {binary.name} is missing or empty")
-    binary_sha = sha256_file(binary)
+    binary_raw = binary.read_bytes()
+    if not binary_raw:
+        raise RuntimeError(f"{target}: published executable {binary.name} is missing or empty")
+    binary_sha = sha256_bytes(binary_raw)
+    binary_size = len(binary_raw)
     try:
         proof_evidence = check_proof_siblings(
-            binary, binary_sha, "rattle verdict", "proved_verdict_binary"
+            binary, binary_sha, "rattle verdict", "proved_verdict_binary", bep_info=bep_info
         )
     except RuntimeError as exc:
         raise RuntimeError(f"{target}: {exc}") from None
@@ -781,8 +868,11 @@ def check_proved_program_artifacts(
         "binary_name": binary.name,
         "crate_name": resolved_crate,
         "binary_sha256": binary_sha,
+        "binary_size": binary_size,
         "verdict_sha256": binary_sha,
-        "theorem_sha256": sha256_file(theorem_file),
+        "verdict_size": binary_size,
+        "theorem_sha256": theorem["file_sha256"],
+        "theorem_size": theorem["file_size"],
         "proof_evidence": proof_evidence,
         "theorem": compact_theorem_summary(theorem),
     }
@@ -810,11 +900,14 @@ def _read_runfiles_manifest(manifest_path: Path) -> dict[str, Path]:
     return mapping
 
 
-def parse_rattle_test_script(script_path: Path, target: str, bin_root: Path) -> dict[str, Path]:
+def parse_rattle_test_script(script_path: Path, target: str, bin_root: Path) -> dict[str, Any]:
     """Validate a `rattle_test` runner script and resolve its harnesses and test-list."""
-    if not script_path.is_file() or script_path.stat().st_size == 0:
+    if not script_path.is_file():
         raise RuntimeError(f"{target}: test runner script {script_path.name} is missing or empty")
-    lines = script_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    script_raw = script_path.read_bytes()
+    if not script_raw:
+        raise RuntimeError(f"{target}: test runner script {script_path.name} is missing or empty")
+    lines = script_raw.decode("utf-8", errors="replace").splitlines()
     if len(lines) != 2 or lines[0].strip() != "#!/bin/sh":
         raise RuntimeError(
             f"{target}: {script_path.name} is not a generated OpenRattle rattle_test script"
@@ -877,17 +970,22 @@ def parse_rattle_test_script(script_path: Path, target: str, bin_root: Path) -> 
         "harness": harness_path,
         "io_harness": io_harness_path,
         "test_list": test_list_path,
+        "script_sha256": sha256_bytes(script_raw),
+        "script_size": len(script_raw),
     }
 
 
 def parse_rattle_test_list(test_list_path: Path, target: str) -> dict[str, Any]:
     """Parse `<crate>.tests.test-list` lines emitted by `rattle test-list`."""
-    if not test_list_path.is_file() or test_list_path.stat().st_size == 0:
+    if not test_list_path.is_file():
+        raise RuntimeError(f"{target}: missing or empty test list {test_list_path.name}")
+    raw_bytes = test_list_path.read_bytes()
+    if not raw_bytes:
         raise RuntimeError(f"{target}: missing or empty test list {test_list_path.name}")
     run_names: list[str] = []
     ignored_names: list[str] = []
     for lineno, raw in enumerate(
-        test_list_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+        raw_bytes.decode("utf-8", errors="replace").splitlines(), start=1
     ):
         parts = raw.split()
         if not parts:
@@ -908,7 +1006,8 @@ def parse_rattle_test_list(test_list_path: Path, target: str) -> dict[str, Any]:
         "expected_run_names": run_names,
         "expected_ignored_names": ignored_names,
         "total_entries": len(run_names) + len(ignored_names),
-        "test_list_sha256": sha256_file(test_list_path),
+        "test_list_sha256": sha256_bytes(raw_bytes),
+        "test_list_size": len(raw_bytes),
     }
 
 
@@ -1040,15 +1139,18 @@ def parse_rattle_test_log(
     expected_test_log_digest: str | None = None,
 ) -> dict[str, Any]:
     """Parse Bazel's `test.log`, bind it to the invocation-private log, and cross-check counts."""
-    if not test_log_path.is_file() or test_log_path.stat().st_size == 0:
+    if not test_log_path.is_file():
         raise RuntimeError(f"{target}: missing or empty Bazel test.log")
-    test_log_sha = sha256_file(test_log_path)
+    raw_bytes = test_log_path.read_bytes()
+    if not raw_bytes:
+        raise RuntimeError(f"{target}: missing or empty Bazel test.log")
+    test_log_sha = sha256_bytes(raw_bytes)
     if expected_test_log_digest is not None and test_log_sha != expected_test_log_digest:
         raise RuntimeError(
             f"{target}: test.log digest {test_log_sha} does not match BEP testActionOutput "
             f"digest {expected_test_log_digest}"
         )
-    log_lines = test_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    log_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     parsed = _parse_rattle_test_lines(log_lines, target, "test.log", test_list_info=test_list_info)
 
     invocation_bound = False
@@ -1068,6 +1170,7 @@ def parse_rattle_test_log(
     return {
         **parsed,
         "test_log_sha256": test_log_sha,
+        "test_log_size": len(raw_bytes),
         "test_log_bound_to_invocation": invocation_bound,
     }
 
@@ -1079,21 +1182,28 @@ def check_io_harness(
     expected_stamp: str,
     expected_logic_sha256: str,
     logic_source: str,
+    bep_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate `<id>_io_harness`: either all-empty (no io tests) or full proved verdict binary."""
     if not io_harness.is_file():
         raise RuntimeError(f"{target}: io_harness {io_harness.name} is missing")
-    verdict_file = io_harness.with_name(f"{io_harness.name}.verdict")
     theorem_file = io_harness.with_name(f"{io_harness.name}.theorem")
-    if io_harness.stat().st_size == 0:
-        io_sha = sha256_file(io_harness)
+    io_raw = io_harness.read_bytes()
+    if not io_raw:
+        io_sha = sha256_bytes(io_raw)
         try:
             proof_evidence = check_proof_siblings(
-                io_harness, io_sha, "rattle verdict", "proved_verdict_binary"
+                io_harness, io_sha, "rattle verdict", "proved_verdict_binary", bep_info=bep_info
             )
         except RuntimeError as exc:
             raise RuntimeError(f"{target}: {exc}") from None
-        if not theorem_file.is_file() or theorem_file.stat().st_size != 0:
+        if not theorem_file.is_file():
+            raise RuntimeError(
+                f"{target}: empty io_harness {io_harness.name} must have an empty sibling "
+                f"{theorem_file.name}"
+            )
+        thm_raw = theorem_file.read_bytes()
+        if thm_raw:
             raise RuntimeError(
                 f"{target}: empty io_harness {io_harness.name} must have an empty sibling "
                 f"{theorem_file.name}"
@@ -1103,8 +1213,11 @@ def check_io_harness(
             "crate_name": io_harness.name,
             "status": "empty_no_io_tests",
             "binary_sha256": io_sha,
+            "binary_size": 0,
             "verdict_sha256": io_sha,
-            "theorem_sha256": sha256_file(theorem_file),
+            "verdict_size": 0,
+            "theorem_sha256": sha256_bytes(thm_raw),
+            "theorem_size": 0,
             "proof_evidence": proof_evidence,
             "theorem": None,
         }
@@ -1116,6 +1229,7 @@ def check_io_harness(
         expected_logic_sha256=expected_logic_sha256,
         logic_source=logic_source,
         crate_name=io_harness.name,
+        bep_info=bep_info,
     )
     return {"status": "proved_verdict_binary", **checked}
 
@@ -1187,11 +1301,13 @@ def _check_bep_test_execution(
         invocation_log_path=log_path,
         expected_test_log_digest=next(iter(expected_digests), None),
     )
+    test_log_size = parsed.pop("test_log_size")
     test_log_binding = check_bep_file_binding(
         log_paths[0],
         bep_info,
         f"{target} test.log",
         actual_sha256=parsed["test_log_sha256"],
+        actual_size=test_log_size,
         secondary_binding="invocation_private_test_output",
     )
     return {
@@ -1345,8 +1461,6 @@ def evaluate_prove_run(
                             f"target {target_name}.theorem beside {target_name}.typing is missing or empty"
                         )
                     else:
-                        cand_typing_sha = sha256_file(typing_file)
-                        cand_theorem_sha = sha256_file(theorem_file)
                         cand_logic_sha: str | None = None
                         try:
                             cand_theorem = parse_checked_library_proof(
@@ -1357,6 +1471,10 @@ def evaluate_prove_run(
                                 f"invalid or unbound proof artifacts for {crate_name}: {exc}"
                             )
                         else:
+                            cand_typing_sha = cand_theorem["typing_sha256"]
+                            cand_typing_size = cand_theorem["typing_size"]
+                            cand_theorem_sha = cand_theorem["theorem_sha256"]
+                            cand_theorem_size = cand_theorem["theorem_size"]
                             if not cand_theorem["sealed_link_theorem"] or cand_theorem["hole_lists"]:
                                 failure_reasons.append(
                                     f"missing or incomplete checked link theorem for {crate_name}"
@@ -1379,6 +1497,7 @@ def evaluate_prove_run(
                                         bep_info,
                                         f"{target} typing",
                                         actual_sha256=cand_typing_sha,
+                                        actual_size=cand_typing_size,
                                         require_bep_digest=True,
                                     ),
                                     "theorem": check_bep_file_binding(
@@ -1386,7 +1505,8 @@ def evaluate_prove_run(
                                         bep_info,
                                         f"{target} theorem",
                                         actual_sha256=cand_theorem_sha,
-                                        secondary_binding="cryptographically_bound_to_bep_typing",
+                                        actual_size=cand_theorem_size,
+                                        secondary_binding="interface_and_records_bound_to_bep_typing",
                                     ),
                                 }
                                 bin_root = resolve_bazel_bin_root(typing_file, target)
@@ -1406,6 +1526,7 @@ def evaluate_prove_run(
                                             bep_info,
                                             f"{target} logic.hashes",
                                             actual_sha256=cand_logic_sha,
+                                            actual_size=logic_info["size"],
                                             secondary_binding="cryptographically_bound_to_bep_typing",
                                         )
                             except (RuntimeError, ValueError) as exc:
@@ -1414,7 +1535,7 @@ def evaluate_prove_run(
                                 typing_sha = cand_typing_sha
                                 theorem_sha = cand_theorem_sha
                                 logic_hashes_sha = cand_logic_sha
-                                theorem_summary = cand_theorem
+                                theorem_summary = compact_theorem_summary(cand_theorem)
                                 bep_artifact_bindings = cand_bindings
 
             elif mode == "program":
@@ -1429,6 +1550,7 @@ def evaluate_prove_run(
                         expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
                         crate_name=crate_name,
+                        bep_info=bep_info,
                     )
                     verdict_file = binary.with_name(f"{binary.name}.verdict")
                     theorem_file = binary.with_name(f"{binary.name}.theorem")
@@ -1438,6 +1560,7 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} executable",
                             actual_sha256=checked["binary_sha256"],
+                            actual_size=checked["binary_size"],
                             require_bep_digest=True,
                         ),
                         "verdict": check_bep_file_binding(
@@ -1445,16 +1568,22 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} verdict",
                             actual_sha256=checked["verdict_sha256"],
+                            actual_size=checked["verdict_size"],
                             secondary_binding="byte_identical_to_bep_binary",
                         ),
                         "theorem": check_bep_file_binding(
-                            theorem_file, bep_info, f"{target} theorem", actual_sha256=checked["theorem_sha256"]
+                            theorem_file,
+                            bep_info,
+                            f"{target} theorem",
+                            actual_sha256=checked["theorem_sha256"],
+                            actual_size=checked["theorem_size"],
                         ),
                         "logic_hashes": check_bep_file_binding(
                             logic_info["path"],
                             bep_info,
                             f"{target} logic.hashes",
                             actual_sha256=logic_info["sha256"],
+                            actual_size=logic_info["size"],
                         ),
                     }
                 except (RuntimeError, ValueError) as exc:
@@ -1476,8 +1605,9 @@ def evaluate_prove_run(
                     )
                     bin_root = resolve_bazel_bin_root(script_path, target)
                     logic_info = read_checked_logic_hashes(bin_root)
-                    cand_test_script_sha = sha256_file(script_path)
                     paths = parse_rattle_test_script(script_path, target, bin_root)
+                    cand_test_script_sha = paths["script_sha256"]
+                    cand_test_script_size = paths["script_size"]
                     test_list_info = parse_rattle_test_list(paths["test_list"], target)
                     cand_harness_info = check_proved_program_artifacts(
                         paths["harness"],
@@ -1486,6 +1616,7 @@ def evaluate_prove_run(
                         expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
                         crate_name=paths["harness"].name,
+                        bep_info=bep_info,
                     )
                     cand_io_harness_info = check_io_harness(
                         paths["io_harness"],
@@ -1493,6 +1624,7 @@ def evaluate_prove_run(
                         expected_stamp=compiler_stamp,
                         expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
+                        bep_info=bep_info,
                     )
                     test_list_stem = paths["test_list"].name.removesuffix(".test-list")
                     tested_crate_name = crate_name_for_target(test_list_stem)
@@ -1507,7 +1639,8 @@ def evaluate_prove_run(
                         expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
                     )
-                    cand_linked_sha = sha256_file(linked_theorem_file)
+                    cand_linked_sha = linked_theorem["file_sha256"]
+                    cand_linked_size = linked_theorem["file_size"]
                     cand_linked_summary = compact_theorem_summary(linked_theorem)
                     cand_tests_info = _check_bep_test_execution(
                         bep_info, target, test_list_info, log_path=log_path
@@ -1517,12 +1650,14 @@ def evaluate_prove_run(
                         bep_info,
                         f"{target} harness",
                         actual_sha256=cand_harness_info["binary_sha256"],
+                        actual_size=cand_harness_info["binary_size"],
                     )
                     io_harness_binding = check_bep_file_binding(
                         paths["io_harness"],
                         bep_info,
                         f"{target} io_harness",
                         actual_sha256=cand_io_harness_info["binary_sha256"],
+                        actual_size=cand_io_harness_info["binary_size"],
                     )
                     cand_bindings = {
                         "test_script": check_bep_file_binding(
@@ -1530,6 +1665,7 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} test script",
                             actual_sha256=cand_test_script_sha,
+                            actual_size=cand_test_script_size,
                             require_bep_digest=True,
                         ),
                         "test_list": check_bep_file_binding(
@@ -1537,6 +1673,7 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} test-list",
                             actual_sha256=test_list_info["test_list_sha256"],
+                            actual_size=test_list_info["test_list_size"],
                         ),
                         "harness": harness_binding,
                         "harness_verdict": check_bep_file_binding(
@@ -1544,6 +1681,7 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} harness verdict",
                             actual_sha256=cand_harness_info["verdict_sha256"],
+                            actual_size=cand_harness_info["verdict_size"],
                             secondary_binding=(
                                 "byte_identical_to_bep_binary"
                                 if harness_binding["bep_digest_verified"]
@@ -1555,6 +1693,7 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} harness theorem",
                             actual_sha256=cand_harness_info["theorem_sha256"],
+                            actual_size=cand_harness_info["theorem_size"],
                         ),
                         "io_harness": io_harness_binding,
                         "tested_crate_theorem": check_bep_file_binding(
@@ -1562,12 +1701,14 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} tested crate linked-theorem",
                             actual_sha256=cand_linked_sha,
+                            actual_size=cand_linked_size,
                         ),
                         "logic_hashes": check_bep_file_binding(
                             logic_info["path"],
                             bep_info,
                             f"{target} logic.hashes",
                             actual_sha256=logic_info["sha256"],
+                            actual_size=logic_info["size"],
                         ),
                         "test_log": cand_tests_info.pop("test_log_bep_binding"),
                     }
@@ -1577,6 +1718,7 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} io_harness verdict",
                             actual_sha256=cand_io_harness_info["verdict_sha256"],
+                            actual_size=cand_io_harness_info["verdict_size"],
                             secondary_binding=(
                                 "byte_identical_to_bep_binary"
                                 if io_harness_binding["bep_digest_verified"]
@@ -1588,7 +1730,11 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} io_harness theorem",
                             actual_sha256=cand_io_harness_info["theorem_sha256"],
+                            actual_size=cand_io_harness_info["theorem_size"],
                         )
+                    for info_dict in (cand_harness_info, cand_io_harness_info):
+                        for size_key in ("binary_size", "verdict_size", "theorem_size"):
+                            info_dict.pop(size_key, None)
                 except (RuntimeError, ValueError) as exc:
                     failure_reasons.append(str(exc))
                 else:
