@@ -14,9 +14,6 @@ rusty-bends = ["gaudium-base/rusty-bends"]
 rattle = ["gaudium-base/rattle"]
 rattle-trial = ["rattle", "gaudium-base/rattle-trial"]
 test-support = ["gaudium-base/test-support"]
-q4-direct-lookup = []
-q4-direct-single = ["q4-direct-lookup"]
-q4-direct-t64-trim = []
 
 [dependencies]
 gaudium-base = { path = "../base" }
