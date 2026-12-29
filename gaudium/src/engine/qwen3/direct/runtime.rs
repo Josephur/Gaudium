@@ -521,6 +521,54 @@ impl Tiling {
     }
 }
 
+/// Planned execution of one [`Runner::read_tile`] turn, independent of device submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedTile {
+    /// Tile or pair to run (`NextTile::Tall` only when `stride == Stride::Free`).
+    next: NextTile,
+    /// Logical end row (`pos + rows`).
+    end: usize,
+    /// Physical end row including padding (`first + w`).
+    filled: usize,
+    /// Width of the final tile (`64 | 128 | 256 | 512`).
+    w: usize,
+    /// True when running a paired launch (`NextTile::Pair` or `NextTile::Tall`).
+    late: bool,
+    /// State bank the next tile will read (`false` = bank 0).
+    odd: bool,
+    /// True when the state behind `end` is in bank 0 at a complete aligned kept boundary.
+    whole: bool,
+}
+
+fn plan_read_tile(
+    layout: &Layout,
+    tiling: Tiling,
+    pos: usize,
+    prompt: usize,
+    odd: bool,
+    stride: Stride,
+    has_image: impl Fn(usize) -> bool,
+) -> PlannedTile {
+    let next = tiling.next(pos, prompt, odd, has_image(pos));
+    let half = matches!(next, NextTile::Tall | NextTile::One(512, _))
+        && !layout.half_attention()
+        && halved(pos, odd, tiling.recurs, stride == Stride::Half);
+    let (chosen, end, w, late) = match if half { NextTile::One(ROWS, ROWS) } else { next } {
+        chosen @ NextTile::Pair(rows) => (chosen, pos + rows, ROWS, true),
+        NextTile::Tall if stride == Stride::Free => (NextTile::Tall, pos + 1024, 512, true),
+        next => {
+            let (w, rows) = if let NextTile::One(w, rows) = next { (w, rows) } else { (512, 512) };
+            (NextTile::One(w, rows), pos + rows, w, false)
+        }
+    };
+    let first = if late { pos + w } else { pos };
+    let filled = first + w;
+    let odd = !late && !odd;
+    let image_blocked_pair = !late && end >= 2 * ROWS && has_image(end - 2 * ROWS);
+    let whole = layout.whole_boundary(end, filled, w, !odd, late, image_blocked_pair);
+    PlannedTile { next: chosen, end, filled, w, late, odd, whole }
+}
+
 impl Runner<'_> {
     /// Whether a pair of 256-row tiles from `pos` would hold rows of this request's images.
     fn image_within(&self, pos: usize) -> bool {
@@ -554,32 +602,19 @@ impl Runner<'_> {
         // (a load that drafts reads the drafter's context with the prompt)
         let spine = self.layout.geom.draft_layers > 0;
         self.draft_skip = if spine { skipped_context(self.draft_ring, prompt.len()) } else { 0 };
-        let next = self.next_tile(pos, prompt.len(), odd);
-        let half = matches!(next, NextTile::Tall | NextTile::One(512, _))
-            && !self.layout.half_attention()
-            && halved(pos, odd, self.layout.geom.recurrent().next().is_some(), stride == Stride::Half);
-        let (end, w, late) = match if half { NextTile::One(ROWS, ROWS) } else { next } {
-            NextTile::Pair(rows) => {
-                self.paired_prompt(pos, &prompt[pos..pos + rows], spine)?;
-                (pos + rows, ROWS, true)
-            }
-            NextTile::Tall if stride == Stride::Free => {
-                self.paired_tall(pos, &prompt[pos..pos + 1024], spine, None)?;
-                (pos + 1024, 512, true)
-            }
-            next => {
-                let (w, rows) = if let NextTile::One(w, rows) = next { (w, rows) } else { (512, 512) };
-                let end = pos + rows;
+        let plan = plan_read_tile(self.layout, self.tiling(), pos, prompt.len(), odd, stride, |at| self.image_within(at));
+        match plan.next {
+            NextTile::Pair(rows) => self.paired_prompt(pos, &prompt[pos..pos + rows], spine)?,
+            NextTile::Tall => self.paired_tall(pos, &prompt[pos..pos + 1024], spine, None)?,
+            NextTile::One(w, rows) => {
                 let mut ids = [0u32; 512];
-                ids[..end - pos].copy_from_slice(&prompt[pos..end]);
-                self.tile(&ids[..w], pos as u32, odd, end - pos, end == prompt.len(), spine, None)?;
-                (end, w, false)
+                ids[..rows].copy_from_slice(&prompt[pos..pos + rows]);
+                self.tile(&ids[..w], pos as u32, odd, rows, pos + rows == prompt.len(), spine, None)?;
             }
-        };
-        let first = if late { pos + w } else { pos };
-        let row = self.final_row(w as u32, end - first, late)?;
-        let odd = !late && !odd;
-        Ok(ReadTile { end, filled: first + w, odd, row, whole: !odd && (late || self.layout.long()) })
+        }
+        let first = if plan.late { pos + plan.w } else { pos };
+        let row = self.final_row(plan.w as u32, plan.end - first, plan.late)?;
+        Ok(ReadTile { end: plan.end, filled: plan.filled, odd: plan.odd, row, whole: plan.whole })
     }
 
     /// Where the slab holds the normed last layer of the last of the `rows` valid rows of a tile of
@@ -3260,15 +3295,15 @@ impl Runner<'_> {
                     }
                 }
                 let may_store = crate::engine::direct_steer::prompt_may_store(self.steer_is_dirty());
+                let end = pos + covered;
+                let filled = pos + w;
+                let late = pair.is_some() || tall_pair;
+                let image_blocked_pair = !late && end >= 2 * ROWS && self.image_within(end - 2 * ROWS);
+                let whole = self.layout.whole_boundary(end, filled, w, odd, late, image_blocked_pair);
                 if let Some(cache) = self.cache.as_mut() {
                     if may_store {
-                        let end = pos + covered;
-                        // the state a cold read reaches at a boundary: a full pair, or two tiles where
-                        // the pair holds image rows (any tile of a long context), with every drafter
-                        // context row a resume reads
-                        let pairs = pair.is_some() || tall_pair || self.layout.long() || self.images.is_some();
                         let drafted = self.draft_skip == 0 || end >= self.draft_skip.saturating_add(self.draft_window);
-                        cache.part_done(self.s, self.lease, end, odd, pairs && drafted)?;
+                        cache.part_done(self.s, self.lease, end, odd, whole && drafted)?;
                         if end == prompt {
                             cache.save_end(self.s, self.lease, &r.prompt, odd)?;
                         }
@@ -4023,6 +4058,308 @@ mod prompt_tests {
         assert!(!cancelled);
         assert!(!acked);
         assert!(decode_synced);
+    }
+
+    #[test]
+    fn whole_boundary_checks_bank_alignment_padding_width_and_pairing_capability() -> Result<()> {
+        use super::super::engine::Proposals;
+        use crate::model_spec::ModelSpec;
+        use crate::verified::KvDtype;
+
+        let plain = |spec: &ModelSpec, ctx: u64, tall: bool| -> Result<Layout> {
+            Ok(Proposals::Plain.layout_observed(spec, ctx, true, tall, false, None)?.1)
+        };
+
+        // Routed MoE at compact 4,096: pairing stays disabled (shared expert scratch), serial T256
+        // at bank-0 512-row boundaries is whole; wrong bank, padded, narrow, unaligned, or
+        // out-of-context boundaries are refused.
+        for fp8 in [false, true] {
+            let l = plain(&tests::model_35b(fp8), u64::from(MAX), false)?;
+            assert!(!l.long() && !l.tall() && !l.pairs(), "routed MoE must keep pairing disabled");
+            assert!(l.whole_boundary(512, 512, 256, true, false, false));
+            assert!(l.whole_boundary(2048, 2048, 256, true, false, false));
+            assert!(l.whole_boundary(4096, 4096, 256, true, false, false));
+            // Wrong bank.
+            assert!(!l.whole_boundary(512, 512, 256, false, false, false));
+            // Padded tiles (at or off boundary).
+            assert!(!l.whole_boundary(512, 528, 64, true, false, false));
+            assert!(!l.whole_boundary(512, 576, 256, true, false, false));
+            assert!(!l.whole_boundary(400, 512, 256, true, true, false));
+            // Unaligned or zero boundaries.
+            assert!(!l.whole_boundary(0, 0, 256, true, false, false));
+            assert!(!l.whole_boundary(256, 256, 256, true, false, false));
+            assert!(!l.whole_boundary(1280, 1280, 256, true, false, false));
+            // Narrow or unsupported tile widths.
+            assert!(!l.whole_boundary(512, 512, 128, true, false, false));
+            assert!(!l.whole_boundary(512, 512, 64, true, false, false));
+            assert!(!l.whole_boundary(512, 512, 512, true, false, false));
+            // Past served context.
+            assert!(!l.whole_boundary(4608, 4608, 256, true, false, false));
+        }
+
+        // Dense BF16 at compact 4,096: pairing is enabled, so paired launches or image-blocked
+        // serial T256 are accepted at bank-0 512 boundaries, while unblocked serial T256, padded
+        // pairs, and wrong bank are refused.
+        let dense_4k = plain(&tests::model(false).0, u64::from(MAX), false)?;
+        assert!(!dense_4k.long() && !dense_4k.tall() && dense_4k.pairs());
+        assert!(dense_4k.whole_boundary(512, 512, 256, true, true, false));
+        assert!(dense_4k.whole_boundary(512, 512, 256, true, false, true));
+        assert!(!dense_4k.whole_boundary(512, 512, 256, true, false, false));
+        assert!(!dense_4k.whole_boundary(512, 512, 256, false, true, false));
+        assert!(!dense_4k.whole_boundary(400, 512, 256, true, true, false));
+
+        // Paged 8,192 non-tall (512 boundary) vs tall (1,024 boundary), including FP8 KV.
+        let moe_8k_256 = plain(&tests::model_35b(false), 8192, false)?;
+        assert!(moe_8k_256.long() && !moe_8k_256.tall() && !moe_8k_256.pairs());
+        assert!(moe_8k_256.whole_boundary(512, 512, 256, true, false, false));
+        assert!(!moe_8k_256.whole_boundary(512, 512, 256, false, false, false));
+        assert!(!moe_8k_256.whole_boundary(512, 512, 512, true, false, false));
+
+        let dense_8k_kv8 = plain(&ModelSpec { kv_dtype: KvDtype::KvFp8, ..tests::model(true).0 }, 8192, true)?;
+        let moe_8k_tall = plain(&tests::model_35b(false), 8192, true)?;
+        let dense_long_tall = plain(&tests::model(false).0, super::super::LONG, true)?;
+        for l in [&moe_8k_tall, &dense_long_tall, &dense_8k_kv8] {
+            assert!(l.long() && l.tall());
+            // 1,024 boundaries accept full 512-row or halved 256-row tiles in bank 0.
+            assert!(l.whole_boundary(1024, 1024, 512, true, false, false));
+            assert!(l.whole_boundary(1024, 1024, 512, true, true, false));
+            assert!(l.whole_boundary(1024, 1024, 256, true, false, false));
+            // 512 is NOT a kept boundary of a tall layout, even in bank 0.
+            assert!(!l.whole_boundary(512, 512, 256, true, false, false));
+            assert!(!l.whole_boundary(512, 512, 256, true, true, false));
+            assert!(!l.whole_boundary(512, 512, 512, true, false, false));
+            // Wrong bank and padded are refused.
+            assert!(!l.whole_boundary(1024, 1024, 512, false, false, false));
+            assert!(!l.whole_boundary(1024, 1088, 256, true, false, false));
+            assert!(!l.whole_boundary(1024, 1024, 128, true, false, false));
+        }
+        assert!(!dense_8k_kv8.pairs());
+        Ok(())
+    }
+
+    #[test]
+    fn compact_serial_paired_and_paged_lanes_capture_and_reuse_exact_prefixes() -> Result<()> {
+        use super::super::engine::Proposals;
+        use crate::engine::lane_reuse::{Kept, LaneReuse};
+        use crate::engine::qwen3::prefix_cache::Reuse;
+        use crate::model_spec::ModelSpec;
+        use crate::verified::KvDtype;
+
+        fn tokens(len: usize, salt: i32) -> Vec<i32> {
+            (0..len as i32).map(|i| i * 13 + salt + 1).collect()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_lane(
+            layout: &Layout,
+            tiling: Tiling,
+            reuse: &mut LaneReuse,
+            lane: usize,
+            prompt: &[i32],
+            kind: Reuse,
+            stride: Stride,
+            image_range: Option<std::ops::Range<usize>>,
+        ) -> (usize, Vec<usize>, Vec<PlannedTile>) {
+            let start = reuse.begin(lane, prompt, &[], kind).unwrap();
+            let mut pos = start.rows;
+            let mut odd = false;
+            let mut captures = Vec::new();
+            let mut steps = Vec::new();
+            let boundary = super::super::reuse::kept_rows(layout.tall());
+            let has_image = |at: usize| {
+                image_range.as_ref().is_some_and(|r| r.start < at.saturating_add(2 * ROWS) && at < r.end)
+            };
+            while pos < prompt.len() {
+                let plan = plan_read_tile(layout, tiling, pos, prompt.len(), odd, stride, has_image);
+                assert!(plan.end > pos && plan.end <= prompt.len());
+                if plan.whole {
+                    assert!(!plan.odd, "whole capture must leave state in bank 0");
+                    assert_eq!(plan.end, plan.filled, "whole capture must be unpadded");
+                    assert!(plan.end.is_multiple_of(boundary), "whole capture must align to {boundary}");
+                }
+                if reuse.read(lane, pos, plan.end, plan.whole).is_some() {
+                    assert!(plan.whole && !plan.odd && plan.end == plan.filled);
+                    captures.push(plan.end);
+                }
+                pos = plan.end;
+                odd = plan.odd;
+                steps.push(plan);
+            }
+            assert_eq!(reuse.end(lane, prompt.len(), false, false), None);
+            (start.rows, captures, steps)
+        }
+
+        let make_tiling = |l: &Layout, early: bool, tall_paired: bool| Tiling {
+            rows: l.prompt_rows,
+            early,
+            tall: tall_paired,
+            recurs: l.geom.recurs(),
+            pairs: l.pairs(),
+        };
+
+        // 1. Exact #841 workload: routed MoE BF16, compact 2 lanes x 4,096, 3 kept slots/lane.
+        let moe_4k = Proposals::Plain.layout_observed(&tests::model_35b(false), u64::from(MAX), false, false, false, None)?.1;
+        assert!(!moe_4k.long() && !moe_4k.tall() && !moe_4k.pairs());
+        let moe_tiling = make_tiling(&moe_4k, true, false);
+        let mut reuse = LaneReuse::new(2, Kept::of(super::super::reuse::kept_rows(moe_4k.tall()) as u64, 3, 1 << 20, u64::from(MAX))).unwrap();
+
+        let chat = tokens(2093, 0);
+        let (reused, caps, steps) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, Reuse::Keep, Stride::Free, None);
+        assert_eq!(reused, 0);
+        assert!(steps.iter().all(|s| !matches!(s.next, NextTile::Pair(_))), "routed MoE must never run paired T256");
+        assert!(caps.contains(&2048) && caps.len() == 3, "expected 3 kept slots including 2048, got {caps:?}");
+        // Warm identical chat on same lane and across lanes: exact 2,048-token hit, 1 tail tile.
+        let (reused, _, tail) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, Reuse::Keep, Stride::Free, None);
+        assert_eq!(reused, 2048);
+        assert_eq!(tail.len(), 1);
+        assert_eq!((tail[0].next, tail[0].end, tail[0].filled, tail[0].whole), (NextTile::One(64, 45), 2093, 2112, false));
+        let (reused_other, _, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 1, &chat, Reuse::Keep, Stride::Free, None);
+        assert_eq!(reused_other, 2048);
+        // Bypass (`cache_prompt=false`): cold read, 0 reused.
+        let (reused_bypass, _, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, Reuse::Not, Stride::Free, None);
+        assert_eq!(reused_bypass, 0);
+
+        // Completion prompt (1,280 tokens): captures 512 and 1,024; warm repeat reuses 1,024.
+        let comp = tokens(1280, 100);
+        let (reused, caps, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &comp, Reuse::Keep, Stride::Free, None);
+        assert_eq!((reused, caps), (0, vec![512, 1024]));
+        let (reused, _, tail) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &comp, Reuse::Keep, Stride::Free, None);
+        assert_eq!(reused, 1024);
+        assert_eq!(tail.len(), 1);
+        assert_eq!((tail[0].next, tail[0].end, tail[0].odd, tail[0].whole), (NextTile::One(256, 256), 1280, true, false));
+
+        // Exact boundary multiples: last row is always read again.
+        for (len, expect_reuse) in [(512usize, 0usize), (1024, 512), (4096, 3584)] {
+            let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
+            let p = tokens(len, len as i32);
+            let (cold, _, _) = run_lane(&moe_4k, moe_tiling, &mut r, 0, &p, Reuse::Keep, Stride::Free, None);
+            let (warm, _, _) = run_lane(&moe_4k, moe_tiling, &mut r, 0, &p, Reuse::Keep, Stride::Free, None);
+            assert_eq!((cold, warm), (0, expect_reuse), "exact multiple len={len}");
+        }
+
+        // Prefill cancellation: wrong bank (256) refuses keep; aligned bank-0 stops (512 planned,
+        // 1,024 unplanned via keep_stop) keep exact positions.
+        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
+        let start = r.begin(0, &chat, &[], Reuse::Keep).unwrap();
+        assert_eq!(start.rows, 0);
+        let first = plan_read_tile(&moe_4k, moe_tiling, 0, chat.len(), false, Stride::Free, |_| false);
+        assert_eq!((first.end, first.odd, first.whole), (256, true, false));
+        assert_eq!(r.read(0, 0, first.end, first.whole), None);
+        assert_eq!(r.end(0, first.end, true, first.whole), None, "wrong-bank cancel must not keep");
+        assert_eq!(r.expected(0, &chat, &[], true), 0);
+
+        let _ = r.begin(0, &chat, &[], Reuse::Keep).unwrap();
+        let (mut pos, mut odd, mut kept_512, mut kept_1024) = (0usize, false, false, false);
+        while pos < 1024 {
+            let step = plan_read_tile(&moe_4k, moe_tiling, pos, chat.len(), odd, Stride::Free, |_| false);
+            if r.read(0, pos, step.end, step.whole).is_some() {
+                if step.end == 512 { kept_512 = true; }
+                if step.end == 1024 { kept_1024 = true; }
+            }
+            pos = step.end;
+            odd = step.odd;
+            if pos == 1024 {
+                assert_eq!((step.odd, step.whole), (false, true));
+                if r.end(0, pos, true, step.whole).is_some() {
+                    kept_1024 = true;
+                }
+            }
+        }
+        assert!(kept_512 && kept_1024, "expected bank-0 stops at 512 and 1,024 to be kept");
+        assert_eq!(r.expected(0, &chat, &[], true), 1024);
+
+        // 2. Dense paired compact 4,096: text pairs, image-blocked block falls back to serial and still captures.
+        let dense_4k = Proposals::Plain.layout_observed(&tests::model(false).0, u64::from(MAX), false, false, false, None)?.1;
+        assert!(!dense_4k.long() && dense_4k.pairs());
+        let dense_tiling = make_tiling(&dense_4k, true, false);
+        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
+        let (cold, caps, steps) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &chat, Reuse::Keep, Stride::Free, None);
+        assert_eq!(cold, 0);
+        assert!(steps.iter().any(|s| matches!(s.next, NextTile::Pair(512))));
+        assert!(caps.contains(&2048));
+        let (warm, _, _) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &chat, Reuse::Keep, Stride::Free, None);
+        assert_eq!(warm, 2048);
+
+        // Image at rows 100..200 disables pairing for 0..512 only; 512 is still captured, 512..1024 pairs.
+        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
+        let img_prompt = tokens(1280, 77);
+        let (_, caps, steps) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, Reuse::Keep, Stride::Free, Some(100..200));
+        assert_eq!(caps, vec![512, 1024]);
+        assert_eq!(steps[0].next, NextTile::One(256, 256));
+        assert_eq!(steps[1].next, NextTile::One(256, 256));
+        assert_eq!(steps[2].next, NextTile::Pair(512));
+        let (warm, _, _) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, Reuse::Keep, Stride::Free, Some(100..200));
+        assert_eq!(warm, 1024);
+
+        // 3. Paged 8,192 and LONG plans: non-tall (512) and tall (1,024), serial/paired/halved strides.
+        let moe_8k_256 = Proposals::Plain.layout_observed(&tests::model_35b(false), 8192, false, false, false, None)?.1;
+        let moe_8k_512 = Proposals::Plain.layout_observed(&tests::model_35b(false), 8192, false, true, false, None)?.1;
+        let dense_8k_bf16 = Proposals::Plain.layout_observed(&tests::model(false).0, 8192, false, true, false, None)?.1;
+        let dense_8k_fp8 = Proposals::Plain.layout_observed(&tests::model(true).0, 8192, false, true, false, None)?.1;
+        let dense_8k_kv8 = Proposals::Plain.layout_observed(&ModelSpec { kv_dtype: KvDtype::KvFp8, ..tests::model(true).0 }, 8192, false, true, false, None)?.1;
+        for (tag, l, early, tall_paired) in [
+            ("moe-8k-256", &moe_8k_256, true, false),
+            ("moe-8k-512-early", &moe_8k_512, true, false),
+            ("moe-8k-512-late", &moe_8k_512, false, false),
+            ("dense-8k-bf16", &dense_8k_bf16, true, false),
+            ("dense-8k-bf16-late", &dense_8k_bf16, false, false),
+            ("dense-8k-fp8-tallpair", &dense_8k_fp8, true, true),
+            ("dense-8k-kv8", &dense_8k_kv8, true, true),
+        ] {
+            let boundary = super::super::reuse::kept_rows(l.tall());
+            let tiling = make_tiling(l, early, tall_paired);
+            for stride in [Stride::Free, Stride::Tile, Stride::Half] {
+                let mut r = LaneReuse::new(2, Kept::of(boundary as u64, 3, 1 << 20, 8192)).unwrap();
+                let (cold, caps, _) = run_lane(l, tiling, &mut r, 0, &chat, Reuse::Keep, stride, None);
+                assert_eq!(cold, 0, "{tag} {stride:?}");
+                assert!(caps.iter().all(|c| c.is_multiple_of(boundary)), "{tag} {stride:?}: {caps:?}");
+                assert!(caps.contains(&2048), "{tag} {stride:?}: expected 2048 in {caps:?}");
+                let (warm, _, _) = run_lane(l, tiling, &mut r, 0, &chat, Reuse::Keep, stride, None);
+                assert_eq!(warm, 2048, "{tag} {stride:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_lane_compact_routed_moe_captures_kept_slot_for_prefix_reuse() -> Result<()> {
+        use super::super::engine::Proposals;
+        use super::super::reuse::{kept_rows, slots, Book, From, Marks};
+        use crate::engine::qwen3::prefix_cache::{PrefixCache, Reuse};
+        use crate::engine::rope::Positions;
+
+        let l = Proposals::Plain.layout_observed(&tests::model_35b(false), u64::from(MAX), true, false, false, None)?.1;
+        assert!(!l.long() && !l.tall() && !l.pairs());
+        let tiling = Tiling { rows: l.prompt_rows, early: true, tall: false, recurs: l.geom.recurs(), pairs: l.pairs() };
+        let mut table = PrefixCache::new(kept_rows(l.tall()) as u64, slots(l.long()), 1, true, 0);
+        let mut book = Book::new(l.long(), l.tall(), l.geom.recurs());
+        let marks = Marks::new(Positions::Native, None, &[]);
+
+        let first: Vec<u32> = (0..2093).map(|i| i * 5 + 1).collect();
+        let start = book.begin(&mut table, &first, Reuse::Keep, false, true, &marks)?;
+        assert_eq!(start.rows, 0);
+        let (mut pos, mut odd, mut captured) = (0usize, false, Vec::new());
+        while pos < first.len() {
+            let tile = tiling.next(pos, first.len(), odd, false);
+            let NextTile::One(w, covered) = tile else { panic!("expected serial tile, got {tile:?}") };
+            let end = pos + covered;
+            let whole = l.whole_boundary(end, pos + w, w, odd, false, false);
+            if book.part_done(&mut table, end, odd, whole).is_some() {
+                book.captured(&mut table, end);
+                captured.push(end);
+            }
+            pos = end;
+            odd = !odd;
+        }
+        book.close(&mut table, true);
+        assert_eq!(captured, vec![2048]);
+
+        // Follow-up with different suffix past 2,060: cannot use exact-end, must resume from slot at 2,048.
+        let mut second = first[..2060].to_vec();
+        second.extend((0..33).map(|i| 90_000 + i));
+        let start = book.begin(&mut table, &second, Reuse::Keep, false, true, &marks)?;
+        assert_eq!((start.rows, start.odd, start.from), (2048, false, From::Slot(0)));
+        Ok(())
     }
 }
 
