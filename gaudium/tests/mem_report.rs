@@ -187,12 +187,7 @@ fn qwen35_moe_spec() -> ModelSpec {
 }
 
 fn qwen4_moe_spec() -> ModelSpec {
-    let mut s = ModelSpec::from_config_json(include_str!("data/qwen4-moe.json")).unwrap();
-    if let Some(q) = s.qwen4.as_mut() {
-        q.mtp_num_hidden_layers = 1;
-        q.mtp_rope_theta = s.rope_theta;
-    }
-    s
+    ModelSpec::from_config_json(include_str!("data/qwen4-35b.json")).unwrap()
 }
 
 fn qwen4_vision_tower(hidden: u64) -> VisionTower {
