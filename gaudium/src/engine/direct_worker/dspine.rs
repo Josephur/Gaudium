@@ -203,7 +203,7 @@ impl Client {
         let widths = match cfg.spec.as_ref().map(|spec| spec.draft_k.as_slice()) {
             // no drafter and no seed: every request runs at K=0
             None => vec![],
-            Some(_) if !seed => vec![7, 3, 1],
+            Some(_) if !seed => crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS.to_vec(),
             Some([]) => vec![7],
             Some([k @ (1 | 3 | 7)]) => vec![*k],
             Some(_) => return Err("invalid Qwen4 seed width".into()),
@@ -286,7 +286,9 @@ impl Client {
                 Source::Block { method, .. } => method,
             },
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: crate::engine::direct_target::DirectTarget::for_model(self.family)
+                .map(|target| target.drafting.samples)
+                .unwrap_or(false),
             tree: None,
             drafter_matrix: match self.source {
                 Source::Seed => None,

@@ -117,7 +117,7 @@ pub(in crate::server) enum Route {
         /// Per-card HBM bytes for each stage `0..N`.
         per_card_bytes: Vec<u64>,
         /// Per-card usable Direct-SCAL HBM budget for each stage `0..N` (from each card's own
-        /// probed DRAM minus `SCAL_POOLS`).
+        /// probed DRAM minus `SCAL_OVERHEAD`).
         per_card_usable: Vec<u64>,
         formats: crate::engine::nemochonk::cards::stage_loader::StageFormats,
         cards: Vec<crate::engine::nemochonk::cards::pci::PciAddr>,
@@ -177,16 +177,16 @@ impl Route {
             Self::Refused(why) => return Err(why.clone()),
             Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } | Self::Gemma4 { bytes, .. } | Self::Inkling2 { bytes, .. } | Self::NemoChonk { bytes, .. } => *bytes,
         };
-        let usable = capacity.map(crate::engine::direct_hbm::limit_of);
-        if let Some(usable) = usable.filter(|&n| n < bytes) {
-            use crate::engine::direct_hbm::gib;
-            // (kept prompt positions gave way when the plan was made)
-            return Err(format!(
-                "{id} needs {:.2} GiB of card memory with these settings, {:.0} MiB more than the {:.2} GiB a load may use. No kept prompt positions are counted in that, so a smaller --prefix-cache does not help. Choose a smaller context, or leave out its images or its drafter.",
-                gib(bytes), ((bytes - usable) as f64 / (1u64 << 20) as f64).ceil(), gib(usable)
-            ));
-        }
+        crate::engine::direct_hbm::check_plan(id, bytes, capacity.map(crate::engine::direct_hbm::limit_of))?;
         Ok(bytes)
+    }
+
+    /// The staged NIC profile its worker is started on.
+    fn profile(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::DSpine { profile, .. } | Self::Q3Batch { profile, .. } | Self::Qwen4 { profile, .. } | Self::Q4Batch { profile, .. } | Self::Glimmer { profile, .. } | Self::Gemma4 { profile, .. } | Self::Inkling2 { profile, .. } | Self::NemoChonk { profile, .. } => profile.as_deref(),
+            Self::Refused(_) => None,
+        }
     }
 
     /// What its lanes have beside their context (`None`: it has one lane).
@@ -799,9 +799,7 @@ fn configure_block(cfg: &mut Qwen3Config) {
 /// Leaves of the draft widths `ks`, planned for one lane of Direct Qwen3, the one that several lanes
 /// have: they verify the drafts of all in one step. Without it a load refuses the list.
 pub(in crate::server) fn lanes_widths(ks: &mut Vec<u64>) {
-    if ks.contains(&7) {
-        *ks = vec![7];
-    }
+    let _ = crate::engine::qwen3::DIRECT_DRAFTING.apply("", 2, ks);
 }
 
 /// Refuses the drafter steering and decode step options no Direct engine takes, the server's and the
@@ -1128,20 +1126,7 @@ pub(in crate::server) fn family_of(id: &str) -> Option<ModelFamily> {
     sel.families.iter().position(named).map(|f| FAMILIES[f].family)
 }
 
-/// Why a start does not take a model: it needs more of the card than a load may use, or anything else.
-#[derive(Debug, Clone)]
-pub(in crate::server) enum Refusal {
-    Room(String),
-    Other(String),
-}
-
-impl Refusal {
-    pub(in crate::server) fn text(self) -> String {
-        match self {
-            Self::Room(why) | Self::Other(why) => why,
-        }
-    }
-}
+pub(in crate::server) use crate::engine::direct_hbm::Refusal;
 
 /// A load that passed the checks of a start: the card memory of its plan, and the configuration its worker gets.
 pub(in crate::server) struct Plan {
@@ -1267,7 +1252,7 @@ fn plan_as_set_with(
         let route = routes.get(id).ok_or_else(|| Refusal::Other(format!("{id} has no owner")))?;
         let bytes = route.fits(id, capacity).map_err(Refusal::Room)?;
         if pending.is_some() {
-            check_calibration_plan(&engine, id, capacity)?;
+            crate::engine::first_scales::check_calibration_plan(&engine, &format!("Direct alias {id}"), capacity)?;
         }
         let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
         route.configure(&mut engine);
@@ -1488,155 +1473,12 @@ pub(in crate::server) fn planned_routes_for(
     Ok(routes)
 }
 
-/// The context that `gaudium --fp8-calibrate` plans for the built-in first-load texts on `model_dir`.
-/// Falls back to `KV_CHUNK` when no tokenizer is present in offline geometry-only fixtures.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn calibration_ctx(model_dir: &std::path::Path) -> u64 {
-    static CTX: crate::engine::direct_plans::Plans<u64> = crate::engine::direct_plans::Plans::new(16);
-    let canon = model_dir.canonicalize().unwrap_or_else(|_| model_dir.to_path_buf());
-    let tok_meta = std::fs::metadata(canon.join("tokenizer.json"))
-        .ok()
-        .map(|m| (m.len(), m.modified().ok()));
-    let key = format!("{} {tok_meta:?}", canon.display());
-    CTX.get(key, || {
-        let longest = (|| -> Option<u64> {
-            let model = crate::model_text::ModelText::open(model_dir).ok()?;
-            let tok = model.tokenizer().ok()?;
-            let embeds = crate::engine::model_spec(model_dir).ok()?.is_embedding;
-            let mut max_len = 1u64;
-            for (_, text) in crate::engine::first_scales::texts() {
-                let rows = if embeds {
-                    model.embedding_ids(&tok, &text).ok()?
-                } else {
-                    vec![model.request_ids(&tok, &text).ok()?]
-                };
-                for (ids, _) in rows {
-                    max_len = max_len.max(ids.len() as u64);
-                }
-            }
-            Some(max_len)
-        })()
-        .unwrap_or(1);
-        Ok::<_, ()>(KV_CHUNK
-            .max(crate::core::budget::ctx_for_prompt(longest))
-            .next_multiple_of(KV_CHUNK))
-    })
-    .unwrap_or(KV_CHUNK)
-}
-
-/// Checks the actual one-lane BF16 calibration load that `first_scales::ensure` spawns for `engine`
-/// against `capacity`, before accepting a first load or launching a calibration child. Runs under
-/// standalone child NIC options (`nic::options::without_options`, `several_models = false`) because
-/// the calibration child inherits neither `--observatory`/`--direct-nic` nor other serving taps.
-// TODO(rusty-bends-overhaul): a first-load FP8 alias whose standalone BF16 calibration load does
-// not fit `capacity` is refused before calibration starts or a trial is accepted, without leaking
-// serving NIC options into calibration preflight.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn check_calibration_plan(engine: &Qwen3Config, id: &str, capacity: Option<u64>) -> Result<(), Refusal> {
-    crate::nic::options::planned_apart(|| {
-        crate::nic::options::without_options(|| {
-            crate::nic::options::set_several_models(false);
-            let spec = crate::engine::model_spec(&engine.model_dir).map_err(Refusal::Other)?;
-            let mut cal = Qwen3Config::new(engine.model_dir.clone(), engine.kernels_dir.clone());
-            cal.max_ctx = calibration_ctx(&engine.model_dir);
-            cal.precision = crate::engine::fp8_graph::WeightPrecision::Bf16;
-            cal.fp8_calibrate = true;
-            cal.prefix_slots = 0;
-            cal.prompt_store = None;
-            cal.park = None;
-            cal.probes_file = None;
-            cal.steer_file = None;
-            cal.weight_patch = None;
-            cal.vision_max_patches = 0;
-            cal.audio_max_tokens = 0;
-            cal.spec = None;
-            cal.draft_beside = None;
-            cal.lanes = 1;
-            cal.kv_dtype = crate::verified::KvDtype::KvBf16;
-            cal.kv_fp8_values = None;
-            // `first_scales::ensure` spawns one standalone calibration child via `seat::program`,
-            // which selects `cards[card_at.map_or(0, |s| s.at)]` (the first card for a multi-replica
-            // alias). Check BF16 calibration against that standalone calibration card's own DRAM
-            // rather than the replica-minimum serving capacity.
-            let (cal_cards, cal_capacity) = match engine.cards.as_deref() {
-                Some(list) => {
-                    let parsed = crate::engine::multi_card::pci::parse_pci_list(list)
-                        .map_err(|e| Refusal::Other(format!("Direct alias {id}: {e}")))?;
-                    let idx = engine.card_at.as_ref().map_or(0, |s| s.at);
-                    let first = parsed.get(idx).ok_or_else(|| {
-                        Refusal::Other(format!("Direct alias {id}: no calibration card {idx} of {}", parsed.len()))
-                    })?;
-                    let single = first.canonical();
-                    let dram = if capacity.is_some() && parsed.len() > 1 {
-                        crate::engine::direct_hbm::card_dram_for(
-                            crate::engine::direct_hbm::Placement::Pci(&single),
-                        )
-                        .map_err(|e| Refusal::Other(format!("Direct alias {id}: {e}")))?
-                    } else {
-                        capacity
-                    };
-                    (Some(single), dram)
-                }
-                None => (None, capacity),
-            };
-            cal.cards = cal_cards;
-            cal.card_at = None;
-            let usable = match (
-                cal_capacity.map(crate::engine::direct_hbm::limit_of),
-                engine.hbm_limit_bytes,
-            ) {
-                (Some(c), Some(u)) => Some(c.min(u)),
-                (a, b) => a.or(b),
-            };
-            cal.hbm_limit_bytes = usable;
-            let map_err = |e: String| {
-                if crate::engine::direct_hbm::is_no_room(&e) {
-                    Refusal::Room(format!("Direct alias {id}: first-load FP8 calibration in BF16 does not fit: {e}"))
-                } else {
-                    Refusal::Other(format!("Direct alias {id}: first-load FP8 calibration: {e}"))
-                }
-            };
-            let bytes = match spec.family {
-                ModelFamily::Gemma4 => crate::engine::gemma4::direct::calibration_bytes(&cal, usable).map_err(map_err)?,
-                ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-                    crate::engine::qwen3::direct::serving_bytes(&cal, false).map_err(map_err)?
-                }
-                ModelFamily::MuseGlimmer => crate::engine::muse_glimmer::direct::serving_bytes_for(&cal, false).map_err(map_err)?,
-                ModelFamily::Qwen4Moe => {
-                    let measured = Qwen3Config {
-                        precision: crate::engine::fp8_graph::WeightPrecision::Bf16,
-                        fp8_calibrate: false,
-                        prefix_slots: 0,
-                        ..cal
-                    };
-                    let mut q4_spec = spec;
-                    q4_spec.moe_routed = true;
-                    crate::engine::qwen4::direct::resolve_formats(&measured, &mut q4_spec).map_err(map_err)?;
-                    crate::engine::qwen4::direct::Options::TOKEN
-                        .verifier_bytes(&q4_spec, &measured, false)
-                        .map_err(map_err)?
-                }
-                _ => return Ok(()),
-            };
-            if let Some(usable) = usable.filter(|&n| n < bytes) {
-                use crate::engine::direct_hbm::gib;
-                return Err(Refusal::Room(format!(
-                    "{id} needs {:.2} GiB of card memory to measure its FP8 activation scales in BF16 (first load), {:.0} MiB more than the {:.2} GiB a load may use. Measure the table once with `gaudium --fp8-calibrate` on a larger card and name it with --fp8-act, or load in BF16.",
-                    gib(bytes),
-                    ((bytes - usable) as f64 / (1u64 << 20) as f64).ceil(),
-                    gib(usable),
-                )));
-            }
-            Ok(())
-        })
-    })
-}
-
 /// Measures the missing scale tables of a start. Before the first one is measured the whole start is planned
 /// as it is with them, so options, firmware, profiles or an unreadable card refuse it without a calibration.
-/// Each alias whose serving plan fits also validates its one-lane BF16 calibration plan before any child is
-/// started. Nothing is measured for a model whose serving plan is larger than the card: its table is returned,
-/// for the last plan, which refuses that model alone.
+/// Each alias whose serving plan fits also validates its one-lane BF16 calibration plan, and the firmware
+/// images of its own worker that the calibration runs on (`images_ready`), before any child is started.
+/// Nothing is measured for a model whose serving plan is larger than the card: its table is returned, for
+/// the last plan, which refuses that model alone.
 // TODO(rusty-bends-overhaul): `measure` runs only behind a passed serving plan of every alias and a passed
 // BF16 calibration plan for every alias to be calibrated.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1645,10 +1487,11 @@ pub(in crate::server) fn measure_first(
     owners: &PerFamily<Option<DirectAliases<'_>>>,
     choices: [Option<&str>; 2],
     lanes_ready: &dyn Fn() -> Result<(), String>,
+    images_ready: &dyn Fn(&Qwen3Config, Option<&std::path::Path>) -> Result<(), String>,
     capacity_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, Option<&std::path::Path>, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
-    measure_first_with(cfg, owners, choices, Some(lanes_ready), capacity_of, measure)
+    measure_first_with(cfg, owners, choices, Some((lanes_ready, images_ready)), capacity_of, measure)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -1657,7 +1500,7 @@ pub(in crate::server) fn measure_first_unpreflighted(
     owners: &PerFamily<Option<DirectAliases<'_>>>,
     choices: [Option<&str>; 2],
     capacity_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, Option<&std::path::Path>, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
     measure_first_with(cfg, owners, choices, None, capacity_of, measure)
 }
@@ -1667,9 +1510,9 @@ fn measure_first_with(
     cfg: &ServerConfig,
     owners: &PerFamily<Option<DirectAliases<'_>>>,
     choices: [Option<&str>; 2],
-    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+    firmware: Option<(&dyn Fn() -> Result<(), String>, &dyn Fn(&Qwen3Config, Option<&std::path::Path>) -> Result<(), String>)>,
     capacity_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, Option<&std::path::Path>, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
     super::super::check_startup_drafters(cfg)?;
     let mut due = Vec::new();
@@ -1687,10 +1530,10 @@ fn measure_first_with(
         return Ok(unmeasured);
     }
     let shared = cfg.card_queue.is_some();
-    let run = |id: &str, engine: &Qwen3Config, h6: &std::path::Path| measure(engine, h6, shared).map_err(|e| format!("Direct alias {id}: {e}"));
+    let run = |id: &str, engine: &Qwen3Config, h6: &std::path::Path, nic: Option<&std::path::Path>| measure(engine, h6, nic, shared).map_err(|e| format!("Direct alias {id}: {e}"));
     if shared {
         // (it measures nothing, and says how to make the table by hand)
-        due.iter().try_for_each(|(id, h6, engine, _)| run(id, engine, h6))?;
+        due.iter().try_for_each(|(id, h6, engine, _)| run(id, engine, h6, None))?;
         return Ok(unmeasured);
     }
     let capacities: BTreeMap<String, Result<Option<u64>, String>> = owners
@@ -1702,7 +1545,7 @@ fn measure_first_with(
     let cap_for = |id: &str| capacities.get(id).and_then(|r| r.as_ref().ok().copied().flatten());
     let tables = due.iter().map(|d| d.3.clone());
     let routes = crate::nic::options::planned_apart(|| crate::engine::quietly(|| crate::engine::fp8_pack::with_tables_to_come(tables, || {
-        planned_routes_for(&mut cfg.clone(), owners.clone(), choices, lanes_ready, &cap_for)
+        planned_routes_for(&mut cfg.clone(), owners.clone(), choices, firmware.map(|f| f.0), &cap_for)
     })))?;
     // (a wrong option is told first: it needs no card; then the aliases that would open one)
     let due_first = due.iter().map(|d| d.0).chain(capacities.keys());
@@ -1712,20 +1555,26 @@ fn measure_first_with(
     let mut to_measure = Vec::new();
     for (id, h6, engine, table) in due {
         let cap = cap_for(id);
-        if routes.get(id).is_some_and(|r| r.fits(id, cap).is_ok()) {
+        if let Some(route) = routes.get(id).filter(|r| r.fits(id, cap).is_ok()) {
             // Live calibration requires a real physical card capacity; optional `None` is only
             // for offline planning.
             if cap.is_none() {
                 return Err(format!("Direct alias {id}: {}", crate::engine::direct_hbm::NO_CARD));
             }
-            check_calibration_plan(&engine, id, cap).map_err(Refusal::text)?;
-            to_measure.push((id, h6, engine));
+            crate::engine::first_scales::check_calibration_plan(&engine, &format!("Direct alias {id}"), cap).map_err(Refusal::text)?;
+            to_measure.push((id, h6, engine, route.profile()));
         } else {
             unmeasured.insert(table);
         }
     }
-    for (id, h6, engine) in to_measure {
-        run(id, &engine, h6)?;
+    // (the firmware of all of them, before the first one takes card time)
+    if let Some((_, images_ready)) = firmware {
+        for (id, _, engine, nic) in &to_measure {
+            images_ready(engine, *nic).map_err(|e| format!("Direct alias {id}: {e}"))?;
+        }
+    }
+    for (id, h6, engine, nic) in to_measure {
+        run(id, &engine, h6, nic)?;
     }
     Ok(unmeasured)
 }
@@ -2439,7 +2288,7 @@ fn run_routed_server_inner(
         let lanes_ready: &dyn Fn() -> Result<(), String> = &crate::engine::qwen4::direct::worker::preflight_lanes;
         // (the mock engine has no card to measure on)
         let unmeasured = if cfg.mock_engine.is_none() {
-            measure_first(&cfg, &owners, [reader, schedule], lanes_ready, &super::super::context::capacity_for, &crate::engine::first_scales::ensure)?
+            measure_first(&cfg, &owners, [reader, schedule], lanes_ready, &crate::engine::first_scales::check_images, &super::super::context::capacity_for, &crate::engine::first_scales::ensure)?
         } else {
             BTreeSet::new()
         };
@@ -3015,7 +2864,7 @@ mod tests {
         // pools are not a load's. A plan between the two passed the start and failed its load.
         const G: u64 = 1 << 30;
         let q4_of = |bytes| Route::Qwen4 { h6: "h6".into(), profile: None, bytes };
-        let card = 95 * G + crate::engine::direct_hbm::SCAL_POOLS;
+        let card = 95 * G + crate::engine::direct_hbm::SCAL_OVERHEAD;
         assert!(q4_of(95 * G).check_memory("df", Some(card)).is_ok());
         assert!(q4_of(200 * G).check_memory("df", None).is_ok(), "an unknown card refuses nothing");
         let e = q4_of(95 * G + 1).check_memory("df", Some(card)).unwrap_err();
