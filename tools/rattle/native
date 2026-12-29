@@ -21,6 +21,7 @@ SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROCESS_ASM = ENGINE / "both/src/process/spawn_x86_64.S"
+STREAM_ASM = ENGINE / "card/src/synapse/xfer/stream_x86_64.s"
 MEDIA = [
     SNAPSHOT,
     FILES,
@@ -31,6 +32,10 @@ MEDIA = [
 DECODER_CHECK = "gaudium_decoder_check"
 PROGRAMS = {
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
+    "stream-check": [
+        ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
+        ("gaudium_stream_check", "card/tests/stream_contract.rs"),
+    ],
     "checkpoint": [
         SNAPSHOT,
         FILES,
@@ -51,13 +56,15 @@ def source_hash(crates):
     digest = hashlib.sha256()
     for name, entry in crates:
         root = ENGINE / entry
-        files = [root] if name == "gaudium_tokens" else sorted(
+        files = [root] if name in {"gaudium_tokens", "gaudium_stream", "gaudium_stream_check"} else sorted(
             p for p in root.parent.rglob("*") if p.suffix in {".rs", ".rt"} and p.is_file()
         )
         if name == "gaudium_pictures":
             files.append(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
         if name == BOTH[0]:
             files.append(PROCESS_ASM)
+        if name == "gaudium_stream":
+            files.append(STREAM_ASM)
         for path in files:
             digest.update(f"{identity.sha256_file(path)}  {path.relative_to(ENGINE.parent)}\n".encode())
     return digest.hexdigest()
@@ -125,8 +132,10 @@ def compile_program(crates, tool, work, binary):
     for name, entry in crates:
         print(f"OpenRattle {name}", file=sys.stderr)
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
-        if name in {"gaudium_base", "gaudium_both"}:
+        if name in {"gaudium_base", "gaudium_both", "gaudium_stream"}:
             args.extend(["--feature", f"{name}/openrattle-native"])
+        if name == "gaudium_stream":
+            assembly.append(STREAM_ASM)
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
             # Only the contract can spawn intentionally misbehaving decoders.
             args.extend(["--feature", f"{name}/test-support"])

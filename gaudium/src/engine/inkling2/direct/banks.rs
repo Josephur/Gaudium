@@ -7,7 +7,7 @@ use super::kernels::{self, Call};
 use super::lower::{Buffer, Lowered, Op, Operand, Work};
 use crate::engine::direct_experts::pieces::PIECES;
 use crate::engine::inkling2::{packer, IkDims, IK_BANK_DN, IK_BANK_GU, IK_BANK_SCALE};
-use crate::synapse::ffi::SynDataType as Ty;
+use crate::graph::DataType as Ty;
 use std::borrow::Cow;
 
 /// The decoding table of the four-bit codes.

@@ -33,19 +33,20 @@ impl NemoChonkSpec {
     /// This model with the scan of its V2 experts, where `formats` place them by it. The parent can
     /// create a missing scan. Workers can only open a complete, verified one.
     pub(crate) fn with_scan(mut self, formats: &StageFormats, build: bool) -> Result<Self, String> {
-        self.v2_census = if formats.v2_compact == Mode::Off {
+        let census = if formats.v2_compact == Mode::Off {
             None
         } else {
             let dir = self.checkpoint_dir.as_deref().ok_or_else(|| format!("{ENV} needs a checkpoint"))?;
             Some(Census::load(&self, dir, [formats.dense, formats.moe_latent], build)?.into())
         };
+        self.set_v2_census(census);
         Ok(self)
     }
 }
 
 // TODO(rusty-bends-overhaul): a plan by the scan exists only for a load that asked for it, and none without.
 pub(super) fn require_scan(spec: &NemoChonkSpec, formats: &StageFormats) -> Result<(), String> {
-    match (formats.v2_compact != Mode::Off, spec.v2_census.is_some()) {
+    match (formats.v2_compact != Mode::Off, spec.v2_census().is_some()) {
         (true, false) => Err(format!("{ENV} requires a checkpoint-backed V2 scan")),
         (false, true) => Err(format!("a V2 scan without {ENV}")),
         _ => Ok(()),
@@ -61,7 +62,7 @@ pub(crate) fn charge(
     req: &mut PlacementRequest,
 ) -> Result<(), String> {
     require_scan(spec, formats)?;
-    if spec.v2_census.is_none() {
+    if spec.v2_census().is_none() {
         return Ok(());
     }
     // TODO(rusty-bends-overhaul): the opener uses the stock command pool even for multiple lanes.
@@ -140,7 +141,7 @@ pub(crate) fn place(
     beside: Option<BlockWorkspace>,
 ) -> Result<PlacementPlan, String> {
     require_scan(spec, formats)?;
-    if spec.v2_census.is_none() {
+    if spec.v2_census().is_none() {
         return plan_placement_in(req, beside, None);
     }
     place_compact(spec, req, state, formats, formats.v2_compact, beside)
@@ -155,7 +156,7 @@ pub(crate) fn decode_placement(
     // The drafter is session-resident. Plan for a full default speculation cycle
     // even if individual requests stop early or use fewer draft steps.
     let work = super::speed::Work::for_decode(spec, formats, req.drafter.weights != 0)?;
-    let scan = spec.v2_census.as_ref().ok_or("missing V2 census")?;
+    let scan = spec.v2_census().ok_or("missing V2 census")?;
     // TODO(rusty-bends-overhaul): the orders of a V2 step need experts on every rank. The invalid
     // score exceeds every deviation and must never survive admission.
     let invalid = u64::MAX - 1;
