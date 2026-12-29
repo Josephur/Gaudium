@@ -138,31 +138,8 @@ pub fn child_command(
     let model_path = PathBuf::from(&model);
     let engine = detect_row_engine(&model_path, row, &parsed_flags)?;
     let mut plan = plan_for_engine(engine, suite, &parsed_flags)?;
-    if let Some(parse) = opts.parse_generate_flags {
-        let method_args: Vec<String> = method
-            .args
-            .iter()
-            .map(&subst)
-            .collect::<Result<_, _>>()?;
-        let method_flags = parse(&method_args)?;
-        plan.opt_in_forks = Some(method.opt_in_with_flags(&method_flags));
-    }
 
-    if let Some(parse) = opts.parse_generate_flags {
-        let family_count = FAMILIES
-            .iter()
-            .filter(|t| parsed_flags.iter().any(|f| f == t.flag))
-            .count();
-        if family_count > 1 || (opts.h6.is_some() && family_count > 0) {
-            return Err("select only one Direct backend and H6 file for this checkpoint".into());
-        }
-        if family_count > 0 {
-            let mut probe = row_extra.clone();
-            probe.extend(["--h6".into(), "probe".into()]);
-            if parse(&probe).is_err_and(|e| e.contains("duplicate --h6")) {
-                return Err("select only one Direct backend and H6 file for this checkpoint".into());
-            }
-        }
+    if opts.parse_generate_flags.is_some() {
         if parsed_flags.iter().any(|f| f == "--model") {
             return Err("duplicate --model: vision-suite sets --model per row".into());
         }
@@ -174,11 +151,6 @@ pub fn child_command(
             && parsed_flags.iter().any(|f| f == "--cache-dir")
         {
             return Err("duplicate --cache-dir: given both to --vision-suite and in row/forwarded options".into());
-        }
-        if plan.after_request_index.is_none()
-            && parsed_flags.iter().any(|f| f == "--after-ids-file")
-        {
-            return Err("give --after-ids-file or --after-prompt-file, not both".into());
         }
     }
 
@@ -220,11 +192,17 @@ pub fn child_command(
     // Validate the full assembled child command line (suite flags, manifest args,
     // forwarded args, and manifest samplings together, including whole-line requirements
     // like `--dfusion-file`, `--force-tokens-file` for `--score-rows`, and `--spec`)
-    // before creating `--out` or spawning any child.
-    if let Some(validate) = opts.validate_child_command {
-        validate(&a)?;
+    // before creating `--out` or spawning any child, and derive opt-in fork status from
+    // the final effective parsed options.
+    let final_flags = if let Some(validate) = opts.validate_child_command {
+        Some(validate(&a)?)
     } else if let Some(parse) = opts.parse_generate_flags {
-        parse(&a[1..])?;
+        Some(parse(&a[1..])?)
+    } else {
+        None
+    };
+    if let Some(flags) = &final_flags {
+        plan.opt_in_forks = Some(method.opt_in_with_flags(flags));
     }
     Ok(ChildCommand {
         model_path,
