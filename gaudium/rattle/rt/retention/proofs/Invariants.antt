@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+-- As `proofs/Invariants/Retention.antt` of the library, for the same functions in this crate.
+from Rattle.retention_sizing.crate.given use
+    sizing-fill-given,
+    sizing-shelf-given
+from Rattle.retention_sizing.specs use on_shelf
+from RattleGenerated.Prelude use Some, false, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≡◌
+from native.List use get_elem?
+
+abbrev pub sizing-fill {𝓁} : sizing-fill-given {𝓁, _}
+sizing-fill = record {
+  loop-i = λ now. (at : ℕ) → (chunk : ℕ) → (size : _) → at < now.i →
+    get_elem? now.chunk_bytes.now at ≡ Some chunk → get_elem? now.caches.old at ≡ Some size →
+    (size.ok ≡ true → size.bytes ≡ now.chunks * chunk) × (size.ok ≡ false → 18446744073709551615 < now.chunks * chunk);
+}
+
+abbrev pub sizing-shelf {𝓁} : sizing-shelf-given {𝓁, _}
+sizing-shelf = record {
+  loop-chunk = λ now. now.total + on_shelf now.chunks now.chunk-iterator ≡ on_shelf now.chunks now.chunk_bytes.now;
+}

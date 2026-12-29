@@ -777,13 +777,28 @@ impl BatchLayout {
     // each holds a lane's ring block or whole chunks of its paged caches.
     fn keeping(mut self, keep: LaneKeep) -> Result<Self> {
         let Some(m) = self.model.as_ref().filter(|_| keep.slots > 0) else { return Ok(self) };
-        let plan = keep.retention(self.lanes.into(), slot_bytes(&m.rings), KV_CHUNK.into())?;
-        let mut sizes = Vec::new();
-        for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
+        // One chunk of K and of V of every full layer, in the order of the shelves. A chunk that cannot be
+        // read ends the list, and is the refusal once the sizes before it have had theirs.
+        let (mut chunk_bytes, mut unread) = (Vec::new(), None);
+        'layers: for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
             let layer = &m.layers[l];
-            sizes.push((plan.cache_bytes(layer.k_chunk(0)?.bytes())?, plan.cache_bytes(layer.v_chunk(0)?.bytes())?));
+            for chunk in [layer.k_chunk(0), layer.v_chunk(0)] {
+                match chunk {
+                    Ok(chunk) => chunk_bytes.push(chunk.bytes()),
+                    Err(e) => {
+                        unread = Some(e);
+                        break 'layers;
+                    }
+                }
+            }
         }
-        let bytes = plan.packed_bytes(sizes.iter().flat_map(|&(k, v)| [k, v]))?;
+        let plan = keep.retention(self.lanes.into(), slot_bytes(&m.rings), KV_CHUNK.into(), &chunk_bytes)?;
+        let held = (0..chunk_bytes.len()).map(|cache| plan.cache_bytes(cache)).collect::<std::result::Result<Vec<u64>, _>>()?;
+        if let Some(e) = unread {
+            return Err(e);
+        }
+        let sizes: Vec<(u64, u64)> = held.chunks_exact(2).map(|kv| (kv[0], kv[1])).collect();
+        let bytes = plan.packed_bytes()?;
         let all = Arena::hbm(self.base + self.total_bytes, bytes)?.backing();
         let mut at = 0;
         let mut take = |bytes: u64| -> Result<Span> {
