@@ -35,10 +35,10 @@ use crate::engine::packer::WeightPacker;
 use crate::engine::shared::wave_graph::{add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
 use crate::synapse::device::{HpuDevice, PinnedBuf};
-use crate::synapse::ffi::{SynDataType, SynapseApi};
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::synapse::ffi::SynapseApi;
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
@@ -298,7 +298,7 @@ const TOPK: u64 = 16;
 const TOPK_CH: u64 = 32;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
 pub use super::draft_context::ROPE_PAD;
-use super::draft_context::{rope_tables, write_slots, context_inputs};
+use super::draft_context::{context_inputs_graph, rope_tables, write_slots};
 
 /// The checkpoint contract read from `<draft dir>/config.json`.
 #[derive(Debug, Clone, PartialEq)]
@@ -873,7 +873,7 @@ pub fn fp8_site(l: usize, what: &str) -> String {
 /// in a batched step).
 #[allow(clippy::too_many_arguments)]
 fn d_gemm_p(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     x: TensorId,
@@ -889,7 +889,7 @@ fn d_gemm_p(
 
 #[allow(clippy::too_many_arguments)]
 fn d_gemm_p_interm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     x: TensorId,
@@ -905,7 +905,7 @@ fn d_gemm_p_interm(
 
 #[allow(clippy::too_many_arguments)]
 fn d_gemm_p_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     x: TensorId,
@@ -932,7 +932,7 @@ fn d_gemm_p_as(
 /// every product that reads the site shares.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_fp8_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     x: TensorId,
     w_name: &str,
@@ -993,7 +993,7 @@ pub(super) fn append_fp8_linear(
 // ============================================================================
 
 fn d_rmsnorm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     y_name: &str,
@@ -1004,7 +1004,7 @@ fn d_rmsnorm(
 }
 
 fn d_rmsnorm_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     y_name: &str,
@@ -1026,7 +1026,7 @@ fn d_rmsnorm_as(
 /// Context K/V of every drafter layer for `t` target rows (`hs[i]` = output residual of tap `i`).
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     dc: &DSpineCfg,
     hs: &[TensorId],
     t: u64,
@@ -1044,7 +1044,7 @@ pub fn append_ctx_pass(
 /// (one lane's in a batched step); the weights keep their names.
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass_p(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     hs: &[TensorId],
@@ -1080,7 +1080,7 @@ pub struct CtxSlot {
 /// `x {d, sum widths}` as one tensor per slot of `widths[j]` columns (intermediates named by
 /// `name(j)`); a single slot is `x` itself.
 pub fn split_slot_cols(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     dt: SynDataType,
     d: u64,
@@ -1097,7 +1097,7 @@ pub fn split_slot_cols(
 /// `x {d, sum widths}` as one intermediate `{d, widths[j]}` per group (named by `name(j)`), always
 /// through a split node, even for one group.
 fn split_cols_by(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     dt: SynDataType,
     d: u64,
@@ -1116,7 +1116,7 @@ fn split_cols_by(
 
 /// The groups of `x {d, sum ts}` as intermediates `{d, ts[j]}` named `<name>_g<j>`, split by the
 /// node `<name>_split` (also for one group): the lane graphs of every family.
-pub fn split_groups(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, d: u64, ts: &[u64], name: &str) -> Vec<TensorId> {
+pub fn split_groups(gb: &mut NeutralGraph, x: TensorId, dt: SynDataType, d: u64, ts: &[u64], name: &str) -> Vec<TensorId> {
     split_cols_by(gb, x, dt, d, ts, &format!("{name}_split"), |j| format!("{name}_g{j}"))
 }
 
@@ -1130,7 +1130,7 @@ pub fn packed_rows(widths: &[u64]) -> u64 {
 /// The slots' tensors `{d, w_j}` side by side as one `{d, sum w_j}` (an intermediate `name`);
 /// a single slot's is its own tensor.
 pub fn cat_slot_cols(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     parts: &[TensorId],
     dt: SynDataType,
     dims: &[u64],
@@ -1152,7 +1152,7 @@ pub fn cat_slot_cols(
 /// whose prefix it is, this is the single-stream pass.
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     dc: &DSpineCfg,
     hs: &[TensorId],
@@ -1242,7 +1242,7 @@ pub struct BlkSlot {
 /// layer.
 #[allow(clippy::too_many_arguments)]
 fn append_spine_layer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     slots: &[BlkSlot],
     dc: &DSpineCfg,
@@ -1574,7 +1574,7 @@ pub const CWALK_ALPHA: f32 = 1.0;
 /// same kernel (a flag of `samp_i`). The drafts stay proposals either way.
 #[allow(clippy::too_many_arguments)]
 pub fn append_block_pass(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DSpineCfg,
     ids_blk: TensorId,
@@ -1596,7 +1596,7 @@ pub fn append_block_pass(
 /// batched step.
 #[allow(clippy::too_many_arguments)]
 pub fn append_block_pass_p(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     spec: &ModelSpec,
     dc: &DSpineCfg,
@@ -1630,7 +1630,7 @@ pub fn append_block_pass_p(
 /// each slot's drafts.
 #[allow(clippy::too_many_arguments)]
 pub fn append_block_pass_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     spec: &ModelSpec,
     dc: &DSpineCfg,
@@ -1796,7 +1796,7 @@ pub fn append_block_pass_slots(
 /// Draft-vocabulary row indices `li` (`dims`) -> token ids through the table `table` `{1, nvd}`,
 /// as the persistent tensor `name`.
 pub(super) fn append_dv_map(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     li: TensorId,
     dims: &[u64],
     name: &str,
@@ -1824,7 +1824,7 @@ pub(super) fn append_dv_map(
 /// rows, the next block anchored on the bonus token at `cursor_out`, and the next step's ids.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DSpineCfg,
     taps: &[TensorId],
@@ -1848,7 +1848,7 @@ pub fn append_step_drafter(
 /// context bound and next ids named after `pfx`, its sampler parameters `samp`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter_p(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     spec: &ModelSpec,
     dc: &DSpineCfg,
@@ -1897,7 +1897,7 @@ pub struct StepSlot {
 /// drafter section.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     spec: &ModelSpec,
     dc: &DSpineCfg,
@@ -1976,7 +1976,7 @@ pub const LOOKUP_HIST_OUT: &str = "pl_hist_out";
 /// the chain's valid rows in [`GATE_WALK`], and the tail writes the step's `a_out` = the accepted
 /// row and the valid rows with the lookup rows counted when the chain is whole and a match exists.
 pub fn append_lookup_tail(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lt: &crate::engine::shared::spec::lookup::LookupTail,
     ids: TensorId,
     cursor: TensorId,
@@ -2060,6 +2060,22 @@ pub fn append_lookup_tail(
     );
 }
 
+/// Neutral drafter context graph for a prefill tile of `t` rows.
+pub fn build_ctx_graph_ir(
+    spec: &ModelSpec,
+    dc: &DSpineCfg,
+    t: u64,
+    lmax: u64,
+    elf_hashes: &[(String, String)],
+) -> NeutralGraph {
+    context_inputs_graph(
+        format!("g_spec_dsctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
+        |gb, hs, cursor, depth, nofix, rc, rs| {
+            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
+        },
+    )
+}
+
 /// Drafter context for a prefill tile of `t` rows (`df_tap{i}` = the tile's tap outputs).
 pub fn build_ctx_graph(
     spec: &ModelSpec,
@@ -2068,24 +2084,18 @@ pub fn build_ctx_graph(
     lmax: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    context_inputs(
-        format!("g_spec_dsctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
-        |gb, hs, cursor, depth, nofix, rc, rs| {
-            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
-        },
-    )
+    build_ctx_graph_ir(spec, dc, t, lmax, elf_hashes).into()
 }
 
-/// The first draft block after the prefill (anchor = the prefill's token at position `P`).
-/// `coupled`: the first block of a sampled request (`g_spec_dsblk0s`, the coupled walk).
-pub fn build_block0_graph(
+/// Neutral first draft block graph after prefill (anchor = the prefill's token at position `P`).
+pub fn build_block0_graph_ir(
     spec: &ModelSpec,
     dc: &DSpineCfg,
     lmax: u64,
     elf_hashes: &[(String, String)],
     coupled: bool,
-) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(if coupled {
+) -> NeutralGraph {
+    let mut gb = NeutralGraph::new(if coupled {
         "g_spec_dsblk0s"
     } else {
         "g_spec_dsblk0"
@@ -2101,6 +2111,18 @@ pub fn build_block0_graph(
         &mut gb, spec, dc, ids_blk, cur_blk, nofix, rc, rs, lmax, coupled,
     );
     gb
+}
+
+/// The first draft block after the prefill (anchor = the prefill's token at position `P`).
+/// `coupled`: the first block of a sampled request (`g_spec_dsblk0s`, the coupled walk).
+pub fn build_block0_graph(
+    spec: &ModelSpec,
+    dc: &DSpineCfg,
+    lmax: u64,
+    elf_hashes: &[(String, String)],
+    coupled: bool,
+) -> GraphBuilder {
+    build_block0_graph_ir(spec, dc, lmax, elf_hashes, coupled).into()
 }
 
 // ============================================================================
@@ -3311,7 +3333,7 @@ pub(crate) mod tests {
     /// #180: every cache a node of `gb` writes in part (K/V caches, the drafter's context caches,
     /// its block caches) is a kept tensor, and the graph compiles with the compiler's
     /// persistent-output reuse off. Returns how many such outputs it found.
-    pub(crate) fn assert_partial_caches_kept(gb: &GraphBuilder) -> usize {
+    pub(crate) fn assert_partial_caches_kept(gb: &NeutralGraph) -> usize {
         let kept = gb.kept_names();
         let mut n = 0;
         for node in gb.node_io_views() {

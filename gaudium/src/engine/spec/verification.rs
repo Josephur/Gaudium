@@ -7,7 +7,7 @@ use super::*;
 /// written to `S_ckpt` / `cs_ckpt` (flags: per-row checkpoints, final `S_out` / `cs_out` skipped).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_linear_layer_ckpt(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -42,7 +42,7 @@ pub(super) fn append_linear_layer_ckpt(
 /// batched step).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_ckpt_core(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qkvz: TensorId,
     ba: TensorId,
@@ -157,7 +157,7 @@ pub(crate) fn append_gdn_ckpt_core(
 /// `spfx[j]` its tensors' prefix (which also names its lane's state buffers).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_ckpt_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qkvz: TensorId,
     ba: TensorId,
@@ -174,7 +174,7 @@ pub(crate) fn append_gdn_ckpt_slots(
     let hvp = spec.gdn_hvp();
     let rows = dspine::packed_rows(widths);
     let f32t = SynDataType::Float;
-    let split = |gb: &mut GraphBuilder, x: TensorId, dims: &[u64], axis: usize, name: &str| -> Vec<TensorId> {
+    let split = |gb: &mut NeutralGraph, x: TensorId, dims: &[u64], axis: usize, name: &str| -> Vec<TensorId> {
         let parts: Vec<TensorId> = widths
             .iter()
             .enumerate()
@@ -292,7 +292,7 @@ pub(crate) fn post_call_groups(widths: &[u64], limit: u64) -> Vec<std::ops::Rang
 /// slots are grouped into calls of at most [`GDN_POST_ROWS`] rows (each row is normed on its own)
 /// -> `core {hv * dl, rows}`.
 pub(crate) fn append_gdn_post_groups(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     os: &[TensorId],
     qkvz: TensorId,
@@ -348,6 +348,19 @@ pub(crate) fn append_gdn_post_groups(
     core
 }
 
+/// Neutral speculative step graph for `t` verify rows over `nch` KV chunks.
+pub(crate) fn build_spec_step_graph_ir(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    t: u64,
+    ns: u64,
+    drafter: Option<&dspine::DSpineCfg>,
+    elf_hashes: &[(String, String)],
+) -> NeutralGraph {
+    build_spec_step_graph_as_ir(spec, lmax, nch, t, ns, drafter, elf_hashes, false)
+}
+
 /// Builds the speculative step graph for `t` verify rows over `nch` KV chunks.
 ///
 /// `ns` = slots of the DeltaNet state rings (the widest step's rows), `drafter` = the device
@@ -361,7 +374,7 @@ pub fn build_spec_step_graph(
     drafter: Option<&dspine::DSpineCfg>,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    build_spec_step_graph_as(spec, lmax, nch, t, ns, drafter, elf_hashes, false)
+    build_spec_step_graph_as_ir(spec, lmax, nch, t, ns, drafter, elf_hashes, false).into()
 }
 
 /// [`build_spec_step_graph`], or (`sampled`) the step of a sampled request: every verify row
@@ -379,6 +392,20 @@ pub fn build_spec_step_graph_as(
     elf_hashes: &[(String, String)],
     sampled: bool,
 ) -> GraphBuilder {
+    build_spec_step_graph_as_ir(spec, lmax, nch, t, ns, drafter, elf_hashes, sampled).into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_spec_step_graph_as_ir(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    t: u64,
+    ns: u64,
+    drafter: Option<&dspine::DSpineCfg>,
+    elf_hashes: &[(String, String)],
+    sampled: bool,
+) -> NeutralGraph {
     let kind = if drafter.is_some() { "ds" } else { "vf" };
     let fam = if sampled { "s" } else { "" };
     // [step] the replay form of the DeltaNet verify rows is a family of its own (other kernel,
@@ -397,7 +424,7 @@ pub fn build_spec_step_graph_as(
     // [step] checkpoint form with the vector-scalar row kernel (same family name: same graph
     // but for the kernel, which the fingerprint records)
     let gdn_fast = elf_hashes.iter().any(|(k, _)| k == GDNV_ELF);
-    let mut gb = GraphBuilder::new(format!("g_spec_{kind}{fam}_T{t}_C{nch}"));
+    let mut gb = NeutralGraph::new(format!("g_spec_{kind}{fam}_T{t}_C{nch}"));
     // The checkpointing DeltaNet layer builder below does not go through the K=0 layer builders
     // that select the weight precision, so select it for the whole step graph here.
     gb.set_fp8_weights(spec.fp8_weights);
