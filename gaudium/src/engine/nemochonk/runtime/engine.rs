@@ -474,18 +474,11 @@ pub const NEMOCHONK_MAX_CTX: u64 = 1_048_576;
 /// Resolves the ordered PCI card list from an explicit `--cards` option, `GAUDIUM_CARDS`, or
 /// `IG_PCI` (whitespace- or comma-separated).
 pub fn resolve_cards_list(explicit: Option<&str>) -> Result<String, String> {
-    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(s.split_whitespace().collect::<Vec<_>>().join(","));
-    }
-    for env_key in ["GAUDIUM_CARDS", "IG_PCI"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let joined = val.split_whitespace().collect::<Vec<_>>().join(",");
-            if !joined.is_empty() {
-                return Ok(joined);
-            }
-        }
-    }
-    Err("NemoChonk requires --cards <pci0[,pci1,...]> (or GAUDIUM_CARDS / IG_PCI)".into())
+    let blank = |s: &str| s.trim().is_empty();
+    crate::engine::multi_card::pci::named_cards(explicit.filter(|s| !blank(s)))
+        .or_else(|| std::env::var("IG_PCI").ok().filter(|s| !blank(s)))
+        .map(|list| list.split_whitespace().collect::<Vec<_>>().join(","))
+        .ok_or_else(|| "NemoChonk requires --cards <pci0[,pci1,...]> (or GAUDIUM_CARDS / IG_PCI)".into())
 }
 
 /// Resolved multi-card launch plan produced before opening any card.
