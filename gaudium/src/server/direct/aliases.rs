@@ -1736,8 +1736,9 @@ fn measure_first_with(
     let routes = crate::nic::options::planned_apart(|| crate::engine::quietly(|| crate::engine::fp8_pack::with_tables_to_come(tables, || {
         planned_routes_for(&mut cfg.clone(), owners.clone(), choices, lanes_ready, &cap_for)
     })))?;
-    // (a wrong option is told first: it needs no card)
-    for (id, cap) in &capacities {
+    // (a wrong option is told first: it needs no card; then the aliases that would open one)
+    let due_first = due.iter().map(|d| d.0).chain(capacities.keys());
+    for (id, cap) in due_first.filter_map(|id| capacities.get_key_value(id)) {
         cap.as_ref().map_err(|e| format!("Direct alias {id}: {e}"))?;
     }
     let mut to_measure = Vec::new();
@@ -1768,8 +1769,7 @@ fn measure_first_with(
 /// model of a configuration again.
 // TODO(rusty-bends-overhaul): images are left out only of a model that did not ask for any and fits
 // without them, and never without `images_left_out`.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::server) fn leave_out_images(cfg: &mut ServerConfig, routes: &mut Routes, capacity: Option<u64>, plan: &dyn Fn(&ServerConfig, &str) -> Option<Route>) {
     leave_out_images_for(cfg, routes, &|_| capacity, plan);
 }
@@ -2492,8 +2492,7 @@ fn run_routed_server_inner(
         // TODO(rusty-bends-overhaul): every routed alias has readable physical HBM before
         // the server reserves its listener, including aliases that use the default card.
         for (id, cap) in capacities {
-            cap.and_then(|bytes| bytes.ok_or_else(|| crate::engine::direct_hbm::NO_CARD.into()))
-                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            cap.map_err(|e| format!("Direct alias {id}: {e}"))?;
         }
         // Only a model on the graph runtime can use the vendor's decoder library.
         cfg.vdec.library &= cfg.models.iter().any(|m| {

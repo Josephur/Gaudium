@@ -939,6 +939,28 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
         assert!(!pending.exists() && trial.exists());
     }
 
+    // Weight edits and steering belong to a routed server too: the rules of a standalone model must
+    // not refuse them before the saved alias is checked. An option that no Direct model takes
+    // still ends the start first and leaves the registry alone.
+    let patch = c.0.join("edit.json");
+    std::fs::write(&patch, r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"zero"}]}"#).unwrap();
+    let steer = c.0.join("steer.json");
+    std::fs::write(&steer, r#"{"format":"gaudium-patch-1","name":"dimmer","title":"Refusal dimmer","model":"m","hidden":4,"x_base":128,"steer":{"layers":[{"layer":0,"direction":"AACAPwAAAAAAAAAAAAAAAA==","mean_base":2.0,"std_base":1.5,"mean_target":10.0}]}}"#).unwrap();
+    let named = format!("saved={}", patch.display());
+    let record = c.0.join("flight");
+    for (extra, taken) in [
+        (["--weight-patch", named.as_str()], true),
+        (["--steer", steer.to_str().unwrap()], true),
+        (["--flight-recorder", record.to_str().unwrap()], false),
+    ] {
+        std::fs::write(&pending, &line).unwrap();
+        let _ = std::fs::remove_file(&trial);
+        let rest = ["--serve", "--h6", h6, "--max-ctx", "16384", "--parallel", "saved=1", "--q4-direct-nic", nic];
+        let msg = run(&[&extra[..], &rest].concat());
+        assert_eq!(msg.contains("Direct alias saved requires Qwen4-35B-A3B"), taken, "{extra:?}: {msg}");
+        assert_eq!((pending.exists(), trial.exists()), (!taken, taken), "{extra:?}: {msg}");
+    }
+
     // Both the empty CLI and a CLI with only stock owners must carry the
     // explicit pair through restore. A batch cannot honor that pair.
     for mixed in [false, true] {

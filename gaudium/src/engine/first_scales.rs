@@ -117,21 +117,27 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     if shared {
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
     }
-    // Verify a physical card (selected PCI card(s) or default card) exists and reports HBM, and
-    // validate launcher substitutions (`{module}`) for every selected card before creating a probe
-    // file or spawning a calibration child.
-    super::direct_hbm::limit_for(cfg)?;
-    #[cfg(target_os = "linux")]
-    if let Some(list) = cfg.cards.as_deref() {
-        let (resolved, _) = super::direct_hbm::pci_placement_for(list)?;
-        super::multi_card::seat::check_launch_for(
-            std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
-            &resolved,
-        )?;
-    }
     // (before minutes of card time: the place takes a file)
     if table.is_symlink() {
         return Err(format!("FP8 weights need a table of activation scales, and {} is a link to a file that is not there: bring the file back or remove the link", table.display()));
+    }
+    // Verify a physical card (selected PCI card(s) or default card) exists and reports HBM, and
+    // validate launcher substitutions (`{module}`) for every selected card before creating a probe
+    // file or spawning a calibration child.
+    match cfg.cards.as_deref() {
+        Some(list) => {
+            let (resolved, _) = super::direct_hbm::pci_placement_for(list)?;
+            #[cfg(target_os = "linux")]
+            super::multi_card::seat::check_launch_for(
+                std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
+                &resolved,
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = resolved;
+        }
+        None => {
+            super::direct_hbm::limit_for(cfg)?;
+        }
     }
     let own = beside(&table).map_err(|e| {
         let dir = table.parent().unwrap_or(&table).display();

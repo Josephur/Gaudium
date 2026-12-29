@@ -2309,6 +2309,85 @@ mod direct_binding {
         [Some(DirectAliases { ids, h6, profile: None }), None, None, None, None, None]
     }
 
+    /// A machine without a card, or one whose card is resetting, takes no load that a check of its size could
+    /// have refused: neither at a start nor while the server runs.
+    #[test]
+    fn no_live_check_passes_without_a_readable_default_card() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, NO_CARD, TEST_CARD_BYTES};
+        use crate::server::{context, direct, formats, registry::register};
+        type Check<'a> = (&'a str, Box<dyn Fn() -> Result<(), String> + 'a>);
+
+        if alone_with(&[(ALONE_KEY, "no-default-card")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, _, h6, _, mut cfg) = direct_site("no-default-card");
+        cfg.kernels_dir = root.0.clone();
+        let cfg = cfg;
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, h6.clone()), DirectDefaults::default(), None, None);
+        let line = add_line("new", &q3_dir, 8192);
+        let request = json::parse_json(&line).unwrap();
+        let fp8 = json::parse_json(r#"{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"none","draft":null}"#).unwrap();
+        let state = build_embed_harness(&[("first", false, None)], 65_536, 64, 1, Vec::new(), None).h.state;
+        let absent = || TestFixture::from_cards(&[], Ok(None));
+        let readable = || TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        let scoped = |check: &dyn Fn() -> Result<(), String>| {
+            let selection = of();
+            let _scope = direct::scope_selection(&selection);
+            check()
+        };
+        let add = |formats| register(&cfg, &reg, &request, Some(&mut of()), formats, &[], &|| Ok(())).map(drop);
+        let checks: [Check; 6] = [
+            ("registration", Box::new(|| add(None))),
+            ("registration with formats", Box::new(|| add(Some(&fp8)))),
+            ("change of context", Box::new(|| scoped(&|| context::check(&context::with(&cfg, "first", 16_384)?.0, "first").map(drop)))),
+            ("change of formats", Box::new(|| scoped(&|| formats::record(&cfg, "first", &formats::asked(&cfg, "first", &fp8, &[])?).map(drop)))),
+            ("context screen", Box::new(|| scoped(&|| context::describe(&state, &cfg, "first").map(drop)))),
+            ("formats screen", Box::new(|| scoped(&|| formats::describe(&cfg, "first", &fp8, &[]).map(drop)))),
+        ];
+        for (what, check) in &checks {
+            // (it passes with a card, so nothing else refuses it without one)
+            with_test_probes(readable(), check).unwrap_or_else(|e| panic!("{what} with a card: {e}"));
+            let err = with_test_probes(absent(), check).expect_err(what);
+            assert!(err.contains(NO_CARD), "{what}: {err}");
+        }
+
+        // A restore fails as a whole and keeps the accepted entry for the next start.
+        publish(&reg, "active", &format!("{line}\n")).unwrap();
+        let (mut restored, mut selection) = (cfg.clone(), of());
+        let err = with_test_probes(absent(), || restore_from_with(&mut restored, &reg, Some(&mut selection))).unwrap_err();
+        assert!(err.contains("Direct alias new") && err.contains(NO_CARD), "{err}");
+        assert_eq!(ids_of(&restored), ["first"]);
+        assert!(selection.owner_for("new").is_none());
+        assert_eq!(with_test_probes(readable(), || restore_from_with(&mut restored, &reg, Some(&mut selection))), Ok(false));
+        assert_eq!(ids_of(&restored), ["first", "new"]);
+
+        // A standalone server reaches its listener with a card only.
+        let reservation = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut alone = cfg.clone();
+        alone.host = "127.0.0.1".into();
+        alone.port = reservation.local_addr().unwrap().port();
+        alone.lazy = true;
+        alone.per_model.clear();
+        alone.max_ctx = 4096;
+        alone.parallel = 1;
+        let mut q4 = alone.clone();
+        q4.models = vec![ModelSpecEntry { id: "q4".into(), dir: root.0.join("models/q4") }];
+        let starts: [Check; 2] = [
+            ("--q3-direct", Box::new(|| direct::run_dspine_server(alone.clone(), &["--q3-direct"], h6.clone(), None))),
+            ("--q4-direct", Box::new(|| direct::run_direct_server(q4.clone(), &["--q4-direct"], h6.clone(), None, None, None))),
+        ];
+        for (what, start) in &starts {
+            let err = with_test_probes(absent(), start).unwrap_err();
+            assert!(err.contains(NO_CARD), "{what}: {err}");
+            let err = with_test_probes(readable(), start).unwrap_err();
+            assert!(err.contains("bind 127.0.0.1:"), "{what} with a card: {err}");
+        }
+    }
+
     #[test]
     fn lazy_start_requires_readable_default_card() {
         use crate::engine::direct_hbm::{TestFixture, with_test_probes};

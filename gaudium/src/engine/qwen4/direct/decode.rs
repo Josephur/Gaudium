@@ -449,10 +449,9 @@ pub(in crate::engine) fn load_with_transport(
         Some(Firmware::Reports) => None,
         None => nic.map(Path::to_owned),
     };
-    let hbm_limit = draft
-        .is_some()
-        .then(|| crate::engine::direct_hbm::limit_for(cfg))
-        .transpose()?;
+    // TODO(rusty-bends-overhaul): no load opens a card whose size could not be read, also without a drafter.
+    let limit = crate::engine::direct_hbm::limit_for(cfg)?;
+    let hbm_limit = draft.is_some().then_some(limit);
     let load = Load {
         batch,
         vision: site,

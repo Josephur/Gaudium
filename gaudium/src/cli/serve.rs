@@ -1131,8 +1131,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         if !managed_registry || mock_engine.is_some() || defaults.h6.is_none() {
             return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
         }
-        super::direct::check_controls(
-            gaudium::engine::option_support::DirectEngine::Qwen4, turn.front(), q4_profile, stock_profile,
+        super::direct::check_restored_controls(
+            gaudium::engine::option_support::DirectEngine::Qwen4, turn.front(), models.is_empty(), q4_profile, stock_profile,
         );
     }
     // When a managed registry can still bind a stock-firmware Direct family (via common H6 or

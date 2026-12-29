@@ -94,7 +94,7 @@ pub(super) fn cards_well_formed(cfg: &ServerConfig, id: &str) -> bool {
 /// placement (never another alias's `--cards` list), takes the minimum when `id` spans cards,
 /// validates launcher substitutions (`{module}`) for every selected card of seat-launched families,
 /// and refuses any missing, unknown, duplicate, or unreadable selected card before device open.
-/// Default discovery on a cardless host returns `None`. Callers that serve a Direct alias require a size.
+/// A machine without a readable default card is such an error too ([`default_capacity`]).
 // TODO(rusty-bends-overhaul): capacity resolution for `id` depends only on `id`'s own placement.
 pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, String> {
     if cfg.mock_engine.is_some() {
@@ -115,16 +115,20 @@ pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, 
             }
             Ok(Some(dram))
         }
-        None => crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::Placement::Default),
+        None => default_capacity(cfg),
     }
 }
 
-/// Default single-card capacity when no specific model alias is named.
+/// The stated user HBM (bytes) of this process's default card. A server never goes on without it: `None`
+/// stands for a plan without a size, which only offline planning makes.
+// TODO(rusty-bends-overhaul): every live check of a load (start, restore, registration, change of context or
+// formats, model screen) gets the size of a card that is there or an error, never a skipped HBM check.
 pub(super) fn default_capacity(cfg: &ServerConfig) -> Result<Option<u64>, String> {
     if cfg.mock_engine.is_some() {
         return Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES));
     }
-    crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::Placement::Default)
+    use crate::engine::direct_hbm::{card_dram_for, Placement, NO_CARD};
+    card_dram_for(Placement::Default)?.map(Some).ok_or_else(|| NO_CARD.into())
 }
 
 /// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served
