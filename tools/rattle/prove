@@ -32,6 +32,8 @@ identity_env=$("$here/identity.py" --mode prove --format shell) || exit $?
 eval "$identity_env"
 
 [ -n "${RATTLE_PROOFS:-}" ] || die "RATTLE_PROOFS must be set to a Bazel output_user_root directory"
+# Resolve once, before changing workspaces, so relative roots also share actions.
+RATTLE_PROOFS=$(realpath -m -- "$RATTLE_PROOFS") || die "cannot resolve RATTLE_PROOFS"
 cd "$prove_dir" || die "cannot cd to $prove_dir"
 prove_dir_abs=$(pwd)
 
@@ -53,6 +55,7 @@ rm -f "$bep_file"
 trap 'rm -f "$bep_file"' EXIT
 
 bazel_args=(
+  "--disk_cache=$RATTLE_PROOFS/proof-actions"
   "--override_module=rattle=$RATTLE_HOME"
   "--@rattle//bazel:rattle=$expected_compiler_label"
   "--build_event_json_file=$bep_file"
@@ -68,6 +71,7 @@ fi
 
 s=$(date +%s%N)
 nice -n 10 "$bazel_bin" \
+  --bazelrc="$here/proof-cache.bazelrc" \
   --output_user_root="$RATTLE_PROOFS" \
   --host_jvm_args=-Xmx3g \
   --max_idle_secs=900 \

@@ -915,6 +915,7 @@ class ProveWrapperTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import shutil, sys\n"
             "from pathlib import Path\n"
+            "Path(__file__).with_suffix('.args').write_text('\\n'.join(sys.argv[1:]))\n"
             "for a in sys.argv[1:]:\n"
             '    if a.startswith("--build_event_json_file="):\n'
             f'        shutil.copyfile({str(bep_src)!r}, a.split("=", 1)[1])\n'
@@ -945,6 +946,56 @@ class ProveWrapperTests(unittest.TestCase):
             check=False,
         )
         return proc, report_file
+
+    def test_proof_cache_shared_across_workspaces_still_requires_build_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "proof root"
+            repo_cache = base / "repository cache"
+            rc = RATTLE_TOOLS / "proof-cache.bazelrc"
+            settings = rc.read_text().splitlines()
+            self.assertIn("build --experimental_disk_cache_gc_max_size=12G", settings)
+            self.assertIn("build --remote_download_outputs=all", settings)
+            self.assertIn("build --build_event_publish_all_actions", settings)
+
+            def check_args(workspace: Path) -> None:
+                args = (workspace / "fake_bazel.args").read_text().splitlines()
+                self.assertIn(f"--bazelrc={rc}", args[:args.index("build")])
+                self.assertIn(f"--disk_cache={root / 'proof-actions'}", args)
+                self.assertIn(f"--repository_cache={repo_cache}", args)
+
+            for name in ("first", "second"):
+                workspace = base / name
+                workspace.mkdir()
+                proc, report = self._run_prove_with_bep(
+                    workspace,
+                    [],
+                    stdout_lines=["INFO: 62 disk cache hit"],
+                    extra_env={
+                        "RATTLE_PROVE_DIR": str(workspace),
+                        "RATTLE_PROOFS": os.path.relpath(root),
+                        "RATTLE_REPO_CACHE": str(repo_cache),
+                    },
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("BEP did not record successful completion", proc.stderr)
+                self.assertEqual(json.loads(report.read_text())["status"], "failed")
+                check_args(workspace)
+
+            fixture = base / "first"
+            (fixture / "fake_bazel.args").unlink()
+            _, _, bep = verify_mod.run_bazel_build(
+                bazel_bin=str(fixture / "fake_bazel.py"),
+                workspace_dir=fixture,
+                output_user_root=root,
+                rattle_home=fixture / "tc" / "checkout" / "rattle",
+                target="//:asm_probe_lib",
+                jobs=1,
+                mem_mb=16000,
+                repo_cache=repo_cache,
+            )
+            check_args(fixture)
+            self.assertFalse(bep["target_success"])
 
     def _write_bound_pair(
         self,
