@@ -1,5 +1,5 @@
 {
- "about": "Quality suite variants for Muse-Glimmer-1.5-30B on its Direct-SCAL engine (tools/quality/quality.py --config ..., docs/quality.md). Run it with a --gaudium wrapper that appends `--mg-direct <H6>` to every --generate command; the fp8 variant reads the activation table `gaudium --fp8-calibrate --mg-direct <H6>` wrote to <model>-gaudium-pc.",
+ "about": "Quality suite variants for Muse-Glimmer-1.5-30B on its Direct-SCAL engine (tools/quality/quality.py --config ... --h6 <H6>, docs/quality.md). Pass --h6 <H6> (or set GAUDIUM_H6); the fp8 variant reads the activation table `gaudium --fp8-calibrate --h6 <H6>` wrote to <model>-gaudium-pc.",
  "model": "Muse-Glimmer-1.5-30B",
  "variants": [
   {"name": "bf16", "args": ["--precision", "bf16"]},

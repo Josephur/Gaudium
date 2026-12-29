@@ -6,9 +6,8 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 
-use super::recipe_prepare::RECIPE_IDLE_DWELL;
 use super::*;
-use crate::engine::{DecodeRecipe, GenParams, GenReport, PreparedDecodeRecipe};
+use crate::engine::{GenParams, GenReport};
 
 /// The plain text completion endpoints, on this file's harness.
 #[path = "../completion_http_tests.rs"]
@@ -63,7 +62,7 @@ mod nemochonk;
 mod nemochonk_insight_tests;
 mod nemochonk_media_tests;
 mod nemochonk_generation_tests;
-mod recipes;
+mod idle;
 mod routes;
 mod sampling;
 mod streaming;

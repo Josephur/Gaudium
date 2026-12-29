@@ -37,7 +37,7 @@ pub(super) fn props(state: &AppState, idx: usize, out: &mut String) {
 }
 
 // TODO(rusty-bends-overhaul): exclusive card_op + a ready inactive resident excludes all
-// lane sessions, model switches, prefill and recipe work throughout the transaction.
+// lane sessions, model switches, prefill and idle DFusion throughout the transaction.
 fn apply(state: &AppState, idx: usize, selection: Selection) -> Result<String, (u16, String)> {
     let id = &state.models[idx].id;
     let available = options().live_for(id);
