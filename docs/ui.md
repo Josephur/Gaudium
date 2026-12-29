@@ -37,8 +37,11 @@ anywhere is always shown. A grey one says which of two things it is, and tells t
 does not apply to this model, has no file on this machine or does not fit the card. Choosing one part can change
 another (FP8 values need FP8 weights in some models); the screen says what changed with it. Below the choice stand
 what the format covers, the card memory the load needs and a note when no card run of this combination is on record.
-New formats restart the server and are kept until you choose others. They need the same access as **Add model**; without it, and
-for models of the old engine, the screen shows what is loaded and lets you pick among the entries the server has. No choice loads or changes anything; only the button does. The running model
+Changing formats needs the same access as **Add model** and restarts the server. Saved formats are checked
+again at startup. If a saved choice has become unusable, the screen shows why it was skipped and reports
+the formats the server started with when the entry can still run. When format editing is unavailable,
+the screen shows the loaded formats and lets you pick among served entries.
+The screen applies your choices when you press the load button. The running model
 remains visible above your selection. Clicking outside,
 pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
 
@@ -53,23 +56,43 @@ If the server is away (a restart, a proxy's 502, 503 or 504, a lost connection),
 reachable, keeps your choices, tries again by itself and goes on when it is back. **Stop waiting** ends that. A server that stops can take
 minutes, because its worker closes the card first: the page then says what it waits for, in the words of `GET /health`.
 
-**Context size** has a slider and a field that takes any size (`131072`, `128k`, `1m`) up to the
-model's own maximum. The size this entry is set to and the model's maximum stand below it as two numbers, also
-where the size cannot be changed (then with the reason). The server runs the checks of its own start on the sizes and shows the largest
-one that passes. A Direct model plans its memory there, so a size that does not fit is refused with
-the memory it needs and the memory a load may use. A model that does not fit with the settings the
-server started with stays in the list: the screen shows the reason, its requests are refused with it, and a
-smaller size makes it available again. A Wave model plans its memory while it loads. If
-that load fails, the screen shows the error and goes back to the size the model had. A typed size
-rounds up to a multiple of 4,096. Applying a new size saves it,
-restarts the supervised server and loads the model. The size stays after later restarts. Changing it
-needs the same access as **Add model**.
+**Context size** has a slider and a field that accepts values such as `131072`, `128k` and `1m` up to
+the limit for the selected entry. The screen shows the configured total and the checkpoint's own maximum
+per slot, with a reason if editing is unavailable. The server runs startup checks on the offered sizes.
+For Direct entries it plans card memory for the selected settings and shows the largest size that fits
+when a card memory estimate is available. A refusal can include the memory required and the amount
+available. A listed entry that is refused at its current size can become available at a smaller size.
+The screen also warns if the chosen size leaves too little room for image input.
 
-**Add model** lists folders on the server. Pick one or paste a server path, give it a unique name
-and optionally set the context and drafter. **Add and load** saves the entry, restarts the supervised
-server and loads the new Wave model with automatic weight precision and one lane. Startup validation
-runs before the registry replaces the previous version. A successful start does not guarantee a
-successful device load. Check the engine status for load errors.
+The field rounds up to a multiple of 4,096 tokens within the entry's limit. Applying a new size needs
+the same access as **Add model**, restarts the supervised server and saves the size for later starts.
+If changing the context or formats of an existing entry passes startup checks but the device load
+fails, the screen reports the error and tries to restore the previous settings.
+
+**Add model** registers a text model. Pick a supported checkpoint folder or enter its absolute path
+on the server, inside a configured model store. For Direct text serving the folder needs a model
+configuration, tokenizer and Safetensors weights. The picker can also list GGUF files. Direct GGUF
+text loading is still pending. [Issue #783](https://github.com/Josephur/Gaudium/issues/783)
+
+Give the entry a unique name and optionally choose a drafter in a separate compatible checkpoint
+folder. The form starts at 4,096 tokens and one parallel slot (lane). The context is the total budget
+across all slots. With several slots, each gets an even share rounded down to a whole 4,096-token
+chunk. The form previews the split. Direct checks the lane count and context for the chosen checkpoint
+and settings. A new entry defaults to automatic weight precision, which the Direct load resolves
+from the checkpoint and its execution settings. Explicit per-model command-line settings take
+precedence over the registration defaults, and saved context and format changes are reapplied
+when they still pass startup checks.
+
+**Add and load** checks the files and Direct load settings before asking the supervisor to restart.
+The registry replaces its previous version after startup validation succeeds. If startup refuses a
+trial, the next supervised start uses the previous registry. Device loading follows startup
+validation, and the engine status reports any load error.
+
+Configure image-generation models at server startup and use the image composer at `/images.html`
+on a mixed server. [Image serving](qwen-image.md#mixed-serving)
+
+The mock engine still checks registration files and settings such as the name and context, then
+serves test replies without Direct admission or a card load.
 
 **Use DFusion** and **Learn from new replies** are separate. With learning off, inference uses a
 promoted draft when available and otherwise uses the base drafter. The saved draft list checks the

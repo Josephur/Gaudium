@@ -19,13 +19,13 @@ function Registration({ initial, cancel, apply, pending, folders }) {
     const auto = !form.id || form.id === name(form.path);
     update({ ...form, path, id:auto ? name(path) : form.id });
   };
-  return html`<div class="setup-fields"><strong>Add a model</strong>
-    <label>Model folder on the server<select value=${folders.includes(form.path) ? form.path : ''} disabled=${!!pending}
+  return html`<div class="setup-fields"><strong>Add a text model</strong>
+    <label>Checkpoint on the server<select value=${folders.includes(form.path) ? form.path : ''} disabled=${!!pending}
       onChange=${e => pick(e.target.value)}>
       <option value="">Choose a folder or enter a path below</option>
       ${folders.map(path => html`<option value=${path}>${path.split('/').pop()}</option>`)}
     </select></label>
-    <label>Model path<input type="text" value=${form.path} placeholder="Folder or GGUF file" disabled=${!!pending}
+    <label>Model path<input type="text" value=${form.path} placeholder="Absolute checkpoint folder path" disabled=${!!pending}
       onInput=${e => pick(e.target.value)} /></label>
     <label>Display name<input type="text" value=${form.id} placeholder="A unique name for this model" disabled=${!!pending}
       onInput=${e => update({ ...form,id:e.target.value })} /></label>
@@ -41,7 +41,8 @@ function Registration({ initial, cancel, apply, pending, folders }) {
         onInput=${e => update({ ...form,draft:e.target.value })} /></label>
       <datalist id="draft-choices">${folders.map(path => html`<option value=${path} />`)}</datalist></div>
     </details>
-    <small>Gaudium checks the files, saves the model and restarts the server to load it. New models use Wave and automatic precision; the slots share the context.</small>
+    <small>For Direct text serving, use a supported Safetensors checkpoint folder. Direct GGUF text loading is pending.
+      Weight precision defaults to Auto. Gaudium checks the files and settings before restarting to load the model.</small>
     <div class="setup-load"><button class="btn" disabled=${!!pending} onClick=${cancel}>Cancel</button>
       <button class="btn primary" disabled=${!!pending || !form.id.trim() || !form.path.trim() || !!split.error}
         onClick=${() => apply({ ...form, id:form.id.trim(), context:Number(form.context), parallel:split.slots })}>Add and load</button></div>
@@ -72,7 +73,7 @@ function ContextSize({ row, limits, error, managed, access, text, disabled, onCh
     <small id="setup-context-help">${error ? 'Context sizes could not be read: ' + error :
       !limits ? !managed ? 'It cannot be changed here: this server was started without model management.' :
         !access ? 'It cannot be changed over this address: a change restarts the server, so it is allowed only over HTTPS on the local network.' : 'Reading what this model supports…' :
-      html`${limits.fits < top ? limits.fits ? `Up to ${tokens(limits.fits)} ${limits.planned ? 'fit on this card' : 'pass the checks'} with the current settings.` : ' No size fits with the current settings.' : ''}${!limits.planned && ' Memory is checked while the model loads.'}
+      html`${limits.fits < top ? limits.fits ? `Up to ${tokens(limits.fits)} ${limits.planned ? 'fit on this card' : 'pass the checks'} with the current settings.` : ' No size passes the checks with the current settings.' : ''}${!limits.planned && ' A card memory estimate is unavailable for this entry.'}
         ${current !== typed.value && ` Now ${tokens(current)}.`}${typed.rounded && ` Rounds up to ${tokens(typed.value)}.`}`}</small>
     ${limits?.reason && html`<details class="engine-details"><summary>Why not more?</summary><small>${limits.reason}</small></details>`}
     ${text != null && typed.over && html`<small role="alert">${tokens(typed.value)} is more than fits now. If it does not load, the model keeps ${tokens(current)}.</small>`}
@@ -320,7 +321,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     </div>
     ${row.formatsLost && html`<p class="setup-down" role="alert">The formats chosen earlier were not loaded: ${row.formatsLost} The model has the formats the server was started with.</p>`}
     ${byFormats ? html`<${Formats} view=${view} checking=${view && !answer} note=${formatNote} error=${answer?.error} disabled=${!!pending || !!edit} onPick=${pickFormat} />` :
-      html`<small>${row.formatsLabel ? `Loads ${row.formatsLabel}. ` : ''}${!row.direct ? 'This entry runs on the old engine (or serves embeddings there). Its formats are fixed when the server starts.' :
+      html`<small>${row.formatsLabel ? `Loads ${row.formatsLabel}. ` : ''}${!row.direct ? 'This entry’s formats are set when the server starts.' :
         !catalog.management ? 'The formats cannot be changed here: this server was started without model management.' :
         !access ? 'The formats cannot be changed over this address: a change restarts the server, so it is allowed only over HTTPS on the local network.' : ''}</small>`}
     ${row.refused && !changeContext ? html`<p class="setup-down" role="alert">This model cannot run with these settings: ${row.refused}</p>` : null}

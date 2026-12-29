@@ -43,6 +43,16 @@ test('a load waits for a busy engine, can be stopped, and reports every other er
   assert.deepEqual(await run([fail(400), 'ok']), { status:400, calls:1 });
   assert.deepEqual(await run([fail(409), fail(409), 'ok'], 1), { status:409, calls:1 });
 });
+test('the registration form describes Direct text loading and its checkpoint requirements', () => {
+  const screen = readFileSync(new URL('../js/ui/setup.js', import.meta.url), 'utf8');
+  const form = screen.match(/function Registration\([\s\S]*?\n}/)?.[0] || '';
+  assert.match(form, /<strong>Add a text model<\/strong>/);
+  assert.match(form, /placeholder="Absolute checkpoint folder path"/);
+  assert.match(form, /For Direct text serving, use a supported Safetensors checkpoint folder\./);
+  assert.match(form, /Direct GGUF text loading is pending\./);
+  assert.match(form, /Weight precision defaults to Auto\./);
+  assert.doesNotMatch(form, /\bWave\b|Folder or GGUF file/);
+});
 test('the registration form previews the server\'s context split, from the same table', () => {
   const cases = JSON.parse(readFileSync(new URL('../../gaudium/tests/data/server/ctx_split.json', import.meta.url), 'utf8'));
   for (const c of cases) {
