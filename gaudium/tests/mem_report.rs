@@ -597,14 +597,11 @@ fn every_model_family_has_an_itemised_mem_report() {
             ModelFamily::Inkling2 => {
                 let spec = inkling2_spec();
                 assert_eq!(spec.family, family);
-                let (report, total) = inkling2::hbm_plan_report(&spec, 4096, 64).unwrap();
+                let (report, total) = inkling2::hbm_plan_report(&spec, 4096).unwrap();
                 assert_complete_report("Inkling2", &report, total);
-                assert!(report.part_bytes("target-moe") > 0);
-                assert!(report.part_bytes("target-gates") > 0);
-                assert!(report.part_bytes("rings") > 0);
-                assert!(report.part_bytes("conv-rings") > 0);
-                assert!(report.part_bytes("kv-target") > 0);
-                assert!(report.part_bytes("prefill-scratch") > 0);
+                for part in ["weights", "global K/V", "rings and histories", "step activations", "prompt scratch", "kernel code"] {
+                    assert!(report.part_bytes(part) > 0, "{part}");
+                }
             }
             ModelFamily::MuseGlimmer => {
                 let spec = ModelSpec::from_config_json(

@@ -3983,7 +3983,6 @@ impl Qwen3Engine {
                 .as_ref()
                 .ok_or("no Qwen speculative decode recipe")?
                 .lazy_step_graph(&self.spec, nch, key, sampled),
-            _ => return Err("invalid Qwen decode recipe key".into()),
         })
     }
 
