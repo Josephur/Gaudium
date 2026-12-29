@@ -171,12 +171,22 @@ impl Command {
     fn start(&mut self, capture: bool) -> io::Result<Child> {
         // Discard borrowed descriptor numbers on every exit, including failures
         // while encoding arguments or preparing the child's pipes.
-        let pass = std::mem::take(&mut self.pass);
+        let mut pass = std::mem::take(&mut self.pass);
         let mut args = Vec::new();
-        if let Some(parent) = self.queue_parent {
+        let handoff = if let Some(parent) = self.queue_parent {
+            if self.command.get_args().next() != Some(OsStr::new("lock")) {
+                return Err(bad_input());
+            }
+            let (reader, writer) = io::pipe()?;
+            let writer = linux::above_stdio(writer.as_raw_fd())?;
+            pass.push(writer.as_raw_fd());
             args.push(CString::new(WAITER).unwrap());
             args.push(CString::new(parent.to_string()).unwrap());
-        }
+            args.push(CString::new(writer.as_raw_fd().to_string()).unwrap());
+            Some((reader, writer))
+        } else {
+            None
+        };
         args.push(argument(self.command.get_program())?);
         for arg in self.command.get_args() {
             args.push(argument(arg)?);
@@ -214,13 +224,22 @@ impl Command {
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
-        Ok(Child {
+        let mut child = Child {
             pid,
-            status: None,
+            state: State::Running,
             stdin,
             stdout,
             stderr,
-        })
+        };
+        if let Some((reader, writer)) = handoff {
+            drop(writer);
+            if let Err(e) = await_exec(reader) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        Ok(child)
     }
 
     pub fn output(&mut self) -> io::Result<Output> {
@@ -243,7 +262,14 @@ pub struct Child {
     pub stdout: Option<io::PipeReader>,
     pub stderr: Option<io::PipeReader>,
     pid: i32,
-    status: Option<ExitStatus>,
+    state: State,
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Running,
+    Exited(ExitStatus),
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -273,19 +299,41 @@ impl Child {
         self.pid as u32
     }
 
-    // TODO(rusty-bends-overhaul): after waitpid reaps this child its PID is never signalled again.
+    // TODO(rusty-bends-overhaul): never signal a child after exit or loss of wait ownership.
     pub fn kill(&mut self) -> io::Result<()> {
-        if self.status.is_some() {
+        if !matches!(self.state, State::Running) {
             return Ok(());
         }
-        linux::stop(self.pid)
+        // Bind the handle first, then verify that the child is still ours.
+        // This also handles SIGCHLD ignored by the launching environment.
+        let handle = linux::pidfd(self.pid);
+        if self.try_wait()?.is_some() {
+            return Ok(());
+        }
+        linux::stop(&handle?)
     }
 
     fn reap(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
-        if self.status.is_none() {
-            self.status = linux::reap(self.pid, block)?.map(ExitStatus);
+        const ECHILD: i32 = 10;
+        match self.state {
+            State::Exited(status) => return Ok(Some(status)),
+            State::Lost => return Err(io::Error::from_raw_os_error(ECHILD)),
+            State::Running => {}
         }
-        Ok(self.status)
+        match linux::reap(self.pid, block) {
+            Ok(Some(word)) => {
+                let status = ExitStatus(word);
+                self.state = State::Exited(status);
+                Ok(Some(status))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                if error.raw_os_error() == Some(ECHILD) {
+                    self.state = State::Lost;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -316,6 +364,24 @@ impl Child {
     }
 }
 
+/// The launcher stays alive until the waiter has armed its death signal
+/// and the status pipe has closed on exec. A bare EOF is not success.
+fn await_exec(pipe: io::PipeReader) -> io::Result<()> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    pipe.take(9).read_to_end(&mut data)?;
+    let os_error = |bytes: &[u8]| {
+        let code = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        io::Error::from_raw_os_error(if code > 0 { code } else { 5 })
+    };
+    match data.as_slice() {
+        [0, 0, 0, 0] => Ok(()),
+        [0, 0, 0, 0, _, _, _, _] => Err(os_error(&data[4..])),
+        [_, _, _, _] => Err(os_error(&data)),
+        _ => Err(io::Error::from_raw_os_error(5)),
+    }
+}
+
 // posix_spawn cannot install a Linux parent-death signal. Only a queue
 // waiter re-enters the current image under this private argv[0]. It arms
 // the signal before replacing itself with the queue tool, retaining the PID.
@@ -329,10 +395,11 @@ pub fn run_queue_waiter() {
         return;
     }
     let parent = words.next().and_then(|s| s.to_str()?.parse::<i32>().ok());
+    let descriptor = words.next().and_then(|s| s.to_str()?.parse::<i32>().ok());
     let args: io::Result<Vec<_>> = words.map(|s| argument(&s)).collect();
-    if let (Some(parent), Ok(args)) = (parent, args) {
-        if parent > 0 && args.get(1).map(|s| s.as_bytes()) == Some(&b"lock"[..]) {
-            linux::exec_waiter(parent, &args);
+    if let (Some(parent), Some(fd), Ok(args)) = (parent, descriptor, args) {
+        if parent > 0 && fd >= 3 && args.get(1).map(|s| s.as_bytes()) == Some(&b"lock"[..]) {
+            linux::exec_waiter(parent, fd, &args);
         }
     }
     std::process::exit(126);

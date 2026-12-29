@@ -95,6 +95,25 @@ fn process_contract() {
 fn main() {
     gaudium_both::process::run_queue_waiter();
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("fixture-closed") {
+        // SAFETY: this isolated fixture owns the standard streams and exits
+        // without using them again. Its Unix socket pair must land at 0, 1.
+        for fd in [0, 1] {
+            // Either descriptor can already be closed by the test runner.
+            let _ = unsafe { close(fd) };
+        }
+        process_contract();
+        return;
+    }
+    if arg.as_deref() == Some("fixture-reaped") {
+        // SIGCHLD ignored makes Linux reap the child automatically.
+        assert_ne!(unsafe { signal(17, 1) }, usize::MAX);
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(10));
+        child.kill().unwrap();
+        assert_eq!(child.try_wait().unwrap_err().raw_os_error(), Some(10));
+        return;
+    }
     if arg.as_deref() == Some("fixture-path") {
         assert!(Command::new("true")
             .env("PATH", "/bin")
@@ -126,7 +145,28 @@ fn main() {
         .status()
         .unwrap()
         .success());
+    for case in ["fixture-closed", "fixture-reaped"] {
+        assert!(Command::new("/proc/self/exe")
+            .arg(case)
+            .status()
+            .unwrap()
+            .success());
+    }
     parent_death();
+    // The launching thread dies, without killing this process. Returning
+    // from spawn before the waiter is armed would leave the sleeper alive.
+    let mut orphan = std::thread::spawn(|| {
+        let mut waiter = Command::new("/proc/self/exe");
+        waiter.queue_waiter();
+        waiter
+            .args(["lock", "fixture-sleeper"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(orphan.wait().unwrap().to_string(), "signal: 15");
     let overflow = Command::new("/usr/bin/head")
         .args(["-c", "16777217", "/dev/zero"])
         .output();
@@ -169,7 +209,17 @@ fn main() {
     assert_eq!(&out.stdout[..], b"lock fixture\n");
     let mut refused = Command::new("/bin/true");
     refused.queue_waiter();
-    assert_eq!(refused.arg("version").status().unwrap().code(), Some(126));
+    assert_eq!(
+        refused.arg("version").spawn().err().unwrap().raw_os_error(),
+        Some(22)
+    );
+    let mut missing = Command::new("/dev/null/missing");
+    missing.queue_waiter();
+    assert_eq!(
+        missing.arg("lock").spawn().err().unwrap().raw_os_error(),
+        Some(20)
+    );
+    assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
 
     println!("subprocess checks passed");
 }
@@ -177,6 +227,7 @@ fn main() {
 #[cfg(not(test))]
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }

@@ -54,7 +54,9 @@ process_check=$(tools/rattle/native process-check)
 "$process_check"
 ```
 
-The same child socket, environment, two-pipe capture, error and reaping tests run through Cargo with `cargo test --locked -p gaudium-both --test process_contract` in `gaudium/`. Cargo uses the Rust process library. The native build uses the host's POSIX spawn and wait functions. Its build checks the required ABI against the host headers. Its tests also check one-shot descriptor inheritance, executable lookup using the child’s PATH and the queue waiter handoff. A local fixture confirms the waiter receives SIGTERM on parent death even when the parent ignores that signal. No queue or device is opened.
+The same child socket, environment, two-pipe capture, error and reaping tests run through Cargo with `cargo test --locked -p gaudium-both --test process_contract` in `gaudium/`. Cargo uses the Rust process library. The native build uses the host's POSIX spawn and wait functions. Its build checks the required ABI against the host headers. Its tests also check one-shot descriptor inheritance, executable lookup using the child’s PATH and the queue waiter handoff. The launching thread waits for the queue waiter to arm its parent-death signal and complete the exec handoff. Local fixtures cover a missing executable, closed standard streams, automatic child reaping, an exiting launcher thread and an ignored SIGTERM in the parent. No queue or device is opened.
+
+Native child termination requires Linux process file descriptors (pidfd_open and pidfd_send_signal). A numeric PID can be recycled by the kernel. The backend binds a process handle, checks ownership with waitpid and uses the handle for the signal. Losing ownership ends the right to signal the process.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 

@@ -1,9 +1,11 @@
 //! The Linux x86-64 libc boundary. posix_spawn returns errors directly, while
-//! kill, waitpid and the signal-set functions use libc's thread-local errno.
+//! syscall, waitpid and the signal-set functions use libc's thread-local errno.
 use super::bad_input;
 use crate::c_error::last as errno;
 use std::ffi::{c_char, CString};
+use std::fs::File;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr;
 
 // The native build checks size and alignment against the host's spawn.h and
@@ -37,7 +39,9 @@ unsafe extern "C" {
         argv: *const *const c_char,
         env: *const *const c_char,
     ) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
+    fn syscall(number: i64, ...) -> i64;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn write(fd: i32, bytes: *const u8, len: usize) -> isize;
     fn waitpid(pid: i32, word: *mut i32, flags: i32) -> i32;
 }
 
@@ -75,6 +79,18 @@ fn pointers(words: &[CString]) -> Vec<*const c_char> {
     result
 }
 
+/// The source of a descriptor action must survive earlier actions on
+/// stdin, stdout and stderr even if those slots started out vacant.
+pub(super) fn above_stdio(fd: i32) -> io::Result<File> {
+    const F_DUPFD_CLOEXEC: i32 = 1030;
+    // SAFETY: fcntl creates a new close-on-exec descriptor, owned here.
+    let copy = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3i32) };
+    if copy < 0 {
+        return Err(errno());
+    }
+    Ok(unsafe { File::from_raw_fd(copy) })
+}
+
 pub(super) fn start(
     args: &[CString],
     vars: &[CString],
@@ -88,6 +104,15 @@ pub(super) fn start(
     const SIGTERM: i32 = 15;
     if args.is_empty() {
         return Err(bad_input());
+    }
+    let mut stdio = *stdio;
+    let mut copies = Vec::new();
+    for source in &mut stdio {
+        if (0..3).contains(source) {
+            let file = above_stdio(*source)?;
+            *source = file.as_raw_fd();
+            copies.push(file);
+        }
     }
     let argv = pointers(args);
     let env = pointers(vars);
@@ -136,7 +161,7 @@ pub(super) fn start(
             }
         }
         for &fd in pass {
-            if fd < 3 {
+            if fd < 0 || (fd < 3 && stdio[fd as usize] != -1) {
                 return Err(bad_input());
             }
             // A spawn dup action with equal descriptors clears CLOEXEC only
@@ -201,9 +226,24 @@ pub(super) fn start(
     Ok(pid)
 }
 
-pub(super) fn stop(pid: i32) -> io::Result<()> {
-    // SAFETY: this positive PID belongs to a child we have not reaped.
-    if unsafe { kill(pid, 9) } == 0 {
+/// Bind a signal to the process itself. After opening the handle the
+/// caller confirms with waitpid that this is still its unreaped child.
+pub(super) fn pidfd(pid: i32) -> io::Result<File> {
+    const PIDFD_OPEN: i64 = 434;
+    // SAFETY: Linux x86-64, a positive PID and no flags. A successful open
+    // returns an owned close-on-exec file descriptor.
+    let fd = unsafe { syscall(PIDFD_OPEN, pid, 0u32) };
+    if fd < 0 {
+        return Err(errno());
+    }
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+
+pub(super) fn stop(handle: &File) -> io::Result<()> {
+    const PIDFD_SEND_SIGNAL: i64 = 424;
+    // SAFETY: a live pidfd, SIGKILL, no siginfo and no flags. A recycled
+    // numeric PID cannot redirect the signal to its new owner.
+    if unsafe { syscall(PIDFD_SEND_SIGNAL, handle.as_raw_fd(), 9i32, 0usize, 0u32) } == 0 {
         Ok(())
     } else {
         Err(errno())
@@ -294,17 +334,39 @@ unsafe extern "C" {
     fn execvp(path: *const c_char, argv: *const *const c_char) -> i32;
 }
 
-pub(super) fn exec_waiter(parent: i32, args: &[CString]) {
+/// Write one status word to the launching thread. A successful exec
+/// closes this pipe. Any returning exec instead sends a second word.
+fn report(fd: i32, code: i32) -> bool {
+    let bytes = code.to_le_bytes();
+    loop {
+        // SAFETY: the four bytes are live. The kernel validates the fd.
+        let n = unsafe { write(fd, bytes.as_ptr(), bytes.len()) };
+        if n >= 0 || errno().raw_os_error() != Some(4) {
+            return n == 4;
+        }
+    }
+}
+
+pub(super) fn exec_waiter(parent: i32, fd: i32, args: &[CString]) {
     const PR_SET_PDEATHSIG: i32 = 1;
     const SIGTERM: usize = 15;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
     let argv = pointers(args);
-    // TODO(rusty-bends-overhaul): no queue lock starts without the expected parent and an armed stop.
-    // SAFETY: Linux scalar arguments. Checking the original parent after
-    // arming closes the race where it died before we could receive SIGTERM.
+    // TODO(rusty-bends-overhaul): the starter waits until the stop is armed and the exec closes the pipe.
+    // SAFETY: Linux scalar arguments. The explicit parent check covers
+    // process death before prctl. The pipe keeps the initiating thread
+    // alive through the handoff even if other threads outlive that one.
     unsafe {
-        if prctl(PR_SET_PDEATHSIG, SIGTERM, 0usize, 0usize, 0usize) == 0 && getppid() == parent {
-            // The arguments and their trailing null stay live until exec.
+        if fcntl(fd, F_SETFD, FD_CLOEXEC) != 0
+            || prctl(PR_SET_PDEATHSIG, SIGTERM, 0usize, 0usize, 0usize) != 0
+        {
+            report(fd, errno().raw_os_error().unwrap_or(5));
+        } else if getppid() != parent {
+            report(fd, 3);
+        } else if report(fd, 0) {
             execvp(args[0].as_ptr(), argv.as_ptr());
+            report(fd, errno().raw_os_error().unwrap_or(5));
         }
     }
 }
