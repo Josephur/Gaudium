@@ -152,29 +152,9 @@ pub(crate) fn arm(eng: &Qwen3Engine, sampled: bool) {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::live_profile::{Kind, Phase};
-
-    pub(crate) const DSPINE_27B: &str = r#"{
-      "architectures": ["DFlashDraftModel"], "block_size": 16,
-      "code_bridge_second_pass": {"first_exact": 4, "head_topk": 16, "mode": "serial_table"},
-      "dflash_config": {
-        "draft_block_causal": true, "mask_token_id": 248070,
-        "selected_prefix_code_bridge": {"code_size": 1024, "eps": 1e-06, "kappa": 10.0, "rank": 512},
-        "selected_prefix_decode_mode": "serial",
-        "selected_prefix_feature_layers": [1, 2, 3, 4, 5],
-        "selected_prefix_feature_write_mode": "independent",
-        "selected_prefix_feature_writes": true,
-        "selected_prefix_last_write_refine": {"head_topk": 16, "kind": "exact_sender", "version": 1, "weight": 1.0},
-        "selected_prefix_terminal": false,
-        "target_layer_ids": [1, 16, 31, 46, 61]
-      },
-      "head_dim": 128, "hidden_size": 5120, "intermediate_size": 17408,
-      "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
-      "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
-      "sliding_window": 8192, "vocab_size": 248320
-    }"#;
 
     fn target_27b(fp8: bool) -> ModelSpec {
         let mut spec = ModelSpec::from_config_json(
@@ -198,7 +178,7 @@ pub(crate) mod tests {
             lmax: 8192,
             ns: 16,
             max_chunks: 2,
-            dspine: Some(dspine::DSpineCfg::from_json(DSPINE_27B).unwrap()),
+            dspine: Some(dspine::DSpineCfg::from_json(crate::engine::qwen3::spec::dspine_tests::DSPINE_27B).unwrap()),
             dflash2: None,
             mtp_nvd: None,
             sampled,
@@ -208,7 +188,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_dspine_drafter_runs_its_own_matrices_in_bf16_whatever_the_trunk_runs() {
-        let dc = dspine::DSpineCfg::from_json(DSPINE_27B).unwrap();
+        let dc = dspine::DSpineCfg::from_json(crate::engine::qwen3::spec::dspine_tests::DSPINE_27B).unwrap();
         for fp8 in [false, true] {
             assert_eq!(
                 drafter_matrix_dtype(&target_27b(fp8), 8192, Some(&dc), None),

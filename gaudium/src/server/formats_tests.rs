@@ -72,7 +72,7 @@ fn site() -> &'static Site {
         put("gemma", &crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1));
         put("inkling", crate::engine::inkling2::vision::tests::CONFIG);
         let vocab = |s: String| s.replace("VOCAB", "248320");
-        let spine = Drafter::File(put("q38-dspine", crate::engine::qwen3::spec::readout::tests::DSPINE_27B));
+        let spine = Drafter::File(put("q38-dspine", crate::engine::qwen3::spec::dspine_tests::DSPINE_27B));
         let q38_flash = Drafter::File(put("q38-dflash2", &vocab(block_drafter(5120, 17408, 5, "[5, 19, 33, 47, 61]"))));
         let q3_spine = Drafter::File(put("q3-dspine", crate::engine::qwen3::spec::dspine::tests::CFG_8B));
         let q3_flash = block_drafter(4096, 12288, 5, "[1, 9, 17, 25, 33]").replace("VOCAB", "151936").replace("248070", "151669");

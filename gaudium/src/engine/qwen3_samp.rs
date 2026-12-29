@@ -452,25 +452,4 @@ mod tests {
             .unwrap();
         assert_eq!(gum.inputs[2].name, "samp_pos0");
     }
-
-    #[test]
-    fn request_parameters_map_to_the_device_form() {
-        let p = Qwen3GenParams {
-            temperature: 0.5,
-            top_k: 20,
-            top_p: 0.95,
-            min_p: 0.0,
-            seed: 0x1_0000_0002,
-            coupled: false,
-            ..Qwen3GenParams::default()
-        };
-        let d = dev_params(&p, 248_320);
-        assert_eq!(d.f[0], 2.0);
-        assert_eq!(d.f[1], crate::sampler::DELTA / 2.0);
-        assert_eq!(d.i[0], 20);
-        assert_eq!((d.i[1], d.i[2]), (2, 1));
-        assert_eq!(d.i[3], crate::sampler::F_TOPP | crate::sampler::F_DTRUNC);
-        let c = dev_params(&Qwen3GenParams { coupled: true, ..p }, 248_320);
-        assert_ne!(c.i[3] & crate::sampler::F_COUPLED, 0);
-    }
 }

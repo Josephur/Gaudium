@@ -3150,7 +3150,7 @@ impl Runner<'_> {
         let needs_logits =
             !device_sample && remote.map_or_else(|| reader.needs_logits(), |c| c.needs_row());
         if device_sample {
-            let d = crate::engine::qwen3::samp_rt::dev_params(p, load.model.vocab);
+            let d = crate::engine::shared::sampling::dev_params(p, load.model.vocab);
             self.put("samp_f", &d.f.map(f32::to_bits))?;
             self.put("samp_i", &d.i.map(|i| i as u32))?;
             self.put("samp_rsel", &[0])?;

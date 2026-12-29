@@ -573,7 +573,7 @@ mod cases {
         let drafter = dir.join("T-DSpine-b16");
         std::fs::create_dir_all(&drafter).unwrap();
         std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
-        std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::readout::tests::DSPINE_27B).unwrap();
+        std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::dspine_tests::DSPINE_27B).unwrap();
         crate::engine::shared::drafts::dspine::write_test_headers(&drafter, None, None);
         let plan = |lanes: u32, asked: &[u64]| {
             let mut cfg = harness().state.cfg.clone();
@@ -661,7 +661,7 @@ mod cases {
         std::fs::create_dir_all(&img_dir).unwrap();
         std::fs::write(&h6, b"h6").unwrap();
         std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
-        std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::readout::tests::DSPINE_27B).unwrap();
+        std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::dspine_tests::DSPINE_27B).unwrap();
         crate::engine::shared::drafts::dspine::write_test_headers(&drafter, None, None);
         let gemma = crate::engine::gemma4::tests::b31_config()
             .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
