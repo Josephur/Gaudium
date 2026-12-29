@@ -15,8 +15,9 @@
 //! [`Cut`] and [`Together`]). `plan` goes the way of a program: the predecessors from the bytes, with
 //! the chains of each group and the edges as control, then the order and its places.
 //!
-//! A graph request may have [`OPERATIONS`] operations and [`EDGES`] edges. One with more gets
-//! `too large: ..` before the planner sees it, and the next line is answered as any other.
+//! A graph request may have [`OPERATIONS`] operations and [`EDGES`] edges, and its answer as many
+//! predecessors as edges. One with more gets `too large: ..`, and the next line is answered as any
+//! other. The first two are judged before the planner is called, the last as it goes ([`listed`]).
 //!
 //! The lists of `order` and `plan` are the planner's own, of operations as the request names them.
 //! One may be longer than the 64 predecessors a packet can name: the planner keeps every conflict
@@ -38,8 +39,12 @@ const STEPS: usize = 4096;
 const OPERATIONS: usize = 8192;
 
 /// The most edges of one graph request: its control edges with those of its groups' chains, or the
-/// predecessors of its works.
+/// predecessors of its works. The lists of an answer may have as many predecessors in all.
 const EDGES: usize = 65536;
+
+/// The most predecessors by their bytes that one more look at a graph can add to those of the last
+/// (see [`listed`]).
+const FRESH: usize = 1 << 20;
 
 /// The answer where a proved bound does not hold of what the planner said (`bounds.rt`).
 const REFUSED: &str = "refused by the proved bounds";
@@ -334,6 +339,58 @@ fn works(w: &mut Words) -> Option<Vec<Work>> {
     Some(out)
 }
 
+/// The planner's predecessors of `ops`, or `None` where they are more than [`EDGES`] in all.
+///
+/// A few operations that many others read make a list for each of those, a quarter of all pairs at
+/// worst, and the planner has no bound of its own. So it is asked about the first operations before
+/// it is asked about all: the lists of a prefix are the same. Beside its control edges an operation
+/// has at most the operations with bytes before it, and none if it has no bytes itself. The edges
+/// that `control` has wrong are left to the last call, which has them all.
+// TODO(rusty-bends-overhaul): no call of `predecessors` makes more than EDGES + FRESH predecessors
+// beside the control edges.
+fn listed(w: &mut Words, ops: &[Access], control: &[(usize, usize)]) -> Option<Result<Vec<Vec<usize>>, String>> {
+    let (mut upto, mut busy) = (0, 0);
+    loop {
+        let mut fresh = 0;
+        while upto < ops.len() {
+            if !ops[upto].reads.is_empty() || !ops[upto].writes.is_empty() {
+                // the first of a look always fits, since OPERATIONS is below FRESH
+                if fresh + busy > FRESH {
+                    break;
+                }
+                fresh += busy;
+                busy += 1;
+            }
+            upto += 1;
+        }
+        let all = upto == ops.len();
+        let after = if all {
+            predecessors(ops, control)
+        } else {
+            let mut early = Vec::new();
+            for &(before, behind) in control {
+                if before < behind && behind < upto {
+                    early.push((before, behind));
+                }
+            }
+            predecessors(&ops[..upto], &early)
+        };
+        if let Ok(lists) = &after {
+            let mut n = 0;
+            for list in lists {
+                n += list.len();
+            }
+            if n > EDGES {
+                w.large = Some(format!("too large: more than {EDGES} predecessors"));
+                return None;
+            }
+        }
+        if all {
+            return Some(after);
+        }
+    }
+}
+
 fn waits(out: &mut String, after: &[Vec<usize>]) -> bool {
     for (at, list) in after.iter().enumerate() {
         if !waits_hold(list, at) {
@@ -382,7 +439,7 @@ fn order(w: &mut Words) -> Option<String> {
     let control = edges(w)?;
     w.end()?;
     let mut out = String::from("order");
-    match predecessors(&ops, &control) {
+    match listed(w, &ops, &control)? {
         Ok(after) => {
             if !waits(&mut out, &after) {
                 return Some(String::from(REFUSED));
@@ -442,7 +499,7 @@ fn planned(w: &mut Words) -> Option<String> {
     control.extend(edges(w)?);
     w.end()?;
     let mut out = String::from("plan");
-    let after = match predecessors(&ops, &control) {
+    let after = match listed(w, &ops, &control)? {
         Ok(after) => after,
         Err(why) => {
             out.push_str(" refused: ");

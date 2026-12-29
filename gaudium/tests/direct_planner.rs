@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 /// The number of requests, and the digests of their lines and of the lines of their answers. A
 /// change of the planner that changes an answer changes the last one: run
 /// `tools/rattle/planner check` on the new code before you write the new numbers here.
-const PINNED: (usize, u64, u64) = (48106, 0xE97C76C54EF49AF2, 0x7CB0ADA3B41D511F);
+const PINNED: (usize, u64, u64) = (48117, 0x30B26DD78168913D, 0x43E676B06099067D);
 
 /// The largest number of the program's words.
 const MOST: u64 = u64::MAX;
@@ -265,6 +265,21 @@ fn grouped(groups: usize) -> String {
     format!("plan critical 200{} {groups}{} 0", " 0 0 0 0".repeat(200), " 0 200".repeat(groups))
 }
 
+/// `writers` operations that write 8 bytes each and `readers` that each read all of them, as `order`
+/// and as `plan`: each reader waits for each writer, and no list implies another.
+fn dense(writers: u64, readers: u64) -> [String; 2] {
+    let (ops, all) = (writers + readers, writers * 8);
+    let write = |kind: &str| (0..writers).map(|i| format!("{kind} 0 1 {} {}", i * 8, i * 8 + 8)).collect::<String>();
+    let read = |kind: &str| format!("{kind} 1 0 0 {all}").repeat(readers as usize);
+    [format!("order {ops}{}{} 0", write(""), read("")), format!("plan critical {ops}{}{} 0 0", write(" 0 0"), read(" 1 9"))]
+}
+
+/// `order`: `ops` operations that each read what the last one wrote, with these control edges.
+fn chain(ops: u64, control: &str) -> String {
+    let links: String = (1..ops).map(|i| format!(" 1 1 {} {} {} {}", i * 8 - 8, i * 8, i * 8, i * 8 + 8)).collect();
+    format!("order {ops} 0 1 0 8{links} {control}")
+}
+
 /// The bounds of the program itself: a walk of as many submissions as one answer holds, of one
 /// fewer and of one more, a cut past the largest number, and graphs at and past the budget. A
 /// request with a known answer follows each that is refused, since the program has to go on.
@@ -287,6 +302,14 @@ fn at_the_bounds_of_the_program(out: &mut Vec<String>) {
     out.extend([edged(EDGES), edged(EDGES + 1), KNOWN.0.to_string()]);
     out.extend([grouped(481), grouped(482), KNOWN.0.to_string()]);
     out.push(format!("issue critical 2 0 0 0 0 0 {}{}", EDGES + 1, " 0".repeat(EDGES + 1)));
+    // a short request with a long answer: 4 million predecessors in the last two
+    for (writers, readers) in [(256, 256), (256, 257), (2048, 2048)] {
+        out.extend(dense(writers, readers));
+        out.push(KNOWN.0.to_string());
+    }
+    // a program so long that the planner is asked about it in parts
+    out.push(chain(2000, "2 0 1999 7 9"));
+    out.push(chain(2000, "2 9 7 0 2000"));
     // a count past the budget is refused where it is read, whatever follows it
     out.push(format!("order 9000{}", " x".repeat(9000)));
     out.push(KNOWN.0.to_string());
@@ -604,6 +627,29 @@ fn a_graph_past_the_budget_is_refused_before_the_planner_and_the_next_request_an
     assert_eq!(protocol::answer("order 9000"), "bad request");
     assert_eq!(protocol::answer(&format!("order 9000{}", " x".repeat(9000))), large(9000, "operations", OPERATIONS));
     assert_eq!(protocol::answer(KNOWN.0), KNOWN.1);
+}
+
+/// The planner bounds no answer: with 2,048 writers and as many readers of all they wrote, a request
+/// of 54 KB has 4 million predecessors.
+#[test]
+fn an_answer_past_the_budget_is_refused_and_the_next_request_answered() {
+    let list = format!(" [{}]", (0..256).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    let lists = format!("{}{}", " []".repeat(256), list.repeat(256));
+    let [order, plan] = dense(256, 256).map(|request| protocol::answer(&request));
+    assert_eq!(order, format!("order{lists}"));
+    assert!(plan.starts_with(&format!("plan{lists} order ")) && plan.contains(" at "));
+    for (writers, readers) in [(256, 257), (2048, 2048)] {
+        for request in dense(writers, readers) {
+            assert_eq!(protocol::answer(&request), "too large: more than 65536 predecessors");
+            assert_eq!(protocol::answer(KNOWN.0), KNOWN.1);
+        }
+    }
+    // a long program in parts has the lists of the whole, and its control edges at any place
+    let links: String = (1..2000).map(|i| format!(" [{}]", i - 1)).collect();
+    assert_eq!(protocol::answer(&chain(2000, "2 0 1999 7 9")), format!("order []{links}"));
+    assert_eq!(protocol::answer(&chain(2000, "2 9 7 0 2000")), "order refused: control edge 9 -> 7 does not go forward inside 2000 operations");
+    let apart = format!("order 3000{} 3 0 1 1500 2999 2998 2999", " 0 0".repeat(3000));
+    assert_eq!(protocol::answer(&apart), format!("order [] [0]{} [1500,2998]", " []".repeat(2997)));
 }
 
 /// The lists of an answer are the planner's own, of operations as the request names them. The
