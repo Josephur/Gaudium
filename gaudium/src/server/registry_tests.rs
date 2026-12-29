@@ -310,6 +310,12 @@ mod direct_binding {
         fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
     }
 
+    /// A DSpine drafter with the headers of its tensors, which the check of a load reads.
+    fn write_dspine(dir: &Path) {
+        write_checkpoint(dir, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        crate::engine::shared::drafts::dspine::write_test_headers(dir, None, None);
+    }
+
     const QWEN3_CFG: &str = r#"{
         "architectures": ["Qwen3ForCausalLM"],
         "model_type": "qwen3",
@@ -2350,6 +2356,41 @@ mod direct_binding {
     }
 
     #[test]
+    fn the_start_log_reports_the_context_admitted_per_slot() {
+        use crate::engine::rope::RopeScaling;
+        use crate::server::{ctx_budget::CtxBudget, served_max_ctx};
+
+        let (root, _, q3, _, _, _, mut cfg) = direct_site("served-context-log");
+        fs::write(q3.join("config.json"), QWEN3_CFG.replace("40960", "131072")).unwrap();
+        let q4 = root.0.join("models/q4");
+        cfg.models = vec![
+            ModelSpecEntry { id: "capped".into(), dir: q3.clone() },
+            ModelSpecEntry { id: "full-budget".into(), dir: q4.clone() },
+        ];
+        cfg.per_model = [
+            ("capped", ModelFamily::Qwen3, RopeScaling::Off),
+            ("full-budget", ModelFamily::Qwen4Moe, RopeScaling::Auto),
+        ].into_iter().map(|(id, family, rope_scaling)| (id.into(), ModelRunOptions {
+            max_ctx: Some(1_048_576),
+            parallel: Some(4),
+            direct_family: Some(family),
+            rope_scaling,
+            ..Default::default()
+        })).collect();
+
+        for (id, dir, expected, total) in [
+            ("capped", q3, 131_072, 524_288),
+            ("full-budget", q4, 262_144, 1_048_576),
+        ] {
+            let max_ctx = served_max_ctx(&cfg, id, &dir);
+            assert_eq!(max_ctx, expected, "{id}");
+            let line = CtxBudget::of(&cfg, id).log_line(id, max_ctx).unwrap();
+            assert!(line.contains(&format!("context {total} tokens in total, 4 parallel slots of {max_ctx} tokens each")), "{line}");
+            assert_eq!(line.contains("1048576 tokens configured"), id == "capped");
+        }
+    }
+
+    #[test]
     fn occupied_port_leaves_no_served_format_catalog() {
         use std::net::TcpListener;
 
@@ -3044,7 +3085,7 @@ mod direct_binding {
     fn a_kept_drafter_that_is_replaced_may_be_gone() {
         let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, cfg) = direct_site("replaced-draft");
         let spine = root.0.join("spine");
-        write_checkpoint(&spine, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&spine);
         let gone = root.0.join("models/gone");
         let line = |id: &str, dir: &Path| add_line(id, dir, 8192).replace(r#""draft":"""#, &format!(r#""draft":"{}""#, gone.display()));
         let ids = ["first".to_string()];
@@ -3683,7 +3724,7 @@ mod direct_binding {
         }
         let (root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("explicit-draft-fmt");
         let spine = root.0.join("models/q3-dspine");
-        write_checkpoint(&spine, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&spine);
         let ids = ["first".to_string()];
         let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
 
@@ -4619,8 +4660,8 @@ mod direct_binding {
         let models_dir = root.0.join("models");
         let drafter_a = models_dir.join("q3-dspine-a");
         let drafter_b = models_dir.join("q3-dspine-b");
-        write_checkpoint(&drafter_a, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
-        write_checkpoint(&drafter_b, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&drafter_a);
+        write_dspine(&drafter_b);
 
         let ids = ["first".to_string()];
         let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
@@ -4938,8 +4979,8 @@ mod direct_binding {
         write_nano_checkpoint(&nano_dir);
         let drafter_a = models_dir.join("q3-dspine-a");
         let drafter_b = models_dir.join("q3-dspine-b");
-        write_checkpoint(&drafter_a, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
-        write_checkpoint(&drafter_b, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&drafter_a);
+        write_dspine(&drafter_b);
 
         let ids = ["first".to_string()];
         let defaults = DirectDefaults {

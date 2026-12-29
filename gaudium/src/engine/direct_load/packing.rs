@@ -1402,8 +1402,8 @@ mod tests {
         let check_all_launchers = |want: Option<&str>, want_direct_worker: Option<&str>| {
             let want_os = want.map(OsString::from);
             let want_dw = want_direct_worker.map(OsString::from);
-            assert_eq!(env_of(&crate::engine::direct_worker::command(None)), want_dw);
-            assert_eq!(env_of(&crate::engine::direct_worker::command(Some(Path::new("/mock-profile")))), want_dw);
+            assert_eq!(env_of(&crate::engine::direct_worker::command(None).unwrap()), want_dw);
+            assert_eq!(env_of(&crate::engine::direct_worker::command(Some(Path::new("/mock-profile"))).unwrap()), want_dw);
 
             let mut owner_open = Command::new("worker");
             crate::engine::direct_owner::configure(&mut owner_open, None).unwrap();
