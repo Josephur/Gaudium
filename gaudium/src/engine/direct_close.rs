@@ -18,16 +18,19 @@ type Boxed = Box<dyn std::error::Error>;
 /// Between two reasons of one [`Teardown`].
 const THEN: &str = "; then ";
 
-/// The reasons `before` and then `why`, each once: a text that tells more of one takes its place, and one
-/// that is told already adds nothing.
+/// The reasons `before` and then `why`, in the order they came: a text that tells more of the last ones takes
+/// their place, and one that is told already adds nothing. Where another reason came in between, `why` goes
+/// behind it, also if it repeats an earlier cause.
+// TODO(rusty-bends-overhaul): no reason is told ahead of one that came before it.
 fn joined(before: String, why: &str) -> String {
     if before.contains(why) {
         return before;
     }
     let mut reasons: Vec<&str> = before.split(THEN).collect();
-    let place = reasons.iter().position(|r| why.contains(r)).unwrap_or(reasons.len());
-    reasons.retain(|r| !why.contains(r));
-    reasons.insert(place, why);
+    while reasons.last().is_some_and(|r| why.contains(r)) {
+        reasons.pop();
+    }
+    reasons.push(why);
     reasons.join(THEN)
 }
 
@@ -563,6 +566,8 @@ mod tests {
             // (also of several, and of all that was told)
             ("reader, session and last", "first, close: lost; then reader, session and last"),
             ("first, close: lost; then reader, session and last", "first, close: lost; then reader, session and last"),
+            // (one that repeats a cause stays behind what came in between)
+            ("owner: first, close: lost", "first, close: lost; then reader, session and last; then owner: first, close: lost"),
         ] {
             assert_eq!(keep_closed(&teardown, why), why);
             assert_eq!(teardown.lock().unwrap().as_deref(), Some(told));
@@ -579,6 +584,8 @@ mod tests {
         // (a cause that both steps give is told once, in the text that tells more)
         assert_eq!(told(Err("lost"), Err("lost")), Err("lost".into()));
         assert_eq!(told(Err("lost"), Err("close: lost")), Err("close: lost".into()));
+        assert_eq!(told(Err("lost; then reader"), Err("close: lost")), Err("lost; then reader; then close: lost".into()));
+        assert_eq!(told(Err("lost; then reader"), Err("close: lost; then reader")), Err("close: lost; then reader".into()));
         // a single error keeps its type
         let typed = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         assert!(both(Err::<(), _>(typed()), Ok::<_, Boxed>(())).unwrap_err().is::<std::io::Error>());
