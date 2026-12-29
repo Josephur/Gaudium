@@ -7,6 +7,7 @@ Bazel BEP events in temporary directories.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -143,6 +144,7 @@ def make_fake_checkout(
             fork_repo=https://github.com/openrattleorg/rattle
             source_commit={commit}
             compiler_sha256={compiler_sha}
+            compiler_stamp={PROOF_STAMP}
             stdlib_sha256={pin_stdlib}
             std_crates={",".join(FAKE_STD_CRATES)}
             default_processor=x86-64-v3
@@ -184,6 +186,19 @@ AUTHENTIC_SHORT_PAYLOAD_AND_CHECKSUM = bytes.fromhex(
 )
 
 
+# The link versions of every proof file that the pinned compiler wrote: none, and their checksum.
+AUTHENTIC_NO_LINK_VERSIONS = bytes.fromhex("000000f8fb9540c651931e")
+
+# The parsers, told to expect the stamp of the files that the helpers below make.
+parse_theorem = functools.partial(verify_mod.parse_theorem, expected_stamp=PROOF_STAMP)
+parse_checked_library_proof = functools.partial(
+    theorem_mod.parse_checked_library_proof, expected_stamp=PROOF_STAMP
+)
+validate_proof_envelope = functools.partial(
+    theorem_mod.validate_proof_envelope, expected_stamp=PROOF_STAMP
+)
+
+
 def make_interface(body: bytes, table: bytes = b"none 0 probe Rattle probe contracts\n\0") -> bytes:
     """An interface as the pinned compiler lays it out: checksum, table length, table, body, hash."""
     checksum = hashlib.sha256(table + body).hexdigest()[:16].encode("ascii")
@@ -202,7 +217,7 @@ def make_proof_file(
     *,
     stamp: str = PROOF_STAMP,
     logic: bytes = PROOF_LOGIC,
-    versions: bytes = b"\x01\x00\x02",
+    versions: bytes = AUTHENTIC_NO_LINK_VERSIONS,
 ) -> bytes:
     """A file of kind `proof`: header, versions, logic list, checked payload, interface, footer."""
     payload = layers + bytes([16]) + interface[:16]
@@ -234,6 +249,7 @@ def make_library_artifact(
     body_extra: bytes = b"",
     stamp: str = PROOF_STAMP,
     logic: bytes = PROOF_LOGIC,
+    versions: bytes = AUTHENTIC_NO_LINK_VERSIONS,
     link_wrote: str | None = None,
     typing_read: str | None = None,
     extra_records: tuple[dict, ...] = (),
@@ -272,7 +288,7 @@ def make_library_artifact(
             }
         )
     layers = b"\x02\x00opaque encoded layers\xff\x00" + b"".join(json_line(r) for r in records)
-    return make_proof_file(layers, interface, stamp=stamp, logic=logic)
+    return make_proof_file(layers, interface, stamp=stamp, logic=logic, versions=versions)
 
 
 def write_bep(path: Path, events: list[dict]) -> None:
@@ -287,6 +303,7 @@ class OpenRattleIdentityTests(unittest.TestCase):
             pin["compiler_sha256"],
             "56431b9348f10d2917dfc0c80005c7b9ef1e30dbfaa1401a9e655662d837ad07",
         )
+        self.assertEqual(pin["compiler_stamp"], PROOF_STAMP)
         self.assertEqual(pin["stdlib_sha256"], "fb672be57440f920e3402428d3b071bf1eba957669a773c091933094309678cf")
 
     def test_rejects_unset_rattle_home_even_with_rattle_on_path(self) -> None:
@@ -332,6 +349,44 @@ class OpenRattleIdentityTests(unittest.TestCase):
             self.assertEqual(report["stdlib"]["stdlib_sha256"], info["stdlib_sha"])
             self.assertNotIn("local_paths_private", report)
             self.assertEqual(local_paths["RATTLE_STDLIB_SHA256"], info["stdlib_sha"])
+            self.assertEqual(local_paths["RATTLE_COMPILER_STAMP"], PROOF_STAMP)
+            self.assertEqual(report["compiler"]["header_stamp"], PROOF_STAMP)
+            self.assertFalse(report["compiler"]["header_stamp_override_used"])
+
+    def test_compiler_stamp_is_pinned_and_a_candidate_names_its_own(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            info = make_fake_checkout(Path(tmp))
+            pin_file: Path = info["pin_file"]  # type: ignore[assignment]
+
+            def inspect(**extra_env: str):
+                return identity.inspect_toolchain(
+                    mode="build",
+                    rattle_home_raw=str(info["rattle_home"]),
+                    env={"PATH": os.environ.get("PATH", ""), **extra_env},
+                    pin_path=pin_file,
+                )
+
+            report, local_paths = inspect(GAUDIUM_OPENRATTLE_COMPILER_STAMP="0123456789ABCDEF")
+            self.assertEqual(local_paths["RATTLE_COMPILER_STAMP"], "0123456789abcdef")
+            self.assertTrue(report["compiler"]["header_stamp_override_used"])
+            for bad, message in (
+                ("", "is set but empty"),
+                ("0123", "invalid 16-hex compiler stamp"),
+                (f"{PROOF_STAMP},0123456789abcdef", "takes exactly one compiler stamp"),
+            ):
+                with self.assertRaises(identity.IdentityError) as ctx:
+                    inspect(GAUDIUM_OPENRATTLE_COMPILER_STAMP=bad)
+                self.assertIn(message, str(ctx.exception))
+
+            pinned = pin_file.read_text(encoding="utf-8")
+            pin_file.write_text(pinned.replace(f"compiler_stamp={PROOF_STAMP}\n", ""), encoding="utf-8")
+            with self.assertRaises(identity.IdentityError) as missing_ctx:
+                inspect()
+            self.assertIn("missing compiler_stamp", str(missing_ctx.exception))
+            pin_file.write_text(pinned.replace(PROOF_STAMP, PROOF_STAMP[:-1]), encoding="utf-8")
+            with self.assertRaises(identity.IdentityError) as short_ctx:
+                inspect()
+            self.assertIn("invalid pinned compiler_stamp", str(short_ctx.exception))
 
     def test_rejects_non_openrattle_upstream_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -595,6 +650,63 @@ class JoinCcAndCargoTests(unittest.TestCase):
             self.assertEqual(prov["table_space_bytes"], 8388608)
             self.assertEqual(prov["link_mode"], "rattle link --unproved --image")
 
+            # 1b. `--again` reuses the host image only while it, the program and the link record
+            # of the previous join agree.
+            unjoined_path = Path(f"{prog_joined}.unjoined")
+
+            def again(table_space: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [str(RATTLE_TOOLS / "join-cc"), "--again", str(prog_joined)],
+                    env={**env, "RATTLE_TABLE_SPACE": table_space},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            res_again = again("16777216")
+            self.assertEqual(res_again.returncode, 0, res_again.stderr)
+            prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            self.assertEqual(prov["table_space_bytes"], 16777216)
+            self.assertEqual(prov["output_sha256"], verify_mod.sha256_file(prog_joined))
+            self.assertEqual(prov["unjoined_sha256"], verify_mod.sha256_file(unjoined_path))
+
+            good = {path: path.read_bytes() for path in (unjoined_path, prog_joined, prov_path)}
+
+            def refused(message: str) -> None:
+                before = {path: path.read_bytes() if path.exists() else None for path in good}
+                res = again("8388608")
+                self.assertEqual(res.returncode, 3, res.stderr)
+                self.assertIn("not re-joining, link the program again", res.stderr)
+                self.assertIn(message, res.stderr)
+                after = {path: path.read_bytes() if path.exists() else None for path in good}
+                self.assertEqual(after, before, "a refused re-join must change nothing")
+                for path, content in good.items():
+                    path.write_bytes(content)
+
+            # Review repro: a host image changed after its join. Joining it again with another
+            # table size would write a record that vouches for the changed bytes.
+            unjoined_path.write_bytes(good[unjoined_path].replace(b"rattle", b"Rattle"))
+            self.assertNotEqual(unjoined_path.read_bytes(), good[unjoined_path])
+            refused(f"host image {unjoined_path} has sha256")
+            prog_joined.write_bytes(good[prog_joined] + b"x")
+            refused(f"joined program {prog_joined} has sha256")
+            prov_path.unlink()
+            refused(f"link record {prov_path} is missing")
+            prov_path.write_text("[]", encoding="utf-8")
+            refused("is not a JSON object")
+            prov_path.write_text("{", encoding="utf-8")
+            refused("is unreadable")
+            prov_path.write_text(
+                json.dumps({**prov, "link_mode": "rattle verdict"}), encoding="utf-8"
+            )
+            refused("is not from a mixed-host join")
+            unjoined_path.unlink()
+            refused(f"host image {unjoined_path} is missing")
+            self.assertEqual(again("8388608").returncode, 0)
+            self.assertEqual(
+                json.loads(prov_path.read_text(encoding="utf-8"))["table_space_bytes"], 8388608
+            )
+
             # 2. Real ELF WITHOUT `.rattle.imports` passes through untouched.
             prog_plain = bin_dir / "plain app"
             res_plain = subprocess.run(
@@ -643,7 +755,7 @@ class JoinCcAndCargoTests(unittest.TestCase):
             self.assertNotEqual(res_fail.returncode, 0)
             self.assertFalse(prog_fail.exists())
 
-    def test_cargo_wrapper_cache_digest_table_space_and_missing_unjoined_relink(self) -> None:
+    def test_cargo_wrapper_cache_digest_table_space_and_stale_image_relink(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rattle cargo test ") as tmp:
             t = Path(tmp)
             compile_log = t / "compile_calls.log"
@@ -718,15 +830,40 @@ class JoinCcAndCargoTests(unittest.TestCase):
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertEqual(compile_log.read_text().count("object:"), 2)
 
-            # Run 4: seed two recorded binaries — one WITH `.unjoined`, one MISSING `.unjoined` —
-            # then change RATTLE_TABLE_SPACE -> must invalidate cache, rejoin the first with the
-            # new table space, and REMOVE the stale second binary (never silently skipping it!).
-            bin_ok = t / "bin ok"
-            bin_stale = t / "bin missing unjoined"
-            bin_ok.write_bytes(b"old-joined-ok")
-            Path(f"{bin_ok}.unjoined").write_bytes(b"unjoined-ok")
-            bin_stale.write_bytes(b"stale-joined")
-            (out_rattle / "programs").write_text(f"{bin_ok}\n{bin_stale}\n", encoding="utf-8")
+            # Run 4: seed recorded binaries, then change RATTLE_TABLE_SPACE -> must invalidate the
+            # cache and re-join the one whose host image still matches the record of its join.
+            # The others must be REMOVED with their siblings, so that cargo links them again:
+            # one without `.unjoined`, one without a link record, and (review repro) one whose
+            # `.unjoined` changed after its join, which a re-join would have given a new record.
+            def seed(name: str, *, unjoined: bytes | None, record: bool) -> Path:
+                binary = t / name
+                binary.write_bytes(f"old-joined:{name}".encode())
+                if unjoined is not None:
+                    Path(f"{binary}.unjoined").write_bytes(unjoined)
+                if record:
+                    Path(f"{binary}.rattle-link.json").write_text(
+                        json.dumps(
+                            {
+                                "link_mode": "rattle link --unproved --image",
+                                "output_sha256": verify_mod.sha256_file(binary),
+                                "unjoined_sha256": sha256_bytes(b"host prints zero"),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                return binary
+
+            bin_ok = seed("bin ok", unjoined=b"host prints zero", record=True)
+            stale = [
+                seed("bin missing unjoined", unjoined=None, record=True),
+                seed("bin missing record", unjoined=b"host prints zero", record=False),
+                seed("bin changed unjoined", unjoined=b"host prints Zero", record=True),
+            ]
+            (out_rattle / "programs").write_text(
+                "".join(f"{binary}\n" for binary in (bin_ok, *stale)), encoding="utf-8"
+            )
+            imports_o = out_rattle / "imports.o"
+            os.utime(imports_o, (1_600_000_000, 1_600_000_000))
 
             r4 = subprocess.run(
                 [str(RATTLE_TOOLS / "cargo"), "check"],
@@ -737,9 +874,19 @@ class JoinCcAndCargoTests(unittest.TestCase):
             )
             self.assertEqual(r4.returncode, 0, r4.stderr)
             self.assertEqual(compile_log.read_text().count("object:"), 3)
-            self.assertTrue(bin_ok.is_file())
-            self.assertFalse(bin_stale.exists())
-            self.assertIn("removing stale binary missing .unjoined sibling", r4.stderr)
+            self.assertEqual(bin_ok.read_bytes(), b"rejoined:16777216\n")
+            self.assertEqual(Path(f"{bin_ok}.unjoined").read_bytes(), b"host prints zero")
+            for binary in stale:
+                for path in (binary, Path(f"{binary}.unjoined"), Path(f"{binary}.rattle-link.json")):
+                    self.assertFalse(path.exists(), path)
+            for binary in stale:
+                self.assertIn(f"removing stale binary to force relink: {binary}", r4.stderr)
+            self.assertIn(f"host image {stale[0]}.unjoined is missing", r4.stderr)
+            self.assertIn(f"link record {stale[1]}.rattle-link.json is missing", r4.stderr)
+            self.assertIn(f"host image {stale[2]}.unjoined has sha256", r4.stderr)
+            self.assertEqual((out_rattle / "programs").read_text(encoding="utf-8"), f"{bin_ok}\n")
+            # Cargo's build script watches imports.o: a new time makes it link the removed ones.
+            self.assertGreater(imports_o.stat().st_mtime, 1_600_000_000)
 
             ident = json.loads((out_rattle / "build-identity.json").read_text(encoding="utf-8"))
             self.assertEqual(ident["library_build"]["table_space_bytes"], 16777216)
@@ -756,6 +903,7 @@ class ProveWrapperTests(unittest.TestCase):
         *,
         stdout_lines: list[str] | None = None,
         bazel_rc: int = 0,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         info = make_fake_checkout(base / "tc", with_stdlib=False)
         bep_src = base / "bep_template.json"
@@ -787,6 +935,7 @@ class ProveWrapperTests(unittest.TestCase):
             "BAZEL": str(fake_bazel),
             "RATTLE_PROVE_REPORT": str(report_file),
             "JOBS": "2",
+            **(extra_env or {}),
         }
         proc = subprocess.run(
             [str(RATTLE_TOOLS / "prove"), str(proofs_dir / "test.log")],
@@ -815,7 +964,11 @@ class ProveWrapperTests(unittest.TestCase):
         return typing_f, theorem_f
 
     def test_head_checksum_matches_files_that_the_pinned_compiler_wrote(self) -> None:
-        for vector in (AUTHENTIC_PAYLOAD_AND_CHECKSUM, AUTHENTIC_SHORT_PAYLOAD_AND_CHECKSUM):
+        for vector in (
+            AUTHENTIC_PAYLOAD_AND_CHECKSUM,
+            AUTHENTIC_SHORT_PAYLOAD_AND_CHECKSUM,
+            AUTHENTIC_NO_LINK_VERSIONS,
+        ):
             self.assertEqual(theorem_mod.head_checksum(vector[:-8]), vector[-8:])
             damaged = bytearray(vector[:-8])
             damaged[len(damaged) // 2] ^= 1
@@ -828,15 +981,15 @@ class ProveWrapperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             typing_f, theorem = self._write_bound_pair(t, "probe", 0)
-            report = verify_mod.parse_theorem(theorem, "probe")
+            report = parse_theorem(theorem, "probe")
             self.assertTrue(report["sealed_link_theorem"])
             self.assertTrue(report["envelope_complete"])
             self.assertTrue(report["head_checksum_valid"])
             self.assertTrue(report["interface_hash_valid"])
             self.assertEqual(report["proved_claims"], 0)
-            self.assertFalse(verify_mod.parse_theorem(theorem, "dependency")["sealed_link_theorem"])
+            self.assertFalse(parse_theorem(theorem, "dependency")["sealed_link_theorem"])
 
-            bound = theorem_mod.parse_checked_library_proof(theorem, typing_f, "probe")
+            bound = parse_checked_library_proof(theorem, typing_f, "probe")
             self.assertTrue(bound["typing_bound_to_theorem"])
             self.assertTrue(bound["typing_module_checked"])
             self.assertTrue(bound["theorem_and_typing_distinct"])
@@ -847,34 +1000,34 @@ class ProveWrapperTests(unittest.TestCase):
                 trunc = t / f"trunc_{drop}.theorem"
                 trunc.write_bytes(full_bytes[:-drop])
                 with self.assertRaises(ValueError):
-                    verify_mod.parse_theorem(trunc, "probe")
+                    parse_theorem(trunc, "probe")
 
             # Unbound typing (different interface tail, missing typing module, or dummy text) MUST fail!
             dummy_typing = t / "dummy.typing"
             dummy_typing.write_text("checked\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                theorem_mod.parse_checked_library_proof(theorem, dummy_typing, "probe")
+                parse_checked_library_proof(theorem, dummy_typing, "probe")
 
             other_tail_typing = t / "other_tail.typing"
             other_tail_typing.write_bytes(
                 make_library_artifact("probe", 0, kind="typing", salt=b"another interface")
             )
             with self.assertRaises(ValueError) as tail_ctx:
-                theorem_mod.parse_checked_library_proof(theorem, other_tail_typing, "probe")
+                parse_checked_library_proof(theorem, other_tail_typing, "probe")
             self.assertIn("interface tail mismatch", str(tail_ctx.exception))
 
             # Theorem itself passed as typing (lacks Rattle-probe-crate-typing) MUST fail!
             with self.assertRaises(ValueError) as mod_ctx:
-                theorem_mod.parse_checked_library_proof(theorem, theorem, "probe")
+                parse_checked_library_proof(theorem, theorem, "probe")
             self.assertIn("Rattle-probe-crate-typing", str(mod_ctx.exception))
 
             # A missing link record or an unsealed theorem still fails sealed_link_theorem.
             theorem.write_bytes(make_library_artifact("probe", 0, kind="theorem", sealed=False))
-            self.assertFalse(verify_mod.parse_theorem(theorem, "probe")["sealed_link_theorem"])
+            self.assertFalse(parse_theorem(theorem, "probe")["sealed_link_theorem"])
             theorem.write_bytes(
                 make_proof_file(b"no records", make_interface(b"--@ holes []\n"))
             )
-            self.assertFalse(verify_mod.parse_theorem(theorem, "probe")["sealed_link_theorem"])
+            self.assertFalse(parse_theorem(theorem, "probe")["sealed_link_theorem"])
 
             # The pinned compiler splits a large library's claims into pieces.
             split_body = b"".join(
@@ -898,7 +1051,7 @@ class ProveWrapperTests(unittest.TestCase):
                     split_interface,
                 )
             )
-            report = verify_mod.parse_theorem(theorem, "probe")
+            report = parse_theorem(theorem, "probe")
             self.assertEqual((report["proved_claims"], report["other_crate_claims"]), (1, 1))
 
             # Axioms and holes inside valid envelope are detected.
@@ -907,7 +1060,7 @@ class ProveWrapperTests(unittest.TestCase):
                     "probe", 1, kind="theorem", axiom=True, body_extra=b"\n--@ holes [open]\n"
                 )
             )
-            report = verify_mod.parse_theorem(theorem, "probe")
+            report = parse_theorem(theorem, "probe")
             self.assertEqual((report["axioms_count"], report["hole_lists"]), (1, 1))
             self.assertEqual(report["proved_claims"], 0)
 
@@ -917,12 +1070,22 @@ class ProveWrapperTests(unittest.TestCase):
             good = make_library_artifact("probe", 3, kind="theorem", salt=b"s" * 5000)
             path = t / "probe.theorem"
             path.write_bytes(good)
-            env = theorem_mod.validate_proof_envelope(good, "probe.theorem")
-            self.assertEqual(verify_mod.parse_theorem(path, "probe")["proved_claims"], 3)
+            env = validate_proof_envelope(good, "probe.theorem")
+            self.assertEqual(parse_theorem(path, "probe")["proved_claims"], 3)
 
             head_len, size = env["head_len"], len(good)
             payload_at = good.index(b"opaque encoded layers")
+            versions_at = len(f"rattle {PROOF_STAMP} proof\n") + 8
+            self.assertEqual(
+                good[versions_at : versions_at + len(AUTHENTIC_NO_LINK_VERSIONS)], AUTHENTIC_NO_LINK_VERSIONS
+            )
             places = {
+                # Review repro: the first character of the stamp, changed to another hex digit.
+                "compiler stamp": (7, "is not the accepted compiler's"),
+                # Review repro: the link versions and their own checksum (byte 45 of a real file).
+                "link versions": (versions_at, "link version checksum mismatch"),
+                "stored version checksum": (45, "link version checksum mismatch"),
+                "length of the link versions": (versions_at - 8, "link version checksum mismatch"),
                 # A byte of the payload that the old check never read: only the 8-byte sum covers it.
                 "payload": (payload_at, "head checksum mismatch"),
                 "link record": (good.index(b'"checked"'), "head checksum mismatch"),
@@ -942,11 +1105,11 @@ class ProveWrapperTests(unittest.TestCase):
                 if message is None:
                     # The logic list is compared between the two artifacts, not summed.
                     self.assertNotEqual(
-                        verify_mod.parse_theorem(path, "probe")["logic_sha256"], env["logic_sha256"]
+                        parse_theorem(path, "probe")["logic_sha256"], env["logic_sha256"]
                     )
                     continue
                 with self.assertRaises(ValueError, msg=name) as ctx:
-                    verify_mod.parse_theorem(path, "probe")
+                    parse_theorem(path, "probe")
                 self.assertIn(message, str(ctx.exception), name)
 
             # A payload with its tie to the interface intact, but with zeros for its checksum,
@@ -955,22 +1118,55 @@ class ProveWrapperTests(unittest.TestCase):
             unsummed[head_len - 8 : head_len] = bytes(8)
             path.write_bytes(bytes(unsummed))
             with self.assertRaises(ValueError) as zero_ctx:
-                verify_mod.parse_theorem(path, "probe")
+                parse_theorem(path, "probe")
             self.assertIn("head checksum mismatch", str(zero_ctx.exception))
+
+            # Link versions that are too short to hold a checksum, or reach past the head.
+            for versions in (b"", b"\0\0\0"):
+                path.write_bytes(make_library_artifact("probe", 3, kind="theorem", versions=versions))
+                with self.assertRaises(ValueError, msg=versions) as short_ctx:
+                    parse_theorem(path, "probe")
+                self.assertIn("link versions do not fit the head", str(short_ctx.exception))
+            beyond = bytearray(good)
+            struct.pack_into("<Q", beyond, versions_at - 8, len(good))
+            path.write_bytes(bytes(beyond))
+            with self.assertRaises(ValueError) as beyond_ctx:
+                parse_theorem(path, "probe")
+            self.assertIn("link versions do not fit the head", str(beyond_ctx.exception))
+            # Other versions with a right checksum are intact, and no concern of a proof.
+            other_versions = b"\x01\x00\x02"
+            path.write_bytes(
+                make_library_artifact(
+                    "probe",
+                    3,
+                    kind="theorem",
+                    versions=other_versions + theorem_mod.head_checksum(other_versions),
+                )
+            )
+            self.assertEqual(parse_theorem(path, "probe")["proved_claims"], 3)
+
+            # The stamp of another compiler is refused, whatever the file holds.
+            path.write_bytes(good)
+            with self.assertRaises(ValueError) as stamp_ctx:
+                verify_mod.parse_theorem(path, "probe", expected_stamp="0123456789abcdef")
+            self.assertIn(
+                f"compiler stamp {PROOF_STAMP} is not the accepted compiler's 0123456789abcdef",
+                str(stamp_ctx.exception),
+            )
 
             # An interface from another file, spliced under a head that doesn't name it.
             other = make_library_artifact("probe", 3, kind="theorem", salt=b"t" * 5000)
-            other_env = theorem_mod.validate_proof_envelope(other, "other")
+            other_env = validate_proof_envelope(other, "other")
             path.write_bytes(good[:head_len] + other[other_env["head_len"] :])
             with self.assertRaises(ValueError) as splice_ctx:
-                verify_mod.parse_theorem(path, "probe")
+                parse_theorem(path, "probe")
             self.assertIn("head-to-tail checksum mismatch", str(splice_ctx.exception))
 
     def test_theorem_and_typing_cannot_stand_in_for_each_other(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             typing_f, theorem_f = self._write_bound_pair(t, "probe", 740)
-            check = theorem_mod.parse_checked_library_proof
+            check = parse_checked_library_proof
             self.assertEqual(check(theorem_f, typing_f, "probe")["proved_claims"], 740)
 
             # The real `.typing` given for both files carries every claim, and was accepted before.
@@ -984,16 +1180,16 @@ class ProveWrapperTests(unittest.TestCase):
                 check(theorem_f, theorem_f, "probe")
             self.assertIn("does not record checked typing module", str(thm_ctx.exception))
             with self.assertRaises(ValueError):
-                verify_mod.parse_theorem(typing_f, "probe")
+                parse_theorem(typing_f, "probe")
             with self.assertRaises(ValueError):
-                verify_mod.parse_theorem(theorem_f, "probe", kind="typing")
-            self.assertTrue(verify_mod.parse_theorem(typing_f, "probe", kind="typing")["typing_module_checked"])
+                parse_theorem(theorem_f, "probe", kind="typing")
+            self.assertTrue(parse_theorem(typing_f, "probe", kind="typing")["typing_module_checked"])
 
             # A typing artifact of another crate is still no theorem.
             foreign = t / "foreign.theorem"
             foreign.write_bytes(make_library_artifact("core", 5, kind="typing"))
             with self.assertRaises(ValueError) as foreign_ctx:
-                verify_mod.parse_theorem(foreign, "probe")
+                parse_theorem(foreign, "probe")
             self.assertIn("Rattle-core-crate-typing", str(foreign_ctx.exception))
 
             other = t / "other.typing"
@@ -1006,7 +1202,10 @@ class ProveWrapperTests(unittest.TestCase):
                     dict(typing_read="11" * 32),
                     "did not read the link interface",
                 ),
-                "made by another compiler": (dict(stamp="0123456789abcdef"), "stamp mismatch"),
+                "made by another compiler": (
+                    dict(stamp="0123456789abcdef"),
+                    "is not the accepted compiler's",
+                ),
                 "made in another logic": (dict(logic=b"std 00aa Lib.antt\n"), "logic list mismatch"),
             }
             for name, (changes, message) in cases.items():
@@ -1014,6 +1213,15 @@ class ProveWrapperTests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=name) as ctx:
                     check(theorem_f, other, "probe")
                 self.assertIn(message, str(ctx.exception), name)
+
+            # An axiom that the logic list of both files accepts counts too.
+            with_axiom = PROOF_LOGIC + b"axiom: Prim.Axiom.lem\n"
+            for path_, kind in ((theorem_f, "theorem"), (typing_f, "typing")):
+                path_.write_bytes(make_library_artifact("probe", 740, kind=kind, logic=with_axiom))
+            accepted = check(theorem_f, typing_f, "probe")
+            self.assertEqual(accepted["logic_axioms"], ["Prim.Axiom.lem"])
+            self.assertEqual(accepted["axioms_count"], 1)
+            self._write_bound_pair(t, "probe", 740)
 
             # A theorem with a record that the typing file doesn't repeat was not its input.
             extra = {"checked": ["Rattle-probe-descriptions"], "read": [], "root": "x", "wrote": "22" * 32}
@@ -1024,7 +1232,7 @@ class ProveWrapperTests(unittest.TestCase):
 
             # An axiom that only the typing step's own module declares still counts.
             self._write_bound_pair(t, "probe", 2)
-            env = theorem_mod.validate_proof_envelope(typing_f.read_bytes(), "probe.typing")
+            env = validate_proof_envelope(typing_f.read_bytes(), "probe.typing")
             layers = env["payload"][:-17] + b"\n--@ axioms [Prim.Axiom.lem]\n"
             typing_f.write_bytes(make_proof_file(layers, env["tail"]))
             self.assertEqual(check(theorem_f, typing_f, "probe")["axioms_count"], 1)
@@ -1195,6 +1403,105 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertNotEqual(p_sum.returncode, 0)
             self.assertIn("head checksum mismatch", p_sum.stderr)
             self.assertNotIn("claims=", p_sum.stdout)
+
+            # 8. Review repro: one bit of the link versions' checksum (byte 45) -> fail closed!
+            self._write_bound_pair(bin_dir, "gaudium_rt", 740)
+            damaged = bytearray(theorem_f.read_bytes())
+            damaged[45] ^= 0x01
+            theorem_f.write_bytes(bytes(damaged))
+            p_versions, _ = self._run_prove_with_bep(t / "versions", events)
+            self.assertNotEqual(p_versions.returncode, 0)
+            self.assertIn("link version checksum mismatch", p_versions.stderr)
+            self.assertNotIn("claims=", p_versions.stdout)
+
+            # 9. Intact files with the stamp of another compiler -> fail closed, unless that
+            # compiler is the one named as accepted.
+            other_stamp = "7748f09237550c7e"
+            for path, kind in ((theorem_f, "theorem"), (typing_f, "typing")):
+                path.write_bytes(make_library_artifact("gaudium_rt", 740, kind=kind, stamp=other_stamp))
+            p_stamp, _ = self._run_prove_with_bep(t / "stamp", events)
+            self.assertNotEqual(p_stamp.returncode, 0)
+            self.assertIn(
+                f"compiler stamp {other_stamp} is not the accepted compiler's {PROOF_STAMP}",
+                p_stamp.stderr,
+            )
+            self.assertNotIn("claims=", p_stamp.stdout)
+            p_candidate, candidate_report = self._run_prove_with_bep(
+                t / "candidate", events, extra_env={"GAUDIUM_OPENRATTLE_COMPILER_STAMP": other_stamp}
+            )
+            self.assertEqual(p_candidate.returncode, 0, p_candidate.stderr)
+            self.assertIn("claims=740 axioms=0", p_candidate.stdout)
+            self.assertEqual(
+                json.loads(candidate_report.read_text(encoding="utf-8"))["compiler_stamp"], other_stamp
+            )
+
+    def test_standalone_theorem_is_bound_to_the_stamp_and_logic_of_the_checked_library(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            typing_f, theorem_f = self._write_bound_pair(t, "asm_probe_lib", 2)
+            library = {
+                "target": "//:asm_probe_lib",
+                "logic_sha256": parse_checked_library_proof(theorem_f, typing_f, "asm_probe_lib")[
+                    "logic_sha256"
+                ],
+            }
+            standalone = t / "asm_probe_proved.theorem"
+
+            def check(**changes):
+                standalone.write_bytes(
+                    make_library_artifact("asm_probe_proved", 6, kind="theorem", **changes)
+                )
+                return verify_mod.check_standalone_theorem(
+                    standalone,
+                    "asm_probe_proved",
+                    "//:asm_probe_proved",
+                    expected_stamp=PROOF_STAMP,
+                    checked_library=library,
+                )
+
+            accepted = check()
+            self.assertEqual(accepted["proved_claims"], 6)
+            self.assertEqual(accepted["header_stamp"], PROOF_STAMP)
+            self.assertEqual(accepted["logic_sha256"], library["logic_sha256"])
+
+            damaged_versions = bytearray(AUTHENTIC_NO_LINK_VERSIONS)
+            damaged_versions[-4] ^= 0x01
+            cases = {
+                # Review repro: byte 7 of the file, the first character of the stamp.
+                "stamp": (dict(stamp="7" + PROOF_STAMP[1:]), "is not the accepted compiler's"),
+                "link versions": (dict(versions=bytes(damaged_versions)), "link version checksum mismatch"),
+                # No checksum of the file covers its logic list: the checked library's does.
+                "library of the logic changed": (
+                    dict(logic=PROOF_LOGIC.replace(b"11bb", b"11bc")),
+                    "is not the one of the checked library //:asm_probe_lib",
+                ),
+                "library of the logic dropped": (
+                    dict(logic=b"std 00aa Lib.antt\n"),
+                    "is not the one of the checked library //:asm_probe_lib",
+                ),
+                "axiom accepted by the logic": (
+                    dict(logic=PROOF_LOGIC + b"axiom: Prim.Axiom.lem\n"),
+                    "unexpectedly contains axioms: ['Prim.Axiom.lem']",
+                ),
+                "axiom declared": (dict(axiom=True), "unexpectedly contains axioms"),
+                "not sealed": (dict(sealed=False), "lacks a complete crate link theorem"),
+            }
+            for name, (changes, message) in cases.items():
+                with self.assertRaises(RuntimeError, msg=name) as ctx:
+                    check(**changes)
+                self.assertIn(message, str(ctx.exception), name)
+                self.assertIn("//:asm_probe_proved", str(ctx.exception), name)
+
+            standalone.unlink()
+            with self.assertRaises(RuntimeError) as missing_ctx:
+                verify_mod.check_standalone_theorem(
+                    standalone,
+                    "asm_probe_proved",
+                    "//:asm_probe_proved",
+                    expected_stamp=PROOF_STAMP,
+                    checked_library=library,
+                )
+            self.assertIn("missing non-empty .theorem", str(missing_ctx.exception))
 
 
 class DisassemblyNegativeAndElfTests(unittest.TestCase):
@@ -1720,6 +2027,10 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
             scratch = tmp / "scratch"
             scratch.mkdir()
             target = "//:asm_probe_unproved"
+            checked = dict(
+                expected_stamp=PROOF_STAMP,
+                checked_library={"target": "//:asm_probe_lib", "logic_sha256": "0" * 64},
+            )
 
             with self.assertRaises(RuntimeError) as missing_ctx:
                 verify_mod.check_skipped_proof_binary(binary, target, scratch)
@@ -1734,11 +2045,11 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
             # The same binary can't be published as proved: its sibling says otherwise, and with a
             # verdict file forged beside it the body that runs is still not the spec's.
             with self.assertRaises(RuntimeError) as contra_ctx:
-                verify_mod.check_proved_verdict_binary(binary, target, scratch)
+                verify_mod.check_proved_verdict_binary(binary, target, scratch, **checked)
             self.assertIn("contradicts the matching sibling", str(contra_ctx.exception))
             (tmp / "asm_probe_unproved.unproved").rename(tmp / "asm_probe_unproved.verdict")
             with self.assertRaises(RuntimeError) as body_ctx:
-                verify_mod.check_proved_verdict_binary(binary, target, scratch)
+                verify_mod.check_proved_verdict_binary(binary, target, scratch, **checked)
             self.assertIn("no run-time evidence", str(body_ctx.exception))
             self.assertIn("observed reference", str(body_ctx.exception))
             with self.assertRaises(RuntimeError) as verdict_ctx:
