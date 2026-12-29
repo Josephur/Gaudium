@@ -84,7 +84,7 @@ decoder=$(tools/rattle/native decoder-check)
 "$decoder" --engine "$engine"
 ```
 
-This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget. A change to the CLI alone reuses the cached engine library.
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
 
 The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
 
@@ -149,7 +149,8 @@ when the kernel returns `EINVAL`, `ENOSYS` or `EPERM`. The fallback resets caugh
 handlers before running the program. Both paths obtain the child PID and its process
 descriptor together. In addition to pipes and redirection copies the parent needs one free
 descriptor. The launch fails with `EMFILE` if that descriptor is unavailable. An executable
-lookup uses the child's `PATH`. A failed attempt releases its process descriptor. Redirecting
+lookup uses the child's `PATH`, where an empty entry or an empty `PATH` is the current directory,
+as with the Rust process library. A failed attempt releases its process descriptor. Redirecting
 a stream does not leave its owned source open at the original descriptor after exec unless
 the caller grants it with `inherit_fd`. The parent keeps its own descriptor flags.
 
