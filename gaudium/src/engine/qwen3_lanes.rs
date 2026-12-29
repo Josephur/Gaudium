@@ -37,7 +37,7 @@
 use super::*;
 use crate::core::lanes::{
     batch_chunks, logits_col_span, slot_fits, slot_needs_host_pick, slot_uses_spec_req,
-    spec_batched, step_chunk_counts, step_chunks, LaneTable, Offer,
+    spec_batched, step_chunks, LaneTable, Offer,
 };
 use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
@@ -544,11 +544,8 @@ fn compile_family_recipes(
     api: &Arc<SynapseApi>,
     cache: &RecipeCache,
     driver_version: &str,
-    compile_all: bool,
 ) -> Result<(Vec<(StepKey, CompiledRecipe)>, u64, u64, u64), String> {
-    let resident_keys = recipe_keys(family, n, max_chunks, sampler, false);
-    let cache_keys = compile_all.then(|| recipe_keys(family, n, max_chunks, sampler, true));
-    let keys = cache_keys.as_deref().unwrap_or(&resident_keys);
+    let keys = recipe_keys(family, n, max_chunks, sampler);
     let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i]) };
     let mut cached = crate::synapse::graph::load_cached_parallel(
         keys.len(),
@@ -572,78 +569,10 @@ fn compile_family_recipes(
         } else {
             built += 1;
         }
-        if cache_keys.is_none() || resident_keys.contains(key) {
-            max_ws = crate::core::lanes::shared_buf_bytes(max_ws, r.ws_size);
-            eager.push((key.clone(), r));
-        }
+        max_ws = crate::core::lanes::shared_buf_bytes(max_ws, r.ws_size);
+        eager.push((key.clone(), r));
     }
     Ok((eager, max_ws, hits, built))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compile_family_chunks(
-    family: &LaneFamily,
-    n: usize,
-    spec: &ModelSpec,
-    lmax: u64,
-    buckets: &[u64],
-    sampled: bool,
-    eager: &[(StepKey, CompiledRecipe)],
-    api: &Arc<SynapseApi>,
-    cache: &RecipeCache,
-    driver_version: &str,
-    label: &str,
-    verbose: bool,
-) -> Result<(), String> {
-    let families: &[bool] = if sampled { &[false, true] } else { &[false] };
-    let mut keys = Vec::new();
-    for &samp in families {
-        for &nch in buckets {
-            for b in 1..=n as u64 {
-                for ts in family.planned_rows(n, b, nch) {
-                    let key = (ts, nch, samp);
-                    if !eager.iter().any(|(k, _)| k == &key) {
-                        keys.push(key);
-                    }
-                }
-            }
-        }
-    }
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let t0 = Instant::now();
-    let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i]) };
-    let mut cached = crate::synapse::graph::load_cached_parallel(
-        keys.len(),
-        crate::synapse::graph::recipe_load_threads(),
-        api,
-        cache,
-        driver_version,
-        describe,
-    );
-    let (mut hits, mut built) = (0u64, 0u64);
-    for (i, key) in keys.iter().enumerate() {
-        let r = match std::mem::replace(&mut cached[i], Ok(None)) {
-            Ok(Some(r)) => r,
-            _ => describe(i)
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile batched step {}: {e}", family.name(key)))?,
-        };
-        if r.from_cache {
-            hits += 1;
-        } else {
-            built += 1;
-        }
-    }
-    if verbose {
-        eprintln!(
-            "[gaudium] lanes{label}: {} chunk bucket(s), batched step recipes {hits} from the cache, {built} compiled ({:.1}s)",
-            buckets.len(),
-            t0.elapsed().as_secs_f64(),
-        );
-    }
-    Ok(())
 }
 
 impl LanePlan {
@@ -714,7 +643,6 @@ impl LanePlan {
         cache: &RecipeCache,
         driver_version: &str,
         verbose: bool,
-        compile_all: bool,
         fresh: bool,
     ) -> Result<Self, String> {
         // a profiled load compiles its batched recipes here (node names reach a trace only from
@@ -731,8 +659,8 @@ impl LanePlan {
             k0.as_ref().map(|(f, s)| (f, *s)),
             weights,
         );
-        // All slot shapes at one chunk (all buckets with `compile_all`), and the widest
-        // step at the largest chunk count to size the workspace.
+        // All slot shapes at one chunk, and the widest step at the largest chunk count to size
+        // the workspace.
         let t0 = Instant::now();
         let (eager, mut max_ws, mut hits, mut built) = compile_family_recipes(
             &family,
@@ -744,7 +672,6 @@ impl LanePlan {
             api,
             cache,
             driver_version,
-            compile_all,
         )?;
         let mut k0_eager = Vec::new();
         let mut k0_family = None;
@@ -760,7 +687,6 @@ impl LanePlan {
                 api,
                 cache,
                 driver_version,
-                compile_all,
             )?;
             max_ws = crate::core::lanes::shared_buf_bytes(max_ws, kws);
             hits += kh;
@@ -819,87 +745,22 @@ impl LanePlan {
             .values()
             .fold(self.io_bytes, |acc, &b| crate::verified::ln_lane_bufs_add(acc, b))
     }
-
-    /// Precompiles the batched step recipes for each KV chunk bucket touched by `chunks`
-    /// (`--build-cache-chunks`) that was not already compiled in `self.eager`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn compile_chunks(
-        &self,
-        spec: &ModelSpec,
-        lmax: u64,
-        max_chunks: u64,
-        chunks: &[u64],
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        verbose: bool,
-    ) -> Result<(), String> {
-        let mut buckets: Vec<u64> = chunks
-            .iter()
-            .map(|&nch| crate::core::lanes::step_chunks(nch, max_chunks))
-            .collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        compile_family_chunks(
-            &self.family,
-            self.n,
-            spec,
-            lmax,
-            &buckets,
-            self.sampled,
-            &self.eager,
-            api,
-            cache,
-            driver_version,
-            "",
-            verbose,
-        )?;
-        if let Some(k0_fam) = &self.k0_family {
-            compile_family_chunks(
-                k0_fam,
-                self.n,
-                spec,
-                lmax,
-                &buckets,
-                self.k0_sampled,
-                &self.k0_eager,
-                api,
-                cache,
-                driver_version,
-                " (K=0)",
-                verbose,
-            )?;
-        }
-        Ok(())
-    }
 }
 
 /// Key of a batched step recipe: every slot's rows (widest first), the chunk count, sampled.
 pub(super) type StepKey = (Vec<u64>, u64, bool);
 
-fn recipe_keys(
-    family: &LaneFamily,
-    n: usize,
-    max_chunks: u64,
-    sampled: bool,
-    all_chunks: bool,
-) -> Vec<StepKey> {
+/// The batched steps a load compiles: every slot shape at one chunk, and the widest at the most.
+fn recipe_keys(family: &LaneFamily, n: usize, max_chunks: u64, sampled: bool) -> Vec<StepKey> {
     let mut keys = Vec::new();
     let families: &[bool] = if sampled { &[false, true] } else { &[false] };
-    let chunks = if all_chunks {
-        step_chunk_counts(max_chunks)
-    } else {
-        vec![1]
-    };
     for &samp in families {
-        for &nch in &chunks {
-            for b in 1..=n as u64 {
-                for ts in family.planned_rows(n, b, nch) {
-                    keys.push((ts, nch, samp));
-                }
+        for b in 1..=n as u64 {
+            for ts in family.planned_rows(n, b, 1) {
+                keys.push((ts, 1, samp));
             }
         }
-        if !all_chunks && max_chunks > 1 {
+        if max_chunks > 1 {
             keys.push((vec![family.rows().1; n], max_chunks, samp));
         }
     }
@@ -1989,7 +1850,7 @@ fn fail_request(
     eng: &mut Qwen3Engine,
     lane: usize,
     prompt_len: u64,
-    out: &mut Box<dyn FnMut(LaneOut) + Send>,
+    out: &mut Box<dyn FnMut(LaneOut) + Send + 'static>,
     e: String,
     vision: Option<crate::vision::VisionReport>,
 ) {
@@ -2056,7 +1917,7 @@ fn begin_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     out(LaneOut::Started { lane, steps: true });
     let prompt_len = prompt.len() as u64;
     let fail = |eng: &mut Qwen3Engine,
-                out: &mut Box<dyn FnMut(LaneOut) + Send>,
+                out: &mut Box<dyn FnMut(LaneOut) + Send + 'static>,
                 e: String,
                 vision: Option<crate::vision::VisionReport>| {
         fail_request(eng, lane, prompt_len, out, e, vision)
@@ -2385,7 +2246,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
         lane_steps: crate::engine::LaneSteps::default(),
     };
     let fail_start = |eng: &mut Qwen3Engine,
-                      out: &mut Box<dyn FnMut(LaneOut) + Send>,
+                      out: &mut Box<dyn FnMut(LaneOut) + Send + 'static>,
                       vision: Option<crate::vision::VisionReport>,
                       pe: super::PrefillErr|
      -> Result<Option<Run>, String> {

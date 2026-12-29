@@ -19,8 +19,7 @@
 //! bypass the shortlist.
 
 use super::{
-    abi::{grid, Signature},
-    device::Lease,
+    abi::{grid, signature, Signature},
     experts,
     resident::Result as DirectResult,
     Program,
@@ -31,6 +30,7 @@ use crate::{
         direct_row_list::{key_of, sample_entries, supported, LANES},
         listed_pick::{self, Gate, Part},
         qwen4::sample_settings,
+        shared::lease::Lease,
         GenParams,
     },
     fp8::bf16_to_f32,
@@ -840,7 +840,7 @@ pub(super) fn programs_with_pins(
     const _: () = assert!(SHORTLIST_CH <= STAGE2_MAX_CH);
     macro_rules! pair {
         ($t:literal) => {{
-            const S1_ABI: Signature = Signature::new(
+            const S1_ABI: Signature = signature!(
                 &[Input(Bf16), Output(I32), Output(I32), Output(I32)],
                 &[
                     &[SHORTLIST_VOCAB as u32, $t],
@@ -851,7 +851,7 @@ pub(super) fn programs_with_pins(
                 &[SHORTLIST_CH as u32, SHORTLIST_VB as u32],
                 grid([SHORTLIST_CH as u32 * $t, 1], $t),
             );
-            const S2_ABI: Signature = Signature::new(
+            const S2_ABI: Signature = signature!(
                 &[Input(I32), Input(I32), Input(I32), Output(I32)],
                 &[
                     &[SHORTLIST_K as u32, SHORTLIST_CH as u32, $t],

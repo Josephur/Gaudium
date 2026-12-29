@@ -1,0 +1,22 @@
+//! Pre-load host memory admission decisions of `gaudium_base::hostmem::admission`:
+//! sharing available host RAM between a resident table, saved prompts and the 16 GiB reserve
+//! (`share`), and computing the saturating peak host memory across an ordered stage list with
+//! exact first-on-tie stage selection (`peak`).
+//!
+//! No FFI function takes a `requires`: Rust calls in with arbitrary `u64` inputs and slices, and
+//! `#![never_panics]` holds across all inputs.
+#![dialect(Rust)]
+
+pub(crate) mod admission;
+
+use admission::{Peak, Share, StageBytes};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_hostmem_share(free: u64, table: u64, prompts: u64, named: bool) -> Share {
+    admission::share(free, table, prompts, named)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_hostmem_peak(stages: &[StageBytes], out: &mut Peak) {
+    *out = admission::peak(stages);
+}

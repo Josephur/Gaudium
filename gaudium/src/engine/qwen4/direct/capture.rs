@@ -1,7 +1,7 @@
 //! One synchronized K=0 step supplies the reference in the original Wave slot order.
 //! The direct process gets tensor bytes only. No addresses survive device teardown.
 
-use super::super::{Addrs, EngineConfig, ModelFamily, ModelSpec, Q4LoadGraphs, Q4Run, Qwen4Engine};
+use super::super::{Addrs, EngineConfig, ModelFamily, ModelSpec, Q4LoadGraphs, Qwen4Engine};
 use super::{combine, EXPERTS as SLOTS, MATRIX, OUT, ROW};
 use crate::engine::lm_head::LmHeadPrecision;
 use crate::graph::DataType as SynDataType;
@@ -29,7 +29,6 @@ impl Capture {
         cfg: &EngineConfig,
         spec: &ModelSpec,
         wave: bool,
-        run: Q4Run,
     ) -> Result<Option<Self>, String> {
         let (path, hot) = match (
             std::env::var_os(ENV),
@@ -40,7 +39,7 @@ impl Capture {
             (None, Some(path)) => (path, true),
             _ => return Err("choose only one Qwen4 capture mode".into()),
         };
-        if path.is_empty() || !Self::supported(cfg, spec, wave, run) {
+        if path.is_empty() || !Self::supported(cfg, spec, wave) {
             return Err(format!("Qwen4 capture requires a file path and a single-lane Qwen4-35B-A3B BF16 Wave MME load without a drafter"));
         }
         Ok(Some(Self {
@@ -49,9 +48,8 @@ impl Capture {
         }))
     }
 
-    pub(in super::super) fn supported(cfg: &EngineConfig, spec: &ModelSpec, wave: bool, run: Q4Run) -> bool {
-        run == Q4Run::Load
-            && cfg.spec.is_none()
+    pub(in super::super) fn supported(cfg: &EngineConfig, spec: &ModelSpec, wave: bool) -> bool {
+        cfg.spec.is_none()
             && cfg.lanes == 1
             && wave
             && spec.family == ModelFamily::Qwen4Moe
@@ -239,14 +237,13 @@ mod tests {
         use crate::engine::shared::spec::{SpecConfig, SpecMethod};
         let mut cfg = EngineConfig::new(PathBuf::new(), PathBuf::new());
         let mut spec = spec_35b();
-        assert!(Capture::supported(&cfg, &spec, true, Q4Run::Load));
-        assert!(!Capture::supported(&cfg, &spec, false, Q4Run::Load));
-        assert!(!Capture::supported(&cfg, &spec, true, Q4Run::Plan));
+        assert!(Capture::supported(&cfg, &spec, true));
+        assert!(!Capture::supported(&cfg, &spec, false));
         spec.fp8_moe_experts = true;
-        assert!(!Capture::supported(&cfg, &spec, true, Q4Run::Load));
+        assert!(!Capture::supported(&cfg, &spec, true));
         spec.fp8_moe_experts = false;
         cfg.lanes = 2;
-        assert!(!Capture::supported(&cfg, &spec, true, Q4Run::Load));
+        assert!(!Capture::supported(&cfg, &spec, true));
         cfg.lanes = 1;
         cfg.spec = Some(SpecConfig {
             method: SpecMethod::DFlash2 {
@@ -254,7 +251,7 @@ mod tests {
             },
             draft_k: vec![7],
         });
-        assert!(!Capture::supported(&cfg, &spec, true, Q4Run::Load));
+        assert!(!Capture::supported(&cfg, &spec, true));
     }
 
     #[test]

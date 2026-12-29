@@ -515,7 +515,7 @@ mod cases {
         let mut h = if fault { faulty((kind == "exits").then_some(&dir)) } else { harness() };
         // (as every Direct server, whose failed close is an error of the server)
         Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::Aliases(Default::default()));
-        let mut worker = std::process::Command::new("bash")
+        let worker = std::process::Command::new("bash")
             .args(["-c", &format!("{}; while [ ! -e '{until}' ]; do sleep 0.05; done; :", if fault { "printf gaudium-fault > /proc/$$/comm" } else { ":" })])
             // (its own output: the test takes the end of the server's for the end of the server)
             .stderr(std::process::Stdio::null())
@@ -523,7 +523,7 @@ mod cases {
             .unwrap();
         let pid = worker.id();
         let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
-        crate::engine::direct_left::started(pid, std::os::fd::AsFd::as_fd(&line));
+        let mut worker = crate::engine::direct_left::started(worker, std::os::fd::AsFd::as_fd(&line));
         let state = Arc::clone(&h.state);
         let (ready, is) = std::sync::mpsc::channel();
         let hangs = move |with: fn(&mut crate::server::EngineSlot)| {
@@ -623,7 +623,7 @@ mod cases {
             assert!(get(port, "GET /health").unwrap().contains(before), "before the stop");
             let asked = Instant::now();
             for _ in 0..signals {
-                assert!(crate::signals::stop_child(&peer));
+                assert!(crate::signals::stop_child(&mut peer));
                 // it is there, and says why
                 let waits = loop {
                     let v = get(port, "GET /health").unwrap_or_default();

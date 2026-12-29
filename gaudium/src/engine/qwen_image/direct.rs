@@ -1,7 +1,7 @@
 //! One stock Direct-SCAL owner per load. Projection and flow panels, KV
 //! banks and the optional reference tower are all charged before open.
 use super::super::{
-    direct_dense,
+    direct_close, direct_dense,
     direct_graph::Take,
     direct_hbm, direct_load,
     direct_owner::{self, Owner},
@@ -625,10 +625,8 @@ impl Model {
                     screen: None,
                 })
             });
-            if let Some(v) = vision {
-                v.release(&mut session)
-            }
-            result
+            let released = vision.map_or(Ok(()), |v| v.release(&mut session));
+            direct_close::both(result, released).map_err(err)
         })();
         live.set_phase("unloading", "draining image session");
         let close = session.close();

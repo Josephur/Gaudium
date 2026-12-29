@@ -528,6 +528,36 @@ mod direct_binding {
         cfg.models.iter().map(|m| m.id.as_str()).collect()
     }
 
+    #[test]
+    fn registration_refuses_weight_patch_for_missing_tensor() {
+        if alone_with(&[(ALONE_KEY, "register-default-weight-patch")]).is_some() {
+            return;
+        }
+        let patches = Dir(std::env::temp_dir().join(format!("gaudium-register-patch-{}", std::process::id())));
+        fs::create_dir(&patches.0).unwrap();
+        let file = patches.0.join("default.json");
+        fs::write(&file, br#"{"format":"gaudium-patch-1","name":"inherited","weights":[{"tensor":"missing.weight","op":"zero"}]}"#).unwrap();
+        let mut args = vec!["gaudium".into(), crate::weight_patch::FLAG.into(), file.to_str().unwrap().into()];
+        let mut options = crate::weight_patch::Options::default();
+        assert!(options.take_one(&mut args).unwrap());
+        options.install(Some("--serve")).unwrap();
+
+        let (_root, reg, q3_dir, _, h6, _, cfg) = direct_site("invalid-register-patch");
+        let ids = ["first".into()];
+        let owners = [Some(DirectAliases { ids: &ids, h6, profile: None }), None, None, None, None, None];
+        let selection = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let request = json::parse_json(&add_line("new", &q3_dir, 8192)).unwrap();
+        let formats = json::parse_json(r#"{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none"}"#).unwrap();
+        for formats in [None, Some(&formats)] {
+            let result = crate::server::registry::register_with_capacity(
+                &cfg, &reg, &request, Some(&mut selection.clone()), formats, &[], &|| Ok(()),
+                &|_| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
+            );
+            let err = result.unwrap_err();
+            assert!(err.contains("new: weight patch 'inherited': the checkpoint has no tensor 'missing.weight'"), "{err}");
+        }
+    }
+
     /// Management preflight (`add_with(..., admit_now = true)`) rejects duplicates, image models,
     /// drafter-only checkpoints, invalid Direct contexts, missing H6, and non-Direct live servers,
     /// while preserving prior per-model CLI options when merging an alias.
@@ -3333,5 +3363,112 @@ mod direct_binding {
         assert_eq!(restore_from_with(&mut rec_par, &reg, Some(&mut rec_par_sel)), Ok(false));
         assert_eq!(ids_of(&rec_par), ["first", "q3-par"]);
         assert_eq!(ctx_of(&rec_par, "q3-par"), Some(8192));
+    }
+}
+
+#[test]
+fn single_slot_context_alignment_saturates_before_it_overflows() {
+    use crate::server::KV_CHUNK;
+    let harness = build_embed_harness(&[("first", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+    let mut cfg = harness.h.state.cfg.clone();
+    let largest = u64::MAX / KV_CHUNK * KV_CHUNK;
+    let cap = 32768;
+    for embeds in [false, true] {
+        let model = Dir(make_temp_model("ctx-overflow", embeds, None));
+        let path = model.0.join("config.json");
+        let capped = fs::read_to_string(&path).unwrap();
+        let uncapped = capped.replace(",\n            \"max_position_embeddings\": 32768", "");
+        assert_ne!(capped, uncapped);
+        for (config, expected) in [(capped, cap), (uncapped, largest)] {
+            fs::write(&path, config).unwrap();
+            for requested in [largest, largest + 1, u64::MAX] {
+                cfg.max_ctx = requested;
+                assert_eq!(served_max_ctx(&cfg, "m", &model.0), expected, "embeds={embeds} requested={requested}");
+            }
+        }
+        if !embeds {
+            cfg.max_ctx = 0;
+            assert_eq!(served_max_ctx(&cfg, "m", &model.0), KV_CHUNK);
+        }
+    }
+}
+
+/// Registration and the Direct routes read the one split of the context (`ctx_budget`).
+#[test]
+fn real_admission_and_direct_route_callers_use_the_shared_split() {
+    use crate::model_spec::ModelFamily;
+    use crate::server::admission::served_max_ctx_over;
+    use crate::server::ctx_budget::CtxBudget;
+    use crate::server::KV_CHUNK;
+    // (the harness gives the settings of a plain server and removes its directory, also after a failure)
+    let harness = build_embed_harness(&[("first", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+    let base = &harness.h.state.cfg;
+    let dir = base.models[0].dir.join("qwen");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let h6 = dir.join("h6.bin");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    std::fs::write(&h6, b"h6").unwrap();
+
+    let make_cfg = |max_ctx: u64, parallel: u64, family: Option<ModelFamily>| {
+        let mut cfg = base.clone();
+        cfg.mock_engine = None;
+        cfg.models = vec![ModelSpecEntry { id: "m".into(), dir: dir.clone() }];
+        cfg.max_ctx = max_ctx;
+        cfg.per_model = vec![("m".into(), ModelRunOptions { direct_family: family, parallel: Some(parallel), ..Default::default() })];
+        cfg
+    };
+
+    // 1. Admission (`served_max_ctx` / `served_max_ctx_over`) splits once in whole chunks and
+    // preserves single-slot and fallback semantics.
+    let cfg_uneven = make_cfg(100_000, 3, Some(ModelFamily::Qwen35Dense));
+    assert_eq!(CtxBudget::of(&cfg_uneven, "m"), CtxBudget { total: 100_000, slots: 3 });
+    assert_eq!(served_max_ctx(&cfg_uneven, "m", &dir), 32_768);
+    assert_eq!(
+        served_max_ctx_over(&cfg_uneven, "m", &dir, CtxBudget { total: 8192, slots: 4 }),
+        KV_CHUNK
+    );
+    // Single-slot keeps the whole budget (aligned up by admission and clamped to model max).
+    let cfg_single = make_cfg(5000, 1, Some(ModelFamily::Qwen35Dense));
+    assert_eq!(served_max_ctx(&cfg_single, "m", &dir), 8192);
+
+    // 2. Direct route admission (`direct::aliases::routes_of`) refuses too-small budgets for
+    // Qwen3, Qwen4, and Muse Glimmer, both when `slots * KV_CHUNK` fits and when it overflows.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use crate::server::direct::{routes_of, DirectAliases};
+        let ids = [String::from("m")];
+        let alias = DirectAliases { ids: &ids, h6: h6.clone(), profile: None };
+        let overflow_slots = (u64::MAX / KV_CHUNK) + 1;
+        for (slot_idx, family) in [
+            (0usize, ModelFamily::Qwen35Dense),
+            (1usize, ModelFamily::Qwen4Moe),
+            (2usize, ModelFamily::MuseGlimmer),
+        ] {
+            let mut owners: [Option<DirectAliases<'_>>; 6] = [None, None, None, None, None, None];
+            owners[slot_idx] = Some(alias.clone());
+
+            let cfg_small = make_cfg(8192, 4, Some(family));
+            let err_small = routes_of(&cfg_small, owners.clone(), None, None, false)
+                .err()
+                .expect("too-small multi-slot budget must be refused");
+            assert!(
+                err_small.starts_with("Direct alias m: a context of 8192 tokens split over 4 parallel slots")
+                    && err_small.contains("at least 16384"),
+                "{family:?}: {err_small}"
+            );
+
+            let cfg_overflow = make_cfg(8192, overflow_slots, Some(family));
+            let err_overflow = routes_of(&cfg_overflow, owners, None, None, false)
+                .err()
+                .expect("overflowing minimum budget must be refused without wrapping");
+            assert!(
+                err_overflow.starts_with("Direct alias m: a context of 8192 tokens")
+                    && err_overflow.contains("exceed the maximum context budget")
+                    && !err_overflow.contains("at least "),
+                "{family:?}: {err_overflow}"
+            );
+        }
     }
 }

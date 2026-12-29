@@ -357,50 +357,6 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
     Ok(())
 }
 
-/// `--build-cache`: compiles into the recipe cache the routed-experts recipe of every padded row
-/// count the tiles of `widths` launch (`moe::routed_prefill_rows`), so a prompt's last tile
-/// finds it there. Returns how many it compiled (the others were in the cache). No-op unless the
-/// load runs the routed MoE form.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_widths(
-    spec: &ModelSpec,
-    prefill_tile: u64,
-    widths: &std::collections::BTreeSet<u64>,
-    api: &Arc<SynapseApi>,
-    cache: &RecipeCache,
-    driver_version: &str,
-    verbose: bool,
-) -> Result<u64, String> {
-    if !(spec.is_moe() && spec.moe_routed) {
-        return Ok(0);
-    }
-    let rows: std::collections::BTreeSet<u64> = widths
-        .iter()
-        .map(|&w| moe::routed_prefill_rows(w, prefill_tile))
-        .collect();
-    let mut compiled = 0u64;
-    for &t in &rows {
-        for stage in [false, true] {
-            if stage && !staged_form(spec) {
-                continue;
-            }
-            let r = moe::build_prefill_routed_graph(spec, t, stage)
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile routed-experts prefill T={t}: {e}"))?;
-            compiled += u64::from(!r.from_cache);
-            if verbose || !r.from_cache {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    r.ws_size as f64 / (1024.0 * 1024.0)
-                );
-            }
-        }
-    }
-    Ok(compiled)
-}
-
 impl RoutedPrefill {
     /// End of the rows of a layer output buffer a tile of `tile_len` rows may leave undefined:
     /// rows `tile_len..` up to this end hold no defined row. With routed experts the recipe of a

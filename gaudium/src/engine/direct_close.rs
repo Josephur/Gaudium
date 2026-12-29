@@ -5,7 +5,7 @@
 //! That is so only behind the few failures this module names. Behind any other the card stays closed
 //! until the server starts again, and so it does where failures keep coming ([`Repeats`]).
 use super::direct_restarts::Restarts;
-use super::qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS;
+use super::shared::lease::STOPPED_BETWEEN_PROGRAMS;
 use g2cf_exec::runtime::dag::RouteRefusal;
 use std::fmt::{self, Display};
 use std::sync::{Arc, Mutex};
@@ -15,16 +15,65 @@ pub(crate) type Teardown = Arc<Mutex<Option<String>>>;
 
 type Boxed = Box<dyn std::error::Error>;
 
-/// Notes why the card must stay closed, and returns it. The first reason stays, or the text that
-/// tells more of it.
+/// Between two reasons of one [`Teardown`].
+const THEN: &str = "; then ";
+
+/// The reasons `before` and then `why`, in the order they came: a text that tells more of the last ones takes
+/// their place, and one that is told already adds nothing. Where another reason came in between, `why` goes
+/// behind it, also if it repeats an earlier cause.
+// TODO(rusty-bends-overhaul): no reason is told ahead of one that came before it.
+fn joined(before: String, why: &str) -> String {
+    if before.contains(why) {
+        return before;
+    }
+    // A wrapper of the whole chain adds context without changing the order.
+    if why.strip_suffix(&before).is_some_and(|prefix| !prefix.contains(THEN)) {
+        return why.to_owned();
+    }
+    let mut reasons: Vec<&str> = before.split(THEN).collect();
+    for reason in why.split(THEN) {
+        if reasons.iter().any(|r| r.contains(reason)) {
+            continue;
+        }
+        // Only the current cause may expand the tail. A later repeat in a nested
+        // report must not move an earlier step behind a new failure.
+        let mut prefix = reason;
+        while let Some((rest, _)) = reasons.last().and_then(|&r| prefix.rsplit_once(r)) {
+            reasons.pop();
+            prefix = rest;
+        }
+        reasons.push(reason);
+    }
+    reasons.join(THEN)
+}
+
+/// Notes why the card must stay closed, and returns it. Every reason stays once, in the order they came
+/// ([`joined`]).
 // TODO(rusty-bends-overhaul): no reason to keep a card closed is ever taken back here.
 pub(crate) fn keep_closed(teardown: &Mutex<Option<String>>, why: impl Into<String>) -> String {
     let why = why.into();
     let mut told = teardown.lock().unwrap_or_else(|p| p.into_inner());
-    if told.as_ref().is_none_or(|first| why.contains(first.as_str())) {
-        *told = Some(why.clone());
-    }
+    let before = told.take().unwrap_or_default();
+    *told = Some(joined(before, &why));
     why
+}
+
+/// How two steps of a close ended that both ran, the earlier one `first`. A single error comes back as it
+/// is, and two as one text that tells each once, in this order ([`joined`]). `Result::and` would lose the
+/// later one.
+// TODO(rusty-bends-overhaul): Ok only if both steps are, and no error of either is lost.
+pub(crate) fn both<T>(first: Result<T, impl Into<Boxed>>, then: Result<(), impl Into<Boxed>>) -> Result<T, Boxed> {
+    match (first.map_err(Into::into), then.map_err(Into::into)) {
+        (first, Ok(())) => first,
+        (Ok(_), Err(e)) => Err(e),
+        // Let joined recognize a wrapper of the whole chain before it splits the later report.
+        (Err(first), Err(e)) => Err(joined(first.to_string(), &e.to_string()).into()),
+    }
+}
+
+/// Runs every cleanup in order and keeps the errors of the ones that fail.
+pub(crate) fn all<E: Into<Boxed>>(results: impl IntoIterator<Item = Result<(), E>>) -> Result<(), Boxed> {
+    results.into_iter().fold(Ok(()), both)
 }
 
 /// What the last request leaves of the session an owner closes as usual.
@@ -164,16 +213,16 @@ impl From<&str> for Failed {
 
 impl From<Boxed> for Failed {
     fn from(e: Boxed) -> Self {
-        sorted::<RouteRefusal>(e)
+        sorted(e, |reason| reason.is::<RouteRefusal>())
     }
 }
 
-/// The failure `e` is. `Refusal`: the type by which a session names a refused route word.
+/// Classify the concrete session error before formatting its message.
 // TODO(rusty-bends-overhaul): a failure counts as a refused route word by its type, never by its text.
-fn sorted<Refusal: std::error::Error + 'static>(e: Boxed) -> Failed {
+fn sorted(e: Boxed, refused: impl FnOnce(&Boxed) -> bool) -> Failed {
     match e.downcast::<Failed>() {
         Ok(f) => *f,
-        Err(e) if e.is::<Refusal>() => Failed::route_refused(e),
+        Err(e) if refused(&e) => Failed::route_refused(e),
         Err(e) => e.to_string().into(),
     }
 }
@@ -267,6 +316,27 @@ pub(crate) fn refused_rows(why: &str) -> Option<usize> {
     why.split_once(READING)?.1.split(' ').next()?.parse().ok()
 }
 
+/// The last steps of a load: releases each of `programs` from `session` and then closes it, also behind a
+/// step that failed. `settled`: how its readers ended, before any program was released. A release that
+/// fails does not make the close fail, so its error is told too: a table is written and the card used
+/// again only behind an `Ok`. A single error comes back as it is, and more as one text that tells each
+/// once, in this order ([`keep_closed`]).
+// TODO(rusty-bends-overhaul): every program is released once and the session closed once, whatever fails,
+// and Ok only if every step is.
+pub(crate) fn release_and_close<S, P, R: Into<Boxed>, C: Into<Boxed>>(
+    settled: impl IntoIterator<Item = Result<(), String>>,
+    mut session: S,
+    programs: impl IntoIterator<Item = P>,
+    mut release: impl FnMut(&mut S, P) -> Result<(), R>,
+    close: impl FnOnce(S) -> Result<(), C>,
+) -> Result<(), Boxed> {
+    let mut failed: Vec<Boxed> = settled.into_iter().filter_map(|r| Some(r.err()?.into())).collect();
+    failed.extend(programs.into_iter().filter_map(|p| Some(release(&mut session, p).err()?.into())));
+    failed.extend(close(session).err().map(Into::into));
+    // Finish closing before formatting any errors.
+    failed.into_iter().fold(Ok(()), |result, e| both(result, Err(e)))
+}
+
 /// The server's side of a worker: what ended it, where a request did. A worker that closed cleanly
 /// lets the next request load the model again, but not over and over for an error that stays.
 pub(crate) struct Repeats {
@@ -321,6 +391,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_errors_keep_running_through_every_release() {
+        let mut tried = Vec::new();
+        let dropped = all([Err("first release"), Ok(()), Err("last release")].into_iter().enumerate().map(|(index, result)| {
+            tried.push(index);
+            result
+        }));
+        assert_eq!(tried, [0, 1, 2]);
+        assert_eq!(dropped.unwrap_err().to_string(), "first release; then last release");
+        assert!(all([Ok::<_, &str>(())]).is_ok());
+        assert_eq!(all([Ok(()), Err("one release")]).unwrap_err().to_string(), "one release");
+    }
+
+    #[test]
     fn a_request_ends_with_the_choice_that_costs_a_load() {
         let refused = format!("lane 1 prompt tile at 512: {REFUSED_ROUTE}{READING}700 positions of the prompt");
         let beside = told_to(0, &refused);
@@ -330,6 +413,47 @@ mod tests {
         let plain = "cancelled".to_string();
         assert_eq!(telling(&[&beside, &plain]), Some(&beside));
         assert_eq!(telling(&[]), None);
+    }
+
+    /// Every program is released and the session closed whichever step fails, and each error is told once.
+    #[test]
+    fn a_failed_release_is_told_beside_a_clean_or_failed_close() {
+        const READER: &str = "reader panicked";
+        const CLOSE: &str = "D2H did not drain";
+        const TAINTED: &str = "DAG session tainted";
+        let some = |e: &str| Some(e.to_owned());
+        for (reader, release, close, told) in [
+            (None, [None; 3], None, None),
+            (None, [None, Some("release 1"), None], None, some("release 1")),
+            (None, [None; 3], Some(CLOSE), some(CLOSE)),
+            (Some(READER), [None; 3], None, some(READER)),
+            (None, [Some("release 0"), None, Some("release 2")], None, some("release 0; then release 2")),
+            (None, [Some("release 0"), None, None], Some(CLOSE), some("release 0; then D2H did not drain")),
+            (Some(READER), [None, None, Some("release 2")], Some(CLOSE), some("reader panicked; then release 2; then D2H did not drain")),
+            // (a session that takes no more work says so at every step)
+            (None, [Some(TAINTED); 3], Some(TAINTED), some(TAINTED)),
+        ] {
+            let ends = |failure: Option<&str>| failure.map_or(Ok(()), |e| Err(e.to_owned()));
+            let mut ran = vec![];
+            let ended = release_and_close(
+                [ends(reader), Ok(())],
+                &mut ran,
+                0..3,
+                |ran, p| {
+                    ran.push(format!("release {p}"));
+                    ends(release[p])
+                },
+                |ran| {
+                    ran.push("close".into());
+                    ends(close)
+                },
+            );
+            assert_eq!(ran, ["release 0", "release 1", "release 2", "close"]);
+            assert_eq!(ended.err().map(|e| e.to_string()), told);
+        }
+        // a single error keeps its type
+        let typed = release_and_close([], (), [()], |_, _| Err(fmt::Error), |_| Ok::<_, String>(()));
+        assert!(typed.unwrap_err().is::<fmt::Error>());
     }
 
     #[test]
@@ -392,7 +516,8 @@ mod tests {
             }
         }
         impl std::error::Error for Refusal {}
-        let failed = sorted::<Refusal>(Refusal.into());
+        let classify = |e| sorted(e, |reason| reason.is::<Refusal>());
+        let failed = classify(Refusal.into());
         assert!(failed.to_string().contains("not finite") && failed.to_string().ends_with("(MME negotiation fault 4)"));
         assert!(tells_broken_scores(&format!("lane 2: {failed}")) && !tells_broken_scores(&Refusal.to_string()));
         // (however often its place is added)
@@ -406,7 +531,7 @@ mod tests {
         assert_eq!(Failed::from("completion timeout").reading(512).to_string(), "completion timeout");
         // the same text without the type, and another type
         for e in [Boxed::from(Refusal.to_string()), fmt::Error.into()] {
-            assert!(sorted::<Refusal>(e).closed_as_usual().is_err());
+            assert!(classify(e).closed_as_usual().is_err());
         }
         assert!(Failed::from(Boxed::from(Refusal)).closed_as_usual().is_err());
         assert_eq!(Failed::step_refused("routing").closed_as_usual(), Ok(Left::Whole));
@@ -454,11 +579,53 @@ mod tests {
         assert_eq!(left(Ok(Ok(()))), None);
         assert_eq!(left(Ok(Err("completion timeout".into()))).as_deref(), Some("completion timeout"));
         assert_eq!(left(Err(Box::new(()))).as_deref(), Some("Test model owner panicked"));
+    }
+
+    #[test]
+    fn a_card_that_stays_closed_keeps_every_reason_once() {
         let teardown = Teardown::default();
-        for (why, told) in [("first", "first"), ("second", "first"), ("first, close: lost", "first, close: lost"), ("first", "first, close: lost")] {
+        for (why, told) in [
+            ("first", "first"),
+            ("first, close: lost", "first, close: lost"),
+            ("first", "first, close: lost"),
+            ("reader", "first, close: lost; then reader"),
+            ("reader", "first, close: lost; then reader"),
+            // the text that tells more takes the place of the one it holds
+            ("reader, session", "first, close: lost; then reader, session"),
+            ("last", "first, close: lost; then reader, session; then last"),
+            ("reader", "first, close: lost; then reader, session; then last"),
+            // (also of several, and of all that was told)
+            ("reader, session and last", "first, close: lost; then reader, session and last"),
+            ("first, close: lost; then reader, session and last", "first, close: lost; then reader, session and last"),
+            // (one that repeats a cause stays behind what came in between)
+            ("owner: first, close: lost", "first, close: lost; then reader, session and last; then owner: first, close: lost"),
+        ] {
             assert_eq!(keep_closed(&teardown, why), why);
             assert_eq!(teardown.lock().unwrap().as_deref(), Some(told));
         }
+    }
+
+    #[test]
+    fn two_steps_of_a_close_tell_every_error_once() {
+        let told = |first: Result<u32, &str>, then: Result<(), &str>| both(first, then).map_err(|e| e.to_string());
+        assert_eq!(told(Ok(7), Ok(())), Ok(7));
+        assert_eq!(told(Err("release"), Ok(())), Err("release".into()));
+        assert_eq!(told(Ok(7), Err("close")), Err("close".into()));
+        assert_eq!(told(Err("release"), Err("close")), Err("release; then close".into()));
+        // (a cause that both steps give is told once, in the text that tells more)
+        assert_eq!(told(Err("lost"), Err("lost")), Err("lost".into()));
+        assert_eq!(told(Err("lost"), Err("close: lost")), Err("close: lost".into()));
+        assert_eq!(told(Err("lost; then reader"), Err("close: lost")), Err("lost; then reader; then close: lost".into()));
+        assert_eq!(told(Err("lost; then reader"), Err("close: lost; then reader")), Err("close: lost; then reader".into()));
+        let nested = both(Err::<(), _>("lost"), Err("reader")).unwrap_err();
+        let wrapped = format!("close: {nested}");
+        assert_eq!(both::<()>(Err(nested), Err(wrapped.clone())).unwrap_err().to_string(), wrapped);
+        assert_eq!(told(Err("lost; then reader"), Err("close; then reader")), Err("lost; then reader; then close".into()));
+        assert_eq!(told(Err("lost; then reader"), Err("close; then lost; then reader; then drain")), Err("lost; then reader; then close; then drain".into()));
+        // a single error keeps its type
+        let typed = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(both(Err::<(), _>(typed()), Ok::<_, Boxed>(())).unwrap_err().is::<std::io::Error>());
+        assert!(both(Ok::<_, Boxed>(()), Err(typed())).unwrap_err().is::<std::io::Error>());
     }
 
     #[test]

@@ -389,7 +389,7 @@ fn lane_recipe_keys(
                     sampled: samp,
                 });
                 if all_chunks && kd > 0 {
-                    // `--build-cache` / background warmup also precompiles K=0 batched tail steps.
+                    // the K=0 batched tail steps too
                     keys.push(G4StepKey {
                         b,
                         t: 1,
@@ -1006,36 +1006,6 @@ impl G4LaneRt {
         for &(addr, bytes) in &self.block_caches {
             dev.zero_hbm_chunked(addr, bytes, stage)
                 .map_err(|e| format!("zero drafter block cache: {e}"))?;
-        }
-        Ok(())
-    }
-
-    pub fn build_cache_recipes(
-        plan: &G4LanePlan,
-        dims: &G4Dims,
-        sc: Option<&spec::G4SpecCfg>,
-        max_ctx: u64,
-        max_chunks: u64,
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        note: &mut impl FnMut(&CompiledRecipe),
-    ) -> Result<(), String> {
-        for key in lane_recipe_keys(
-            &plan.specs.family,
-            plan.specs.n,
-            max_chunks,
-            plan.specs.sampled,
-            true,
-        ) {
-            let what = plan.specs.family.name(sc, &key);
-            let r = plan
-                .specs
-                .family
-                .graph(dims, sc, max_ctx, &key)?
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile batched step {what}: {e}"))?;
-            note(&r);
         }
         Ok(())
     }

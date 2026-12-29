@@ -85,7 +85,7 @@ pub fn started() -> Option<&'static Started> {
 /// Restores [`OVERRIDE_ENV`] and [`BIN_PATH_ENV`] to their pre-[`prepare`] values for a child
 /// process spawned without `--mme-firmware`. When both `--nic-firmware` and `--mme-firmware` are
 /// active, call this before `crate::nic::start::restore_for_child` (reverse order of `prepare`).
-pub fn restore_for_child(cmd: &mut std::process::Command) {
+pub fn restore_for_child(cmd: &mut gaudium_base::process::Command) {
     let Some(s) = started() else {
         return;
     };
@@ -261,12 +261,8 @@ pub unsafe fn prepare_with_buckets(image: &Path, buckets_requested: bool) -> Res
     scal_fw::write_new(&patch, merged.as_bytes())
         .map_err(|e| format!("{FLAG}: write {}: {e}", patch.display()))?;
     let bins = bin_path(&dir, std::env::var(BIN_PATH_ENV).ok().as_deref());
-    let previous_env = [OVERRIDE_ENV, BIN_PATH_ENV].map(|k| (k, std::env::var_os(k)));
-    // SAFETY: called from `main` while single-threaded, before `libSynapse.so` loads.
-    unsafe {
-        std::env::set_var(OVERRIDE_ENV, &patch);
-        std::env::set_var(BIN_PATH_ENV, bins);
-    }
+    // SAFETY: exclusive CLI startup before loading the runtime library.
+    let previous_env = unsafe { scal_fw::install(&patch, &bins)? };
     eprintln!(
         "[gaudium] MME firmware ({FLAG}): {} (sha256 {}, ABI v{}) for the {CLUSTER_NAME} cluster; {linked} stock images linked beside it",
         image.display(),

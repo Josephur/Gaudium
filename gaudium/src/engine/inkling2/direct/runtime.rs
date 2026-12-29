@@ -41,8 +41,9 @@ use crate::engine::inkling2::{
     try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK,
 };
 use crate::engine::direct_lanes::LaneKeep;
-use crate::engine::{direct_close::{Failed, Left}, direct_owner::Owner};
+use crate::engine::{direct_close::{all, both, Failed, Left}, direct_owner::Owner};
 use crate::engine::direct_prefix::Kept;
+use crate::engine::direct_refusal::{left_something, preparation_failed};
 use crate::engine::shared::lease::Lease;
 use crate::engine::shared::spec::WidthPolicy;
 use crate::hostmem::Stage;
@@ -684,9 +685,9 @@ impl Step {
 
     /// Releases its programs.
     fn release(self, session: &mut DagSession, routes: &mut Routes) -> Result<()> {
-        let all = self.programs.into_iter().map(|p| p.dag).chain(self.lists);
-        let gone = all.fold(Ok(()), |done, p| done.and(session.release(p).map_err(s)));
-        self.words.into_iter().fold(gone, |done, at| done.and(routes.release(session, at).map_err(s)))
+        let programs = self.programs.into_iter().map(|p| p.dag).chain(self.lists);
+        let released = all(programs.map(|p| session.release(p)));
+        self.words.into_iter().fold(released, |done, at| both(done, routes.release(session, at))).map_err(s)
     }
 }
 
@@ -739,8 +740,23 @@ fn issued(nodes: Vec<Node>, step_order: Option<StepOrder>) -> Result<Vec<Node>> 
     Ok(nodes)
 }
 
+/// Whether programs were `released` for one that found no room (`why`). A release that failed is told behind
+/// that, as a rollback that failed is: the room was not made, and nothing says that a smaller load would do.
+fn room_made(why: &str, released: Result<bool>) -> Result<bool> {
+    released.map_err(|e| preparation_failed(why, Err(e)).to_string())
+}
+
+// TODO(rusty-bends-overhaul): a partially prepared step is returned only after successful preparation;
+// otherwise rollback is attempted once and its failure prevents a capacity retry.
+fn finish_preparation<T>(built: Result<()>, step: T, undo: impl FnOnce(T) -> Result<()>) -> Result<T> {
+    match built {
+        Ok(()) => Ok(step),
+        Err(e) => Err(preparation_failed(e, undo(step)).to_string()),
+    }
+}
+
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
-/// its intermediates in `scratch`. On failure none stays prepared.
+/// its intermediates in `scratch`. Rolls back a partial step on failure.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     session: &mut DagSession,
@@ -760,58 +776,48 @@ fn prepare(
     let mut step = Step { programs: Vec::new(), words: Vec::new(), nodes: 0, used: 0, logits, lists: None };
     let programs = program::programs(l, &spans)?;
     program::own_bytes(l, &spans, &programs)?;
-    for (i, p) in programs.into_iter().enumerate() {
-        check_stop()?;
-        let what = format!("{what} program {i}");
-        step.nodes += p.nodes;
-        let (census, words) = match program::place(l, &spans, &p, routes) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = step.release(session, routes);
-                return Err(format!("{what}: {e}"));
-            }
-        };
-        step.words.extend(words.map(|w| w.table));
-        // TODO(rusty-bends-overhaul): every read waits for its writers. The edges of the lowering say so
-        // (inferring them again costs more than the rest of the preparation), and the constructor refuses
-        // a program where one is missing.
-        let built = session.prepare_tiled_mixed_pipeline(|b| {
-            let nodes = issued(program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?, step_order)?;
-            Ok(direct_trace::thin(nodes, direct_trace::skip()?))
-        });
-        let dag = match built {
-            Ok(dag) => dag,
-            Err(e) => {
-                let _ = step.release(session, routes);
-                return Err(format!("{what}: {e}"));
-            }
-        };
-        // TODO(rusty-bends-overhaul): no completion window overflows its group.
-        let windows = dag.window_increments();
-        let bounded = windows.iter().all(|n| (1..128).contains(n)) && windows.iter().sum::<u32>() == dag.increments();
-        let checked = session.verify_program(&dag).map_err(s).and_then(|_| {
-            if bounded && dag.uses_compact_mme() == census.passes.is_some() {
-                Ok(())
-            } else {
-                Err(format!("unexpected completion plan {windows:?}"))
-            }
-        });
-        if let Err(e) = checked {
-            let _ = session.release(dag);
-            let _ = step.release(session, routes);
-            return Err(format!("{what}: {e}"));
+    let built = (|| {
+        for (i, p) in programs.into_iter().enumerate() {
+            check_stop()?;
+            let what = format!("{what} program {i}");
+            step.nodes += p.nodes;
+            let (census, words) = program::place(l, &spans, &p, routes).map_err(|e| format!("{what}: {e}"))?;
+            step.words.extend(words.map(|w| w.table));
+            // TODO(rusty-bends-overhaul): every read waits for its writers. The edges of the lowering say so
+            // (inferring them again costs more than the rest of the preparation), and the constructor refuses
+            // a program where one is missing.
+            let dag = session.prepare_tiled_mixed_pipeline(|b| {
+                let nodes = issued(program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?, step_order)?;
+                Ok(direct_trace::thin(nodes, direct_trace::skip()?))
+            }).map_err(|e| format!("{what}: {e}"))?;
+            // TODO(rusty-bends-overhaul): no completion window overflows its group.
+            let windows = dag.window_increments();
+            let bounded = windows.iter().all(|n| (1..128).contains(n)) && windows.iter().sum::<u32>() == dag.increments();
+            let checked = session.verify_program(&dag).map_err(s).and_then(|_| {
+                if bounded && dag.uses_compact_mme() == census.passes.is_some() {
+                    Ok(())
+                } else {
+                    Err(format!("unexpected completion plan {windows:?}"))
+                }
+            });
+            step.programs.push(Ready { dag, census });
+            checked.map_err(|e| format!("{what}: {e}"))?;
         }
-        step.programs.push(Ready { dag, census });
-    }
-    Ok(step)
+        Ok(())
+    })();
+    finish_preparation(built, step, |step| step.release(session, routes))
 }
 
 /// Whether a preparation failed for want of command pages. The session offers a fused graph its
 /// largest free run even when that is too short, and the encoder then calls the length invalid.
 /// A graph that is itself refused for its length reads the same, so the caller keeps the text and
-/// reports it once nothing is left to release.
+/// reports it once nothing is left to release. Not where a program was left behind ([`preparation_failed`]).
 fn no_room(e: &str) -> bool {
-    e.contains("insufficient free shared HBM command pages") || e.contains("invalid packet length or count") || e.contains("Compact MME table pages") || e.contains(NO_WORDS)
+    !left_something(e)
+        && (e.contains("insufficient free shared HBM command pages")
+            || e.contains("invalid packet length or count")
+            || e.contains("Compact MME table pages")
+            || e.contains(NO_WORDS))
 }
 
 /// A loaded Direct Inkling 2 model on the card.
@@ -1313,7 +1319,7 @@ impl Engine {
             sent.map_err(s)?;
             let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", None)?;
             let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "expert banks");
-            ran.and(made.release(session, &mut self.routes).map_err(Into::into))?;
+            both(ran, made.release(session, &mut self.routes)).map_err(s)?;
         }
         if let Some(g) = &model.drafter {
             let run_rows = |session: &mut DagSession, routes: &mut Routes, rows: std::ops::Range<u64>| -> Result<()> {
@@ -1323,9 +1329,9 @@ impl Engine {
                     names.insert(name.into(), bufs[name].subspan(rows.start * width, (rows.end - rows.start) * width).map_err(s)?);
                 }
                 let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", None)?;
-                owner.lease.before_program().map_err(s)?;
-                let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold");
-                Ok(ran.and(made.release(session, routes).map_err(Into::into))?)
+                let ran = owner.lease.before_program().map_err(Failed::from)
+                    .and_then(|()| run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold"));
+                both(ran, made.release(session, routes)).map_err(s)
             };
             draft::windows(g.vocab_pad).try_for_each(|rows| run_rows(session, &mut self.routes, rows))?;
         }
@@ -1497,7 +1503,8 @@ impl Engine {
                     Err(e) if no_room(&e) => {
                         #[cfg(feature = "rapid-family")]
                         crate::engine::rapid_family::rollback(mark);
-                        if !self.make_room(uses, need)? {
+                        let released = self.make_room(uses, need);
+                        if !room_made(&e, released)? {
                             return Err(e);
                         }
                         need *= 2;
@@ -1634,7 +1641,8 @@ impl Engine {
         let mut ran = 0;
         for i in 0..keys.len() {
             while let Some(why) = self.ensure_prompt(keys[i])? {
-                if self.evict(keys, ran, i)? {
+                let released = self.evict(keys, ran, i);
+                if room_made(&why, released)? {
                     continue;
                 }
                 if ran == i {
@@ -2326,22 +2334,38 @@ impl Engine {
         }
         let looked = reports::last_look(&mut session);
         // The readers settle before a program or the session is released.
-        let mut first = self.readers.close().and(self.lane_taps.take().map_or(Ok(()), LaneTaps::close)).err();
-        if let Some(vision) = self.vision.take().filter(|_| left == Left::Whole) {
-            vision.release(&mut session);
-        }
+        let readers = self.readers.close();
+        let lanes = self.lane_taps.take().map_or(Ok(()), LaneTaps::close);
+        let vision = self.vision.take();
         let steps = std::mem::take(&mut self.steps).into_values().chain(std::mem::take(&mut self.prompt).into_values());
-        for step in steps.filter(|_| left == Left::Whole) {
-            if let Err(e) = step.release(&mut session, &mut self.routes) {
-                first.get_or_insert(e);
-            }
-        }
-        if let Err(e) = reports::end(session, looked) {
-            first.get_or_insert(e.to_string());
-        }
+        let closed = close_lanes(
+            session,
+            left,
+            readers,
+            lanes,
+            |session| {
+                let released = vision.map_or(Ok(()), |vision| vision.release(session));
+                steps.fold(released, |released, step| both(released, step.release(session, &mut self.routes))).map_err(s)
+            },
+            |session| reports::end(session, looked).map_err(s),
+        );
         self.owner.live.set_phase("idle", "closed");
-        first.map_or(Ok(()), Err)
+        closed
     }
+}
+
+// TODO(rusty-bends-overhaul): the session always closes after the readers and after any allowed releases.
+fn close_lanes<S>(
+    mut session: S,
+    left: Left,
+    readers: Result<()>,
+    lanes: Result<()>,
+    release: impl FnOnce(&mut S) -> Result<()>,
+    close: impl FnOnce(S) -> Result<()>,
+) -> Result<()> {
+    let readers = both(readers, lanes);
+    let released = left.verified(|| release(&mut session));
+    both(both(readers, released), close(session)).map_err(s)
 }
 
 // TODO(rusty-bends-overhaul): both initial load and replay clear every mutable buffer and no weight.
@@ -2360,6 +2384,124 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_capacity_fallback_requires_a_successful_rollback() {
+        for (cause, capacity) in [
+            ("insufficient free shared HBM command pages", true),
+            ("invalid packet length or count", true),
+            ("insufficient contiguous Compact MME table pages", true),
+            (NO_WORDS, true),
+            ("program verification failed", false),
+        ] {
+            for release_fails in [false, true] {
+                let shortage = format!("Inkling 2 step program 1: {cause}");
+                let mut released = Vec::new();
+                let error = finish_preparation(Err(shortage.clone()), vec![0], |programs| {
+                    released.extend(programs);
+                    if release_fails { Err("release of program 0 failed".into()) } else { Ok(()) }
+                }).unwrap_err();
+
+                assert_eq!(released, [0]);
+                assert_eq!(no_room(&error), capacity && !release_fails, "{error}");
+                if release_fails {
+                    assert!(error.starts_with(&shortage) && error.contains("release of program 0 failed"), "{error}");
+                } else {
+                    assert_eq!(error, shortage);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preparation_rollback_failure_is_not_a_clean_load_refusal() {
+        use crate::engine::direct_refusal::{is_refused, settled, Session};
+
+        struct Settles;
+        impl Session for Settles {
+            fn settle(&mut self) -> Result<()> { Ok(()) }
+            fn close(self) -> Result<()> { Ok(()) }
+        }
+
+        let shortage = "insufficient free shared HBM command pages";
+        for release_fails in [false, true] {
+            let error = finish_preparation(Err(shortage.into()), 0, |_| {
+                if release_fails { Err("release of an earlier program failed".into()) } else { Ok(()) }
+            }).unwrap_err();
+            assert_eq!(is_refused(&settled(error, &mut Settles)), !release_fails);
+        }
+
+        assert_eq!(finish_preparation(Ok(()), 0, |_| panic!("rolled back a complete step")), Ok(0));
+    }
+
+    #[test]
+    fn cleanup_errors_keep_inkling_from_retrying_a_failed_rollback() {
+        let no_pages = "insufficient free shared HBM command pages";
+        let undone = |released: Result<()>| finish_preparation(Err(no_pages.into()), (), |()| released).unwrap_err();
+        assert!(no_room(&undone(Ok(()))));
+
+        let released = all([Err("DAG release failed"), Err("route release failed")]).map_err(s);
+        let left = undone(released);
+        assert!(!no_room(&left));
+        assert_eq!(left, format!("{no_pages} (also failed, release what was prepared: DAG release failed; then route release failed)"));
+    }
+
+    /// The end of a load gives the card back as one without room, on a session that settles, only where the
+    /// preparation that found none was rolled back whole and what was released for it is gone.
+    #[test]
+    fn cleanup_errors_of_a_rollback_never_end_a_load_as_refused() {
+        use crate::engine::direct_refusal::{is_refused, settled, Session};
+        use g2cf_exec::packets::PacketError;
+        struct Settles;
+        impl Session for Settles {
+            fn settle(&mut self) -> Result<()> { Ok(()) }
+            fn close(self) -> Result<()> { Ok(()) }
+        }
+        let undone = |why: &str, released: Result<()>| finish_preparation(Err(why.into()), (), |()| released).unwrap_err();
+        let ends = |e: String| settled(format!("Inkling 2 Direct lanes: {e}"), &mut Settles);
+        for no_pages in ["insufficient free shared HBM command pages".to_string(), PacketError::CommandSpace.to_string(), PacketError::Length.to_string(), NO_WORDS.to_string()] {
+            assert!(no_room(&no_pages));
+            assert!(is_refused(&ends(undone(&no_pages, Ok(())))), "{no_pages}");
+            let left = ends(undone(&no_pages, Err("a program is lost".into())));
+            assert!(!is_refused(&left) && !no_room(&left) && left.contains(&no_pages) && left.contains("a program is lost"), "{left}");
+            // the release of older programs for this one
+            for made in [true, false] {
+                assert_eq!(room_made(&no_pages, Ok(made)), Ok(made));
+            }
+            let left = room_made(&no_pages, Err("an old step is lost".into())).unwrap_err();
+            assert!(left.starts_with(&no_pages) && left.contains("an old step is lost") && !no_room(&left), "{left}");
+            assert!(!is_refused(&settled(left, &mut Settles)));
+        }
+    }
+
+    #[test]
+    fn cleanup_errors_from_inkling_readers_releases_and_session() {
+        for left in [Left::Whole, Left::Refused] {
+            let names = ["reader close failed", "lane tap close failed", "step release failed", "session close failed"];
+            for failures in 0..1 << names.len() {
+                let error = |i: usize| {
+                    if failures & (1 << i) == 0 { Ok(()) } else { Err(names[i].to_string()) }
+                };
+                let mut calls = Vec::new();
+                let closed = close_lanes(&mut calls, left, error(0), error(1), |calls| {
+                    calls.push("release");
+                    error(2)
+                }, |calls| {
+                    calls.push("close");
+                    error(3)
+                });
+                match left {
+                    Left::Whole => assert_eq!(calls, ["release", "close"]),
+                    Left::Refused => assert_eq!(calls, ["close"]),
+                }
+                let errors: Vec<_> = names.iter().enumerate()
+                    .filter(|&(i, _)| (i != 2 || left == Left::Whole) && error(i).is_err())
+                    .map(|(_, &name)| name)
+                    .collect();
+                assert_eq!(closed, if errors.is_empty() { Ok(()) } else { Err(errors.join("; then ")) });
+            }
+        }
+    }
 
     /// A folder with the mini checkpoint's description, the headers of its two weight files, and a load of it.
     fn mini_checkpoint(name: &str) -> (Options, String, String) {

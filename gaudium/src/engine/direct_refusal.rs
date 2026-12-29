@@ -14,6 +14,8 @@ use std::{
     sync::Mutex,
 };
 
+type Boxed = Box<dyn std::error::Error>;
+
 /// Ends the reason of a load that was refused behind the open of the card and left nothing behind on it.
 const REFUSED: &str = "(this load does not fit the card, which stays free for other loads)";
 /// The same where the SDK's reason fits a program without room and one that we built wrongly: a smaller
@@ -22,6 +24,18 @@ const REFUSED_PROGRAM: &str = "(a program of this load has no room or is built w
 
 /// In the text of an error behind which something was not released either.
 pub(in crate::engine) const ALSO: &str = "also failed, ";
+
+/// The error `cause` of a preparation, behind which what it had made before was given back or not (`undo`).
+/// Only a whole undo keeps the error and its type. Any other is marked by [`ALSO`]: nothing is tried again
+/// behind it, and its load does not count as refused, whatever `cause` says of room.
+// TODO(rusty-bends-overhaul): an undo that failed is never read as a want of room, and both errors are told.
+pub(in crate::engine) fn preparation_failed(cause: impl Into<Boxed>, undo: Result<(), impl Into<Boxed>>) -> Boxed {
+    let cause = cause.into();
+    match undo {
+        Ok(()) => cause,
+        Err(e) => format!("{cause} ({ALSO}release what was prepared: {})", e.into()).into(),
+    }
+}
 
 /// What a load that ends asks of its session. The tests have one in memory.
 pub(crate) trait Session {
@@ -67,7 +81,7 @@ fn marked(why: &str) -> bool {
 }
 
 /// Whether `why` tells of a second failure, behind the first.
-fn left_something(why: &str) -> bool {
+pub(super) fn left_something(why: &str) -> bool {
     [ALSO, "(close: ", "Device cleanup failed"].iter().any(|t| why.contains(t))
 }
 
@@ -190,6 +204,23 @@ mod tests {
         let sdk = [PacketError::CommandSpace, PacketError::CompactTableSpace, PacketError::Length, PacketError::Completion, tiles].map(|e| e.to_string());
         let others = ["shared HBM top pages occupied by active prepared DAGs", "insufficient shared HBM for kernel code window"].map(String::from);
         sdk.into_iter().chain(others).chain([super::super::direct_hbm::no_room("no room for a prompt tile")]).collect()
+    }
+
+    /// A caller tries again, and a load counts as refused, only behind a preparation that was undone whole.
+    #[test]
+    fn cleanup_errors_of_an_undo_are_no_refusal() {
+        for e in refusals() {
+            let whole = preparation_failed(e.as_str(), Ok::<_, Boxed>(()));
+            assert_eq!(whole.to_string(), e);
+            assert!(is_refused(&told(whole.to_string(), Ok(()))), "{e}");
+            let left = preparation_failed(e.as_str(), Err("slot 3; then slot 5")).to_string();
+            assert!(left.starts_with(&e) && left.ends_with("slot 3; then slot 5)"), "{left}");
+            // (whatever wraps it on its way, a session that settles does not make it one)
+            assert!(!is_refused(&told(format!("prepare lane 2: {left}, after 40 programs"), Ok(()))), "{left}");
+        }
+        let typed = preparation_failed(PacketError::CommandSpace, Ok::<_, Boxed>(()));
+        assert_eq!(typed.downcast_ref(), Some(&PacketError::CommandSpace));
+        assert!(!preparation_failed(PacketError::CommandSpace, Err("slot 3")).is::<PacketError>());
     }
 
     /// The one rule of all workers: a refusal gives the card back only where the session settled, and

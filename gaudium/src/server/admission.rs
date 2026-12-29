@@ -622,11 +622,10 @@ pub(super) fn served_max_ctx_over(
                 let cap_pos = mt.max_positions();
                 let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
                 return if clamped > embed_batch {
-                    let up = crate::verified::align_up(clamped, KV_CHUNK);
-                    match cap_pos {
-                        Some(mp) if mp >= KV_CHUNK => up.min((mp / KV_CHUNK) * KV_CHUNK),
-                        _ => up,
-                    }
+                    let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
+                        clamped.min(mp / KV_CHUNK * KV_CHUNK)
+                    });
+                    crate::engine::align_served_ctx(limit)
                 } else {
                     clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
                 };
@@ -638,7 +637,7 @@ pub(super) fn served_max_ctx_over(
     let per_slot = budget.per_slot().unwrap_or(KV_CHUNK);
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     crate::engine::clamp_ctx_to_model(
-        crate::verified::align_up(per_slot.max(KV_CHUNK), KV_CHUNK),
+        per_slot,
         dir,
         own.map_or_else(Default::default, |o| o.rope_scaling),
     )
@@ -824,6 +823,10 @@ pub(super) fn engine_config_of(
     max_ctx: u64,
 ) -> (Qwen3Config, Option<PathBuf>) {
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
+    // The constructor inherits the unscoped CLI edit. Planning sees the same tensor shapes
+    // as the edited view, and lifecycle::ensure_loaded_using selects the patches by alias.
+    // TODO(rusty-bends-overhaul): a default patch never reaches a Direct planner as a raw edit.
+    qcfg.weight_patch = None;
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.mixed_bucket_server = serves_several_models(cfg);

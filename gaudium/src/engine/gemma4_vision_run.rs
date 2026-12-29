@@ -391,20 +391,6 @@ pub struct VisRequest {
     pub blocks: Vec<(usize, usize)>,
 }
 
-/// The runs of image-pad rows of a prompt (`(first row, rows)`, in order): one per image.
-pub fn pad_runs(prompt_ids: &[i32], pad: i32) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (i, &t) in prompt_ids.iter().enumerate() {
-        if t == pad {
-            match runs.last_mut() {
-                Some((s, n)) if *s + *n == i => *n += 1,
-                _ => runs.push((i, 1)),
-            }
-        }
-    }
-    runs
-}
-
 /// The feature column of each of a prompt's `len` rows: the soft token of an image row (the
 /// runs' rows in order), the text column elsewhere (the verified `ikv_feat_row`).
 pub fn feature_rows(len: usize, runs: &[(usize, usize)]) -> Vec<i32> {
