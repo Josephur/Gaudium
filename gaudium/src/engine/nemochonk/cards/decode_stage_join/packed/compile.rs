@@ -12,6 +12,7 @@ use crate::engine::nemochonk::cards::direct_stage::{
 };
 use crate::engine::nemochonk::cards::stage_loader::{FfnWeightsPlan, StageArenaPlan};
 use crate::engine::nemochonk::cards::window_fit::{Admission, PrepareError};
+use crate::engine::direct_prefix::release;
 use crate::engine::nemochonk::experts::dense::DenseFfnConfig;
 use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
 use crate::engine::nemochonk::experts::weights::V2Fp8WeightsPlan;
@@ -149,174 +150,152 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
         part.take(&mut plan.units, &mut plan.head_chunks)
     };
 
-    for (ui, unit) in compile_units.iter().enumerate() {
-        match unit {
-            StageDecodeUnit::Plain(group) => {
-                let reuse = &group.reuse;
-                let mut shapes = None;
-                let dag = session
-                    .prepare_tiled_windows_reusing(reuse, |b| {
-                        let nodes = take_nodes(b, WritingPart::Group(ui, reuse))?;
-                        let nodes = b.with_tiled_reuse(nodes, reuse)?;
-                        let listed = order_shape(&nodes);
-                        let nodes = order.issue(nodes)?;
-                        shapes = Some((listed, order_shape(&nodes)));
-                        Ok(nodes)
-                    })
-                    .map_err(|e| {
-                        for d in dags.drain(..) {
-                            let _ = session.release(d);
-                        }
-                        admission.refused(
-                            shapes.is_some(),
-                            e,
-                            &format!("prepare packed writing unit {ui}/{}", compile_units.len()),
-                        )
-                    })?;
-                if let (Some((listed, issued)), false) = (shapes, v2_weights.is_empty()) {
-                    write_stage_stderr_line(&format!(
-                        "[nemochonk] packed stage {} lanes={} rows={} program {ui}: order={} steps={} moved={} digest={} listed={} pages={}\n",
-                        arena.rank,
-                        key.slice_count,
-                        total_rows,
-                        if order == StageOrder::Time { "time" } else { "listed" },
-                        issued.len(),
-                        issued.iter().zip(&listed).filter(|(a, b)| a != b).count(),
-                        shape_digest(&issued),
-                        shape_digest(&listed),
-                        dag.command_pages(),
-                    ));
-                }
-                dags.push(dag);
-            }
-            &StageDecodeUnit::WideMoe {
-                stage_block_idx,
-                block_idx,
-                r_block_in,
-                r_post_mixer,
-                r_out,
-                scratch,
-            } => {
-                let blk_plan = &arena.blocks[stage_block_idx];
-                let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) =
-                    (&blk_plan.ffn_slice, &blk_plan.ffn)
-                else {
-                    for d in dags.drain(..) {
-                        let _ = session.release(d);
-                    }
-                    return Err(format!("block {block_idx} missing ShortcutMoe weights").into());
-                };
-                let m_cfg = &moe_cfgs[&block_idx];
-                let scales_normal = moe_scales_normal
-                    .get(&block_idx)
-                    .copied()
-                    .unwrap_or([false, false]);
-                let (mw, backend, storage) = if let Some(&(v2_mw, v2s)) = v2_weights.get(&block_idx)
-                {
-                    let st = if let Some(sram) = sram_arena {
-                        BankStorage::SramBDoubleBuffer { sram_arena: sram }
-                    } else {
-                        BankStorage::HbmDoubleBuffer
-                    };
-                    (v2_mw, WideMoeBackend::V2Fp8(v2s), st)
-                } else {
-                    let mw = mp.bind(fsl.bind(arena_base)?).map_err(|e| {
-                        for d in dags.drain(..) {
-                            let _ = session.release(d);
-                        }
-                        e
-                    })?;
-                    (mw, WideMoeBackend::Bf16Fallback(None), BankStorage::HbmDoubleBuffer)
-                };
-                let sched = cached_moe_schedule(
-                    ExpertClass::Writing,
-                    m_cfg,
-                    scratch,
-                    routes.as_deref_mut(),
-                    total_rows,
-                    WideMoeOptions { storage, scales_normal },
-                    backend,
-                )
-                .map_err(|e| {
-                    for d in dags.drain(..) {
-                        let _ = session.release(d);
-                    }
-                    format!("packed WideMoeSchedule blk {block_idx} T={total_rows}: {e}")
-                })?;
-                for pi in 0..sched.program_count() {
-                    let reuse = sched.reuse_spans(pi);
-                    let dag = if sched.is_v2() {
-                        session.prepare_tiled_windows_reusing(reuse, |b| {
-                            let launcher = BankLauncher { binder: b, bank: bank_ref };
-                            let nodes = sched
-                                .emit_program(
-                                    pi,
-                                    &launcher,
-                                    m_cfg,
-                                    &mw,
-                                    r_block_in,
-                                    r_post_mixer,
-                                    r_out,
-                                )
-                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-                            b.with_tiled_reuse(nodes, reuse)
+    let built = (|| -> Result<(), PrepareError> {
+        for (ui, unit) in compile_units.iter().enumerate() {
+            match unit {
+                StageDecodeUnit::Plain(group) => {
+                    let reuse = &group.reuse;
+                    let mut shapes = None;
+                    let dag = session
+                        .prepare_tiled_windows_reusing(reuse, |b| {
+                            let nodes = take_nodes(b, WritingPart::Group(ui, reuse))?;
+                            let nodes = b.with_tiled_reuse(nodes, reuse)?;
+                            let listed = order_shape(&nodes);
+                            let nodes = order.issue(nodes)?;
+                            shapes = Some((listed, order_shape(&nodes)));
+                            Ok(nodes)
                         })
-                    } else {
-                        session.prepare_tiled_mixed_pipeline(|b| {
-                            let launcher = BankLauncher { binder: b, bank: bank_ref };
-                            sched
-                                .emit_program(
-                                    pi,
-                                    &launcher,
-                                    m_cfg,
-                                    &mw,
-                                    r_block_in,
-                                    r_post_mixer,
-                                    r_out,
-                                )
-                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
-                        })
-                    }
-                    .map_err(|e| {
-                        for d in dags.drain(..) {
-                            let _ = session.release(d);
-                        }
-                        format!(
-                            "prepare packed WideMoe blk {block_idx} T={total_rows} p={pi}: {e}"
-                        )
-                    })?;
-                    if !sched.is_v2() {
-                        if let Err(e) = session.verify_program(&dag) {
-                            let _ = session.release(dag);
-                            for d in dags.drain(..) {
-                                let _ = session.release(d);
-                            }
-                            return Err(format!(
-                                "verify packed WideMoe blk {block_idx} T={total_rows} p={pi}: {e}"
+                        .map_err(|e| {
+                            admission.refused(
+                                shapes.is_some(),
+                                e,
+                                &format!("prepare packed writing unit {ui}/{}", compile_units.len()),
                             )
-                            .into());
+                        })?;
+                    if let (Some((listed, issued)), false) = (shapes, v2_weights.is_empty()) {
+                        write_stage_stderr_line(&format!(
+                            "[nemochonk] packed stage {} lanes={} rows={} program {ui}: order={} steps={} moved={} digest={} listed={} pages={}\n",
+                            arena.rank,
+                            key.slice_count,
+                            total_rows,
+                            if order == StageOrder::Time { "time" } else { "listed" },
+                            issued.len(),
+                            issued.iter().zip(&listed).filter(|(a, b)| a != b).count(),
+                            shape_digest(&issued),
+                            shape_digest(&listed),
+                            dag.command_pages(),
+                        ));
+                    }
+                    dags.push(dag);
+                }
+                &StageDecodeUnit::WideMoe {
+                    stage_block_idx,
+                    block_idx,
+                    r_block_in,
+                    r_post_mixer,
+                    r_out,
+                    scratch,
+                } => {
+                    let blk_plan = &arena.blocks[stage_block_idx];
+                    let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) =
+                        (&blk_plan.ffn_slice, &blk_plan.ffn)
+                    else {
+                        return Err(format!("block {block_idx} missing ShortcutMoe weights").into());
+                    };
+                    let m_cfg = &moe_cfgs[&block_idx];
+                    let scales_normal = moe_scales_normal
+                        .get(&block_idx)
+                        .copied()
+                        .unwrap_or([false, false]);
+                    let (mw, backend, storage) = if let Some(&(v2_mw, v2s)) = v2_weights.get(&block_idx)
+                    {
+                        let st = if let Some(sram) = sram_arena {
+                            BankStorage::SramBDoubleBuffer { sram_arena: sram }
+                        } else {
+                            BankStorage::HbmDoubleBuffer
+                        };
+                        (v2_mw, WideMoeBackend::V2Fp8(v2s), st)
+                    } else {
+                        let mw = mp.bind(fsl.bind(arena_base)?)?;
+                        (mw, WideMoeBackend::Bf16Fallback(None), BankStorage::HbmDoubleBuffer)
+                    };
+                    let sched = cached_moe_schedule(
+                        ExpertClass::Writing,
+                        m_cfg,
+                        scratch,
+                        routes.as_deref_mut(),
+                        total_rows,
+                        WideMoeOptions { storage, scales_normal },
+                        backend,
+                    )
+                    .map_err(|e| {
+                        format!("packed WideMoeSchedule blk {block_idx} T={total_rows}: {e}")
+                    })?;
+                    for pi in 0..sched.program_count() {
+                        let reuse = sched.reuse_spans(pi);
+                        let dag = if sched.is_v2() {
+                            session.prepare_tiled_windows_reusing(reuse, |b| {
+                                let launcher = BankLauncher { binder: b, bank: bank_ref };
+                                let nodes = sched
+                                    .emit_program(
+                                        pi,
+                                        &launcher,
+                                        m_cfg,
+                                        &mw,
+                                        r_block_in,
+                                        r_post_mixer,
+                                        r_out,
+                                    )
+                                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                                b.with_tiled_reuse(nodes, reuse)
+                            })
+                        } else {
+                            session.prepare_tiled_mixed_pipeline(|b| {
+                                let launcher = BankLauncher { binder: b, bank: bank_ref };
+                                sched
+                                    .emit_program(
+                                        pi,
+                                        &launcher,
+                                        m_cfg,
+                                        &mw,
+                                        r_block_in,
+                                        r_post_mixer,
+                                        r_out,
+                                    )
+                                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                            })
+                        }
+                        .map_err(|e| {
+                            format!(
+                                "prepare packed WideMoe blk {block_idx} T={total_rows} p={pi}: {e}"
+                            )
+                        })?;
+                        total_nodes += 1;
+                        dags.push(dag);
+                        if !sched.is_v2() {
+                            session.verify_program(&dags[dags.len() - 1])
+                                .map_err(|e| format!("verify packed WideMoe blk {block_idx} T={total_rows} p={pi}: {e}"))?;
                         }
                     }
-                    total_nodes += 1;
-                    dags.push(dag);
                 }
             }
         }
-    }
 
-    for hi in 0..head_count {
-        let dag = session
-            .prepare_tiled_windows(|b| {
-                let nodes = take_nodes(b, WritingPart::Head(hi))?;
-                b.with_tiled_dependencies(nodes)
-            })
-            .map_err(|e| {
-                for d in dags.drain(..) {
-                    let _ = session.release(d);
-                }
-                format!("prepare packed head chunk {hi}/{head_count}: {e}")
-            })?;
-        dags.push(dag);
+        for hi in 0..head_count {
+            let dag = session
+                .prepare_tiled_windows(|b| {
+                    let nodes = take_nodes(b, WritingPart::Head(hi))?;
+                    b.with_tiled_dependencies(nodes)
+                })
+                .map_err(|e| {
+                    format!("prepare packed head chunk {hi}/{head_count}: {e}")
+                })?;
+            dags.push(dag);
+        }
+        Ok(())
+    })();
+    if let Err(e) = built {
+        return Err(e.rolled_back(release(session, dags)));
     }
 
     let command_pages = dags.iter().map(PreparedDag::command_pages).sum();
