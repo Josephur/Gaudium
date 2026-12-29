@@ -391,10 +391,9 @@ impl rapid_family::Resident for Adapter<'_, '_, '_> {
     fn control_pages(&self) -> Option<usize> {
         Some(self.owner.session.s.free_command_pages())
     }
-    fn rebind(&mut self, _: usize, _: usize) -> Reply<()> {
+    fn rebind(&mut self, _: usize, _: usize) -> std::result::Result<(), rapid_family::RebindError> {
         let s = &mut self.owner.session;
         rapid_family::bind_selected(s.s, || Ok(s.lease.before_program()?))
-            .map_err(|e| e.to_string())
     }
     fn reset(&mut self, prefix: &[i32]) -> Reply<()> {
         self.restart(prefix).map_err(|e| e.to_string())
