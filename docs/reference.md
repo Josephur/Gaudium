@@ -1860,11 +1860,6 @@ Qwen prefill environment variables:
                         weights using one final row (default 1, 0 disables).
                         Keep narrow tiles for cache stops, images and steering.
 
-Gemma 4 environment variables:
-  GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
-                        --parallel > 1 require row). Changes compiled graphs; streams may
-                        differ between settings at exact BF16 logit ties.
-
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_AMAX_BF16  1: decode the 4-bit expert matrices with their per-expert scale terms
                         rounded to BF16 first, as the publisher's reference loader ends up
