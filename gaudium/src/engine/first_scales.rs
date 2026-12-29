@@ -140,7 +140,8 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
 /// Runs the calibration `run`, whose `--out` is the [`output`] of `own`, and gives a table that this model's load
 /// takes the name `table`. One that another start put there meanwhile stays, and this load uses that.
 // TODO(rusty-bends-overhaul): `table` appears only after an exit with success and the check of its load, and a
-// file that has the name is never replaced.
+// file that has the name is never replaced. Success includes a clean teardown: the calibration writes its table
+// and ends with 0 only once its Direct load has closed without an error.
 fn run_calibration(mut run: Command, own: OwnFolder, table: &Path, model: &Path, spec: &ModelSpec, by_hand: &str) -> Result<Publication, String> {
     // Ordinary loaders use eprintln! before measurement. Give them a live reader even if our
     // log goes away, and drain as they run so a full pipe cannot stall calibration.
