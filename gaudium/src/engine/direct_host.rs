@@ -452,7 +452,7 @@ struct Kept {
     to_device: Buffers,
 }
 
-/// Host bytes a load keeps for its copies at most.
+/// Host bytes a load keeps for its copies at most, on each of its cards.
 pub(crate) const KEPT_BYTES: u64 = AT_ONCE as u64 * (BUFFER + TRANSFER);
 
 thread_local! {

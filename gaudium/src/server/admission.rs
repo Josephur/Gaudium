@@ -6,9 +6,9 @@ use super::*;
 /// from `--cache-ram`, or the default share of the host memory available now, checked against
 /// what the host and its control groups can give beside what a loaded engine takes for its
 /// copies (the pinned transfer ring, the buffers it keeps between two copies, and the buffer of
-/// its first copies at each load). A budget that was asked for and cannot be honoured is an
-/// error with the numbers. This is the plan; the ring, the first copies and the store are asked
-/// for again when they are made (`hostmem::Admitted`).
+/// its first copies at each load), on every card of a model that is loaded on several. A budget
+/// that was asked for and cannot be honoured is an error with the numbers. This is the plan; the
+/// ring, the first copies and the store are asked for again when they are made (`hostmem::Admitted`).
 pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::SharedCache>>, String> {
     use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
     if cfg.prefix_slots == 0 {
@@ -20,26 +20,35 @@ pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cach
     let ring = XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES);
     let first_copies = crate::engine::qwen3::host_tier::first_copies_bytes();
     let kept = crate::engine::direct_host::KEPT_BYTES;
+    let cards = copying_cards(cfg);
     let mem = crate::hostmem::HostMemory::read();
     let (budget, how) =
-        crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, ring + kept + first_copies, &mem)?;
+        crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, (ring + kept + first_copies) * cards, &mem)?;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if budget == 0 {
         eprintln!("[server] cache-ram: {how}");
         return Ok(None);
     }
     eprintln!(
-        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers and {} MiB of ordinary ones while a model is loaded and {} MiB for the first copies at each load",
+        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers and {} MiB of ordinary ones while a model is loaded and {} MiB for the first copies at each load{}",
         gib(budget),
         ring >> 20,
         kept >> 20,
         first_copies >> 20,
+        if cards > 1 { format!(", each on {cards} cards") } else { String::new() },
     );
     // a budget the operator named stays theirs when a limit stops being readable later
     Ok(Some(Arc::new(
         crate::cache_ram::SharedCache::new(budget, ring, cfg.verbose, true)
             .budget_named(cfg.cache_ram_bytes.is_some()),
     )))
+}
+
+/// The most cards that copy prompts at once: each card of a model on several has a worker with buffers of
+/// its own, and one model is loaded at a time. A list that is refused counts as one card, its load says why.
+// TODO(rusty-bends-overhaul): no model of the configuration is loaded on more cards than this.
+pub(super) fn copying_cards(cfg: &ServerConfig) -> u64 {
+    cfg.models.iter().filter_map(|m| cards_of(cfg, &m.id).ok()).max().unwrap_or(1).max(1) as u64
 }
 
 /// Starts the Gaudium HTTP/SSE + Web UI server (blocks until terminated).

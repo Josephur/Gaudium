@@ -188,8 +188,9 @@ come from the card and checked on the bytes that go back to it, so a bit that ch
 between is found: the saved copy is dropped, the log says so in one line, and the prompt is read from
 its start.
 
-While the model is loaded, it keeps the buffers that its copies pass through, at most 90 MiB beside the
-budget of `--cache-ram`. They are counted when the budget is checked, and go when the model does.
+While the model is loaded, it keeps the buffers that its copies pass through, at most 90 MiB on each of
+its cards, beside the budget of `--cache-ram`. They are counted when the budget is checked, and go when
+the model does.
 
 As long as there is room, all kept positions of a prompt are saved, so a turn that was edited far back
 also resumes. When room is needed, positions leave first, of the conversation used least recently

@@ -2912,6 +2912,16 @@ mod direct_binding {
         // 3. Without a card queue, `cards_of` counts both env replicas, refuses multi-card
         //    embedding aliases, allows explicit single-card override, and fails closed on empty `--cards`.
         assert_eq!(cards_of(&cfg, "gemma"), Ok(2));
+        // (the buffers of the prompt copies are counted on both, and once when each model has one card)
+        assert_eq!(copying_cards(&cfg), 2);
+        let mut single = cfg.clone();
+        for m in &cfg.models {
+            match single.per_model.iter_mut().find(|(k, _)| *k == m.id) {
+                Some((_, o)) => o.cards = Some("01:00.0".into()),
+                None => single.per_model.push((m.id.clone(), ModelRunOptions { cards: Some("01:00.0".into()), ..Default::default() })),
+            }
+        }
+        assert_eq!(copying_cards(&single), 1);
         let mut emb_cfg = cfg.clone();
         emb_cfg.embeddings = true;
         let emb_err = check_model_cards(&emb_cfg, "gemma", &spec).unwrap_err();
