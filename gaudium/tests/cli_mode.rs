@@ -1283,6 +1283,8 @@ fn vision_suite_refuses_incomplete_assembled_rows_before_creating_out_dir() {
         ("qwen4-35b-a3b-bf16/k0", &["--score-rows", "rows.bin"][..], "--score-rows needs --force-tokens-file"),
         ("qwen4-35b-a3b-bf16/k0", &["--dfusion-rank", "4"][..], "DFusion options require --dfusion-file"),
         ("qwen4-35b-a3b-bf16/k0", &["--tree", "4:1-2@2"][..], "need --spec <method>"),
+        ("qwen3.8-27b-bf16/k0", &["--draft-vocab", "8192"][..], "need --spec <method>"),
+        ("qwen3.8-27b-bf16/k0", &["--draft-vocab", "0"][..], "need --spec <method>"),
         ("qwen3.8-27b-bf16/k0", &["--spec", "dfusion"][..], "--spec dfusion requires --dfusion-file and no --draft-model"),
         ("qwen3.8-27b-bf16/k0", &["--spec", "dspine"][..], "--spec dspine needs --draft-model"),
         ("qwen3.8-27b-bf16/k0", &["--spec", "dflash2"][..], "--spec dflash2 needs --draft-model"),

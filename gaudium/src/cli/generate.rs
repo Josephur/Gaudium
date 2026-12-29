@@ -877,6 +877,7 @@ pub(super) fn run_generate_with(
         || !draft_k.is_empty()
         || !oracle_streams.is_empty()
         || tree_spec.is_some()
+        || draft_vocab_set
         || layer_skip_sched.is_some()
     {
         return Err(
