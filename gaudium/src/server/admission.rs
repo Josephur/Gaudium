@@ -954,10 +954,16 @@ pub(super) fn engine_config_of(
 /// Direct model whose plan is larger than a load may use. The server starts without the refused
 /// models and says why; it does not start when no model is left. A graph model whose configuration
 /// cannot be planned here is left to its load, which reports it.
-// TODO(rusty-bends-overhaul): the start fails only when every model is refused.
-pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
+// TODO(rusty-bends-overhaul): one refusal cannot exclude another model, and an empty admitted set fails startup.
+pub(super) fn launch_checks(
+    cfg: &ServerConfig,
+    card_hbm: Option<u64>,
+    selection: Option<&direct::Comparison>,
+    prepare_graph: impl FnOnce() -> Result<(), String>,
+) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
     let mut refused = Refusals::new();
+    let mut cached = Vec::new();
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
@@ -970,19 +976,28 @@ pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection
             }
         }
         let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
-        let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
-        match crate::engine::launch_check(&qcfg, card_hbm) {
-            Ok(Some(LaunchCheck::Passed(line))) => {
-                eprintln!("[server] model '{}': {line}", entry.id)
-            }
-            Ok(Some(LaunchCheck::Refused(why))) => {
-                refused.insert(entry.id.clone(), format!("model '{}' cannot be served as configured: {why}", entry.id));
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!(
-                "[server] model '{}': its context could not be checked at the start ({e}); its load reports it",
-                entry.id
-            ),
+        let (mut qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
+        // Reading cached workspaces initializes Synapse. First check the
+        // minimum plan without installing anything in the process.
+        let check_cache = card_hbm.is_some() && crate::engine::graph_recipe_cache(&qcfg, false).is_enabled();
+        qcfg.no_cache = true;
+        let verdict = crate::engine::launch_check(&qcfg, card_hbm);
+        if check_cache && matches!(verdict, Ok(Some(LaunchCheck::Passed(_)))) {
+            qcfg.no_cache = false;
+            cached.push((&entry.id, qcfg));
+        } else {
+            record_launch(&mut refused, &entry.id, verdict);
+        }
+    }
+
+    // Even a lazy graph load needs its environment before service threads.
+    // TODO(rusty-bends-overhaul): only a graph alias still eligible for a load requires glue.
+    if cfg.models.iter().any(|entry| {
+        !refused.contains_key(&entry.id) && !selection.is_some_and(|c| c.direct_alias(&entry.id))
+    }) {
+        prepare_graph()?;
+        for (id, qcfg) in cached {
+            record_launch(&mut refused, id, crate::engine::launch_check(&qcfg, card_hbm));
         }
     }
     if refused.len() == cfg.models.len() {
@@ -992,6 +1007,24 @@ pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
     }
     Ok(refused)
+}
+
+fn record_launch(
+    refused: &mut Refusals,
+    id: &str,
+    verdict: Result<Option<crate::engine::LaunchCheck>, String>,
+) {
+    use crate::engine::LaunchCheck;
+    match verdict {
+        Ok(Some(LaunchCheck::Passed(line))) => eprintln!("[server] model '{id}': {line}"),
+        Ok(Some(LaunchCheck::Refused(why))) => {
+            refused.insert(id.to_owned(), format!("model '{id}' cannot be served as configured: {why}"));
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!(
+            "[server] model '{id}': its context could not be checked at the start ({e}); its load reports it"
+        ),
+    }
 }
 
 /// Models that are not served, by id, and why.

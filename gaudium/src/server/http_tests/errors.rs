@@ -1236,6 +1236,42 @@ mod cases {
 
 
     #[test]
+    fn only_admitted_graph_aliases_require_glue() {
+        use direct::{Comparison, Route};
+        let dir = embed_http_tests::make_temp_model("graph-admission", false, None);
+        fs::write(dir.join("config.json"), HARNESS_CONFIG).unwrap();
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+        let mut cfg = harness().state.cfg.clone();
+        cfg.kernels_dir = dir.clone();
+        cfg.models = ["graph", "direct"].map(|id| ModelSpecEntry { id: id.into(), dir: dir.clone() }).to_vec();
+        cfg.per_model = vec![("graph".into(), ModelRunOptions { own_mtp: true, ..Default::default() })];
+        let route = Route::Q3Batch { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+        let selection = Comparison::Aliases([("direct".into(), route)].into());
+        let check = |cfg: &ServerConfig| {
+            launch_checks(cfg, Some(100 << 30), Some(&selection), || {
+                crate::kernels::KernelEnv::configure_for_server(&cfg.kernels_dir, false)
+            })
+        };
+
+        // No MTP head. The graph alias stays refused and the Direct owner still fits.
+        let refused = check(&cfg).unwrap();
+        assert_eq!(refused.keys().collect::<Vec<_>>(), ["graph"]);
+        assert!(refused["graph"].contains("mtp.fc.weight"), "{refused:?}");
+        assert!(selection.direct_alias("direct"));
+        let mut alone = cfg.clone();
+        alone.models.truncate(1);
+        assert_eq!(check(&alone).unwrap_err(), refused["graph"]);
+
+        // The same checkpoint without MTP can load as a graph. Even on a
+        // lazy server, the missing glue must stop startup.
+        cfg.per_model.clear();
+        assert!(cfg.lazy);
+        let error = check(&cfg).unwrap_err();
+        assert!(error.contains("missing Synapse GC glue library"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_model_that_does_not_fit_is_refused_by_itself() {
         use direct::{Comparison, Route};
         let mut h = two_model_harness();
@@ -1249,14 +1285,15 @@ mod cases {
             let route = |bytes| Route::Glimmer { h6: "unused".into(), profile: None, bytes, beside: None };
             Comparison::Aliases([(first.clone(), route(sizes[0])), ("other".into(), route(sizes[1]))].into())
         };
-        assert!(launch_checks(&cfg, Some(card), Some(&of([1, 1]))).unwrap().is_empty());
-        let refused = launch_checks(&cfg, Some(card), Some(&of([1, card]))).unwrap();
+        let check = |sizes| launch_checks(&cfg, Some(card), Some(&of(sizes)), || panic!("Direct needs no graph glue"));
+        assert!(check([1, 1]).unwrap().is_empty());
+        let refused = check([1, card]).unwrap();
         assert_eq!(refused.keys().collect::<Vec<_>>(), ["other"]);
         let why = refused["other"].clone();
         assert!(why.starts_with("other needs 100.00 GiB of card memory"), "{why}");
         // the first model may be the one, and a server without any model does not start
-        assert_eq!(launch_checks(&cfg, Some(card), Some(&of([card, 1]))).unwrap().keys().collect::<Vec<_>>(), [&first]);
-        let e = launch_checks(&cfg, Some(card), Some(&of([card, card]))).unwrap_err();
+        assert_eq!(check([card, 1]).unwrap().keys().collect::<Vec<_>>(), [&first]);
+        let e = check([card, card]).unwrap_err();
         assert_eq!(e.lines().count(), 2, "{e}");
         state.refused = refused;
 

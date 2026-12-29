@@ -67,6 +67,17 @@ impl BeforeGraph {
     }
 }
 
+/// Close startup even when no graph was admitted. Later registry and
+/// context checks can inspect new aliases but may never install settings.
+// TODO(rusty-bends-overhaul): closing startup preserves the pre-graph snapshot, or freezes unchanged child settings.
+pub fn finish_server_startup() -> Result<(), String> {
+    let mut frozen = FROZEN.lock().map_err(|_| "environment setup failed")?;
+    if frozen.is_none() {
+        *frozen = Some(ScalImages(None).before_graph(&[]));
+    }
+    Ok(())
+}
+
 /// Start a worker or queue command with the environment from before graph
 /// setup. Apply any grant, profile or other private overrides afterwards.
 // TODO(rusty-bends-overhaul): graph defaults never replace inherited child settings or explicit profile selections.

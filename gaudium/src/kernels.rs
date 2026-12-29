@@ -458,6 +458,31 @@ impl KernelEnv {
     }
 
     fn configure(kernels_dir: &Path, server_stock: Option<bool>) -> Result<Self, String> {
+        let env = Self::resolve_from_dir(kernels_dir)?;
+        let mut settings = vec![("GC_KERNEL_PATH", std::ffi::OsStr::new(&env.gc_kernel_path))];
+        let images = ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, server_stock.unwrap_or(false));
+        if let Some(setting) = images.graph_default() {
+            settings.push(setting);
+        }
+        if std::env::var_os("HABANA_PLUGINS_LIB_PATH").is_none() && Path::new(DEFAULT_PLUGINS_LIB_PATH).is_dir() {
+            settings.push(("HABANA_PLUGINS_LIB_PATH", std::ffi::OsStr::new(DEFAULT_PLUGINS_LIB_PATH)));
+        }
+
+        settings.extend(env.present_elfs.iter().map(|(k, v)| (k.as_str(), v.as_os_str())));
+        let before = server_stock.map(|_| images.before_graph(&settings));
+        // SAFETY: exclusive startup before loading Synapse. Server loads
+        // after startup can only confirm the frozen settings.
+        unsafe { gaudium_base::environment::install(&settings)? };
+        if let Some(before) = before {
+            before.freeze_for_server()?;
+        }
+
+        Ok(env)
+    }
+
+    /// Admission can inspect kernels and fingerprint graphs without changing
+    /// the environment that Direct workers and queue commands must inherit.
+    pub(crate) fn resolve_from_dir(kernels_dir: &Path) -> Result<Self, String> {
         if !kernels_dir.is_dir() {
             return Err(format!(
                 "kernels directory does not exist: {}",
@@ -511,15 +536,6 @@ impl KernelEnv {
         }
         let gc_kernel_path = gc_parts.join(":");
 
-        let mut settings = vec![("GC_KERNEL_PATH", std::ffi::OsStr::new(&gc_kernel_path))];
-        let images = ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, server_stock.unwrap_or(false));
-        if let Some(setting) = images.graph_default() {
-            settings.push(setting);
-        }
-        if std::env::var_os("HABANA_PLUGINS_LIB_PATH").is_none() && Path::new(DEFAULT_PLUGINS_LIB_PATH).is_dir() {
-            settings.push(("HABANA_PLUGINS_LIB_PATH", std::ffi::OsStr::new(DEFAULT_PLUGINS_LIB_PATH)));
-        }
-
         let mut present_elfs = BTreeMap::new();
         for (env_var, filename) in all_elf_mappings() {
             if let Ok(existing) = std::env::var(&env_var) {
@@ -532,15 +548,6 @@ impl KernelEnv {
             if p.is_file() {
                 present_elfs.insert(env_var, p);
             }
-        }
-
-        settings.extend(present_elfs.iter().map(|(k, v)| (k.as_str(), v.as_os_str())));
-        let before = server_stock.map(|_| images.before_graph(&settings));
-        // SAFETY: exclusive startup before loading Synapse. Server loads
-        // after startup can only confirm the frozen settings.
-        unsafe { gaudium_base::environment::install(&settings)? };
-        if let Some(before) = before {
-            before.freeze_for_server()?;
         }
 
         Ok(Self {
@@ -648,6 +655,19 @@ pub(crate) fn mixed_server_child(test: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolving_graph_kernels_for_admission_leaves_the_environment_untouched() {
+        let dir = std::env::temp_dir().join(format!("gaudium-resolve-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let glue = dir.join("libgaudium_tpc.so");
+        std::fs::write(&glue, []).unwrap();
+        let original = std::env::var_os("GC_KERNEL_PATH");
+        let resolved = KernelEnv::resolve_from_dir(&dir).unwrap();
+        assert!(resolved.gc_kernel_path.starts_with(glue.to_str().unwrap()));
+        assert_eq!(std::env::var_os("GC_KERNEL_PATH"), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn elf_mappings_include_qwen3_g8q4_and_qwen35_and_gemma4() {

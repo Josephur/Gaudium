@@ -118,6 +118,7 @@ fn mixed_server(stock_in_process: bool) {
     let before = images.before_graph(&settings);
     install(&settings).unwrap();
     before.freeze_for_server().unwrap();
+    environment::finish_server_startup().unwrap();
     let lazy = environment::ScalImages::for_graph(".", false);
     assert_eq!(lazy.graph_default(), images.graph_default());
     install(&settings).unwrap();
@@ -157,6 +158,17 @@ fn mixed_server(stock_in_process: bool) {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("direct") => {
+            environment::finish_server_startup().unwrap();
+            assert!(install(&[("GC_KERNEL_PATH", OsStr::new("graph"))]).is_err());
+            check("GC_KERNEL_PATH", Some(b"original\xff"));
+            let mut child = environment::child(Command::new("/proc/self/exe"));
+            child.arg("inherited");
+            if let Some(value) = std::env::var_os(IMAGES) {
+                child.arg(value);
+            }
+            assert!(child.status().unwrap().success());
+        }
         Some("mixed") => mixed_server(false),
         Some("images") => mixed_server(true),
         Some("inherited") => {
@@ -184,7 +196,7 @@ fn main() {
                 .status()
                 .unwrap();
             assert!(status.success());
-            for mode in ["mixed", "images"] {
+            for mode in ["direct", "mixed", "images"] {
                 for initial in [None, Some(""), Some("."), Some("/private/images")] {
                     let mut parent = Command::new("/proc/self/exe");
                     parent

@@ -164,32 +164,6 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     if let Some(p) = &cfg.a2ui_prompt {
         a2ui::use_prompt_file(p.clone());
     }
-    // Even a lazy graph load must find its environment ready before the
-    // first service thread. Direct workers receive their own SCAL settings.
-    if cfg.mock_engine.is_none() && cfg.models.iter().any(|entry| {
-        !comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id))
-    }) {
-        // The image service opens stock SCAL here, without a child environment.
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let stock_in_process = images.is_some();
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let stock_in_process = false;
-        crate::kernels::KernelEnv::configure_for_server(&cfg.kernels_dir, stock_in_process)?;
-    }
-    let media_rt = match crate::media::MediaRuntime::init(&cfg.vdec, Some(0), 32) {
-        Ok(rt) => {
-            eprintln!("[server] vdec: {}", rt.status_summary());
-            rt
-        }
-        Err(e) => {
-            eprintln!("[server] vdec init warning ({e}); using CPU media fallback");
-            let mut fallback = cfg.vdec;
-            fallback.mode = crate::verified::VdecMode::VdecModeCpu;
-            fallback.hbm_bps = 0;
-            crate::media::MediaRuntime::init(&fallback, Some(0), 32)
-                .expect("CPU fallback MediaRuntime must initialize")
-        }
-    };
 
     let mut models = Vec::with_capacity(cfg.models.len());
     let mut tokenizers = crate::model_text::SharedTokenizers::default();
@@ -446,9 +420,32 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             }
             eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
         } else {
-            refused = launch_checks(&cfg, card_hbm, comparison.as_ref())?;
+            // The image service opens stock SCAL here, without a child environment.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let stock_in_process = images.is_some();
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let stock_in_process = false;
+            refused = launch_checks(&cfg, card_hbm, comparison.as_ref(), || {
+                crate::kernels::KernelEnv::configure_for_server(&cfg.kernels_dir, stock_in_process)
+            })?;
         }
     }
+
+    gaudium_base::environment::finish_server_startup()?;
+    let media_rt = match crate::media::MediaRuntime::init(&cfg.vdec, Some(0), 32) {
+        Ok(rt) => {
+            eprintln!("[server] vdec: {}", rt.status_summary());
+            rt
+        }
+        Err(e) => {
+            eprintln!("[server] vdec init warning ({e}); using CPU media fallback");
+            let mut fallback = cfg.vdec;
+            fallback.mode = crate::verified::VdecMode::VdecModeCpu;
+            fallback.hbm_bps = 0;
+            crate::media::MediaRuntime::init(&fallback, Some(0), 32)
+                .expect("CPU fallback MediaRuntime must initialize")
+        }
+    };
 
     // The plans and the tokenizers' files took several hundred MiB that are free again. The next
     // trim comes with the first load, which on a `--lazy` server may be hours away and on any needs

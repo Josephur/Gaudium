@@ -50,6 +50,7 @@ pub mod draft_shortlist;
 mod direct_experts;
 mod direct_gdn;
 mod graph_shared;
+pub(crate) use graph_shared::recipe_cache as graph_recipe_cache;
 mod host_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct_load;

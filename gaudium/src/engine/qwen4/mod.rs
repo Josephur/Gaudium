@@ -2993,7 +2993,11 @@ impl Qwen4Engine {
         let mut ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
 
         // kernels and their fingerprints, before SynapseAI is loaded
-        let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
+        let kenv = if launch.is_some() && cfg.no_cache {
+            KernelEnv::resolve_from_dir(&cfg.kernels_dir)?
+        } else {
+            KernelEnv::configure_from_dir(&cfg.kernels_dir)?
+        };
         if let Some(d) = df2.as_mut() {
             d.cfg.nvd = cfg
                 .step
