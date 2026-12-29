@@ -8,6 +8,7 @@ use super::draft;
 use super::runtime::{check_host, describe, experts, weights, Engine, Options};
 use crate::engine::direct_close::Left;
 use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
+use crate::engine::direct_owner::finish_command;
 use crate::engine::shared::spec::{SpecConfig, SpecMethod};
 use crate::engine::GenReport;
 use crate::engine::shared::sampling::dev_params;
@@ -323,6 +324,10 @@ fn run(args: &[String]) -> Result<(), String> {
             eprintln!("[ik2-direct] profile: {why}");
         }
     }
-    e.close(Left::Whole)?;
-    if differ.is_empty() { Ok(()) } else { Err(format!("drafted replies differ from the undrafted ones: {}", differ.join(", "))) }
+    let run = if differ.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("drafted replies differ from the undrafted ones: {}", differ.join(", ")))
+    };
+    finish_command(run, e.close(Left::Whole))
 }
