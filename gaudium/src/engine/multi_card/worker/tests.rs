@@ -14,11 +14,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+fn limit_mock_send_buffer(socket: &UnixStream) {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, opt: i32, value: *const std::ffi::c_void, len: u32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_SNDBUF: i32 = 7;
+    // Room for the 4,134-byte frame, but not a socket allocation per token,
+    // even on hosts with a large default send buffer.
+    let bytes = 16 * 1024_i32;
+    // SAFETY: the socket and the integer of the specified size outlive setsockopt.
+    let rc = unsafe {
+        setsockopt(socket.as_raw_fd(), SOL_SOCKET, SO_SNDBUF, (&raw const bytes).cast(), size_of::<i32>() as u32)
+    };
+    assert_eq!(rc, 0, "set mock SO_SNDBUF: {}", std::io::Error::last_os_error());
+}
+
 #[test]
 fn mock_pump_can_send_a_full_prompt_tile_before_the_worker_reads() {
     use std::sync::mpsc;
 
     let (parent, mut worker) = UnixStream::pair().unwrap();
+    #[cfg(target_os = "linux")]
+    limit_mock_send_buffer(&parent);
     let limit = Duration::from_secs(10);
     for socket in [&parent, &worker] {
         socket.set_read_timeout(Some(limit)).unwrap();
@@ -34,10 +55,11 @@ fn mock_pump_can_send_a_full_prompt_tile_before_the_worker_reads() {
     let (tx, rx) = mpsc::channel();
     tx.send(tile.clone()).unwrap();
     tx.send(WorkerCmd::Close).unwrap();
-    drop(tx);
     let (sent, ready) = mpsc::channel();
+    let (tile_done, allow_close) = mpsc::channel();
+    let (closed, finish) = mpsc::channel();
     let peer = std::thread::spawn(move || {
-        // The pump only takes Close after it has flushed the entire tile.
+        // The pump takes Close only after write_cmd returns for the tile.
         ready.recv_timeout(limit).expect("tile send depended on a concurrent reader");
         assert_eq!(read_cmd(&mut worker).unwrap(), tile);
         write_reply(&mut worker, &WorkerReply::TileDone {
@@ -46,18 +68,29 @@ fn mock_pump_can_send_a_full_prompt_tile_before_the_worker_reads() {
         }).unwrap();
         assert_eq!(read_cmd(&mut worker).unwrap(), WorkerCmd::Close);
         write_reply(&mut worker, &WorkerReply::Closed).unwrap();
+        // Dropping the sender would let the writer exit and flush on drop.
+        finish.recv_timeout(limit).expect("pump did not deliver Closed");
+        drop(tx);
     });
     let live = super::super::telemetry::cluster_reporter(1);
     pump_card(
         &parent, (&live, 0), rx,
-        |cmd| {
+        move |cmd| {
             if *cmd == WorkerCmd::Close {
                 sent.send(()).unwrap();
+                // The tile must reach the peer without another command to flush it.
+                allow_close.recv_timeout(limit).expect("pump did not deliver TileDone");
             }
             cmd.clone()
         },
         |reply, cmd| {
-            assert_eq!(reply.step_seq(), cmd.step_seq());
+            match (reply, cmd) {
+                (WorkerReply::TileDone { step_seq: 1, .. }, WorkerCmd::RunTile { step_seq: 1, .. }) => {
+                    tile_done.send(()).unwrap();
+                }
+                (WorkerReply::Closed, WorkerCmd::Close) => closed.send(()).unwrap(),
+                (reply, cmd) => panic!("unexpected {reply:?} for {cmd:?}"),
+            }
             true
         },
         |err| panic!("{err}"),
