@@ -60,6 +60,10 @@ reported=$("$src/bin/gaudium" --version)
 # the oldest glibc the binary runs on (package-release.sh measured it)
 glibc_min=$(sed -n -E 's/^target .*needs glibc ([0-9.]+) or later.*/\1/p' "$src/BUILD-INFO.txt")
 [[ $glibc_min =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "BUILD-INFO.txt names no glibc version"
+# the commit's date, so that the packages do not depend on when the archive was written
+commit_date=$(sed -n -E 's/^commit date +([0-9TZ:-]+)$/\1/p' "$src/BUILD-INFO.txt")
+[[ -n $commit_date ]] || die "BUILD-INFO.txt names no commit date"
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date -u -d "$commit_date" +%s)}
 built_with=$(sed -n -E 's/^builder +(cargo|native): (.+)$/\2/p' "$src/BUILD-INFO.txt")
 [[ -n $built_with && $built_with != *[\|\&]* ]] || die "BUILD-INFO.txt names no builder"
 
@@ -94,7 +98,7 @@ if grep -n '@[A-Z_]*@' "$work/nfpm.yaml"; then die "nfpm.yaml.in has a placehold
 expected="$work/expected.txt"
 { (cd "$st" && find . -type f -printf '/%P\n'); } | LC_ALL=C sort > "$expected"
 
-export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(stat -c %Y "$archive")}
+find "$st" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 IFS=',' read -r -a fmts <<< "$formats"
 for fmt in "${fmts[@]}"; do
   case $fmt in deb|rpm|archlinux) ;; *) die "unknown format '$fmt' (deb, rpm, archlinux)" ;; esac

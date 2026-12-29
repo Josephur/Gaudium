@@ -98,6 +98,29 @@ class CargoArchive(Packaging):
         for library in ("G2CFirm SDK", "Rust standard library", "OpenRattle"):
             self.assertIn(f"[{library}]", notices)
 
+    def test_the_packages_do_not_depend_on_when_the_archive_was_written(self):
+        """A stand-in for nfpm writes down every date that it is given."""
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name, body in (("objdump", "echo ' GLIBC_2.34 '"), ("nfpm", """
+            while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
+            { echo "$SOURCE_DATE_EPOCH"; find "${config%/*}/stage" -printf '%T@ /%P\\n' | sort; } > "$target/package.rpm" """)):
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
+        path = f"{tools}:{os.environ['PATH']}"
+        done, archive = self.package("--bin", self.binary(f" ({HEAD[:12]})"), PATH=path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        commit = subprocess.run(["git", "-C", ROOT, "log", "-1", "--format=%ct"], check=True, capture_output=True, text=True).stdout.strip()
+        for written in (1_000_000_000, 1_500_000_000):
+            os.utime(archive, (written, written))
+            done = subprocess.run([ROOT / "packaging/build-packages.sh", "--archive", archive, "--formats", "rpm", "--nfpm", tools / "nfpm"],
+                                  env={**os.environ, "PATH": path}, capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            epoch, *files = (archive.parent / "package.rpm").read_text().splitlines()
+            self.assertEqual(epoch, commit)
+            self.assertGreater(len(files), 100)
+            self.assertEqual({float(line.split()[0]) for line in files}, {float(commit)})
+
     def test_a_native_binary_is_not_packed_as_an_ordinary_one(self):
         done, archive = self.package("--bin", self.binary(" (OpenRattle, unproved link)"))
         self.assertEqual(done.returncode, 1)
