@@ -108,8 +108,22 @@ class Peer:
         deadline = time.monotonic() + TIMEOUT
         try:
             self.client.shutdown(socket.SHUT_WR)
-            extra = self.step(lambda: self.client.recv(REPLY), deadline)
+            extra = bytearray(self.step(lambda: self.client.recv(REPLY), deadline))
             if extra:
+                # Collect the rest of the first extra line up to EOF or a short bound so
+                # split writes (such as print('extra')) are reported whole without stalling.
+                more_deadline = min(deadline, time.monotonic() + 0.5)
+                while b"\n" not in extra and len(extra) < REPLY:
+                    try:
+                        chunk = self.step(
+                            lambda: self.client.recv(REPLY - len(extra)),
+                            more_deadline,
+                        )
+                    except (OSError, ValueError):
+                        break
+                    if not chunk:
+                        break
+                    extra.extend(chunk)
                 raise ValueError(f"extra Direct planner output: {shown(extra)}")
             ended = self.status(deadline)
         except OSError as exc:

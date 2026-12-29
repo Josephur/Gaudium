@@ -959,6 +959,8 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
         let msg = run(&[&extra[..], &rest].concat());
         assert_eq!(msg.contains("Direct alias saved requires Qwen4-35B-A3B"), taken, "{extra:?}: {msg}");
         assert_eq!((pending.exists(), trial.exists()), (!taken, taken), "{extra:?}: {msg}");
+        assert!(!record.exists(), "owner validation must precede flight recorder setup");
+        assert!(std::fs::read_dir(nic).unwrap().next().is_none(), "a refused owner must leave the NIC profile alone");
     }
 
     // Both the empty CLI and a CLI with only stock owners must carry the
@@ -992,6 +994,84 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
     assert!(msg.contains("--direct-nic requires"), "{msg}");
     let msg = c.reject(&["--serve", "--h6", h6, "--q4-direct-nic", nic], &[]);
     assert!(msg.contains("require a Qwen4 Direct model"), "{msg}");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
+    let c = Checkpoint::new("registry-skipped-options");
+    let reg = c.0.join("registry");
+    let reports = c.0.join("reports");
+    let missing = c.0.join("gone");
+    std::fs::create_dir(&reg).unwrap();
+    std::fs::create_dir(&reports).unwrap();
+    std::fs::write(reg.join("roots"), c.0.to_str().unwrap()).unwrap();
+    let active = reg.join("active");
+    let accepted = format!(r#"{{"id":"gone","path":"{}","context":4096}}"#, missing.display());
+    std::fs::write(&active, &accepted).unwrap();
+
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    std::fs::write(c.0.join("tokenizer.json"), &tok).unwrap();
+    std::fs::write(c.0.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    let h6 = c.0.join("common.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+    let patch = c.0.join("edit.json");
+    std::fs::write(&patch, r#"{"format":"gaudium-patch-1","name":"trim","weights":[{"tensor":"norm.weight","op":"zero"}]}"#).unwrap();
+    let stock = format!("stock={}", c.0.display());
+    let gone_patch = format!("gone={}", patch.display());
+    let args = [
+        "--serve", "--lazy", "--model", &stock, "--h6", h6.to_str().unwrap(),
+        "--q4-direct-nic", reports.to_str().unwrap(), "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token",
+    ];
+    let run = |more: &[&str]| c.reject(
+        &[more, &args[..]].concat(),
+        &[("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    let msg = run(&["--weight-patch", &gone_patch, "--allow-runtime-patch", &gone_patch]);
+    assert!(msg.contains("WARNING: --q4-direct-nic, --q4-direct-g2r1, --q4-direct-plan unused"), "{msg}");
+    assert!(msg.contains("registry entry for model 'gone' was skipped"), "{msg}");
+    assert!(msg.contains("WARNING: --weight-patch 'trim' unused for model 'gone'"), "{msg}");
+    assert!(msg.contains("WARNING: --allow-runtime-patch 'trim' unused for model 'gone'"), "{msg}");
+    assert!(msg.contains("Direct alias stock"), "{msg}");
+    assert!(!msg.contains("Qwen4 schedule flags require"), "{msg}");
+
+    let unknown_patch = format!("unknown={}", patch.display());
+    let msg = run(&["--weight-patch", &unknown_patch]);
+    assert!(msg.contains("weight patches: unknown model 'unknown'"), "{msg}");
+
+    let q4 = c.0.join("q4");
+    std::fs::create_dir(&q4).unwrap();
+    let config = include_str!("data/qwen4-moe.json")
+        .replace(r#""num_experts": 16"#, r#""num_experts": 256"#)
+        .replace(r#""num_experts_per_tok": 4"#, r#""num_experts_per_tok": 8"#);
+    std::fs::write(q4.join("config.json"), config).unwrap();
+    std::fs::copy(c.0.join("tokenizer.json"), q4.join("tokenizer.json")).unwrap();
+    std::fs::copy(c.0.join("model.safetensors"), q4.join("model.safetensors")).unwrap();
+    let q4_alias = format!("q4={}", q4.display());
+    let msg = c.reject(
+        &["--serve", "--lazy", "--model", &q4_alias, "--h6", h6.to_str().unwrap(),
+            "--direct-nic", reports.to_str().unwrap()],
+        &[("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(msg.contains("WARNING: --direct-nic unused because the registry entry for model 'gone' was skipped"), "{msg}");
+
+    // A skipped checkpoint whose metadata still identifies it as stock does
+    // not account for Qwen4's controls.
+    std::fs::create_dir(&missing).unwrap();
+    std::fs::copy(c.0.join("config.json"), missing.join("config.json")).unwrap();
+    let msg = run(&[]);
+    assert!(msg.contains("require a Qwen4 Direct model"), "{msg}");
+    assert!(!msg.contains("--q4-direct-plan unused"), "{msg}");
+
+    // A new entry still rolls back on the same missing checkpoint.
+    std::fs::remove_dir_all(&missing).unwrap();
+    std::fs::write(&active, "").unwrap();
+    let pending = reg.join("pending");
+    std::fs::write(&pending, &accepted).unwrap();
+    let msg = run(&[]);
+    assert!(msg.contains("model registry: Checkpoint path does not exist"), "{msg}");
+    assert!(!pending.exists() && reg.join("trial").exists());
+    assert_eq!(std::fs::read_to_string(&active).unwrap(), "");
 }
 
 #[test]
@@ -1494,95 +1574,104 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
         std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
         std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
     }
-    let valid_h6 = c.0.join("valid.h6");
-    std::fs::write(&valid_h6, b"h6").unwrap();
+    let q3_h6 = c.0.join("q3.h6");
+    let q4_h6 = c.0.join("q4.h6");
+    std::fs::write(&q3_h6, b"q3").unwrap();
+    std::fs::write(&q4_h6, b"q4").unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let q3_h6 = q3_h6.to_str().unwrap();
+    let q4_h6 = q4_h6.to_str().unwrap();
+    for owner_args in [
+        &["--q3-direct", q3_h6, "--q4-direct", q4_h6][..],
+        &["--q3-direct", q3_h6, "--h6", q4_h6],
+        &["--h6", q4_h6],
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
 
-    let child = c
-        .isolated_command()
-        .env_remove("GAUDIUM_MODEL")
-        .env_remove("GAUDIUM_FP8_ACT")
-        .args([
-            "--serve",
-            "--lazy",
-            "--mock-engine",
-            "--no-vision",
-            "--max-ctx",
-            "8192",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--h6",
-            valid_h6.to_str().unwrap(),
-            "--model",
-            &format!("q3={}", q3.display()),
-            "--model",
-            &format!("q4={}", q4.display()),
-            "--parallel",
-            "q3=1",
-            "--parallel",
-            "q4=2",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut guard = ChildGuard(child);
+        let child = c
+            .isolated_command()
+            .env_remove("GAUDIUM_MODEL")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .args(owner_args)
+            .args([
+                "--serve",
+                "--lazy",
+                "--mock-engine",
+                "--no-vision",
+                "--max-ctx",
+                "8192",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--model",
+                &format!("q3={}", q3.display()),
+                "--model",
+                &format!("q4={}", q4.display()),
+                "--parallel",
+                "q3=1",
+                "--parallel",
+                "q4=2",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut guard = ChildGuard(child);
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut stream = loop {
-        if let Some(status) = guard.0.try_wait().unwrap() {
-            let mut stderr = String::new();
-            if let Some(mut s) = guard.0.stderr.take() {
-                let _ = s.read_to_string(&mut stderr);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stream = loop {
+            if let Some(status) = guard.0.try_wait().unwrap() {
+                let mut stderr = String::new();
+                if let Some(mut s) = guard.0.stderr.take() {
+                    let _ = s.read_to_string(&mut stderr);
+                }
+                panic!("routed server exited early ({status}): {stderr}");
             }
-            panic!("routed server exited early ({status}): {stderr}");
-        }
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => panic!("failed to connect to routed server on 127.0.0.1:{port}: {e}"),
-        }
-    };
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Err(e) => panic!("failed to connect to routed server on 127.0.0.1:{port}: {e}"),
+            }
+        };
 
-    let body = r#"{"action":"setup"}"#;
-    let req = format!(
-        "POST /gaudium/engine HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).unwrap();
-    drop(guard);
+        let body = r#"{"action":"setup"}"#;
+        let req = format!(
+            "POST /gaudium/engine HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        drop(guard);
 
-    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-    let json_body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&resp);
-    let parsed = gaudium::json::parse_json(json_body).unwrap_or_else(|e| panic!("{e}: {json_body}"));
-    let profiles = parsed
-        .get("profiles")
-        .and_then(|v| v.as_array())
-        .unwrap_or_else(|| panic!("missing profiles array: {json_body}"));
-    assert_eq!(profiles.len(), 2, "{json_body}");
-    for expected_id in ["q3", "q4"] {
-        let row = profiles
-            .iter()
-            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(expected_id))
-            .unwrap_or_else(|| panic!("missing profile '{expected_id}': {json_body}"));
-        assert_eq!(row.get("direct").and_then(|v| v.as_bool()), Some(true), "{row:?}");
-        assert!(
-            !matches!(row.get("formats"), None | Some(gaudium::json::JsonValue::Null)),
-            "routed setup catalog must not report null formats for '{expected_id}': {json_body}"
-        );
-        assert!(
-            row.get("formatsLabel")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty()),
-            "routed setup catalog must report non-empty formatsLabel for '{expected_id}': {json_body}"
-        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let json_body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&resp);
+        let parsed = gaudium::json::parse_json(json_body).unwrap_or_else(|e| panic!("{e}: {json_body}"));
+        let profiles = parsed
+            .get("profiles")
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("missing profiles array: {json_body}"));
+        assert_eq!(profiles.len(), 2, "{json_body}");
+        for expected_id in ["q3", "q4"] {
+            let row = profiles
+                .iter()
+                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(expected_id))
+                .unwrap_or_else(|| panic!("missing profile '{expected_id}': {json_body}"));
+            assert_eq!(row.get("direct").and_then(|v| v.as_bool()), Some(true), "{row:?}");
+            assert!(
+                !matches!(row.get("formats"), None | Some(gaudium::json::JsonValue::Null)),
+                "routed setup catalog must not report null formats for '{expected_id}': {json_body}"
+            );
+            assert!(
+                row.get("formatsLabel")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "routed setup catalog must report non-empty formatsLabel for '{expected_id}': {json_body}"
+            );
+        }
     }
 }
 

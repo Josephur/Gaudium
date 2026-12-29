@@ -85,30 +85,35 @@ impl CtxBudget {
         }
     }
 
-    /// The start-log line of a split budget (`None` for one slot or a refused split).
-    pub(crate) fn log_line(self, id: &str) -> Option<String> {
-        match self.split() {
-            CtxSplit::Exact { per_slot, .. } => Some(format!(
-                "[server] model '{id}': context {} tokens in total, {} parallel slots of {per_slot} tokens each",
-                self.total, self.slots
-            )),
-            CtxSplit::Uneven { per_slot, used, unused, above } => {
-                let mut line = format!(
-                    "[server] model '{id}': context {} tokens in total, {} parallel slots of {per_slot} tokens each",
-                    self.total, self.slots
-                );
-                match above {
-                    Some(above) => line.push_str(&format!(
-                        " ({unused} tokens of the budget unused: a slot holds whole chunks of {KV_CHUNK}; {used} or {above} splits exactly)"
-                    )),
-                    None => line.push_str(&format!(
-                        " ({unused} tokens of the budget unused: a slot holds whole chunks of {KV_CHUNK}; {used} splits exactly)"
-                    )),
-                }
-                Some(line)
-            }
-            CtxSplit::Single { .. } | CtxSplit::TooSmall { .. } | CtxSplit::InvalidChunk => None,
+    /// The start-log line of an admitted split, using the same context each slot gets from the load.
+    pub(crate) fn log_line(self, id: &str, served: u64) -> Option<String> {
+        let split = self.split();
+        let requested = match split {
+            CtxSplit::Exact { per_slot, .. } | CtxSplit::Uneven { per_slot, .. } => per_slot,
+            _ => return None,
+        };
+        if served != requested {
+            let total = served.saturating_mul(self.slots);
+            return Some(format!(
+                "[server] model '{id}': context {total} tokens in total, {} parallel slots of {served} tokens each ({} tokens configured)",
+                self.slots, self.total
+            ));
         }
+        let mut line = format!(
+            "[server] model '{id}': context {} tokens in total, {} parallel slots of {served} tokens each",
+            self.total, self.slots
+        );
+        if let CtxSplit::Uneven { used, unused, above, .. } = split {
+            match above {
+                Some(above) => line.push_str(&format!(
+                    " ({unused} tokens of the budget unused: a slot holds whole chunks of {KV_CHUNK}; {used} or {above} splits exactly)"
+                )),
+                None => line.push_str(&format!(
+                    " ({unused} tokens of the budget unused: a slot holds whole chunks of {KV_CHUNK}; {used} splits exactly)"
+                )),
+            }
+        }
+        Some(line)
     }
 }
 
@@ -138,10 +143,10 @@ mod tests {
         assert_eq!(b(0, 1).per_slot(), Ok(0));
         assert_eq!(b(5000, 0).per_slot(), Ok(5000));
         assert_eq!(b(0, 1).uneven(), None);
-        assert_eq!(b(0, 0).log_line("m"), None);
+        assert_eq!(b(0, 0).log_line("m", 0), None);
         assert!(b(0, 2).per_slot().unwrap_err().contains("at least 8192"));
         assert_eq!(b(0, 2).uneven(), None);
-        assert_eq!(b(0, 2).log_line("m"), None);
+        assert_eq!(b(0, 2).log_line("m", 0), None);
         for total in (0..=200_000u64).step_by(997) {
             for slots in 1..=16u64 {
                 if let Ok(per) = b(total, slots).per_slot() {
@@ -183,13 +188,13 @@ mod tests {
 
     #[test]
     fn the_log_names_the_total_the_slots_and_an_exact_split() {
-        assert_eq!(b(65_536, 1).log_line("m"), None);
-        let l = b(1_048_576, 4).log_line("m").unwrap();
+        assert_eq!(b(65_536, 1).log_line("m", 65_536), None);
+        let l = b(1_048_576, 4).log_line("m", 262_144).unwrap();
         assert_eq!(
             l,
             "[server] model 'm': context 1048576 tokens in total, 4 parallel slots of 262144 tokens each"
         );
-        let u = b(1_000_000, 3).log_line("m").unwrap();
+        let u = b(1_000_000, 3).log_line("m", 331_776).unwrap();
         assert_eq!(
             u,
             "[server] model 'm': context 1000000 tokens in total, 3 parallel slots of 331776 tokens each (4672 tokens of the budget unused: a slot holds whole chunks of 4096; 995328 or 1007616 splits exactly)"
@@ -203,7 +208,7 @@ mod tests {
         let used_max_2 = per_max_2 * 2;
         assert_eq!(b(u64::MAX, 2).per_slot(), Ok(per_max_2));
         assert_eq!(b(u64::MAX, 2).uneven(), Some((u64::MAX - used_max_2, used_max_2, None)));
-        let line = b(u64::MAX, 2).log_line("m").unwrap();
+        let line = b(u64::MAX, 2).log_line("m", per_max_2).unwrap();
         assert!(line.contains(&format!("{used_max_2} splits exactly)")), "{line}");
         assert!(!line.contains(" or 0 "), "{line}");
 
@@ -215,7 +220,7 @@ mod tests {
             b(below, 2).uneven(),
             Some((below - used_below, used_below, Some(used_max_2)))
         );
-        let line_below = b(below, 2).log_line("m").unwrap();
+        let line_below = b(below, 2).log_line("m", per_below).unwrap();
         assert!(
             line_below.contains(&format!("{used_below} or {used_max_2} splits exactly)")),
             "{line_below}"
@@ -235,13 +240,13 @@ mod tests {
             assert!(!err.contains("at least "), "{err}");
             assert!(b(u64::MAX, slots).per_slot().is_err());
             assert_eq!(b(u64::MAX, slots).uneven(), None);
-            assert_eq!(b(u64::MAX, slots).log_line("m"), None);
+            assert_eq!(b(u64::MAX, slots).log_line("m", KV_CHUNK), None);
         }
 
         // Single-slot near u64::MAX stays untouched.
         assert_eq!(b(u64::MAX, 1).per_slot(), Ok(u64::MAX));
         assert_eq!(b(u64::MAX, 1).uneven(), None);
-        assert_eq!(b(u64::MAX, 1).log_line("m"), None);
+        assert_eq!(b(u64::MAX, 1).log_line("m", u64::MAX), None);
     }
 
     #[test]

@@ -62,14 +62,14 @@ fn saved_qwen4_keeps_its_own_profile_through_overrides_and_preflight() {
             Selection::from_owners(&owners, defaults.clone(), Some("reports"), Some("token"));
         let entry = crate::json::parse_json(&line).unwrap();
         add_with(&mut single, root, &entry, Some(&mut token), false).unwrap();
-        token.check_restored_targets().unwrap();
+        token.check_restored_targets(|_| None).unwrap();
         let expected = Some((ModelFamily::Qwen4Moe, h6.clone(), Some(nic.clone())));
         assert_eq!(token.owner_for("saved"), expected);
 
         let mut sel = Selection::from_owners(&owners, defaults, None, None);
-        assert!(sel.check_restored_targets().is_err());
+        assert!(sel.check_restored_targets(|_| None).is_err());
         assert_eq!(restore_from_with(&mut cfg, root, Some(&mut sel)), Ok(false));
-        sel.check_restored_targets().unwrap();
+        sel.check_restored_targets(|_| None).unwrap();
         assert_eq!(sel.owner_for("saved"), expected);
         if mixed {
             assert_eq!(
@@ -91,6 +91,6 @@ fn saved_qwen4_keeps_its_own_profile_through_overrides_and_preflight() {
             .unwrap_err();
         assert!(err.contains("invalid Direct H6 extent"), "{err}");
         sel.remove_alias("saved");
-        assert!(sel.check_restored_targets().is_err());
+        assert!(sel.check_restored_targets(|_| None).is_err());
     }
 }
