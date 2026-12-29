@@ -1,7 +1,6 @@
 //! Gemma 4 weight packer and RoPE table generator.
 //!
-//! Produces the exact HBM byte image of every device tensor the Gemma 4 graphs
-//! (`engine::gemma4`) declare, straight from the zero-copy mmap'd Safetensors shards:
+//! Produces the exact HBM byte image of every device tensor of the decoder, straight from the zero-copy mmap'd Safetensors shards:
 //!
 //! - `W_qg` / `W_k` / `W_v`: projection rows stored in **lane order** inside each 128-row block
 //!   (`core::gemma4::lane_in_block`), so every GEMM output arrives in the order the attention
@@ -10,9 +9,6 @@
 //! - RoPE cos/sin tables `{128 * rv, Lmax}` per attention kind (sliding: every pair rotated;
 //!   global: "proportional", the leading pairs only, the rest `cos 1 / sin 0`).
 //! - Every other matrix is borrowed unchanged from the checkpoint (`Cow::Borrowed`).
-
-#[path = "gemma4_live.rs"]
-pub(crate) mod live;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -119,6 +115,7 @@ impl<'a> Gemma4Packer<'a> {
             .ok_or_else(|| format!("weight '{name}' is lazy/unmapped (expected mapped tensor)"))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_images(mut self, patched: &'a Images) -> Self {
         self.patched = Some(patched);
         self
@@ -169,6 +166,7 @@ impl<'a> Gemma4Packer<'a> {
 
     // TODO(rusty-bends-overhaul): each expanded selector resolves to exactly one planned
     // checkpoint weight. Validate the entire staged set before uploading any of it.
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         patch: &crate::weight_patch::Patch,
@@ -347,27 +345,6 @@ pub(crate) fn ple_scales(d: &G4Dims) -> [f32; 3] {
     [(d.hid as f64).powf(-0.5) as f32, (d.ple as f32).sqrt(), 2.0f64.powf(-0.5) as f32]
 }
 
-// TODO(rusty-bends-overhaul): every patch destination is aligned and contained in the
-// reserved weight arena. The arena suballocator gives each name an exclusive interval.
-pub(crate) fn validate_destination(
-    arena: &crate::synapse::device::HbmArena,
-    addr: u64,
-    bytes: u64,
-) -> Result<(), String> {
-    let end = addr
-        .checked_sub(arena.base())
-        .and_then(|n| n.checked_add(bytes));
-    if addr == 0
-        || addr % crate::verified::g4v_arena_step() != 0
-        || bytes == 0
-        || addr.checked_add(bytes).is_none()
-        || end.is_none_or(|e| e > arena.used())
-    {
-        return Err("invalid weight patch destination".into());
-    }
-    Ok(())
-}
-
 pub(crate) type Images = BTreeMap<String, Vec<u8>>;
 
 #[derive(Clone, Copy)]
@@ -422,12 +399,12 @@ mod tests {
 
     #[test]
     fn weight_patch_precedes_lane_order_and_fp8_and_never_updates_the_cache() {
-        use crate::engine::gemma4::{tests::e2b, G4NormMode};
+        use crate::engine::gemma4::{tests::e2b};
         use crate::engine::gemma4_fp8::G4Fp8Packer;
         use crate::weight_patch::Patch;
         use std::fs;
         let spec = e2b();
-        let mut dims = G4Dims::from_spec(&spec, 64, G4NormMode::Row).unwrap();
+        let mut dims = G4Dims::from_spec(&spec, 64).unwrap();
         let rows = dims.nh * dims.s_dh;
         let n = rows * dims.hid * 2;
         let dir = std::env::temp_dir().join(format!("g4-patch-{}", std::process::id()));
@@ -481,9 +458,9 @@ mod tests {
     /// lanes, and is no source of a patch, whose edits are of the file's own numbers.
     #[test]
     fn an_fp8_checkpoint_packs_as_its_values() {
-        use crate::engine::gemma4::{tests::e2b, G4NormMode};
+        use crate::engine::gemma4::{tests::e2b};
         let spec = e2b();
-        let dims = G4Dims::from_spec(&spec, 64, G4NormMode::Row).unwrap();
+        let dims = G4Dims::from_spec(&spec, 64).unwrap();
         let [rows, cols] = [dims.nh * dims.s_dh, dims.hid];
         let n = rows * cols;
         let base = std::env::temp_dir().join(format!("g4-fp8-file-{}", std::process::id()));
@@ -512,22 +489,6 @@ mod tests {
         // the other matrices of the layer are missing
         assert!(packer(&fp8).check_matrices().unwrap_err().contains("missing"));
         std::fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn weight_patch_destinations_are_bounded_and_aligned() {
-        let mut a = crate::synapse::device::HbmArena::new(4096, 2048);
-        a.suballoc(512, 256).unwrap();
-        assert!(validate_destination(&a, 4352, 256).is_ok());
-        for (address, n) in [
-            (4096, 0),
-            (4098, 2),
-            (3840, 256),
-            (4352, 257),
-            (4096, u64::MAX),
-        ] {
-            assert!(validate_destination(&a, address, n).is_err());
-        }
     }
 
     fn rd(b: &[u8], i: usize) -> f32 {

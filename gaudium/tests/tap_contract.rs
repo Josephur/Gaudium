@@ -251,7 +251,7 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
                 assert_models("Gemma4", family, &s, &[gemma4::tap_model(&s).expect("Gemma 4 dims")]);
             }
             ModelFamily::Gemma4Assistant => {
-                // Drafter-only checkpoint, loaded inside `Gemma4Engine`: it serves no request of
+                // Drafter-only checkpoint, loaded beside a Gemma 4 model: it serves no request of
                 // its own, so it has no step taps.
                 assert!(insight::pending(family).is_none());
             }

@@ -530,7 +530,7 @@ impl LaneServer for Server {
                 ids.insert(0, m);
             }
             let mut params = a.params;
-            // The family's draw (`gemma4::draw_params`), on every backend.
+            // The family's draw (coupled, with draft truncation), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
             let kmax = widths.iter().max().map_or(0, |&k| k as usize);
             let (makers, own): (Vec<_>, Vec<_>) = self.widths.iter().map(|(m, ks)| (*m, ks.iter().copied().filter(|k| widths.contains(k)).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).unzip();
