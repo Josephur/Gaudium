@@ -36,6 +36,9 @@ pub struct SuiteOptions {
     /// Shared CLI `--generate` option parser used to inspect row options without duplicating
     /// flag/value arity rules (populated by the binary CLI).
     pub parse_generate_flags: Option<fn(&[String]) -> Result<Vec<String>, String>>,
+    /// Shared CLI complete-command validator run on every assembled `--generate ...` child
+    /// command line before creating `--out` or spawning children (populated by the binary CLI).
+    pub validate_child_command: Option<fn(&[String]) -> Result<Vec<String>, String>>,
 }
 
 pub(super) fn selected(only: &[String], model: &str, method: &str) -> bool {
@@ -93,6 +96,7 @@ fn plan_for_engine(
             compare_k0: verify,
             after_request_index: Some(suite.n_requests()),
             supports_cache_dir: false,
+            opt_in_forks: None,
         });
     }
     Ok(RowPlan::default())
@@ -133,7 +137,16 @@ pub fn child_command(
     };
     let model_path = PathBuf::from(&model);
     let engine = detect_row_engine(&model_path, row, &parsed_flags)?;
-    let plan = plan_for_engine(engine, suite, &parsed_flags)?;
+    let mut plan = plan_for_engine(engine, suite, &parsed_flags)?;
+    if let Some(parse) = opts.parse_generate_flags {
+        let method_args: Vec<String> = method
+            .args
+            .iter()
+            .map(&subst)
+            .collect::<Result<_, _>>()?;
+        let method_flags = parse(&method_args)?;
+        plan.opt_in_forks = Some(method.opt_in_with_flags(&method_flags));
+    }
 
     if let Some(parse) = opts.parse_generate_flags {
         let family_count = FAMILIES
@@ -204,10 +217,13 @@ pub fn child_command(
     for s in &suite.samplings {
         a.extend(["--sampling".into(), s.clone()]);
     }
-    // Validate the full assembled child option list (suite flags, manifest args,
-    // forwarded args, and manifest samplings together) before creating `--out`
-    // or spawning any child.
-    if let Some(parse) = opts.parse_generate_flags {
+    // Validate the full assembled child command line (suite flags, manifest args,
+    // forwarded args, and manifest samplings together, including whole-line requirements
+    // like `--dfusion-file`, `--force-tokens-file` for `--score-rows`, and `--spec`)
+    // before creating `--out` or spawning any child.
+    if let Some(validate) = opts.validate_child_command {
+        validate(&a)?;
+    } else if let Some(parse) = opts.parse_generate_flags {
         parse(&a[1..])?;
     }
     Ok(ChildCommand {

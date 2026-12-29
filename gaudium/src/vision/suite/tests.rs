@@ -192,6 +192,7 @@ fn qwen4_child_command_matches_direct_cli_capabilities() {
             compare_k0: false,
             after_request_index: Some(s.n_requests()),
             supports_cache_dir: false,
+            opt_in_forks: None,
         }
     );
     assert!(!c0.args.contains(&"--after-prompt-file".to_string()));
@@ -216,6 +217,7 @@ fn qwen4_child_command_matches_direct_cli_capabilities() {
             compare_k0: true,
             after_request_index: Some(s.n_requests()),
             supports_cache_dir: false,
+            opt_in_forks: None,
         }
     );
     assert!(!c1.args.contains(&"--after-prompt-file".to_string()));
@@ -274,6 +276,7 @@ TOKENS: [1, 2, 4]
         compare_k0: false,
         after_request_index: Some(s.n_requests()),
         supports_cache_dir: false,
+        opt_in_forks: None,
     };
     let r = judge_with_plan(&s, &k0, &rep, plan, &decode);
     assert!(r.pass && r.identity_ok && r.after_ok, "{r:?}");
@@ -292,6 +295,7 @@ TOKENS: [1, 2, 4]
         compare_k0: true,
         after_request_index: Some(s.n_requests()),
         supports_cache_dir: false,
+        opt_in_forks: None,
     };
     assert!(!judge_with_plan(&s, &k0, &rep, df2_plan, &decode).pass);
     for r_idx in 0..=2 {
