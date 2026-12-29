@@ -1121,7 +1121,7 @@ pub(super) fn heads(state: &AppState, id: &str, asked: Option<&formats::Choice>,
             r.configure(&mut target);
         }
     }
-    heads_of(&cfg, id, None, roots, attached, Some((&target, state.is_direct(idx))))
+    heads_of(&cfg, id, None, roots, attached, Some(&target))
 }
 
 /// [`heads`] with the options of `cfg`. A file of other formats is listed with the formats it needs, when this
@@ -1131,7 +1131,7 @@ pub(super) fn heads(state: &AppState, id: &str, asked: Option<&formats::Choice>,
 // it is the attached one and says why it does not.
 pub(super) fn heads_of(
     cfg: &ServerConfig, id: &str, asked: Option<&formats::Choice>, roots: &[PathBuf], attached: bool,
-    fixed: Option<(&crate::engine::EngineConfig, bool)>,
+    fixed: Option<&crate::engine::EngineConfig>,
 ) -> Result<Heads, String> {
     let mut cfg = cfg.clone();
     let options = cfg.dfusion.as_mut().ok_or("No DFusion storage configured")?;
@@ -1139,8 +1139,8 @@ pub(super) fn heads_of(
     let options = options.clone();
     let dir = options.file.parent().ok_or("No checkpoint folder")?.to_owned();
     let fit_of = |id: &str, choice: Option<&formats::Choice>| -> Result<Fit, String> {
-        if let Some((target, direct)) = fixed {
-            return Runtime::fit(options.clone(), target, direct);
+        if let Some(target) = fixed {
+            return Runtime::fit(options.clone(), target);
         }
         let mut set = choice.map_or_else(|| Ok(cfg.clone()), |c| formats::with(&cfg, id, c))?;
         // (a seed is planned for the model that the file is attached to)

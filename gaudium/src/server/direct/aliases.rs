@@ -2366,10 +2366,9 @@ mod tests {
                 bytes: 1,
             },
         )]));
-        assert!(routes.direct_alias("q4-direct"));
+        assert!(routes.selects("q4-direct"));
         for id in ["q4", "q4-fp8", "q38", "q38-fp8", "Q4-DIRECT"] {
             assert!(!routes.selects(id));
-            assert!(!routes.direct_alias(id));
         }
     }
 
@@ -2731,7 +2730,7 @@ mod tests {
         }
         assert!(!has_taps(Qwen35Dense, 1, true, true));
         // (a load without them does not calibrate probes first)
-        assert_eq!([(true, true), (true, false), (false, true)].map(|(direct, taps)| super::super::probes_of(direct, taps).is_ok()), [true, false, false]);
+        assert_eq!([true, false].map(|taps| super::super::probes_of(taps).is_ok()), [true, false]);
         // several lanes
         let four: Vec<_> = [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2].into_iter().filter(|&f| has_taps(f, 4, false, true)).collect();
         assert_eq!(four, [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2]);

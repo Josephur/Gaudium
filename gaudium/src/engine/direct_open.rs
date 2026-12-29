@@ -1027,9 +1027,6 @@ fn attach_view(engine: Box<dyn GenEngine>, view: Option<WeightPatchView>) -> Box
 }
 
 impl GenEngine for EditedEngine {
-    fn media_device_id(&self) -> Option<u32> {
-        self.engine.media_device_id()
-    }
     fn spec(&self) -> &ModelSpec {
         self.engine.spec()
     }

@@ -13,18 +13,17 @@ pub(super) fn available(state: &AppState, idx: usize) -> u8 {
     let o = crate::nic::options::configured();
     let own = crate::nic::probes::of_configured(Some(&m.id)).map(|p| p.hidden);
     let width = crate::engine::insight::hidden_width(&m.spec);
-    let asked = asked(o, &m.id, state.is_direct(idx), width, own);
+    let asked = asked(o, &m.id, width, own);
     state.insight_off(idx).unwrap_or_default().iter().fold(asked, |bits, note| bits & !tap_bit(note.flag))
 }
 
 /// What the options give model `id`: `probes` is the hidden width of the probes it has.
-// TODO(rusty-bends-overhaul): a tap is offered only to a model the options name it for, the
-// observatory and self-made probes only on a Direct engine.
-fn asked(o: &crate::nic::options::Options, id: &str, direct: bool, hidden: u64, probes: Option<u64>) -> u8 {
-    // a Direct model without a file makes its probes at its first load
+// TODO(rusty-bends-overhaul): a tap is offered only to a model the options name it for.
+fn asked(o: &crate::nic::options::Options, id: &str, hidden: u64, probes: Option<u64>) -> u8 {
+    // a model without a file makes its probes at its first load
     let own = o.probes_for(Some(id)).is_some_and(|p| crate::nic::options::probes_auto(&p));
-    let mind = probes.map_or(own && direct, |width| width == hidden);
-    o.radar as u8 | ((o.observatory && direct) as u8) << 1 | (mind as u8) << 2
+    let mind = probes.map_or(own, |width| width == hidden);
+    o.radar as u8 | (o.observatory as u8) << 1 | (mind as u8) << 2
 }
 
 /// The features that run on a NIC engine the machine leaves free. In a server whose cards are
@@ -51,17 +50,16 @@ fn tap_bit(flag: &str) -> u8 {
 }
 
 #[test]
-fn a_tap_is_offered_where_the_options_and_the_engine_give_it() {
+fn a_tap_is_offered_where_the_options_give_it() {
     use crate::nic::options::Options;
     let auto = Options { radar: true, observatory: true, probes_file: Some("auto".into()), ..Options::default() };
-    assert_eq!(asked(&auto, "m", true, 64, None), 7, "a Direct model makes its own probes");
-    assert_eq!(asked(&auto, "m", false, 64, None), 1, "a graph engine makes none and has no observatory");
-    assert_eq!(asked(&auto, "m", true, 64, Some(64)), 7);
+    assert_eq!(asked(&auto, "m", 64, None), 7, "a model makes its own probes");
+    assert_eq!(asked(&auto, "m", 64, Some(64)), 7);
     let named = Options { probes_by_model: vec![("m".into(), "p.json".into())], ..Options::default() };
-    assert_eq!(asked(&named, "m", true, 64, None), 0, "a named file that was not read");
-    assert_eq!(asked(&named, "m", false, 64, Some(64)), 4);
-    assert_eq!(asked(&named, "m", false, 64, Some(32)), 0, "probes of another width");
-    assert_eq!(asked(&Options::default(), "m", true, 64, None), 0);
+    assert_eq!(asked(&named, "m", 64, None), 0, "a named file that was not read");
+    assert_eq!(asked(&named, "m", 64, Some(64)), 4);
+    assert_eq!(asked(&named, "m", 64, Some(32)), 0, "probes of another width");
+    assert_eq!(asked(&Options::default(), "m", 64, None), 0);
     assert_eq!(["--context-radar", "--observatory", "--mind-reader", "--steer"].map(tap_bit), [1, 2, 4, 0]);
     assert_eq!(spare_nic_bits(), 7, "each of the three runs on a NIC engine");
 }
@@ -85,9 +83,9 @@ pub(super) fn catalog(state: &AppState) -> String {
         let cap = context::cap_of(registry::served(state), &m.id, m.n_ctx_max);
         let taps = available(state, idx);
         let disabled = state.slot.lock().unwrap().disabled_taps.get(&idx).copied().unwrap_or_default();
-        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"fusionOff":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{},{},"refused":{}}}"#,
+        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":true,"embedding":{},"fusion":{},"fusionOff":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{},{},"refused":{}}}"#,
             jq(&m.id), jq(&m.dir.to_string_lossy()), jq(kind),
-            jq(&path.unwrap_or_default().to_string_lossy()), state.is_direct(idx),
+            jq(&path.unwrap_or_default().to_string_lossy()),
             m.is_embedding, fusion::selected(&state.cfg, &m.id), fusion::off(&state.cfg, &m.id).map_or("null".into(), jq), taps, disabled & taps, total,
             m.n_ctx_max.map_or("null".into(), |n| n.to_string()), budget.slots, formats::catalog(registry::served(state), &m.id), state.refusal(idx).map_or("null".into(), jq))
     }).collect::<Vec<_>>();

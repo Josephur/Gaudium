@@ -97,10 +97,11 @@ mod cases {
         let s = &h.state;
         let ordinary = crate::json::parse_json("{}").unwrap();
         let admission = s.fusion_admission();
-        assert!(s.fusion_request(0, &ordinary, false, admission).unwrap().0.is_some());
-        assert!(s.fusion_request(0, &ordinary, true, admission).unwrap().0.is_none());
         let explicit = crate::json::parse_json(r#"{"gaudium_dfusion":true}"#).unwrap();
-        assert!(s.fusion_request(0, &explicit, true, admission).is_err());
+        // (a request with media too: the owner never replays its placeholders)
+        for (val, media) in [(&ordinary, false), (&ordinary, true), (&explicit, true)] {
+            assert!(s.fusion_request(0, val, media, admission).unwrap().0.is_some());
+        }
         let (status, body) = h.get(path);
         assert_eq!(status, 200, "{body}");
         assert!(!body.contains("private.dfusion"));

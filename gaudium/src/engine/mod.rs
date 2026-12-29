@@ -497,13 +497,6 @@ impl GenerationCancel<'_> {
 /// Common interface of every live Gaudi 2 text-generation engine, so the CLI and the server
 /// dispatch on the model family instead of naming a concrete engine type.
 pub trait GenEngine: Send {
-    /// Synapse device already acquired by this engine. The caller must exclude
-    /// engine release, replacement and inference for the whole decoder session.
-    /// Direct and mock engines have no Synapse device to lend.
-    fn media_device_id(&self) -> Option<u32> {
-        None
-    }
-
     fn spec(&self) -> &ModelSpec;
     fn max_ctx(&self) -> u64;
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.
@@ -950,28 +943,6 @@ pub fn chain_takes_lookup_rows(family: ModelFamily) -> bool {
     }
 }
 
-/// Engines that can run one request without their drafter (`GenParams::non_speculative`, a
-/// request's `gaudium_method: "0"`) while the requests beside it keep speculating: every engine
-/// served one request at a time, every Direct engine (`direct`: a lane proposes nothing for such a
-/// request), and the lanes of the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and Inkling 2 engines (a
-/// per-slot choice). Gemma 4 lanes on the graph path run every slot of a batched step with the
-/// drafter or none, so they have no such request.
-/// Every family is listed, so a new one states its answer. The verified rule that admits a
-/// request's opt-out from this fact is `spec_off_admitted`.
-pub fn spec_off_per_request(family: ModelFamily, lanes: usize, direct: bool) -> bool {
-    direct || match family {
-        ModelFamily::Qwen3
-        | ModelFamily::Qwen3Moe
-        | ModelFamily::Qwen35Dense
-        | ModelFamily::Qwen35Moe
-        | ModelFamily::Qwen4Moe
-        | ModelFamily::Inkling2
-        | ModelFamily::MuseGlimmer
-        | ModelFamily::NemoChonk => true,
-        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => lanes <= 1,
-    }
-}
-
 /// What a server's check of one model says before the server starts ([`launch_check`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchCheck {
@@ -1078,31 +1049,6 @@ pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn spec_off_per_request_is_refused_only_by_gemma4_graph_lanes() {
-        for fam in [
-            ModelFamily::Qwen3,
-            ModelFamily::Qwen3Moe,
-            ModelFamily::Qwen35Dense,
-            ModelFamily::Qwen35Moe,
-            ModelFamily::Qwen4Moe,
-            ModelFamily::Inkling2,
-        ] {
-            for lanes in [1, 2, 4] {
-                assert!(spec_off_per_request(fam, lanes, false), "{fam:?} lanes={lanes}");
-            }
-        }
-        assert!(spec_off_per_request(ModelFamily::Gemma4, 1, false));
-        assert!(!spec_off_per_request(ModelFamily::Gemma4, 2, false));
-        assert!(spec_off_per_request(ModelFamily::Gemma4, 4, true), "Direct lanes choose per request");
-        // the admission rule over that fact (verified `spec_off_admitted`)
-        let admitted = crate::verified::spec_off_admitted;
-        assert!(admitted(true, true, true));
-        assert!(!admitted(true, false, true), "Gemma 4 lanes with a drafter refuse the opt-out");
-        assert!(admitted(false, false, true), "no drafter: the plain decode anyway");
-        assert!(admitted(true, false, false), "no opt-out: never refused");
-    }
 
     #[test]
     fn clamp_ctx_respects_model_limit_in_whole_chunks() {

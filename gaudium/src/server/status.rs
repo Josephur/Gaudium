@@ -192,8 +192,7 @@ impl AppState {
             }
         }
         let m = &self.models[idx];
-        // the configured precision, else the engine's automatic one: FP8 graphs for a
-        // block-FP8 checkpoint, and the checkpoint's own formats on a Direct engine
+        // the configured precision, else the checkpoint's own formats
         let configured = self
             .cfg
             .per_model
@@ -203,10 +202,8 @@ impl AppState {
             .unwrap_or(crate::engine::fp8_graph::WeightPrecision::Auto);
         let resolved_precision = {
             use crate::engine::fp8_graph::WeightPrecision as P;
-            let direct = self.is_direct(idx);
             match configured {
-                P::Auto if direct => P::Auto.of_checkpoint(&m.spec),
-                P::Auto if m.spec.fp8_quantized => P::Fp8All,
+                P::Auto => P::Auto.of_checkpoint(&m.spec),
                 format => format,
             }
         };
@@ -249,7 +246,7 @@ impl AppState {
             .find(|(id, _)| *id == m.id)
             .map_or((None, None, None), |(_, o)| (o.kv_dtype, o.kv_fp8_values, o.indexer_kv_dtype));
         let kv_default = m.spec.kv_dtype;
-        let fp8_values = self.is_direct(idx) && {
+        let fp8_values = {
             let kv_dtype = kv_asked.unwrap_or(kv_default);
             let spec = ModelSpec { fp8_weights, kv_dtype, is_embedding: m.spec.is_embedding || self.cfg.embeddings, ..m.spec.clone() };
             crate::engine::planned_fp8_values(spec, values)
@@ -280,24 +277,13 @@ impl AppState {
                     .iter()
                     .find(|(id, _)| *id == m.id)
                     .and_then(|(_, o)| o.draft_beside.as_deref());
-                let samples = if self.is_direct(idx) {
-                    crate::engine::direct_target::DirectTarget::planned_drafting(
-                        m.spec.family,
-                        kind,
-                        m.card_lanes(),
-                        beside,
-                        &mut ks,
-                    )
-                } else {
-                    let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
-                    let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
-                    if is_q4_dflash {
-                        ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
-                    } else if is_q4_mtp {
-                        ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
-                    }
-                    !(is_q4_dflash || is_q4_mtp || kind == "dfusion")
-                };
+                let samples = crate::engine::direct_target::DirectTarget::planned_drafting(
+                    m.spec.family,
+                    kind,
+                    m.card_lanes(),
+                    beside,
+                    &mut ks,
+                );
                 ks.sort_unstable_by(|a, b| b.cmp(a));
                 DrafterFacts {
                     kind: kind.to_string(),
@@ -360,7 +346,7 @@ impl AppState {
         let facts = self.run_facts(idx);
         let desc = self.model_desc_with(idx, &facts);
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
-        let selectable = readout::selectable_methods(facts.drafter.as_ref(), self.spec_off_ok(idx));
+        let selectable = readout::selectable_methods(facts.drafter.as_ref());
         let startup_str = startup_s
             .filter(|_| facts.from_engine)
             .map(|v| format!(",\"startup_s\":{v:.1}"))
@@ -403,7 +389,7 @@ impl AppState {
         let info = self.engine_info_json(res_idx, warmup_s);
         let desc = self.model_desc_with(res_idx, &facts);
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
-        let selectable = readout::selectable_methods(facts.drafter.as_ref(), self.spec_off_ok(res_idx));
+        let selectable = readout::selectable_methods(facts.drafter.as_ref());
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
              \"speculative\":{},\"logprobs\":{},\"precision\":{},\
@@ -435,7 +421,7 @@ impl AppState {
             .map(|i| {
                 let f = self.run_facts(i);
                 let (g, smp, _, _) = readout::method_set(f.drafter.as_ref());
-                let sel = readout::selectable_methods(f.drafter.as_ref(), self.spec_off_ok(i));
+                let sel = readout::selectable_methods(f.drafter.as_ref());
                 (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel)
             })
             .collect();
@@ -799,8 +785,7 @@ impl AppState {
         out
     }
 
-    // A checkpoint may have a graph alias and a Direct batch alias. Only
-    // advertise host-side controls when the selected worker returns rows.
+    // Only advertise host-side controls when the selected worker returns rows.
     pub(super) fn host_readout(&self, idx: usize) -> bool {
         let m = &self.models[idx];
         if m.is_embedding {
@@ -812,36 +797,19 @@ impl AppState {
         crate::engine::has_logprob_readout(m.spec.family, m.card_lanes())
     }
 
-    pub(super) fn is_direct(&self, idx: usize) -> bool {
-        self.comparison.as_ref().is_some_and(|owner| owner.direct_alias(&self.models[idx].id))
-    }
-
-    /// Whether the engine of model `idx` can run one request without its drafter
-    /// (`gaudium_method: "0"`).
-    pub(super) fn spec_off_ok(&self, idx: usize) -> bool {
-        let m = &self.models[idx];
-        crate::engine::spec_off_per_request(m.spec.family, m.card_lanes(), self.is_direct(idx))
-    }
-
-    /// The tokens a request of model `idx` bans for the model: its suppressed ones, where a
-    /// Direct engine does not mask them on the card. The graph engines do not suppress tokens.
+    /// The tokens a request of model `idx` bans for the model: its suppressed ones, where its
+    /// engine does not mask them on the card.
     pub(super) fn host_bans(&self, idx: usize) -> &[u32] {
         let m = &self.models[idx];
-        if self.is_direct(idx) && !crate::engine::direct_masks_suppressed(m.spec.family) {
-            &m.suppressed
-        } else {
-            &[]
-        }
+        if crate::engine::direct_masks_suppressed(m.spec.family) { &[] } else { &m.suppressed }
     }
 
     pub(super) fn offers_ghosts(&self, idx: usize) -> bool {
         self.cfg.ghost_drafts
-            && self.is_direct(idx)
-            && self.run_facts(idx).drafter.is_some()
-            && self
-                .comparison
-                .as_ref()
-                .is_some_and(|c| c.preview_worker(&self.models[idx].id))
+            // (the mock engine without a route shows what it is given)
+            && self.comparison.as_ref().is_none_or(|c| {
+                c.preview_worker(&self.models[idx].id) && self.run_facts(idx).drafter.is_some()
+            })
     }
 
     pub(super) fn props_json(&self, idx: usize, include_router: bool) -> String {
@@ -964,7 +932,6 @@ impl AppState {
             self.insight_off(idx).as_deref(),
             &self.models[idx].id,
             self.models[idx].spec.family,
-            self.is_direct(idx),
         ));
         out.push_str(&crate::engine::option_support::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
@@ -1001,7 +968,7 @@ impl AppState {
                         _ => None,
                     }
                 };
-                let snapshots = (self.is_direct(idx) && self.models[idx].spec.family == ModelFamily::NemoChonk)
+                let snapshots = (self.models[idx].spec.family == ModelFamily::NemoChonk)
                     .then(|| c.snapshot_stats());
                 readout::cache_ram_json(&c.stats(), facts.as_ref(), snapshots)
             }

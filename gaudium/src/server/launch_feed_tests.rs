@@ -518,17 +518,15 @@ fn a_stream_is_told_that_its_prompt_is_read_in_every_mode() {
 /// they became, if the request asks. The reply is the same, and nobody else's stream says anything.
 #[test]
 fn a_lane_s_stream_shows_the_drafts_of_its_steps_when_it_asks() {
-    let served = |direct: bool, extra: &str| {
+    let served = |offered: bool, extra: &str| {
         let mut h = step_harness(ModelFamily::Gemma4, Mode::LanesBatched, 4);
         let state = Arc::get_mut(&mut h.state).unwrap();
         let id = state.models[0].id.clone();
-        state.cfg.ghost_drafts = true;
+        state.cfg.ghost_drafts = offered;
         state.cfg.per_model = vec![(id.clone(), ModelRunOptions { draft_model: Some("test-dflash2".into()), ..Default::default() })];
-        if direct {
-            let route = direct::Route::Gemma4 { h6: "unused".into(), profile: None, bytes: 1, beside: None };
-            state.comparison = Some(direct::Comparison::Aliases([(id, route)].into()));
-        }
-        assert_eq!(state.offers_ghosts(0), direct);
+        let route = direct::Route::Gemma4 { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+        state.comparison = Some(direct::Comparison::Aliases([(id, route)].into()));
+        assert_eq!(state.offers_ghosts(0), offered);
         h.script(REPLY);
         h.script(REPLY);
         let (status, body) = h.post("/v1/chat/completions", &CHAT.replacen('{', &format!("{{{extra}"), 1));
@@ -568,8 +566,8 @@ fn a_lane_s_stream_shows_the_drafts_of_its_steps_when_it_asks() {
     }
     assert!(open.is_none() && steps > 3 && kept >= 3 * (steps - 1), "{steps} steps, {kept} kept: {shown}");
     // a request that cannot have them is told so
-    for (direct, extra) in [(false, asks.to_string()), (true, format!(r#"{asks}"n":2,"temperature":0.7,"#))] {
-        let body = served(direct, &extra);
+    for (offered, extra) in [(false, asks.to_string()), (true, format!(r#"{asks}"n":2,"temperature":0.7,"#))] {
+        let body = served(offered, &extra);
         assert!(body.contains("gaudium_ghost (not applied") && !body.contains(r#""gaudium_ghost":"#), "{body}");
     }
 }

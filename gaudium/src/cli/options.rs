@@ -791,9 +791,8 @@ pub(super) fn check_direct_options(
     diagnostic: Option<&str>,
     sample_check: bool,
 ) -> Result<(), String> {
-    let direct = flags.contains(&"--q4-direct");
-    let fusion = direct && flags.contains(&"--dfusion-file");
-    let verify = direct && (fusion || flags.contains(&"--spec"));
+    let fusion = flags.contains(&"--dfusion-file");
+    let verify = fusion || flags.contains(&"--spec");
     if verify {
         if !fusion && !flags.contains(&"--draft-model") {
             return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
@@ -813,7 +812,7 @@ pub(super) fn check_direct_options(
     if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
     }
-    let blocks = direct && diagnostic.is_none();
+    let blocks = diagnostic.is_none();
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
     if resume && (save || flags.contains(&"--q4-save-readout")) {
@@ -828,18 +827,15 @@ pub(super) fn check_direct_options(
             "--dfusion-file" if fusion => {}
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}
-            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
+            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" => {}
             "--fp8-act" | "--fp8-cache" if blocks => {}
-            "--kv-cache" if direct => {}
+            "--kv-cache" | "--seed" | "--ple-tier" => {}
             // A repeat replays the first prompt and sampler. The separate
             // capture, forced-token and verification paths have their own state.
             "--repeat" if blocks && !verify && !sample_check
                 && !flags.contains(&"--force-tokens-file") && !flags.contains(&"--score-rows") => {}
-            "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
-            "--seed" if direct || save || resume => {}
-            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume) && !save => {}
-            "--cache-dir" | "--no-cache" if (save || resume) && !direct => {}
-            "--ple-tier" if direct || save || resume => {}
+            "--prefix-cache" if !save && !resume && !flags.contains(&"--q4-save-readout") => {}
+            "--top-p" | "--top-k" | "--min-p" | "--sampling" if !save => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
             | "--generate"
@@ -874,13 +870,12 @@ pub(super) fn check_direct_options(
     }
     if !temperature.is_finite()
         || temperature < 0.0
-        || (!direct && !resume && temperature != 0.0)
         || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
             || (blocks && fp8))
         || (ctx != KV_CHUNK && !(blocks && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 Direct requires BF16 (or converted FP8 without a diagnostic option), a context that is a multiple of 4096 up to 1048576 (4096 for a Wave comparison), a finite nonnegative temperature and greedy saves".into(),
+            "Qwen4 Direct requires BF16 (or converted FP8 without a diagnostic option), a context that is a multiple of 4096 up to 1048576, a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())

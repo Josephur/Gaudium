@@ -1711,7 +1711,7 @@ pub(super) fn run_generate_with(
     let mut dfusion = None;
     let engine = match load(&direct_load, &cfg, &mut |cfg| {
         dfusion = df_options.take().map(|opts| {
-            gaudium::dfusion::Runtime::open(opts, cfg, true, tok.clone())
+            gaudium::dfusion::Runtime::open(opts, cfg, tok.clone())
         }).transpose()?;
         // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
         gaudium::signals::install();

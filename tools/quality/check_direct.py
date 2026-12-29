@@ -14,7 +14,6 @@ HOST = re.compile(r"\[gaudium\] sample-check: (\d+) rows sampled again on the ho
 SAVED = re.compile(r"\[gaudium\] saved private prefill for (\d+) tokens \((\d+) state bytes\)")
 RESTORED = re.compile(r"\[gaudium\] restored (\d+) prompt tokens from (\d+) private state bytes")
 PREFILL = re.compile(r"^\[gaudium\] qwen4 prefill sha256: ([a-f0-9]{64})$", re.M)
-STEPS = re.compile(r"^\[gaudium\] qwen4 step prefill: (\d+) prompt rows, (\d+) K=0 launches$", re.M)
 REQUEST = re.compile(r"^\[gaudium\] request \d+: prompt_tokens=(\d+) sampling: (.+)$", re.M)
 
 
@@ -71,24 +70,6 @@ def check_transfer(wave, direct, n):
         compare_states(wave, direct, n)
 
 
-def check_fresh(wave, direct, n):
-    """Both backends ran their own prefill. No archived state entered either launch."""
-    prompts = sequences(wave, n, PROMPT)
-    require(prompts == sequences(direct, n, PROMPT), "different prompt IDs")
-    lengths = [str(len(ids)) for ids in prompts]
-    require(STEPS.findall(wave) == [(k, k) for k in lengths] and not STEPS.search(direct),
-            "expected Wave to execute one K=0 launch per prompt row")
-    saved = SAVED.findall(wave)
-    require(saved == SAVED.findall(direct) and [k for k, _ in saved] == lengths
-            and all(int(size) > 0 for _, size in saved), "missing or different prefill captures")
-    for log in (wave, direct):
-        require(not RESTORED.search(log), "expected independent prompt processing")
-        require(REQUEST.findall(log) == [(k, "greedy") for k in lengths],
-                "expected one greedy request per prompt")
-    compare_states(wave, direct, n)
-    return sum(int(size) for _, size in saved)
-
-
 def compare_completion(reference, direct, left, right, rows):
     """The reference forces the prompt suffix through decode before the same completion."""
     first, = sequences(reference, 1, PROMPT)
@@ -111,21 +92,21 @@ def compare_completion(reference, direct, left, right, rows):
     return f"{rows} full BF16 completion rows match after independent single-row prefill"
 
 
-def compare(reference, direct, *, prompts=None, rows=None, completion_rows=None, fresh=None):
+def compare(reference, direct, *, prompts=None, rows=None, completion_rows=None):
     """The caller must also check both process exit codes, including teardown."""
-    modes = (prompts, rows, completion_rows, fresh)
+    modes = (prompts, rows, completion_rows)
     require(sum(x is not None for x in modes) == 1, "choose one comparison")
-    n = fresh if fresh is not None else (1 if prompts is None else prompts)
+    n = 1 if prompts is None else prompts
     require(n > 0, "expected a positive prompt count")
     require("no libSynapse.so" in direct and "no libSynapse.so" not in reference,
             "expected a Synapse reference followed by a Direct-SCAL run")
     left, right = sequences(reference, n), sequences(direct, n)
-    for log, outputs, mandatory in ((reference, left, fresh is not None), (direct, right, prompts is None)):
+    for log, outputs, mandatory in ((reference, left, False), (direct, right, prompts is None)):
         checked = HOST.findall(log)
         if checked or mandatory:
             require(checked == [(str(len(ids)), "0") for ids in outputs],
                     "missing argmax checks or host/device mismatches")
-    if prompts is None and fresh is None:
+    if prompts is None:
         require(all(not SAVED.search(log) and not RESTORED.search(log) for log in (reference, direct)),
                 "expected independent prompts")
     if completion_rows is not None:
@@ -138,10 +119,6 @@ def compare(reference, direct, *, prompts=None, rows=None, completion_rows=None,
         require(all(not pattern.search(log) for pattern in (FORCED_RE, NLL_RE, FORK, ROW)
                     for log in (reference, direct)),
                 "teacher forcing cannot validate free generation")
-        if fresh is not None:
-            size = check_fresh(reference, direct, n)
-            return (f"{n} independent prompts, {size} state bytes and "
-                    f"{sum(map(len, left))} greedy tokens match")
         check_transfer(reference, direct, n)
         return f"{n} prompts and {sum(map(len, left))} greedy tokens match after prefill transfer"
 
@@ -165,7 +142,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", type=int, help="expected count of saved and restored greedy prompts")
-    mode.add_argument("--fresh", type=int, help="independent greedy captures with Wave step prefill")
     mode.add_argument("--rows", type=int, help="expected forced positions, one prompt")
     mode.add_argument("--completion-rows", type=int,
                       help="forced completion length after independent one-row prompt processing")
@@ -174,7 +150,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         print(compare(args.reference.read_text(errors="replace"), args.direct.read_text(errors="replace"),
-                      prompts=args.prompts, rows=args.rows, completion_rows=args.completion_rows,
-                      fresh=args.fresh))
+                      prompts=args.prompts, rows=args.rows, completion_rows=args.completion_rows))
     except (OSError, ValueError) as problem:
         parser.exit(1, f"comparison failed: {problem}\n")

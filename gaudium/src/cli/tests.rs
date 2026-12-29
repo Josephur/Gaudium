@@ -362,7 +362,7 @@ fn q4_direct_requires_the_qualified_text_path() {
     use WeightPrecision::{Bf16, Fp8};
     let check = |flags: &[&str], temperature, precision, ctx| {
         let diagnostic = flags.iter().copied().find(|name| {
-            flags.contains(&"--q4-direct") && matches!(*name,
+            matches!(*name,
                 "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
                 | "--q4-save-readout" | "--profile-steps")
         });
@@ -384,14 +384,12 @@ fn q4_direct_requires_the_qualified_text_path() {
     for flag in [
         "--build-cache",
         "--spec",
-        "--image",
+        "--cache-dir",
         "--kv-dtype",
         "--draft-k",
     ] {
         assert!(check(&[flag], 0., Bf16, 4096).is_err());
     }
-    assert!(check(&[], 0.5, Bf16, 4096).is_err());
-    assert!(check(&[], 0., Fp8, 4096).is_err());
     let save = "--q4-save-prefill";
     let resume = "--q4-resume-prefill";
     let direct = "--q4-direct";
@@ -467,33 +465,23 @@ fn q4_direct_requires_the_qualified_text_path() {
     }
     assert!(check(&[direct], f32::NAN, Bf16, 4096).is_err());
     assert!(check(&[direct], -0.2, Bf16, 4096).is_err());
-    assert!(check(
-        &[save, "--ple-tier", "--cache-dir"],
-        0.,
-        Bf16,
-        4096
-    )
-    .is_ok());
+    assert!(check(&[save, "--ple-tier"], 0., Bf16, 4096).is_ok());
     assert!(check(&[direct, resume], 0., Bf16, 4096).is_ok());
-    assert!(check(&[resume, "--prompt", "--cache-dir"], 0., Bf16, 4096).is_ok());
+    assert!(check(&[resume, "--prompt"], 0., Bf16, 4096).is_ok());
     assert!(check(&[resume, "--seed", "--sampling"], 0.65, Bf16, 4096).is_ok());
     assert!(check(&[resume, "--seed"], 0., Fp8, 4096).is_err());
     assert!(check(&[resume], 0., Bf16, 8192).is_err());
     assert!(check(&[direct, resume, "--q4-save-readout"], 0., Bf16, 4096).is_err());
     for selector in ["--q4-direct-g2r1", "--q4-direct-plan", "--q4-direct-nic"] {
         assert!(check(&[direct, selector], 0., Bf16, 4096).is_ok());
-        assert!(check(&[selector], 0., Bf16, 4096).is_err());
-        assert!(check(&[save, selector], 0., Bf16, 4096).is_err());
     }
     for incompatible in [
         [save, resume],
         [resume, "--spec"],
-        [resume, "--q4-direct-nic"],
         [save, "--spec"],
     ] {
         assert!(check(&incompatible, 0., Bf16, 4096).is_err());
     }
-    assert!(check(&[], 0., Bf16, 8192).is_err());
 }
 
 #[test]
