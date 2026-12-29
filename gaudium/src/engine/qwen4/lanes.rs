@@ -680,14 +680,13 @@ impl Q4LanePlan {
 
         let t0 = Instant::now();
         let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i], elf_hashes) };
-        let mut cached = crate::synapse::graph::load_cached_parallel_held(
+        let mut cached = crate::synapse::graph::load_cached_parallel(
             keys.len(),
             crate::synapse::graph::recipe_load_threads(),
             api,
             eff_cache,
             driver_version,
             describe,
-            |i| resident_keys.contains(&keys[i]),
         );
         let (mut hits, mut built, mut max_ws) = (0u64, 0u64, 0u64);
         let mut eager = Vec::with_capacity(resident_keys.len());
@@ -714,9 +713,6 @@ impl Q4LanePlan {
                     }
                     let backed = eff_cache.is_enabled()
                         && eff_cache.contains_verified(&r.name, &r.fingerprint);
-                    if backed && should_keep_recipe_resident(backed, in_resident) {
-                        eff_cache.mark_in_use(&r.name, &r.fingerprint);
-                    }
                     (r, backed)
                 }
                 _ => continue,
