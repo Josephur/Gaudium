@@ -35,8 +35,8 @@ impl Config {
         };
         Some(crate::engine::shared::spec::SpecInfo {
             method,
-            draft_k: self.pinned.map_or_else(|| vec![7, 3, 1], |k| vec![k as u64]),
-            samples: true, tree: None,
+            draft_k: self.pinned.map_or_else(|| crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS.to_vec(), |k| vec![k as u64]),
+            samples: crate::engine::qwen4::DIRECT_DRAFTING.samples, tree: None,
             drafter_matrix: self.root().map(|_| crate::graph::DataType::Bf16),
         })
     }

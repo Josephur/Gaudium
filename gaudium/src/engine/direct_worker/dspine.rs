@@ -284,7 +284,7 @@ impl Client {
                 Source::Block { method, .. } => method,
             },
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
             tree: None,
             drafter_matrix: match self.source {
                 Source::Seed => None,

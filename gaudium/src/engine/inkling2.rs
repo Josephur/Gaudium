@@ -101,6 +101,17 @@ mod lanes;
 // The step taps of the NIC-core features and the capture (`engine/insight/`).
 #[path = "inkling2_insight.rs"]
 mod insight_rt;
+/// Default MTP draft widths announced by Direct Inkling 2 loads (widest first).
+pub(crate) const DIRECT_MTP_WIDTHS: [u64; 3] = [7, 3, 1];
+
+/// Family-owned Direct drafting facts shared between loaded workers and pre-load server planning.
+pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
+    crate::engine::shared::spec::DirectDrafting {
+        samples: true,
+        multi_lane_width: None,
+        fixed_widths: &[("mtp", &DIRECT_MTP_WIDTHS)],
+    };
+
 // The Direct-SCAL engine: the same model description lowered to SCAL programs (#425).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;

@@ -1259,6 +1259,182 @@ pub(super) mod cases {
         }
     }
 
+    /// Planned drafting labels for an unloaded Direct model must match the labels announced by
+    /// its loaded engine for every Direct family, on one lane and on two (#1047).
+    #[test]
+    fn planned_direct_drafting_labels_match_loaded_engine_for_every_family_one_and_two_lanes() {
+        use crate::engine::direct_target::{DirectTarget, FAMILIES};
+        use crate::engine::gemma4::spec::ASSISTANT_ALONE;
+        use crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH;
+        use crate::engine::shared::spec::SpecInfo;
+        use crate::model_spec::ModelFamily as F;
+
+        // `DFlash2Cfg::names_itself` inspects `config.json` to distinguish a Qwen3 Direct
+        // DFlash2 drafter from DSpine.
+        let dflash_dir = std::env::temp_dir().join(format!(
+            "gaudium-1047-dflash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+        std::fs::write(
+            dflash_dir.join("config.json"),
+            r#"{"dflash_config":{"conv_group_size":4}}"#,
+        )
+        .unwrap();
+
+        // Every Direct family (all 9 text ModelFamily variants across all 6 DirectTarget owners),
+        // with the drafter configuration and the exact SpecInfo each family's loaded worker
+        // announces on 1 lane and on 2 lanes.
+        struct Case {
+            family: F,
+            draft_model: Option<PathBuf>,
+            own_mtp: bool,
+            loaded_1: (&'static str, Vec<u64>, bool),
+            loaded_2: (&'static str, Vec<u64>, bool),
+        }
+        let cases = [
+            Case {
+                family: F::Qwen3,
+                draft_model: Some(PathBuf::from("test-dspine")),
+                own_mtp: false,
+                loaded_1: ("dspine", vec![15, 7], true),
+                loaded_2: ("dspine", vec![7], true),
+            },
+            Case {
+                family: F::Qwen3Moe,
+                draft_model: Some(PathBuf::from("test-dspine")),
+                own_mtp: false,
+                loaded_1: ("dspine", vec![15, 7], true),
+                loaded_2: ("dspine", vec![7], true),
+            },
+            Case {
+                family: F::Qwen35Dense,
+                draft_model: Some(PathBuf::from("test-dspine")),
+                own_mtp: false,
+                loaded_1: ("dspine", vec![15, 7], true),
+                loaded_2: ("dspine", vec![7], true),
+            },
+            Case {
+                family: F::Qwen35Moe,
+                draft_model: Some(dflash_dir.clone()),
+                own_mtp: false,
+                loaded_1: ("dflash2", vec![7], true),
+                loaded_2: ("dflash2", vec![7], true),
+            },
+            Case {
+                family: F::Qwen4Moe,
+                draft_model: Some(PathBuf::from("test-dflash2")),
+                own_mtp: false,
+                loaded_1: ("dflash2", vec![7, 3, 1], true),
+                loaded_2: ("dflash2", vec![1, 3, 7], true),
+            },
+            Case {
+                family: F::MuseGlimmer,
+                draft_model: Some(PathBuf::from("test-dflash2")),
+                own_mtp: false,
+                loaded_1: ("dflash2", vec![15], true),
+                loaded_2: ("dflash2", vec![15], true),
+            },
+            Case {
+                family: F::Gemma4,
+                draft_model: Some(PathBuf::from("test-assistant")),
+                own_mtp: false,
+                loaded_1: ("mtp", ASSISTANT_ALONE.to_vec(), true),
+                loaded_2: ("mtp", vec![4], true),
+            },
+            Case {
+                family: F::Inkling2,
+                draft_model: None,
+                own_mtp: true,
+                loaded_1: ("mtp", vec![7, 3, 1], true),
+                loaded_2: ("mtp", vec![7, 3, 1], true),
+            },
+            Case {
+                family: F::NemoChonk,
+                draft_model: None,
+                own_mtp: true,
+                loaded_1: ("mtp", vec![DEFAULT_MTP_DEPTH as u64], true),
+                loaded_2: ("mtp", vec![DEFAULT_MTP_DEPTH as u64], true),
+            },
+        ];
+
+        // Cover every DirectTarget owner so a new Direct family cannot skip this check.
+        for target in FAMILIES {
+            assert!(
+                cases.iter().any(|c| DirectTarget::for_model(c.family).unwrap().family == target.family),
+                "missing Direct family owner {:?}",
+                target.family
+            );
+        }
+
+        for case in &cases {
+            let owner = DirectTarget::for_model(case.family).unwrap().family;
+            for (lanes, (method, draft_k, samples)) in [(1usize, &case.loaded_1), (2usize, &case.loaded_2)] {
+                let mut h = harness();
+                let state = Arc::get_mut(&mut h.state).unwrap();
+                state.models[0].spec.family = case.family;
+                state.models[0].lanes = lanes;
+                let id = state.models[0].id.clone();
+                state.cfg.per_model = vec![(
+                    id.clone(),
+                    ModelRunOptions {
+                        direct_family: Some(owner),
+                        parallel: Some(lanes as u64),
+                        draft_model: case.draft_model.clone(),
+                        own_mtp: case.own_mtp,
+                        ..Default::default()
+                    },
+                )];
+                let worker = direct::Route::Glimmer {
+                    h6: "unused".into(),
+                    profile: None,
+                    bytes: 1,
+                    beside: None,
+                };
+                state.comparison = Some(direct::Comparison::Aliases([(id, worker)].into()));
+
+                let planned = state.run_facts(0);
+                assert!(!planned.from_engine, "{:?} lanes={lanes}", case.family);
+                let planned_set = readout::method_set(planned.drafter.as_ref());
+
+                let loaded_info = SpecInfo {
+                    method,
+                    draft_k: draft_k.clone(),
+                    samples: *samples,
+                    tree: None,
+                    drafter_matrix: None,
+                };
+                let loaded_drafter = DrafterFacts::from_engine(&loaded_info, None);
+                let loaded_set = readout::method_set(Some(&loaded_drafter));
+
+                assert_eq!(
+                    planned_set, loaded_set,
+                    "unloaded Direct {:?} ({lanes} lane(s)) planned != loaded",
+                    case.family
+                );
+
+                let entry = json::parse_json(&state.model_entry_json(0)).unwrap();
+                assert_eq!(
+                    s(&entry, &["meta", "greedy"]),
+                    loaded_set.0,
+                    "{:?} lanes={lanes} /v1/models greedy",
+                    case.family
+                );
+                assert_eq!(
+                    s(&entry, &["meta", "sampled"]),
+                    loaded_set.1,
+                    "{:?} lanes={lanes} /v1/models sampled",
+                    case.family
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dflash_dir);
+    }
+
     // ---------------------------------------------------------------------------------------------
     // The Responses API (`responses.rs`)
     // ---------------------------------------------------------------------------------------------

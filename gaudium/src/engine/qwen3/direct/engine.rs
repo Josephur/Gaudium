@@ -317,7 +317,7 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
         _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
     };
     // (several lanes verify the drafts of all in one step of one width)
-    let of_block = if cfg.lanes > 1 { &[7] } else { of_block };
+    let of_block = if cfg.lanes > 1 { &[crate::engine::qwen3::DIRECT_LANE_WIDTH] } else { of_block };
     let mut widths = setup.draft_k.clone();
     if widths.is_empty() {
         widths = of_block.to_vec()
@@ -799,7 +799,7 @@ pub(super) fn drafting(cfg: &EngineConfig) -> Reply<Option<SpecInfo>> {
     Ok(source.drafter().map(|d| SpecInfo {
         method: d.method(),
         draft_k,
-        samples: true,
+        samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
         tree: None,
         drafter_matrix: Some(if d.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
     }))
@@ -1280,7 +1280,7 @@ impl GenEngine for Engine {
         (!self.widths.is_empty()).then(|| SpecInfo {
             method: self.proposed.0,
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
             tree: None,
             drafter_matrix: self.proposed.1,
         })

@@ -11,27 +11,66 @@ pub struct DirectTarget {
     pub engine: DirectEngine,
     pub flag: &'static str,
     pub alias: &'static str,
+    /// Family-owned drafting facts shared by loaded workers and pre-load server planning.
+    pub drafting: super::shared::spec::DirectDrafting,
 }
 
 macro_rules! target {
-    ($family:ident, $engine:ident, $flag:literal, $alias:literal) => {
+    ($family:ident, $engine:ident, $flag:literal, $alias:literal, $drafting:expr) => {
         DirectTarget {
             family: ModelFamily::$family,
             engine: DirectEngine::$engine,
             flag: $flag,
             alias: $alias,
+            drafting: $drafting,
         }
     };
 }
 
 /// Order of the server's per-family deployment and owner arrays.
 pub const FAMILIES: [DirectTarget; 6] = [
-    target!(Qwen35Dense, Qwen3, "--q3-direct", "--q3-direct-model"),
-    target!(Qwen4Moe, Qwen4, "--q4-direct", "--q4-direct-model"),
-    target!(MuseGlimmer, MuseGlimmer, "--mg-direct", "--mg-direct-model"),
-    target!(Gemma4, Gemma4, "--g4-direct", "--g4-direct-model"),
-    target!(Inkling2, Inkling2, "--ik2-direct", "--ik2-direct-model"),
-    target!(NemoChonk, NemoChonk, "--nemochonk-direct", "--nemochonk-direct-model"),
+    target!(
+        Qwen35Dense,
+        Qwen3,
+        "--q3-direct",
+        "--q3-direct-model",
+        super::qwen3::DIRECT_DRAFTING
+    ),
+    target!(
+        Qwen4Moe,
+        Qwen4,
+        "--q4-direct",
+        "--q4-direct-model",
+        super::qwen4::DIRECT_DRAFTING
+    ),
+    target!(
+        MuseGlimmer,
+        MuseGlimmer,
+        "--mg-direct",
+        "--mg-direct-model",
+        super::muse_glimmer::DIRECT_DRAFTING
+    ),
+    target!(
+        Gemma4,
+        Gemma4,
+        "--g4-direct",
+        "--g4-direct-model",
+        super::gemma4::spec::DIRECT_DRAFTING
+    ),
+    target!(
+        Inkling2,
+        Inkling2,
+        "--ik2-direct",
+        "--ik2-direct-model",
+        super::inkling2::DIRECT_DRAFTING
+    ),
+    target!(
+        NemoChonk,
+        NemoChonk,
+        "--nemochonk-direct",
+        "--nemochonk-direct-model",
+        super::nemochonk::runtime::drafter::DIRECT_DRAFTING
+    ),
 ];
 
 impl DirectTarget {
@@ -83,6 +122,17 @@ impl DirectTarget {
             (_, _, true) => Err("--g4-direct-check requires Gemma 4 generation".into()),
             _ => Err("Direct embeddings require a Qwen3 embedding checkpoint".into()),
         }
+    }
+
+    /// Resolves planned draft widths and sampling support for an unloaded Direct model of
+    /// `family` and `lanes` lanes from the family's own drafting description.
+    pub fn planned_drafting(
+        family: ModelFamily,
+        kind: &str,
+        lanes: usize,
+        ks: &mut Vec<u64>,
+    ) -> bool {
+        Self::for_model(family).is_ok_and(|target| target.drafting.apply(kind, lanes, ks))
     }
 }
 

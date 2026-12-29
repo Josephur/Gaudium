@@ -9,7 +9,7 @@ mod aliases;
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
 pub(super) use aliases::{
-    admit, family_of, install_selection, lanes_widths, load_as_run, plan, run_managed_server, scales_to_come,
+    admit, family_of, install_selection, load_as_run, plan, run_managed_server, scales_to_come,
     scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
 };
 #[cfg(test)]

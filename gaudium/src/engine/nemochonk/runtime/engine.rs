@@ -970,7 +970,7 @@ impl NemoChonkEngine {
         let spec_info = (k > 0).then(|| SpecInfo {
             method,
             draft_k: vec![k as u64],
-            samples: true,
+            samples: super::drafter::DIRECT_DRAFTING.samples,
             tree: None,
             drafter_matrix: None,
         });
