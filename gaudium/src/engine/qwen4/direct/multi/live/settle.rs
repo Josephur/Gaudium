@@ -76,15 +76,11 @@ impl Settle {
     pub(super) fn drop_width(s: &mut Session<'_, '_>, t: u64) -> Result<()> {
         use crate::engine::direct_prefix::release;
         let Some(all) = &mut s.settle else { return Ok(()) };
-        for (_, programs) in all.rows.extract_if(.., |r| r.0 as u64 == t).collect::<Vec<_>>() {
-            release(s.s, programs)?;
-        }
+        let mut gone: Vec<_> = all.rows.extract_if(.., |r| r.0 as u64 == t).flat_map(|(_, programs)| programs).collect();
         if all.rows.is_empty() {
-            if let Some(all) = s.settle.take() {
-                release(s.s, all.whole)?;
-            }
+            gone.extend(s.settle.take().into_iter().flat_map(|all| all.whole));
         }
-        Ok(())
+        release(s.s, gone)
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {

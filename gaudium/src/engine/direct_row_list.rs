@@ -115,10 +115,7 @@ pub(crate) fn prepared(session: &mut DagSession, table: &TableKernels<'_>, score
         let launch = table.launch(b, 0, &[(rows, &own), (lists, &out)], &words, steps(count))?;
         Ok(vec![Node { op: Operation::Tpc(launch), after: vec![] }])
     })?;
-    if let Err(e) = session.verify_program(&program) {
-        return Err(preparation_failed(e, session.release(program)));
-    }
-    Ok(program)
+    direct_prefix::verified(session, program)
 }
 
 /// A program that lists the rows of one buffer, and where in `hbm` it leaves the lists.
