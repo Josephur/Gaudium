@@ -63,8 +63,8 @@ What remains is listed at the end.
 
 ## Load-time measurements
 
-These were taken on the graph engine that Direct has replaced. One Gaudi 2, Gemma 4 12B IT, 48 layers, BF16 decoder, tied head and KV, 8,192
-context, one lane, greedy, thinking off, no drafter (one token per step).
+These were taken on the graph engine that Direct has replaced. One Gaudi 2, Gemma 4
+12B IT, 48 layers, BF16 decoder, tied head and KV, 8,192 context, one lane, greedy, thinking off, no drafter (one token per step).
 After warm-up, three local HTTP requests each asked for the first thirty elements
 of the periodic table, with 29 input and 128 output tokens. The patch combined all
 six edits across query weights, a head norm, an MLP output, a layer scalar and
@@ -422,13 +422,12 @@ an array of frames, one for the prompt boundary and one per decode step whose re
 | `prompt` | `true` on the prompt boundary's frame only: one row, the prompt's last token, of which the trigger layer's cell is the reading (the other layers' cells are 0). Its `armed` is the rule's verdict and its `applied` the dose the reply begins with. It names no reply token (`from` is 0) |
 | `reading` | on the prompt boundary's frame, when the verdict came from one of the patch's prompt readings: `i`, its place in `/props`' `prompt`, and `x`, what it read, to be held against that entry's threshold and means. The frame's row is then that reading's token, and its `dot` still the trigger layer's reading of it |
 
-The reply's token texts come in `gaudium_insight.tokens` as for the mind reader. With steering off the frames
-still come (mode `off`, dose 0): the readings are the baseline.
+The reply's token texts come in `gaudium_insight.tokens` as for the mind reader.
 
-**Not sent yet.** No engine makes these frames now (#1066 for the prompt boundary's, #1109 for those of the reply
-tokens); the projection itself runs. When a request asks for `"gaudium_insight": true` on a load without other
-readouts (`--context-radar`, `--mind-reader`, or `--observatory`), the stream sends `"unavailable"` with the
-reason; when any of those are active, the stream carries their readings and no steering records.
+In mode `auto` the prompt boundary's frame comes from the host's verdict and needs no NIC core. The frames of the
+reply tokens are not sent yet (#1109). A request with `"gaudium_insight": true` that takes no verdict (mode
+`manual` or `off`) gets `"unavailable"` with the reason on a load without other readouts; with `--context-radar`,
+`--mind-reader` or `--observatory` the stream carries their readings beside any prompt frame.
 
 `--generate` prints a summary per request (the prompt's reading and the dose the reply begins with, then the
 reply's readings), and with `GAUDIUM_RADAR_DUMP=1` one `STEER-ROW` line per token.
@@ -909,7 +908,7 @@ refusal and judge rates, which still count every reply that has text.
 
 ## What remains
 
-1. The readings on a reply's stream (#1066, #1109).
+1. The readings of the reply tokens on the stream (#1109).
 2. Applying the projection on Qwen 3 MoE and NemoChonk (`steer::apply_status_for`).
 3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.

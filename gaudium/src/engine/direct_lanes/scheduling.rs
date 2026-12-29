@@ -12,7 +12,7 @@ pub(super) struct LaneCard<'a, E> {
     /// The requests that end because their lane cannot serve them.
     pub(super) refused: &'a mut Vec<(usize, String)>,
     /// `Mode::Auto` prompt-boundary verdicts resolved during prefill tiles in this step.
-    pub(super) verdicts: &'a mut Vec<(usize, bool)>,
+    pub(super) verdicts: &'a mut Vec<(usize, crate::engine::direct_steer::AutoVerdict)>,
     /// Deferred Case-B `reuse.end` row counts per lane (0 = none).
     pub(super) deferred_end: &'a mut [usize],
     /// The error that ended the last tile: the driver passes only its text on ([`kind_of`]).
@@ -179,26 +179,29 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
         }
         if let Some(vrow) = self.engine.auto_probe_row(lane) {
             if base <= vrow && vrow < pre.done {
-                let armed = self
+                if let Some(verdict) = self
                     .engine
                     .resolve_auto_verdict(lane, Some((base, pre.done)))
-                    .map_err(|e| self.told(format_args!("lane {lane} auto steering verdict"), e))?;
-                self.verdicts.push((lane, armed));
-                if armed {
-                    // Armed: drop the unsteered probe, notify radar/mind-reader/observatory so
-                    // they discard unsteered probe rows, and restart this lane from row 0 at the
-                    // armed dose + fixed_dose_mark (sibling lanes decode uninterrupted).
-                    self.engine.prompt_dropped(lane);
-                    if let Some(r) = self.reuse.as_mut() {
-                        r.forget(lane);
+                    .map_err(|e| self.told(format_args!("lane {lane} auto steering verdict"), e))?
+                {
+                    let restart = verdict.armed && verdict.dose != 0.0;
+                    self.verdicts.push((lane, verdict));
+                    if restart {
+                        // Armed: drop the unsteered probe, notify radar/mind-reader/observatory so
+                        // they discard unsteered probe rows, and restart this lane from row 0 at the
+                        // armed dose + fixed_dose_mark (sibling lanes decode uninterrupted).
+                        self.engine.prompt_dropped(lane);
+                        if let Some(r) = self.reuse.as_mut() {
+                            r.forget(lane);
+                        }
+                        self.engine.tell(LaneEvent::Ends { lane });
+                        self.engine.tell(LaneEvent::Lost { lane });
+                        pre.begun = false;
+                        pre.done = 0;
+                        pre.expected = 0;
+                        pre.lane.reused = [0, 0];
+                        return Ok(Slice::More);
                     }
-                    self.engine.tell(LaneEvent::Ends { lane });
-                    self.engine.tell(LaneEvent::Lost { lane });
-                    pre.begun = false;
-                    pre.done = 0;
-                    pre.expected = 0;
-                    pre.lane.reused = [0, 0];
-                    return Ok(Slice::More);
                 }
             }
         }
@@ -299,7 +302,7 @@ pub(in crate::engine) struct LaneLoop {
     /// last step.
     pub(super) doubt: bool,
     /// `Mode::Auto` prompt-boundary verdicts accumulated across settles/steps until returned.
-    pub(super) verdicts: Vec<(usize, bool)>,
+    pub(super) verdicts: Vec<(usize, crate::engine::direct_steer::AutoVerdict)>,
     pub(super) eos_ids: Vec<u32>,
     /// Batched steps run and prompt tiles read.
     pub(in crate::engine) steps: u64,
@@ -712,10 +715,16 @@ impl LaneLoop {
         for i in 0..b {
             if let Some(st) = &self.slots[i] {
                 if engine.auto_probe_row(i) == Some(st.pos) {
-                    let armed = engine.resolve_auto_verdict(i, None)?;
-                    self.verdicts.push((i, armed));
+                    let restart = match engine.resolve_auto_verdict(i, None)? {
+                        Some(verdict) => {
+                            let restart = verdict.armed && verdict.dose != 0.0;
+                            self.verdicts.push((i, verdict));
+                            restart
+                        }
+                        None => false,
+                    };
                     let deferred = self.tiles.as_mut().map_or(0, |t| std::mem::take(&mut t.deferred_end[i]));
-                    if armed {
+                    if restart {
                         restart_lanes.push(i);
                         picks.drop_lane(i);
                     } else if let Some(r) = self.tiles.as_mut().and_then(|t| t.reuse.as_mut()) {

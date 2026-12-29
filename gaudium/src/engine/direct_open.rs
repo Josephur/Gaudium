@@ -792,7 +792,7 @@ impl DirectPlan {
             // Minutes of card time follow; re-check owner admission before calibration starts.
             self.admit()?;
             self.check_room_to_measure()?;
-            super::first_scales::ensure(&cfg, &self.h6, self.nic.as_deref(), false)?;
+            super::first_scales::ensure_for(&cfg, &self.h6, self.nic.as_deref(), false, || self.check_images_here())?;
         }
         let (cfg, view) = if self.engine != DirectEngine::NemoChonk {
             crate::weight_patch::view::direct(&cfg, &Default::default(), None)?
@@ -804,6 +804,26 @@ impl DirectPlan {
             cfg,
             view,
         })
+    }
+
+    /// Refuses the firmware images this process was started on, if the open of this load in this process
+    /// would refuse them, by the checks of that open. A worker of its own is started on the images that the
+    /// measurement gets, which `first_scales::check_images` checks.
+    // TODO(rusty-bends-overhaul): no scale is measured for a load that its open refuses for the images.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_images_here(&self) -> Result<(), String> {
+        use super::first_scales;
+        if self.in_worker() {
+            return Ok(());
+        }
+        let spec = super::model_spec(&self.cfg.model_dir)?;
+        let nic = self.nic.as_deref();
+        // (the checks load the runtime library, and this process then waits for the measurement)
+        crate::signals::kept(|| match self.engine {
+            DirectEngine::Qwen4 if nic.is_none() => self.resolved_qwen4_options()?.check_images(),
+            _ => first_scales::check_images_here(spec.is_moe(), nic),
+        })
+        .map_err(|why| first_scales::load_refused(&self.cfg, &spec, nic, &why))
     }
 
     /// Refuses a load that is larger than its card, or whose scales cannot be measured there, by the

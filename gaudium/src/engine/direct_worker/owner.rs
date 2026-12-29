@@ -33,10 +33,10 @@ impl Remote {
     pub(crate) fn take_steer_auto(&self) -> Option<(Option<usize>, usize)> {
         self.steer_auto.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
-    pub(crate) fn steer_verdict(&self, armed: bool) -> io::Result<()> {
+    pub(crate) fn steer_verdict(&self, verdict: crate::engine::direct_steer::AutoVerdict) -> io::Result<()> {
         let mut w = self.link()?;
         w.tag(dspine::STEER_VERDICT)?;
-        w.tag(u8::from(armed))?;
+        crate::engine::direct_steer::write_steer_verdict(&mut w.write, &verdict)?;
         w.flush()
     }
     pub(crate) fn pick(&self, predicted: i32, row: &[u16]) -> io::Result<Option<i32>> {

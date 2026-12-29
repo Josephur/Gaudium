@@ -38,6 +38,8 @@ is measured from the file itself, so the BF16 model is not needed. A load that t
 or whose BF16 measurement it does not hold, is refused with the sizes before anything is measured. The
 measurement runs on the firmware images of the model's own worker (`--direct-nic`, `--q4-direct-nic`, else
 those of the program). They are checked first, and a start without the right ones says which option to add.
+A one-lane `--generate` opens the card in the program itself, so the images that program was started on are
+checked by the checks of its own load as well, before anything is measured.
 The table gets its
 name only after the measuring process ended well and the table passed the check of the load, and it never
 replaces one that another start made meanwhile. A server that gets its card from a

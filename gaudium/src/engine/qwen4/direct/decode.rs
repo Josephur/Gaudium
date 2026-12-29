@@ -1243,6 +1243,17 @@ pub(super) fn check_before_open(config: DagConfig) -> std::result::Result<(), St
 }
 
 impl Reader {
+    /// Checks the images [`Self::open`] asks for, without a card. The SDK takes no folder that holds a NIC
+    /// image as well.
+    // TODO(rusty-bends-overhaul): images that pass here pass the SDK's check of [`Self::open`].
+    pub(super) fn preflight(self) -> std::result::Result<(), String> {
+        match self {
+            Self::Compact => g2cf_exec::runtime::dag_compact_preflight(),
+            Self::G2r1Parallel | Self::G2r1Reports => g2cf_exec::runtime::dag_report_preflight(),
+        }
+        .map_err(|e| e.to_string())
+    }
+
     // TODO(rusty-bends-overhaul): The original opener only admits the original
     // Compact digest. Either G2R1 mode requires both report ports on this owner.
     fn open(self, config: DagConfig) -> Result<DagSession> {

@@ -3898,13 +3898,20 @@ fn auto_steer_armed_restarts_prefill_while_sibling_decodes() {
         fn auto_probe_row(&self, lane: usize) -> Option<usize> {
             self.probe[lane].map(|(r, _)| r)
         }
-        fn resolve_auto_verdict(&mut self, lane: usize, _from_tile: Option<(usize, usize)>) -> Result<bool> {
+        fn resolve_auto_verdict(
+            &mut self,
+            lane: usize,
+            _from_tile: Option<(usize, usize)>,
+        ) -> Result<Option<crate::engine::direct_steer::AutoVerdict>> {
             let (_, will_arm) = self.probe[lane].take().unwrap();
             self.verdict_calls[lane] += 1;
             if will_arm {
                 self.armed_mark[lane] = Some(ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [99, 77] });
             }
-            Ok(will_arm)
+            Ok(Some(crate::engine::direct_steer::AutoVerdict::test(
+                will_arm,
+                if will_arm { 1.0 } else { 0.0 },
+            )))
         }
         fn tell(&mut self, event: LaneEvent<'_>) { self.inner.tell(event); }
         fn release_step(&mut self) { self.inner.release_step(); }
@@ -3950,7 +3957,11 @@ fn auto_steer_armed_restarts_prefill_while_sibling_decodes() {
         assert_eq!(card.tile_calls[1], 1, "unarmed lane must NOT re-prefill (tiled_all={tiled_all})");
         assert_eq!(toks[0].len(), 3, "armed lane must emit exactly max_new tokens (no leaked unsteered token 0, tiled_all={tiled_all})");
         assert_eq!(toks[1].len(), 3, "unarmed lane must emit exactly max_new tokens (tiled_all={tiled_all})");
-        assert!(verdicts.contains(&(0, true)) && verdicts.contains(&(1, false)), "verdicts={verdicts:?}");
+        assert!(
+            verdicts.iter().any(|&(l, v)| l == 0 && v.armed)
+                && verdicts.iter().any(|&(l, v)| l == 1 && !v.armed),
+            "verdicts={verdicts:?}"
+        );
     }
 
     // Verify back > 0 when an unsteered prefix longer than verdict_row is already cached:
@@ -3978,10 +3989,10 @@ fn auto_steer_armed_restarts_prefill_while_sibling_decodes() {
     let mut saw_verdict = None;
     let mut report = None;
     let r0 = lanes.step(&mut card, vec![ask(0, &p_long, 1, true)], &[], Default::default()).unwrap();
-    if let Some(&(_, a)) = r0.steer_verdicts.first() { saw_verdict = Some(a); }
+    if let Some(&(_, v)) = r0.steer_verdicts.first() { saw_verdict = Some(v.armed); }
     for _ in 0..30 {
         let r = lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
-        if let Some(&(_, a)) = r.steer_verdicts.first() { saw_verdict = Some(a); }
+        if let Some(&(_, v)) = r.steer_verdicts.first() { saw_verdict = Some(v.armed); }
         if let Some((_, rep)) = r.dones.into_iter().next() {
             report = Some(rep);
             break;
@@ -4054,12 +4065,19 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
         fn auto_probe_row(&self, lane: usize) -> Option<usize> {
             self.probe[lane].map(|(r, _)| r)
         }
-        fn resolve_auto_verdict(&mut self, lane: usize, _from_tile: Option<(usize, usize)>) -> Result<bool> {
+        fn resolve_auto_verdict(
+            &mut self,
+            lane: usize,
+            _from_tile: Option<(usize, usize)>,
+        ) -> Result<Option<crate::engine::direct_steer::AutoVerdict>> {
             let (_, will_arm) = self.probe[lane].take().unwrap();
             if will_arm {
                 self.armed_mark[lane] = Some(ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [42, 7] });
             }
-            Ok(will_arm)
+            Ok(Some(crate::engine::direct_steer::AutoVerdict::test(
+                will_arm,
+                if will_arm { 1.0 } else { 0.0 },
+            )))
         }
         fn tell(&mut self, event: LaneEvent<'_>) {
             match event {
