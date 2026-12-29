@@ -222,6 +222,21 @@ pub(super) fn short_of_pages(e: &str) -> bool {
             || (e.contains("pages available)") && e.contains("invalid packet length or count")))
 }
 
+/// `made`, where its `check` passed. Nobody else holds it yet, so any other is given back here.
+// TODO(rusty-bends-overhaul): what fails its check is given back once, and a release that fails never hides why.
+fn checked<S, T>(space: &mut S, made: T, check: Result<()>, undo: impl FnOnce(&mut S, T) -> Result<()>) -> Result<T> {
+    match check {
+        Ok(()) => Ok(made),
+        Err(e) => Err(preparation_failed(e, undo(space, made))),
+    }
+}
+
+/// `program`, once the card holds what was planned. Any other is released.
+pub(super) fn verified(session: &mut DagSession, program: PreparedDag) -> Result<PreparedDag> {
+    let check = session.verify_program(&program).map_err(Into::into);
+    checked(session, program, check, |s, p| release(s, [p]))
+}
+
 /// Releases every program, also behind one that fails. (A session that takes no more work says so at each,
 /// before it touches the card, and that is told once.)
 pub(super) fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
@@ -739,8 +754,7 @@ fn program(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Resu
     let copy = |t: &Transfer| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] });
     let nodes = transfers.iter().map(copy).collect::<Result<Vec<_>>>()?;
     let program = session.prepare(|_| Ok(nodes))?;
-    session.verify_program(&program)?;
-    Ok(program)
+    verified(session, program)
 }
 
 pub(super) fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
@@ -1037,8 +1051,7 @@ fn chunk_copies(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> R
                 })
                 .collect::<Result<Vec<_>>>()?;
             let program = session.prepare(|_| Ok(nodes))?;
-            session.verify_program(&program)?;
-            Ok(program)
+            verified(session, program)
         },
         |s, p| release(s, [p]),
     )
@@ -1316,11 +1329,9 @@ pub(super) fn copy_programs(session: &mut DagSession, copies: &[EdmaTransfer]) -
 fn copy_program(session: &mut DagSession, nodes: Vec<Node>) -> Result<PreparedDag> {
     let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
     if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-        session.release(program)?;
-        return Err("invalid Direct prefix transfer".into());
+        return checked(session, program, Err("invalid Direct prefix transfer".into()), |s, p| release(s, [p]));
     }
-    session.verify_program(&program)?;
-    Ok(program)
+    verified(session, program)
 }
 
 fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
@@ -2034,6 +2045,23 @@ impl Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that fails its check is given back once, and both errors are told where that fails too.
+    #[test]
+    fn a_program_that_fails_its_check_is_given_back() {
+        for (check, undo, told, gone) in [
+            (Ok(()), Ok(()), Ok(7), 0),
+            (Err("wrong descriptor"), Ok(()), Err("wrong descriptor"), 1),
+            (Err("wrong descriptor"), Err("busy"), Err("wrong descriptor (also failed, release what was prepared: busy)"), 1),
+        ] {
+            let mut gave = 0;
+            let made = checked(&mut gave, 7, check.map_err(Into::into), |gave, _| {
+                *gave += 1;
+                undo.map_err(Into::into)
+            });
+            assert_eq!((made.map_err(|e| e.to_string()), gave), (told.map_err(str::to_owned), gone));
+        }
+    }
 
     #[test]
     fn slots_the_command_space_cannot_hold_are_left_out_and_take_nothing() {
