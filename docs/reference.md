@@ -45,6 +45,19 @@ host_check=$(tools/rattle/native host-check)
 
 Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
 
+## Host subprocess checks
+
+At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+
+```sh
+process_check=$(tools/rattle/native process-check)
+"$process_check"
+```
+
+The same child socket, environment, two-pipe capture, error and reaping tests run through Cargo with `cargo test --locked -p gaudium-both --test process_contract` in `gaudium/`. Cargo uses the Rust process library. The native build uses the host's POSIX spawn and wait functions. Its build checks the required ABI against the host headers. Its tests also check one-child descriptor inheritance and the queue waiter handoff with a local echo program. No queue or device is opened.
+
+Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.

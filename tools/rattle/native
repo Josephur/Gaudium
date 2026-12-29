@@ -19,7 +19,9 @@ ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
 # edition for shared sources and the file's dialect for OpenRattle sources.
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
+BOTH = ("gaudium_both", "both/src/lib.rs")
 PROGRAMS = {
+    "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "checkpoint": [
         SNAPSHOT,
         FILES,
@@ -30,7 +32,7 @@ PROGRAMS = {
     "host-check": [
         SNAPSHOT,
         FILES,
-        ("gaudium_both", "both/src/lib.rs"),
+        BOTH,
         ("gaudium_base", "base/src/openrattle_media.rs"),
         ("gaudium_pictures", "pictures/src/lib.rs"),
         ("gaudium_host_check", "pictures/tests/host_contract.rs"),
@@ -52,8 +54,33 @@ def source_hash(crates):
     return digest.hexdigest()
 
 
+def check_process_abi(cc):
+    # linux.rs treats libc objects as opaque caller-owned storage.
+    subprocess.run([cc, "-std=c11", "-fsyntax-only", "-x", "c", "-"], check=True,
+                   text=True, input="""\
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <signal.h>
+#if !defined(__linux__) || !defined(__x86_64__)
+#error The native process backend requires Linux x86-64
+#endif
+#define FITS(T) _Static_assert(sizeof(T) <= 512 && _Alignof(T) <= 8, #T)
+FITS(posix_spawnattr_t);
+FITS(posix_spawn_file_actions_t);
+FITS(sigset_t);
+_Static_assert(POSIX_SPAWN_SETSIGDEF == 4 && POSIX_SPAWN_SETSIGMASK == 8, "spawn flags");
+_Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, "process ABI");
+_Static_assert(SIGPIPE == 13 && SIGTERM == 15 && SIGKILL == 9 && O_WRONLY == 1, "signals and IO");
+""")
+
+
 def compile_program(crates, tool, work, binary):
     compiler = tool["RATTLE_COMPILER"]
+    cc = os.environ.get("CC", "cc")
+    if BOTH in crates:
+        check_process_abi(cc)
     interfaces, objects, exports = [], [], []
 
     def include(path):
@@ -70,8 +97,8 @@ def compile_program(crates, tool, work, binary):
     for name, entry in crates:
         print(f"OpenRattle {name}", file=sys.stderr)
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
-        if name == "gaudium_base":
-            args.extend(["--feature", "gaudium_base/openrattle-native"])
+        if name in {"gaudium_base", "gaudium_both"}:
+            args.extend(["--feature", f"{name}/openrattle-native"])
         if name == "gaudium_pictures":
             # Core14 metrics are shared data under the repository root.
             args.extend(["--source-folder", f"{name}/{ENGINE.parent}"])
@@ -90,7 +117,7 @@ def compile_program(crates, tool, work, binary):
     name = crates[-1][0]
     imports, image = work / "imports.o", work / "host"
     run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
-    run(os.environ.get("CC", "cc"), "-fPIE", "-pie", imports, "-lm", "-ldl", "-pthread", "-o", image)
+    run(cc, "-fPIE", "-pie", imports, "-lm", "-ldl", "-pthread", "-o", image)
     run(compiler, "link", "--unproved", "--crate-name", name, "--image", image,
         "--output", binary, *objects)
 

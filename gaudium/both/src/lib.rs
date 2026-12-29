@@ -8,6 +8,15 @@ pub mod both;
 pub mod panic_guard;
 pub mod signals;
 
+/// Subprocesses below the engine and decoder. Cargo keeps its OS backend.
+#[cfg(not(feature = "openrattle-native"))]
+pub mod process {
+    pub use std::process::{Child, Command, ExitStatus, Output, Stdio};
+}
+
+#[cfg(feature = "openrattle-native")]
+pub mod process;
+
 #[cfg(feature = "rattle-trial")]
 pub use gaudium_rattle::trial_panic;
 
