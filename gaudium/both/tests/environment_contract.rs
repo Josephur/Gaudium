@@ -96,6 +96,7 @@ fn exercise() {
     check(DEBUG, Some(b""));
     check(IMAGES, Some(images.as_bytes()));
     environment::ScalImages::for_graph(".", false)
+        .before_graph(&[])
         .freeze_for_server()
         .unwrap();
     install(&[(CONFIG, patch)]).unwrap();
@@ -105,56 +106,68 @@ fn exercise() {
 
 // Use a real directory on every host, even without an installed SDK.
 fn mixed_server(stock_in_process: bool) {
+    let original = std::env::var_os(IMAGES);
     let images = environment::ScalImages::for_graph(".", stock_in_process);
-    let mut settings = vec![("GC_KERNEL_PATH", OsStr::new("graph"))];
+    let mut settings = vec![
+        ("GC_KERNEL_PATH", OsStr::new("graph")),
+        ("HABANA_PLUGINS_LIB_PATH", OsStr::new("plugins")),
+    ];
     if let Some(setting) = images.graph_default() {
         settings.push(setting);
     }
+    let before = images.before_graph(&settings);
     install(&settings).unwrap();
-    images.freeze_for_server().unwrap();
+    before.freeze_for_server().unwrap();
     let lazy = environment::ScalImages::for_graph(".", false);
     assert_eq!(lazy.graph_default(), images.graph_default());
     install(&settings).unwrap();
-    let expected = if stock_in_process {
-        None
-    } else {
-        Some(b".".as_slice())
-    };
+    let mut expected = original.as_deref().map(OsStr::as_bytes);
+    if !stock_in_process && expected.is_none() {
+        expected = Some(b".");
+    }
     check(IMAGES, expected);
     check(CONFIG, Some(b"stock.json"));
     for allowlist in [false, true] {
-        let mut child = Command::new("/proc/self/exe");
+        let mut child = environment::child(Command::new("/proc/self/exe"));
         if allowlist {
             child.env_clear();
-            for key in [CONFIG, IMAGES] {
-                if let Some(value) = std::env::var_os(key) {
+            for key in [CONFIG, IMAGES, "GC_KERNEL_PATH", "HABANA_PLUGINS_LIB_PATH"] {
+                if let Some(value) = environment::child_value(key, std::env::var_os(key)) {
                     child.env(key, value);
                 }
             }
         }
-        environment::ScalImages::restore_for_stock(&mut child);
-        assert!(child.arg("stock").status().unwrap().success());
+        child.arg("inherited");
+        if let Some(value) = original.as_ref() {
+            child.arg(value);
+        }
+        assert!(child.status().unwrap().success());
         check(IMAGES, expected);
+        check("GC_KERNEL_PATH", Some(b"graph"));
+        check("HABANA_PLUGINS_LIB_PATH", Some(b"plugins"));
     }
+    let mut staged = environment::child(Command::new("/proc/self/exe"));
+    staged
+        .env(CONFIG, "profile/config.json")
+        .env(IMAGES, OsStr::from_bytes(b"child\xff"));
+    assert!(staged.arg("worker").status().unwrap().success());
+    check(IMAGES, expected);
+    check(CONFIG, Some(b"stock.json"));
 }
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("explicit") => {
-            let images = environment::ScalImages::for_graph(".", false);
-            assert!(images.graph_default().is_none());
-            images.freeze_for_server().unwrap();
-            let mut child = Command::new("/proc/self/exe");
-            environment::ScalImages::restore_for_stock(&mut child);
-            assert!(child.arg("inherited").status().unwrap().success());
-        }
-        Some("inherited") => check(IMAGES, Some(b".")),
         Some("mixed") => mixed_server(false),
         Some("images") => mixed_server(true),
-        Some("stock") => {
+        Some("inherited") => {
             check(CONFIG, Some(b"stock.json"));
-            check(IMAGES, None);
+            check(
+                IMAGES,
+                std::env::args().nth(2).as_deref().map(str::as_bytes),
+            );
             check(DEBUG, None);
+            check("GC_KERNEL_PATH", Some(b"original\xff"));
+            check("HABANA_PLUGINS_LIB_PATH", Some(b""));
         }
         Some("worker") => {
             check(CONFIG, Some(b"profile/config.json"));
@@ -171,21 +184,20 @@ fn main() {
                 .status()
                 .unwrap();
             assert!(status.success());
-            assert!(Command::new("/proc/self/exe")
-                .arg("explicit")
-                .env_clear()
-                .env(IMAGES, ".")
-                .status()
-                .unwrap()
-                .success());
             for mode in ["mixed", "images"] {
-                let status = Command::new("/proc/self/exe")
-                    .arg(mode)
-                    .env_clear()
-                    .env(CONFIG, "stock.json")
-                    .status()
-                    .unwrap();
-                assert!(status.success());
+                for initial in [None, Some(""), Some("."), Some("/private/images")] {
+                    let mut parent = Command::new("/proc/self/exe");
+                    parent
+                        .arg(mode)
+                        .env_clear()
+                        .env(CONFIG, "stock.json")
+                        .env("GC_KERNEL_PATH", OsStr::from_bytes(b"original\xff"))
+                        .env("HABANA_PLUGINS_LIB_PATH", "");
+                    if let Some(value) = initial {
+                        parent.env(IMAGES, value);
+                    }
+                    assert!(parent.status().unwrap().success());
+                }
             }
             println!("environment contract passed");
         }

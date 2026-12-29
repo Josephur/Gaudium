@@ -582,7 +582,6 @@ pub(crate) const OPEN_QUEUED: u8 = 0xfe;
 /// need the stock runtime. The SDK still validates the entire config on
 /// the child's normal open path, before acquiring a device context.
 pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
-    gaudium_base::environment::ScalImages::restore_for_stock(cmd);
     let path = std::env::var_os("GAUDIUM_DIRECT_STOCK_CONFIG");
     apply_stock_config(cmd, path.as_deref().map(Path::new))
 }

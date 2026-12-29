@@ -67,7 +67,7 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     })?;
     eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
     let start = std::time::Instant::now();
-    let mut run = Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?);
+    let mut run = gaudium_base::environment::child(Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?));
     run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(&table);
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -91,33 +91,46 @@ fn every_direct_setting_is_forwarded_or_explained() {
 }
 
 #[test]
-fn mixed_server_keeps_the_graph_image_directory_out_of_the_stock_worker() {
-    // The graph selection is process-wide. Keep it out of other tests, and
-    // inject the graph settings at the allowlist without mutating libc.
-    const TEST: &str = "engine::direct_worker::environment_tests::mixed_server_keeps_the_graph_image_directory_out_of_the_stock_worker";
-    if std::env::var_os("MIXED_SERVER_CHILD").is_none() {
-        let result = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env_clear()
-            .env("MIXED_SERVER_CHILD", "1")
-            .env("SCAL_CFG_OVERRIDE_PATH", "stock.json")
-            .output().unwrap();
-        assert!(result.status.success(), "{:?}", result);
-        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+fn mixed_server_preserves_inherited_and_staged_worker_settings() {
+    use crate::engine::{direct_owner, multi_card::seat, qwen3::Qwen3Config};
+    const TEST: &str = "engine::direct_worker::environment_tests::mixed_server_preserves_inherited_and_staged_worker_settings";
+    const KEY: &str = "HABANA_SCAL_BIN_PATH";
+    if !crate::kernels::mixed_server_child(TEST) {
         return;
     }
-
-    let images = gaudium_base::environment::ScalImages::for_graph(".", false);
-    let (name, dir) = images.graph_default().unwrap();
-    images.freeze_for_server().unwrap();
-    let mut child = settings_from(Command::new("/usr/bin/env"), None, |key| {
-        if key == name { Some(dir.into()) } else { std::env::var_os(key) }
-    });
-    assert!(child.get_envs().any(|(k, v)| k == name && v == Some(dir)));
-    crate::engine::direct_owner::stock_environment(&mut child).unwrap();
-    let result = child.output().unwrap();
-    assert!(result.status.success());
-    let vars = String::from_utf8(result.stdout).unwrap();
-    assert!(vars.lines().any(|line| line == "SCAL_CFG_OVERRIDE_PATH=stock.json"));
-    assert!(!vars.lines().any(|line| line.starts_with("HABANA_SCAL_BIN_PATH=")));
+    let original = std::env::var(KEY).ok();
+    let cfg = Qwen3Config::new("model".into(), "kernels".into());
+    let inherited = seat::program(&cfg).unwrap();
+    assert_eq!(inherited.get_envs().any(|(k, v)| k == KEY && v.is_none()), original.is_none());
+    for route in ["inherited", "stock", "routed", "staged"] {
+        for filtered in [false, true] {
+            let mut child = Command::new("/usr/bin/env");
+            if filtered {
+                child = settings_from(child, None, |key| {
+                    if key == KEY && original.is_none() { Some(".".into()) } else { std::env::var_os(key) }
+                });
+            } else {
+                if original.is_none() {
+                    child.env(KEY, ".");
+                }
+                child = gaudium_base::environment::child(child);
+            }
+            match route {
+                "inherited" => {}
+                "stock" => direct_owner::stock_environment(&mut child).unwrap(),
+                "routed" => assert!(direct_owner::routed_environment(&mut child, 1).unwrap().is_none()),
+                _ => direct_owner::profile_environment(&mut child, Path::new("/staged")),
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success());
+            let vars = String::from_utf8(result.stdout).unwrap();
+            let (config, path) = if route == "staged" {
+                ("/staged/config.json", Some("/staged/images"))
+            } else {
+                ("stock.json", original.as_deref())
+            };
+            assert!(vars.lines().any(|line| line == format!("SCAL_CFG_OVERRIDE_PATH={config}")));
+            assert_eq!(vars.lines().find_map(|s| s.strip_prefix("HABANA_SCAL_BIN_PATH=")), path);
+        }
+    }
 }

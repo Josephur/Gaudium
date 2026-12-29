@@ -40,7 +40,7 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
 
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
-    let Some(list) = cfg.cards.as_deref() else { return Ok(Command::new("/proc/self/exe")) };
+    let Some(list) = cfg.cards.as_deref() else { return Ok(gaudium_base::environment::child(Command::new("/proc/self/exe"))) };
     let of = served(Some(list))?;
     let cards = pci::parse_pci_list(list)?;
     let card = cards.get(cfg.card_at.as_ref().map_or(0, |s| s.at)).ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
@@ -53,7 +53,7 @@ pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
     if !own.is_file() {
         return Err(format!("{} was replaced since the start; start the server again to use several cards", own.display()));
     }
-    let mut cmd = Command::new(first);
+    let mut cmd = gaudium_base::environment::child(Command::new(first));
     cmd.args(rest).arg(own);
     Ok(cmd)
 }

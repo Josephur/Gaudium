@@ -1,10 +1,16 @@
 //! Process settings installed before loading vendor libraries. A worker's
 //! private overrides belong on its Command, never in this process.
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Mutex;
 
-static FROZEN: Mutex<Option<ScalImages>> = Mutex::new(None);
+pub struct BeforeGraph {
+    images: ScalImages,
+    before: BTreeMap<String, Option<OsString>>,
+}
+
+static FROZEN: Mutex<Option<BeforeGraph>> = Mutex::new(None);
 
 /// An unset SCAL image path selects stock firmware. Graph setup may fill
 /// that gap for Synapse, but a stock Direct opener must still see it unset.
@@ -19,8 +25,8 @@ impl ScalImages {
     // TODO(rusty-bends-overhaul): never infer a graph image directory in the process of a stock Direct opener.
     pub fn for_graph(default: &'static str, stock_in_process: bool) -> Self {
         // Lazy graph loads reuse the decision made before service threads.
-        if let Some(images) = *FROZEN.lock().unwrap() {
-            return images;
+        if let Some(server) = FROZEN.lock().unwrap().as_ref() {
+            return server.images;
         }
         let infer = !stock_in_process
             && std::env::var_os(Self::KEY).is_none()
@@ -32,6 +38,24 @@ impl ScalImages {
         self.0.map(|path| (Self::KEY, OsStr::new(path)))
     }
 
+    /// Capture only the keys graph startup will change, including absent
+    /// and empty values. Other launch settings stay live and unmodified.
+    pub fn before_graph(self, settings: &[(&str, &OsStr)]) -> BeforeGraph {
+        let mut before = BTreeMap::new();
+        for &(key, value) in settings {
+            let old = std::env::var_os(key);
+            if old.as_deref() != Some(value) {
+                before.insert(key.to_owned(), old);
+            }
+        }
+        BeforeGraph {
+            images: self,
+            before,
+        }
+    }
+}
+
+impl BeforeGraph {
     /// Publish the selection only after the graph settings were installed.
     pub fn freeze_for_server(self) -> Result<(), String> {
         let mut frozen = FROZEN.lock().map_err(|_| "environment setup failed")?;
@@ -41,12 +65,30 @@ impl ScalImages {
         *frozen = Some(self);
         Ok(())
     }
+}
 
-    /// Works for both inherited and explicitly allowlisted environments.
-    pub fn restore_for_stock(child: &mut crate::process::Command) {
-        if matches!(*FROZEN.lock().unwrap(), Some(ScalImages(Some(_)))) {
-            child.env_remove(Self::KEY);
+/// Start a worker or queue command with the environment from before graph
+/// setup. Apply any grant, profile or other private overrides afterwards.
+// TODO(rusty-bends-overhaul): graph defaults never replace inherited child settings or explicit profile selections.
+pub fn child(mut cmd: crate::process::Command) -> crate::process::Command {
+    if let Some(server) = FROZEN.lock().unwrap().as_ref() {
+        for (key, old) in &server.before {
+            match old {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
         }
+    }
+    cmd
+}
+
+/// Allowlisted workers clear the command environment before copying keys.
+/// Read those keys from the same snapshot used by inheriting commands.
+pub fn child_value(key: &str, current: Option<OsString>) -> Option<OsString> {
+    let frozen = FROZEN.lock().unwrap();
+    match frozen.as_ref().and_then(|s| s.before.get(key)) {
+        Some(original) => original.clone(),
+        None => current,
     }
 }
 

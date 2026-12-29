@@ -37,6 +37,7 @@ fn main() {
     }
     let kernels = KernelEnv::configure_from_dir(&dir).unwrap();
     gaudium_base::environment::ScalImages::for_graph(".", false)
+        .before_graph(&[])
         .freeze_for_server()
         .unwrap();
     assert!(kernels.gc_kernel_path.contains(":/existing:"));

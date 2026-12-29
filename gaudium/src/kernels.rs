@@ -445,9 +445,7 @@ pub struct KernelEnv {
 
 impl KernelEnv {
     pub(crate) fn configure_for_server(kernels_dir: &Path, stock_in_process: bool) -> Result<(), String> {
-        let images = ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, stock_in_process);
-        Self::configure(kernels_dir, images)?;
-        images.freeze_for_server()
+        Self::configure(kernels_dir, Some(stock_in_process)).map(|_| ())
     }
 
     /// Configures process environment variables (`GC_KERNEL_PATH`, `HABANA_*`, `GAUDIUM_*_ELF`)
@@ -456,10 +454,10 @@ impl KernelEnv {
     ///
     /// Existing explicitly-set `GAUDIUM_*_ELF` variables are preserved so A/B overrides still work.
     pub fn configure_from_dir(kernels_dir: &Path) -> Result<Self, String> {
-        Self::configure(kernels_dir, ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, false))
+        Self::configure(kernels_dir, None)
     }
 
-    fn configure(kernels_dir: &Path, images: ScalImages) -> Result<Self, String> {
+    fn configure(kernels_dir: &Path, server_stock: Option<bool>) -> Result<Self, String> {
         if !kernels_dir.is_dir() {
             return Err(format!(
                 "kernels directory does not exist: {}",
@@ -514,6 +512,7 @@ impl KernelEnv {
         let gc_kernel_path = gc_parts.join(":");
 
         let mut settings = vec![("GC_KERNEL_PATH", std::ffi::OsStr::new(&gc_kernel_path))];
+        let images = ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, server_stock.unwrap_or(false));
         if let Some(setting) = images.graph_default() {
             settings.push(setting);
         }
@@ -536,9 +535,13 @@ impl KernelEnv {
         }
 
         settings.extend(present_elfs.iter().map(|(k, v)| (k.as_str(), v.as_os_str())));
+        let before = server_stock.map(|_| images.before_graph(&settings));
         // SAFETY: exclusive startup before loading Synapse. Server loads
         // after startup can only confirm the frozen settings.
         unsafe { gaudium_base::environment::install(&settings)? };
+        if let Some(before) = before {
+            before.freeze_for_server()?;
+        }
 
         Ok(Self {
             kernels_dir: kernels_dir.to_path_buf(),
@@ -611,6 +614,35 @@ impl KernelEnv {
         }
         Ok(out)
     }
+}
+
+/// Exercise the worker and control launchers in fresh server processes.
+/// Freeze the graph selection without mutating libc in a test harness.
+#[cfg(test)]
+pub(crate) fn mixed_server_child(test: &str) -> bool {
+    use std::process::Command;
+    const KEY: &str = "HABANA_SCAL_BIN_PATH";
+    if std::env::var_os("MIXED_SERVER_CHILD").is_none() {
+        for value in [None, Some(""), Some("."), Some("/private/images")] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", test, "--nocapture"])
+                .env_clear()
+                .env("MIXED_SERVER_CHILD", "1")
+                .env("SCAL_CFG_OVERRIDE_PATH", "stock.json");
+            if let Some(value) = value {
+                child.env(KEY, value);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+        return false;
+    }
+
+    let images = ScalImages::for_graph(".", false);
+    let settings: Vec<_> = images.graph_default().into_iter().collect();
+    images.before_graph(&settings).freeze_for_server().unwrap();
+    true
 }
 
 #[cfg(test)]

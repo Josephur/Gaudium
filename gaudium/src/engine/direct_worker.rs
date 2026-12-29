@@ -156,7 +156,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // --generate. The opener verifies the SCAL patch and firmware before
         // device acquisition. A Qwen3 stock deployment takes no private images.
         for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
-            if let Some(path) = get(key) {
+            if let Some(path) = gaudium_base::environment::child_value(key, get(key)) {
                 command.env(key, path);
             }
         }
@@ -207,7 +207,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
 // TODO(rusty-bends-overhaul): lanes without a profile are served only if their worker's own offline
 // check of the firmware passes.
 pub(crate) fn preflight_lanes() -> Result<(), String> {
-    let run = Command::new("/proc/self/exe")
+    let run = gaudium_base::environment::child(Command::new("/proc/self/exe"))
         .args(["--q4-nic-profile", "preflight-lanes"])
         .stdin(Stdio::null())
         .output()

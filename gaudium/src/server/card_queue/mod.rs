@@ -120,6 +120,10 @@ pub struct CardQueueConfig {
 }
 
 impl CardQueueConfig {
+    fn command(&self) -> Command {
+        gaudium_base::environment::child(Command::new(&self.tool))
+    }
+
     pub const DEFAULT_LEASE_MIN: u64 = 10;
     /// What the queue's short lanes take per renewal.
     pub const SHORT_LANE_LEASE_MIN: u64 = 10;
@@ -257,7 +261,7 @@ impl Drop for Want<'_> {
 
 impl CardQueue {
     pub fn new(cfg: CardQueueConfig) -> Arc<Self> {
-        let tool_v2 = Command::new(&cfg.tool)
+        let tool_v2 = cfg.command()
             .arg("version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
