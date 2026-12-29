@@ -1,6 +1,10 @@
 //! Native Linux subprocesses. The pinned OpenRattle library can build commands,
 //! but does not yet start them on Linux. Keep all code in the parent. The
 //! platform's spawn implementation applies the descriptor actions in the child.
+//!
+//! Every launch returns the kernel's handle to its child together with the
+//! child. Signals and waits go through that handle, so they need no new
+//! descriptor later and never reach a process that took over the number.
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
@@ -220,13 +224,25 @@ impl Command {
                 }
             };
         }
-        let pid = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
+        // A full descriptor table fails here, before any child exists.
+        let handle = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
+        // TODO(rusty-bends-overhaul): a running child always has its handle and its own number.
+        let (pid, state) = match linux::identify(&handle) {
+            Ok(Some(pid)) => (pid, State::Running(handle)),
+            // Reaped by somebody else already: nothing is left to own.
+            Ok(None) => (NO_PROCESS, State::Lost),
+            Err(e) => {
+                let _ = linux::signal(&handle, linux::SIGKILL);
+                let _ = linux::reap(&handle, true);
+                return Err(e);
+            }
+        };
         let mut child = Child {
             pid,
-            state: State::Running,
+            state,
             stdin,
             stdout,
             stderr,
@@ -265,12 +281,17 @@ pub struct Child {
     state: State,
 }
 
-#[derive(Clone, Copy)]
 enum State {
-    Running,
+    /// Not reaped by this process yet. The handle names this child only.
+    Running(File),
     Exited(ExitStatus),
+    /// Somebody else reaped it. Its status is gone and nothing names it.
     Lost,
 }
+
+/// The number of a child that was lost before the launch returned. It is
+/// above every number Linux gives a process, so it can reach none.
+const NO_PROCESS: i32 = i32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExitStatus(i32);
@@ -299,28 +320,39 @@ impl Child {
         self.pid as u32
     }
 
-    // TODO(rusty-bends-overhaul): never signal a child after exit or loss of wait ownership.
-    pub fn kill(&mut self) -> io::Result<()> {
-        if !matches!(self.state, State::Running) {
-            return Ok(());
+    // TODO(rusty-bends-overhaul): only the handle of the launch ever carries a signal.
+    fn signal(&self, signal: i32) -> io::Result<()> {
+        match &self.state {
+            State::Running(handle) => linux::signal(handle, signal),
+            _ => Err(io::Error::from_raw_os_error(linux::ESRCH)),
         }
-        // Bind the handle first, then verify that the child is still ours.
-        // This also handles SIGCHLD ignored by the launching environment.
-        let handle = linux::pidfd(self.pid);
-        if self.try_wait()?.is_some() {
-            return Ok(());
-        }
-        linux::stop(&handle?)
     }
 
-    fn reap(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
-        const ECHILD: i32 = 10;
-        match self.state {
-            State::Exited(status) => return Ok(Some(status)),
-            State::Lost => return Err(io::Error::from_raw_os_error(ECHILD)),
-            State::Running => {}
+    /// Ends the child at once. A child that is already reaped needs no
+    /// signal: that is no error, and `try_wait` tells the two apart.
+    pub fn kill(&mut self) -> io::Result<()> {
+        match self.signal(linux::SIGKILL) {
+            Err(e) if e.raw_os_error() == Some(linux::ESRCH) => Ok(()),
+            sent => sent,
         }
-        match linux::reap(self.pid, block) {
+    }
+
+    /// Asks the child to end with SIGTERM, whether or not it handles the
+    /// signal yet. `Ok`: sent to this child, which is not reaped. It may
+    /// have exited already. ESRCH: it is reaped and nobody was signalled.
+    /// Any other error is the kernel's own.
+    pub fn terminate(&self) -> io::Result<()> {
+        self.signal(linux::SIGTERM)
+    }
+
+    // TODO(rusty-bends-overhaul): an exit or a loss is final, and both release the handle.
+    fn reap(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
+        let found = match &self.state {
+            State::Exited(status) => return Ok(Some(*status)),
+            State::Lost => return Err(io::Error::from_raw_os_error(linux::ECHILD)),
+            State::Running(handle) => linux::reap(handle, block),
+        };
+        match found {
             Ok(Some(word)) => {
                 let status = ExitStatus(word);
                 self.state = State::Exited(status);
@@ -328,7 +360,7 @@ impl Child {
             }
             Ok(None) => Ok(None),
             Err(error) => {
-                if error.raw_os_error() == Some(ECHILD) {
+                if error.raw_os_error() == Some(linux::ECHILD) {
                     self.state = State::Lost;
                 }
                 Err(error)
@@ -360,7 +392,7 @@ impl Child {
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         drop(self.stdin.take());
         self.reap(true)?
-            .ok_or_else(|| io::Error::from_raw_os_error(10))
+            .ok_or_else(|| io::Error::from_raw_os_error(linux::ECHILD))
     }
 }
 

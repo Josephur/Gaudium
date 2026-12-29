@@ -1,5 +1,6 @@
 //! Process behavior shared by the native and Cargo host builds. CPU-only.
-use gaudium_both::process::{Command, Stdio};
+use gaudium_both::process::{Child, Command, Stdio};
+use gaudium_both::signals::stop_child;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -89,6 +90,39 @@ fn process_contract() {
     assert_eq!(Command::new("/bin/false").status().unwrap().code(), Some(1));
     assert!(Command::new("/dev/null/missing").spawn().is_err());
     assert!(Command::new("/bin/true").arg("bad\0arg").spawn().is_err());
+
+    // A stop is asked only of a child that handles it. Until then the
+    // child keeps running, and afterwards it ends by its own handler.
+    let mut plain = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    assert!(!stop_child(&plain));
+    assert!(plain.try_wait().unwrap().is_none());
+    plain.kill().unwrap();
+    assert_eq!(plain.wait().unwrap().code(), None);
+    let mut ready = handles_a_stop();
+    assert!(stop_child(&ready));
+    assert_eq!(ready.wait().unwrap().code(), Some(7));
+}
+
+/// A child that has said that its handler for the stop signal is in place.
+fn handles_a_stop() -> Child {
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap 'exit 7' TERM; echo ready; while :; do sleep 0.05; done",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = [0u8; 6];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut line)
+        .unwrap();
+    assert_eq!(&line, b"ready\n");
+    child
 }
 
 #[cfg(not(test))]
@@ -112,6 +146,29 @@ fn main() {
         assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(10));
         child.kill().unwrap();
         assert_eq!(child.try_wait().unwrap_err().raw_os_error(), Some(10));
+        // Nothing names the lost child any more, so nobody is signalled.
+        assert_eq!(child.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
+        assert!(!stop_child(&child));
+        // While it runs, a child that nobody will ever wait for is still
+        // reached. Its end shows as the loss it is, never as a wait forever.
+        let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        assert!(sleeper.try_wait().unwrap().is_none());
+        sleeper.terminate().unwrap();
+        assert_eq!(sleeper.wait().unwrap_err().raw_os_error(), Some(10));
+        assert_eq!(sleeper.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
+        // The kernel reaps this one before any wait here has seen it.
+        let mut gone = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        gone.kill().unwrap();
+        while let Ok(()) = gone.terminate() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(gone.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
+        gone.kill().unwrap();
+        assert_eq!(gone.try_wait().unwrap_err().raw_os_error(), Some(10));
+        return;
+    }
+    if arg.as_deref() == Some("fixture-descriptors") {
+        descriptors();
         return;
     }
     if arg.as_deref() == Some("fixture-path") {
@@ -145,13 +202,14 @@ fn main() {
         .status()
         .unwrap()
         .success());
-    for case in ["fixture-closed", "fixture-reaped"] {
+    for case in ["fixture-closed", "fixture-reaped", "fixture-descriptors"] {
         assert!(Command::new("/proc/self/exe")
             .arg(case)
             .status()
             .unwrap()
             .success());
     }
+    graceful();
     parent_death();
     // The launching thread dies, without killing this process. Returning
     // from spawn before the waiter is armed would leave the sleeper alive.
@@ -230,6 +288,144 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn waitid(kind: i32, id: u32, info: *mut [i32; 32], options: i32) -> i32;
+    fn getrlimit(resource: i32, limit: *mut [u64; 2]) -> i32;
+    fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
+    fn alarm(seconds: u32) -> u32;
+}
+
+#[cfg(not(test))]
+const ESRCH: i32 = 3;
+
+/// Waits until this child of the process has exited and leaves it unreaped.
+#[cfg(not(test))]
+fn exited_unreaped(child: &Child) {
+    const P_PID: i32 = 1;
+    const WEXITED: i32 = 4;
+    const WNOWAIT: i32 = 0x0100_0000;
+    let mut info = [0i32; 32];
+    // SAFETY: storage of siginfo_t's size, which only the kernel writes.
+    assert_eq!(
+        unsafe { waitid(P_PID, child.id(), &mut info, WEXITED | WNOWAIT) },
+        0
+    );
+    assert_eq!(info[4] as u32, child.id());
+}
+
+/// The stop signal through the handle of the launch: sent whether or not
+/// the child handles it, and to nobody once the child is reaped.
+#[cfg(not(test))]
+fn graceful() {
+    let mut plain = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    plain.terminate().unwrap();
+    assert_eq!(plain.wait().unwrap().to_string(), "signal: 15");
+    assert_eq!(plain.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
+    assert!(!stop_child(&plain));
+    plain.kill().unwrap();
+    assert_eq!(plain.try_wait().unwrap().unwrap().to_string(), "signal: 15");
+
+    let mut ready = handles_a_stop();
+    ready.terminate().unwrap();
+    assert_eq!(ready.wait().unwrap().code(), Some(7));
+    assert!(!stop_child(&ready));
+
+    // Exited and not reaped: the child still owns its number. The signal
+    // has nothing left to do, and the wait returns the status at once.
+    let mut done = Command::new("/bin/sh")
+        .args(["-c", "exit 5"])
+        .spawn()
+        .unwrap();
+    exited_unreaped(&done);
+    done.terminate().unwrap();
+    done.kill().unwrap();
+    assert_eq!(done.wait().unwrap().code(), Some(5));
+    assert_eq!(done.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
+}
+
+/// A process at its descriptor limit can still end and reap every child it
+/// has, and a launch there fails before any child exists.
+#[cfg(not(test))]
+fn descriptors() {
+    use std::fs::File;
+    const RLIMIT_NOFILE: i32 = 7;
+    const EMFILE: i32 = 24;
+    // The fault this guards against is a wait that never returns.
+    unsafe { alarm(30) };
+    // This worker ends only when its socket closes, which this process
+    // keeps open, or when it is signalled.
+    let (parent, worker) = UnixStream::pair().unwrap();
+    let mut held = Command::new("/bin/sh")
+        .args(["-c", "read word"])
+        .stdin(Stdio::from(OwnedFd::from(worker)))
+        .spawn()
+        .unwrap();
+    let mut plain = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+
+    let mut limit = [0u64; 2];
+    assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
+    limit[0] = limit[1].min(64);
+    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
+    let mut fill = Vec::new();
+    let full = |fill: &mut Vec<File>| loop {
+        match File::open("/dev/null") {
+            Ok(file) => fill.push(file),
+            Err(e) => return assert_eq!(e.raw_os_error(), Some(EMFILE)),
+        }
+    };
+    full(&mut fill);
+
+    // No launch can get its handle: it fails and leaves no process.
+    let refused = |mut command: Command| command.spawn().err().unwrap().raw_os_error();
+    assert_eq!(refused(Command::new("/bin/true")), Some(EMFILE));
+    assert_eq!(refused(Command::new("true")), Some(EMFILE));
+    assert_eq!(
+        Command::new("/bin/true")
+            .output()
+            .err()
+            .unwrap()
+            .raw_os_error(),
+        Some(EMFILE)
+    );
+    let mut waiter = Command::new("/bin/echo");
+    waiter.queue_waiter();
+    waiter.arg("lock");
+    assert_eq!(refused(waiter), Some(EMFILE));
+
+    // Both children are ended and reaped with no descriptor to spare.
+    // Each reaped child gives exactly its handle back.
+    let filled = fill.len();
+    assert!(held.try_wait().unwrap().is_none());
+    held.kill().unwrap();
+    assert_eq!(held.wait().unwrap().to_string(), "signal: 9");
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 1);
+    plain.terminate().unwrap();
+    assert_eq!(plain.wait().unwrap().to_string(), "signal: 15");
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    // One free descriptor is all a launch takes, and its child is known by
+    // its own number.
+    drop(fill.pop());
+    let mut last = Command::new("/bin/sh")
+        .args(["-c", "exit 3"])
+        .spawn()
+        .unwrap();
+    assert!(File::open("/dev/null").is_err());
+    exited_unreaped(&last);
+    assert_eq!(last.wait().unwrap().code(), Some(3));
+    // A launch that fails in the child returns its descriptor as well.
+    assert_eq!(refused(Command::new("/dev/null/missing")), Some(20));
+    drop(File::open("/dev/null").unwrap());
+    let mut ended = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    assert!(File::open("/dev/null").is_err());
+    ended.terminate().unwrap();
+    assert_eq!(ended.wait().unwrap().to_string(), "signal: 15");
+
+    // No zombie and no live child is left behind.
+    let mut status = 0;
+    assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
+    drop(parent);
 }
 
 #[cfg(not(test))]

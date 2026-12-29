@@ -1,5 +1,6 @@
-//! The Linux x86-64 libc boundary. posix_spawn returns errors directly, while
-//! syscall, waitpid and the signal-set functions use libc's thread-local errno.
+//! The Linux x86-64 libc boundary. The spawn functions return errors directly,
+//! while syscall, waitid and the signal-set functions use libc's thread-local
+//! errno.
 use super::bad_input;
 use crate::c_error::last as errno;
 use std::ffi::{c_char, CString};
@@ -31,8 +32,10 @@ unsafe extern "C" {
     fn posix_spawnattr_setflags(p: *mut Storage, flags: i16) -> i32;
     fn sigemptyset(set: *mut Storage) -> i32;
     fn sigaddset(set: *mut Storage, sig: i32) -> i32;
-    fn posix_spawn(
-        pid: *mut i32,
+    // The kernel creates the child and its handle in one step: no child
+    // exists without a handle, and the handle never names another process.
+    fn pidfd_spawn(
+        handle: *mut i32,
         name: *const c_char,
         actions: *const Storage,
         attr: *const Storage,
@@ -42,7 +45,8 @@ unsafe extern "C" {
     fn syscall(number: i64, ...) -> i64;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn write(fd: i32, bytes: *const u8, len: usize) -> isize;
-    fn waitpid(pid: i32, word: *mut i32, flags: i32) -> i32;
+    fn waitid(kind: i32, id: u32, info: *mut [i32; 32], flags: i32) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
 fn check(code: i32) -> io::Result<()> {
@@ -97,7 +101,7 @@ pub(super) fn start(
     stdio: &[i32; 3],
     pass: &[i32],
     waiter: bool,
-) -> io::Result<i32> {
+) -> io::Result<File> {
     const SETSIGDEF: i16 = 4;
     const SETSIGMASK: i16 = 8;
     const SIGPIPE: i32 = 13;
@@ -116,7 +120,7 @@ pub(super) fn start(
     }
     let argv = pointers(args);
     let env = pointers(vars);
-    let mut pid = 0;
+    let mut handle = -1;
     let mut actions = Storage([0; 64]);
     let mut attr = Storage([0; 64]);
     let mut signals = Storage([0; 64]);
@@ -168,12 +172,12 @@ pub(super) fn start(
             // in this child. No parent descriptor ever becomes inheritable.
             check(posix_spawn_file_actions_adddup2(&mut actions.0, fd, fd))?;
         }
-        // posix_spawnp uses the calling process's PATH, even with a
-        // different envp. Search the environment actually given to the child.
+        // The searching spawn functions use the calling process's PATH, even
+        // with a different envp. Search the environment actually given to the child.
         // Try to spawn directly without a racy access() pre-check.
         let mut spawn = |path| {
-            posix_spawn(
-                &mut pid,
+            pidfd_spawn(
+                &mut handle,
                 path,
                 &actions.0,
                 &attr.0,
@@ -220,46 +224,94 @@ pub(super) fn start(
             }
         }
     }
-    if pid <= 0 {
+    if handle < 0 {
         return Err(bad_input());
     }
-    Ok(pid)
+    // SAFETY: a successful spawn stores one new close-on-exec descriptor.
+    Ok(unsafe { File::from_raw_fd(handle) })
 }
 
-/// Bind a signal to the process itself. After opening the handle the
-/// caller confirms with waitpid that this is still its unreaped child.
-pub(super) fn pidfd(pid: i32) -> io::Result<File> {
-    const PIDFD_OPEN: i64 = 434;
-    // SAFETY: Linux x86-64, a positive PID and no flags. A successful open
-    // returns an owned close-on-exec file descriptor.
-    let fd = unsafe { syscall(PIDFD_OPEN, pid, 0u32) };
-    if fd < 0 {
-        return Err(errno());
+pub(super) const ESRCH: i32 = 3;
+pub(super) const ECHILD: i32 = 10;
+pub(super) const SIGKILL: i32 = 9;
+pub(super) const SIGTERM: i32 = 15;
+
+/// The number of the child behind the handle of a launch, or `None` once
+/// somebody else has reaped it: no number names that process any more.
+pub(super) fn identify(handle: &File) -> io::Result<Option<i32>> {
+    // PIDFD_GET_INFO with the first, 64-byte layout: the mask in word 0 and
+    // the process number in the low half of word 2. Linux 6.13 and later.
+    const GET_INFO: u64 = 0xC040_FF0B;
+    const INFO_PID: u64 = 1;
+    // The kernel's own entry for the descriptor: the number, or -1 once the
+    // process is reaped. Reading it takes a descriptor for a moment. Like
+    // every reader of /proc/<number> above this module, it counts on a
+    // procfs of this process's own PID namespace.
+    let entry = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", handle.as_raw_fd()));
+    let first = match entry {
+        Ok(text) => {
+            let number = text.lines().find_map(|line| line.strip_prefix("Pid:"));
+            return match number.and_then(|n| n.trim().parse::<i32>().ok()) {
+                Some(-1) => Ok(None),
+                Some(pid) if pid > 0 => Ok(Some(pid)),
+                _ => Err(bad_input()),
+            };
+        }
+        Err(error) => error,
+    };
+    // A full descriptor table or no procfs: ask the handle itself.
+    let mut info = [0u64; 8];
+    info[0] = INFO_PID;
+    // SAFETY: the request carries the size of `info`, which the kernel fills.
+    if unsafe { ioctl(handle.as_raw_fd(), GET_INFO, info.as_mut_ptr()) } != 0 {
+        // A kernel that does not know the request leaves the first error.
+        return if errno().raw_os_error() == Some(ESRCH) {
+            Ok(None)
+        } else {
+            Err(first)
+        };
     }
-    Ok(unsafe { File::from_raw_fd(fd as i32) })
+    let pid = info[2] as u32 as i32;
+    if info[0] & INFO_PID != 0 && pid > 0 {
+        Ok(Some(pid))
+    } else {
+        Err(first)
+    }
 }
 
-pub(super) fn stop(handle: &File) -> io::Result<()> {
+/// A signal through the handle reaches the child of this launch or nobody.
+/// A recycled numeric PID cannot redirect it to a new owner. ESRCH: the
+/// child has been reaped.
+pub(super) fn signal(handle: &File, signal: i32) -> io::Result<()> {
     const PIDFD_SEND_SIGNAL: i64 = 424;
-    // SAFETY: a live pidfd, SIGKILL, no siginfo and no flags. A recycled
-    // numeric PID cannot redirect the signal to its new owner.
-    if unsafe { syscall(PIDFD_SEND_SIGNAL, handle.as_raw_fd(), 9i32, 0usize, 0u32) } == 0 {
+    // SAFETY: an owned pidfd, a signal number, no siginfo and no flags.
+    if unsafe { syscall(PIDFD_SEND_SIGNAL, handle.as_raw_fd(), signal, 0usize, 0u32) } == 0 {
         Ok(())
     } else {
         Err(errno())
     }
 }
 
-pub(super) fn reap(pid: i32, block: bool) -> io::Result<Option<i32>> {
-    let mut word = 0;
+/// The wait status of the child behind the handle, in the form of waitpid.
+/// ECHILD: it is no child of this process any more.
+pub(super) fn reap(handle: &File, block: bool) -> io::Result<Option<i32>> {
+    const P_PIDFD: i32 = 3;
+    const WNOHANG: i32 = 1;
+    const WEXITED: i32 = 4;
     loop {
-        // SAFETY: a positive PID and a writable wait-status word. WNOHANG is 1.
-        let found = unsafe { waitpid(pid, &mut word, i32::from(!block)) };
-        if found == pid {
-            return Ok(Some(word));
-        }
-        if found == 0 {
-            return Ok(None);
+        // siginfo_t: si_code is word 2, si_pid word 4 and si_status word 6.
+        let mut info = [0i32; 32];
+        let flags = if block { WEXITED } else { WEXITED | WNOHANG };
+        // SAFETY: an owned pidfd and writable storage of siginfo_t's size.
+        if unsafe { waitid(P_PIDFD, handle.as_raw_fd() as u32, &mut info, flags) } == 0 {
+            let status = info[6];
+            return match (info[4], info[2]) {
+                (0, _) => Ok(None),
+                (_, 1) => Ok(Some((status & 255) << 8)), // CLD_EXITED
+                (_, 2) => Ok(Some(status & 127)),        // CLD_KILLED
+                (_, 3) => Ok(Some(status & 127 | 128)),  // CLD_DUMPED
+                _ => Err(io::Error::from_raw_os_error(5)),
+            };
         }
         let e = errno();
         if e.raw_os_error() != Some(4) {
