@@ -157,6 +157,44 @@ fn set_handlers() {
     }
 }
 
+/// glibc's `struct sigaction` on x86-64.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Action {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn sigaction(signal: i32, new: *const Action, old: *mut Action) -> i32;
+}
+
+/// Runs `look` and then puts back what this process did on every signal that the runtime's logger takes. For a
+/// process that loads the runtime library only to look at it, and may not have called [`install`] yet: Ctrl-C and
+/// SIGTERM end it afterwards as they did before.
+// TODO(rusty-bends-overhaul): behind `look` every signal of `TAKEN` has the action it had ahead of it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub fn kept<T>(look: impl FnOnce() -> T) -> T {
+    /// SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGPIPE and SIGTERM.
+    const TAKEN: [i32; 10] = [1, 2, 3, 4, 6, 7, 8, 11, 13, 15];
+    let before = TAKEN.map(|signal| {
+        let mut action = Action { handler: 0, mask: [0; 16], flags: 0, restorer: 0 };
+        // SAFETY: only reads the action, into room for a whole one.
+        (unsafe { sigaction(signal, std::ptr::null(), &mut action) } == 0).then_some((signal, action))
+    });
+    let seen = look();
+    for (signal, action) in before.into_iter().flatten() {
+        // SAFETY: the action that this process had a moment ago.
+        unsafe { sigaction(signal, &action, std::ptr::null_mut()) };
+    }
+    seen
+}
+
 #[allow(unsafe_code)]
 fn ignore_broken_pipe() {
     // SAFETY: `SIG_IGN` installs no code; it only changes the disposition.
@@ -371,6 +409,54 @@ mod tests {
     }
 
     extern "C" fn foreign_handler(_sig: i32) {}
+
+    /// The actions of the logger's signals, as numbers.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    fn actions() -> Vec<(usize, i32)> {
+        (1..=15).filter(|n| ![9, 10, 12, 14].contains(n)).map(|signal| {
+            let mut action = Action { handler: 0, mask: [0; 16], flags: 0, restorer: 0 };
+            // SAFETY: only reads the action.
+            assert_eq!(unsafe { sigaction(signal, std::ptr::null(), &mut action) }, 0);
+            // (glibc adds SA_RESTORER, 0x400_0000, to each action it sets)
+            (action.handler, action.flags & !0x400_0000)
+        }).collect()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_look_at_the_runtime_leaves_every_signal_as_it_was() {
+        const ALONE: &str = "TEST_KEPT_SIGNALS";
+        if std::env::var_os(ALONE).is_none() {
+            // (the actions hold for the whole process)
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+            return;
+        }
+        // before `install` and after it
+        for installed in [false, true] {
+            if installed {
+                install();
+            }
+            let before = actions();
+            let changed = kept(|| {
+                for signal_number in [1, 2, 3, 4, 6, 7, 8, 11, 13, 15] {
+                    // SAFETY: the handler does nothing.
+                    unsafe { signal(signal_number, foreign_handler as extern "C" fn(i32) as usize) };
+                }
+                // (the SDK's hook, which leaves SIGINT and SIGTERM to the logger ahead of `install`)
+                reassert();
+                actions()
+            });
+            assert_ne!(changed, before);
+            assert_eq!(actions(), before, "installed: {installed}");
+        }
+    }
 
     #[test]
     #[allow(unsafe_code)]
