@@ -2,13 +2,18 @@
 //! names another command. Stop at an unknown option before any model load.
 //! A command is named where its own parser reads an option, so options may
 //! stand before it. Help reads no input, writes no file and sets nothing up.
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
     command
         .args(args)
         .env_remove("GAUDIUM_MODEL")
+        .env_remove("GAUDIUM_MODEL_REGISTRY")
         .env_remove("GAUDIUM_KERNELS")
         .env_remove("GAUDIUM_H6")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT");
@@ -104,6 +109,8 @@ fn explicit_modes_and_help_still_select_their_command() {
         &["--model", "absent", "--help"],
         &["--chat", "-h"],
         &["--prompt", "hello", "--help"],
+        &["--mock-speed", "1", "--help"],
+        &["--context-radar", "--q3-direct", "absent", "--help"],
     ] {
         assert_usage(&output(args), args);
     }
@@ -137,6 +144,7 @@ fn a_line_without_a_command_is_refused_whatever_its_values_spell() {
         &["--check-placement", path, "--prompt", "--help"],
         &["--check-placement", path, "--nonexistent-command", "--help"],
         &["--check-placement", path, "--model", "absent"],
+        &["--check-placement", path, "--q3-direct", "absent", "--model", "absent"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -262,6 +270,11 @@ fn help_does_not_wait_for_standard_input() {
         &["--vision-suite", "/dev/stdin", "--", "--sampling", "oops"],
         &["--vision-suite", "/dev/stdin", "--", "--sampling", "oops", "--help"],
         &["--vision-suite", "/dev/stdin", "--", "--sampling", "0.7:x", "-h"],
+        // and incompatible forwarded options fail before reading the suite
+        &["--vision-suite", "/dev/stdin", "--", "--after-ids-file", "a", "--after-prompt-file", "b"],
+        &["--vision-suite", "/dev/stdin", "--", "--h6", "a", "--q3-direct", "b"],
+        &["--vision-suite", "/dev/stdin", "--", "--q4-save-readout", "out", "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"],
+        &["--vision-suite", "/dev/stdin", "--", "--g4-direct-check", "--force-tokens-file", "a", "--score-rows", "b"],
         // and so does a second suite
         &["--vision-suite", "absent", "--vision-suite", "/dev/stdin"],
         &["--vision-suite", "/dev/stdin", "--vision-suite", "/dev/stdin", "--help"],
@@ -305,6 +318,14 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "65"], "DFusion requires 1 <= rank <= max-rank"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-max-rank", "16", "--dfusion-rank", "48"], "DFusion requires 1 <= rank <= max-rank"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-prompts", "same", "--dfusion-eval", "same"], "distinct training and evaluation files"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--after-ids-file", "a", "--after-prompt-file", "b"], "give --after-ids-file or --after-prompt-file, not both"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--h6", "a", "--q3-direct", "b"], "select only one Direct backend"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--build-cache", "--h6", "a"], "Direct has no recipes to build"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--q4-save-prefill", "a", "--q4-resume-prefill", "b"], "restore prefill in a separate run"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--q4-save-readout", "out", "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"], "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--g4-direct-check", "--force-tokens-file", "a", "--score-rows", "b"], "--g4-direct-check runs one unforced greedy text prompt"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--spec", "bogus"], "unknown --spec method 'bogus'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--spec", "dflash2", "--tree", "4:1-2@2"], "--tree needs --spec mtp or --spec oracle"),
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -328,6 +349,10 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         &["--vision-suite", "absent", "--", "--dfusion-max-rank", "2"],
         &["--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-rank", "4"],
         &["--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48"],
+        &["--vision-suite", "absent", "--", "--dfusion-file", "--help"],
+        &["--vision-suite", "absent", "--", "--h6", "a"],
+        &["--vision-suite", "absent", "--", "--tree", "4:1-2@2"],
+        &["--vision-suite", "absent", "--", "--build-cache-chunks", "1"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -375,11 +400,19 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
     // and a whole line of DFusion's options that is in order passes: a server takes the global
-    // option and ends at what it lacks next, a generation refuses that option and ends there without it
+    // option once preflight succeeds and ends at what it lacks next, a generation refuses that
+    // option and ends there without it
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
+    // without `--kernels`, `--serve` fails preflight before global setup creates placement state
+    let no_kernels = [&["--check-placement", path, "--serve"][..], &whole[..]].concat();
+    assert_refused(&no_kernels, "missing --kernels");
+    assert!(!dir.exists(), "{no_kernels:?} created {path}");
+    let df_model = Checkpoint::qwen3("dfusion-whole");
+    let df_alias = format!("a={}", df_model.path());
     let front = ["--check-placement", path];
     for (front, mode, rest, by) in [
-        (&front[..], "--serve", &[][..], "missing --kernels"),
+        // (only an alias an option names takes a server's other global options)
+        (&front[..], "--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent", "--q3-direct-model", "a"][..], "--q3-direct-model needs an H6 file"),
         (&front, "--generate", &["--prompt-file", "absent"], "FAIL: Direct requires --generate first"),
         (&[], "--generate", &["--prompt-file", "absent"], "GENERATE FAIL: read --prompt-file absent"),
     ] {
@@ -551,6 +584,8 @@ fn help_does_not_create_files_or_install_global_options() {
         &["--check-placement", path, "--chat", "--generate", "--help"],
         &["--check-placement", path, "--make-cert", path, "--help"],
         &["--check-placement", path, "--vision-suite", "absent", "--out", path, "--help"],
+        &["--check-placement", path, "--q3-direct", "absent", "--help"],
+        &["--check-placement", path, "--q3-direct", "absent", "--build-cache", "--help"],
     ] {
         assert_usage(&output(args), args);
         assert!(!dir.exists(), "help created {path} for {args:?}");
@@ -579,6 +614,1617 @@ fn cache_maintenance_accepts_options_before_the_command() {
     ]);
     std::fs::remove_dir(&dir).unwrap();
     assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn task_help_is_focused_and_keeps_the_operator_reference_discoverable() {
+    let top = output(&["--help"]);
+    assert_usage(&top, &["--help"]);
+    let overview = String::from_utf8(top.stdout).unwrap();
+    assert!(overview.contains("--help-all") && !overview.contains("--flight-recorder"));
+    for (task, legacy, own, unrelated) in [
+        ("run", "--generate", "--temperature", "--port"),
+        ("serve", "--serve", "--model-ctx", "--sampling"),
+        ("embed", "--embed", "--pooling", "--port"),
+        ("inspect", "--inspect-model", "GGUF", "--precision"),
+    ] {
+        let args = [task, "--help"];
+        let page = output(&args);
+        assert_usage(&page, &args);
+        assert_eq!(page.stdout, output(&[legacy, "--help"]).stdout);
+        for front in [
+            &["--mind-reader"][..],
+            &["--mind-reader", "auto"],
+            &["--mind-reader", "./serve"],
+            &["--mind-reader", "first=run"],
+        ] {
+            let with_front = [front, &args].concat();
+            let help = output(&with_front);
+            assert_usage(&help, &with_front);
+            assert_eq!(page.stdout, help.stdout, "{with_front:?}");
+        }
+        let text = String::from_utf8(page.stdout).unwrap();
+        assert!(text.starts_with(&format!("Usage: gaudium {task}")));
+        assert!(text.contains(own) && !text.contains(unrelated), "{text}");
+    }
+    assert_eq!(output(&["--mind-reader", "-h"]).stdout, overview.as_bytes());
+    assert_refused(&["--mind-reader", "serve", "--invalid-test-argument"], "unknown --serve flag");
+    let full = output(&["--help-all"]);
+    assert_usage(&full, &["--help-all"]);
+    let full = String::from_utf8(full.stdout).unwrap();
+    assert!(full.contains("--make-cert") && full.contains("--flight-recorder"));
+}
+
+#[test]
+fn explicit_tasks_refuse_malformed_options_before_model_access() {
+    for (args, error) in [
+        (
+            &["run", "--max-new", "--chat"][..],
+            "missing value for --max-new",
+        ),
+        (&["run", "--prompt"], "missing value for --prompt"),
+        (&["run", "--model=x", "--model", "y"], "duplicate --model"),
+        (&["run", "-v", "--verbose"], "duplicate --verbose"),
+        (&["run", "--chat=yes"], "--chat does not take a value"),
+        (
+            &["run", "--prompt", "--serve", "--unknown"],
+            "unknown argument '--unknown'",
+        ),
+        (
+            &["run", "--system", "--help", "--unknown"],
+            "unknown argument '--unknown'",
+        ),
+        (
+            &["run", "--sampling=0.7:x", "--help"],
+            "invalid --sampling '0.7:x'",
+        ),
+        (
+            &["serve", "--model", "a=x", "--model", "a=y"],
+            "duplicate --model for alias 'a'",
+        ),
+        (
+            &["serve", "--model", "a="],
+            "--model expects <dir> or <id>=<dir>",
+        ),
+        (
+            &["serve", "--model-ctx", "a=4096", "--model-ctx=a=8192"],
+            "duplicate --model-ctx for alias 'a'",
+        ),
+        (
+            &["serve", "--model", "a=x", "--model-ctx", "b=4096"],
+            "unknown model alias 'b'",
+        ),
+        (
+            &["serve", "--parallel", "1", "--parallel", "2"],
+            "duplicate --parallel",
+        ),
+        (
+            &["embed", "--pooling", "mean", "--pooling", "last"],
+            "duplicate --pooling",
+        ),
+        (&["run", "--h6=a", "--h6", "b"], "duplicate --h6"),
+        (&["run", "--h6="], "--h6 requires an H6 file"),
+        (&["run", "--h6", "--chat"], "missing value for --h6"),
+        (&["run", "--h6=--chat"], "missing --model"),
+        (&["embed", "--q3-direct=a", "--q3-direct=b"], "duplicate --q3-direct"),
+        (
+            &["serve", "--q3-direct-model", "a", "--q3-direct-model=a"],
+            "duplicate --q3-direct-model for alias 'a'",
+        ),
+        (
+            &["serve", "--model", "a=x", "--q3-direct-model=b"],
+            "unknown model alias 'b'",
+        ),
+        (&["inspect"], "inspect requires one checkpoint path"),
+        (
+            &["inspect", "x", "y"],
+            "inspect requires one checkpoint path",
+        ),
+    ] {
+        assert_refused(args, error);
+    }
+    // (an offline build takes the global option, and the value of another names no engine)
+    assert_refused(
+        &[
+            "--no-comm-layer",
+            "--generate",
+            "--build-cache",
+            "--prompt-file",
+            "--q4-direct",
+        ],
+        "read --prompt-file",
+    );
+}
+
+#[test]
+fn task_preflight_refuses_invalid_settings_before_global_setup() {
+    let placement =
+        std::env::temp_dir().join(format!("gaudium-cli-preflight-{}", std::process::id()));
+    assert!(!placement.exists());
+    let model = "--model=absent";
+    let kernels = "--kernels=absent";
+    for (args, error) in [
+        (&["embed", model][..], "provide at least one --prompt"),
+        (&["embed", "--prompt=text"], "missing --model"),
+        (&["embed", model, "--prompt=text"], "missing --kernels"),
+        (
+            &["embed", model, "--mock-engine", "--prompt=text", "--precision=fp8"],
+            "FP8 embedding weights require a Direct load",
+        ),
+        (
+            &["embed", model, "--mock-engine", "--prompt=text", "--h6=absent"],
+            "Direct embeddings have no recipes to build and no mock engine",
+        ),
+        (
+            &["embed", model, kernels, "--prompt=text"],
+            "no config.json or params.json in absent",
+        ),
+        (
+            &["serve", model, kernels],
+            "no config.json or params.json in absent",
+        ),
+        (
+            &["serve", model, "--mock-engine", "--dfusion-file=absent"],
+            "DFusion needs a live generation engine",
+        ),
+        (
+            &["run", model, kernels, "--prompt-file=absent"],
+            "no config.json or params.json in absent",
+        ),
+        (
+            &["run", model, kernels, "--system=--q4-direct"],
+            "no config.json or params.json in absent",
+        ),
+        (&["serve", model], "missing --kernels"),
+        (
+            &["serve", model, kernels, "--mock-speed=20"],
+            "--mock-speed needs --mock-engine",
+        ),
+        (
+            &["serve", model, kernels, "--batch-max-requests=3"],
+            "need --batch-dir",
+        ),
+        (
+            &["serve", model, kernels, "--card-telemetry-device=0"],
+            "--card-telemetry-device needs --card-telemetry",
+        ),
+        (
+            &["serve", model, kernels, "--dfusion-rank=4"],
+            "DFusion options require --dfusion-file",
+        ),
+        (
+            &[
+                "serve",
+                model,
+                kernels,
+                "--stop-limit=320",
+                "--stop-limit=5",
+            ],
+            "duplicate --stop-limit",
+        ),
+        (
+            &["run", model, kernels, "--score-rows=absent"],
+            "--score-rows needs --force-tokens-file",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--dfusion-file=absent",
+                "--dfusion-rank=no",
+            ],
+            "invalid --dfusion-rank 'no'",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--after-prompt-file=absent",
+                "--after-ids-file=absent",
+            ],
+            "give --after-ids-file or --after-prompt-file",
+        ),
+        (
+            &["run", model, kernels, "--build-cache-chunks=1"],
+            "--build-cache-chunks needs --build-cache",
+        ),
+        (
+            &["run", model, kernels, "--g4-direct=absent"],
+            "Direct requires --generate first or --serve first without global runtime options",
+        ),
+        (
+            &["run", model, kernels, "--ik2-direct=absent"],
+            "Direct requires --generate first or --serve first without global runtime options",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--prompt-ids-file=absent",
+                "--prompt-ids=42",
+            ],
+            "Put --prompt-ids first to keep both requests",
+        ),
+        (
+            &["inspect", "absent", "extra"],
+            "inspect requires one checkpoint path",
+        ),
+    ] {
+        let args = [
+            &["--check-placement", placement.to_str().unwrap()][..],
+            args,
+        ]
+        .concat();
+        assert_refused(&args, error);
+        assert!(!placement.exists(), "{args:?} applied global setup");
+    }
+}
+
+#[test]
+fn unsupported_request_combinations_are_refused_before_global_setup() {
+    let work = Checkpoint::empty("unsupported-combos");
+    let placement = work.0.join("placement");
+    let readout = work.0.join("readout.bin");
+    let scores = work.0.join("scores.bin");
+    let placement_s = placement.to_str().unwrap();
+    let readout_s = readout.to_str().unwrap();
+    let scores_s = scores.to_str().unwrap();
+    let common = ["--model", "absent", "--kernels", "absent"];
+
+    for mode in ["run", "--generate"] {
+        for (extra, expected) in [
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"][..],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-direct", "absent", "--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids-file", "first.ids", "--prompt-ids-file", "second.ids"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--repeat", "2"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--after-ids-file", "second.ids"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--g4-direct-check", "--force-tokens-file", "absent", "--score-rows", scores_s],
+                "--g4-direct-check runs one unforced greedy text prompt",
+            ),
+            (
+                &["--g4-direct", "absent", "--g4-direct-check", "--force-tokens-file", "absent", "--score-rows", scores_s],
+                "--g4-direct-check runs one unforced greedy text prompt",
+            ),
+            (
+                &["--g4-direct-check", "--force-tokens-file", "absent"],
+                "--g4-direct-check runs one unforced greedy text prompt",
+            ),
+            (
+                &["--g4-direct-check", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"],
+                "--g4-direct-check runs one prompt",
+            ),
+            (
+                &["--after-ids-file", "a", "--after-prompt-file", "b"],
+                "give --after-ids-file or --after-prompt-file, not both",
+            ),
+            (
+                &["--score-rows", scores_s],
+                "--score-rows needs --force-tokens-file",
+            ),
+            (
+                &["--build-cache-chunks", "1"],
+                "--build-cache-chunks needs --build-cache",
+            ),
+            (
+                &["--h6", "a", "--q3-direct", "b"],
+                "select only one Direct backend",
+            ),
+            (
+                &["--build-cache", "--h6", "a"],
+                "Direct has no recipes to build",
+            ),
+        ] {
+            let args = [&["--check-placement", placement_s, mode][..], &common[..], extra].concat();
+            assert_refused(&args, expected);
+            assert!(!placement.exists(), "{args:?} applied global setup");
+            assert!(!readout.exists() && !scores.exists(), "{args:?} created output file");
+        }
+    }
+}
+
+#[test]
+fn inline_prompt_ids_can_be_followed_by_a_file_request() {
+    let model = Checkpoint::qwen3("inline-ids");
+    assert_refused(
+        &[
+            "run",
+            "--model",
+            model.path(),
+            "--kernels=absent",
+            "--h6=absent",
+            "--prompt-ids=42",
+            "--prompt-ids-file=absent",
+        ],
+        "read --prompt-ids-file absent",
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn task_run_reaches_the_existing_direct_plan_validator() {
+    let model = Checkpoint::empty("direct-plan");
+    model.write("config.json", include_bytes!("data/qwen4-moe.json"));
+    for selector in ["--q4-direct=absent", "--h6=absent"] {
+        let args = [
+            "run",
+            "--model",
+            model.path(),
+            "--kernels=absent",
+            selector,
+            "--q4-direct-plan=token",
+        ];
+        assert_refused(
+            &args,
+            "--q4-direct-plan token needs --q4-direct-g2r1 reports",
+        );
+        let args = [
+            &args[..],
+            &["--q4-direct-g2r1=reports", "--prompt-file=absent"],
+        ]
+        .concat();
+        assert_refused(&args, "read --prompt-file absent");
+    }
+}
+
+#[test]
+fn recipe_build_spellings_reach_generation_input_preflight() {
+    let model = Checkpoint::qwen3("recipe-build");
+    for request in [
+        &["--build-cache", "--prompt-file", "absent"][..],
+        &[
+            "run",
+            "--model",
+            model.path(),
+            "--kernels=absent",
+            "--build-cache",
+            "--prompt-file=absent",
+        ],
+    ] {
+        assert_refused(request, "read --prompt-file absent");
+    }
+}
+
+/// A missing checkpoint ends every spelling of a generation with no score file, before a global
+/// option takes effect.
+#[test]
+fn a_missing_checkpoint_publishes_no_score_file() {
+    let work = Checkpoint::empty("missing-model");
+    work.write("forced.txt", b"7\n");
+    let (forced, scores) = (work.0.join("forced.txt"), work.0.join("rows.bin"));
+    let placement = work.0.join("placement");
+    let absent = work.0.join("absent");
+    let front = ["--check-placement", placement.to_str().unwrap()];
+    // `run` looks at the checkpoint first. `--generate` cannot, and refuses the option by itself.
+    for (front, mode, by) in [
+        (&front[..], "run", "no config.json or params.json in"),
+        (&front, "--generate", "without global runtime options"),
+        (&[], "--generate", "no config.json or params.json in"),
+    ] {
+        let args = [
+            mode,
+            "--model",
+            absent.to_str().unwrap(),
+            "--kernels",
+            "absent",
+            "--prompt",
+            "text",
+            "--force-tokens-file",
+            forced.to_str().unwrap(),
+            "--score-rows",
+            scores.to_str().unwrap(),
+        ];
+        assert_refused(&[front, &args].concat(), by);
+        assert!(!scores.exists() && !placement.exists(), "{mode}");
+    }
+}
+
+/// The checkpoint selects the engine in a task as in its older spelling, from `--h6` or the
+/// environment, and an engine named by hand ends the same.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn tasks_select_the_direct_engine_of_the_checkpoint() {
+    let model = Checkpoint::qwen3("automatic");
+    let named = format!("a={}", model.path());
+    for (task, legacy, own, by) in [
+        ("run", "--generate", &["--model", model.path(), "--prompt", "text", "--kv-scales", "absent"][..], "reads no K/V scale table"),
+        ("serve", "--serve", &["--model", &named], "needs an H6 file"),
+    ] {
+        let run = |mode: &str, more: &[&str], h6: Option<&str>| {
+            let mut cmd = command(&[&[mode], own, &["--kernels", "absent"], more].concat());
+            if let Some(h6) = h6 {
+                cmd.env("GAUDIUM_H6", h6);
+            }
+            let result = cmd.output().unwrap();
+            assert!(!result.status.success(), "{mode}");
+            String::from_utf8(result.stderr).unwrap()
+        };
+        let want = run(legacy, &["--h6", "absent"], None);
+        assert!(want.contains(by), "{want}");
+        assert_eq!(run(task, &["--h6=absent"], None), want);
+        assert_eq!(run(task, &[], Some("absent")), want);
+        let by_hand: &[&str] = if task == "serve" { &["--q3-direct=absent", "--q3-direct-model=a"] } else { &["--q3-direct=absent"] };
+        assert_eq!(run(task, by_hand, None), want);
+        assert!(run(task, &[], None).contains("Direct needs an H6 file"), "{task}");
+    }
+    // a tap needs the profile of the engine the checkpoint selects, also after an option whose
+    // value is left out before the task
+    for front in [&["--mind-reader"][..], &["--context-radar"]] {
+        let args = [front, &["run", "--model", model.path(), "--kernels=absent", "--h6=absent", "--direct-nic=/absent"]].concat();
+        assert_refused(&args[..args.len() - 1], "Direct NIC taps require --direct-nic");
+        assert_refused(&[&args[..], &["--kv-scales=absent"]].concat(), "reads no K/V scale table");
+    }
+    assert_refused(
+        &["run", "--model", model.path(), "--kernels=absent", "--h6=absent", "--g4-direct-check"],
+        "--g4-direct-check requires --g4-direct",
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn task_run_applies_weight_patch_probes_steering_and_prompt_store_after_preflight() {
+    let q3 = Checkpoint::qwen3_bf16("run-globals-q3");
+    let q4 = Checkpoint::qwen4("run-globals-q4");
+    let edit = q3.0.join("edit.json");
+    let bad_tensor = q3.0.join("bad-tensor.json");
+    let probes = q3.0.join("probes.json");
+    let steer = q3.0.join("steer.json");
+    let store_dir = q3.0.join("prompt-store");
+    let placement = q3.0.join("placement");
+    let absent = q3.0.join("absent.json");
+    std::fs::create_dir(&store_dir).unwrap();
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_tensor,
+        r#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"no_such.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &probes,
+        r#"{"format":"gaudium-probes-1","layer":0,"hidden":4,"x_base":128,"probes":[{"name":"p","applies_to":"token","unit":0.01,"bias":0.0,"weights":"AQAAAA==","held_out":{"rows":10,"accuracy":0.9,"baseline":0.5,"auc":0.9}}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &steer,
+        r#"{"format":"gaudium-patch-1","name":"dimmer","title":"Refusal dimmer","model":"m","hidden":4,"x_base":128,"steer":{"layers":[{"layer":0,"direction":"AACAPwAAAAAAAAAAAAAAAA==","mean_base":2.0,"std_base":1.5,"mean_target":10.0}]}}"#,
+    )
+    .unwrap();
+
+    // 1. `--weight-patch` installs cleanly on `run` (never "already configured") and reaches
+    //    both `weight_patch::view::direct` and `--build-cache` weight-load admission.
+    for selector in ["--h6", "--q3-direct"] {
+        let args = [
+            "--weight-patch",
+            bad_tensor.to_str().unwrap(),
+            "run",
+            "--model",
+            q3.path(),
+            "--kernels",
+            "absent",
+            selector,
+            "absent",
+            "--prompt",
+            "text",
+        ];
+        let run_err = String::from_utf8(output(&args).stderr).unwrap();
+        assert!(!run_err.contains("already configured"), "{selector}: {run_err}");
+        assert!(
+            run_err.contains("the checkpoint has no tensor 'no_such.weight'"),
+            "{selector}: {run_err}"
+        );
+        let mut legacy = args;
+        legacy[2] = "--generate";
+        assert_eq!(run_err, String::from_utf8(output(&legacy).stderr).unwrap(), "{selector}");
+    }
+    for mode in ["run", "--generate"] {
+        assert_refused(
+            &[
+                "--weight-patch",
+                edit.to_str().unwrap(),
+                mode,
+                "--model",
+                q3.path(),
+                "--kernels",
+                "absent",
+                "--build-cache",
+                "--prompt",
+                "text",
+            ],
+            "--weight-patch requires a weight load",
+        );
+    }
+
+    // 2. `--prompt-store` reaches `Qwen3Config` on `run` (refused for embedding loads and checked
+    //    on ordinary generation just like `--generate`).
+    for mode in ["run", "--generate"] {
+        assert_refused(
+            &[
+                "--prompt-store",
+                store_dir.to_str().unwrap(),
+                mode,
+                "--model",
+                q3.path(),
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+                "--embeddings",
+                "--prompt",
+                "text",
+            ],
+            "--prompt-store is not honoured for Direct Qwen3 embeddings",
+        );
+        assert_refused(
+            &[
+                "--prompt-store",
+                edit.to_str().unwrap(),
+                mode,
+                "--model",
+                q3.path(),
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+                "--prompt",
+                "text",
+            ],
+            "--prompt-store",
+        );
+    }
+
+    // 3. `--steer` reaches `Qwen3Config` on `run` (hidden-width check fires before card access).
+    for selector in ["--h6", "--q3-direct"] {
+        for mode in ["run", "--generate"] {
+            assert_refused(
+                &[
+                    "--steer",
+                    steer.to_str().unwrap(),
+                    mode,
+                    "--model",
+                    q3.path(),
+                    "--kernels",
+                    "absent",
+                    selector,
+                    "absent",
+                    "--prompt",
+                    "text",
+                ],
+                "--steer: patch 'dimmer' is for hidden=4 at layer 0",
+            );
+        }
+    }
+
+    // 4. `--mind-reader` reaches `Qwen3Config` on `run` (probe hidden-width check fires before card access).
+    let nic_dir = q4.path();
+    for selector in ["--h6", "--q4-direct"] {
+        let mut args = [
+            "--mind-reader",
+            probes.to_str().unwrap(),
+            "run",
+            "--model",
+            q4.path(),
+            "--kernels",
+            "absent",
+            selector,
+            "absent",
+            "--q4-direct-g2r1",
+            "reports",
+            "--q4-direct-plan",
+            "token",
+            "--q4-direct-nic",
+            nic_dir,
+            "--prompt",
+            "text",
+        ];
+        let run_err = String::from_utf8(output(&args).stderr).unwrap();
+        assert!(
+            run_err.contains("--mind-reader")
+                && run_err.contains("hidden states of 4 values")
+                && run_err.contains("this model has 4 layers and 8192"),
+            "{selector}: {run_err}"
+        );
+        args[2] = "--generate";
+        assert_eq!(run_err, String::from_utf8(output(&args).stderr).unwrap(), "{selector}");
+    }
+
+    // 5. Invalid `run` options still fail before global setup (no patch file read, no placement dir created).
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "run",
+            "--model",
+            q3.path(),
+            "--kernels",
+            "absent",
+            "--q4-direct",
+            "absent",
+            "--prompt",
+            "text",
+        ],
+        "conflicts with the checkpoint",
+    );
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "run",
+            "--model",
+            q4.path(),
+            "--kernels",
+            "absent",
+            "--h6",
+            "absent",
+            "--q4-direct-plan",
+            "token",
+            "--prompt",
+            "text",
+        ],
+        "--q4-direct-plan token needs --q4-direct-g2r1 reports",
+    );
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "--check-placement",
+            placement.to_str().unwrap(),
+            "run",
+            "--model",
+            q3.path(),
+            "--kernels",
+            "absent",
+            "--build-cache",
+            "--q4-direct-plan",
+            "token",
+            "--prompt",
+            "text",
+        ],
+        "--q4-direct-g2r1 and --q4-direct-plan require --q4-direct",
+    );
+    assert!(!placement.exists(), "invalid run option applied global setup");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() {
+    let q3 = Checkpoint::qwen3_bf16("serve-patch-q3");
+    let q4 = Checkpoint::qwen4("serve-patch-q4");
+    let edit = q3.0.join("edit.json");
+    let bad_tensor = q3.0.join("bad-tensor.json");
+    let placement = q3.0.join("placement");
+    let absent = q3.0.join("absent.json");
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_tensor,
+        r#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"no_such.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    let named_q3 = format!("a={}", q3.path());
+    let named_q4 = format!("a={}", q4.path());
+    let edit_s = edit.to_str().unwrap();
+    let edit_for_a = format!("a={edit_s}");
+
+    // 1. Automatic single-model routed serving (`--h6` and `GAUDIUM_H6`, `serve` and `--serve`)
+    //    accepts `--weight-patch` and `--allow-runtime-patch` and reaches routed H6 validation,
+    //    matching an explicit routed alias.
+    for flag in ["--weight-patch", "--allow-runtime-patch"] {
+        for value in [edit_s, edit_for_a.as_str()] {
+            let explicit = output(&[
+                flag,
+                value,
+                "serve",
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--q3-direct",
+                "absent",
+                "--q3-direct-model",
+                "a",
+            ]);
+            let want = String::from_utf8(explicit.stderr).unwrap();
+            assert!(!explicit.status.success() && want.contains("--q3-direct-model needs an H6 file"), "{flag} {value}: {want}");
+
+            for mode in ["serve", "--serve"] {
+                let via_flag = output(&[
+                    flag,
+                    value,
+                    mode,
+                    "--model",
+                    &named_q3,
+                    "--kernels",
+                    "absent",
+                    "--h6",
+                    "absent",
+                ]);
+                let via_flag_err = String::from_utf8(via_flag.stderr).unwrap();
+                assert_eq!(via_flag_err, want, "{flag} {value} {mode} --h6");
+
+                let via_env = command(&[flag, value, mode, "--model", &named_q3, "--kernels", "absent"])
+                    .env("GAUDIUM_H6", "absent")
+                    .output()
+                    .unwrap();
+                let via_env_err = String::from_utf8(via_env.stderr).unwrap();
+                assert_eq!(via_env_err, want, "{flag} {value} {mode} GAUDIUM_H6");
+            }
+        }
+    }
+
+    // 2. Routed `weight_patch::validate_server` actually validates automatic single-model aliases.
+    for mode in ["serve", "--serve"] {
+        assert_refused(
+            &[
+                "--weight-patch",
+                bad_tensor.to_str().unwrap(),
+                mode,
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+            ],
+            "the checkpoint has no tensor 'no_such.weight'",
+        );
+        assert_refused(
+            &[
+                "--allow-runtime-patch",
+                &format!("other={edit_s}"),
+                mode,
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+            ],
+            "weight patches: unknown model 'other'",
+        );
+        assert_refused(
+            &[
+                "--weight-patch",
+                edit_s,
+                mode,
+                "--model",
+                &named_q3,
+                "--mock-engine",
+                "--h6",
+                "absent",
+            ],
+            "weight patches require a real weight load",
+        );
+    }
+
+    // 3. Inferred routed serving with taps still enforces a parsed NIC profile before setup,
+    //    and accepts weight edits once the profile is given.
+    let no_profile = output(&[
+        "--weight-patch",
+        absent.to_str().unwrap(),
+        "--context-radar",
+        "serve",
+        "--model",
+        &named_q3,
+        "--kernels",
+        "absent",
+        "--h6",
+        "absent",
+    ]);
+    assert_eq!(no_profile.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&no_profile.stderr).contains("Direct NIC taps require --direct-nic"),
+        "{}",
+        String::from_utf8_lossy(&no_profile.stderr)
+    );
+    assert_refused(
+        &[
+            "--weight-patch",
+            edit_s,
+            "--context-radar",
+            "serve",
+            "--model",
+            &named_q3,
+            "--kernels",
+            "absent",
+            "--h6",
+            "absent",
+            "--direct-nic",
+            q3.path(),
+        ],
+        "--q3-direct-model needs an H6 file",
+    );
+
+    // 4. Actual standalone server routes (inferred diagnostic Qwen4 and explicit standalone Qwen3)
+    //    still refuse weight edits and global overrides before global setup.
+    for front in [
+        &["--weight-patch", absent.to_str().unwrap()][..],
+        &["--allow-runtime-patch", absent.to_str().unwrap()],
+        &["--check-placement", placement.to_str().unwrap()],
+    ] {
+        let diag_q4 = output(&[
+            front,
+            &[
+                "serve",
+                "--model",
+                &named_q4,
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+                "--q4-direct-plan",
+                "windowed",
+            ],
+        ].concat());
+        assert_eq!(diag_q4.status.code(), Some(2), "{front:?}");
+        assert!(
+            String::from_utf8_lossy(&diag_q4.stderr).contains("without global runtime options"),
+            "{front:?}: {}",
+            String::from_utf8_lossy(&diag_q4.stderr)
+        );
+        assert!(!placement.exists(), "{front:?} created placement dir");
+
+        let standalone_q3 = output(&[
+            front,
+            &[
+                "serve",
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--q3-direct",
+                "absent",
+            ],
+        ].concat());
+        assert_eq!(standalone_q3.status.code(), Some(2), "{front:?}");
+        assert!(
+            String::from_utf8_lossy(&standalone_q3.stderr).contains("without global runtime options"),
+            "{front:?}: {}",
+            String::from_utf8_lossy(&standalone_q3.stderr)
+        );
+        assert!(!placement.exists(), "{front:?} created placement dir");
+    }
+
+    // 5. Invalid automatic `serve` (missing H6) fails before global setup (no placement dir, no patch read).
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "--check-placement",
+            placement.to_str().unwrap(),
+            "serve",
+            "--model",
+            &named_q3,
+            "--kernels",
+            "absent",
+        ],
+        "Direct needs an H6 file",
+    );
+    assert!(!placement.exists(), "invalid serve option applied global setup");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_stay_refused() {
+    let q3 = Checkpoint::qwen3_bf16("load-threads-q3");
+    let q3_no_tok = Checkpoint::empty("load-threads-q3-notok");
+    q3_no_tok.write(
+        "config.json",
+        br#"{
+        "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+        "hidden_size": 1024, "intermediate_size": 2048, "vocab_size": 512,
+        "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 2,
+        "head_dim": 128, "max_position_embeddings": 32768
+    }"#,
+    );
+    let q4 = Checkpoint::qwen4("load-threads-q4");
+    let edit = q3.0.join("edit.json");
+    let placement = q3.0.join("placement");
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    let named_q3 = format!("a={}", q3.path());
+    let named_q4 = format!("a={}", q4.path());
+    let edit_s = edit.to_str().unwrap();
+    let place_s = placement.to_str().unwrap();
+
+    // 1. `--load-threads` is accepted on explicit Direct generation, standalone serving,
+    //    routed serving, embedding and FP8 calibration, matching the plain command.
+    for (args, expected) in [
+        (
+            vec!["run", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text", "--kv-scales", "absent"],
+            "reads no K/V scale table",
+        ),
+        (
+            vec!["--generate", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text", "--kv-scales", "absent"],
+            "reads no K/V scale table",
+        ),
+        (
+            vec!["--generate", "--model", q4.path(), "--kernels", "absent", "--q4-direct", "absent", "--prompt", "text", "--q4-direct-plan", "token"],
+            "--q4-direct-plan token needs --q4-direct-g2r1 reports",
+        ),
+        (
+            vec!["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent", "--parallel", "2"],
+            "--serve --q3-direct requires an external lease",
+        ),
+        (
+            vec!["serve", "--model", &named_q4, "--kernels", "absent", "--h6", "absent", "--q4-direct-plan", "windowed"],
+            "--serve --q4-direct needs an H6 file",
+        ),
+        (
+            vec!["serve", "--model", &named_q3, "--kernels", "absent", "--h6", "absent"],
+            "--q3-direct-model needs an H6 file",
+        ),
+        (
+            vec!["embed", "--model", q3_no_tok.path(), "--kernels", "absent", "--h6", "absent", "--prompt", "hello"],
+            "no tokenizer",
+        ),
+        (
+            vec!["--embed", "hello", "--model", q3_no_tok.path(), "--kernels", "absent", "--q3-direct", "absent"],
+            "no tokenizer",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt-file", "absent"],
+            "read --prompt-file absent",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--h6", "absent", "--prompt-file", "absent"],
+            "read --prompt-file absent",
+        ),
+    ] {
+        let plain = String::from_utf8(output(&args).stderr).unwrap();
+        let with_threads = String::from_utf8(output(&[&["--load-threads", "4"][..], &args].concat()).stderr).unwrap();
+        assert!(!with_threads.contains("without global runtime options"), "{args:?}: {with_threads}");
+        assert!(with_threads.contains(expected), "{args:?}: {with_threads}");
+        assert_eq!(with_threads, plain, "{args:?}");
+    }
+    // Also allowed alongside valid standalone controls like `--weight-patch` on `run`, and with mock embed.
+    let mock_embed = output(&[
+        "--load-threads", "4", "embed", "--model", q3.path(), "--mock-engine", "--prompt", "two words",
+    ]);
+    assert!(mock_embed.status.success(), "{}", String::from_utf8_lossy(&mock_embed.stderr));
+    assert_refused(
+        &[
+            "--load-threads", "4", "--weight-patch", edit_s, "run", "--model", q3.path(),
+            "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text", "--kv-scales", "absent",
+        ],
+        "reads no K/V scale table",
+    );
+
+    // 2. Unsupported global options remain refused (even beside `--load-threads`) without creating placement state.
+    for (front, cmd) in [
+        (
+            &["--load-threads", "4", "--check-placement", place_s][..],
+            &["run", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text"][..],
+        ),
+        (
+            &["--load-threads", "4", "--no-comm-layer"],
+            &["--generate", "--model", q4.path(), "--kernels", "absent", "--q4-direct", "absent", "--prompt", "text"],
+        ),
+        (
+            &["--load-threads", "4", "--check-placement", place_s],
+            &["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--weight-patch", edit_s],
+            &["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--check-placement", place_s],
+            &["embed", "--model", q3.path(), "--kernels", "absent", "--h6", "absent", "--prompt", "hello"],
+        ),
+        (
+            &["--load-threads", "4", "--weight-patch", edit_s],
+            &["--embed", "hello", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--context-radar"],
+            &["embed", "--model", q3.path(), "--kernels", "absent", "--h6", "absent", "--prompt", "hello"],
+        ),
+        (
+            &["--load-threads", "4", "--check-placement", place_s],
+            &["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--context-radar"],
+            &["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--h6", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--mme-firmware", "missing"],
+            &["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--h6", "absent"],
+        ),
+    ] {
+        let out = output(&[front, cmd].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{front:?} {cmd:?}: {stderr}");
+        assert!(stderr.contains("without global runtime options"), "{front:?} {cmd:?}: {stderr}");
+        assert!(!placement.exists(), "{front:?} {cmd:?} created placement dir");
+    }
+
+    // 3. Calibration conflicts fail before process state install (never creating placement state).
+    for (args, expected) in [
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q4-direct", "absent"],
+            "conflicts with the checkpoint",
+        ),
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--ik2-direct", "absent"],
+            "has no FP8 activation scale collector",
+        ),
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--check", "a", "--out", "b"],
+            "--check measures a table and writes none",
+        ),
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--h6", "a", "--q3-direct", "b"],
+            "only one Direct backend",
+        ),
+    ] {
+        assert_refused(&args, expected);
+        assert!(!placement.exists(), "{args:?} created placement dir");
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
+    let g4 = Checkpoint::gemma4("legacy-serve-g4");
+    let q3 = Checkpoint::qwen3_bf16("legacy-serve-q3");
+    let q4 = Checkpoint::qwen4("legacy-serve-q4");
+    let edit = g4.0.join("edit.json");
+    let bad_tensor = g4.0.join("bad-tensor.json");
+    let placement = g4.0.join("placement");
+    let absent = g4.0.join("absent.json");
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_tensor,
+        r#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"no_such.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    let edit_s = edit.to_str().unwrap();
+    let edit_for_a = format!("a={edit_s}");
+    let bad_s = bad_tensor.to_str().unwrap();
+    let place_s = placement.to_str().unwrap();
+    let absent_s = absent.to_str().unwrap();
+    let named_g4 = format!("a={}", g4.path());
+    let named_q3 = format!("a={}", q3.path());
+    let named_q3_b = format!("b={}", q3.path());
+    let named_q4 = format!("a={}", q4.path());
+    let named_q4_b = format!("b={}", q4.path());
+
+    // 1. Legacy family selectors that produce routed aliases (`--g4-direct`, non-diagnostic
+    //    `--q4-direct`, `--q3-direct --dfusion-file`, and multi-model `--q3-direct`) accept
+    //    `--weight-patch` and `--allow-runtime-patch` on both `serve` and `--serve` and reach
+    //    routed validation + H6 checks instead of failing the standalone guard.
+    for (selector_args, explicit_alias_flag, expected_h6) in [
+        (
+            vec!["--g4-direct", "absent", "--model", &named_g4],
+            Some("--g4-direct-model"),
+            "--g4-direct-model needs an H6 file",
+        ),
+        (
+            vec!["--q4-direct", "absent", "--model", &named_q4],
+            Some("--q4-direct-model"),
+            "--q4-direct-model needs an H6 file",
+        ),
+        (
+            vec!["--q3-direct", "absent", "--dfusion-file", "absent", "--model", &named_q3],
+            Some("--q3-direct-model"),
+            "--q3-direct-model needs an H6 file",
+        ),
+        (
+            vec!["--q3-direct", "absent", "--model", &named_q3, "--model", &named_q3_b],
+            None,
+            "--q3-direct-model needs an H6 file",
+        ),
+    ] {
+        for flag in ["--weight-patch", "--allow-runtime-patch"] {
+            for value in [edit_s, edit_for_a.as_str()] {
+                for mode in ["serve", "--serve"] {
+                    let args = [
+                        &[flag, value, mode][..],
+                        &selector_args,
+                        &["--kernels", "absent"],
+                    ]
+                    .concat();
+                    let err = String::from_utf8(output(&args).stderr).unwrap();
+                    assert!(
+                        err.contains(expected_h6),
+                        "{args:?}: {err}"
+                    );
+                    if let Some(alias_flag) = explicit_alias_flag {
+                        let explicit_args = [
+                            &args[..],
+                            &[alias_flag, "a"],
+                        ]
+                        .concat();
+                        assert_eq!(
+                            err,
+                            String::from_utf8(output(&explicit_args).stderr).unwrap(),
+                            "{args:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Routed validation runs on `serve --g4-direct` and `--serve --g4-direct`.
+    for mode in ["serve", "--serve"] {
+        assert_refused(
+            &[
+                "--weight-patch",
+                bad_s,
+                mode,
+                "--g4-direct",
+                "absent",
+                "--model",
+                &named_g4,
+                "--kernels",
+                "absent",
+            ],
+            "the checkpoint has no tensor 'no_such.weight'",
+        );
+        assert_refused(
+            &[
+                "--allow-runtime-patch",
+                &format!("other={edit_s}"),
+                mode,
+                "--g4-direct",
+                "absent",
+                "--model",
+                &named_g4,
+                "--kernels",
+                "absent",
+            ],
+            "weight patches: unknown model 'other'",
+        );
+    }
+
+    // 2. Genuinely standalone routes and missing NIC profiles still fail before global setup
+    //    on BOTH `serve` and `--serve` (no placement dir created, no patch file read).
+    for mode in ["serve", "--serve"] {
+        for (front, cmd, expected) in [
+            // Standalone Q3 (`--q3-direct` without DFusion on one model)
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s][..],
+                &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"][..],
+                "without global runtime options",
+            ),
+            (
+                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            // Standalone diagnostic Q4 (both explicit `--q4-direct` and inferred `--h6`)
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--q4-direct", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            (
+                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--h6", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            // A routed server takes weight edits, and no other option a Direct owner does not take:
+            // explicit `--g4-direct`, multi-model `--q3-direct` and an inferred single alias
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            (
+                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--q3-direct", "absent", "--model", &named_q3, "--model", &named_q3_b, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            // Explicit routed `--g4-direct` with taps but no `--direct-nic`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
+                "Direct NIC taps require --direct-nic",
+            ),
+            // Inferred routed alias with taps but no NIC profile (Q3 and Q4)
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
+                "Direct NIC taps require --direct-nic",
+            ),
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--h6", "absent", "--model", &named_q4, "--kernels", "absent"],
+                "Direct NIC taps require --q4-direct-nic",
+            ),
+            // Missing inferred H6 on both `serve` and `--serve`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--model", &named_q3, "--kernels", "absent"],
+                "Direct needs an H6 file",
+            ),
+            // Missing `--kernels` on both `serve` and `--serve`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--model", &named_q3],
+                "missing --kernels",
+            ),
+            // Multi-model `--observatory` missing `--q4-direct-nic`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--observatory"],
+                &["--h6", "absent", "--model", &named_q3, "--model", &named_q4_b, "--kernels", "absent", "--direct-nic", q3.path()],
+                "Observatory requires Direct",
+            ),
+            // `--observatory-trace` incompatible with serving
+            (
+                &["--check-placement", place_s, "--observatory-trace", "capture"],
+                &[],
+                "use --observatory before --serve",
+            ),
+        ] {
+            let args = [front, &[mode], cmd].concat();
+            assert_refused(&args, expected);
+            assert!(!placement.exists(), "{args:?} applied global setup before validation");
+        }
+    }
+}
+
+struct Checkpoint(PathBuf);
+
+impl Checkpoint {
+    fn empty(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("gaudium-cli-{label}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn qwen3(label: &str) -> Self {
+        let checkpoint = Self::empty(label);
+        checkpoint.write(
+            "config.json",
+            br#"{
+            "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+            "hidden_size": 1024, "intermediate_size": 2048, "vocab_size": 512,
+            "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 2,
+            "head_dim": 128, "max_position_embeddings": 32768
+        }"#,
+        );
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"fixture":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 4]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn qwen3_bf16(label: &str) -> Self {
+        let checkpoint = Self::empty(label);
+        checkpoint.write(
+            "config.json",
+            br#"{
+            "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+            "hidden_size": 4096, "intermediate_size": 12288, "vocab_size": 512,
+            "num_hidden_layers": 2, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "head_dim": 128, "max_position_embeddings": 32768
+        }"#,
+        );
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 8]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn qwen4(label: &str) -> Self {
+        let checkpoint = Self::empty(label);
+        checkpoint.write("config.json", include_bytes!("data/qwen4-moe.json"));
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 8]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn gemma4(label: &str) -> Self {
+        let checkpoint = Self::empty(label);
+        checkpoint.write(
+            "config.json",
+            br#"{
+            "architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
+            "tie_word_embeddings": true, "eos_token_id": [1, 106],
+            "text_config": {
+                "model_type": "gemma4_text", "vocab_size": 262144, "num_hidden_layers": 5,
+                "head_dim": 256, "global_head_dim": 512, "final_logit_softcapping": 30.0,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "rope_parameters": {
+                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                    "full_attention": {"rope_theta": 1000000.0, "rope_type": "proportional", "partial_rotary_factor": 0.25}
+                },
+                "hidden_size": 1536, "intermediate_size": 6144, "num_attention_heads": 8,
+                "num_key_value_heads": 1, "num_global_key_value_heads": null,
+                "sliding_window": 512, "attention_k_eq_v": false,
+                "hidden_size_per_layer_input": 256, "vocab_size_per_layer_input": 262144,
+                "num_kv_shared_layers": 0, "use_double_wide_mlp": true
+            }
+        }"#,
+        );
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 8]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn write(&self, name: &str, value: &[u8]) {
+        std::fs::write(self.0.join(name), value).unwrap();
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn run_uses_the_generation_tokenizer_and_keeps_the_family_assertion() {
+    let model = Checkpoint::qwen3("run");
+    let args = [
+        "--model",
+        model.path(),
+        "--kernels",
+        "absent",
+        "--prompt",
+        "two words",
+        "--dump-prompt-ids",
+        "--q3-direct",
+        "absent",
+        "--kv-scales",
+        "absent",
+    ];
+    for mode in ["run", "--generate"] {
+        let result = output(&[&[mode], args.as_slice()].concat());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("PROMPT_IDS: [116, 119, 111, 32, 119, 111, 114, 100, 115]"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("reads no K/V scale table"), "{stderr}");
+    }
+    assert_refused(
+        &[
+            "run",
+            "--model",
+            model.path(),
+            "--kernels",
+            "absent",
+            "--q4-direct",
+            "absent",
+        ],
+        "conflicts with the checkpoint",
+    );
+}
+
+#[test]
+fn inspect_and_embed_use_the_existing_checkpoint_routes() {
+    let model = Checkpoint::qwen3("checkpoint with spaces");
+    let modern = output(&["inspect", model.path()]);
+    assert!(modern.status.success(), "{modern:?}");
+    assert!(String::from_utf8_lossy(&modern.stdout).contains("tensors=1"));
+    assert_eq!(
+        modern.stdout,
+        output(&["--inspect-model", model.path()]).stdout
+    );
+
+    let modern = output(&[
+        "embed",
+        "--model",
+        model.path(),
+        "--mock-engine",
+        "--prompt",
+        "two words",
+        "--prompt",
+        "--serve",
+    ]);
+    let legacy = output(&[
+        "--embed",
+        "two words",
+        "--model",
+        model.path(),
+        "--mock-engine",
+        "--prompt",
+        "--serve",
+    ]);
+    assert!(
+        modern.status.success() && legacy.status.success(),
+        "{modern:?}\n{legacy:?}"
+    );
+    assert_eq!(modern.stdout, legacy.stdout);
+    let json = String::from_utf8(modern.stdout).unwrap();
+    assert!(
+        json.contains("\"index\":1") && json.contains("\"prompt_tokens\":16"),
+        "{json}"
+    );
+}
+
+struct MockServer(Child);
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serve_registers_two_aliases_and_applies_each_context_override() {
+    let model = Checkpoint::qwen3("serve");
+    let a = format!("a={}", model.path());
+    let b = format!("b={}", model.path());
+    let cmd = command(&[
+        "serve",
+        "--model",
+        &a,
+        "--model",
+        &b,
+        "--model-ctx",
+        "a=4096",
+        "--model-ctx=b=8192",
+        "--parallel",
+        "1",
+        "--parallel",
+        "b=1",
+    ]);
+    assert_mock_models(&model, cmd, &[("a", 4096), ("b", 8192)]);
+}
+
+#[test]
+fn serve_accepts_registry_only_models_and_validates_their_options() {
+    let model = Checkpoint::qwen3("saved-alias");
+    let registry = model.0.join("registry");
+    std::fs::create_dir(&registry).unwrap();
+    model.write("registry/roots", model.0.parent().unwrap().to_str().unwrap().as_bytes());
+    let record = format!(r#"{{"id":"saved","path":"{}","draft":"","context":4096}}"#, model.path());
+    model.write("registry/active", record.as_bytes());
+    for mode in ["serve", "--serve"] {
+        let mut cmd = command(&[mode, "--model-ctx", "saved=8192"]);
+        cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
+        assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    }
+    // The formats saved for a model that is no longer registered fail no start: only the
+    // command line's names are checked.
+    let stale = r#"{"id":"gone","formats":{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none"}}"#;
+    model.write("registry/active", format!("{record}\n{stale}\n").as_bytes());
+    let mut cmd = command(&["serve", "--model-ctx", "saved=8192"]);
+    cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
+    assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    // An accepted model whose folder is gone is skipped, and its options stop no other model.
+    let lost = format!(r#"{{"id":"lost","path":"{}/absent","draft":"","context":4096}}"#, model.path());
+    model.write("registry/active", format!("{record}\n{stale}\n{lost}\n").as_bytes());
+    for mode in ["serve", "--serve"] {
+        let mut cmd = command(&[mode, "--model-ctx", "saved=8192", "--model-ctx", "lost=4096", "--parallel", "lost=1"]);
+        cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
+        assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    }
+    // An unregistered name must fail after restore, before the listener binds, also one that
+    // only a stale record knows.
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reservation.local_addr().unwrap().port().to_string();
+    for (mode, name) in [("serve", "typo"), ("serve", "gone"), ("--serve", "typo"), ("--serve", "gone")] {
+        let result = command(&[mode, "--mock-engine", "--model-ctx", &format!("{name}=4096")])
+            .env("GAUDIUM_MODEL_REGISTRY", &registry)
+            .args(["--host", "127.0.0.1", "--port", &port])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && error.contains(&format!("unknown model alias '{name}'")), "{error}");
+    }
+}
+
+fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u64)]) {
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let port = addr.port().to_string();
+    let mut server = MockServer(
+        cmd.args(["--host", "127.0.0.1", "--port", &port, "--mock-engine", "--lazy"])
+        .current_dir(&model.0)
+        .env_remove("GAUDIUM_API_KEY")
+        .env_remove("GAUDIUM_QUEUE_CONFIG")
+        .env_remove("GAUDI_LIVE_DIR")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let start = Instant::now();
+    let mut stream = loop {
+        if let Ok(stream) = TcpStream::connect(addr) {
+            break stream;
+        }
+        assert!(server.0.try_wait().unwrap().is_none(), "mock server exited");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "mock server did not listen"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
+    let parsed = gaudium::json::parse_json(body).unwrap();
+    let models = parsed.get("data").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(models.len(), expected.len());
+    for (entry, &(id, ctx)) in models.iter().zip(expected) {
+        assert_eq!(entry.get("id").and_then(|v| v.as_str()), Some(id));
+        assert_eq!(
+            entry.get("context_length").and_then(|v| v.as_u64()),
+            Some(ctx)
+        );
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

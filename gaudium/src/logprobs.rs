@@ -59,7 +59,8 @@ pub struct LogprobTap {
     pub rows: Option<RowFile>,
 }
 
-/// The raw logits rows of scored positions, one after another, little-endian BF16.
+/// The raw logits rows of forced positions, one after another, little-endian BF16. The rows a request
+/// reads past its reference, where it generates freely, are counted and not written.
 #[derive(Clone)]
 pub struct RowFile(Arc<Mutex<Rows>>);
 
@@ -67,24 +68,53 @@ struct Rows {
     file: std::io::BufWriter<std::fs::File>,
     /// Whole rows written, or the first write that failed.
     done: std::io::Result<u64>,
+    /// How many positions the current request forces, and how many rows it has read.
+    forced: u64,
+    read: u64,
 }
 
 impl RowFile {
     /// A new file: an existing one is refused, never overwritten.
     pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
         let file = std::fs::File::create_new(path)?;
-        Ok(Self(Arc::new(Mutex::new(Rows { file: std::io::BufWriter::with_capacity(1 << 20, file), done: Ok(0) }))))
+        let file = std::io::BufWriter::with_capacity(1 << 20, file);
+        Ok(Self(Arc::new(Mutex::new(Rows { file, done: Ok(0), forced: 0, read: 0 }))))
     }
 
-    // TODO(rusty-bends-overhaul): the count is the number of whole rows handed to the file; no row
-    // follows one that failed.
-    fn write(&self, row: &[u16]) {
-        use std::io::Write;
-        let bytes: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+    /// Starts a request that forces its first `forced` tokens: the rows of those are written.
+    pub fn begin(&self, forced: u64) {
         let mut f = self.0.lock().unwrap();
+        (f.forced, f.read) = (forced, 0);
+    }
+
+    // TODO(rusty-bends-overhaul): of a request only the first `forced` rows are handed to the file, in
+    // order; the count is the number of whole rows handed over; no row follows one that failed.
+    fn write(&self, row: impl Iterator<Item = u16>) {
+        use std::io::Write;
+        let mut f = self.0.lock().unwrap();
+        f.read += 1;
+        if f.read > f.forced {
+            return;
+        }
         if let Ok(n) = f.done {
+            let bytes: Vec<u8> = row.flat_map(u16::to_le_bytes).collect();
             f.done = f.file.write_all(&bytes).map(|()| n + 1);
         }
+    }
+
+    /// Ends a request that emitted `emitted` tokens, at least its forced ones. A row read twice or not at
+    /// all would shift the ones behind it, so there has to be one for every token. The number of rows
+    /// written since the file was made.
+    // TODO(rusty-bends-overhaul): Ok only if the request wrote exactly one row for each forced position.
+    pub fn finish(&self, emitted: u64) -> Result<u64, String> {
+        let (forced, read) = {
+            let f = self.0.lock().unwrap();
+            (f.forced, f.read)
+        };
+        if read != emitted || emitted < forced {
+            return Err(format!("this engine read {read} rows for {emitted} generated tokens, {forced} of them forced"));
+        }
+        self.flush()
     }
 
     /// Writes out what is still buffered. The number of rows written since the file was made.
@@ -153,21 +183,20 @@ impl LogprobTap {
         }
     }
 
-    /// The readout of `token` from its full logits row. The row itself goes to the row file of a
-    /// scoring run.
+    /// The readout of `token` from its full logits row. The row of a forced position also goes to the
+    /// row file of a scoring run.
     pub fn read_row(&self, row: &[u16], dev: &DevSampleParams, token: i32) -> TokenLogprob {
         if let Some(f) = &self.rows {
-            f.write(row);
+            f.write(row.iter().copied());
         }
         row_logprobs_u16(row, dev, token, self.top)
     }
 
     /// The readout of `token` from its full FP32 logits row. If a BF16 row file (`--score-rows`)
-    /// is attached, the rounded BF16 row is still written to it.
+    /// is attached, the rounded BF16 row of a forced position is still written to it.
     pub fn read_row_f32(&self, row: &[f32], dev: &DevSampleParams, token: i32) -> TokenLogprob {
         if let Some(f) = &self.rows {
-            let bf16: Vec<u16> = row.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-            f.write(&bf16);
+            f.write(row.iter().map(|&v| f32_to_bf16_rne(v)));
         }
         row_logprobs_f32(row, dev, token, self.top)
     }
@@ -759,10 +788,21 @@ mod tests {
         assert!(RowFile::create(&path).is_err(), "an existing file is never overwritten");
         let dev = crate::engine::qwen3::samp_rt::dev_params(&Default::default(), 2);
         let rows = [[0x3f80u16, 0], [0, 0x4000]];
-        for row in &rows {
-            assert_eq!(tap.read_row(row, &dev, 1), row_logprobs_u16(row, &dev, 1, 0));
+        let file = tap.rows.as_ref().unwrap();
+        let read = |row: &[u16]| assert_eq!(tap.read_row(row, &dev, 1), row_logprobs_u16(row, &dev, 1, 0));
+        // two requests force one token each, and both generate on past it: BF16 rows, then FP32 ones
+        for (n, row) in rows.iter().enumerate() {
+            file.begin(1);
+            read(row);
+            assert!(file.finish(2).unwrap_err().contains("read 1 rows for 2 generated tokens"));
+            read(&[0x4040, 0x4040]);
+            tap.read_row_f32(&[5.0, 6.0], &dev, 1);
+            assert_eq!(file.finish(3), Ok(n as u64 + 1));
         }
-        assert_eq!(tap.rows.as_ref().unwrap().flush(), Ok(2));
+        // a request that ends inside its reference is not complete
+        file.begin(2);
+        assert!(file.finish(0).unwrap_err().contains("2 of them forced"));
+        assert_eq!(file.flush(), Ok(2));
         assert_eq!(std::fs::read(&path).unwrap(), rows.concat().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
         std::fs::remove_file(&path).unwrap();
     }
@@ -801,6 +841,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("gaudium-rows-f32-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let tap = LogprobTap { rows: Some(RowFile::create(&path).unwrap()), ..LogprobTap::new(2) };
+        tap.rows.as_ref().unwrap().begin(1);
         let got = tap.read_row_f32(&row[..5], &SampleParams::default().to_dev(5), 2);
         assert_eq!(got, row_logprobs_f32(&row[..5], &SampleParams::default().to_dev(5), 2, 2));
         assert_eq!(tap.rows.as_ref().unwrap().flush(), Ok(1));
