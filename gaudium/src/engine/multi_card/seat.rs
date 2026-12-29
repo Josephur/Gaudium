@@ -30,6 +30,17 @@ pub fn served(list: Option<&str>) -> Result<usize, String> {
     count(list, std::env::var(LAUNCH).ok().as_deref())
 }
 
+/// [`served`] for a model with the `--cards` list `own`, or none, before its load resolves the same.
+pub fn copies(own: Option<&str>) -> Result<usize, String> {
+    served(pci::named_cards(own).as_deref()).map_err(|e| match own {
+        Some(_) => e,
+        None => format!(
+            "{e}. The cards are those of {}, which every Direct model without a list of its own takes. To place one model alone, name its cards with --cards <id>=<pci> instead",
+            pci::CARDS_ENV
+        ),
+    })
+}
+
 /// `launch` for a card, its words split at blanks.
 fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, String> {
     if launch.contains("{module}") && module.is_none() {
