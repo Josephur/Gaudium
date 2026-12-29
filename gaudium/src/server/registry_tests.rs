@@ -1451,6 +1451,7 @@ mod direct_binding {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .env_remove("GAUDIUM_FP8_ACT")
             .env_remove("GAUDIUM_CARDS")
+            .env_remove(crate::engine::multi_card::seat::LAUNCH)
             .env_remove("IG_PCI")
             .envs(vars.iter().copied())
             .args(["--exact", std::thread::current().name().unwrap()])
@@ -1588,6 +1589,146 @@ mod direct_binding {
             crate::engine::nemochonk::runtime::engine::open_live_for_alias(&engine, &common_h6, Some((queue.owner.as_str(), queue.dir.as_path())), None, "nano"),
             Err(e) if e == ONE_QUEUE
         ));
+    }
+
+    /// Environment-selected replicas (`GAUDIUM_CARDS`) on non-NemoChonk Direct aliases must be
+    /// enforced during early admission (`cards_of`, `check_model_cards`, `add_with_capacity`,
+    /// `restore_from_with_capacity`) — refusing multi-card queues, multi-card embeddings, and
+    /// missing launchers — while an explicit per-alias `--cards` overrides `GAUDIUM_CARDS`.
+    #[test]
+    fn env_selected_replicas_enforce_early_admission_and_respect_explicit_overrides() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::seat::LAUNCH;
+        use crate::server::{
+            card_queue::tests::test_config,
+            cards_of, check_model_cards,
+            direct::ONE_QUEUE,
+            registry::{add_with_capacity, restore_from_with_capacity},
+        };
+        const TWO: &str = "01:00.0,02:00.0";
+        const LAUNCHER: &str = "card-launch --only {pci} --";
+        if std::env::var_os(ALONE_KEY).is_none() {
+            assert!(alone_with(&[(ALONE_KEY, "env-replicas-launched"), ("GAUDIUM_CARDS", TWO), (LAUNCH, LAUNCHER)]).is_some());
+            assert!(alone_with(&[(ALONE_KEY, "env-replicas-nolaunch"), ("GAUDIUM_CARDS", TWO)]).is_some());
+            return;
+        }
+        let mode = std::env::var(ALONE_KEY).unwrap();
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site(&mode);
+        let gemma_dir = root.0.join("models/gemma-env");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let spec = crate::engine::model_spec(&gemma_dir).unwrap();
+        let queue = test_config(&root.0);
+        cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                direct_family: Some(ModelFamily::Gemma4),
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+
+        if mode == "env-replicas-nolaunch" {
+            let err = check_model_cards(&cfg, "gemma", &spec).unwrap_err();
+            assert!(err.contains(LAUNCH), "missing launcher for GAUDIUM_CARDS must fail early: {err}");
+            return;
+        }
+
+        // 1. With one-card queue and NO explicit `--cards` on Gemma, `GAUDIUM_CARDS=01:00.0,02:00.0`
+        //    is refused at early admission (cards_of, check_model_cards, add, restore).
+        let mut queued = cfg.clone();
+        queued.card_queue = Some(queue);
+        assert!(cards_of(&queued, "gemma").unwrap_err().contains(ONE_QUEUE));
+        assert!(check_model_cards(&queued, "gemma", &spec).unwrap_err().contains(ONE_QUEUE));
+
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+        let gemma_line = add_line("gemma", &gemma_dir, 8192);
+        let gemma_req = json::parse_json(&gemma_line).unwrap();
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        with_test_probes(fixture, || {
+            let mut reg_base = queued.clone();
+            reg_base.models.retain(|m| m.id != "gemma");
+            reg_base.per_model.retain(|(k, _)| k != "gemma");
+            let add_err = add_with_capacity(
+                &mut reg_base.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(add_err.contains(ONE_QUEUE), "add must reject env replicas under queue: {add_err}");
+
+            publish(&reg, "active", "").unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            let restore_err = restore_from_with_capacity(
+                &mut reg_base.clone(),
+                &reg,
+                Some(&mut of()),
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(restore_err.contains(ONE_QUEUE), "restore must reject env replicas under queue: {restore_err}");
+
+            // 2. Explicit single-card `--cards 01:00.0` overrides `GAUDIUM_CARDS=01:00.0,02:00.0`
+            //    and passes early admission even under the one-card queue.
+            let mut overridden = queued.clone();
+            overridden.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+                Some("01:00.0".into());
+            assert_eq!(cards_of(&overridden, "gemma"), Ok(1));
+            assert_eq!(check_model_cards(&overridden, "gemma", &spec).unwrap().3, 1);
+
+            let mut reg_override = reg_base.clone();
+            reg_override.per_model.push((
+                "gemma".into(),
+                ModelRunOptions { cards: Some("01:00.0".into()), ..Default::default() },
+            ));
+            add_with_capacity(
+                &mut reg_override.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            assert_eq!(
+                restore_from_with_capacity(
+                    &mut reg_override.clone(),
+                    &reg,
+                    Some(&mut of()),
+                    &crate::server::context::capacity_for,
+                ),
+                Ok(true)
+            );
+        });
+
+        // 3. Without a card queue, `cards_of` counts both env replicas, refuses multi-card
+        //    embedding aliases, allows explicit single-card override, and fails closed on empty `--cards`.
+        assert_eq!(cards_of(&cfg, "gemma"), Ok(2));
+        let mut emb_cfg = cfg.clone();
+        emb_cfg.embeddings = true;
+        let emb_err = check_model_cards(&emb_cfg, "gemma", &spec).unwrap_err();
+        assert!(emb_err.contains("an embedding model runs on one card"), "{emb_err}");
+        emb_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+            Some("01:00.0".into());
+        assert_eq!(check_model_cards(&emb_cfg, "gemma", &spec).unwrap().3, 1);
+
+        let mut empty_override = cfg.clone();
+        empty_override.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+            Some(String::new());
+        assert!(cards_of(&empty_override, "gemma").unwrap_err().contains("empty"));
     }
 
     /// Qwen3 with every dense matrix in FP8 and no table of scales, which a start measures first.
@@ -2570,7 +2711,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[root.0.join("models")],
                 &|| Ok(()),
-                &|seen| {
+                &|seen, _| {
                     let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                     assert_eq!(own.precision, Some(WeightPrecision::Bf16));
                     assert_eq!(own.draft_model.as_deref(), Some(link_assistant.as_path()));
@@ -2610,7 +2751,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[root.0.join("models")],
                 &|| Ok(()),
-                &|seen| {
+                &|seen, _| {
                     let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                     assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
                     Ok(Some(TEST_CARD_BYTES))
@@ -2640,7 +2781,7 @@ mod direct_binding {
                     outside_req.get("formats"),
                     &[root.0.join("models")],
                     &|| Ok(()),
-                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                    &|_, _| Ok(Some(TEST_CARD_BYTES)),
                 )
                 .unwrap_err()
                 .contains("not one of this model's")

@@ -222,16 +222,32 @@ pub(super) fn check_model_cards(
     Ok((is_embedding, embed_batch, pooling, cards))
 }
 
-/// The cards that each hold the whole of Direct model `id` and serve users of their own (`--cards`).
+/// The cards that each hold the whole of Direct model `id` and serve users of their own
+/// (`--cards`, or `GAUDIUM_CARDS` when `--cards` is omitted on a Direct non-NemoChonk model).
 /// A family split over its cards is one engine.
-// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each.
+// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each,
+// and an explicit `--cards` always overrides `GAUDIUM_CARDS`.
 pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
-    let Some(own) = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o) else { return Ok(1) };
-    match (&own.cards, own.direct_family) {
-        (None, _) | (_, Some(ModelFamily::NemoChonk)) => Ok(1),
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let family = own.and_then(|o| o.direct_family).or_else(|| direct::family_of(id));
+    let explicit = own.and_then(|o| o.cards.as_deref());
+    match (explicit, family) {
+        (_, Some(ModelFamily::NemoChonk)) => Ok(1),
         (Some(_), None) => Err("--cards needs a Direct model".into()),
+        (None, None) => Ok(1),
         #[cfg(target_os = "linux")]
-        (Some(list), Some(_)) => {
+        (explicit, Some(_)) => {
+            let env_cards;
+            let list = match explicit {
+                Some(list) => Some(list),
+                None => {
+                    env_cards = std::env::var("GAUDIUM_CARDS")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    env_cards.as_deref()
+                }
+            };
+            let Some(list) = list else { return Ok(1) };
             let cards = crate::engine::multi_card::seat::served(Some(list))?;
             if cards > 1 && cfg.card_queue.is_some() {
                 return Err(direct::ONE_QUEUE.into());
@@ -240,6 +256,13 @@ pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
         }
         #[cfg(not(target_os = "linux"))]
         (Some(_), Some(_)) => Err("--cards needs Linux".into()),
+        #[cfg(not(target_os = "linux"))]
+        (None, Some(_)) => {
+            if std::env::var("GAUDIUM_CARDS").ok().is_some_and(|s| !s.trim().is_empty()) {
+                return Err("--cards needs Linux".into());
+            }
+            Ok(1)
+        }
     }
 }
 
