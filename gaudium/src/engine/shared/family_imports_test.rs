@@ -828,6 +828,80 @@ fn explicit_reexports_shadow_globs_only_when_enabled() {
 }
 
 #[test]
+fn local_types_and_complementary_bindings_take_precedence_over_globs() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod bridge { pub use crate::engine::qwen4::{Shape, Rows, Partial}; }
+        mod facade {
+            pub use crate::bridge::*;
+            pub struct Shape;
+            #[cfg(feature = "demo")]
+            pub use crate::neutral::Rows;
+            #[cfg(not(feature = "demo"))]
+            pub use crate::fallback::Rows;
+            #[cfg(all(feature = "demo", feature = "extra"))]
+            pub use crate::neutral::Partial;
+            #[cfg(not(feature = "demo"))]
+            pub use crate::fallback::Partial;
+        }
+        mod engine {
+            mod direct_prompt { use crate::facade::{Shape, Rows, Partial}; }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 1, "{bad:#?}");
+    assert!(
+        bad.first().unwrap().ends_with(
+            "[engine::direct_prompt] -> engine::qwen4::Partial: sibling family dependency"
+        ),
+        "{bad:#?}"
+    );
+}
+
+#[test]
+fn absolute_sdk_paths_ignore_local_aliases() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod facade {
+            use crate::neutral as g2cf_exec;
+            pub type Live = ::g2cf_exec::runtime::dag::DagSession;
+        }
+        mod engine {
+            mod direct_prompt {
+                use crate::neutral as g2cf_exec;
+                use g2cf_exec::runtime::dag::Local;
+                use ::g2cf_exec::runtime::dag::{DagBinder, DagSession};
+                use crate::facade::Live;
+                fn handle(_: ::g2cf_exec::runtime::dag::PreparedDag) {}
+            }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 4, "{bad:#?}");
+    for (line, name) in [
+        (10, "DagBinder"),
+        (10, "DagSession"),
+        (11, "DagSession"),
+        (12, "PreparedDag"),
+    ] {
+        let edge = format!(
+            "src/lib.rs:{line} [engine::direct_prompt] -> g2cf_exec::runtime::dag::{name}:"
+        );
+        assert!(bad.iter().any(|e| e.starts_with(&edge)), "{bad:#?}");
+    }
+}
+
+#[test]
 fn public_glob_chains_resolve_named_re_exports() {
     let tree = fixture(
         "src/lib.rs",

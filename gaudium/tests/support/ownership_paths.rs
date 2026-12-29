@@ -28,6 +28,8 @@ struct Import {
 fn use_tree(t: &[(Tok, usize)], i: &mut usize, prefix: &[String], out: &mut Vec<Import>) {
     let mut path = prefix.to_vec();
     if t.get(*i).is_some_and(|x| x.0 == Tok::Sep) {
+        // As in segments("::name"), an empty first segment marks an external root.
+        path.push(String::new());
         *i += 1;
     }
     while let Some((Tok::Word(word), _)) = t.get(*i) {
@@ -127,14 +129,30 @@ impl Features {
         result
     }
 
-    /// A conditional binding shadows a glob only where it is known to exist.
-    fn implies(&self, binding: &Self) -> bool {
-        !binding.conflict
-            && !binding.uncertain
-            && binding
+    /// A binding is guaranteed if its conditions hold here, or if bindings
+    /// cover both values of one remaining feature. Keep other globs possible.
+    fn covered_by<'a>(&self, bindings: impl Iterator<Item = &'a Self>) -> bool {
+        let mut alternatives = BTreeMap::new();
+        for binding in bindings {
+            if binding.uncertain || self.and(binding).conflict {
+                continue;
+            }
+            let mut missing = binding
                 .required
                 .iter()
-                .all(|(k, v)| self.required.get(k) == Some(v))
+                .filter(|(name, _)| !self.required.contains_key(*name));
+            let Some((name, &enabled)) = missing.next() else {
+                return true;
+            };
+            if missing.next().is_none()
+                && alternatives
+                    .insert(name, enabled)
+                    .is_some_and(|old| old != enabled)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -284,6 +302,7 @@ pub(super) struct Tree {
     pub(super) modules: BTreeSet<Module>,
     pub(super) references: Vec<Reference>,
     imports: BTreeMap<(Module, Scope, String), Vec<usize>>,
+    declarations: BTreeMap<Module, Vec<Features>>,
     pub(super) overrides: Vec<(Site, Module, String, Features)>,
     override_targets: BTreeMap<Module, Vec<(Module, Features)>>,
     pub(super) exports: Vec<(Site, String)>,
@@ -345,6 +364,18 @@ impl Tree {
                 module: at.clone(),
                 line: t[i].1,
             };
+            if let [(Tok::Word(kind), _), (Tok::Word(name), _), ..] = &t[i..] {
+                if matches!(kind.as_str(), "struct" | "enum" | "union" | "trait" | "mod")
+                    && scope().is_empty()
+                {
+                    let mut declared = at.clone();
+                    declared.push(name.clone());
+                    self.declarations
+                        .entry(declared)
+                        .or_default()
+                        .push(features());
+                }
+            }
             match &t[i].0 {
                 Tok::Punct('{') => {
                     if let Some(gate) = body_features.remove(&i) {
@@ -562,8 +593,14 @@ impl Tree {
                         body_features.insert(i + 2 + body, features());
                     }
                 }
-                Tok::Word(w) if t.get(i + 1).is_some_and(|x| x.0 == Tok::Sep) => {
+                Tok::Word(w)
+                    if t.get(i + 1).is_some_and(|x| x.0 == Tok::Sep)
+                        && !matches!(w.as_str(), "return" | "as" | "impl" | "dyn" | "yield") =>
+                {
                     let mut path = vec![w.clone()];
+                    if i > 0 && t[i - 1].0 == Tok::Sep {
+                        path.insert(0, String::new());
+                    }
                     let mut end = i;
                     while let (Some((Tok::Sep, _)), Some((Tok::Word(part), _))) =
                         (t.get(end + 1), t.get(end + 2))
@@ -678,6 +715,11 @@ impl Tree {
             trail.push(index);
             let at = &r.site.module;
             let target = match path.first().map(String::as_str) {
+                Some("") => {
+                    // Absolute paths bypass both local and crate-root bindings.
+                    targets.insert(path[1..].to_vec());
+                    continue;
+                }
                 Some("crate") => path[1..].to_vec(),
                 Some("self") => [at.as_slice(), &path[1..]].concat(),
                 Some("super") => {
@@ -734,21 +776,29 @@ impl Tree {
             // A named alias replaces one component. A glob forwards the entire suffix
             // to the re-exported namespace, where a name or another glob can resolve it.
             for j in 0..target.len() - glob_tail {
-                let mut shadowed = false;
-                for (name, suffix, glob) in [
-                    (target[j].as_str(), &target[j + 1..], false),
-                    ("*", &target[j..], true),
+                let lookup = |name: &str| {
+                    self.imports
+                        .get(&(target[..j].to_vec(), Scope::new(), name.to_owned()))
+                };
+                let named = lookup(&target[j]);
+                for (ids, suffix, glob) in [
+                    (named, &target[j + 1..], false),
+                    (lookup("*"), &target[j..], true),
                 ] {
-                    if glob && shadowed {
-                        break;
-                    }
-                    if let Some(ids) =
-                        self.imports
-                            .get(&(target[..j].to_vec(), Scope::new(), name.to_owned()))
-                    {
+                    if let Some(ids) = ids {
+                        if glob {
+                            let imports = named
+                                .into_iter()
+                                .flatten()
+                                .map(|&id| &self.references[id].features);
+                            let declared =
+                                self.declarations.get(&target[..=j]).into_iter().flatten();
+                            if features.covered_by(imports.chain(declared)) {
+                                continue;
+                            }
+                        }
                         for &id in ids {
                             let import = &self.references[id];
-                            shadowed |= !glob && features.implies(&import.features);
                             if !glob || import.import.as_ref().is_some_and(|(_, public)| *public) {
                                 pending.push((
                                     id,

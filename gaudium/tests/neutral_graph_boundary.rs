@@ -266,6 +266,7 @@ fn base_graph_owner_and_direct_planners_respect_compile_time_boundary() {
     let direct_targets = [
         "src/engine/gemma4/direct",
         "src/engine/inkling2/direct",
+        "src/engine/muse_glimmer/direct",
         "src/engine/qwen3/direct.rs",
         "src/engine/qwen3/direct",
         "src/engine/qwen4/direct",
@@ -310,24 +311,28 @@ fn base_graph_owner_and_direct_planners_respect_compile_time_boundary() {
 /// and operations must come from the neutral owner, even through a facade.
 fn graph_violations(tree: &Tree, files: &BTreeSet<&str>) -> BTreeSet<String> {
     let mut bad = BTreeSet::new();
+    // Remove these three one-use exceptions when SpecInfo::drafter_matrix
+    // and its worker metadata test use the neutral DataType spelling.
+    let mut metadata = BTreeSet::from(
+        [
+            ("engine::muse_glimmer::direct::fusion", "Bf16"),
+            ("engine::muse_glimmer::direct::fusion", "Fp8_143"),
+            ("engine::muse_glimmer::direct::worker::tests", "Fp8_143"),
+        ]
+        .map(|(module, variant)| (module.to_owned(), variant.to_owned())),
+    );
     for (index, reference) in tree.references.iter().enumerate() {
         let site = &reference.site;
-        // Every Direct family must use the neutral builder and ops. Check the
-        // FFI types too in the graph planners and lowerings listed above.
         let direct = matches!(&site.module[..], [root, _, kind, ..]
             if root == "engine" && kind == "direct");
-        let check_types = files.contains(site.file.as_str())
-            || neutral_builder(&site.module)
-            || has_prefix(
-                &site.module,
-                &[
-                    "engine::gemma4::direct",
-                    "engine::inkling2::direct",
-                    "engine::qwen3::direct",
-                    "engine::qwen4::direct",
-                ],
-            );
-        if !direct && !check_types {
+        if !direct && !files.contains(site.file.as_str()) && !neutral_builder(&site.module) {
+            continue;
+        }
+        if reference.import.is_none()
+            && reference.path.len() == 5
+            && starts(&reference.path, "crate::synapse::ffi::SynDataType")
+            && metadata.remove(&(site.module.join("::"), reference.path[4].clone()))
+        {
             continue;
         }
         for target in tree.targets(index) {
@@ -350,13 +355,20 @@ fn graph_violations(tree: &Tree, files: &BTreeSet<&str>) -> BTreeSet<String> {
                 ],
             );
             if has_prefix(path, &["synapse::graph", "synapse::ops"])
-                || (check_types && graph_type)
+                || graph_type
                 || (glob && (path == ["synapse"] || path == ["synapse", "ffi"]))
             {
                 bad.insert(
                     site.diagnostic(&path.join("::"), "use neutral graph data and operations"),
                 );
             }
+        }
+    }
+    if !files.is_empty() {
+        for (module, variant) in metadata {
+            bad.insert(format!(
+                "{module}: remove stale SynDataType::{variant} exception"
+            ));
         }
     }
     bad
@@ -440,5 +452,43 @@ fn direct_graph_checks_follow_external_globs_and_type_aliases() {
         let expected =
             format!("src/lib.rs:{line} [engine::{module}] -> synapse::graph::GraphBuilder:");
         assert!(bad.iter().any(|e| e.starts_with(&expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn direct_ffi_types_are_checked_outside_the_original_planners() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        pub use gaudium_card::synapse;
+        mod engine {
+            mod muse_glimmer { mod direct { mod fusion {
+                use crate::synapse::ffi::SynDataType as Type;
+                fn another() {
+                    let _ = crate::synapse::ffi::SynDataType::Float;
+                    let _ = crate::synapse::ffi::SynDataType::Bf16;
+                    let _ = crate::synapse::ffi::SynDataType::Bf16;
+                }
+            } } }
+            mod other { mod direct {
+                use crate::synapse::ffi::SynGraphAttribute;
+                use gaudium_base::graph::DataType;
+            } }
+        }
+    "#,
+        )],
+    );
+    let bad = graph_violations(&tree, &BTreeSet::new());
+    assert_eq!(bad.len(), 4, "{bad:#?}");
+    for name in [
+        "SynDataType",
+        "SynDataType::Float",
+        "SynDataType::Bf16",
+        "SynGraphAttribute",
+    ] {
+        let edge = format!(" -> synapse::ffi::{name}: ");
+        assert!(bad.iter().any(|e| e.contains(&edge)), "{bad:#?}");
     }
 }
