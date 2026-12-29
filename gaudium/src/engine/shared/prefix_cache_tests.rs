@@ -672,3 +672,226 @@ fn today_s_tuning_values() {
     assert_eq!(crate::verified::pc_ring_after(100, 512, 9500, 8960), 540);
     assert_eq!(crate::verified::pc_ring_after(100, 512, 9500, 0), 100);
 }
+
+#[test]
+fn bypass_requests_schedule_no_captures_or_stop_slots_while_ahead_and_afresh_keep() {
+    let chat = prompt(2093, 1);
+    let comp = prompt(1280, 2);
+
+    // Fresh table + Reuse::Not: zero captures on completion and zero stop captures on cancel.
+    for p in [&chat, &comp] {
+        let mut c = cache(3);
+        let plan = c.plan(p, &[], Reuse::Not, false);
+        assert_eq!(plan.resume, 0);
+        assert!(plan.captures.is_empty(), "fresh bypass must schedule no disposable captures");
+        assert!(!c.may_keep());
+        c.tiles_done(p, &[], p.len() as u64 / T);
+        c.prefill_end(p, &[], p.len() as u64);
+        c.request_end(true, p.len() as u64);
+        assert!(c.held_boundaries().is_empty());
+        assert!(c.may_keep());
+
+        // Cancel on an aligned boundary: keep_stop must return None for Reuse::Not.
+        let plan = c.plan(p, &[], Reuse::Not, false);
+        assert!(plan.captures.is_empty());
+        c.tiles_done(p, &[], 1);
+        c.prefill_end(p, &[], T);
+        assert_eq!(c.keep_stop(p, &[]), None, "bypass cancel must not allocate a stop slot");
+        c.request_end(true, T);
+        assert!(c.held_boundaries().is_empty());
+    }
+
+    // Warm table + Reuse::Not: no new captures, no stop slots, and existing retained slots stay intact.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let held = c.held_boundaries();
+    assert_eq!(held, vec![512, 1536, 2048]);
+    let same_bypass = run(&mut c, &chat, &[], false);
+    assert_eq!((same_bypass.resume, same_bypass.captures.len()), (0, 0));
+    assert_eq!(c.held_boundaries(), held);
+
+    let longer = [&chat[..], &prompt(1500, 9)[..]].concat();
+    let longer_bypass = run(&mut c, &longer, &[], false);
+    assert_eq!((longer_bypass.resume, longer_bypass.captures.len()), (0, 0));
+    assert_eq!(c.held_boundaries(), held, "bypass extending past held prompt must not evict existing slots");
+
+    let other = prompt(2093, 99);
+    let other_bypass = c.plan(&other, &[], Reuse::Not, false);
+    assert_eq!((other_bypass.resume, other_bypass.captures.len()), (0, 0));
+    c.tiles_done(&other, &[], 1);
+    c.prefill_end(&other, &[], T);
+    assert_eq!(c.keep_stop(&other, &[]), None);
+    c.request_end(true, T);
+    assert!(c.held_boundaries().is_empty());
+
+    // Warm bypass cancelled at an already-held authorized boundary (512 < open): preserves the
+    // lookahead token without allocating a new slot so a normal retry still resumes at 512.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let warm_cancel = c.plan(&chat, &[], Reuse::Not, false);
+    assert_eq!((warm_cancel.resume, warm_cancel.captures.len()), (0, 0));
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.keep_stop(&chat, &[]), None, "warm bypass cancel must not allocate a slot");
+    c.request_end(true, T);
+    assert_eq!(c.held().0.len() as u64, T + 1, "authorized lookahead row must be preserved");
+    assert_eq!(c.plan(&chat, &[], Reuse::Keep, false).resume, T);
+    c.request_end(true, T);
+
+    // Warm bypass diverging AT row 512 (open == 512): row 512 is unauthorized, so cancel at 512
+    // must not extend lookahead or allow reuse.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let div = [&chat[..T as usize], &prompt(1581, 77)[..]].concat();
+    let div_bypass = c.plan(&div, &[], Reuse::Not, false);
+    assert_eq!((div_bypass.resume, div_bypass.captures.len()), (0, 0));
+    c.tiles_done(&div, &[], 1);
+    c.prefill_end(&div, &[], T);
+    assert_eq!(c.keep_stop(&div, &[]), None);
+    c.request_end(true, T);
+    assert_eq!(c.held().0.len() as u64, T);
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 0);
+    assert_eq!(c.peek(&div, &[], true, false).resume, 0);
+
+    // Reset (rows_zeroed = true) must not clear the running bypass or ahead flag.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let reset_bypass = c.plan(&chat, &[], Reuse::Not, true);
+    assert_eq!((reset_bypass.resume, reset_bypass.captures.len()), (0, 0));
+    assert!(!c.may_keep(), "rows_zeroed reset must preserve bypass flag");
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.keep_stop(&chat, &[]), None, "reset bypass cancel must not allocate a stop slot");
+    c.request_end(true, T);
+    assert!(c.held_boundaries().is_empty());
+    assert!(c.may_keep());
+
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let reset_ahead = c.plan(&chat, &[], Reuse::Ahead, true);
+    assert!(c.reads_ahead() && c.may_keep() && reset_ahead.stops == AHEAD_BLOCK && !reset_ahead.captures.is_empty());
+
+    // Reuse::Ahead and Reuse::Afresh retain capture and keep_stop semantics unchanged.
+    for reuse in [Reuse::Ahead, Reuse::Afresh] {
+        let mut c = cache(3);
+        let plan = c.plan(&chat, &[], reuse, false);
+        assert_eq!(plan.resume, 0);
+        assert!(c.may_keep());
+        assert_eq!(plan.captures.len(), 3, "{reuse:?} must still schedule captures");
+        // Unplanned boundary 2 * T (1,024) on cancel still allocates a stop slot.
+        c.tiles_done(&chat, &[], 2);
+        c.prefill_end(&chat, &[], 2 * T);
+        assert!(c.keep_stop(&chat, &[]).is_some(), "{reuse:?} must keep unplanned stop boundary");
+        c.tiles_done(&chat, &[], 2);
+        c.request_end(true, 2 * T);
+        assert!(c.held_boundaries().contains(&(2 * T)));
+    }
+}
+
+#[test]
+fn stop_plan_and_keep_stop_with_separate_existing_retention_from_live_copy() {
+    let chat = prompt(2093, 1);
+
+    // 1. Fresh bypass: stop_plan is None; neither can_copy=false nor true copies or extends.
+    let mut c = cache(3);
+    assert_eq!(c.plan(&chat, &[], Reuse::Not, false).captures.len(), 0);
+    assert_eq!(c.stop_plan(T), StopPlan::None);
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.stop_plan(T), StopPlan::None);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    assert_eq!(c.held().0.len() as u64, T);
+    c.request_end(true, T);
+    assert!(c.held_boundaries().is_empty());
+
+    // 2. Warm bypass at already-held authorized boundary (512 < open) with can_copy = false
+    //    (e.g. staging moved to another lane): stop_plan is RetainExisting before and after
+    //    tiles_done+prefill_end, lookahead is preserved with zero slot allocation, and retry
+    //    resumes ONLY at 512 (never at uncopied 1,536 or 2,048).
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    assert_eq!(c.held_boundaries(), vec![512, 1536, 2048]);
+    assert_eq!(c.plan(&chat, &[], Reuse::Not, false).captures.len(), 0);
+    assert_eq!(c.stop_plan(T), StopPlan::RetainExisting);
+    assert_eq!(c.stop_plan(2 * T), StopPlan::None, "unheld boundary on bypass must be None");
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.stop_plan(T), StopPlan::RetainExisting);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    c.request_end(true, T);
+    c.unscored();
+    assert_eq!(c.held().0.len() as u64, T + 1);
+    assert!(c.open().0.is_empty(), "unscored cancelled warm bypass must not export rows");
+    assert_eq!(c.peek(&chat, &[], true, false).resume, T);
+
+    // 3. Warm bypass diverging AT 512 (token or image mark): 512 == open, so stop_plan is None
+    //    and can_copy = false refuses lookahead retention -> 0 reuse.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let div = [&chat[..T as usize], &prompt(1581, 77)[..]].concat();
+    let _ = c.plan(&div, &[], Reuse::Not, false);
+    assert_eq!(c.stop_plan(T), StopPlan::None);
+    c.tiles_done(&div, &[], 1);
+    c.prefill_end(&div, &[], T);
+    assert_eq!(c.keep_stop_with(&div, &[], false), None);
+    c.request_end(true, T);
+    assert_eq!(c.held().0.len() as u64, T);
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 0);
+    assert_eq!(c.peek(&div, &[], true, false).resume, 0);
+
+    let img = |px| ImageId { start: T, len: 64, rows: 8, cols: 8, pixels: [px, 0] };
+    let mut c = cache(3);
+    run(&mut c, &chat, &[img(1)], true);
+    let _ = c.plan(&chat, &[img(2)], Reuse::Not, false);
+    assert_eq!(c.stop_plan(T), StopPlan::None, "pixel change at boundary must forbid RetainExisting");
+    c.tiles_done(&chat, &[img(2)], 1);
+    c.prefill_end(&chat, &[img(2)], T);
+    assert_eq!(c.keep_stop_with(&chat, &[img(2)], false), None);
+    c.request_end(true, T);
+    assert_eq!(c.peek(&chat, &[img(1)], true, false).resume, 0);
+    assert_eq!(c.peek(&chat, &[img(2)], true, false).resume, 0);
+
+    // 4. Warm bypass cancelled at uncopied/unaligned 256 (below 512) or 768 (below 1,536):
+    //    never asserts uncopied rows valid.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let _ = c.plan(&chat, &[], Reuse::Not, false);
+    assert_eq!(c.stop_plan(256), StopPlan::None);
+    c.tiles_done(&chat, &[], 0);
+    c.prefill_end(&chat, &[], 256);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    c.request_end(true, 256);
+    assert_eq!(c.held().0.len(), 256);
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 0);
+
+    // 5. Normal Reuse::Keep at unplanned boundary 1,024: stop_plan predicts CopyNew BEFORE
+    //    prefill_end (even while planned captures > 1,024 are PcWriting); can_copy = false
+    //    allocates nothing and does not extend lookahead past saved rows; can_copy = true
+    //    allocates a slot and extends lookahead.
+    let mut c = cache(3);
+    let plan = c.plan(&chat, &[], Reuse::Keep, false);
+    assert_eq!(plan.captures.len(), 3);
+    assert_eq!(c.stop_plan(T), StopPlan::RetainExisting, "planned capture at T commits on tiles_done");
+    assert_eq!(c.stop_plan(2 * T), StopPlan::CopyNew, "unplanned 2*T with PcWriting>2*T predicts CopyNew");
+    c.tiles_done(&chat, &[], 2);
+    c.prefill_end(&chat, &[], 2 * T);
+    assert_eq!(c.stop_plan(2 * T), StopPlan::CopyNew);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    assert_eq!(c.held().0.len() as u64, 2 * T, "can_copy=false must not extend unheld boundary");
+    let slot = c.keep_stop_with(&chat, &[], true).expect("can_copy=true must allocate stop slot");
+    c.tiles_done(&chat, &[], 2);
+    c.request_end(true, 2 * T);
+    assert_eq!(c.held().0.len() as u64, 2 * T + 1);
+    assert!(c.held_slots().iter().any(|&(k, s)| k == 2 && s == slot));
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 2 * T);
+
+    // 6. Reuse::Afresh / Reuse::Ahead on already-held boundary: stop_plan is RetainExisting
+    //    so callers need no live-state copy; unplanned boundary stays CopyNew.
+    for reuse in [Reuse::Afresh, Reuse::Ahead] {
+        let mut c = cache(3);
+        run(&mut c, &chat, &[], true);
+        let _ = c.plan(&chat, &[], reuse, false);
+        assert_eq!(c.stop_plan(T), StopPlan::RetainExisting);
+        assert_eq!(c.stop_plan(2 * T), StopPlan::CopyNew);
+    }
+}

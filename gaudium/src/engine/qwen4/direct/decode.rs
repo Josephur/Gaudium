@@ -8,9 +8,9 @@ mod speculative;
 pub(in crate::engine) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
+use crate::engine::shared::lease::Lease;
 use super::{
     super::{readout, HostPle, KV_CHUNK},
-    device::Lease,
     options::{Reader, Schedule},
     planner::DecodePlan,
     resident::{Graph, Objects, Programs, Result},
@@ -728,11 +728,30 @@ impl super::Options {
     // TODO(rusty-bends-overhaul): a load that names no diagnostic option is a block verifier, so
     // no context, image or prompt reuse is refused for want of a drafter.
     pub fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
+        self.diagnostic_flags(
+            readout,
+            cfg.q4_save_prefill.is_some(),
+            resume,
+            !cfg.step.profile.is_empty(),
+            taps_here,
+        )
+    }
+
+    /// Same check as [`Self::diagnostic`] from parsed CLI flags before an [`EngineConfig`] is
+    /// constructed (so pre-setup validation reads no process-wide option `OnceLock`).
+    pub fn diagnostic_flags(
+        self,
+        readout: bool,
+        save_prefill: bool,
+        resume: bool,
+        profile_steps: bool,
+        taps_here: bool,
+    ) -> Option<&'static str> {
         [
             (readout, "--q4-save-readout"),
-            (cfg.q4_save_prefill.is_some(), "--q4-save-prefill"),
+            (save_prefill, "--q4-save-prefill"),
             (resume, "--q4-resume-prefill"),
-            (!cfg.step.profile.is_empty(), "--profile-steps"),
+            (profile_steps, "--profile-steps"),
             (taps_here, "--q4-direct-nic on the command line"),
             (self != Self::TOKEN, "a --q4-direct-plan or --q4-direct-g2r1 other than token with reports"),
         ]
@@ -1806,6 +1825,16 @@ fn a_load_without_a_drafter_verifies_blocks_unless_a_diagnostic_option_is_given(
     };
     let of = |c: &EngineConfig, o: Options, [readout, resume, taps]: [bool; 3]| {
         let d = o.diagnostic(c, readout, resume, taps);
+        assert_eq!(
+            d,
+            o.diagnostic_flags(
+                readout,
+                c.q4_save_prefill.is_some(),
+                resume,
+                !c.step.profile.is_empty(),
+                taps,
+            )
+        );
         speculative::validate(c, d).map(|v| v.map(|v| (v.info().is_some(), v.max_k())))
     };
     for (ctx, patches) in [(4096, 0), (4096, 8192), (262_144, 0), (1_048_576, 8192)] {

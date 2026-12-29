@@ -8,7 +8,7 @@
 //!
 //! A list takes 3.5 KB, a row of 200,000 scores 400 KB. A row runs on one core, 24 at a time.
 use crate::{
-    engine::{graph_shared::softcap_bf16_keeping_top, direct_abi::{dense, pin, space, Program, Sig, TableKernel, TableKernels, TableTexts}, direct_prefix, direct_refusal::preparation_failed, qwen4::direct::device::Lease},
+    engine::{graph_shared::softcap_bf16_keeping_top, direct_abi::{dense, pin, space, Program, Sig, TableKernel, TableKernels, TableTexts}, direct_prefix, direct_refusal::preparation_failed, shared::lease::Lease},
     fp8::bf16_to_f32,
     logit_row::Near,
     sampler::{

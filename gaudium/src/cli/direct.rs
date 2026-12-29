@@ -101,6 +101,57 @@ impl DirectArgs {
         }
     }
 
+    /// Check explicit server selectors before reading checkpoints or installing global options.
+    /// Only routes that actually open a standalone server (`--q3-direct` without DFusion on at
+    /// most one model, `--q4-direct` with a diagnostic plan on one model, or bare `--q4-direct`
+    /// without `--model`) run the standalone front guard; selectors that produce routed aliases
+    /// also take weight edits here, which `run_routed_server` validates per alias.
+    // TODO(rusty-bends-overhaul): pre-open server front checks match the actual standalone vs
+    // routed target of `DirectArgs::serve` for both `serve` and `--serve`.
+    pub fn check_serve_front(
+        &self,
+        front: &DirectFront,
+        model_count: usize,
+        standalone_q3: bool,
+        diagnostic_q4: bool,
+        q4_profile: bool,
+        stock_profile: bool,
+    ) -> Result<(), String> {
+        if !self.ids.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        if model_count == 1 && self.h6.iter().filter(|h| h.is_some()).count() > 1 {
+            return Err("select one Direct backend per model".into());
+        }
+        for (target, file) in FAMILIES.into_iter().zip(&self.h6) {
+            if file.is_none() {
+                continue;
+            }
+            let standalone = match target.engine {
+                DirectEngine::Qwen3 => standalone_q3 && model_count <= 1,
+                DirectEngine::Qwen4 => model_count == 0 || (model_count == 1 && diagnostic_q4),
+                _ => false,
+            };
+            if standalone {
+                check_controls(target.engine, front, q4_profile, stock_profile);
+            } else {
+                check_routed_controls(target.engine, front, model_count, q4_profile, stock_profile);
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse global options that no Direct family takes where the checkpoint is going to name
+    /// the one owner. Its name is not needed for that, so none of them has taken effect. Only
+    /// `--generate` asks here: `run` and a server know the owner before their options take effect.
+    // TODO(rusty-bends-overhaul): an inferred standalone owner never starts behind a global
+    // option it does not take, and such an option creates or changes nothing first.
+    pub fn check_inferred_front(&self, front: &DirectFront) {
+        if !self.has_override() && self.ids.iter().all(Vec::is_empty) && !front.standalone() {
+            refuse_front(front);
+        }
+    }
+
     pub fn has_override(&self) -> bool {
         self.h6.iter().any(Option::is_some)
     }
@@ -109,7 +160,7 @@ impl DirectArgs {
         self.common.is_some() || self.has_override() || self.ids.iter().any(|ids| !ids.is_empty())
     }
 
-    fn default_h6(&self) -> Option<PathBuf> {
+    pub fn default_h6(&self) -> Option<PathBuf> {
         self.common.clone().or_else(|| {
             std::env::var_os("GAUDIUM_H6")
                 .filter(|p| !p.is_empty())
@@ -193,21 +244,53 @@ impl DirectArgs {
 }
 
 /// Explicit and inferred standalone loads have identical tap requirements. The parsed front
-/// decides them, so a refusal comes before any global option takes effect.
+/// decides them, so an explicit selector is refused before any global option takes effect.
 pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
-    use DirectEngine::*;
-    if !front.standalone() || (front.steers() && !matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)) {
-        eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls");
-        std::process::exit(2);
+    if !front.standalone() || !takes_steering(engine, front) {
+        refuse_front(front);
     }
+    check_tap_profile(engine, front, q4_profile, stock_profile);
+}
+
+/// The same for a routed server. It checks weight edits for each alias itself, and with several
+/// models steering as well. Every other option a Direct owner does not take is refused here.
+pub fn check_routed_controls(
+    engine: DirectEngine,
+    front: &DirectFront,
+    model_count: usize,
+    q4_profile: bool,
+    stock_profile: bool,
+) {
+    if model_count <= 1 {
+        check_tap_profile(engine, front, q4_profile, stock_profile);
+    }
+    if !front.routed() || (model_count <= 1 && !takes_steering(engine, front)) {
+        refuse_front(front);
+    }
+}
+
+fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
+    use DirectEngine::*;
+    !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)
+}
+
+fn refuse_front(front: &DirectFront) -> ! {
+    front.refuse_retired();
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    std::process::exit(2);
+}
+
+/// Single-model Direct loads with NIC taps require the engine's parsed profile flag before
+/// global setup or model loading.
+pub fn check_tap_profile(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     if front.taps() {
-        let (profile, flag) = if engine == Qwen4 {
-            (q4_profile, "--q4-direct-nic")
+        let (profile, needs) = if engine == DirectEngine::Qwen4 {
+            (q4_profile, "--q4-direct-nic <dir> and --q4-direct-plan token")
         } else {
-            (stock_profile, "--direct-nic")
+            (stock_profile, "--direct-nic <dir>")
         };
         if !profile {
-            eprintln!("FAIL: Direct NIC taps require {flag} <dir>");
+            eprintln!("FAIL: Direct NIC taps require {needs}; or leave out --context-radar, --mind-reader and --observatory");
             std::process::exit(2);
         }
     }
