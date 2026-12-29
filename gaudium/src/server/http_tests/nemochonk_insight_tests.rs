@@ -141,7 +141,7 @@ pub(super) fn load(h: &Harness, idx: usize) -> HttpTrace {
     let m = &h.state.models[idx];
     let mut trace = None;
     h.state
-        .ensure_loaded_using(idx, true, &|| false, &|| false, |cfg| {
+        .ensure_loaded_using(idx, true, &|| false, &|_| true, |cfg| {
             let (eng, seen) = open(m, cfg);
             trace = Some(seen);
             Ok(eng)

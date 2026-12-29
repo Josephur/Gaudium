@@ -437,7 +437,7 @@ pub(super) fn drive_lanes(state: Arc<AppState>, idx: usize) {
             gave_up.set(!state.lanes.drop_cancelled(idx));
             gave_up.get()
         };
-        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled, &cancelled) {
+        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled) {
             drop(turn);
             if gave_up.get() {
                 // every request was cancelled: the session ends, unless one has just arrived

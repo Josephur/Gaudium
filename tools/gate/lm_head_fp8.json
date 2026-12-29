@@ -102,6 +102,7 @@
    "kind": "generate",
    "model": "Qwen3.8-27B",
    "golden": "qwen3.8-27b-fp8-lm8",
+   "deferred": "Direct checkpoint MTP for Qwen is pending (#784)",
    "prompts": [
     "capital",
     "code",
@@ -185,6 +186,7 @@
    "kind": "generate",
    "model": "Qwen3.8-27B",
    "golden": "qwen3.8-27b-fp8-lm8-amax",
+   "deferred": "Direct checkpoint MTP for Qwen is pending (#784)",
    "prompts": [
     "capital",
     "code",
@@ -241,6 +243,7 @@
    "kind": "generate",
    "model": "Qwen3.6-35B-A3B-FP8",
    "golden": "qwen3.6-35b-a3b-fp8-lm8",
+   "deferred": "Direct checkpoint MTP for Qwen is pending (#784)",
    "prompts": [
     "capital",
     "code",
@@ -276,7 +279,7 @@
     "--parallel",
     "4",
     "--max-ctx",
-    "8192",
+    "16384",
     "--lm-head",
     "Qwen3.8-27B-FP8=fp8",
     "--draft-model",

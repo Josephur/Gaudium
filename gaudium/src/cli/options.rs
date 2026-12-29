@@ -11,7 +11,7 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 /// and the slot size in checked arithmetic; far more than any card holds).
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
-/// The global options as counts of the words they take, for the checks of the Direct owners.
+/// Parsed global options that a standalone Direct owner can use.
 #[derive(Default)]
 pub(super) struct DirectFront {
     count: usize,
@@ -19,7 +19,13 @@ pub(super) struct DirectFront {
     store: usize,
     steer: usize,
     edit: usize,
+    live_edit: usize,
     load: usize,
+    mme_buckets_v2: bool,
+    check_placement: bool,
+    firmware: bool,
+    observatory: bool,
+    observatory_trace: bool,
     generation_first: bool,
 }
 
@@ -37,10 +43,18 @@ impl DirectFront {
                 + if self.generation_first { self.edit } else { 0 }
     }
 
-    /// Whether every global option is one Direct embeddings and FP8 calibration take: the
-    /// threads of the weight load.
+    /// Whether every global option is one a routed Direct server takes: those of a standalone
+    /// owner, and weight edits, which the routed server checks for each alias.
+    // TODO(rusty-bends-overhaul): a routed Direct server refuses every global option its workers
+    // neither take nor check for each alias.
+    pub(super) fn routed(&self) -> bool {
+        self.count == self.taps + self.store + self.steer + self.load + self.edit + self.live_edit
+    }
+
+    /// Whether every global option is one Direct embeddings and FP8 calibration take
+    /// (`--load-threads` only).
     // TODO(rusty-bends-overhaul): Direct embeddings and calibration refuse every global runtime
-    // option except the thread count of the Direct weight load.
+    // option except the Direct weight-load thread count.
     pub(super) fn load_only(&self) -> bool {
         self.count == self.load
     }
@@ -53,6 +67,50 @@ impl DirectFront {
     /// Whether a readout tap is among them.
     pub(super) fn taps(&self) -> bool {
         self.taps > 0
+    }
+
+    /// Whether a prompt-store option is among them.
+    pub(super) fn has_store(&self) -> bool {
+        self.store > 0
+    }
+
+    /// Whether `--observatory` or `--observatory-trace` is among them.
+    pub(super) fn observatory(&self) -> bool {
+        self.observatory
+    }
+
+    /// What a retired option among them is refused with.
+    fn retired(&self) -> Option<&'static str> {
+        if self.mme_buckets_v2 {
+            Some(super::direct::RETIRED_MME_BUCKETS_V2)
+        } else if self.check_placement {
+            Some(super::direct::RETIRED_CHECK_PLACEMENT)
+        } else {
+            None
+        }
+    }
+
+    /// A retired option is refused by its own name before any other rule speaks of the options.
+    // TODO(rusty-bends-overhaul): no command takes effect behind a retired global option.
+    pub(super) fn refuse_retired(&self) {
+        if let Some(e) = self.retired() {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
+
+    /// Side-effect-free front-option-vs-mode checks so incompatible mode combinations fail
+    /// before reading checkpoints, checking required paths, or installing process-wide state.
+    pub(super) fn check_mode(&self, mode: &str, live: bool) {
+        self.refuse_retired();
+        if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite") && self.firmware {
+            eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+            process::exit(2);
+        }
+        if self.observatory && !matches!((mode, self.observatory_trace), ("--serve", false) | ("--generate", true)) {
+            eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+            process::exit(2);
+        }
     }
 }
 
@@ -69,11 +127,15 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let original_count = args.len();
     let mut direct_tap_args = 0;
     let mut direct_store_args = 0;
-    let mut direct_load_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
+    let mut live_edit_args = 0;
+    #[allow(unused_mut)]
+    let mut direct_load_args = 0;
+    let mut observatory = false;
+    let mut observatory_trace = false;
     let mut comm_layer_off = false;
-    let mut placement_dir = None;
+    let mut check_placement = false;
     let mut busy_wait = None;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut load_threads = None;
@@ -94,9 +156,18 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         let before = args.len();
         let direct_tap = matches!(args.get(1).map(String::as_str),
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
+        let is_observatory = matches!(args.get(1).map(String::as_str), Some("--observatory" | "--observatory-trace"));
+        let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
-        match patches.take_one(args).and_then(|taken| if taken { Ok(true) } else { nic_options.take_one(args) }) {
+        let live_edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::LIVE);
+        match patches.take_one(args).and_then(|taken| {
+            if taken {
+                Ok(true)
+            } else {
+                nic_options.take_one_before(args, |word| word == "-h" || super::Task::parse(word).is_some())
+            }
+        }) {
             Ok(true) => {
                 if direct_tap {
                     direct_tap_args += before - args.len();
@@ -104,6 +175,14 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                     direct_steer_args += before - args.len();
                 } else if edit {
                     edit_args += before - args.len();
+                } else if live_edit {
+                    live_edit_args += before - args.len();
+                }
+                if is_observatory {
+                    observatory = true;
+                }
+                if is_observatory_trace {
+                    observatory_trace = true;
                 }
                 continue;
             }
@@ -173,8 +252,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             }
         }
         match gaudium::synapse::placement::take_flag(args) {
-            Ok(Some(d)) => {
-                placement_dir = Some(d);
+            Ok(Some(_)) => {
+                check_placement = true;
                 continue;
             }
             Ok(None) => {}
@@ -214,7 +293,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         eprintln!("FAIL: unknown or incomplete command after global options. See --help");
         process::exit(2);
     }
-    let generation_first = args.get(1).is_some_and(|a| a == "--generate");
+    let generation_first = matches!(args.get(1).map(String::as_str), Some("run" | "--generate"));
     let park = match park.finish() {
         Ok(p) => p,
         Err(e) => {
@@ -240,24 +319,41 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         println!("gaudium {}", gaudium::version());
         return None;
     }
+    let front_count = original_count - args.len();
     let front = DirectFront {
-        count: original_count - args.len(),
+        count: front_count,
         taps: direct_tap_args,
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,
+        live_edit: live_edit_args,
         load: direct_load_args,
+        mme_buckets_v2,
+        check_placement,
+        firmware: mme_firmware.is_some() || nic_firmware.is_some(),
+        observatory,
+        observatory_trace,
         generation_first,
     };
     let load_only = front.load_only();
+    let retired = front.retired();
     let setup = move |mode: Option<&str>, live: bool| {
+        if let Some(e) = retired {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
         // Direct never stages compute firmware through the graph runtime. This guard also
-        // applies when checkpoint metadata selects every owner. An offline recipe build keeps
-        // its options until #795 retires it.
-        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate"))
-            && (mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some())
+        // applies when checkpoint metadata selects every owner. The mock engine opens none.
+        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
+            && (mme_firmware.is_some() || nic_firmware.is_some())
         {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+            process::exit(2);
+        }
+        if mode == Some("--vision-suite")
+            && front_count != direct_tap_args + direct_steer_args + direct_load_args
+        {
+            eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer) and --load-threads; watchdog, wait, recorder and other global runtime controls are unsupported");
             process::exit(2);
         }
         if live && matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
@@ -267,7 +363,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
             && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
         {
-            eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
+            eprintln!("FAIL: Qwen4 capture requires gaudium run (or --generate) on Linux x86-64");
             process::exit(2);
         }
         if let Err(e) = patches.install(mode) {
@@ -276,7 +372,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         }
         if comm_layer_off {
             // before any mode loads the runtime library, while the process is single-threaded
-            gaudium::synapse::comm_layer::switch_off();
+            if let Err(e) = gaudium::synapse::comm_layer::switch_off() {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         if let Some(cfg) = flight {
             gaudium::synapse::flight_recorder::configure(cfg);
@@ -288,13 +387,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(n) = load_threads {
             if let Err(e) = gaudium::engine::direct_load::packing::configure(n) {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
-        if let Some(dir) = placement_dir {
-            // before any mode loads the runtime library, while the process is single-threaded
-            if let Err(e) = gaudium::synapse::placement::configure(dir) {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
@@ -347,14 +439,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 process::exit(2);
             }
         }
-        if mme_buckets_v2 && mme_firmware.is_none() {
-            eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
-            process::exit(2);
-        }
         if let Some(image) = mme_firmware {
             // SAFETY: called during single-threaded startup before any worker thread or
             // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-            if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
+            if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
@@ -459,9 +547,10 @@ pub(super) fn tapped_params(
     // that readout is the model's own distribution: a greedy row with no penalty, bias or grammar
     // (a sampled row's readout is the sampler's tempered, truncated one)
     let mut nll_tap = None;
-    if p.force_tokens.is_some() && can_score_rows(&p) {
+    if let Some(forced) = p.force_tokens.as_ref().map(Vec::len).filter(|_| can_score_rows(&p)) {
         let logprobs = p.logprobs.get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(top));
         if let Some(rows) = rows {
+            rows.begin(forced as u64);
             logprobs.rows = Some(rows.clone());
         }
         nll_tap = Some(logprobs.clone());
@@ -779,10 +868,10 @@ pub(super) enum Text {
 }
 
 impl Text {
-    pub(super) fn read(self) -> Result<String, String> {
+    pub(super) fn read(&self) -> Result<String, String> {
         match self {
-            Self::Given(text) => Ok(text),
-            Self::File(flag, path) => std::fs::read_to_string(&path).map_err(|e| format!("read {flag} {path}: {e}")),
+            Self::Given(text) => Ok(text.clone()),
+            Self::File(flag, path) => std::fs::read_to_string(path).map_err(|e| format!("read {flag} {path}: {e}")),
         }
     }
 }
@@ -812,6 +901,16 @@ pub(super) enum Forced {
 pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(), String> {
     if let Some((pos, &id)) = ids.iter().enumerate().find(|&(_, &id)| id < 0 || id as u64 >= vocab) {
         return Err(format!("--score-rows: {kind} token ID {id} at position {pos} is outside 0..{vocab}"));
+    }
+    Ok(())
+}
+
+/// `--score-rows` with one reference: `max_new` has to reach its end. (Several each run for their own length.)
+// TODO(rusty-bends-overhaul): an admitted single reference has at most `max_new` tokens.
+pub(super) fn check_score_budget(forced: &[i32], max_new: u64) -> Result<(), String> {
+    let need = forced.len() as u64;
+    if max_new < need {
+        return Err(format!("--score-rows: --max-new {max_new} ends inside the reference of {need} tokens: give at least {need}"));
     }
     Ok(())
 }

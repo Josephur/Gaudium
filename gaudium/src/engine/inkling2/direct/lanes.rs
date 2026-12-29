@@ -20,7 +20,8 @@ use super::prompt::Programs;
 use super::reuse;
 use super::runtime::{check_host, Engine as Card, Turn};
 use super::worker::{admit, holds_readers, Admitted, METHODS};
-use crate::engine::direct_close::Left;
+use crate::engine::direct_close::{both, Left};
+use crate::engine::direct_refusal::preparation_failed;
 use crate::engine::direct_batch_pick::{HostRows, Lane};
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, LaneServer, Reply, Stepped};
 use crate::engine::direct_experts::pieces;
@@ -619,18 +620,15 @@ impl BatchLaneServer for Server {
 
 impl Engine {
     fn close(&mut self, left: Left) -> Reply<()> {
-        if let Some(s) = self.stage.take().filter(|_| left == Left::Whole) {
-            s.release(self.card.card().0);
-        }
-        self.card.close(left)
+        let stage = self.stage.take();
+        let released = left.verified(|| stage.map_or(Ok(()), |s| s.release(self.card.card().0)));
+        both(released, self.card.close(left)).map_err(|e| e.to_string())
     }
 
     /// The error of a load that ends with `why`, whose card is closed.
     fn ends(&mut self, why: String) -> String {
-        if let Some(s) = self.stage.take() {
-            s.release(self.card.card().0);
-        }
-        self.card.ends(why)
+        let released = self.stage.take().map_or(Ok(()), |s| s.release(self.card.card().0));
+        self.card.ends(preparation_failed(why, released).to_string())
     }
 }
 

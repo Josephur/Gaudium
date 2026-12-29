@@ -1,6 +1,10 @@
 //! Unit tests for CLI option parsing, calibration, and teacher-forcing helpers.
 
 use gaudium::engine::fp8_graph::WeightPrecision;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use gaudium::engine::{qwen3::Qwen3Config, qwen4::direct::Options as Qwen4Options, GenEngine};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::path::Path;
 use super::commands::calibration_ctx;
 use super::options::{
     check_direct_options, check_forced, logprob_line, parse_force_tokens,
@@ -43,10 +47,304 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let mut turn = super::Turn::new(Default::default(), |_, _| {});
+    let mut turn = super::Turn::new(None, Default::default(), |_, _| {
+        panic!("turn.begin() ran on a foreign --check table");
+    });
     let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
     fs::remove_dir_all(dir).unwrap();
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_calibration_writes_and_reports_only_after_a_clean_close() {
+    use gaudium::engine::fp8_graph::ActCalibrator;
+    use gaudium::engine::{GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Work { Whole, Fails, Cancelled, NoSite }
+
+    /// Measures one site of largest value 1. Its drop checks that nothing was written before it.
+    struct Measurer {
+        spec: ModelSpec,
+        work: Work,
+        close_error: Option<&'static str>,
+        teardown: Arc<Mutex<Option<String>>>,
+        closed: Arc<AtomicBool>,
+        out: PathBuf,
+        before: Option<Vec<u8>>,
+    }
+
+    impl Drop for Measurer {
+        fn drop(&mut self) {
+            assert_eq!(fs::read(&self.out).ok(), self.before, "the table was touched before the close");
+            if let Some(e) = self.close_error {
+                *self.teardown.lock().unwrap() = Some(e.into());
+            }
+            self.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl GenEngine for Measurer {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn generate_cancellable(
+            &mut self, _: &[i32], _: &GenParams, _: Option<&AtomicBool>, _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            match self.work {
+                Work::Fails => Err("prefill failed".into()),
+                work => Ok(GenReport { stopped_by_cancel: work == Work::Cancelled, ..GenReport::default() }),
+            }
+        }
+        fn fp8_calibration(&self) -> Option<ActCalibrator> {
+            let mut all = ActCalibrator::new();
+            if self.work != Work::NoSite {
+                all.observe_bytes("L0_h", &0x3f80u16.to_le_bytes());
+            }
+            Some(all)
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Broken { No, Write, Flush }
+
+    /// An output that keeps what it is told, and breaks at the start or once the table is written.
+    struct Told {
+        text: Vec<u8>,
+        broken: Broken,
+        after: bool,
+        out: PathBuf,
+        before: Option<Vec<u8>>,
+    }
+
+    impl Told {
+        fn check(&self, broken: Broken) -> std::io::Result<()> {
+            let written = fs::read(&self.out).ok() != self.before;
+            if self.broken == broken && (written || !self.after) { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
+        }
+    }
+
+    impl std::io::Write for Told {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.check(Broken::Write)?;
+            self.text.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.check(Broken::Flush)
+        }
+    }
+
+    const CLOSE: &str = "Direct worker did not drain D2H";
+    // (a program that was not given back, behind a clean close and a failed one)
+    const RELEASE: &str = "Direct Muse Glimmer close: release of a program: lost";
+    const RELEASE_AND_CLOSE: &str = "Gemma 4 Direct calibration close: observer 0 timed out; then observer 2 still busy; then D2H did not drain";
+    const POISONED: &str = "Direct-SCAL teardown status poisoned";
+    const MISFIT: &str = "the table does not fit these texts: calibrate again with texts like them";
+    let dir = std::env::temp_dir().join(format!("gaudium-calibrate-close-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type":"qwen3", "architectures":["Qwen3ForCausalLM"],
+            "hidden_size":1024, "intermediate_size":3072, "vocab_size":512,
+            "num_hidden_layers":2, "num_attention_heads":8,
+            "num_key_value_heads":2, "head_dim":128
+        }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("model.safetensors"), b"test").unwrap();
+    let ids = dir.join("ids.txt");
+    fs::write(&ids, "1,2,3").unwrap();
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let out = dir.join("made").join("act.txt");
+    let run_with = |table: &str, work, close_error, poison: bool, [stdout, stderr]: [Broken; 2], after| {
+        let teardown = Arc::new(Mutex::new(None));
+        if poison {
+            let _ = std::panic::catch_unwind(|| {
+                let _guard = teardown.lock().unwrap();
+                panic!("poison teardown status");
+            });
+        }
+        let args = [
+            "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels", "--q3-direct", "unused-h6",
+            "--prompt-ids-file", ids.to_str().unwrap(), table, out.to_str().unwrap(), "--verbose",
+        ].map(str::to_owned);
+        let closed = Arc::<AtomicBool>::default();
+        let told = |broken| Told { text: vec![], broken, after, out: out.clone(), before: fs::read(&out).ok() };
+        let (mut stdout, mut stderr) = (told(stdout), told(stderr));
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| {});
+        let result = turn.offer(&["--fp8-calibrate"], |turn| {
+            super::commands::run_fp8_calibrate_with(&args, turn, (&mut stdout, &mut stderr), |cfg, _| {
+                assert!(cfg.fp8_calibrate);
+                let engine: Box<dyn GenEngine> = Box::new(Measurer {
+                    spec: spec.clone(), work, close_error, teardown: teardown.clone(), closed: closed.clone(),
+                    out: out.clone(), before: fs::read(&out).ok(),
+                });
+                Ok(Box::new(engine))
+            })
+        }).unwrap();
+        assert!(closed.load(Ordering::Relaxed), "the load closes however the run ends");
+        (result, String::from_utf8(stdout.text).unwrap(), String::from_utf8(stderr.text).unwrap())
+    };
+    let run = |table: &str, work, close_error, poison| {
+        let (result, told, _) = run_with(table, work, close_error, poison, [Broken::No; 2], false);
+        (result, told)
+    };
+
+    // (scales that hold a value of 1, and scales that clip it)
+    let (fits, clips) = (b"L0_h 2 30 1\n".as_slice(), b"L0_h 9 0.1 1\n".as_slice());
+    for before in [None, Some(fits), Some(b"no table".as_slice())] {
+        for (work, close_error, poison, want) in [
+            (Work::Whole, Some(CLOSE), false, CLOSE.to_owned()),
+            (Work::Whole, Some(RELEASE), false, RELEASE.to_owned()),
+            (Work::Whole, Some(RELEASE_AND_CLOSE), false, RELEASE_AND_CLOSE.to_owned()),
+            (Work::Whole, None, true, POISONED.to_owned()),
+            (Work::Fails, None, false, "prefill failed".to_owned()),
+            (Work::Fails, Some(CLOSE), false, format!("prefill failed (teardown: {CLOSE})")),
+            (Work::Cancelled, Some(CLOSE), false, format!("cancelled before every prompt was measured: no table written (teardown: {CLOSE})")),
+            (Work::NoSite, Some(CLOSE), false, format!("calibration measured no site (prompts of one token run no prefill) (teardown: {CLOSE})")),
+        ] {
+            let _ = fs::remove_dir_all(out.parent().unwrap());
+            if let Some(bytes) = before {
+                fs::create_dir(out.parent().unwrap()).unwrap();
+                fs::write(&out, bytes).unwrap();
+            }
+            let (result, told) = run("--out", work, close_error, poison);
+            assert_eq!(result, Err(want));
+            assert_eq!(told, "", "reported despite a failure");
+            assert_eq!(fs::read(&out).ok().as_deref(), before);
+            // no folder for a table that was not made, and no part of one beside an older table
+            assert_eq!(fs::read_dir(out.parent().unwrap()).map_or(0, Iterator::count), usize::from(before.is_some()));
+        }
+        // a clean close writes the table, also over an older one
+        let (result, told) = run("--out", Work::Whole, None, false);
+        assert_eq!(result, Ok(()));
+        assert!(told.contains("FP8 CALIBRATION OK: 1 sites from 1 prompts (3 rows)"), "{told}");
+        assert_eq!(told.contains("0 of 1 sites clip"), before == Some(fits), "{told}");
+        let (made, _) = gaudium::engine::fp8_pack::read_q3_sites(&out, &dir).unwrap();
+        assert_eq!((made.len(), made["L0_h"].amax), (1, 1.0));
+    }
+
+    // Once the table is written, an output that breaks does not make the run fail. Before that it does,
+    // and an older table stays.
+    let broken = "write the calibration report: broken pipe";
+    for how in [Broken::Write, Broken::Flush] {
+        for (outputs, sites, report) in [([how, Broken::No], true, how == Broken::Flush), ([Broken::No, how], how == Broken::Flush, true), ([how, how], how == Broken::Flush, how == Broken::Flush)] {
+            fs::write(&out, fits).unwrap();
+            let (result, told, err) = run_with("--out", Work::Whole, None, false, outputs, true);
+            assert_eq!(result, Ok(()));
+            assert_eq!((told.contains("FP8 CALIBRATION OK"), err.contains("[calibrate] L0_h k=")), (report, sites), "{told}{err}");
+            assert_eq!(err.contains("is written, but not all of its report: broken pipe"), outputs[0] != Broken::No && sites, "{err}");
+            assert_ne!(fs::read(&out).unwrap(), fits);
+            assert_eq!(gaudium::engine::fp8_pack::read_q3_sites(&out, &dir).unwrap().0["L0_h"].amax, 1.0);
+        }
+        for (table, bytes, want) in [("--out", fits, broken), ("--check", fits, broken), ("--check", clips, MISFIT)] {
+            fs::write(&out, bytes).unwrap();
+            let (result, told, _) = run_with(table, Work::Whole, None, false, [how, Broken::No], false);
+            assert_eq!(result, Err(want.to_owned()));
+            assert!(!told.contains("FP8 CALIBRATION OK"), "{told}");
+            assert_eq!(fs::read(&out).unwrap(), bytes);
+        }
+    }
+
+    // a table that cannot be written is a failure, and no success is told (its place is a folder)
+    fs::remove_file(&out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let (result, told) = run("--out", Work::Whole, None, false);
+    assert!(result.is_err_and(|e| e.starts_with(&format!("write {}: ", out.display()))));
+    assert_eq!((told.as_str(), fs::read_dir(out.parent().unwrap()).unwrap().count()), ("", 1));
+    fs::remove_dir(&out).unwrap();
+
+    // --check writes nothing and says that a table fits only after a clean close
+    for (table, close_error, want) in [
+        (fits, None, Ok(())),
+        (fits, Some(CLOSE), Err(CLOSE.to_owned())),
+        (clips, None, Err(MISFIT.to_owned())),
+        (clips, Some(CLOSE), Err(format!("{MISFIT} (teardown: {CLOSE})"))),
+    ] {
+        fs::write(&out, table).unwrap();
+        let (result, told) = run("--check", Work::Whole, close_error, false);
+        assert_eq!(result, want);
+        assert_eq!(told.contains("0 of 1 sites clip"), result.is_ok(), "{told}");
+        assert_eq!(told.contains("1 of 1 sites clip"), table == clips, "{told}");
+        assert_eq!(fs::read(&out).unwrap(), table);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The whole calibration, not only its progress note, goes on where nobody reads the log any more.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_calibration_goes_on_behind_a_broken_stderr() {
+    use std::process::{Command, Stdio};
+    let (log, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    let whole = "cli::tests::a_calibration_writes_and_reports_only_after_a_clean_close";
+    let run = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", whole, "--nocapture"])
+        .stderr(Stdio::from(std::os::fd::OwnedFd::from(log)))
+        .output()
+        .unwrap();
+    assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+}
+
+#[test]
+fn fp8_calibration_conflicts_return_before_turn_begin() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("gaudium-cal-conflict-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":1024,"intermediate_size":2048,"vocab_size":512,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("model.safetensors"), b"test").unwrap();
+    let dir_s = dir.to_str().unwrap();
+    for (args, expected) in [
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--q4-direct", "h6"],
+            "conflicts with the checkpoint",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--ik2-direct", "h6"],
+            "has no FP8 activation scale collector",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--h6", "a", "--q3-direct", "b"],
+            "only one Direct backend",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--check", "a", "--out", "b"],
+            "--check measures a table and writes none",
+        ),
+    ] {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| {
+            panic!("turn.begin() ran on calibration conflict {args:?}");
+        });
+        let error = turn
+            .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&owned, turn))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -237,22 +535,23 @@ fn q4_cli_checkpoint(label: &str) -> std::path::PathBuf {
     dir
 }
 
-/// `--generate` with the Qwen4 loader replaced, as `run` offers it.
+/// `--generate` and `run` as [`super::run`] hands them to their one parser, with a loader of the
+/// test and no global options.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn generate_with(
+    task: Option<super::Task>,
     args: &[String],
     load: impl FnOnce(
-        &gaudium::engine::qwen3::Qwen3Config,
-        &std::path::Path,
-        gaudium::engine::qwen4::direct::Options,
-        Option<&std::path::Path>,
-        Option<&std::path::Path>,
-    ) -> Result<Box<dyn gaudium::engine::GenEngine>, String>,
+        &Qwen3Config, &Path, Qwen4Options, Option<&Path>, Option<&Path>,
+    ) -> Result<Box<dyn GenEngine>, String>,
 ) -> Result<(), String> {
-    super::Turn::new(Default::default(), |_, _| {})
-        .offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, load))
-        .unwrap()
+    let mut turn = super::Turn::new(task, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
+    turn.offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, load))
+        .expect("the line names --generate")
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const GENERATE_FORMS: [Option<super::Task>; 2] = [None, Some(super::Task::Run)];
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
@@ -273,14 +572,14 @@ fn q4_direct_checks_the_score_parent_before_the_model_loader() {
             "--h6", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
             "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
         ].map(str::to_owned);
-        let error = generate_with(&args, |_, _, _, _, _| {
-            Err("model loader reached".into())
-        }).unwrap_err();
-        assert!(error.contains(expected), "{}: {error}", scores.display());
-        if expected != "model loader reached" {
-            assert!(error.contains("--score-rows") && error.contains("parent"), "{error}");
+        for task in GENERATE_FORMS {
+            let error = generate_with(task, &args, |_, _, _, _, _| Err("model loader reached".into())).unwrap_err();
+            assert!(error.contains(expected), "{}: {error}", scores.display());
+            if expected != "model loader reached" {
+                assert!(error.contains("--score-rows") && error.contains("parent"), "{error}");
+            }
+            assert!(!scores.exists());
         }
-        assert!(!scores.exists());
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -303,11 +602,13 @@ fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
             "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
             "--sampling", sampling, "--max-new", "1",
         ].map(str::to_owned);
-        let error = generate_with(&args, |_, _, _, _, _| {
-            panic!("model loader reached for {expected}");
-        }).unwrap_err();
-        assert!(error.contains("--score-rows") && error.contains(expected), "{error}");
-        assert!(!scores.exists());
+        for task in GENERATE_FORMS {
+            let error = generate_with(task, &args, |_, _, _, _, _| {
+                panic!("model loader reached for {expected}");
+            }).unwrap_err();
+            assert!(error.contains("--score-rows") && error.contains(expected), "{error}");
+            assert!(!scores.exists());
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -316,7 +617,7 @@ fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
 #[test]
 fn q4_direct_publishes_only_successful_greedy_score_rows() {
     use gaudium::core::budget::SequenceBudget;
-    use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::engine::{GenParams, GenReport};
     use gaudium::model_spec::ModelSpec;
     use gaudium::sampler::SampleParams;
     use std::path::PathBuf;
@@ -400,14 +701,14 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
     let forced = dir.join("forced.txt");
     std::fs::write(&forced, "7 6\n").unwrap();
     let scores = dir.join("rows.bin");
-    let run = |selector, prompt, ctx, outcome| {
+    let run = |task, selector, prompt, ctx, outcome| {
         let args = [
             "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
             selector, "unused-h6", "--prompt-ids", prompt, "--precision", "bf16",
             "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
             "--temperature", "0.7", "--sampling", "0", "--max-new", "2", "--max-ctx", ctx,
         ].map(str::to_owned);
-        generate_with(&args, |cfg, _, _, _, _| {
+        generate_with(task, &args, |cfg, _, _, _, _| {
             Ok(Box::new(Scorer {
                 spec: spec.clone(),
                 destination: scores.clone(),
@@ -417,20 +718,6 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
             }))
         })
     };
-    for (outcome, expected) in [
-        (Outcome::Empty, "emitted 0 of 2 requested reference tokens"),
-        (Outcome::Error, "generation rejected after one row"),
-        (Outcome::Cancel, "generation cancelled"),
-    ] {
-        let error = run("--q4-direct", "17,19", "4096", outcome).unwrap_err();
-        assert!(error.contains(expected), "{error}");
-        assert!(!scores.exists());
-    }
-    let error = run("--q4-direct", "17,19", "4096", Outcome::Collision).unwrap_err();
-    assert!(error.contains("File exists"), "{error}");
-    assert_eq!(std::fs::read(&scores).unwrap(), b"concurrent output");
-    std::fs::remove_file(&scores).unwrap();
-
     let prompt = "17,".repeat(3967);
     let mut expected = [0; 32];
     expected[14..16].copy_from_slice(&0x3f80u16.to_le_bytes());
@@ -438,29 +725,273 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
     let assert_no_staged_rows = || assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
         !e.unwrap().file_name().to_string_lossy().starts_with(".gaudium-score-")
     }));
-    for selector in ["--h6", "--q4-direct"] {
-        let error = run(selector, &prompt, "4096", Outcome::Success).unwrap_err();
-        assert!(error.contains("emitted 1 of 2 requested reference tokens"), "{selector}: {error}");
-        assert!(!scores.exists());
-        assert_no_staged_rows();
+    for task in GENERATE_FORMS {
+        for (outcome, expected) in [
+            (Outcome::Empty, "emitted 0 of 2 requested reference tokens"),
+            (Outcome::Error, "generation rejected after one row"),
+            (Outcome::Cancel, "generation cancelled"),
+        ] {
+            let error = run(task, "--q4-direct", "17,19", "4096", outcome).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!scores.exists());
+            assert_no_staged_rows();
+        }
+        let error = run(task, "--q4-direct", "17,19", "4096", Outcome::Collision).unwrap_err();
+        assert!(error.contains("File exists"), "{error}");
+        assert_eq!(std::fs::read(&scores).unwrap(), b"concurrent output");
+        std::fs::remove_file(&scores).unwrap();
 
-        let error = run(selector, &prompt, "4096", Outcome::TeardownError).unwrap_err();
-        assert_eq!(
-            error,
-            "--score-rows: request 0 emitted 1 of 2 requested reference tokens (teardown: Direct worker failed to close)",
-            "{selector}"
-        );
-        assert!(!scores.exists());
-        assert_no_staged_rows();
+        for selector in ["--h6", "--q4-direct"] {
+            let error = run(task, selector, &prompt, "4096", Outcome::Success).unwrap_err();
+            assert!(error.contains("emitted 1 of 2 requested reference tokens"), "{selector}: {error}");
+            assert!(!scores.exists());
+            assert_no_staged_rows();
 
-        let error = run(selector, &prompt, "8192", Outcome::TeardownError).unwrap_err();
-        assert_eq!(error, "Direct worker failed to close", "{selector}");
-        assert!(!scores.exists());
-        assert_no_staged_rows();
+            let error = run(task, selector, &prompt, "4096", Outcome::TeardownError).unwrap_err();
+            assert_eq!(
+                error,
+                "--score-rows: request 0 emitted 1 of 2 requested reference tokens (teardown: Direct worker failed to close)",
+                "{selector}"
+            );
+            assert!(!scores.exists());
+            assert_no_staged_rows();
 
-        run(selector, &prompt, "8192", Outcome::Success).unwrap();
-        assert_eq!(std::fs::read(&scores).unwrap(), expected);
-        assert_no_staged_rows();
+            let error = run(task, selector, &prompt, "8192", Outcome::TeardownError).unwrap_err();
+            assert_eq!(error, "Direct worker failed to close", "{selector}");
+            assert!(!scores.exists());
+            assert_no_staged_rows();
+
+            run(task, selector, &prompt, "8192", Outcome::Success).unwrap();
+            assert_eq!(std::fs::read(&scores).unwrap(), expected);
+            assert_no_staged_rows();
+            std::fs::remove_file(&scores).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Generation may run on past a forced reference. The file holds the rows of the forced positions only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
+    use gaudium::core::budget::SequenceBudget;
+    use gaudium::engine::{GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use gaudium::sampler::SampleParams;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    const FREE: i32 = 3;
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault { None, RepeatedRow, SkippedRow, Truncated, CancelInSuffix, ErrorInSuffix, Teardown }
+
+    /// Reads one row for each emitted token, forced or free, as the Direct engines do.
+    struct Runner {
+        spec: ModelSpec,
+        fault: Fault,
+        replies: Arc<Mutex<Vec<Vec<i32>>>>,
+        teardown: Arc<Mutex<Option<String>>>,
+    }
+    impl Drop for Runner {
+        fn drop(&mut self) {
+            if self.fault == Fault::Teardown {
+                *self.teardown.lock().unwrap() = Some("Direct worker failed to close".into());
+            }
+        }
+    }
+    impl GenEngine for Runner {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[i32],
+            params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            emit: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            let budget = SequenceBudget::admit(prompt.len() as u64, Some(params.max_new), 4096).unwrap();
+            let forced = params.force_tokens.as_deref().unwrap_or_default();
+            let sampler = SampleParams::default().to_dev(8);
+            let mut report = GenReport::default();
+            for at in 0..budget.max_new() as usize {
+                let id = forced.get(at).copied().unwrap_or(FREE);
+                let reads = match self.fault {
+                    Fault::RepeatedRow if at == 0 => 2,
+                    Fault::SkippedRow if at == 0 => 0,
+                    _ => 1,
+                };
+                if let Some(tap) = &params.logprobs {
+                    let mut logits = [0; 8];
+                    logits[id as usize] = 0x3f80;
+                    if let Some(read) = (0..reads).map(|_| tap.read_row(&logits, &sampler, id)).last() {
+                        tap.push(read);
+                    }
+                }
+                emit(id);
+                report.generated_tokens.push(id);
+                if self.fault == Fault::Truncated {
+                    break;
+                }
+                if at == forced.len() {
+                    match self.fault {
+                        Fault::CancelInSuffix => {
+                            report.stopped_by_cancel = true;
+                            break;
+                        }
+                        Fault::ErrorInSuffix => return Err("generation failed past the reference".into()),
+                        _ => {}
+                    }
+                }
+            }
+            self.replies.lock().unwrap().push(report.generated_tokens.clone());
+            Ok(report)
+        }
+    }
+
+    let dir = q4_cli_checkpoint("score-suffix");
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (two, three) = (file("two.txt", "7 6\n"), file("three.txt", "5,4,1\n"));
+    let also = file("also.ids", "19,17");
+    let scores = dir.join("rows.bin");
+    let command = |more: &[&str]| {
+        let mut args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--q4-direct", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--score-rows", scores.to_str().unwrap(),
+        ].map(str::to_owned).to_vec();
+        args.extend(more.iter().map(|&s| s.to_owned()));
+        args
+    };
+    let run = |task, more: &[&str], fault| {
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let done = generate_with(task, &command(more), |_, _, _, _, _| {
+            Ok(Box::new(Runner { spec: spec.clone(), fault, replies: replies.clone(), teardown: Arc::default() }))
+        });
+        let replies = replies.lock().unwrap().clone();
+        (done, replies)
+    };
+    let rows = |ids: &[i32]| -> Vec<u8> {
+        ids.iter().flat_map(|&id| (0..8).flat_map(move |t| if t == id { 0x3f80u16 } else { 0 }.to_le_bytes())).collect()
+    };
+    let reply = |forced: &[i32], len: usize| -> Vec<i32> {
+        forced.iter().copied().chain(std::iter::repeat(FREE)).take(len).collect()
+    };
+    let assert_unpublished = || {
+        assert!(!scores.exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
+            !e.unwrap().file_name().to_string_lossy().starts_with(".gaudium-score-")
+        }));
+    };
+
+    let one = ["--force-tokens-file", two.as_str()];
+    let (full, over) = (file("full.txt", &"7 ".repeat(64)), file("over.txt", &"7 ".repeat(65)));
+    let beside = ["--also-prompt-ids-file", &also, "--force-tokens-file", &over, "--force-tokens-file", &two];
+
+    for task in GENERATE_FORMS {
+        // One reference: the budget is the request's own, and what follows the reference is generated freely.
+        for (budget, len) in [(&["--max-new", "2"][..], 2), (&["--max-new", "3"], 3), (&["--max-new", "9"], 9), (&[], 64)] {
+            let (done, replies) = run(task, &[&one[..], budget].concat(), Fault::None);
+            assert_eq!(done, Ok(()), "{budget:?}");
+            assert_eq!(replies, [reply(&[7, 6], len)], "{budget:?}");
+            assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6]), "{budget:?}");
+            std::fs::remove_file(&scores).unwrap();
+            assert_unpublished();
+        }
+        // A prompt after the only reference runs free and is not scored. Each sampler setting scores the reference again.
+        let (done, replies) = run(task, &[&one[..], &["--also-prompt-ids-file", &also, "--max-new", "3"]].concat(), Fault::None);
+        assert_eq!((done, replies), (Ok(()), vec![reply(&[7, 6], 3), reply(&[], 3)]));
+        assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6]));
+        std::fs::remove_file(&scores).unwrap();
+        let (done, replies) = run(task, &[&one[..], &["--sampling", "0", "--sampling", "0", "--max-new", "3"]].concat(), Fault::None);
+        assert_eq!((done, replies), (Ok(()), vec![reply(&[7, 6], 3); 2]));
+        assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6, 7, 6]));
+        std::fs::remove_file(&scores).unwrap();
+
+        // Several references: every request runs for the length of its own, whatever --max-new says.
+        for budget in [&[][..], &["--max-new", "1"], &["--max-new", "9"]] {
+            let several = ["--also-prompt-ids-file", &also, "--force-tokens-file", &two, "--force-tokens-file", &three];
+            let (done, replies) = run(task, &[&several[..], budget].concat(), Fault::None);
+            assert_eq!((done, replies), (Ok(()), vec![vec![7, 6], vec![5, 4, 1]]), "{budget:?}");
+            assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6, 5, 4, 1]), "{budget:?}");
+            std::fs::remove_file(&scores).unwrap();
+        }
+        // A free request keeps its budget and is not scored. '@0' forces the reply it gave.
+        let replay = ["--also-prompt-ids-file", &also, "--force-tokens-file", "-", "--force-tokens-file", "@0", "--max-new", "4"];
+        let (done, replies) = run(task, &replay, Fault::None);
+        assert_eq!((done, replies), (Ok(()), vec![reply(&[], 4); 2]));
+        assert_eq!(std::fs::read(&scores).unwrap(), rows(&[FREE; 4]));
+        std::fs::remove_file(&scores).unwrap();
+
+        // Nothing is published for a truncated reference, a row read twice or not at all, or a run that did not end well.
+        for (budget, fault, expected) in [
+            ("2", Fault::Truncated, "emitted 1 of 2 requested reference tokens"),
+            ("9", Fault::Truncated, "emitted 1 of 2 requested reference tokens"),
+            ("2", Fault::RepeatedRow, "read 3 rows for 2 generated tokens"),
+            ("3", Fault::RepeatedRow, "read 4 rows for 3 generated tokens"),
+            ("3", Fault::SkippedRow, "teacher forcing expected 7 at position 0"),
+            ("3", Fault::CancelInSuffix, "generation cancelled"),
+            ("3", Fault::ErrorInSuffix, "generation failed past the reference"),
+            ("3", Fault::Teardown, "Direct worker failed to close"),
+        ] {
+            let error = run(task, &[&one[..], &["--max-new", budget]].concat(), fault).0.unwrap_err();
+            assert!(error.contains(expected), "{budget} {fault:?}: {error}");
+            assert_unpublished();
+        }
+        // A budget that ends inside the only reference is refused before the model loads, under any setting.
+        for (reference, more, budget, need) in [
+            (&two, &["--max-new", "1"][..], 1, 2),
+            (&two, &["--max-new", "0"], 0, 2),
+            (&two, &["--max-new", "1", "--also-prompt-ids-file", &also], 1, 2),
+            (&two, &["--max-new", "1", "--sampling", "0", "--sampling", "0"], 1, 2),
+            (&over, &[], 64, 65),
+        ] {
+            let args = command(&[&["--force-tokens-file", reference.as_str()][..], more].concat());
+            let error = generate_with(task, &args, |_, _, _, _, _| {
+                panic!("model loader reached with a budget of {budget}");
+            }).unwrap_err();
+            let expected = format!("--score-rows: --max-new {budget} ends inside the reference of {need} tokens");
+            assert!(error.contains(&expected), "{error}");
+            assert_unpublished();
+        }
+        // The default budget holds 64 forced tokens, and a longer reference runs with a budget of its length.
+        // Beside a second reference it needs none.
+        for (more, forced) in [
+            (&["--force-tokens-file", full.as_str()][..], vec![7; 64]),
+            (&["--force-tokens-file", &over, "--max-new", "65"], vec![7; 65]),
+            (&beside, [vec![7; 65], vec![7, 6]].concat()),
+        ] {
+            let (done, replies) = run(task, more, Fault::None);
+            assert_eq!((done, replies.concat()), (Ok(()), forced.clone()));
+            assert_eq!(std::fs::read(&scores).unwrap(), rows(&forced));
+            std::fs::remove_file(&scores).unwrap();
+        }
+        // Without a score file a short budget still runs, and cuts the reference short.
+        let (at, args) = (Arc::new(Mutex::new(Vec::new())), command(&["--force-tokens-file", &two, "--max-new", "1"]));
+        let unscored: Vec<String> = args.iter().filter(|a| *a != "--score-rows" && *a != scores.to_str().unwrap()).cloned().collect();
+        generate_with(task, &unscored, |_, _, _, _, _| {
+            Ok(Box::new(Runner { spec: spec.clone(), fault: Fault::None, replies: at.clone(), teardown: Arc::default() }))
+        }).unwrap();
+        assert_eq!(*at.lock().unwrap(), [[7]]);
+        assert_unpublished();
+        // An existing file is kept, also when there is a suffix.
+        std::fs::write(&scores, "keep").unwrap();
+        let error = run(task, &[&one[..], &["--max-new", "3"]].concat(), Fault::None).0.unwrap_err();
+        assert!(error.contains("file already exists"), "{error}");
+        assert_eq!(std::fs::read(&scores).unwrap(), b"keep");
         std::fs::remove_file(&scores).unwrap();
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -469,11 +1000,9 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
-    use gaudium::engine::{GenEngine, GenParams, GenReport};
-    use gaudium::engine::qwen4::direct::Options;
+    use gaudium::engine::{GenParams, GenReport};
     use gaudium::model_spec::ModelSpec;
     use gaudium::verified::KvDtype::KvBf16;
-    use std::path::Path;
     use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
     type Sample = (f32, u64, f32, f32, u64, bool);
@@ -522,17 +1051,229 @@ fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
             "--kv-cache", kv, "--repeat", "2", "--top-p", "2", "--seed", "13",
             "--sampling", "0.7:40:0.95:0.1:7:0", "--sampling", "0.8:20:0.9",
         ].map(str::to_owned);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        generate_with(&args, |cfg, h6, options, readout, nic| {
-            assert_eq!(h6, Path::new("unused-h6"));
-            assert_eq!(options, Options::TOKEN);
-            assert!(readout.is_none() && nic.is_none());
-            assert_eq!(cfg.kv_dtype, KvBf16);
-            assert_eq!(cfg.kv_fp8_values, Some(mixed));
-            Ok(Box::new(Recorder { spec: spec.clone(), calls: calls.clone(), teardown: Arc::default() }))
-        }).unwrap();
-        assert_eq!(*calls.lock().unwrap(), [first, second, first]);
+        for task in GENERATE_FORMS {
+            // (a task takes one H6 file as one word as well)
+            let mut args = args.to_vec();
+            if task.is_some() {
+                let value = args.remove(6);
+                args[5] = format!("{selector}={value}");
+            }
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            generate_with(task, &args, |cfg, h6, options, readout, nic| {
+                assert_eq!(h6, Path::new("unused-h6"));
+                assert_eq!(options, Qwen4Options::TOKEN);
+                assert!(readout.is_none() && nic.is_none());
+                assert_eq!(cfg.kv_dtype, KvBf16);
+                assert_eq!(cfg.kv_fp8_values, Some(mixed));
+                Ok(Box::new(Recorder { spec: spec.clone(), calls: calls.clone(), teardown: Arc::default() }))
+            }).unwrap();
+            assert_eq!(*calls.lock().unwrap(), [first, second, first]);
+        }
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_save_readout_and_g4_check_reject_unsupported_combinations_before_loading() {
+    let dir = q4_cli_checkpoint("unsupported-combos");
+    let readout = dir.join("readout.bin");
+    let scores = dir.join("scores.bin");
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let second = dir.join("second.ids");
+    std::fs::write(&second, "19\n").unwrap();
+
+    for (extra, expected) in [
+        (
+            vec![
+                "--q4-save-readout", readout.to_str().unwrap(),
+                "--q4-direct-plan", "token",
+                "--prompt-ids", "17",
+                "--prompt-ids-file", second.to_str().unwrap(),
+            ],
+            "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+        ),
+        (
+            vec![
+                "--q4-save-readout", readout.to_str().unwrap(),
+                "--q4-direct-plan", "token",
+                "--prompt-ids-file", second.to_str().unwrap(),
+                "--prompt-ids-file", second.to_str().unwrap(),
+            ],
+            "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+        ),
+        (
+            vec![
+                "--g4-direct-check",
+                "--prompt-ids", "17",
+                "--force-tokens-file", forced.to_str().unwrap(),
+                "--score-rows", scores.to_str().unwrap(),
+            ],
+            "--g4-direct-check runs one unforced greedy text prompt",
+        ),
+    ] {
+        let mut args = vec![
+            "--generate".to_owned(),
+            "--model".to_owned(),
+            dir.to_str().unwrap().to_owned(),
+            "--kernels".to_owned(),
+            "unused-kernels".to_owned(),
+            "--h6".to_owned(),
+            "unused-h6".to_owned(),
+        ];
+        args.extend(extra.into_iter().map(str::to_owned));
+        for task in GENERATE_FORMS {
+            let error = generate_with(task, &args, |_, _, _, _, _| {
+                panic!("model loader reached for {expected}");
+            }).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!readout.exists() && !scores.exists());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn direct_embed_prints_json_only_after_clean_teardown() {
+    use gaudium::engine::{EmbedOpts, EmbedReport, GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    struct Embedder {
+        spec: ModelSpec,
+        embed_error: Option<&'static str>,
+        teardown: Arc<Mutex<Option<String>>>,
+        close_error: Option<&'static str>,
+    }
+
+    impl Drop for Embedder {
+        fn drop(&mut self) {
+            if let Some(err) = self.close_error {
+                *self.teardown.lock().unwrap() = Some(err.into());
+            }
+        }
+    }
+
+    impl GenEngine for Embedder {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn generate_cancellable(
+            &mut self,
+            _: &[i32],
+            _: &GenParams,
+            _: Option<&AtomicBool>,
+            _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            unreachable!()
+        }
+        fn embed_batch(
+            &mut self,
+            items: &[Vec<i32>],
+            _: &EmbedOpts,
+            _: Option<&AtomicBool>,
+        ) -> Result<EmbedReport, String> {
+            if let Some(err) = self.embed_error {
+                return Err(err.into());
+            }
+            Ok(EmbedReport {
+                embeddings: vec![vec![0.25, 0.75]; items.len()],
+                prompt_tokens: items.iter().map(Vec::len).sum(),
+                elapsed_ms: 1.0,
+                batches: 1,
+            })
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-embed-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type":"qwen3", "architectures":["Qwen3ForCausalLM"],
+            "hidden_size":1024, "intermediate_size":3072, "vocab_size":512,
+            "num_hidden_layers":2, "num_attention_heads":8,
+            "num_key_value_heads":2, "head_dim":128
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        gaudium_text::tokenizer::test_tokenizer_json(&[]),
+    )
+    .unwrap();
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let args = [
+        "--embed", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+        "--h6", "unused-h6", "--prompt", "hello",
+    ]
+    .map(str::to_owned);
+
+    for task in [None, Some(super::Task::Embed)] {
+        let run_case = |embed_error, close_error, poison| {
+            let teardown = Arc::new(Mutex::new(None));
+            if poison {
+                let _ = std::panic::catch_unwind(|| {
+                    let _guard = teardown.lock().unwrap();
+                    panic!("poison teardown status");
+                });
+            }
+            let mut out = Vec::new();
+            let mut turn = super::Turn::new(task, Default::default(), |mode, _| {
+                assert_eq!(mode, Some("--embed"));
+            });
+            let result = turn
+                .offer(&["--embed"], |turn| {
+                    super::commands::run_embed_with(&args, turn, &mut out, |_, _| {
+                        Ok(Box::new(Embedder {
+                            spec: spec.clone(),
+                            embed_error,
+                            teardown: teardown.clone(),
+                            close_error,
+                        }))
+                    })
+                })
+                .expect("the line names --embed");
+            (result, String::from_utf8(out).unwrap())
+        };
+
+        let (ok, json) = run_case(None, None, false);
+        assert_eq!(ok, Ok(()));
+        assert!(json.contains("\"object\":\"list\"") && json.contains("\"embedding\""), "{json}");
+
+        let (res, out) = run_case(None, Some("Direct worker did not drain D2H"), false);
+        assert_eq!(res, Err("Direct worker did not drain D2H".into()));
+        assert!(out.is_empty(), "printed JSON despite teardown failure: {out}");
+
+        let (res, out) = run_case(Some("embed batch failed"), None, false);
+        assert_eq!(res, Err("embed batch failed".into()));
+        assert!(out.is_empty());
+
+        let (res, out) = run_case(Some("embed batch failed"), Some("Direct worker did not drain D2H"), false);
+        assert_eq!(res, Err("embed batch failed (teardown: Direct worker did not drain D2H)".into()));
+        assert!(out.is_empty());
+
+        let (res, out) = run_case(Some("Direct worker did not drain D2H"), Some("Direct worker did not drain D2H"), false);
+        assert_eq!(res, Err("Direct worker did not drain D2H".into()));
+        assert!(out.is_empty());
+
+        let (res, out) = run_case(None, None, true);
+        assert_eq!(res, Err("Direct-SCAL teardown status poisoned".into()));
+        assert!(out.is_empty(), "printed JSON despite poisoned teardown status: {out}");
+    }
+
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -674,7 +1415,7 @@ fn a_command_is_named_by_an_option_of_its_own_parser_never_by_a_value() {
     let began = std::cell::Cell::new(0);
     let read = |line: &str| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(Default::default(), |mode, _| {
+        let mut turn = super::Turn::new(None, Default::default(), |mode, _| {
             assert_eq!(mode, Some("--toy"));
             began.set(began.get() + 1);
         });
@@ -711,7 +1452,7 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
 fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
     let asked = |line: &str, placed: bool| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(Default::default(), |_, _| unreachable!("no command begins"));
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| unreachable!("no command begins"));
         assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
         turn.asked_without_a_parser(&args, placed)
     };
@@ -742,6 +1483,325 @@ fn help_among_handed_on_options_is_read_by_their_parser() {
     for line in ["--other", "--other --help", "--flag --other -h"] {
         assert_eq!(asked(line), Err("unknown --other".into()), "{line}");
     }
+}
+
+#[test]
+fn vision_suite_qwen4_planning_uses_shared_generate_parser_and_never_treats_values_as_flags() {
+    use gaudium::vision::suite::{child_command, RowPlan, Suite, SuiteOptions};
+    use std::path::{Path, PathBuf};
+
+    let suite_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vision_suite/suite.json");
+    let suite = Suite::load(&suite_path).unwrap();
+    let q4 = suite
+        .models
+        .iter()
+        .find(|m| m.name == "qwen4-35b-a3b-bf16")
+        .unwrap();
+    let k0 = q4.methods.iter().find(|k| k.name == "k0").unwrap();
+    let df2 = q4.methods.iter().find(|k| k.name == "dflash2").unwrap();
+
+    let base_opts = SuiteOptions {
+        models_dir: Some(PathBuf::from("/models")),
+        kernels: Some(PathBuf::from("/k")),
+        h6: Some(PathBuf::from("/h6/coeffs.bin")),
+        parse_generate_flags: Some(super::generate::parse_forwarded_flags),
+        validate_child_command: Some(super::generate::validate_complete_generate_flags),
+        ..Default::default()
+    };
+
+    // Every shipped runnable row in both tracked manifests passes complete child validation.
+    for manifest in ["tests/vision_suite/suite.json", "tests/vision_suite/lm_head_fp8.json"] {
+        let s = Suite::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(manifest)).unwrap();
+        for row in &s.models {
+            for method in &row.methods {
+                if !method.is_deferred() {
+                    child_command(&s, &base_opts, row, method, Path::new("/out/shipped"))
+                        .unwrap_or_else(|e| panic!("{manifest} {}/{}: {e}", row.name, method.name));
+                }
+            }
+        }
+    }
+
+    // `--system --spec` and `--prompt --q4-direct-nic` are values, never flags.
+    let mut collision = base_opts.clone();
+    collision.extra = vec![
+        "--system".into(),
+        "--spec".into(),
+        "--prompt".into(),
+        "--q4-direct-nic".into(),
+    ];
+    let c0 = child_command(&suite, &collision, q4, k0, Path::new("/out/q4-k0")).unwrap();
+    assert_eq!(
+        c0.plan,
+        RowPlan {
+            compare_k0: false,
+            after_request_index: Some(suite.n_requests()),
+            supports_cache_dir: false,
+            opt_in_forks: Some(false),
+        }
+    );
+    assert!(
+        !c0.args.contains(&"--compare-k0".to_string()),
+        "value '--spec' after '--system' must not add --compare-k0: {:?}",
+        c0.args
+    );
+
+    // An actual `--q4-direct-nic` flag is still refused.
+    let mut bad_nic = base_opts.clone();
+    bad_nic.extra = vec!["--q4-direct-nic".into(), "/nic".into()];
+    let err = child_command(&suite, &bad_nic, q4, df2, Path::new("/out/q4-df2")).unwrap_err();
+    assert!(err.contains("--q4-direct-nic"), "{err}");
+
+    // A real `--dfusion-file` flag activates verification (`compare_k0: true`).
+    let mut dfusion = base_opts.clone();
+    dfusion.extra = vec!["--dfusion-file".into(), "seed.dfusion".into()];
+    let c_df = child_command(&suite, &dfusion, q4, k0, Path::new("/out/q4-df")).unwrap();
+    assert!(c_df.plan.compare_k0 && c_df.args.contains(&"--compare-k0".to_string()));
+
+    // Cross-source duplicates and conflicts are rejected before spawning any child.
+    let mut dup_h6 = base_opts.clone();
+    dup_h6.extra = vec!["--h6".into(), "/other/h6.bin".into()];
+    let err = child_command(&suite, &dup_h6, q4, k0, Path::new("/out/dup-h6")).unwrap_err();
+    assert!(err.contains("duplicate --h6"), "{err}");
+
+    let mut conflict_selector = base_opts.clone();
+    conflict_selector.extra = vec!["--q4-direct".into(), "/other/h6.bin".into()];
+    let err = child_command(&suite, &conflict_selector, q4, k0, Path::new("/out/conflict")).unwrap_err();
+    assert!(err.contains("only one Direct backend"), "{err}");
+
+    let mut manifest_and_extra_conflict = base_opts.clone();
+    manifest_and_extra_conflict.h6 = None;
+    let mut suite_with_h6 = suite.clone();
+    suite_with_h6.args.extend(["--h6".into(), "/manifest/h6.bin".into()]);
+    manifest_and_extra_conflict.extra = vec!["--q4-direct".into(), "/extra/h6.bin".into()];
+    let err = child_command(&suite_with_h6, &manifest_and_extra_conflict, q4, k0, Path::new("/out/m-conflict")).unwrap_err();
+    assert!(err.contains("only one Direct backend"), "{err}");
+
+    let mut dup_kernels = base_opts.clone();
+    dup_kernels.extra = vec!["--kernels".into(), "/other-k".into()];
+    let err = child_command(&suite, &dup_kernels, q4, k0, Path::new("/out/dup-k")).unwrap_err();
+    assert!(err.contains("duplicate --kernels"), "{err}");
+
+    // Malformed manifest `samplings` are rejected during row planning before `--out` creation.
+    let mut bad_sampling_suite = suite.clone();
+    bad_sampling_suite.samplings.push("0.7:oops".into());
+    let err = child_command(&bad_sampling_suite, &base_opts, q4, k0, Path::new("/out/bad-samp")).unwrap_err();
+    assert!(err.contains("invalid --sampling '0.7:oops'"), "{err}");
+
+    // Complete-line requirements missing across the whole assembled row are rejected before
+    // `--out` creation or child launch.
+    for (extra, expected) in [
+        (vec!["--score-rows".into(), "rows.bin".into()], "--score-rows needs --force-tokens-file"),
+        (vec!["--dfusion-rank".into(), "4".into()], "DFusion options require --dfusion-file"),
+        (vec!["--tree".into(), "4:1-2@2".into()], "need --spec <method>"),
+        (vec!["--spec".into(), "dfusion".into()], "--spec dfusion requires --dfusion-file and no --draft-model"),
+        (vec!["--spec".into(), "dspine".into()], "--spec dspine needs --draft-model"),
+        (vec!["--spec".into(), "dflash2".into()], "--spec dflash2 needs --draft-model"),
+    ] {
+        let mut incomplete = base_opts.clone();
+        incomplete.extra = extra;
+        let err = child_command(&suite, &incomplete, q4, k0, Path::new("/out/incomplete")).unwrap_err();
+        assert!(err.contains(expected), "{err}");
+    }
+
+    // Documented DFusion invocations infer `--spec` from `--dfusion-file` (with `--draft-model`
+    // or `--draft-k`) and must not be rejected by early complete-command validation.
+    for extra in [
+        vec!["--dfusion-file".into(), "seed.dfusion".into(), "--draft-model".into(), "/draft".into()],
+        vec!["--dfusion-file".into(), "seed.dfusion".into(), "--draft-k".into(), "7".into()],
+    ] {
+        let mut cmd = vec!["--generate".into()];
+        cmd.extend(extra.iter().cloned());
+        super::generate::validate_complete_generate_flags(&cmd)
+            .unwrap_or_else(|e| panic!("documented DFusion invocation {cmd:?} was rejected: {e}"));
+
+        let mut inferred = base_opts.clone();
+        inferred.extra = extra;
+        let c = child_command(&suite, &inferred, q4, k0, Path::new("/out/dfusion-infer"))
+            .unwrap_or_else(|e| panic!("DFusion vision row was rejected: {e}"));
+        assert!(c.plan.compare_k0 && c.args.contains(&"--compare-k0".to_string()));
+    }
+}
+
+#[test]
+fn vision_suite_opt_in_judging_never_treats_option_values_as_tree_or_mme_flags() {
+    use gaudium::vision::suite::{
+        child_command, judge_with_plan, parse_child_stderr, Method, Suite, SuiteOptions,
+    };
+    use std::path::{Path, PathBuf};
+
+    let suite_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vision_suite/suite.json");
+    let mut suite = Suite::load(&suite_path).unwrap();
+    suite.cases.truncate(1);
+    suite.samplings = vec!["0".into()];
+    suite.text_expect = vec![vec!["paris".into()]];
+    suite.cases[0].expect = vec![vec!["red".into()]];
+
+    let row = &suite.models[0];
+    let opts = SuiteOptions {
+        models_dir: Some(PathBuf::from("/models")),
+        kernels: Some(PathBuf::from("/k")),
+        h6: Some(PathBuf::from("/h6/coeffs.bin")),
+        parse_generate_flags: Some(super::generate::parse_forwarded_flags),
+        validate_child_command: Some(super::generate::validate_complete_generate_flags),
+        ..Default::default()
+    };
+
+    // `--system --tree` passes `--tree` as literal system text; it must NOT relax exact identity.
+    let value_collision = Method {
+        name: "dflash2-system-tree".into(),
+        args: vec![
+            "--spec".into(),
+            "dflash2".into(),
+            "--draft-model".into(),
+            "{models}/draft".into(),
+            "--system".into(),
+            "--tree".into(),
+        ],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd = child_command(&suite, &opts, row, &value_collision, Path::new("/out/tie")).unwrap();
+    assert_eq!(cmd.plan.opt_in_forks, Some(false));
+
+    // Overriding `--gdn-verify mme` with `--gdn-verify replay` also stays exact-identity.
+    let overridden_mme = Method {
+        name: "dflash2-gdn-replay".into(),
+        args: vec![
+            "--spec".into(),
+            "dflash2".into(),
+            "--draft-model".into(),
+            "{models}/draft".into(),
+            "--gdn-verify".into(),
+            "mme".into(),
+            "--gdn-verify".into(),
+            "replay".into(),
+        ],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd_replay =
+        child_command(&suite, &opts, row, &overridden_mme, Path::new("/out/replay")).unwrap();
+    assert_eq!(cmd_replay.plan.opt_in_forks, Some(false));
+
+    // Real `--gdn-verify mme` and real `--tree` with `opt_in_forks: true` DO permit a traced tie.
+    let real_mme = Method {
+        name: "dflash2-gdn-mme".into(),
+        args: vec![
+            "--spec".into(),
+            "dflash2".into(),
+            "--draft-model".into(),
+            "{models}/draft".into(),
+            "--gdn-verify".into(),
+            "mme".into(),
+        ],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd_mme = child_command(&suite, &opts, row, &real_mme, Path::new("/out/mme")).unwrap();
+    assert_eq!(cmd_mme.plan.opt_in_forks, Some(true));
+
+    // Appending `-- --gdn-verify replay` overrides the method's `--gdn-verify mme` in the
+    // final child command, so judging must fall back to exact identity.
+    let mut replay_override_opts = opts.clone();
+    replay_override_opts.extra = vec!["--gdn-verify".into(), "replay".into()];
+    let cmd_mme_overridden =
+        child_command(&suite, &replay_override_opts, row, &real_mme, Path::new("/out/mme-replay"))
+            .unwrap();
+    assert_eq!(cmd_mme_overridden.plan.opt_in_forks, Some(false));
+
+    let real_tree = Method {
+        name: "mtp-tree".into(),
+        args: vec!["--spec".into(), "mtp".into(), "--tree".into(), "4:1-2@2".into()],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd_tree = child_command(&suite, &opts, row, &real_tree, Path::new("/out/tree")).unwrap();
+    assert_eq!(cmd_tree.plan.opt_in_forks, Some(true));
+
+    let traced_tie_stderr = "\
+[gaudium] request 0: prompt_tokens=20 sampling: greedy
+TOKENS: [1]
+[gaudium] IDENTITY vs K=0 (greedy): FIRST DIVERGENCE at generated index 0: K=0 2 vs speculative 1 (of 1 / 1 tokens)
+[gaudium] FORK TRACE at generated index 0: K=0 token 2 logit 21.3750 vs the run's token 1 logit 21.2500 (margin 0.1250 BF16 logits)
+[gaudium] FORK TRACE done: the run's 1 tokens replayed on the K=0 loop, 1 disagreement(s)
+[gaudium] request 1: prompt_tokens=300 sampling: greedy
+TOKENS: [5]
+[gaudium] IDENTITY vs K=0 (greedy): identical, 1 tokens
+AFTER TOKENS: [1]
+";
+    let rep = parse_child_stderr(traced_tie_stderr);
+    let decode = |ids: &[i32]| -> String {
+        match ids.first() {
+            Some(1) => "Paris.".into(),
+            Some(5) => "Red.".into(),
+            _ => String::new(),
+        }
+    };
+    let strict_verdict = judge_with_plan(&suite, &value_collision, &rep, cmd.plan, &decode);
+    assert!(
+        !strict_verdict.pass && !strict_verdict.identity_ok,
+        "dash-looking --system value '--tree' must not relax identity: {strict_verdict:?}"
+    );
+    let mme_verdict = judge_with_plan(&suite, &real_mme, &rep, cmd_mme.plan, &decode);
+    assert!(
+        mme_verdict.pass && mme_verdict.identity_ok,
+        "real --gdn-verify mme with opt_in_forks should accept a traced tie: {mme_verdict:?}"
+    );
+    let mme_overridden_verdict =
+        judge_with_plan(&suite, &real_mme, &rep, cmd_mme_overridden.plan, &decode);
+    assert!(
+        !mme_overridden_verdict.pass && !mme_overridden_verdict.identity_ok,
+        "forwarded `-- --gdn-verify replay` override must enforce exact identity: {mme_overridden_verdict:?}"
+    );
+    let tree_verdict = judge_with_plan(&suite, &real_tree, &rep, cmd_tree.plan, &decode);
+    assert!(
+        tree_verdict.pass && tree_verdict.identity_ok,
+        "real --tree with opt_in_forks should accept a traced tie: {tree_verdict:?}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_direct_refuses_repeat_with_force_tokens_before_loading() {
+    let dir = q4_cli_checkpoint("q4-forced-repeat");
+    let forced = dir.join("ref.txt");
+    let scores = dir.join("rows.bin");
+    std::fs::write(&forced, "7 6\n").unwrap();
+
+    for extra in [
+        vec!["--force-tokens-file", forced.to_str().unwrap(), "--repeat", "2"],
+        vec![
+            "--force-tokens-file",
+            forced.to_str().unwrap(),
+            "--score-rows",
+            scores.to_str().unwrap(),
+            "--repeat",
+            "2",
+        ],
+    ] {
+        let mut args = vec![
+            "--generate".to_owned(),
+            "--model".to_owned(),
+            dir.to_str().unwrap().to_owned(),
+            "--kernels".to_owned(),
+            "unused-kernels".to_owned(),
+            "--h6".to_owned(),
+            "unused-h6".to_owned(),
+            "--prompt-ids".to_owned(),
+            "17".to_owned(),
+        ];
+        args.extend(extra.into_iter().map(str::to_owned));
+        for task in GENERATE_FORMS {
+            let err = generate_with(task, &args, |_, _, _, _, _| {
+                panic!("Qwen4 Direct must refuse --repeat with --force-tokens-file before loading");
+            })
+            .unwrap_err();
+            assert!(err.contains("--repeat"), "{err}");
+            assert!(!scores.exists(), "refused run must not create --score-rows");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -782,7 +1842,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "--help",
                 ]);
                 let (front, setup) = super::options::parse_front(&mut serve_args).unwrap();
-                let mut turn = super::Turn::new(front, setup);
+                let mut turn = super::Turn::new(None, front, setup);
                 assert_eq!(
                     turn.offer(&["--serve"], |turn| super::run_serve(&serve_args[1..], turn)),
                     Some(Ok(()))
@@ -802,7 +1862,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "oops",
                 ]);
                 let (front, setup) = super::options::parse_front(&mut bad_stop).unwrap();
-                let mut turn = super::Turn::new(front, setup);
+                let mut turn = super::Turn::new(None, front, setup);
                 let err = turn
                     .offer(&["--serve"], |turn| super::run_serve(&bad_stop[1..], turn))
                     .unwrap()
@@ -811,13 +1871,27 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                 assert_eq!(packing::configured(), None);
                 assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
 
+                for (extra, reason) in [
+                    (&[][..], "missing --kernels"),
+                    (&["--kernels", "absent", "--card-queue", "unused", "--idle-park", "1"], "--idle-park and --card-queue"),
+                ] {
+                    let mut args = vec_args(&["gaudium", "--load-threads", "4", "--serve", "--model", "m=absent", "--profile-steps", "0-1"]);
+                    args.extend(vec_args(extra));
+                    let (front, setup) = super::options::parse_front(&mut args).unwrap();
+                    let mut turn = super::Turn::new(None, front, setup);
+                    let err = turn.offer(&["--serve"], |turn| super::run_serve(&args[1..], turn)).unwrap().unwrap_err();
+                    assert!(err.contains(reason), "{err}");
+                    assert_eq!(packing::configured(), None);
+                    assert_eq!(std::env::var_os("HABANA_PROFILE"), None);
+                }
+
                 let mut calibration = vec_args(&[
                     "gaudium", "--load-threads", "4", "--fp8-calibrate",
                     "--model", "unused-model", "--kernels", "unused-kernels",
                     "--check", "unused-table", "--out", "unused-output",
                 ]);
                 let (front, setup) = super::options::parse_front(&mut calibration).unwrap();
-                let mut turn = super::Turn::new(front, setup);
+                let mut turn = super::Turn::new(None, front, setup);
                 let err = turn
                     .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&calibration[1..], turn))
                     .unwrap()
@@ -837,7 +1911,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                 assert_eq!(args[1..], generate);
                 assert_eq!(packing::configured(), None);
                 assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
-                let mut turn = super::Turn::new(front, setup);
+                let mut turn = super::Turn::new(None, front, setup);
                 let err = turn
                     .offer(&["--generate"], |turn| super::run_generate(&args[1..], turn))
                     .unwrap()

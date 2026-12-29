@@ -7,7 +7,36 @@
 //! stays a prompt. A parser only reads the line. What a value names is opened, created or set
 //! up after [`Turn::begin`], which a line that asks for help never reaches.
 
-use super::{options::DirectFront, usage::print_usage};
+use super::{options::DirectFront, usage};
+
+#[derive(Clone, Copy)]
+pub(super) enum Task {
+    Run,
+    Serve,
+    Embed,
+    Inspect,
+}
+
+impl Task {
+    pub(super) fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "run" => Self::Run,
+            "serve" => Self::Serve,
+            "embed" => Self::Embed,
+            "inspect" => Self::Inspect,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn selector(self) -> &'static str {
+        match self {
+            Self::Run => "--generate",
+            Self::Serve => "--serve",
+            Self::Embed => "--embed",
+            Self::Inspect => "--inspect-model",
+        }
+    }
+}
 
 fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
@@ -17,8 +46,15 @@ fn is_help(word: &str) -> bool {
 /// whether it is live.
 type Setup<'a> = Box<dyn FnOnce(Option<&str>, bool) + 'a>;
 
+/// Result of parsing options handed on to another command (such as `--vision-suite ... -- ...`).
+pub(super) enum Forwarded {
+    Help,
+    Flags(Vec<String>),
+}
+
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
+    task: Option<Task>,
     names: &'static [&'static str],
     named: Option<&'static str>,
     help: bool,
@@ -26,15 +62,37 @@ pub(super) struct Turn<'a> {
     asked: bool,
     /// The parser of this turn read the line to its end, and its name nowhere.
     ended: bool,
-    /// The parser reads what another command hands on: a part of a line, without its name.
+    /// The parser reads forwarded options that a complete command can supplement.
     part: bool,
+    /// The parser validates a complete command line up to [`Turn::stop_if_validating`]
+    /// without printing help, running global setup, or reading input files.
+    validate_only: bool,
+    /// Option flags read by the parser during a [`Turn::forwarded_flags`] or
+    /// [`Turn::validate_complete`] pass.
+    forwarded_flags: Vec<String>,
     front: DirectFront,
     setup: Option<Setup<'a>>,
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(front: DirectFront, setup: impl FnOnce(Option<&str>, bool) + 'a) -> Self {
-        Self { names: &[], named: None, help: false, asked: false, ended: false, part: false, front, setup: Some(Box::new(setup)) }
+    pub(super) fn new(
+        task: Option<Task>,
+        front: DirectFront,
+        setup: impl FnOnce(Option<&str>, bool) + 'a,
+    ) -> Self {
+        Self {
+            task,
+            names: &[],
+            named: None,
+            help: false,
+            asked: false,
+            ended: false,
+            part: false,
+            validate_only: false,
+            forwarded_flags: Vec::new(),
+            front,
+            setup: Some(Box::new(setup)),
+        }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -44,6 +102,9 @@ impl<'a> Turn<'a> {
         names: &'static [&'static str],
         parser: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Option<Result<T, String>> {
+        if self.task.is_some_and(|task| !names.contains(&task.selector())) {
+            return None;
+        }
         (self.names, self.named, self.help, self.ended) = (names, None, false, false);
         let result = parser(self);
         self.named.map(|_| result)
@@ -60,21 +121,17 @@ impl<'a> Turn<'a> {
             // (a name that takes a value has none of this spelling: `--make-cert --help`)
             self.help |= args.get(i + 1).is_some_and(|next| is_help(next));
         }
-        let asked = self.named.is_some() && self.help;
-        if asked {
-            print_usage();
+        if let Some(name) = self.named.filter(|_| self.help) {
+            if !self.validate_only {
+                usage::command_help(name)();
+            }
+            return true;
         }
-        asked
+        false
     }
 
-    /// For a parser after its last option: the command's name, with nothing set up. An error
-    /// when the line is another command's.
-    pub(super) fn command(&mut self) -> Result<&'static str, String> {
-        self.named.ok_or_else(|| {
-            self.ended = true;
-            self.asked |= self.help;
-            "the arguments do not name this command".into()
-        })
+    pub(super) fn explicit_task(&self) -> bool {
+        self.task.is_some()
     }
 
     /// The global options as they were read, before any of them takes effect.
@@ -82,42 +139,126 @@ impl<'a> Turn<'a> {
         &self.front
     }
 
-    /// The global options take effect, and from here the command may read, write and set up.
-    /// An error when the line is another command's.
+    pub(super) fn part(&self) -> bool {
+        self.part
+    }
+
+    pub(super) fn validating(&self) -> bool {
+        self.validate_only
+    }
+
+    /// For a parser after its last option: the command's name, with nothing set up. An error
+    /// when the line is another command's.
+    pub(super) fn command(&mut self) -> Result<&'static str, String> {
+        self.command_with_flags(&[])
+    }
+
+    pub(super) fn command_with_flags(&mut self, flags: &[&str]) -> Result<&'static str, String> {
+        self.named.ok_or_else(|| {
+            if self.part {
+                self.forwarded_flags = flags.iter().map(|s| (*s).to_string()).collect();
+            }
+            self.ended = true;
+            self.asked |= self.help;
+            "the arguments do not name this command".into()
+        })
+    }
+
+    /// Stops a [`Turn::validate_complete`] pass after every static command-line check has
+    /// succeeded, before global front checks, global setup, or file reads.
+    pub(super) fn stop_if_validating(&mut self, flags: &[&str]) -> Result<(), String> {
+        if self.validate_only {
+            self.forwarded_flags = flags.iter().map(|s| (*s).to_string()).collect();
+            self.ended = true;
+            return Err("complete command validated".into());
+        }
+        Ok(())
+    }
+
+    /// The same, and the global options take effect: from here the command may read, write and
+    /// set up.
     pub(super) fn begin(&mut self) -> Result<(), String> {
         self.begin_as(true)
     }
 
-    /// [`Self::begin`] for a command that can also run offline (a recipe build, the mock
-    /// engine): `live` is false where it opens no Direct owner.
+    /// [`Self::begin`] for a command that can also run offline (the mock engine): `live` is
+    /// false where it opens no Direct owner.
     pub(super) fn begin_as(&mut self, live: bool) -> Result<(), String> {
         let name = self.command()?;
         self.set_up(Some(name), live);
         Ok(())
     }
 
-    /// Whether the parser reads a part of a line, which the rest of it may complete.
-    pub(super) fn part(&self) -> bool {
-        self.part
+    /// Reads the options another command hands on to `parser`'s command, which stand without
+    /// its name, before that command starts anything. Returns [`Forwarded::Help`] when help
+    /// was requested (printing usage), or [`Forwarded::Flags`] with the exact flags read by
+    /// the parser (never their values).
+    pub(super) fn forwarded_flags<T>(
+        parser: impl FnOnce(&mut Turn) -> Result<T, String>,
+    ) -> Result<Forwarded, String> {
+        let mut turn = Turn {
+            task: None,
+            names: &[],
+            named: None,
+            help: false,
+            asked: false,
+            ended: false,
+            part: true,
+            validate_only: false,
+            forwarded_flags: Vec::new(),
+            front: DirectFront::default(),
+            setup: None,
+        };
+        // (without a name the parser stops at `begin`, at the latest)
+        let result = parser(&mut turn);
+        if turn.help {
+            // (read as an option before anything the parser refused, as in a line of its own)
+            usage::print_operator_reference();
+            return Ok(Forwarded::Help);
+        }
+        match result {
+            Err(refused) if !turn.ended => Err(refused),
+            _ => Ok(Forwarded::Flags(turn.forwarded_flags)),
+        }
+    }
+
+    /// Validates a complete command line (including its command name, such as `--generate ...`)
+    /// through `parser` up to [`Turn::stop_if_validating`] without printing help, running global
+    /// setup, or reading input files.
+    pub(super) fn validate_complete<T>(
+        names: &'static [&'static str],
+        parser: impl FnOnce(&mut Turn) -> Result<T, String>,
+    ) -> Result<Vec<String>, String> {
+        let mut turn = Turn {
+            task: None,
+            names,
+            named: None,
+            help: false,
+            asked: false,
+            ended: false,
+            part: false,
+            validate_only: true,
+            forwarded_flags: Vec::new(),
+            front: DirectFront::default(),
+            setup: None,
+        };
+        let result = parser(&mut turn);
+        if turn.help {
+            return Err("assembled command must not contain --help or -h".into());
+        }
+        match result {
+            Err(refused) if !turn.ended => Err(refused),
+            _ => Ok(turn.forwarded_flags),
+        }
     }
 
     /// Reads the options another command hands on to `parser`'s command, which stand without
     /// its name, before that command starts anything. `Ok(true)`: a request for help is among
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, part: true, front: DirectFront::default(), setup: None };
-        // (without a name the parser stops at `begin`, at the latest)
-        let result = parser(&mut turn);
-        if turn.help {
-            // (read as an option before anything the parser refused, as in a line of its own)
-            print_usage();
-            return Ok(true);
-        }
-        match result {
-            Err(refused) if !turn.ended => Err(refused),
-            _ => Ok(false),
-        }
+        Ok(matches!(Self::forwarded_flags(parser)?, Forwarded::Help))
     }
 
     /// Whether a line no parser took asks for help: in its first word, which is no value, in

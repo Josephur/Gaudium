@@ -87,13 +87,14 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   exceptions, both batched lane steps (`--parallel` above 1) that hold the tapped tensors inside the
   compiled graph:
   - Inkling 2's keeps its query blocks there, so with a NIC-core feature on that step keeps the tapped
-    tensors in buffers of their own and is compiled as a recipe of its own (its name ends in `_NC` and the
-    tapped tensors, e.g. `_NCq35o47`); with every feature off it is main's recipe, and `--build-cache`
-    builds the tapped one.
+    tensors in buffers of their own and was compiled as a recipe of its own on historical Wave builds
+    (its name ends in `_NC` and the tapped tensors, e.g. `_NCq35o47`; `--build-cache` is retired on
+    Direct, where engines compile no Synapse recipes).
   - Gemma 4's hold their layer rows and query blocks in workspace that the compiler reuses, so with a
     feature on they keep the tapped ones (`L<l>_out`, `s<j>_L<l>_qb`) in device memory of their own, which
-    is planned and reported like every other lane buffer. Those steps are other recipes (`--build-cache`
-    with the same flags builds them); without a feature their graphs are unchanged.
+    is planned and reported like every other lane buffer. On historical Wave builds those steps were
+    separate recipes; Direct engines compile no Synapse recipes and require `--direct-nic` without
+    `--build-cache`.
 
   The tokens stay those of the run without the flag.
 - **Every buffer a core reads in one go lies in one address window.** A core reads a summary buffer and a
@@ -238,8 +239,9 @@ What the scores are on this architecture, and what the radar reads:
   (`L<l>_qb`) and its output (`L<l>_R_out`) as compiler intermediates. A load with a feature on makes the
   tapped ones persistent (`GraphBuilder::expose`): those recipes are other entries of the recipe cache, their
   nodes unchanged, and the extra buffers are in the memory plan (the `step-taps` part). With every feature
-  off nothing is exposed: recipes, cache entries, tokens and speed are those of an engine without the flags.
-  `--build-cache` with the same flags compiles the tapped recipes.
+  off nothing is exposed: recipes, cache entries, tokens and speed are those of an engine without the flags
+  (on historical Wave builds `--build-cache` compiled the tapped recipes; on Direct no Synapse recipes are
+  compiled — pass `--q4-direct-nic` directly).
 - **Its default layer** is the attention layer nearest four fifths of the depth, as for every model (layer 31
   of the 35B-A3B); the DeltaNet layers keep no keys, and `--context-radar-layer` refuses one.
 - **The scores are of keys the layer may not have read.** Qwen4-MoE attention is sparse: an indexer picks

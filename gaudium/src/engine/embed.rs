@@ -526,7 +526,7 @@ pub(crate) fn fill_packed_metadata(
     spans
 }
 
-fn open_cache(cfg: &EngineConfig, offcard: bool) -> RecipeCache {
+fn open_cache(cfg: &EngineConfig) -> RecipeCache {
     if cfg.no_cache {
         RecipeCache::disabled()
     } else if let Some(dir) = &cfg.cache_dir {
@@ -534,7 +534,6 @@ fn open_cache(cfg: &EngineConfig, offcard: bool) -> RecipeCache {
     } else {
         RecipeCache::from_env()
     }
-    .for_offcard_build(offcard)
 }
 
 fn required_elf_list(has_long_kv: bool) -> Vec<&'static str> {
@@ -672,7 +671,7 @@ impl Qwen3EmbedEngine {
         let dev = HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
             .map_err(|e| format!("open Gaudi 2 device: {e}"))?;
         let live = crate::live_report::LiveReporter::for_device(Some(&dev), &cfg.model_dir);
-        let cache = open_cache(cfg, false);
+        let cache = open_cache(cfg);
 
         if cfg.verbose {
             eprintln!(
@@ -967,99 +966,6 @@ impl Qwen3EmbedEngine {
             dev,
             live,
         })
-    }
-
-    /// Pre-compiles packed and long-sequence recipes into the cache without opening `/dev/accel`.
-    pub fn build_cache(cfg: &EngineConfig) -> Result<(), String> {
-        let t_start = Instant::now();
-        let mt = crate::model_text::ModelText::open(&cfg.model_dir)?;
-        let spec = mt.spec()?;
-        validate_embed_spec(&spec)?;
-
-        let embed_batch = normalize_embed_batch(cfg.embed_batch)?;
-        let max_ctx = if cfg.max_ctx > embed_batch {
-            align_up(cfg.max_ctx, KV_CHUNK)
-        } else {
-            cfg.max_ctx.max(MIN_EMBED_BATCH)
-        };
-        let has_long_kv = max_ctx > embed_batch;
-        let max_chunks = if has_long_kv { max_ctx / KV_CHUNK } else { 0 };
-        let lmax = if has_long_kv {
-            max_ctx
-        } else {
-            align_up(embed_batch.max(max_ctx), 256)
-        };
-        let buckets = pack_buckets(embed_batch);
-        let t_tile = prefill::TILE_MAX;
-        let pf_form = prefill::TileForm::resolve(&prefill::PrefillOpts::default(), &spec);
-
-        let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-        let elf_vars = required_elf_list(has_long_kv);
-        let elf_hashes = kenv.fingerprint_hashes(&elf_vars)?;
-        let elf_tile = if has_long_kv {
-            kenv.fingerprint_hashes(&pf_form.extra_elfs(&spec))?
-        } else {
-            Vec::new()
-        };
-
-        let api = Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
-        let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
-        let st = unsafe { (api.syn_initialize)() };
-        if st != 0 {
-            return Err(format!("synInitialize failed with status {st}"));
-        }
-        let cache = open_cache(cfg, true);
-        let mut counts = [0usize; 2];
-
-        let res: Result<(), String> = (|| {
-            let mut note = |r: CompiledRecipe| {
-                counts[usize::from(r.from_cache)] += 1;
-            };
-            let mut need_embed: BTreeSet<u64> = buckets.iter().copied().collect();
-            if has_long_kv {
-                need_embed.insert(t_tile);
-            }
-            for b in need_embed {
-                let r = build_embed_graph(&spec, b)
-                    .compile(Arc::clone(&api), &cache, &driver_version)
-                    .map_err(|e| format!("compile embed T={b}: {e}"))?;
-                note(r);
-            }
-            for &b in &buckets {
-                let r = build_embed_pack_layer_graph(&spec, b, lmax, &elf_hashes)
-                    .compile(Arc::clone(&api), &cache, &driver_version)
-                    .map_err(|e| format!("compile embed_pack T={b}: {e}"))?;
-                note(r);
-            }
-            if has_long_kv {
-                for nch in 1..=max_chunks {
-                    let r = prefill::build_attn_tile_graph(
-                        &spec,
-                        t_tile,
-                        lmax,
-                        nch,
-                        &pf_form,
-                        &elf_hashes,
-                        &elf_tile,
-                    )
-                    .compile(Arc::clone(&api), &cache, &driver_version)
-                    .map_err(|e| format!("compile long embed tile T={t_tile} C={nch}: {e}"))?;
-                    note(r);
-                }
-            }
-            Ok(())
-        })();
-
-        // SAFETY: every compiled recipe was dropped before synDestroy.
-        unsafe { (api.syn_destroy)() };
-        res?;
-        eprintln!(
-            "[gaudium] embed build-cache done in {:.2}s ({} compiled, {} cached; buckets={buckets:?} max_ctx={max_ctx})",
-            t_start.elapsed().as_secs_f64(),
-            counts[0],
-            counts[1],
-        );
-        Ok(())
     }
 
     fn final_hidden_addr(&self) -> u64 {
