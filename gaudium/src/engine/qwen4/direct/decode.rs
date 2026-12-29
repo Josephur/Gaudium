@@ -2109,7 +2109,7 @@ fn close_panic_preserves_original_error_and_teardown_chain() {
         Session,
     }
     let refused = || Failed::step_refused("routing mismatch");
-    let stop = super::device::STOPPED_BETWEEN_PROGRAMS;
+    let stop = crate::engine::shared::lease::STOPPED_BETWEEN_PROGRAMS;
     for (origin, panic_at, expected_early, expected_note) in [
         (
             Origin::Refused,
@@ -2260,7 +2260,7 @@ fn close_panic_preserves_original_error_and_teardown_chain() {
 #[cfg(test)]
 #[test]
 fn stop_and_repeated_cause_outcomes_preserve_recovery_and_close_preference() {
-    let stop = super::device::STOPPED_BETWEEN_PROGRAMS;
+    let stop = crate::engine::shared::lease::STOPPED_BETWEEN_PROGRAMS;
     for (asked, flush, verify, scal, expected_early, expected_note) in [
         (true, false, false, false, stop.to_owned(), None),
         (true, true, false, false, format!("{stop}; then flush"), Some(format!("{stop}; then flush"))),
