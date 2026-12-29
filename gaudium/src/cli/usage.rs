@@ -1,11 +1,5 @@
 //! CLI help text (overview, global flags, and `--serve` options).
 
-/// Called only by an option parser at an actual option, never on its value.
-pub(super) fn help<T>(success: T) -> Result<T, String> {
-    print_usage();
-    Ok(success)
-}
-
 pub(super) fn print_usage() {
     let store_n = gaudium::server::DEFAULT_RESPONSE_STORE_ENTRIES;
     let store_mb = gaudium::server::DEFAULT_RESPONSE_STORE_MIB;

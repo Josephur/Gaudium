@@ -1,15 +1,34 @@
 //! Only the command selects the mode. Prompt text is data, even when it
 //! names another command. Stop at an unknown option before any model load.
-use std::process::Command;
+//! A command is named where its own parser reads an option, so options may
+//! stand before it. Help reads no input, writes no file and sets nothing up.
+use std::process::{Command, Stdio};
 
-fn output(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_gaudium"))
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+    command
         .args(args)
         .env_remove("GAUDIUM_MODEL")
         .env_remove("GAUDIUM_KERNELS")
-        .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
-        .output()
-        .unwrap()
+        .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT");
+    command
+}
+
+fn output(args: &[&str]) -> std::process::Output {
+    command(args).output().unwrap()
+}
+
+fn assert_usage(result: &std::process::Output, args: &[&str]) {
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{args:?}: {:?} {stderr}", result.status);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Usage:"), "{args:?}");
+}
+
+/// The run fails, and with what the parser of the expected command says.
+fn assert_refused(args: &[&str], by: &str) {
+    let result = output(args);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
 }
 
 #[test]
@@ -72,11 +91,113 @@ fn explicit_modes_and_help_still_select_their_command() {
         &["--hpu-smoke", "-h"],
         &["--serve", "--help"],
         &["--serve", "--model", "absent", "--help"],
+        &["--embed", "--help"],
+        &["--inspect-model", "--help"],
+        &["--inspect-model", "absent", "--help"],
+        &["--probe-copy", "--help"],
+        &["--probe-copy", "1", "--help"],
+        &["--probe-park-copy", "1", "-h"],
+        &["--compare-weights", "absent", "absent", "--help"],
+        &["--nonexistent-command", "--help"],
     ] {
-        let result = output(args);
-        assert!(result.status.success());
-        assert!(String::from_utf8_lossy(&result.stdout).contains("Usage:"));
+        assert_usage(&output(args), args);
     }
+}
+
+#[test]
+fn options_before_a_command_are_read_by_its_own_parser() {
+    for args in [
+        &["--host", "localhost", "--serve", "--help"][..],
+        &["--build-cache", "--host", "localhost", "--serve", "--help"],
+        &["--chat", "--generate", "--help"],
+        &["--fp8-cache", "absent", "--fp8-pack", "--help"],
+        &["--max-ctx", "4096", "--kv-calibrate", "-h"],
+        &["--out", "absent", "--fp8-calibrate", "--help"],
+        &["--cache-dir", "absent", "--trim-cache", "--help"],
+        &["--cert-days", "3", "--make-cert", "absent", "--help"],
+        &["--model", "absent", "--help", "--serve"],
+        &["--help", "--generate"],
+    ] {
+        assert_usage(&output(args), args);
+    }
+    for (args, by) in [
+        (&["--host", "localhost", "--serve", "--invalid-test-argument"][..], "unknown --serve flag"),
+        (&["--build-cache", "--host", "localhost", "--serve", "--invalid-test-argument"], "unknown --serve flag"),
+        (&["--chat", "--generate", "--invalid-test-argument"], "unknown argument '--invalid-test-argument'"),
+        (&["--build-cache", "--invalid-test-argument"], "unknown argument '--invalid-test-argument'"),
+        (&["--fp8-cache", "absent", "--fp8-pack", "--invalid-test-argument"], "unknown --fp8-pack argument"),
+        (&["--build-cache", "--embed", "--invalid-test-argument"], "unknown --embed flag"),
+        // the value of an option is no command, whichever parser reads it
+        (&["--chat", "--prompt", "--serve", "--generate", "--invalid-test-argument"], "unknown argument '--invalid-test-argument'"),
+        (&["--system", "--fp8-pack", "--generate", "--invalid-test-argument"], "unknown argument '--invalid-test-argument'"),
+        (&["--host", "--generate", "--serve", "--invalid-test-argument"], "unknown --serve flag"),
+        (&["--model", "--fp8-pack", "--serve", "--invalid-test-argument"], "unknown --serve flag"),
+        // and a command read by place keeps its arguments
+        (&["--tokenize", "absent", "--serve"], "TOKENIZE FAIL"),
+        (&["--tokenize", "absent", "--help"], "TOKENIZE FAIL"),
+    ] {
+        assert_refused(args, by);
+    }
+}
+
+#[test]
+fn help_reads_no_file_an_option_names() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-input-{}", std::process::id()));
+    let absent = dir.join("absent");
+    let absent = absent.to_str().unwrap();
+    for option in [
+        "--prompt-file",
+        "--prompt-ids-file",
+        "--also-prompt-file",
+        "--also-prompt-ids-file",
+        "--after-prompt-file",
+        "--oracle-file",
+        "--force-tokens-file",
+        "--score-rows",
+    ] {
+        let args = ["--generate", option, absent, "--help"];
+        assert_usage(&output(&args), &args);
+        assert_refused(&["--generate", option, absent, "--invalid-test-argument"], "unknown argument");
+    }
+    for args in [
+        &["--weight-patch", absent, "--serve", "--help"][..],
+        &["--weight-patch", absent, "--host", "localhost", "--serve", "-h"],
+        &["--mind-reader", absent, "--serve", "--help"],
+        &["--steer", absent, "--generate", "--help"],
+    ] {
+        assert_usage(&output(args), args);
+    }
+    // without the request for help the files are read, after the options
+    assert_refused(&["--generate", "--prompt-file", absent], "read --prompt-file");
+    assert_refused(&["--generate", "--force-tokens-file", absent], "read --force-tokens-file");
+    assert_refused(&["--weight-patch", absent, "--generate"], "--weight-patch");
+    assert!(!dir.exists());
+}
+
+#[test]
+fn help_does_not_wait_for_standard_input() {
+    let mut child = command(&["--generate", "--prompt-file", "/dev/stdin", "--help"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // an open pipe nobody writes to: a read of it never returns
+    let held = child.stdin.take();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(60) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("help waited for standard input");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(held);
+    assert!(status.success(), "{status:?}");
 }
 
 #[test]
@@ -124,12 +245,24 @@ fn help_does_not_create_files_or_install_global_options() {
             "--trim-cache",
             "--help",
         ],
+        &["--check-placement", path, "--inspect-model", "absent", "--help"],
+        &["--check-placement", path, "--probe-copy", "1", "--help"],
+        &["--check-placement", path, "--host", "localhost", "--serve", "--help"],
+        &["--check-placement", path, "--chat", "--generate", "--help"],
+        &["--check-placement", path, "--make-cert", path, "--help"],
+        &["--check-placement", path, "--vision-suite", "absent", "--out", path, "--help"],
     ] {
-        let result = output(args);
-        assert!(result.status.success(), "{args:?} {result:?}");
-        assert!(String::from_utf8_lossy(&result.stdout).contains("Usage:"));
+        assert_usage(&output(args), args);
         assert!(!dir.exists(), "help created {path} for {args:?}");
     }
+    // a name that takes a value does not take the request for help as that value
+    std::fs::create_dir(&dir).unwrap();
+    for args in [&["--make-cert", "--help"][..], &["--make-cert", "-h"], &["--vision-suite", "--help"]] {
+        let result = command(args).current_dir(&dir).output().unwrap();
+        assert_usage(&result, args);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{args:?}");
+    }
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 #[test]

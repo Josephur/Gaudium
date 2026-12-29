@@ -9,6 +9,7 @@ mod commands;
 mod generate;
 mod options;
 mod serve;
+mod turn;
 mod usage;
 mod usage_generate;
 mod workers;
@@ -23,30 +24,7 @@ use commands::{
 use generate::run_generate;
 use options::parse_force_tokens;
 use serve::run_serve;
-
-/// Read the command after the global options. Never look through an input
-/// value for a command name. Older launchers put a switch before the mode.
-fn command(args: &[String]) -> Option<&str> {
-    let first = args.get(1)?.as_str();
-    let mut words = args.iter().skip(1).map(String::as_str);
-    // --build-cache can be a standalone command or a modifier of an
-    // explicit mode. Only skip prefixes whose arity is known here.
-    let mut build = false;
-    while let Some(word) = words.next() {
-        match word {
-            "--model" | "--kernels" | "--cache-dir" | "--max-ctx" | "--prompt" | "--system"
-            | "--cache-max-gb" | "--cache-keep-days" => {
-                words.next();
-            }
-            "--ghost-drafts" | "--lazy" | "--no-cache" | "--verbose" | "-v" | "--dry-run" => {}
-            "--build-cache" => build = true,
-            "--serve" | "--embed" | "--generate" | "--help" | "-h" => return Some(word),
-            _ if build => break,
-            _ => return Some(word),
-        }
-    }
-    Some(if build { "--build-cache" } else { first })
-}
+use turn::Turn;
 
 pub(crate) fn run() {
     let mut args: Vec<String> = env::args().collect();
@@ -64,72 +42,59 @@ pub(crate) fn run() {
     let Some(setup) = options::parse_front(&mut args) else {
         return;
     };
-    let mode = command(&args);
-    let configure = || setup(&args);
+    let rest = &args[1..];
+    let mut turn = Turn::new(|mode| setup(&args, mode));
     if args.len() >= 3 && args[1] == "--vision-suite" {
-        match run_vision_suite(&args[1..], configure) {
-            Ok(true) => return,
-            Ok(false) => process::exit(1),
-            Err(e) => {
+        match turn.offer(&["--vision-suite"], |turn| run_vision_suite(rest, turn)) {
+            Some(Ok(true)) => return,
+            Some(Ok(false)) => process::exit(1),
+            Some(Err(e)) => {
                 eprintln!("VISION SUITE FAIL: {e}");
                 process::exit(2);
             }
+            None => {}
         }
     }
-    if mode == Some("--fp8-pack") {
-        if let Err(e) = run_fp8_pack(&args[1..], configure) {
+    // The commands in the order they were looked for before. The first whose own parser
+    // reads its name as an option is the command (`turn.rs`).
+    if let Some(done) = turn.offer(&["--fp8-pack"], |turn| run_fp8_pack(rest, turn)) {
+        if let Err(e) = done {
             eprintln!("FP8 PACK FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if mode == Some("--fp8-calibrate") {
-        if let Err(e) = run_fp8_calibrate(&args[1..], configure) {
+    if let Some(done) = turn.offer(&["--fp8-calibrate"], |turn| run_fp8_calibrate(rest, turn)) {
+        if let Err(e) = done {
             eprintln!("FP8 CALIBRATE FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if mode == Some("--kv-calibrate") {
-        if let Err(e) = run_kv_calibrate(&args[1..], configure) {
+    if let Some(done) = turn.offer(&["--kv-calibrate"], |turn| run_kv_calibrate(rest, turn)) {
+        if let Err(e) = done {
             eprintln!("KV CALIBRATE FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if mode == Some("--make-cert") {
-        if let Err(e) = run_make_cert(&args[1..], configure) {
+    if let Some(done) = turn.offer(&["--make-cert"], |turn| run_make_cert(rest, turn)) {
+        if let Err(e) = done {
             eprintln!("MAKE CERT FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if mode == Some("--trim-cache") {
-        match run_trim_cache(&args[1..], configure) {
-            Ok(true) => return,
-            Ok(false) => process::exit(1),
-            Err(e) => {
-                eprintln!("TRIM CACHE FAIL: {e}");
-                process::exit(2);
-            }
+    match turn.offer(&["--trim-cache"], |turn| run_trim_cache(rest, turn)) {
+        Some(Ok(true)) => return,
+        Some(Ok(false)) => process::exit(1),
+        Some(Err(e)) => {
+            eprintln!("TRIM CACHE FAIL: {e}");
+            process::exit(2);
         }
+        None => {}
     }
-    if mode == Some("--embed") {
-        if let Err(e) = run_embed(&args[1..], configure) {
-            eprintln!("EMBED FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if matches!(mode, Some("--generate" | "--build-cache")) {
-        if let Err(e) = run_generate(&args[1..], configure) {
-            eprintln!("GENERATE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if mode == Some("--serve") {
-        let served = run_serve(&args[1..], configure);
+    if let Some(served) = turn.offer(&["--serve"], |turn| run_serve(rest, turn)) {
         if let Err(e) = &served {
             gaudium::engine::direct_left::tell(format_args!("SERVE FAIL: {e}"));
         }
@@ -138,8 +103,25 @@ pub(crate) fn run() {
             code => process::exit(code),
         }
     }
-    // Positional commands have no free-form flags to parse.
-    configure();
+    // `--generate` comes before `--embed`, and `--embed` before a `--build-cache` on its own.
+    for names in [&["--generate"][..], &["--embed"], &["--build-cache"]] {
+        let embed = names == ["--embed"];
+        let offered = turn.offer(names, |turn| if embed { run_embed(rest, turn) } else { run_generate(rest, turn) });
+        if let Some(done) = offered {
+            if let Err(e) = done {
+                eprintln!("{} FAIL: {e}", if embed { "EMBED" } else { "GENERATE" });
+                process::exit(1);
+            }
+            return;
+        }
+    }
+    // No parser read its own name. The first word is the command and reads the rest by place.
+    if turn::help_by_place(&args) {
+        usage::print_usage();
+        return;
+    }
+    let mode = args.get(1).map(String::as_str);
+    turn.begin_by_place(mode);
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {
             eprintln!("FAIL: {e}");

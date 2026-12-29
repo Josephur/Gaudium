@@ -28,7 +28,7 @@ use gaudium::verified::{DevEvent, HbmCat, ReqEvent};
 use super::options::parse_amount;
 
 /// `gaudium --vision-suite <suite.json> [options] [-- <generate options>]`.
-pub(super) fn run_vision_suite(args: &[String], configure: impl FnOnce() -> bool) -> Result<bool, String> {
+pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
     use gaudium::vision::suite::{run, SuiteOptions};
     let mut o = SuiteOptions::default();
     let mut out: Option<PathBuf> = None;
@@ -40,8 +40,11 @@ pub(super) fn run_vision_suite(args: &[String], configure: impl FnOnce() -> bool
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(true);
+        }
         match args[i].as_str() {
-            "--help" | "-h" => return super::usage::help(true),
+            "--help" | "-h" => {}
             "--vision-suite" => o.suite = PathBuf::from(next(&mut i, "--vision-suite")?),
             "--models" => o.models_dir = Some(PathBuf::from(next(&mut i, "--models")?)),
             "--kernels" => o.kernels = Some(PathBuf::from(next(&mut i, "--kernels")?)),
@@ -57,7 +60,7 @@ pub(super) fn run_vision_suite(args: &[String], configure: impl FnOnce() -> bool
         }
         i += 1;
     }
-    configure();
+    turn.begin()?;
     if o.suite.as_os_str().is_empty() {
         return Err("--vision-suite <suite.json>".into());
     }
@@ -133,7 +136,7 @@ pub(super) fn run_tokenize(dir: &Path, text: &str) -> Result<(), String> {
 
 /// FP8 calibration pass: prefill of every given prompt on the BF16 graphs, recording the amax of
 /// each GEMM input site, then one table of static power-of-two activation scales.
-pub(super) fn run_fp8_calibrate(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
+pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut id_files: Vec<String> = Vec::new();
@@ -156,8 +159,11 @@ pub(super) fn run_fp8_calibrate(args: &[String], configure: impl FnOnce() -> boo
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         match flag {
-            "--help" | "-h" => return super::usage::help(()),
+            "--help" | "-h" => {}
             "--fp8-calibrate" => {}
             "--mg-direct" | "--q3-direct" | "--g4-direct" | "--q4-direct" => {
                 if direct.replace((flag.to_string(), next_val(&mut i, flag)?.into())).is_some() {
@@ -182,7 +188,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], configure: impl FnOnce() -> boo
         }
         i += 1;
     }
-    configure();
+    turn.begin()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
@@ -313,7 +319,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], configure: impl FnOnce() -> boo
 /// K/V calibration pass: a cold prefill of every given prompt on BF16 caches, after each of which
 /// the trunk's caches are read back for their per-head maxima (`core/kv_cache.rs`); writes the
 /// table an `--kv-cache fp8` load builds its scale tables from.
-pub(super) fn run_kv_calibrate(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
+pub(super) fn run_kv_calibrate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut id_files: Vec<String> = Vec::new();
@@ -336,8 +342,11 @@ pub(super) fn run_kv_calibrate(args: &[String], configure: impl FnOnce() -> bool
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         match flag {
-            "--help" | "-h" => return super::usage::help(()),
+            "--help" | "-h" => {}
             "--kv-calibrate" => {}
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -366,7 +375,7 @@ pub(super) fn run_kv_calibrate(args: &[String], configure: impl FnOnce() -> bool
         }
         i += 1;
     }
-    configure();
+    turn.begin()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let kernels_dir = kernels_dir
@@ -498,7 +507,7 @@ fn calibration_prompts(
 }
 
 /// Host-only FP8 pre-pack: quantises a Gemma 4 or Qwen4-MoE checkpoint's matrices into `--fp8-cache <dir>`.
-pub(super) fn run_fp8_pack(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
+pub(super) fn run_fp8_pack(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut cache: Option<PathBuf> = env::var_os("GAUDIUM_FP8_CACHE").map(PathBuf::from);
     let mut i = 0usize;
@@ -508,8 +517,11 @@ pub(super) fn run_fp8_pack(args: &[String], configure: impl FnOnce() -> bool) ->
                 .cloned()
                 .ok_or_else(|| format!("missing value for {}", args[i]))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         match args[i].as_str() {
-            "--help" | "-h" => return super::usage::help(()),
+            "--help" | "-h" => {}
             "--fp8-pack" => {}
             "--model" => {
                 model_dir = Some(PathBuf::from(val(i)?));
@@ -523,7 +535,7 @@ pub(super) fn run_fp8_pack(args: &[String], configure: impl FnOnce() -> bool) ->
         }
         i += 1;
     }
-    configure();
+    turn.begin()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let cache = cache
@@ -654,7 +666,7 @@ pub(super) fn hpu_smoke() -> Result<(), String> {
 
 /// `gaudium --trim-cache --cache-max-gb <N> [--cache-dir <dir>] [--cache-keep-days <D>] [--dry-run]`:
 /// `Ok(false)` when a removal failed.
-pub(super) fn run_trim_cache(args: &[String], configure: impl FnOnce() -> bool) -> Result<bool, String> {
+pub(super) fn run_trim_cache(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
     let mut dir: Option<PathBuf> = None;
     let mut max_gb: Option<f64> = None;
     let mut keep_days = recipe_trim::DEFAULT_KEEP_DAYS;
@@ -667,8 +679,11 @@ pub(super) fn run_trim_cache(args: &[String], configure: impl FnOnce() -> bool) 
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(true);
+        }
         match args[i].as_str() {
-            "--help" | "-h" => return super::usage::help(true),
+            "--help" | "-h" => {}
             "--trim-cache" => {}
             "--cache-dir" => dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
             "--cache-max-gb" => {
@@ -682,7 +697,7 @@ pub(super) fn run_trim_cache(args: &[String], configure: impl FnOnce() -> bool) 
         }
         i += 1;
     }
-    configure();
+    turn.begin()?;
     let dir = dir
         .or_else(|| RecipeCache::from_env().root().map(Path::to_path_buf))
         .ok_or("missing --cache-dir <dir> (or GAUDIUM_RECIPE_CACHE)")?;
@@ -697,7 +712,7 @@ pub(super) fn run_trim_cache(args: &[String], configure: impl FnOnce() -> bool) 
 }
 
 /// `gaudium --make-cert <dir> [--cert-names <list>] [--cert-days <N>] [--cert-overwrite]`.
-pub(super) fn run_make_cert(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
+pub(super) fn run_make_cert(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     use gaudium::tls_cert::{
         detect_names, make_cert, parse_names, trust_steps, MakeCertOptions, CA_CERT, CA_DAYS,
         CA_KEY, DEFAULT_SERVER_DAYS, MAX_SERVER_DAYS, SERVER_CERT, SERVER_KEY,
@@ -715,8 +730,11 @@ pub(super) fn run_make_cert(args: &[String], configure: impl FnOnce() -> bool) -
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         match args[i].as_str() {
-            "--help" | "-h" => return super::usage::help(()),
+            "--help" | "-h" => {}
             "--make-cert" => dir = Some(PathBuf::from(next_val(&mut i, "--make-cert")?)),
             "--cert-names" => {
                 names.extend(parse_names(&next_val(&mut i, "--cert-names")?)?);
@@ -738,7 +756,7 @@ pub(super) fn run_make_cert(args: &[String], configure: impl FnOnce() -> bool) -
         }
         i += 1;
     }
-    configure();
+    turn.begin()?;
     let dir = dir.ok_or("--make-cert <dir>: the directory for the certificate files")?;
     let dir = std::path::absolute(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !names_given {
@@ -815,7 +833,7 @@ pub(super) fn run_make_cert(args: &[String], configure: impl FnOnce() -> bool) -
 }
 
 
-pub(super) fn run_embed(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
+pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -846,8 +864,11 @@ pub(super) fn run_embed(args: &[String], configure: impl FnOnce() -> bool) -> Re
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         match flag {
-            "--help" | "-h" => return super::usage::help(()),
+            "--help" | "-h" => {}
             "--embed" => {
                 if let Some(next) = args.get(i + 1) {
                     if !next.starts_with('-') {
@@ -902,7 +923,7 @@ pub(super) fn run_embed(args: &[String], configure: impl FnOnce() -> bool) -> Re
         }
         i += 1;
     }
-    configure();
+    turn.begin()?;
 
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;

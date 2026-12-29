@@ -13,7 +13,7 @@ use gaudium::synapse::recipe_trim;
 
 use super::options::{parse_amount, parse_switch, MAX_PREFIX_SLOTS};
 
-pub(super) fn run_serve(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
+pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut step_prefill = false;
     let mut direct_h6 = None;
     let mut direct_nic = None;
@@ -128,6 +128,7 @@ pub(super) fn run_serve(args: &[String], configure: impl FnOnce() -> bool) -> Re
     let mut embeddings = false;
     let mut switch_hold_secs = 0u64;
     let mut exit_on_card_fault = None;
+    let mut stop_limit = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
     let mut cache_max_gb: Option<f64> = None;
     let mut cache_keep_days: Option<f64> = None;
@@ -162,6 +163,9 @@ pub(super) fn run_serve(args: &[String], configure: impl FnOnce() -> bool) -> Re
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         if flag.starts_with("--dfusion-") {
             df_args.set(flag, next_val(&mut i, flag)?)?;
             i += 1;
@@ -169,7 +173,7 @@ pub(super) fn run_serve(args: &[String], configure: impl FnOnce() -> bool) -> Re
         }
         serve_flags.push(flag);
         match flag {
-            "--help" | "-h" => return super::usage::help(()),
+            "--help" | "-h" => {}
             "--serve" => {}
             "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {
@@ -619,11 +623,11 @@ pub(super) fn run_serve(args: &[String], configure: impl FnOnce() -> bool) -> Re
             }
             "--exit-on-card-fault" => exit_on_card_fault = Some(PathBuf::from(next_val(&mut i, "--exit-on-card-fault")?)),
             "--stop-limit" => {
-                use gaudium::engine::direct_left::{set_stop_limit, STOP_RANGE};
+                use gaudium::engine::direct_left::STOP_RANGE;
                 let raw = next_val(&mut i, "--stop-limit")?;
                 let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
                 let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
-                set_stop_limit(std::time::Duration::from_secs(secs));
+                stop_limit = Some(std::time::Duration::from_secs(secs));
             }
             "--switch-hold" => {
                 let raw = next_val(&mut i, "--switch-hold")?;
@@ -976,7 +980,10 @@ pub(super) fn run_serve(args: &[String], configure: impl FnOnce() -> bool) -> Re
         }
         i += 1;
     }
-    let direct_front = configure();
+    let direct_front = turn.begin()?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
 
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {

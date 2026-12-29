@@ -12,10 +12,10 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
 
-/// Parse global options without creating files or staging firmware. The
-/// command invokes the returned setup once it has parsed its own options.
-/// Only the command parser can distinguish help from an option value.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String]) -> bool> {
+/// Reads the global options without reading a file, creating one or staging firmware. They take
+/// effect in the returned setup, which the command calls with its name once it has read its own
+/// options (`turn.rs`): only its parser tells a request for help from a value.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String], Option<&str>) -> bool> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -171,30 +171,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String
         eprintln!("FAIL: unknown or incomplete command after global options. See --help");
         process::exit(2);
     }
-    let mode = super::command(args);
-    // Only an explicitly routed service owns Wave controls as well. Its
-    // Direct workers have an independent environment and fresh loader.
-    let routed = mode == Some("--serve")
-        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
-    if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
-        && args.windows(2).any(|pair| {
-            matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
-                && !(mode != Some("--serve") && matches!(pair[0].as_str(), "--prompt" | "--system"))
-        })
-    {
-        if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps and --prompt-store");
-            process::exit(2);
-        }
-        if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
-            if args.iter().any(|a| a == "--q4-direct") {
-                eprintln!("FAIL: Direct NIC taps require --q4-direct-nic <dir> and --q4-direct-plan token; or leave out --context-radar, --mind-reader and --observatory");
-            } else {
-                eprintln!("FAIL: Direct NIC taps require --direct-nic <dir>; or leave out --context-radar, --mind-reader and --observatory");
-            }
-            process::exit(2);
-        }
-    }
     if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
         && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
             || !args.get(1).is_some_and(|a| a == "--generate"))
@@ -223,22 +199,35 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String
             process::exit(2);
         }
     };
-    if matches!(mode, Some("--help" | "-h"))
-        || (matches!(mode, Some("--make-cert" | "--vision-suite" | "--doctor" | "--hpu-smoke"
-            | "--probe-copy" | "--probe-park-copy")
-            | Some(gaudium::nic::selftest::FLAG | gaudium::mme::selftest::FLAG))
-            && args.get(2).is_some_and(|a| matches!(a.as_str(), "--help" | "-h")))
-    {
-        super::usage::print_usage();
-        return None;
-    }
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    Some(move |args: &[String]| {
-        let mode = super::command(args);
-        if let Err(e) = patches.install(args.get(1).map(String::as_str)) {
+    Some(move |args: &[String], mode: Option<&str>| {
+        // Only an explicitly routed service owns Wave controls as well. Its
+        // Direct workers have an independent environment and fresh loader.
+        let routed = mode == Some("--serve")
+            && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
+        if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
+            && args.windows(2).any(|pair| {
+                matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
+                    && !(mode != Some("--serve") && matches!(pair[0].as_str(), "--prompt" | "--system"))
+            })
+        {
+            if !direct_front {
+                eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps and --prompt-store");
+                process::exit(2);
+            }
+            if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
+                if args.iter().any(|a| a == "--q4-direct") {
+                    eprintln!("FAIL: Direct NIC taps require --q4-direct-nic <dir> and --q4-direct-plan token; or leave out --context-radar, --mind-reader and --observatory");
+                } else {
+                    eprintln!("FAIL: Direct NIC taps require --direct-nic <dir>; or leave out --context-radar, --mind-reader and --observatory");
+                }
+                process::exit(2);
+            }
+        }
+        if let Err(e) = patches.install(mode) {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }
@@ -754,6 +743,22 @@ pub(super) fn direct_cli_engine(
     }
 }
 
+
+/// Text an option gives: itself, or a file. A parser only notes the file, and the command
+/// reads it after the whole line, so a line that asks for help reads none.
+pub(super) enum Text {
+    Given(String),
+    File(&'static str, String),
+}
+
+impl Text {
+    pub(super) fn read(self) -> Result<String, String> {
+        match self {
+            Self::Given(text) => Ok(text),
+            Self::File(flag, path) => std::fs::read_to_string(&path).map_err(|e| format!("read {flag} {path}: {e}")),
+        }
+    }
+}
 
 /// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the
 /// n-th belongs to the n-th request.
