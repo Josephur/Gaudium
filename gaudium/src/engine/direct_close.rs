@@ -66,8 +66,8 @@ pub(crate) fn both<T>(first: Result<T, impl Into<Boxed>>, then: Result<(), impl 
     match (first.map_err(Into::into), then.map_err(Into::into)) {
         (first, Ok(())) => first,
         (Ok(_), Err(e)) => Err(e),
-        // The later step may itself close several programs. Merge its causes in order.
-        (Err(first), Err(e)) => Err(e.to_string().split(THEN).fold(first.to_string(), joined).into()),
+        // Let joined recognize a wrapper of the whole chain before it splits the later report.
+        (Err(first), Err(e)) => Err(joined(first.to_string(), &e.to_string()).into()),
     }
 }
 
@@ -598,6 +598,9 @@ mod tests {
         assert_eq!(told(Err("lost"), Err("close: lost")), Err("close: lost".into()));
         assert_eq!(told(Err("lost; then reader"), Err("close: lost")), Err("lost; then reader; then close: lost".into()));
         assert_eq!(told(Err("lost; then reader"), Err("close: lost; then reader")), Err("close: lost; then reader".into()));
+        let nested = both(Err::<(), _>("lost"), Err("reader")).unwrap_err();
+        let wrapped = format!("close: {nested}");
+        assert_eq!(both::<()>(Err(nested), Err(wrapped.clone())).unwrap_err().to_string(), wrapped);
         assert_eq!(told(Err("lost; then reader"), Err("close; then reader")), Err("lost; then reader; then close".into()));
         assert_eq!(told(Err("lost; then reader"), Err("close; then lost; then reader; then drain")), Err("lost; then reader; then close; then drain".into()));
         // a single error keeps its type
