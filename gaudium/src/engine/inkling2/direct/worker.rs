@@ -78,7 +78,7 @@ fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
-        return Err("Inkling 2 Direct runs its drafter in BF16: --draft-fp8, --draft-head fp8, --draft-fp8-act and --draft-fp8-calibrate are not there yet (#425)".into());
+        return Err("Inkling 2 Direct runs its drafter in BF16: --draft-fp8, --draft-head fp8, --draft-fp8-act and --draft-fp8-calibrate are not there yet (#1073)".into());
     }
     Ok(Some(draft_k.clone()))
 }

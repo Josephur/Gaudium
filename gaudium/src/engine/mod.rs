@@ -159,12 +159,6 @@ enum DecodeRecipe {
     Plain(u64),
     Sampled(u64),
     Verify(u64, u64, bool),
-    InklingStep {
-        rows: u64,
-        bucket: u64,
-        sampled: bool,
-    },
-    InklingSampledHead,
 }
 
 /// Engine-independent load configuration (model dir, kernels, context capacity, recipe cache).
@@ -816,70 +810,6 @@ impl GenEngine for qwen3::Qwen3Engine {
         } else {
             serve_lanes_serially(self, feed)
         }
-    }
-}
-
-impl GenEngine for inkling2::Inkling2Engine {
-    fn media_device_id(&self) -> Option<u32> {
-        Some(self.synapse_device_id())
-    }
-
-    fn spec(&self) -> &ModelSpec {
-        inkling2::Inkling2Engine::spec(self)
-    }
-    fn max_ctx(&self) -> u64 {
-        inkling2::Inkling2Engine::max_ctx(self)
-    }
-    fn hbm_bytes(&self) -> [u64; 5] {
-        inkling2::Inkling2Engine::hbm_bytes(self)
-    }
-    fn lanes(&self) -> usize {
-        inkling2::Inkling2Engine::lanes(self)
-    }
-    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
-        inkling2::Inkling2Engine::serve_lanes(self, feed)
-    }
-    fn is_poisoned(&self) -> bool {
-        inkling2::Inkling2Engine::is_poisoned(self)
-    }
-    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
-        inkling2::Inkling2Engine::teardown_status(self)
-    }
-    fn generate_cancellable(
-        &mut self,
-        prompt_ids: &[i32],
-        params: &GenParams,
-        cancel: Option<&AtomicBool>,
-        on_token: &mut dyn FnMut(i32),
-    ) -> Result<GenReport, String> {
-        inkling2::Inkling2Engine::generate_cancellable(self, prompt_ids, params, cancel, on_token)
-    }
-    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
-        Some(inkling2::Inkling2Engine::live_profile(self))
-    }
-    fn prefix_stats(&self) -> Option<shared::prefix_cache::PrefixStats> {
-        inkling2::Inkling2Engine::prefix_stats(self)
-    }
-    fn spec_info(&self) -> Option<shared::spec::SpecInfo> {
-        inkling2::Inkling2Engine::spec_info(self)
-    }
-    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
-        inkling2::Inkling2Engine::fp8_calibration(self)
-    }
-    fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
-        inkling2::Inkling2Engine::vision_spec(self)
-    }
-    fn set_request_images(
-        &mut self,
-        images: Vec<crate::vision::PreparedImage>,
-    ) -> Result<(), String> {
-        inkling2::Inkling2Engine::set_request_images(self, images)
-    }
-    fn last_vision_report(&self) -> Option<crate::vision::VisionReport> {
-        inkling2::Inkling2Engine::last_vision_report(self)
-    }
-    fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
-        inkling2::Inkling2Engine::read_vision_embeddings(self)
     }
 }
 

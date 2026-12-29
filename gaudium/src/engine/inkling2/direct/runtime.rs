@@ -105,7 +105,7 @@ pub(super) fn fp8_experts(precision: WeightPrecision) -> Result<bool> {
     match precision {
         WeightPrecision::Auto | WeightPrecision::Bf16 => Ok(false),
         WeightPrecision::HybridMoeFp8 => Ok(true),
-        WeightPrecision::Fp8 | WeightPrecision::Fp8All => Err("Inkling 2 Direct has no FP8 dense weights yet (#425): --precision hybrid-moe-fp8 runs the experts, which are most of the model, in FP8".into()),
+        WeightPrecision::Fp8 | WeightPrecision::Fp8All => Err("Inkling 2 Direct has no FP8 dense weights yet (#447): --precision hybrid-moe-fp8 runs the experts, which are most of the model, in FP8".into()),
         WeightPrecision::Lbf16 => Err("Inkling 2 Direct does not support --precision lbf16".into()),
     }
 }
@@ -139,7 +139,7 @@ pub(crate) fn describe(o: &Options) -> Result<Model> {
 /// The same; `widest`: with the widest prompt tiles or not at all.
 pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     if crate::gguf::looks_like_gguf(&o.model_dir) {
-        return Err("Inkling 2 Direct: GGUF checkpoints are not supported yet (#425)".into());
+        return Err("Inkling 2 Direct: GGUF checkpoints are not supported yet (#783)".into());
     }
     let mut spec = ModelSpec::from_config_file(o.model_dir.join("config.json")).map_err(|e| format!("load config.json: {e}"))?;
     if spec.family != ModelFamily::Inkling2 {
