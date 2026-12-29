@@ -552,6 +552,210 @@ fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_save_readout_and_g4_check_reject_unsupported_combinations_before_loading() {
+    let dir = q4_cli_checkpoint("unsupported-combos");
+    let readout = dir.join("readout.bin");
+    let scores = dir.join("scores.bin");
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let second = dir.join("second.ids");
+    std::fs::write(&second, "19\n").unwrap();
+
+    for (extra, expected) in [
+        (
+            vec![
+                "--q4-save-readout", readout.to_str().unwrap(),
+                "--q4-direct-plan", "token",
+                "--prompt-ids", "17",
+                "--prompt-ids-file", second.to_str().unwrap(),
+            ],
+            "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+        ),
+        (
+            vec![
+                "--q4-save-readout", readout.to_str().unwrap(),
+                "--q4-direct-plan", "token",
+                "--prompt-ids-file", second.to_str().unwrap(),
+                "--prompt-ids-file", second.to_str().unwrap(),
+            ],
+            "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+        ),
+        (
+            vec![
+                "--g4-direct-check",
+                "--prompt-ids", "17",
+                "--force-tokens-file", forced.to_str().unwrap(),
+                "--score-rows", scores.to_str().unwrap(),
+            ],
+            "--g4-direct-check runs one unforced greedy text prompt",
+        ),
+    ] {
+        let mut args = vec![
+            "--generate".to_owned(),
+            "--model".to_owned(),
+            dir.to_str().unwrap().to_owned(),
+            "--kernels".to_owned(),
+            "unused-kernels".to_owned(),
+            "--h6".to_owned(),
+            "unused-h6".to_owned(),
+        ];
+        args.extend(extra.into_iter().map(str::to_owned));
+        for task in GENERATE_FORMS {
+            let error = generate_with(task, &args, |_, _, _, _, _| {
+                panic!("model loader reached for {expected}");
+            }).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!readout.exists() && !scores.exists());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn direct_embed_prints_json_only_after_clean_teardown() {
+    use gaudium::engine::{EmbedOpts, EmbedReport, GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    struct Embedder {
+        spec: ModelSpec,
+        embed_error: Option<&'static str>,
+        teardown: Arc<Mutex<Option<String>>>,
+        close_error: Option<&'static str>,
+    }
+
+    impl Drop for Embedder {
+        fn drop(&mut self) {
+            if let Some(err) = self.close_error {
+                *self.teardown.lock().unwrap() = Some(err.into());
+            }
+        }
+    }
+
+    impl GenEngine for Embedder {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn generate_cancellable(
+            &mut self,
+            _: &[i32],
+            _: &GenParams,
+            _: Option<&AtomicBool>,
+            _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            unreachable!()
+        }
+        fn embed_batch(
+            &mut self,
+            items: &[Vec<i32>],
+            _: &EmbedOpts,
+            _: Option<&AtomicBool>,
+        ) -> Result<EmbedReport, String> {
+            if let Some(err) = self.embed_error {
+                return Err(err.into());
+            }
+            Ok(EmbedReport {
+                embeddings: vec![vec![0.25, 0.75]; items.len()],
+                prompt_tokens: items.iter().map(Vec::len).sum(),
+                elapsed_ms: 1.0,
+                batches: 1,
+            })
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-embed-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type":"qwen3", "architectures":["Qwen3ForCausalLM"],
+            "hidden_size":1024, "intermediate_size":3072, "vocab_size":512,
+            "num_hidden_layers":2, "num_attention_heads":8,
+            "num_key_value_heads":2, "head_dim":128
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        gaudium_text::tokenizer::test_tokenizer_json(&[]),
+    )
+    .unwrap();
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let args = [
+        "--embed", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+        "--h6", "unused-h6", "--prompt", "hello",
+    ]
+    .map(str::to_owned);
+
+    for task in [None, Some(super::Task::Embed)] {
+        let run_case = |embed_error, close_error, poison| {
+            let teardown = Arc::new(Mutex::new(None));
+            if poison {
+                let _ = std::panic::catch_unwind(|| {
+                    let _guard = teardown.lock().unwrap();
+                    panic!("poison teardown status");
+                });
+            }
+            let mut out = Vec::new();
+            let mut turn = super::Turn::new(task, Default::default(), |mode| {
+                assert_eq!(mode, Some("--embed"));
+            });
+            let result = turn
+                .offer(&["--embed"], |turn| {
+                    super::commands::run_embed_with(&args, turn, &mut out, |_, _| {
+                        Ok(Box::new(Embedder {
+                            spec: spec.clone(),
+                            embed_error,
+                            teardown: teardown.clone(),
+                            close_error,
+                        }))
+                    })
+                })
+                .expect("the line names --embed");
+            (result, String::from_utf8(out).unwrap())
+        };
+
+        let (ok, json) = run_case(None, None, false);
+        assert_eq!(ok, Ok(()));
+        assert!(json.contains("\"object\":\"list\"") && json.contains("\"embedding\""), "{json}");
+
+        let (res, out) = run_case(None, Some("Direct worker did not drain D2H"), false);
+        assert_eq!(res, Err("Direct worker did not drain D2H".into()));
+        assert!(out.is_empty(), "printed JSON despite teardown failure: {out}");
+
+        let (res, out) = run_case(Some("embed batch failed"), None, false);
+        assert_eq!(res, Err("embed batch failed".into()));
+        assert!(out.is_empty());
+
+        let (res, out) = run_case(Some("embed batch failed"), Some("Direct worker did not drain D2H"), false);
+        assert_eq!(res, Err("embed batch failed (teardown: Direct worker did not drain D2H)".into()));
+        assert!(out.is_empty());
+
+        let (res, out) = run_case(Some("Direct worker did not drain D2H"), Some("Direct worker did not drain D2H"), false);
+        assert_eq!(res, Err("Direct worker did not drain D2H".into()));
+        assert!(out.is_empty());
+
+        let (res, out) = run_case(None, None, true);
+        assert_eq!(res, Err("Direct-SCAL teardown status poisoned".into()));
+        assert!(out.is_empty(), "printed JSON despite poisoned teardown status: {out}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 use gaudium::engine::qwen3::Qwen3GenParams;
 use gaudium::logprobs::{LogprobTap, TokenLogprob};
 

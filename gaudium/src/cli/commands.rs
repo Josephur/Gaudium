@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -198,6 +199,11 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         }
         i += 1;
     }
+    turn.command()?;
+    direct.check_single()?;
+    if check.is_some() && out.is_some() {
+        return Err("--check measures a table and writes none: leave --out away".into());
+    }
     turn.begin()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
@@ -215,9 +221,6 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
     };
-    if check.is_some() && out.is_some() {
-        return Err("--check measures a table and writes none: leave --out away".into());
-    }
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
     let q3_direct = selected.target.engine == DirectEngine::Qwen3;
     let source = (q3_direct && check.is_none())
@@ -742,6 +745,23 @@ pub(super) fn run_make_cert(args: &[String], turn: &mut super::turn::Turn) -> Re
 
 
 pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
+    let mut stdout = std::io::stdout();
+    run_embed_with(
+        args,
+        turn,
+        &mut stdout,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        |cfg, h6| gaudium::engine::qwen3::direct::load(cfg, h6, None, false),
+    )
+}
+
+pub(super) fn run_embed_with(
+    args: &[String],
+    turn: &mut super::turn::Turn,
+    out: &mut impl Write,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    load_direct: impl FnOnce(&Qwen3Config, &Path) -> Result<Box<dyn GenEngine>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -824,6 +844,19 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         options.finish_option()?;
     }
     turn.command()?;
+    direct.check_single()?;
+    if mock_engine && build_cache {
+        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
+    }
+    if direct.configured() && (build_cache || mock_engine) {
+        return Err("Direct embeddings have no recipes to build and no mock engine".into());
+    }
+    if (mock_engine || build_cache) && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
+        return Err("FP8 embedding weights require a Direct load".into());
+    }
+    if precision == WeightPrecision::Lbf16 {
+        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
+    }
     let task = turn.explicit_task();
     if !task {
         turn.begin()?;
@@ -839,16 +872,6 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         None if mock_engine => PathBuf::new(),
         None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".into()),
     };
-
-    if direct.configured() && (build_cache || mock_engine) {
-        return Err("Direct embeddings have no recipes to build and no mock engine".into());
-    }
-    if (mock_engine || build_cache) && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
-        return Err("FP8 embedding weights require a Direct load".into());
-    }
-    if precision == WeightPrecision::Lbf16 {
-        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
-    }
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
@@ -893,25 +916,27 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     }
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if mock_engine {
+    let engine: Box<dyn GenEngine> = if mock_engine {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
     } else {
         let selected = selected.ok_or("missing Direct embedding target")?;
         gaudium::engine::option_support::check_direct_load(&cfg, selected.target.load_kind(true, false)?)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::qwen3::direct::load(&cfg, &selected.h6, None, false)? }
+        { load_direct(&cfg, &selected.h6)? }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         { return Err("Direct requires Linux x86-64".into()); }
     };
-    let report = engine.embed_batch(
-        &items,
-        &gaudium::engine::EmbedOpts {
-            pooling,
-            dimensions: None,
-            normalize: true,
-        },
-        None,
-    )?;
+    let report = super::generate::run_loaded_generation(engine, |engine| {
+        engine.embed_batch(
+            &items,
+            &gaudium::engine::EmbedOpts {
+                pooling,
+                dimensions: None,
+                normalize: true,
+            },
+            None,
+        )
+    })?;
     let model_id = model_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -923,7 +948,8 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         report.prompt_tokens,
         false,
     );
-    println!("{json}");
+    // TODO(rusty-bends-overhaul): print embedding JSON only after engine drop and clean teardown.
+    writeln!(out, "{json}").map_err(|e| format!("write embeddings: {e}"))?;
     Ok(())
 }
 

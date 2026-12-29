@@ -101,25 +101,29 @@ impl DirectArgs {
         })
     }
 
+    pub fn check_single(&self) -> Result<(), String> {
+        let explicit = self.h6.iter().filter(|h6| h6.is_some()).count();
+        if explicit > 1 || (explicit == 1 && self.common.is_some()) {
+            return Err("select only one Direct backend and H6 file for this checkpoint".into());
+        }
+        Ok(())
+    }
+
     pub fn single(
         &self,
         detect: impl FnOnce() -> Result<DirectTarget, String>,
     ) -> Result<Selection, String> {
-        let mut explicit = FAMILIES
+        self.check_single()?;
+        if let Some(selected) = FAMILIES
             .into_iter()
             .zip(&self.h6)
-            .filter_map(|(target, h6)| {
+            .find_map(|(target, h6)| {
                 h6.as_ref().map(|path| Selection {
                     target,
                     h6: path.clone(),
                 })
-            });
-        if let Some(selected) = explicit.next() {
-            if explicit.next().is_some() || self.common.is_some() {
-                return Err(
-                    "select only one Direct backend and H6 file for this checkpoint".into(),
-                );
-            }
+            })
+        {
             return Ok(selected);
         }
         let target = detect()?;

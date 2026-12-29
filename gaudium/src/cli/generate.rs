@@ -148,6 +148,7 @@ pub(super) fn run_generate_with(
     let mut save_prefill = None;
     let mut resume_prefill = None;
     let mut df_args = gaudium::dfusion::Arguments::default();
+    let mut has_dfusion = false;
     let mut generation_flags = Vec::new();
     let mut force_files: Vec<String> = Vec::new();
     let mut score_rows_path: Option<PathBuf> = None;
@@ -159,6 +160,7 @@ pub(super) fn run_generate_with(
             return Ok(());
         }
         if flag.starts_with("--dfusion-") {
+            has_dfusion = true;
             df_args.set(flag, options.value()?)?;
             continue;
         }
@@ -710,16 +712,113 @@ pub(super) fn run_generate_with(
         }
         options.finish_option()?;
     }
-    // A suite's row can supply additional DFusion options. Validate the whole line
-    // when that row runs.
-    let df_options = if turn.part() {
+    // Options that can never succeed in any command or forwarded suite row are refused before
+    // global setup or reading inputs. On a full line, confirm this parser owns the command first
+    // so another command or `--help` is never pre-empted.
+    let part = turn.part();
+    let df_options = if part {
         df_args.check_part()?;
-        turn.command()?;
         None
     } else {
         turn.command()?;
         df_args.finish()?
     };
+    direct.check_single()?;
+    if after_ids_file.is_some() && after_prompt.is_some() {
+        return Err("give --after-ids-file or --after-prompt-file, not both".into());
+    }
+    if build_cache && direct.configured() {
+        return Err("Direct has no recipes to build".into());
+    }
+    if resume_prefill.is_some() && (save_prefill.is_some() || save_readout.is_some()) {
+        return Err("restore prefill in a separate run from saving or capturing readout".into());
+    }
+    if save_prefill.is_some() && save_readout.is_some() {
+        return Err("saving prefill requires a separate greedy request without a readout capture".into());
+    }
+    // TODO(rusty-bends-overhaul): `--q4-save-readout` admits only one unforced greedy request
+    // with no extra prompts, repeats, after-prompts, scoring, sampling or speculative modes.
+    if save_readout.is_some() {
+        let wrong_plan = if part {
+            direct_plan.as_deref().is_some_and(|p| p != "token")
+        } else {
+            direct_plan.as_deref() != Some("token")
+        };
+        if wrong_plan
+            || params.temperature != 0.0
+            || !matches!(params.max_new, 1..=128)
+            || !samplings.is_empty()
+            || !force_files.is_empty()
+            || score_rows_path.is_some()
+            || !extra_prompt_ids_raw.is_empty()
+            || !extra_prompt_texts.is_empty()
+            || after_ids_file.is_some()
+            || after_prompt.is_some()
+            || repeat != 1
+            || has_dfusion
+            || spec_method.is_some()
+            || draft_model.is_some()
+        {
+            return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
+        }
+    }
+    // `--g4-direct-check` runs a fixed single-prompt greedy self-check and never enters the
+    // request loop that consumes forced streams, writes `--score-rows`, or runs extra requests.
+    // TODO(rusty-bends-overhaul): `--g4-direct-check` refuses forced, scored, sampled,
+    // speculative, media or multi-request runs before setup or card access.
+    if g4_check {
+        if !extra_prompt_ids_raw.is_empty() || !extra_prompt_texts.is_empty() {
+            return Err("--g4-direct-check runs one prompt".into());
+        }
+        if !force_files.is_empty()
+            || score_rows_path.is_some()
+            || dump_logprobs.is_some()
+            || after_ids_file.is_some()
+            || after_prompt.is_some()
+            || repeat != 1
+            || !samplings.is_empty()
+            || params.temperature != 0.0
+            || compare_k0
+            || sweep_draft_k
+            || width_sweep
+            || spec_method.is_some()
+            || draft_model.is_some()
+            || has_dfusion
+            || !image_args.is_empty()
+            || !audio_args.is_empty()
+            || build_cache
+        {
+            return Err("--g4-direct-check runs one unforced greedy text prompt without scoring, repeats, drafters or media".into());
+        }
+    }
+    if let Some(method) = spec_method.as_deref() {
+        if !matches!(method, "dfusion" | "dspine" | "dflash2" | "mtp" | "assistant" | "layerskip" | "oracle") {
+            return Err(format!(
+                "unknown --spec method '{method}' (dspine, dfusion, dflash2, mtp, assistant, layerskip, oracle)"
+            ));
+        }
+        if tree_spec.is_some() && !matches!(method, "mtp" | "oracle") {
+            return Err("--tree needs --spec mtp or --spec oracle".into());
+        }
+        if layer_skip_sched.is_some() && method != "layerskip" {
+            return Err("--layer-skip needs --spec layerskip".into());
+        }
+        if method == "dfusion" && draft_model.is_some() {
+            return Err("--spec dfusion requires --dfusion-file and no --draft-model".into());
+        }
+    }
+    if let Some(tree) = tree_spec.as_deref() {
+        gaudium::tree::parse_tree_spec(tree).map_err(|e| e.to_string())?;
+    }
+    if part {
+        turn.command()?;
+    }
+    if score_rows_path.is_some() && force_files.is_empty() {
+        return Err("--score-rows needs --force-tokens-file".into());
+    }
+    if !build_cache && !build_cache_chunks.is_empty() {
+        return Err("--build-cache-chunks needs --build-cache".into());
+    }
     let task = turn.explicit_task();
     if task {
         if model_dir.is_none() {
@@ -760,20 +859,8 @@ pub(super) fn run_generate_with(
         turn.begin()?;
         Some(read_inputs()?)
     };
-    if score_rows_path.is_some() && force_files.is_empty() {
-        return Err("--score-rows needs --force-tokens-file".into());
-    }
-    if after_ids_file.is_some() && after_prompt.is_some() {
-        return Err("give --after-ids-file or --after-prompt-file, not both".into());
-    }
-    if !build_cache && !build_cache_chunks.is_empty() {
-        return Err("--build-cache-chunks needs --build-cache".into());
-    }
     let model_dir = model_dir.ok_or("missing --model <dir> (or GAUDIUM_MODEL env var)")?;
     let kernels_dir = kernels_dir.ok_or("missing --kernels <dir> (or GAUDIUM_KERNELS env var)")?;
-    if build_cache && direct.configured() {
-        return Err("Direct has no recipes to build".into());
-    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
@@ -835,12 +922,7 @@ pub(super) fn run_generate_with(
             mg_dflash2 = draft_model.clone();
         }
     }
-    if save_readout.is_some()
-        && (!q4 || direct_plan.as_deref() != Some("token")
-            || params.temperature != 0.0 || !matches!(params.max_new, 1..=128)
-            || !samplings.is_empty() || generation_flags.iter().any(|&s| matches!(s,
-                "--force-tokens-file" | "--also-prompt-file" | "--also-prompt-ids-file")))
-    {
+    if save_readout.is_some() && !q4 {
         return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2050,7 +2132,7 @@ pub(super) fn run_generate_with(
     Ok(())
 }
 
-fn run_loaded_generation<T>(
+pub(super) fn run_loaded_generation<T>(
     mut engine: Box<dyn GenEngine>,
     generate: impl FnOnce(&mut dyn GenEngine) -> Result<T, String>,
 ) -> Result<T, String> {
