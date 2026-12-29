@@ -160,7 +160,7 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
         ring_fds.push(fd);
     }
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe = crate::child_program::path()?;
     let sock_dir = std::env::temp_dir().join(format!("nc-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sock_dir);
     std::fs::create_dir_all(&sock_dir)

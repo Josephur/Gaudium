@@ -40,7 +40,7 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
 
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
-    let Some(list) = cfg.cards.as_deref() else { return Ok(Command::new("/proc/self/exe")) };
+    let Some(list) = cfg.cards.as_deref() else { return crate::child_program::command() };
     let of = served(Some(list))?;
     let cards = pci::parse_pci_list(list)?;
     let card = cards.get(cfg.card_at.as_ref().map_or(0, |s| s.at)).ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
@@ -49,10 +49,7 @@ pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
     let words = words(&launch, &card.canonical(), known.first().and_then(|c| c.module_id))?;
     let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
     // (the launcher is a program of its own: /proc/self would be it)
-    let own = std::env::current_exe().map_err(|e| format!("this program's file: {e}"))?;
-    if !own.is_file() {
-        return Err(format!("{} was replaced since the start; start the server again to use several cards", own.display()));
-    }
+    let own = crate::child_program::path().map_err(|e| format!("{e} (several cards need the program's file)"))?;
     let mut cmd = Command::new(first);
     cmd.args(rest).arg(own);
     Ok(cmd)

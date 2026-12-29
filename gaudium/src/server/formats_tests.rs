@@ -207,6 +207,88 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
     assert!(wrong.is_empty(), "{} of {} choices:\n{}", wrong.len(), asked.len(), wrong.join("\n"));
 }
 
+/// The check ahead of the first calibration takes, without a table of scales, every load whose route is
+/// planned with one: it refuses no start that would have worked. What the owner of a load refuses for its
+/// lanes, context or drafter it refuses there, so nothing is measured for it.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_start_is_refused_before_scales_are_measured_only_where_its_route_is() {
+    use crate::engine::direct_target::FAMILIES;
+    let site = site();
+    if crate::engine::fp8_pack::configured_act(&crate::engine::EngineConfig::new("none".into(), "none".into())).is_some() {
+        return; // (this machine names a table for every load)
+    }
+    let families = ["q3", "q38", "q36", "q4", "glimmer", "gemma"];
+    let none = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let mut asked = Vec::new();
+    for name in families {
+        let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
+        // (a plan of several Qwen4 lanes takes seconds, and one of a single lane needs the kernel files)
+        let counts: &[u64] = if name == "q4" { &[2] } else { &[1, 4] };
+        for &lanes in counts {
+            asked.push((name, m, lanes, none.clone()));
+            for (_, drafter) in &m.drafters {
+                asked.push((name, m, lanes, Choice { drafter: drafter.clone(), draft_fp8: Some(true), ..none.clone() }));
+            }
+            if name != "q4" {
+                asked.push((name, m, lanes, Choice { cache: Cache::Bf16Fp8, ..none.clone() }));
+            }
+        }
+    }
+    let judge = |(name, m, _, choice): &(&str, &Model, u64, Choice), lanes: u64, ctx: u64| -> Option<[Result<(), String>; 2]> {
+        let [measured, pending] = [Some(site.dir.join(format!("{name}.scales"))), None].map(|table| {
+            let id = format!("formats-{name}-scales");
+            let mut cfg = formats::with(&site.cfg, &id, choice).ok()?;
+            cfg.models.retain(|e| e.id == id);
+            cfg.per_model.retain(|(k, _)| *k == id);
+            let own = &mut cfg.per_model[0].1;
+            (own.parallel, own.max_ctx, own.fp8_act) = (Some(lanes), Some(lanes * ctx), table.clone());
+            let ids = [id.clone()];
+            let owners = std::array::from_fn(|i| {
+                (FAMILIES[i].family == m.family || (i == 0 && matches!(*name, "q3" | "q36")))
+                    .then(|| direct::DirectAliases { ids: &ids, h6: site.dir.join("h6"), profile: None })
+            });
+            if let Err(e) = direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)) {
+                return Some(Err(e));
+            }
+            Some(match table {
+                Some(_) => direct::routes_of(&cfg, owners, None, None, false).map(drop),
+                None => {
+                    let dir = site.dir.join(name);
+                    let load = engine_config_of(&cfg, &id, &dir, served_max_ctx(&cfg, &id, &dir)).0;
+                    assert!(crate::engine::first_scales::needed(&load), "{id}: nothing to measure");
+                    direct::admit_before_scales(&cfg, &owners, [None, None])
+                }
+            })
+        });
+        measured.zip(pending).map(|(a, b)| [a, b])
+    };
+    let seen = formats::each(&asked, |a| (a.0, judge(a, a.2, 8192), format!("{} with {} lanes, {:?}", a.0, a.2, a.3)));
+    for (_, got, what) in &seen {
+        if let Some([Ok(()), Err(e)]) = got {
+            panic!("{what}: a start that works was refused before its scales were measured: {e}");
+        }
+    }
+    for name in families {
+        let taken = seen.iter().filter(|(n, got, _)| *n == name && matches!(got, Some([Ok(()), Ok(())]))).count();
+        assert!(taken > 0, "{name}: no load was taken by both: {:?}", seen.iter().filter(|s| s.0 == name).collect::<Vec<_>>());
+    }
+    let mut refused_ctx = 0usize;
+    for a in asked.iter().filter(|a| a.3 == none && a.2 <= 2) {
+        let [route, before] = judge(a, 65, 8192).unwrap();
+        assert!(route.is_err() && before.is_err(), "{} with 65 lanes: a route {route:?}, before the scales {before:?}", a.0);
+        // (a total that the server cannot divide into whole chunks is cut, not refused; single-lane
+        // contexts are checked by each owner as its route checks them)
+        let [route, before] = judge(a, 1, 5000).unwrap();
+        assert_eq!(route.is_ok(), before.is_ok(), "{} at 5000 positions: a route {route:?}, before the scales {before:?}", a.0);
+        refused_ctx += usize::from(route.is_err());
+        // (several lanes whose total leaves less than one chunk a lane are refused before scales too)
+        let [route, before] = judge(a, 2, 2000).unwrap();
+        assert_eq!(route.is_ok(), before.is_ok(), "{} with 2 lanes of 2000: a route {route:?}, before the scales {before:?}", a.0);
+    }
+    assert!(refused_ctx >= 4, "expected single-lane non-chunk refusals, got {refused_ctx}");
+}
+
 #[test]
 fn only_so_many_plans_are_made_at_once() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};

@@ -289,7 +289,7 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             }
         }
     }
-    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    let exe = crate::child_program::path()?;
     std::fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
     crate::signals::install();

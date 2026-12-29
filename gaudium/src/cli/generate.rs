@@ -865,6 +865,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     }
     let is_inkling2 = spec.family == gaudium::model_spec::ModelFamily::Inkling2;
     let is_qwen4 = spec.family == gaudium::model_spec::ModelFamily::Qwen4Moe;
+    let is_nemochonk = spec.family == gaudium::model_spec::ModelFamily::NemoChonk;
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let template = text.chat_template_source();
     let builtin_chat = use_builtin_chat_form(spec.family, template.is_some());
@@ -1240,8 +1241,8 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     }
     let sweep_widths: Vec<u64> = draft_k.clone();
     if let Some(method) = spec_method {
-        // (Inkling 2's MTP head and Qwen4-MoE drafters take their engine's own widths)
-        let engine_widths = (method == "mtp" && (is_inkling2 || is_qwen4))
+        // (Inkling 2's and NemoChonk's MTP blocks and Qwen4-MoE drafters take their engine's own widths)
+        let engine_widths = (method == "mtp" && (is_inkling2 || is_qwen4 || is_nemochonk))
             || (method == "dflash2" && is_qwen4);
         if draft_k.is_empty() && !engine_widths {
             draft_k.push(match method.as_str() {

@@ -2,9 +2,11 @@
 //! standalone CLI modes (`--generate`, `--embed`, `--fp8-calibrate`).
 //!
 //! Every standalone load resolves the checkpoint's [`DirectTarget`], validates the H6 deployment,
-//! NIC profile, options, precision/capability constraints, deferred paths (#783/#784/#785), and
-//! family specializations before triggering first-load scale calibration, edited-weight views, or
-//! any card acquisition.
+//! NIC profile, options, deferred paths (#783/#784/#785) and family specializations, and then runs
+//! the admission of the owner that would load it: the same function the owner runs when it loads.
+//! Only then does it start a first-load scale calibration, make an edited-weight view or ask for a
+//! card. Its offline memory plan is the owner's own plan, and the cards and draft widths it is
+//! given are the ones it runs or it is refused.
 
 use super::direct_target::{default_h6, missing_h6_message, DirectTarget};
 use super::fp8_graph::{MeasuresScales, WeightPrecision};
@@ -16,7 +18,6 @@ use super::{
 };
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
-use crate::verified::KvDtype;
 use crate::weight_patch::view::View as WeightPatchView;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -55,6 +56,11 @@ pub struct DirectLoad {
     /// Whether live opens may run automatic first-load FP8 activation scale calibration
     /// (`first_scales::ensure`) when a supported FP8 load lacks a table. Defaults to `true`.
     pub ensure_first_scales: bool,
+    /// The `gaudium` program of this build, which runs the workers and the calibration of a load in
+    /// processes of their own. A program that links this library names it here or with
+    /// `GAUDIUM_CHILD_PROGRAM`: started again as a worker, it would run its own `main`. Gaudium's
+    /// own command line runs its children itself and names none.
+    pub child_program: Option<PathBuf>,
 }
 
 impl Default for DirectLoad {
@@ -65,6 +71,7 @@ impl Default for DirectLoad {
             nic: None,
             specializations: DirectSpecializations::default(),
             ensure_first_scales: true,
+            child_program: None,
         }
     }
 }
@@ -114,10 +121,20 @@ impl DirectLoad {
         self
     }
 
-    /// Pure, hardware-free preflight for a live standalone Direct engine or diagnostic check.
-    /// Does not trigger scale calibration, create temporary edited-weight views, or open any card.
-    // TODO(rusty-bends-overhaul): every missing H6, deferred path, option conflict, or unsupported
-    // specialization fails here before any calibration or device acquisition starts.
+    /// Names the `gaudium` program that runs this load's workers and calibration
+    /// ([`Self::child_program`]). One process starts its children from one program.
+    pub fn with_child_program(mut self, program: Option<PathBuf>) -> Self {
+        self.child_program = program;
+        self
+    }
+
+    /// Hardware-free preflight for a live standalone Direct engine or diagnostic check. It runs the
+    /// admission of the owner that would load `cfg`, and asks a named child program for its
+    /// contract when the load starts children. Does not trigger scale calibration, create temporary
+    /// edited-weight views, or open any card.
+    // TODO(rusty-bends-overhaul): every missing H6, deferred path, option conflict, unsupported
+    // specialization and refusal of the load's owner fails here, before any calibration or device
+    // acquisition starts.
     pub fn preflight(&self, cfg: &EngineConfig) -> Result<DirectPlan, String> {
         self.preflight_inner(cfg, false)
     }
@@ -145,6 +162,9 @@ impl DirectLoad {
     }
 
     fn preflight_inner(&self, cfg: &EngineConfig, calibrating: bool) -> Result<DirectPlan, String> {
+        if let Some(program) = &self.child_program {
+            crate::child_program::set(program)?;
+        }
         let text = ModelText::open(&cfg.model_dir)?;
         if text.gguf().is_some() {
             return Err(
@@ -199,21 +219,12 @@ impl DirectLoad {
                     .into(),
             );
         }
+        let embeddings = check_embedding_settings(cfg, &spec)?;
         if calibrating {
             return self.preflight_calibration(cfg, spec, detected, h6);
         }
 
-        let embeddings = spec.is_embedding || cfg.embed_mode;
-        if embeddings && (spec.family != ModelFamily::Qwen3 || spec.is_moe()) {
-            return Err(format!(
-                "Direct embeddings require a dense Qwen3 checkpoint, got {:?}",
-                spec.family
-            ));
-        }
         let engine = detected.load_kind(embeddings, self.specializations.gemma4_check)?;
-        if !embeddings && cfg.embed_pooling.is_some() {
-            return Err("--pooling requires an embedding model (or --embeddings)".into());
-        }
         if matches!(engine, DirectEngine::Qwen3 | DirectEngine::Qwen4)
             && cfg
                 .spec
@@ -225,26 +236,7 @@ impl DirectLoad {
                     .into(),
             );
         }
-        check_bucket_target(cfg, &spec)?;
-        if (std::env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
-            || std::env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-            && spec.family != ModelFamily::Qwen4Moe
-        {
-            return Err("Direct capture requires Qwen4-35B-A3B".into());
-        }
-        if cfg.ple_tier.is_some()
-            && spec
-                .qwen4
-                .as_ref()
-                .is_none_or(|q| q.ple_layer_ids.is_empty())
-        {
-            return Err("--ple-tier requires a Qwen4 model with per-layer embeddings".into());
-        }
-        if cfg.indexer_kv_dtype.is_some() && engine != DirectEngine::NemoChonk {
-            return Err("--indexer-cache is supported on NemoChonk Direct models only".into());
-        }
-        check_rope_scaling(cfg, &spec)?;
-        check_direct_load(cfg, engine)?;
+        check_options(cfg, &spec, engine)?;
         self.check_specializations(cfg, engine)?;
         if let Some(patch) = &cfg.weight_patch {
             if cfg.fp8_calibrate {
@@ -270,19 +262,18 @@ impl DirectLoad {
             }
         }
 
-        let mut resolved_cfg = cfg.clone();
-        self.check_family_capabilities(&mut resolved_cfg, &spec, engine)?;
-
-        Ok(DirectPlan {
+        let plan = DirectPlan {
             spec,
             target: detected,
             engine,
             h6,
             nic: self.nic.clone(),
-            cfg: resolved_cfg,
+            cfg: self.resolved(cfg, engine)?,
             specializations: self.specializations.clone(),
             ensure_first_scales: self.ensure_first_scales,
-        })
+        };
+        plan.admit()?;
+        Ok(plan)
     }
 
     fn preflight_calibration(
@@ -320,11 +311,17 @@ impl DirectLoad {
         if cfg.spec.is_some() {
             return Err("FP8 activation scale calibration runs without a drafter".into());
         }
-        check_direct_load(cfg, detected.engine)?;
-        let mut cal_cfg = cfg.clone();
+        if self.nic.is_some() {
+            return Err(
+                "FP8 activation scale calibration has no readers, so it takes no staged NIC profile"
+                    .into(),
+            );
+        }
+        check_options(cfg, &spec, detected.engine)?;
+        let mut cal_cfg = self.resolved(cfg, detected.engine)?;
         cal_cfg.precision = WeightPrecision::Bf16;
         cal_cfg.fp8_calibrate = true;
-        Ok(DirectPlan {
+        let plan = DirectPlan {
             spec,
             target: detected,
             engine: detected.engine,
@@ -333,7 +330,9 @@ impl DirectLoad {
             cfg: cal_cfg,
             specializations: self.specializations.clone(),
             ensure_first_scales: false,
-        })
+        };
+        plan.admit_calibrator()?;
+        Ok(plan)
     }
 
     fn check_specializations(&self, cfg: &EngineConfig, engine: DirectEngine) -> Result<(), String> {
@@ -382,154 +381,37 @@ impl DirectLoad {
         Ok(())
     }
 
-    fn check_family_capabilities(
-        &self,
-        cfg: &mut EngineConfig,
-        spec: &ModelSpec,
-        engine: DirectEngine,
-    ) -> Result<(), String> {
-        match engine {
-            DirectEngine::Qwen3Embed => {
-                if cfg.lanes != 1 {
-                    return Err("Direct embeddings do not support several lanes yet".into());
-                }
-                if cfg.spec.is_some() {
-                    return Err("an embedding model generates nothing, so it takes no drafter".into());
-                }
-                if !matches!(cfg.kv_dtype, KvDtype::KvBf16) {
-                    return Err("Direct embeddings do not support FP8 K/V yet".into());
-                }
-                if cfg.kv_fp8_values == Some(true) {
-                    return Err("Direct embeddings do not support FP8 K/V values".into());
-                }
-                if cfg.steer_file.is_some() {
-                    return Err("Direct embeddings do not support activation steering yet".into());
-                }
-                if cfg.precision.dense_fp8(spec.fp8_quantized).is_none() {
-                    return Err(
-                        "Direct embeddings support BF16 and FP8 weights only".into(),
-                    );
-                }
-            }
-            DirectEngine::Qwen3 => {
-                if cfg.precision.dense_fp8(spec.fp8_quantized).is_none() {
-                    return Err("Direct Qwen3 supports BF16 and FP8 weights".into());
-                }
-                if !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8) {
-                    return Err("Direct Qwen3 supports BF16 or FP8 K/V only".into());
-                }
-                if let Some(sc) = &cfg.spec {
-                    if !matches!(
-                        sc.method,
-                        SpecMethod::DSpine { .. }
-                            | SpecMethod::DFlash2 { .. }
-                            | SpecMethod::DFusion
-                    ) {
-                        return Err(
-                            "Direct Qwen3 supports DSpine, DFlash2, or a DFusion seed".into(),
-                        );
-                    }
-                }
-            }
-            DirectEngine::Qwen4 => {
-                if cfg.precision == WeightPrecision::Lbf16 {
-                    return Err(
-                        "--precision lbf16 is currently only wired for Direct Muse Glimmer".into(),
-                    );
-                }
-                if let Some(sc) = &cfg.spec {
-                    if !matches!(sc.method, SpecMethod::DFlash2 { .. } | SpecMethod::DFusion) {
-                        return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into());
-                    }
-                }
-            }
-            DirectEngine::MuseGlimmer => {
-                if cfg.max_ctx > 1_048_576 {
-                    return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
-                }
-                if let Some(sc) = &cfg.spec {
-                    if !matches!(sc.method, SpecMethod::DFlash2 { .. } | SpecMethod::DFusion) {
-                        return Err(
-                            "Direct Muse Glimmer accepts --mg-dflash2 for the assistant or --dfusion-file for a seed"
-                                .into(),
-                        );
-                    }
-                }
-                if let Some(draft_dir) = &self.specializations.muse_dflash2 {
-                    if !draft_dir.is_dir() {
-                        return Err(format!(
-                            "DFlash2 drafter directory {} does not exist",
-                            draft_dir.display()
-                        ));
-                    }
-                    match &cfg.spec {
-                        None => {
-                            cfg.spec = Some(super::shared::spec::SpecConfig {
-                                method: SpecMethod::DFlash2 {
-                                    draft_model: draft_dir.clone(),
-                                },
-                                draft_k: vec![15],
-                            });
-                        }
-                        Some(sc) => match &sc.method {
-                            SpecMethod::DFlash2 { draft_model } if draft_model == draft_dir => {}
-                            SpecMethod::DFlash2 { .. } => {
-                                return Err(
-                                    "the DFlash2 drafter directory differs from the engine configuration"
-                                        .into(),
-                                );
-                            }
-                            SpecMethod::DFusion => {
-                                return Err(
-                                    "a DFusion seed engine loads no drafter checkpoint".into(),
-                                );
-                            }
-                            _ => {
-                                return Err(
-                                    "Direct Muse Glimmer accepts --mg-dflash2 for the assistant or --dfusion-file for a seed"
-                                        .into(),
-                                );
-                            }
-                        },
-                    }
-                }
-            }
-            DirectEngine::Gemma4 | DirectEngine::Gemma4Check => {
-                crate::core::kv_cache::check_engine_setting_taken(
-                    true,
-                    false,
-                    cfg.kv_dtype,
-                    "Gemma 4 Direct",
-                )?;
-                crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Gemma 4 Direct")?;
-            }
-            DirectEngine::Inkling2 => {
-                crate::core::kv_cache::check_engine_setting_taken(
-                    true,
-                    false,
-                    cfg.kv_dtype,
-                    "Inkling 2 Direct",
-                )?;
-                crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Inkling 2 Direct")?;
-            }
-            DirectEngine::NemoChonk => {
-                super::nemochonk::runtime::engine::resolve_kv_format(
-                    cfg.kv_dtype,
-                    cfg.kv_fp8_values == Some(true),
-                )?;
-                super::nemochonk::runtime::engine::resolve_indexer_format(cfg.indexer_kv_dtype)?;
-                if let Some(sc) = &cfg.spec {
-                    if !matches!(sc.method, SpecMethod::Mtp { .. }) {
-                        return Err(
-                            "NemoChonk Direct takes --draft-model <id>=mtp or <id>=off".into(),
-                        );
-                    }
-                }
-            }
+    /// `cfg` as the owner of the load is given it: with the probes file of `--mind-reader auto`
+    /// (an owner never sees the literal `auto`), and with the drafter a specialization names.
+    // TODO(rusty-bends-overhaul): the configuration that is admitted is the one that is planned and opened.
+    fn resolved(&self, cfg: &EngineConfig, engine: DirectEngine) -> Result<EngineConfig, String> {
+        let mut cfg = cfg.clone();
+        if cfg
+            .probes_file
+            .as_deref()
+            .is_some_and(crate::nic::options::probes_auto)
+        {
+            cfg.probes_file = super::insight::calibrate::cached(
+                None,
+                &cfg,
+                "they are calibrated by `gaudium --serve` when it loads the model",
+            )
+            .probes_file;
         }
-        Ok(())
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let (DirectEngine::MuseGlimmer, Some(draft_dir)) =
+            (engine, &self.specializations.muse_dflash2)
+        {
+            cfg = super::muse_glimmer::direct::with_assistant(&cfg, draft_dir)?;
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let _ = engine;
+        Ok(cfg)
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const NO_CALIBRATOR: &str = "Direct FP8 calibration supports Qwen3, Qwen4, Gemma 4 and Muse Glimmer";
 
 /// Validated standalone Direct load plan produced by [`DirectLoad::preflight`].
 #[derive(Debug, Clone)]
@@ -542,6 +424,53 @@ pub struct DirectPlan {
     pub cfg: EngineConfig,
     pub specializations: DirectSpecializations,
     pub ensure_first_scales: bool,
+}
+
+/// Validates embedding mode, pooling, and batch size against the resolved checkpoint before owner
+/// admission or calibration. Returns whether the load embeds texts.
+// TODO(rusty-bends-overhaul): non-embedding loads never accept pooling or non-default embed_batch,
+// and non-dense-Qwen3 checkpoints never enter embedding mode.
+fn check_embedding_settings(cfg: &EngineConfig, spec: &ModelSpec) -> Result<bool, String> {
+    let embeddings = spec.is_embedding || cfg.embed_mode;
+    if embeddings && (spec.family != ModelFamily::Qwen3 || spec.is_moe()) {
+        return Err(format!(
+            "Direct embeddings require a dense Qwen3 checkpoint, got {:?}",
+            spec.family
+        ));
+    }
+    if !embeddings && cfg.embed_pooling.is_some() {
+        return Err("--pooling requires an embedding model (or --embeddings)".into());
+    }
+    // (a batch of texts means nothing to a load that embeds none; its size is checked by the owner)
+    if !embeddings && ![0, super::embed::DEFAULT_EMBED_BATCH].contains(&cfg.embed_batch) {
+        return Err("--embed-batch requires an embedding model (or --embeddings)".into());
+    }
+    Ok(embeddings)
+}
+
+/// The options every load of a checkpoint is checked for, a calibration as well, before its owner's own
+/// admission.
+fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> Result<(), String> {
+    check_bucket_target(cfg, spec)?;
+    if (std::env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
+        || std::env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
+        && spec.family != ModelFamily::Qwen4Moe
+    {
+        return Err("Direct capture requires Qwen4-35B-A3B".into());
+    }
+    if cfg.ple_tier.is_some()
+        && spec
+            .qwen4
+            .as_ref()
+            .is_none_or(|q| q.ple_layer_ids.is_empty())
+    {
+        return Err("--ple-tier requires a Qwen4 model with per-layer embeddings".into());
+    }
+    if cfg.indexer_kv_dtype.is_some() && engine != DirectEngine::NemoChonk {
+        return Err("--indexer-cache is supported on NemoChonk Direct models only".into());
+    }
+    check_rope_scaling(cfg, spec)?;
+    check_direct_load(cfg, engine)
 }
 
 impl DirectPlan {
@@ -571,6 +500,8 @@ impl DirectPlan {
         self.serving_bytes_inner(Some(card_dram_bytes))
     }
 
+    // TODO(rusty-bends-overhaul): the bytes a plan tells are those of the plan its owner allocates:
+    // each arm is the owner's own planner, given the configuration and options the open gives it.
     fn serving_bytes_inner(&self, card_dram_bytes: Option<u64>) -> Result<u64, String> {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -580,146 +511,232 @@ impl DirectPlan {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let nic = self.nic.is_some();
+            // (the owner of a load of edited weights reads them from a folder and knows of no patch)
+            let cfg = &self.owner_config();
             match self.engine {
-                DirectEngine::Qwen3 => {
-                    if self.cfg.lanes > 1 {
-                        super::qwen3::direct::serving_lanes(&self.cfg, nic).map(|(b, _)| b)
-                    } else {
-                        super::qwen3::direct::serving_bytes(&self.cfg, nic)
-                    }
+                DirectEngine::Qwen3 if cfg.lanes > 1 => {
+                    super::qwen3::direct::serving_lanes(cfg, nic).map(|(b, _)| b)
                 }
-                DirectEngine::Qwen3Embed => super::qwen3::direct::serving_bytes(&self.cfg, nic),
-                DirectEngine::Qwen4 => {
-                    if self.cfg.lanes > 1 {
-                        super::qwen4::direct::batch_worker::serving_lanes(&self.cfg, &self.spec, nic)
-                            .map(|(b, _)| b)
-                    } else {
-                        let options = self.resolved_qwen4_options()?;
-                        let mut spec = self.spec.clone();
-                        spec.moe_routed = true;
-                        let diagnostic = options != super::qwen4::direct::Options::TOKEN
-                            || self.specializations.qwen4_save_readout.is_some()
-                            || self.cfg.q4_save_prefill.is_some()
-                            || self.cfg.q4_resume_prefill.is_some()
-                            || !self.cfg.step.profile.is_empty()
-                            || nic;
-                        if diagnostic {
-                            options.serving_bytes(
-                                &spec,
-                                self.cfg.prefix_slots,
-                                self.cfg.probes_file.as_deref(),
-                                nic,
-                            )
-                        } else {
-                            super::qwen4::direct::resolve_formats(&self.cfg, &mut spec)?;
-                            options.verifier_bytes(&spec, &self.cfg, nic)
-                        }
-                    }
+                DirectEngine::Qwen3 | DirectEngine::Qwen3Embed => {
+                    super::qwen3::direct::serving_bytes(cfg, nic)
                 }
-                DirectEngine::MuseGlimmer => {
-                    if self.cfg.lanes > 1 {
-                        super::muse_glimmer::direct::serving_lanes(&self.cfg, nic).map(|(b, _)| b)
-                    } else {
-                        super::muse_glimmer::direct::serving_bytes_for(&self.cfg, nic)
-                    }
+                DirectEngine::Qwen4 if cfg.lanes > 1 => {
+                    super::qwen4::direct::batch_worker::serving_bytes(cfg, nic)
                 }
-                DirectEngine::Gemma4 | DirectEngine::Gemma4Check => {
-                    if self.cfg.lanes > 1 {
-                        super::gemma4::direct::serving_lanes(&self.cfg, nic).map(|(b, _)| b)
-                    } else {
-                        super::gemma4::direct::serving_bytes(&self.cfg, nic)
-                    }
+                DirectEngine::Qwen4 => super::qwen4::direct::serving_bytes(
+                    cfg,
+                    self.resolved_qwen4_options()?,
+                    self.specializations.qwen4_save_readout.as_deref(),
+                    nic,
+                ),
+                DirectEngine::MuseGlimmer if cfg.lanes > 1 => {
+                    super::muse_glimmer::direct::serving_lanes(cfg, nic).map(|(b, _)| b)
                 }
+                DirectEngine::MuseGlimmer => super::muse_glimmer::direct::serving_bytes_for(cfg, nic),
+                DirectEngine::Gemma4 if cfg.lanes > 1 => {
+                    super::gemma4::direct::serving_lanes(cfg, nic).map(|(b, _)| b)
+                }
+                DirectEngine::Gemma4 => super::gemma4::direct::serving_bytes(cfg, nic),
+                // (the self-check plans without a profile: `gemma4::direct::check`)
+                DirectEngine::Gemma4Check => super::gemma4::direct::serving_bytes(cfg, false),
                 DirectEngine::Inkling2 => {
-                    super::inkling2::direct::worker::serving_bytes(&self.cfg, nic)
+                    use super::inkling2::direct::worker;
+                    let nic = worker::own_profile(self.nic.as_deref()).is_some();
+                    match card_dram_bytes {
+                        Some(dram) => worker::serving_bytes_for_dram(cfg, nic, dram),
+                        None => worker::serving_bytes(cfg, nic),
+                    }
                 }
-                DirectEngine::NemoChonk => self.nemochonk_serving_bytes(card_dram_bytes),
+                DirectEngine::NemoChonk => {
+                    use super::nemochonk::cards::{pci::parse_pci_list, placement::CardBudget};
+                    use super::nemochonk::runtime::engine as nc;
+                    let budgets = card_dram_bytes
+                        .map(|dram| -> Result<Vec<CardBudget>, String> {
+                            let list = nc::resolve_cards_list(cfg.cards.as_deref())?;
+                            Ok(parse_pci_list(&list)?
+                                .into_iter()
+                                .map(|pci| CardBudget::from_dram_bytes(pci, dram, false))
+                                .collect())
+                        })
+                        .transpose()?;
+                    let placed =
+                        nc::place_load(cfg, self.nic.as_deref(), nc::model_label(cfg), false, budgets)?;
+                    Ok(placed.card_bytes())
+                }
             }
         }
     }
 
+    /// The configuration the owner of this load is given: the plan's, without the weight patch, which
+    /// [`Self::prepare`] turns into a folder of edited weights that the owner reads like any other.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn nemochonk_serving_bytes(&self, card_dram_bytes: Option<u64>) -> Result<u64, String> {
-        use super::nemochonk::cards::placement::CardBudget;
-        use super::nemochonk::runtime::{drafter::DrafterKind, engine as nc_engine};
-        use super::nemochonk::spec::NemoChonkSpec;
-
-        let pci_list = nc_engine::resolve_cards_list(self.cfg.cards.as_deref())?;
-        let nc_spec = NemoChonkSpec::from_dir(&self.cfg.model_dir).map_err(|e| e.to_string())?;
-        let (formats, _settings) = nc_engine::admitted_formats(&self.cfg, &nc_spec)?;
-        let nc_spec = nc_spec.with_scan(&formats, true)?;
-        let kv_format = nc_engine::resolve_kv_format(
-            self.cfg.kv_dtype,
-            self.cfg.kv_fp8_values == Some(true),
-        )?;
-        let indexer_format = nc_engine::resolve_indexer_format(self.cfg.indexer_kv_dtype)?;
-        let drafter = match self.cfg.spec.as_ref().map(|s| &s.method) {
-            Some(SpecMethod::Mtp { .. }) => DrafterKind::BuiltInMtp {
-                depth: super::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
-            },
-            _ => DrafterKind::None,
-        };
-        let pcis = super::nemochonk::cards::pci::parse_pci_list(&pci_list)?;
-        let cards = pcis.len();
-        let explicit_budgets = card_dram_bytes.map(|dram| {
-            pcis.into_iter()
-                .map(|pci| CardBudget::from_dram_bytes(pci, dram, false))
-                .collect()
-        });
-        let policy = nc_engine::resolve_prefill_tile_policy()?;
-        let slot_h = nc_engine::prefill_slot_h()?;
-        let tile_rows = nc_engine::resolve_arena_tile_rows_for_spec(
-            policy,
-            &nc_spec,
-            cards,
-            self.cfg.max_ctx,
-            self.cfg.lanes as usize,
-            slot_h,
-        )?;
-        let plan = nc_engine::plan_from_spec_with_formats_and_slot_h(
-            &nc_spec,
-            &pci_list,
-            self.cfg.max_ctx,
-            self.cfg.lanes as usize,
-            tile_rows,
-            slot_h,
-            self.cfg.vision_max_patches > 0,
-            drafter,
-            Some(kv_format),
-            indexer_format,
-            &self.cfg.nemochonk_transport,
-            explicit_budgets,
-        )?;
-        Ok(plan
-            .placement
-            .stages
-            .iter()
-            .map(|s| s.total_hbm_bytes)
-            .max()
-            .unwrap_or(0))
+    fn owner_config(&self) -> EngineConfig {
+        EngineConfig {
+            weight_patch: None,
+            ..self.cfg.clone()
+        }
     }
 
-    /// Transitions a validated [`DirectPlan`] into [`PreparedDirect`]: resolves automatic cached
-    /// mind-reader probes, ensures first-load FP8 activation scales when configured, and
-    /// materializes any edited-weight view.
-    pub fn prepare(self) -> Result<PreparedDirect, String> {
-        let mut cfg = self.cfg.clone();
-        // Resolve `--mind-reader auto` to a cached probes file (if present) so Direct engines
-        // never see the literal `"auto"` path on standalone loads.
-        if cfg
-            .probes_file
-            .as_deref()
-            .is_some_and(crate::nic::options::probes_auto)
-        {
-            cfg.probes_file = super::insight::calibrate::cached(
-                None,
-                &cfg,
-                "they are calibrated by `gaudium --serve` when it loads the model",
-            )
-            .probes_file;
+    /// Whether the load runs in a worker process of its own, which a launcher can show one card.
+    /// The others open the card in this process.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn in_worker(&self) -> bool {
+        match self.engine {
+            DirectEngine::Gemma4 | DirectEngine::Inkling2 | DirectEngine::NemoChonk => true,
+            DirectEngine::Gemma4Check | DirectEngine::Qwen3Embed => false,
+            DirectEngine::Qwen3 | DirectEngine::Qwen4 | DirectEngine::MuseGlimmer => {
+                self.cfg.lanes > 1
+            }
         }
+    }
+
+    /// Refuses cards this load would not open. NemoChonk places itself on the cards it is given
+    /// (`nemochonk::runtime::engine::place_load`). Every other model runs whole on one card: a
+    /// worker is shown the one card named (`multi_card::seat::program`), a load in this process
+    /// takes the first card the process sees, and a standalone load has no copy per card.
+    /// `in_worker`: whether the load runs in a worker of its own.
+    // TODO(rusty-bends-overhaul): a card named for a load is the card it opens, or the load is refused.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_cards(&self, in_worker: bool) -> Result<(), String> {
+        let Some(list) = self.cfg.cards.as_deref() else {
+            return Ok(());
+        };
+        if self.engine == DirectEngine::NemoChonk {
+            return Ok(());
+        }
+        let named = super::multi_card::pci::parse_pci_list(list)?.len();
+        if named > 1 {
+            return Err(format!(
+                "--cards names {named} cards and {} runs whole on one: a standalone load opens one card (`gaudium --serve` runs a copy on each)",
+                self.engine.label()
+            ));
+        }
+        if !in_worker {
+            return Err(format!(
+                "--cards {list}: this load of {} opens its card in this process, which takes the first card it sees and not the one named. Start it where that card alone is visible, or leave --cards out",
+                self.engine.label()
+            ));
+        }
+        // (the worker is shown its card by the launcher of this process)
+        super::multi_card::seat::served(Some(list)).map(drop)
+    }
+
+    /// Runs the admission of the owner that would load this plan: the function that owner runs
+    /// itself when it loads, so nothing is refused after a calibration or a card grant that is not
+    /// refused here. Then refuses a load that starts children from a program that does not run them.
+    /// Reads the checkpoint's description; no card is opened and nothing is started but the question
+    /// to a named child program.
+    // TODO(rusty-bends-overhaul): no calibration and no worker starts for a load its owner refuses.
+    pub(crate) fn admit(&self) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if self.ensure_first_scales && self.target.measures_scales() {
+        {
+            use super::first_scales::Scales;
+            self.check_cards(self.in_worker())?;
+            let scales = Scales::of(
+                &self.cfg,
+                self.ensure_first_scales && self.target.measures_scales(),
+            );
+            self.admit_owner(scales)?;
+            if scales == Scales::Pending || self.in_worker() {
+                crate::child_program::check()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the admission of the load that measures activation scales for this plan. Every one of them
+    /// opens the card in this process.
+    // TODO(rusty-bends-overhaul): a calibration that is admitted measures the checkpoint, context and card it was asked for.
+    fn admit_calibrator(&self) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use super::first_scales::Scales::Read;
+            self.check_cards(false)?;
+            let cfg = &self.cfg;
+            match self.engine {
+                DirectEngine::Qwen3 => super::qwen3::direct::admit_load(cfg, false, Read)?,
+                DirectEngine::Qwen4 => super::qwen4::direct::admit_load(
+                    cfg,
+                    self.calibrator_qwen4_options(),
+                    None,
+                    false,
+                    Read,
+                )?,
+                DirectEngine::MuseGlimmer => {
+                    super::muse_glimmer::direct::admit_load(cfg, false, Read)?
+                }
+                DirectEngine::Gemma4 => super::gemma4::direct::admit_calibration(cfg)?,
+                _ => return Err(NO_CALIBRATOR.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The Qwen4 options a calibration runs: those named, or the default schedule.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn calibrator_qwen4_options(&self) -> super::qwen4::direct::Options {
+        self.specializations
+            .qwen4_options
+            .unwrap_or(super::qwen4::direct::Options::TOKEN)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn admit_owner(&self, scales: super::first_scales::Scales) -> Result<(), String> {
+        let nic = self.nic.is_some();
+        let cfg = &self.owner_config();
+        match self.engine {
+            DirectEngine::Qwen3 if cfg.lanes > 1 => {
+                super::qwen3::direct::batch_worker::admit_load(cfg, nic, scales)
+            }
+            DirectEngine::Qwen3 | DirectEngine::Qwen3Embed => {
+                super::qwen3::direct::admit_load(cfg, nic, scales)
+            }
+            DirectEngine::Qwen4 if cfg.lanes > 1 => {
+                super::qwen4::direct::batch_worker::admit_load(cfg, nic, scales)
+            }
+            DirectEngine::Qwen4 => super::qwen4::direct::admit_load(
+                cfg,
+                self.resolved_qwen4_options()?,
+                self.specializations.qwen4_save_readout.as_deref(),
+                nic,
+                scales,
+            ),
+            DirectEngine::MuseGlimmer => {
+                super::muse_glimmer::direct::admit_load(cfg, nic, scales)
+            }
+            DirectEngine::Gemma4 => super::gemma4::direct::admit_load(cfg, nic, scales),
+            DirectEngine::Gemma4Check => super::gemma4::direct::admit_load(cfg, false, scales),
+            DirectEngine::Inkling2 => {
+                use super::inkling2::direct::worker;
+                worker::admit_load(cfg, worker::own_profile(self.nic.as_deref()).is_some())
+            }
+            DirectEngine::NemoChonk => {
+                use super::nemochonk::runtime::{drafter::DEFAULT_MTP_DEPTH, engine as nc};
+                // TODO(rusty-bends-overhaul): a start that names draft widths runs exactly those, or does not start.
+                if let Some(asked) = cfg.spec.as_ref().map(|s| &s.draft_k).filter(|ks| !ks.is_empty()) {
+                    if asked.as_slice() != [DEFAULT_MTP_DEPTH as u64] {
+                        return Err(format!(
+                            "NemoChonk Direct drafts {DEFAULT_MTP_DEPTH} tokens a step with its MTP block: --draft-k {asked:?} is not a width it runs. Leave it out"
+                        ));
+                    }
+                }
+                nc::admit_load(cfg).map(drop)
+            }
+        }
+    }
+
+    /// Transitions a validated [`DirectPlan`] into [`PreparedDirect`]: ensures first-load FP8
+    /// activation scales when configured, and materializes any edited-weight view.
+    pub fn prepare(self) -> Result<PreparedDirect, String> {
+        let cfg = self.cfg.clone();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.ensure_first_scales
+            && self.target.measures_scales()
+            && super::first_scales::needed(&cfg)
+        {
+            // Minutes of card time follow. A plan whose fields were changed since its preflight is
+            // admitted as it is now, by the same check.
+            self.admit()?;
             super::first_scales::ensure(&cfg, &self.h6, false)?;
         }
         let (cfg, view) = if self.engine != DirectEngine::NemoChonk {
@@ -748,10 +765,7 @@ impl DirectPlan {
                 }
                 DirectEngine::Gemma4 => super::gemma4::direct::calibrate(&self.cfg, h6),
                 DirectEngine::Qwen4 => {
-                    let options = self
-                        .specializations
-                        .qwen4_options
-                        .unwrap_or(super::qwen4::direct::Options::TOKEN);
+                    let options = self.calibrator_qwen4_options();
                     Ok(Box::new(super::qwen4::direct::load_with_options(
                         &self.cfg, h6, None, options,
                     )?))
@@ -759,9 +773,7 @@ impl DirectPlan {
                 DirectEngine::Qwen3 => Ok(Box::new(super::qwen3::direct::load(
                     &self.cfg, h6, None, false,
                 )?)),
-                _ => Err(
-                    "Direct FP8 calibration supports Qwen3, Qwen4, Gemma 4 and Muse Glimmer".into(),
-                ),
+                _ => Err(NO_CALIBRATOR.into()),
             }
         }
     }
@@ -858,14 +870,12 @@ fn open_live_engine(plan: &DirectPlan, cfg: &EngineConfig) -> Result<Box<dyn Gen
             DirectEngine::Inkling2 => super::inkling2::direct::worker::load(cfg, h6, nic),
             DirectEngine::Gemma4 => super::gemma4::direct::load(cfg, h6, nic),
             DirectEngine::MuseGlimmer => {
+                // (a drafter the plan was given by name is in its configuration: `DirectLoad::resolved`)
                 if cfg.lanes > 1 {
                     super::muse_glimmer::direct::descriptor(cfg)?;
                     super::muse_glimmer::direct::worker::start_with_grant(cfg, h6, nic, None)
                 } else {
-                    match plan.specializations.muse_dflash2.as_deref() {
-                        Some(dir) => super::muse_glimmer::direct::load_spec(cfg, h6, dir, nic),
-                        None => super::muse_glimmer::direct::load(cfg, h6, nic),
-                    }
+                    super::muse_glimmer::direct::load(cfg, h6, nic)
                 }
             }
             DirectEngine::Qwen3 => {

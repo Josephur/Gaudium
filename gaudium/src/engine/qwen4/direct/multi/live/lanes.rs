@@ -495,10 +495,20 @@ pub(crate) fn image_input(cfg: &EngineConfig) -> Answered<Option<VisionSpec>> {
 
 /// The checkpoint in the weight formats of `cfg`, and what converts them.
 fn model_spec(cfg: &EngineConfig) -> Answered<(ModelSpec, packed::Fp8Source)> {
+    model_spec_as(cfg, crate::engine::first_scales::Scales::Read)
+}
+
+fn model_spec_as(cfg: &EngineConfig, scales: crate::engine::first_scales::Scales) -> Answered<(ModelSpec, packed::Fp8Source)> {
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
-    let fp8 = super::super::super::decode::direct_precision(cfg, &mut spec, None).map_err(|e| e.to_string())?;
+    let fp8 = super::super::super::decode::direct_precision_as(cfg, &mut spec, None, scales).map_err(|e| e.to_string())?;
     Ok((spec, fp8))
+}
+
+/// Refuses the weight formats the lanes of `cfg` do not run, as their load does ([`model_spec`]).
+/// `scales`: whether the table of an all-FP8 load is read, or measured before the load.
+pub(crate) fn formats(cfg: &EngineConfig, scales: crate::engine::first_scales::Scales) -> Answered<()> {
+    model_spec_as(cfg, scales).map(drop)
 }
 
 /// Rows of the steps of a lane that drafts, and the drafts they verify.

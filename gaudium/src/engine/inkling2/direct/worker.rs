@@ -38,7 +38,7 @@ use crate::synapse::ffi::SynDataType;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use crate::engine::{direct_close::{Failed, Left}, direct_hbm, direct_owner, rope::RopeScaling, EngineConfig, GenEngine, GenReport};
 use crate::live_profile::{part, Phase};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
@@ -72,8 +72,8 @@ fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
 }
 
 /// What a served load is asked for, from the server's configuration. `nic`: whether its worker opens on
-/// images with the readers of the step taps.
-fn options(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Reply<Options> {
+/// images with the readers of the step taps. `hbm_budget`: device bytes the load may reserve.
+fn options_with_budget(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>, hbm_budget: u64) -> Reply<Options> {
     crate::engine::fp8_graph::require_bf16_or_converted(cfg, PROFILE.long_name)?;
     let draft = draft_counts(cfg)?.is_some();
     direct_batch_worker::text_only(&EngineConfig { spec: None, steer_file: None, vision_max_patches: 0, ..cfg.clone() }, PROFILE.long_name)?;
@@ -109,7 +109,7 @@ fn options(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Rep
         h6: h6.to_path_buf(),
         precision: cfg.precision,
         max_ctx: cfg.max_ctx,
-        hbm_budget: direct_hbm::limit()?,
+        hbm_budget,
         draft,
         lanes,
         keep: LaneKeep::default(),
@@ -121,6 +121,12 @@ fn options(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Rep
         parent,
         steer,
     })
+}
+
+/// What a served load is asked for, from the server's configuration. `nic`: whether its worker opens on
+/// images with the readers of the step taps.
+fn options(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Reply<Options> {
+    options_with_budget(cfg, h6, nic, parent, direct_hbm::limit()?)
 }
 
 /// Whether a load of `cfg` runs its experts in FP8.
@@ -192,7 +198,11 @@ fn keeping(cfg: &EngineConfig, card: u64, asked: u64, plan: impl Fn(&EngineConfi
 /// Plans the load of `cfg` without the card, or says what Direct does not serve of it.
 // TODO(rusty-bends-overhaul): a worker told its parent's kept counts plans the same bytes.
 pub(super) fn admit(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Reply<Admitted> {
-    let options = options(cfg, h6, nic, parent)?;
+    admit_with_budget(cfg, h6, nic, parent, direct_hbm::limit()?)
+}
+
+fn admit_with_budget(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>, hbm_budget: u64) -> Reply<Admitted> {
+    let options = options_with_budget(cfg, h6, nic, parent, hbm_budget)?;
     let (options, model) = if options.lanes > 1 { lanes_of(cfg, options)? } else {
         let model = describe(&options)?;
         (options, model)
@@ -210,7 +220,7 @@ pub(super) fn admit(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32
         }
     }
     let kept = if options.lanes > 1 { Kept::default() } else {
-        reuse::planned(&model.d, &model.plan)?.plan_kept(cfg, model.plan.serving_bytes()?, direct_hbm::limit().ok())?
+        reuse::planned(&model.d, &model.plan)?.plan_kept(cfg, model.plan.serving_bytes()?, Some(hbm_budget))?
     };
     let (report, total) = model.plan.mem_report(&model.d, &kept)?;
     Ok(Admitted { options, model, kept, counts, report, total })
@@ -219,6 +229,25 @@ pub(super) fn admit(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32
 /// The HBM a load of `cfg` reserves: the plan its worker allocates.
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     Ok(admit(cfg, Path::new(""), nic, None)?.total)
+}
+
+/// Like [`serving_bytes`], sizing offline against an explicit card HBM capacity (`card_dram_bytes`)
+/// instead of probing a local control node.
+pub(crate) fn serving_bytes_for_dram(cfg: &EngineConfig, nic: bool, card_dram_bytes: u64) -> Reply<u64> {
+    Ok(admit_with_budget(cfg, Path::new(""), nic, None, direct_hbm::limit_of(card_dram_bytes))?.total)
+}
+
+/// What [`admit`] refuses of a load of `cfg`, before its worker is started. Falls back to the
+/// HL-225 budget when no single control node is visible (hardware-free preflight or `--cards`).
+pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool) -> Reply<()> {
+    let budget = direct_hbm::limit().unwrap_or_else(|_| direct_hbm::limit_of(direct_hbm::TEST_CARD_BYTES));
+    admit_with_budget(cfg, Path::new(""), nic, None, budget).map(drop)
+}
+
+/// The images a standalone load given the NIC profile `nic` opens on: the routed ones that hold the
+/// readers, where there are any ([`load`]). Its admission and its memory plan ask the same.
+pub(crate) fn own_profile(nic: Option<&Path>) -> Option<PathBuf> {
+    nic.and_then(|_| direct_owner::routed_nic_root())
 }
 
 /// Whether this process, a worker, was started on images that hold the readers of the step taps.
@@ -772,7 +801,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
 /// Opens an Inkling 2 load on Direct-SCAL with the H6 tables at `h6`. `nic`: the staged profile the
 /// command line names for the step taps; this model has its own ([`direct_owner::routed_nic_root`]).
 pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
-    let own = nic.and_then(|_| direct_owner::routed_nic_root());
+    let own = own_profile(nic);
     start_with_grant(cfg, h6, own.as_deref(), None)
 }
 

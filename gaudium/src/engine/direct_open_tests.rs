@@ -108,17 +108,22 @@ fn qwen35_dense_json() -> &'static str {
       "architectures": ["Qwen3_5ForConditionalGeneration"],
       "text_config": {
         "model_type": "qwen3_5_text",
-        "hidden_size": 4096,
-        "intermediate_size": 12288,
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
         "vocab_size": 248320,
-        "num_hidden_layers": 32,
-        "num_attention_heads": 16,
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
         "num_key_value_heads": 4,
         "head_dim": 256,
+        "rms_norm_eps": 1e-6,
+        "full_attention_interval": 4,
         "linear_num_key_heads": 16,
-        "linear_num_value_heads": 32,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
         "linear_conv_kernel_dim": 4,
-        "max_position_embeddings": 262144
+        "max_position_embeddings": 262144,
+        "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}
       }
     }"#
 }
@@ -287,6 +292,45 @@ fn nemochonk_params_json() -> &'static str {
     super::super::nemochonk::spec::tests::NANO_PARAMS
 }
 
+/// A NemoChonk checkpoint of `params`, with every tensor named in its index and none of them written.
+fn nemochonk_checkpoint(dir: &Path, params: &str) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("params.json"), params).unwrap();
+    let entries: Vec<String> = super::super::nemochonk::spec::NemoChonkSpec::from_params_json(params)
+        .unwrap()
+        .all_tensors()
+        .iter()
+        .map(|t| format!(r#""{}":"consolidated-00001-of-00001.safetensors""#, t.name))
+        .collect();
+    fs::write(
+        dir.join("consolidated.safetensors.index.json"),
+        format!(r#"{{"weight_map":{{{}}}}}"#, entries.join(",")),
+    )
+    .unwrap();
+}
+
+/// An Inkling 2 Mini checkpoint whose expert tensors have their header alone: a plan reads their type.
+fn inkling2_checkpoint(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("config.json"), inkling2_mini_json()).unwrap();
+    let experts: Vec<String> = (0..24)
+        .flat_map(|l| {
+            ["w13", "w2"].map(move |w| {
+                format!(
+                    r#""{}layers.{l}.mlp.experts.{w}_weight":{{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+                    crate::model_spec::INKLING2_PREFIX
+                )
+            })
+        })
+        .collect();
+    let header = format!("{{{}}}", experts.join(","));
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(&[0u8; 4]);
+    fs::write(dir.join("model.safetensors"), &raw).unwrap();
+}
+
 fn write_bf16_safetensors_checkpoint(dir: &TempDir, config_json: &str) -> PathBuf {
     dir.write("config.json", config_json.as_bytes());
     let data = vec![0u8; 8 * 2]; // 8 BF16 elements = [2, 4]
@@ -322,6 +366,9 @@ fn every_direct_family_resolves_preflight_and_rejects_target_conflicts() {
         let model_dir = root.path().join(name);
         fs::create_dir_all(&model_dir).unwrap();
         fs::write(model_dir.join("config.json"), json).unwrap();
+        if name == "ik2" {
+            inkling2_checkpoint(&model_dir);
+        }
         let mut cfg = EngineConfig::new(model_dir, root.path().join("kernels"));
         cfg.embed_mode = embed_mode;
         let load = DirectLoad::with_h6(&h6).with_gemma4_check(g4_check);
@@ -342,11 +389,11 @@ fn every_direct_family_resolves_preflight_and_rejects_target_conflicts() {
         assert!(err.contains("conflicts with the checkpoint"), "{name}: {err}");
     }
 
-    // NemoChonk checkpoint uses params.json.
+    // NemoChonk checkpoint uses params.json, and its load names its cards.
     let nc_dir = root.path().join("nc");
-    fs::create_dir_all(&nc_dir).unwrap();
-    fs::write(nc_dir.join("params.json"), nemochonk_params_json()).unwrap();
-    let cfg = EngineConfig::new(nc_dir, root.path().join("kernels"));
+    nemochonk_checkpoint(&nc_dir, nemochonk_params_json());
+    let mut cfg = EngineConfig::new(nc_dir, root.path().join("kernels"));
+    cfg.cards = Some("01:00.0".into());
     let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
     assert_eq!(plan.engine, DirectEngine::NemoChonk);
     assert_eq!(plan.spec.family, ModelFamily::NemoChonk);
@@ -444,7 +491,7 @@ fn embeddings_support_dense_qwen3_and_refuse_incompatible_modes() {
             "no drafter",
         ),
         ("fp8-kv", Box::new(|c: &mut EngineConfig| c.kv_dtype = KvDtype::KvFp8), "FP8 K/V"),
-        ("fp8-values", Box::new(|c: &mut EngineConfig| c.kv_fp8_values = Some(true)), "FP8 K/V"),
+        ("fp8-values", Box::new(|c: &mut EngineConfig| c.kv_fp8_values = Some(true)), "bf16-fp8"),
         ("lbf16", Box::new(|c: &mut EngineConfig| c.precision = WeightPrecision::Lbf16), "BF16 and FP8"),
         (
             "prompt-store",
@@ -581,6 +628,8 @@ fn specializations_and_options_are_never_silently_dropped() {
     // Family specializations on the wrong family fail closed.
     let draft_dir = root.path().join("mg-draft");
     fs::create_dir_all(&draft_dir).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    super::super::muse_glimmer::direct::draft_headers(&draft_dir);
     assert!(DirectLoad::with_h6(&h6)
         .with_muse_dflash2(Some(draft_dir.clone()))
         .preflight(&base_q3)
@@ -982,24 +1031,7 @@ fn offline_memory_planning_works_across_direct_families() {
 
     // Inkling 2 Mini inspects expert tensor dtypes from Safetensors metadata when planning.
     let ik_dir = root.path().join("ik2-mini");
-    fs::create_dir_all(&ik_dir).unwrap();
-    fs::write(ik_dir.join("config.json"), inkling2_mini_json()).unwrap();
-    let experts: Vec<String> = (0..24)
-        .flat_map(|l| {
-            ["w13", "w2"].map(move |w| {
-                format!(
-                    r#""{}layers.{l}.mlp.experts.{w}_weight":{{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
-                    crate::model_spec::INKLING2_PREFIX
-                )
-            })
-        })
-        .collect();
-    let ik_hdr = format!("{{{}}}", experts.join(","));
-    let mut ik_raw = Vec::new();
-    ik_raw.extend_from_slice(&(ik_hdr.len() as u64).to_le_bytes());
-    ik_raw.extend_from_slice(ik_hdr.as_bytes());
-    ik_raw.extend_from_slice(&[0u8; 4]);
-    fs::write(ik_dir.join("model.safetensors"), &ik_raw).unwrap();
+    inkling2_checkpoint(&ik_dir);
     let mut ik_cfg = EngineConfig::new(ik_dir, root.path().join("kernels"));
     ik_cfg.precision = WeightPrecision::Bf16;
     let ik_plan = DirectLoad::with_h6(&h6).preflight(&ik_cfg).unwrap();
@@ -1031,22 +1063,7 @@ fn offline_memory_planning_works_across_direct_families() {
 
     // NemoChonk 1-card Nano offline memory plan (with synthetic safetensors index).
     let nc_dir = root.path().join("nc-nano");
-    fs::create_dir_all(&nc_dir).unwrap();
-    fs::write(nc_dir.join("params.json"), nemochonk_params_json()).unwrap();
-    let nc_base = super::super::nemochonk::spec::NemoChonkSpec::from_params_json(
-        nemochonk_params_json(),
-    )
-    .unwrap();
-    let entries: Vec<String> = nc_base
-        .all_tensors()
-        .iter()
-        .map(|t| format!(r#""{}":"consolidated-00001-of-00001.safetensors""#, t.name))
-        .collect();
-    fs::write(
-        nc_dir.join("consolidated.safetensors.index.json"),
-        format!(r#"{{"weight_map":{{{}}}}}"#, entries.join(",")),
-    )
-    .unwrap();
+    nemochonk_checkpoint(&nc_dir, nemochonk_params_json());
     let mut nc_cfg = EngineConfig::new(nc_dir, root.path().join("kernels"));
     nc_cfg.cards = Some("01:00.0".into());
     nc_cfg.kv_dtype = KvDtype::KvFp8;
@@ -1055,4 +1072,368 @@ fn offline_memory_planning_works_across_direct_families() {
         .serving_bytes_for_dram(96 << 30)
         .unwrap_or_else(|e| panic!("nc-nano serving_bytes failed: {e}"));
     assert!(nc_bytes > 0, "nc-nano: expected positive HBM plan");
+}
+
+/// One change of a load, by name, and the words its refusal must have.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type Refused = (&'static str, Box<dyn Fn(&mut EngineConfig, &mut DirectLoad)>, &'static str);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn refused(
+    name: &'static str,
+    change: impl Fn(&mut EngineConfig, &mut DirectLoad) + 'static,
+    why: &'static str,
+) -> Refused {
+    (name, Box::new(change), why)
+}
+
+/// A load whose activation scales would be measured first passes the admission of its owner before
+/// that, and what the owner refuses is refused there: neither the folder of the table nor its probe
+/// file is made, which is the first thing a calibration does.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_load_its_owner_refuses_measures_no_scales() {
+    use crate::engine::qwen4::direct::Options;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+    ]);
+    let root = TempDir::new("no-scales");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let assistant = root.path().join("assistant");
+    fs::create_dir_all(&assistant).unwrap();
+    super::super::muse_glimmer::direct::draft_headers(&assistant);
+    let dflash2 = |dir: &Path, widths: &[u64]| {
+        Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: dir.to_path_buf() },
+            draft_k: widths.to_vec(),
+        })
+    };
+    let (mg5, q4_5) = (dflash2(&assistant, &[5]), dflash2(&assistant, &[5]));
+    let taken = root.write("taken.bin", b"x");
+
+    let both = || {
+        vec![
+            refused("lanes", |c, _| c.lanes = 65, "lanes"),
+            refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "one card"),
+            refused("own card", |c, _| (c.lanes, c.cards) = (1, Some("01:00.0".into())), "--cards"),
+            refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8, "BF16"),
+        ]
+    };
+    let mut q3 = both();
+    q3.push(refused("context", |c, _| c.max_ctx = 5000, "4096"));
+    q3.push(refused("batch context", |c, _| (c.lanes, c.max_ctx) = (2, 5000), "4096"));
+    q3.push(refused("expert form", |c, _| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8"));
+    q3.push(refused("embedding rows", |c, _| c.embed_batch = 3, "--embed-batch"));
+    let mut q4 = both();
+    q4.push(refused("context", |c, _| c.max_ctx = 5000, "4096"));
+    q4.push(refused("batch context", |c, _| (c.lanes, c.max_ctx) = (2, 5000), "4096"));
+    q4.push(refused("batch width", move |c, _| (c.lanes, c.spec) = (2, q4_5.clone()), "1, 3 and 7"));
+    q4.push(refused("batch diagnostics", |c, l| {
+        c.lanes = 2;
+        l.specializations.qwen4_options = Some(Options::default());
+    }, "one lane"));
+    q4.push(refused("diagnostic FP8", |_, l| l.specializations.qwen4_options = Some(Options::default()), "Leave it out for FP8"));
+    q4.push(refused("used readout", move |_, l| l.specializations.qwen4_save_readout = Some(taken.clone()), "readout"));
+    let mut mg = both();
+    mg.push(refused("keys", |c, _| c.kv_dtype = KvDtype::KvFp8, "BF16 keys"));
+    mg.push(refused("width", move |c, _| c.spec = mg5.clone(), "fixed K="));
+    let mut g4 = vec![
+        refused("lanes", |c, _| c.lanes = 65, "lanes"),
+        refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "one card"),
+        refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8, "readout"),
+    ];
+    g4.push(refused("context", |c, _| c.max_ctx = 4096 << 20, "131072 positions"));
+
+    let cases = [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8, q3),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All, q4),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8, mg),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8, g4),
+    ];
+    for (family, json, precision, changes) in cases {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        let table = crate::engine::fp8_pack::act_path_of(&cfg);
+        let load = DirectLoad::with_h6(&h6);
+        for lanes in [1, 2] {
+            cfg.lanes = lanes;
+            assert!(crate::engine::first_scales::needed(&cfg), "{family}: nothing to measure");
+            load.preflight(&cfg).unwrap_or_else(|e| panic!("{family}, {lanes} lanes: {e}"));
+            // (without the calibration the missing table is the refusal, at the same place)
+            assert!(load.clone().with_ensure_first_scales(false).preflight(&cfg).is_err(), "{family}");
+        }
+        cfg.lanes = 1;
+        for (name, change, why) in changes {
+            let (mut bad, mut load) = (cfg.clone(), load.clone());
+            change(&mut bad, &mut load);
+            let e = load.prepare(&bad).err().unwrap_or_else(|| panic!("{family} {name}: prepared"));
+            assert!(e.contains(why), "{family} {name}: {e}");
+            assert!(!table.parent().unwrap().exists(), "{family} {name}: a calibration was begun");
+        }
+    }
+}
+
+/// The collector takes the cards, readers and context it is given or refuses them, as a load does.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_calibrator_is_admitted_like_a_load() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None)]);
+    let root = TempDir::new("cal-admit");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let nic = root.path().join("nic");
+    fs::create_dir_all(&nic).unwrap();
+    for (name, json) in [
+        ("q3", qwen3_dense_json(false)),
+        ("q4", qwen4_moe_json().to_string()),
+        ("g4", gemma4_e4b_json()),
+        ("mg", muse_glimmer_json()),
+    ] {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        let load = DirectLoad::with_h6(&h6);
+        load.preflight_calibrator(&cfg).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let e = load.clone().with_nic(Some(nic.clone())).preflight_calibrator(&cfg).unwrap_err();
+        assert!(e.contains("no readers"), "{name}: {e}");
+        let one = EngineConfig { cards: Some("01:00.0".into()), ..cfg.clone() };
+        assert!(load.preflight_calibrator(&one).unwrap_err().contains("--cards 01:00.0"), "{name}");
+        let long = EngineConfig { max_ctx: 4096 << 20, ..cfg.clone() };
+        assert!(load.preflight_calibrator(&long).is_err(), "{name}: a context no owner has");
+        let bad_batch = EngineConfig { embed_batch: 3, ..cfg.clone() };
+        assert!(load.preflight_calibrator(&bad_batch).unwrap_err().contains("--embed-batch"), "{name}");
+        let bad_pool = EngineConfig { embed_pooling: Some(PoolingType::Mean), ..cfg.clone() };
+        assert!(load.preflight_calibrator(&bad_pool).unwrap_err().contains("--pooling"), "{name}");
+    }
+}
+
+/// An embedding load packs the rows it is asked for, or says that it cannot.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn an_embedding_load_has_the_rows_of_its_request_or_is_refused() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None)]);
+    let root = TempDir::new("embed-rows");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("q3");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), qwen3_dense_json(false)).unwrap();
+    let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+    let load = DirectLoad::with_h6(&h6);
+    let default = crate::engine::embed::DEFAULT_EMBED_BATCH;
+    for (rows, ok_plain, ok_embed) in [
+        (0, true, true),
+        (default, true, true),
+        (256, false, true),
+        (1024, false, true),
+        (3, false, false),
+        (5000, false, false),
+    ] {
+        for (embeds, want) in [(false, ok_plain), (true, ok_embed)] {
+            (cfg.embed_mode, cfg.embed_batch) = (embeds, rows);
+            let got = load.preflight(&cfg).map(drop);
+            assert_eq!(got.is_ok(), want, "{rows} rows, embeddings {embeds}: {got:?}");
+        }
+    }
+    cfg.embed_mode = true;
+    let bytes = |rows| load.preflight(&EngineConfig { embed_batch: rows, ..cfg.clone() }).unwrap().serving_bytes().unwrap();
+    assert_eq!(bytes(0), bytes(default), "no size named is the default one");
+    assert_eq!(bytes(256), bytes(default), "valid custom batch size plans cleanly");
+}
+
+/// What a plan tells of the lanes of Qwen4 is the plan their worker allocates, in the formats the load
+/// resolves for its routed experts and values.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_plan_of_qwen4_lanes_is_the_plan_of_their_worker() {
+    use crate::engine::qwen4::direct::{batch_worker, resolve_formats};
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
+    let root = TempDir::new("q4-lanes");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("q4");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), qwen4_moe_json()).unwrap();
+    let plan = |precision, values| {
+        let mut cfg = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+        (cfg.lanes, cfg.max_ctx) = (2, 32_768);
+        (cfg.precision, cfg.kv_fp8_values) = (precision, values);
+        cfg
+    };
+    // (a plan of the lanes takes seconds without optimization, so they are made side by side)
+    let told: Vec<u64> = std::thread::scope(|s| {
+        let runs = [
+            (WeightPrecision::Bf16, None),
+            (WeightPrecision::HybridMoeFp8, None),
+            (WeightPrecision::Bf16, Some(true)),
+        ]
+        .map(|(precision, values)| {
+            let cfg = plan(precision, values);
+            let (routed, load) = (cfg.clone(), DirectLoad::with_h6(&h6));
+            let told = s.spawn(move || load.preflight(&cfg)?.serving_bytes());
+            // the server's route plans the same load from the formats it resolves itself
+            let route = s.spawn(move || {
+                let mut spec = crate::engine::model_spec(&routed.model_dir)?;
+                spec.moe_routed = true;
+                resolve_formats(&routed, &mut spec)?;
+                batch_worker::serving_lanes(&routed, &spec, false).map(|(bytes, _)| bytes)
+            });
+            (precision, values, told, route)
+        });
+        runs.into_iter()
+            .map(|(precision, values, told, route)| {
+                let told = told.join().unwrap().unwrap_or_else(|e| panic!("{precision:?} {values:?}: {e}"));
+                assert_eq!(Ok(told), route.join().unwrap(), "{precision:?} {values:?}");
+                told
+            })
+            .collect()
+    });
+    assert!(told[1] < told[0], "FP8 experts take less: {told:?}");
+    assert!(told[2] < told[0], "FP8 values take less: {told:?}");
+}
+
+/// What a plan tells of a NemoChonk load is the placement its launch makes: in the formats it was
+/// admitted with, with the MTP block that several cards stage also without a drafter, and with the
+/// readers on the card that holds them.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
+    use crate::engine::nemochonk::cards::{pci::parse_pci_list, placement::CardBudget};
+    use crate::engine::nemochonk::runtime::{drafter::{DrafterKind, DEFAULT_MTP_DEPTH}, engine as nc};
+    use crate::engine::nemochonk::spec::tests::{FLASH_PARAMS, NANO_PARAMS};
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_CARDS", None)]);
+    let root = TempDir::new("nc-bytes");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dram = 96u64 << 30;
+    let mtp = || {
+        Some(SpecConfig {
+            method: SpecMethod::Mtp { reference: Vec::new(), tree: None, draft_vocab: 0 },
+            draft_k: vec![],
+        })
+    };
+    let four = "01:00.0,02:00.0,03:00.0,04:00.0";
+    for (name, params, cards) in [("nano", NANO_PARAMS, "01:00.0"), ("flash", FLASH_PARAMS, four)] {
+        let dir = root.path().join(name);
+        nemochonk_checkpoint(&dir, params);
+        let mut told = Vec::new();
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+            for spec in [None, mtp()] {
+                let mut cfg = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+                (cfg.cards, cfg.precision, cfg.spec) = (Some(cards.into()), precision, spec);
+                cfg.max_ctx = 32_768;
+                let drafts = cfg.spec.is_some();
+                let what = format!("{name}, {precision:?}, drafts {drafts}");
+                let bytes = DirectLoad::with_h6(&h6)
+                    .preflight(&cfg)
+                    .and_then(|p| p.serving_bytes_for_dram(dram))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let budgets = || -> Vec<CardBudget> {
+                    let list = parse_pci_list(cards).unwrap();
+                    list.into_iter().map(|pci| CardBudget::from_dram_bytes(pci, dram, false)).collect()
+                };
+                let launch = nc::place_load(&cfg, None, name, true, Some(budgets())).unwrap();
+                assert_eq!(bytes, launch.card_bytes(), "{what}");
+                assert_eq!(launch.use_builtin_mtp, drafts, "{what}");
+                assert_eq!(launch.include_mtp, drafts || launch.cards > 1, "{what}");
+                // the planner of the launch, given that load's own settings, with and without the block
+                // and the readers
+                let plan = |drafter, readers| {
+                    nc::plan_with_readers(
+                        &launch.nc_spec, &launch.pci_list, cfg.max_ctx, 1, launch.tile_rows,
+                        nc::prefill_slot_h().unwrap(), None, drafter, Some(launch.kv_format),
+                        launch.indexer_format, &cfg.nemochonk_transport, Some(budgets()), readers,
+                        &launch.formats,
+                    )
+                    .unwrap_or_else(|e| panic!("{what}: {e}"))
+                };
+                let stages = |p: &nc::NemoChonkLaunchPlan| -> Vec<u64> {
+                    p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect()
+                };
+                let block = DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH };
+                let staged = plan(if launch.include_mtp { block } else { DrafterKind::None }, None);
+                assert_eq!(stages(&staged), stages(&launch.plan), "{what}");
+                let sum = |p: &nc::NemoChonkLaunchPlan| stages(p).iter().sum::<u64>();
+                if launch.include_mtp {
+                    let bare = plan(DrafterKind::None, None);
+                    assert!(sum(&bare) < sum(&staged), "{what}: the MTP block was not counted");
+                }
+                let ws = crate::engine::multi_card::placement::BlockWorkspace { block: 0, bytes: 64 << 20 };
+                let read = plan(if launch.include_mtp { block } else { DrafterKind::None }, Some(ws));
+                assert_eq!(sum(&read), sum(&staged) + (64 << 20), "{what}: the readers");
+                told.push((precision, drafts, bytes));
+            }
+        }
+        let of = |p| told.iter().find(|t| t.0 == p && !t.1).unwrap().2;
+        assert_ne!(of(WeightPrecision::Bf16), of(WeightPrecision::Fp8), "{name}: the formats of the load");
+    }
+}
+
+/// Cards and draft widths a standalone load is given are those it runs, or it is refused.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn named_cards_and_draft_widths_are_run_or_refused() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_CARDS", None)]);
+    let root = TempDir::new("cards-widths");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let load = DirectLoad::with_h6(&h6);
+    let at = |name: &str, json: String| {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        EngineConfig::new(dir, root.path().join("kernels"))
+    };
+
+    // The lanes of Qwen4 verify 1, 3 and 7 drafts together.
+    let q4 = EngineConfig { lanes: 2, ..at("q4", qwen4_moe_json().into()) };
+    for (widths, runs) in [
+        (vec![], true),
+        (vec![1, 3, 7], true),
+        (vec![7, 3, 1], true),
+        (vec![7], false),
+        (vec![1, 3], false),
+        (vec![1, 3, 7, 15], false),
+    ] {
+        let mut cfg = q4.clone();
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: root.path().join("drafter") },
+            draft_k: widths.clone(),
+        });
+        let got = load.preflight(&cfg).map(drop);
+        let refused = got.as_ref().is_err_and(|e| e.contains("verify drafts of 1, 3 and 7"));
+        assert_eq!(refused, !runs, "{widths:?}: {got:?}");
+    }
+
+    // NemoChonk drafts one depth.
+    let nc_dir = root.path().join("nc");
+    nemochonk_checkpoint(&nc_dir, nemochonk_params_json());
+    let mut nc = EngineConfig::new(nc_dir, root.path().join("kernels"));
+    assert!(load.preflight(&nc).unwrap_err().contains("--cards"), "NemoChonk names its cards");
+    nc.cards = Some("01:00.0".into());
+    let depth = crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH as u64;
+    for (widths, runs) in [(vec![], true), (vec![depth], true), (vec![depth + 1], false), (vec![1, depth], false)] {
+        nc.spec = Some(SpecConfig {
+            method: SpecMethod::Mtp { reference: Vec::new(), tree: None, draft_vocab: 0 },
+            draft_k: widths.clone(),
+        });
+        let got = load.preflight(&nc).map(drop);
+        assert_eq!(got.is_ok(), runs, "{widths:?}: {got:?}");
+    }
+
+    // A load in this process cannot choose its card, and no other family runs on two.
+    for (name, json) in [("q3", qwen3_dense_json(false)), ("mg", muse_glimmer_json())] {
+        let cfg = at(name, json);
+        for (cards, why) in [("01:00.0", "in this process"), ("01:00.0,02:00.0", "names 2 cards"), ("nonsense", "")] {
+            let e = load.preflight(&EngineConfig { cards: Some(cards.into()), ..cfg.clone() }).unwrap_err();
+            assert!(e.contains(why), "{name} {cards}: {e}");
+        }
+    }
 }

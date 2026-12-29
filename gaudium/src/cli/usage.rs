@@ -169,6 +169,10 @@ pub(super) fn print_usage() {
          \x20                                           matrices into an FP8 cache directory (host only, no card)\n\
          \x20 gaudium --help | -h                       Print this text\n\
          \x20 gaudium --version | -V                    Print the version (and the commit of a release build)\n\
+         \x20 gaudium --child-contract                  Print the contract of this build's worker and\n\
+         \x20                                           calibration entries. A program that links Gaudium\n\
+         \x20                                           asks the gaudium program it names with this\n\
+         \x20                                           (GAUDIUM_CHILD_PROGRAM) before it starts a worker\n\
          \n\
          Options for every mode (first, before the mode, in any order:\n\
          gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):\n\

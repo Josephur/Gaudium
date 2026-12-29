@@ -84,6 +84,20 @@ pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
     Ok(())
 }
 
+/// Refuses what the worker of several lanes cannot be told ([`text_only`]), for an owner that admits its
+/// drafter, images and formats itself. The lanes convert weights to FP8, beside a BF16 K/V and head.
+/// `ple`: the model has a per-layer table, which stays off the card; `steer`: its lanes steer.
+// TODO(rusty-bends-overhaul): an option the worker is not told is refused before the worker starts.
+pub(crate) fn lanes_options(cfg: &EngineConfig, ple: bool, steer: bool) -> Reply<()> {
+    super::super::fp8_graph::require_bf16_or_converted(cfg, "Direct batch")?;
+    if ple && cfg.ple_tier.is_some_and(|t| t.requests_hbm()) {
+        return Err("--ple-tier HBM placement is not supported on Direct Qwen4 (use auto, ram, ram:<size>,nvme or nvme)".into());
+    }
+    let ple_tier = cfg.ple_tier.filter(|_| !ple);
+    let steer_file = cfg.steer_file.clone().filter(|_| !steer);
+    text_only(&EngineConfig { ple_tier, steer_file, ..cfg.clone() }, "Direct batch")
+}
+
 /// Starts a worker with `features`.
 pub(crate) fn start_featured<F>(
     profile: WorkerProfile,

@@ -59,6 +59,16 @@ fn pinned_width(widths: &[u64]) -> Reply<Option<usize>> {
     }
 }
 
+/// The cards that read the prompts of this load together, if there are several; refused for what they
+/// cannot do yet. `tapped`, `steered`: whether the load has readers and a steering patch.
+pub(super) fn group_of(cfg: &Config, tapped: bool, steered: bool) -> Result<Option<Group>> {
+    let group = Group::of_environment()?;
+    if let Some(group) = &group {
+        group.check(&[(matches!(cfg.source, Source::Seed), "a DFusion seed"), (tapped, "readouts"), (steered, "steering")])?;
+    }
+    Ok(group)
+}
+
 /// The block verifier a load of `cfg` runs, or `None` for the one-row engine, which `diagnostic`
 /// (`Options::diagnostic`) asks for by name. That one takes text at 4,096 positions only.
 pub(super) fn validate(cfg: &EngineConfig, diagnostic: Option<&str>) -> Reply<Option<Config>> {
@@ -221,10 +231,7 @@ pub(super) fn run(
     #[cfg(feature = "rapid-family")] rapid: Option<&crate::engine::rapid_family::Config>,
 ) -> Result<()> {
     let root = &load.model;
-    let group = Group::of_environment()?;
-    if let Some(group) = &group {
-        group.check(&[(matches!(cfg.source, Source::Seed), "a DFusion seed"), (load.taps.is_some(), "readouts"), (load.steer.is_some(), "steering")])?;
-    }
+    let group = group_of(&cfg, load.taps.is_some(), load.steer.is_some())?;
     let mut setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
     let files = setup.files(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;

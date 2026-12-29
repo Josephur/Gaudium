@@ -12,7 +12,7 @@ pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, load_as
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
+pub(super) use aliases::{admit_before_scales, leave_out_images, planned_routes, prepare, routes_of};
 pub use aliases::{complete_direct_selection, run_alias_server, run_routed_server, DirectAliases};
 
 #[cfg(test)]

@@ -6,7 +6,6 @@ use super::direct_target::DirectTarget;
 #[cfg(test)]
 use crate::model_spec::ModelFamily;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The texts, each read as one conversation: prose, code in two languages, a question, and the short
 /// requests of the probe calibration in five languages. They stay as they are: the task scores in
@@ -40,6 +39,24 @@ pub fn needed(cfg: &EngineConfig) -> bool {
     super::model_spec(&cfg.model_dir).is_ok_and(|spec| missing(cfg, &spec).is_some())
 }
 
+/// Whether the table of activation scales is there when a load's options are decided. An owner's own
+/// admission takes this, so the check before a calibration is the one its load runs afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scales {
+    /// The load reads its table: a missing or foreign one is refused.
+    Read,
+    /// [`ensure`] measures the table before the load: everything is decided but what the table says.
+    Pending,
+}
+
+impl Scales {
+    /// `Pending` exactly where [`ensure`] would measure a table for a load of `cfg`.
+    // TODO(rusty-bends-overhaul): a load is admitted without its table only if `ensure` makes that table first.
+    pub fn of(cfg: &EngineConfig, ensures: bool) -> Self {
+        if ensures && needed(cfg) { Self::Pending } else { Self::Read }
+    }
+}
+
 /// Makes the table a Direct load of `cfg` is missing, on the card, in a process of its own that has released
 /// the card when this returns. Nothing in this process may have the card open. `shared`: the card is handed
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
@@ -53,7 +70,13 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     if shared {
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
     }
-    // (before minutes of card time: the place takes a file)
+    // (before minutes of card time: the program that measures is one that runs the calibration, and the
+    // place takes a file)
+    // A load on a named card measures on that card, shown to the child as it is to the load's worker.
+    #[cfg(target_os = "linux")]
+    let mut run = super::multi_card::seat::program(cfg)?;
+    #[cfg(not(target_os = "linux"))]
+    let mut run = crate::child_program::command()?;
     let dir = table.parent().ok_or("a table without a folder")?;
     let probe = dir.join(format!(".writable-{}", std::process::id()));
     std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&probe, "")).and_then(|()| std::fs::remove_file(&probe)).map_err(|e| {
@@ -61,7 +84,6 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     })?;
     eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
     let start = std::time::Instant::now();
-    let mut run = Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?);
     run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(&table);
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

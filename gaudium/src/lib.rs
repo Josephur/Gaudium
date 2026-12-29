@@ -10,7 +10,7 @@
 static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
 pub use gaudium_base::{
-    base64, circuit_breaker, fp8, heap_meter, host_clock, hostmem, json, prefix_park, safetensors,
+    base64, child_program, circuit_breaker, fp8, heap_meter, host_clock, hostmem, json, prefix_park, safetensors,
     signals, tls, tls_cert, verified,
 };
 pub use gaudium_pictures::{audio, image, pdf};
@@ -32,6 +32,8 @@ pub mod media {
 mod video_decoder_test_entry {
     #[allow(unsafe_code)]
     extern "C" fn maybe_serve() {
+        // (the children of this test program are its own tests)
+        crate::child_program::serves_children();
         let Ok(cmdline) = std::fs::read("/proc/self/cmdline") else {
             return;
         };

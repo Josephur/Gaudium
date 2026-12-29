@@ -1220,51 +1220,30 @@ fn batch_switches_and_row_reservations() {
     }
 }
 
-/// Like [`open_live`], checking the requested profile against the routed worker image.
+/// What a load of `cfg` is before anything is placed: its cards, its drafter, the checkpoint's
+/// description and the formats of its weights and caches. Read from the configuration and the
+/// checkpoint alone.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn open_live_with_nic(
-    cfg: &Qwen3Config,
-    h6: &Path,
-    grant: Option<(&str, &Path)>,
-    direct_nic: Option<&Path>,
-) -> Result<Box<dyn GenEngine>, String> {
-    let model_label = cfg
-        .model_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("nemochonk");
-    open_live_for_alias(cfg, h6, grant, direct_nic, model_label)
+pub(crate) struct Admission {
+    pub(crate) pci_list: String,
+    pub(crate) cards: Vec<PciAddr>,
+    pub(crate) use_builtin_mtp: bool,
+    /// Whether the MTP block is staged: for a load that drafts with it, and on several cards always.
+    pub(crate) include_mtp: bool,
+    pub(crate) nc_spec: NemoChonkSpec,
+    pub(crate) formats: StageFormats,
+    pub(crate) settings: FormatSettings,
+    pub(crate) kv_format: crate::engine::nemochonk::spec::KvCacheFormat,
+    pub(crate) indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
 }
 
-/// Use the same per-model NIC options as admission, even for aliases of one checkpoint.
+/// Admits a load of `cfg` or refuses it with the reason: the first step of [`place_load`], and the
+/// check of a start that has not asked a card for its memory yet.
+// TODO(rusty-bends-overhaul): a load refused here is refused by its launch, for the same reason.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn open_live_for_alias(
-    cfg: &Qwen3Config,
-    h6: &Path,
-    grant: Option<(&str, &Path)>,
-    direct_nic: Option<&Path>,
-    model_label: &str,
-) -> Result<Box<dyn GenEngine>, String> {
-    let prefill_buckets = prefill_buckets_from_env()?;
+pub(crate) fn admit_load(cfg: &Qwen3Config) -> Result<Admission, String> {
     let pci_list = resolve_cards_list(cfg.cards.as_deref())?;
     let cards = parse_pci_list(&pci_list)?;
-    // Before any card opens: the cards read the same variable and refuse the same values.
-    let lane_spread = LaneSpread::from_env()?;
-    let switch = |name: &str| scheduler_switch(name, std::env::var_os(name).as_deref());
-    let draft_batching = switch(BATCHED_DRAFT_ENV)?;
-    let prefix_checkpoints = switch(PREFIX_CHECKPOINTS_ENV)?;
-    let fair_prefill = switch(FAIR_PREFILL_ENV)?;
-    let interleave = interleave_from_env()?;
-    let wave_pack = wave_pack_from_env()?;
-    let lookup_max = lookup_max_from_env()?;
-    let nic_policy = crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
-        cards.len(),
-        cfg.nemochonk_transport.kind,
-        model_label,
-        direct_nic.is_some(),
-        false,
-        false,
-    )?;
     let use_builtin_mtp = match cfg.spec.as_ref().map(|s| &s.method) {
         None => false,
         Some(crate::engine::shared::spec::SpecMethod::Mtp { .. }) => true,
@@ -1275,7 +1254,6 @@ pub(crate) fn open_live_for_alias(
             );
         }
     };
-    let lanes = cfg.lanes as usize;
     let nc_spec = NemoChonkSpec::from_dir(&cfg.model_dir).map_err(|e| e.to_string())?;
     // (the load's weight formats, or its refusal, before a card is opened)
     let (formats, settings) = admitted_formats(cfg, &nc_spec)?;
@@ -1288,6 +1266,74 @@ pub(crate) fn open_live_for_alias(
     // Match `serve_live_card_worker`'s MTP staging decision so parent and child placements match
     // byte-for-byte on both 1-card Nano and 4-card Flash.
     let include_mtp = use_builtin_mtp || (cards.len() > 1 && nc_spec.mtp.is_some());
+    Ok(Admission { pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, formats, settings, kv_format, indexer_format })
+}
+
+/// The name of a standalone load of `cfg` in what is noted about its options.
+pub(crate) fn model_label(cfg: &Qwen3Config) -> &str {
+    cfg.model_dir.file_name().and_then(|s| s.to_str()).unwrap_or("nemochonk")
+}
+
+/// A load of `cfg` as it is admitted and placed before a card is opened: its cards, weight formats and
+/// their settings, the MTP block it stages, its readers, its command area, its prompt tiles and the
+/// placement on each card. The launch ([`open_live_for_alias`]) and the memory plan of a start that has
+/// not opened a card yet take all of it from [`place_load`], so neither decides any of it again.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct Placed {
+    pub(crate) pci_list: String,
+    pub(crate) cards: usize,
+    pub(crate) use_builtin_mtp: bool,
+    /// Whether the MTP block is staged: for a load that drafts with it, and on several cards always.
+    pub(crate) include_mtp: bool,
+    pub(crate) nc_spec: NemoChonkSpec,
+    pub(crate) kv_format: crate::engine::nemochonk::spec::KvCacheFormat,
+    pub(crate) indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
+    pub(crate) loaded_vision: Option<(VisionSpec, ImageLimits)>,
+    pub(crate) ask: crate::engine::insight::direct::link::Ask,
+    pub(crate) readers: Option<BlockWorkspace>,
+    pub(crate) tap_cfg: Option<super::tap_capture::TapCaptureConfig>,
+    /// The command area this was planned in. It holds for the thread while this is kept.
+    pub(crate) area: Option<crate::engine::direct_owner::CommandArea>,
+    pub(crate) wide_copy: Option<crate::engine::shared::nic_profile::Wide>,
+    pub(crate) tile_policy: PrefillTilePolicy,
+    pub(crate) narrow_why: Option<String>,
+    pub(crate) tile_rows: u32,
+    pub(crate) plan: NemoChonkLaunchPlan,
+    pub(crate) formats: StageFormats,
+    pub(crate) settings: FormatSettings,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Placed {
+    /// The HBM the load reserves on the card that holds the most of it.
+    pub(crate) fn card_bytes(&self) -> u64 {
+        self.plan.placement.stages.iter().map(|s| s.total_hbm_bytes).max().unwrap_or(0)
+    }
+}
+
+/// Admits and places a load of `cfg` without opening a card. `launch`: the load follows, so a copy of the
+/// profile with more room for commands is made where one is chosen, and what gives way is logged; without
+/// it this is the plan of a start that only asks. `budgets`: the memory of each card, where the cards are
+/// not asked for it themselves.
+// TODO(rusty-bends-overhaul): the placement a start is told before it opens a card is the one its launch makes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn place_load(
+    cfg: &Qwen3Config,
+    direct_nic: Option<&Path>,
+    model_label: &str,
+    launch: bool,
+    budgets: Option<Vec<CardBudget>>,
+) -> Result<Placed, String> {
+    let Admission { pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, formats, settings, kv_format, indexer_format } = admit_load(cfg)?;
+    let nic_policy = crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
+        cards.len(),
+        cfg.nemochonk_transport.kind,
+        model_label,
+        direct_nic.is_some(),
+        false,
+        false,
+    )?;
+    let lanes = cfg.lanes as usize;
     let plan_drafter = if include_mtp {
         DrafterKind::BuiltInMtp {
             depth: super::drafter::DEFAULT_MTP_DEPTH,
@@ -1320,8 +1366,6 @@ pub(crate) fn open_live_for_alias(
         &nc_spec, cfg.max_ctx, lanes, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
     )?;
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
-    let capture = tap_cfg.is_some();
-    let observe = readers.is_some() || capture;
     // The tiles and the plan of the load in the command area this thread plans with: the settings
     // of the tiles follow that area, so they are read again for each area that is tried.
     let plan_load = |formats: StageFormats, settings: FormatSettings| -> Result<_, String> {
@@ -1330,8 +1374,8 @@ pub(crate) fn open_live_for_alias(
         let (tile_rows, narrow_why) =
             resolve_arena_tile_choice(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, lanes, slot_h)?;
         let placed = formats.place_with_draft(
-            &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), true, |formats| {
-                with_admitted_tiles(tile_policy, tile_rows, true, |rows| plan_with_readers(
+            &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), launch, |formats| {
+                with_admitted_tiles(tile_policy, tile_rows, launch, |rows| plan_with_readers(
                     &nc_spec,
                     &pci_list,
                     cfg.max_ctx,
@@ -1343,16 +1387,61 @@ pub(crate) fn open_live_for_alias(
                     Some(kv_format),
                     indexer_format,
                     &cfg.nemochonk_transport,
-                    None,
+                    budgets.clone(),
                     readers,
                     formats,
                 ))
             })?;
         Ok((tile_policy, narrow_why, placed))
     };
+    let Commands { area, copy: wide_copy, plan: (tile_policy, narrow_why, ((tile_rows, plan), formats, settings)) } =
+        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, (formats, settings), launch, plan_load)?;
+    let cards = cards.len();
+    Ok(Placed {
+        pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
+        area, wide_copy, tile_policy, narrow_why, tile_rows, plan, formats, settings,
+    })
+}
+
+/// Like [`open_live`], checking the requested profile against the routed worker image.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn open_live_with_nic(
+    cfg: &Qwen3Config,
+    h6: &Path,
+    grant: Option<(&str, &Path)>,
+    direct_nic: Option<&Path>,
+) -> Result<Box<dyn GenEngine>, String> {
+    open_live_for_alias(cfg, h6, grant, direct_nic, model_label(cfg))
+}
+
+/// Use the same per-model NIC options as admission, even for aliases of one checkpoint.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn open_live_for_alias(
+    cfg: &Qwen3Config,
+    h6: &Path,
+    grant: Option<(&str, &Path)>,
+    direct_nic: Option<&Path>,
+    model_label: &str,
+) -> Result<Box<dyn GenEngine>, String> {
+    let prefill_buckets = prefill_buckets_from_env()?;
+    // Before any card opens: the cards read the same variable and refuse the same values.
+    let lane_spread = LaneSpread::from_env()?;
+    let switch = |name: &str| scheduler_switch(name, std::env::var_os(name).as_deref());
+    let draft_batching = switch(BATCHED_DRAFT_ENV)?;
+    let prefix_checkpoints = switch(PREFIX_CHECKPOINTS_ENV)?;
+    let fair_prefill = switch(FAIR_PREFILL_ENV)?;
+    let interleave = interleave_from_env()?;
+    let wave_pack = wave_pack_from_env()?;
+    let lookup_max = lookup_max_from_env()?;
+    let Placed {
+        pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
+        area: _area, wide_copy, tile_policy, narrow_why, tile_rows, plan: precheck, formats, settings,
+    } = place_load(cfg, direct_nic, model_label, true, None)?;
+    let lanes = cfg.lanes as usize;
+    let vision_max_patches = cfg.vision_max_patches;
+    let capture = tap_cfg.is_some();
+    let observe = readers.is_some() || capture;
     use crate::engine::direct_owner::{CommandArea, NEMO_WIDE};
-    let Commands { area: _area, copy: wide_copy, plan: (tile_policy, narrow_why, ((tile_rows, precheck), formats, settings)) } =
-        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, (formats, settings), true, plan_load)?;
     let packed = packed_for_load(&formats)?;
     if wide_copy.is_some() {
         eprintln!(
@@ -1364,8 +1453,8 @@ pub(crate) fn open_live_for_alias(
         eprintln!("[gaudium] {why}");
     }
     // (read while the choice of the command area above still holds)
-    let prefill = PrefillOptions::for_load(cards.len(), lanes, tile_rows, &formats)?;
-    if (2..=4).contains(&lanes) && cards.len() == 1 {
+    let prefill = PrefillOptions::for_load(cards, lanes, tile_rows, &formats)?;
+    if (2..=4).contains(&lanes) && cards == 1 {
         let tiles = prefill.tiles;
         let reason = if wide_copy.is_some() { "keep the prompt programs of all lanes" }
             else if tiles.wide_commands() > 0 { "inherited profile" }

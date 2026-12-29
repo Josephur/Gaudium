@@ -565,7 +565,7 @@ pub fn run_transport_bench_with_flags(
         ring_fds.push(fd);
     }
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe = crate::child_program::path()?;
     let sock_dir = std::env::temp_dir().join(format!("mc-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sock_dir);
     std::fs::create_dir_all(&sock_dir).map_err(|e| format!("mkdir {}: {e}", sock_dir.display()))?;

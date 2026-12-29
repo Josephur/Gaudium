@@ -47,9 +47,9 @@ pub use owner::{serve_dspine_worker, serve_worker};
 const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERK");
 const H6: &str = "/proc/self/fd/1";
 
-fn command(profile: Option<&Path>) -> Command {
-    // Executing this inode keeps both ends on the same protocol version.
-    settings(Command::new("/proc/self/exe"), profile)
+fn command(profile: Option<&Path>) -> Result<Command, String> {
+    // The program that runs this build's workers keeps both ends on the same protocol version.
+    Ok(settings(crate::child_program::command()?, profile))
 }
 
 // Private captures and timing experiments must be requested in the process running them.
@@ -189,7 +189,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
     coefficients(h6)?;
     crate::engine::shared::nic_profile::check_reports(profile).map_err(|e| e.to_string())?;
     // SDK preflight loads SCAL libraries. Keep even this check out of Wave.
-    let status = command(Some(profile))
+    let status = command(Some(profile))?
         .args(["--q4-nic-profile", "preflight"])
         .arg(profile)
         .stdin(Stdio::null())
@@ -207,7 +207,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
 // TODO(rusty-bends-overhaul): lanes without a profile are served only if their worker's own offline
 // check of the firmware passes.
 pub(crate) fn preflight_lanes() -> Result<(), String> {
-    let run = Command::new("/proc/self/exe")
+    let run = crate::child_program::command()?
         .args(["--q4-nic-profile", "preflight-lanes"])
         .stdin(Stdio::null())
         .output()
@@ -556,7 +556,7 @@ fn the_switch_of_the_reports_reaches_the_worker() {
     assert_eq!(ENV, "GAUDIUM_DIRECT_MME_REPORTS");
     // (what a server without the setting does as well)
     std::env::set_var(ENV, "1");
-    assert!(command(None).get_envs().any(|(key, value)| key == ENV && value.is_some_and(|v| v == "1")));
+    assert!(command(None).unwrap().get_envs().any(|(key, value)| key == ENV && value.is_some_and(|v| v == "1")));
 }
 
 /// A worker that does not get these would not know which of several cards is its own.
@@ -567,7 +567,7 @@ fn the_card_of_the_server_reaches_the_worker() {
     for (key, value) in [(crate::media::probe::ACCEL_INDEX_ENV, "3"), (crate::media::probe::CARD_CONTROL_ENV, "scan:/tmp/none")] {
         let before = std::env::var_os(key);
         std::env::set_var(key, value);
-        let passed = command(None).get_envs().any(|(k, v)| k == key && v.is_some_and(|v| v == value));
+        let passed = command(None).unwrap().get_envs().any(|(k, v)| k == key && v.is_some_and(|v| v == value));
         match before {
             Some(v) => std::env::set_var(key, v),
             None => std::env::remove_var(key),

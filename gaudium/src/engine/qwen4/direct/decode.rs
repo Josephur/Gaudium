@@ -17,7 +17,7 @@ use super::{
     weights,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, direct_close::{self, Failed, Left, Teardown}, direct_experts::{reports::{self, Counters}, routes::opened}, direct_load::WeightFiles, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, first_scales::Scales, direct_close::{self, Failed, Left, Teardown}, direct_experts::{reports::{self, Counters}, routes::opened}, direct_load::WeightFiles, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
@@ -203,6 +203,12 @@ struct Load {
 // checkpoint, and neither FP8 weights nor an FP8 checkpoint reach the resident step. A format
 // setting this load would not use is refused, never dropped.
 pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
+    direct_precision_as(cfg, spec, diagnostic, Scales::Read)
+}
+
+/// [`direct_precision`], also ahead of the calibration that measures the table of an all-FP8 load
+/// ([`Scales::Pending`]): every format is refused as with the table, and no scale is read.
+pub(super) fn direct_precision_as(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>, scales: Scales) -> Result<super::weights::packed::Fp8Source> {
     let values = cfg.kv_fp8_values == Some(true);
     // (the values have codes of their own, which no weight format decides: `super::values`)
     let cfg = &EngineConfig { precision: cfg.precision.of_checkpoint(spec), kv_fp8_values: cfg.kv_fp8_values.filter(|_| !values), ..cfg.clone() };
@@ -217,8 +223,8 @@ pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnos
     if bf16 {
         return Ok(Default::default());
     }
-    let act = super::super::resolve_q4_formats(cfg, spec, true)?;
-    if spec.fp8_weights && act.is_empty() {
+    let act = super::super::resolve_q4_formats_as(cfg, spec, true, scales)?;
+    if spec.fp8_weights && act.is_empty() && scales == Scales::Read {
         return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
     }
     Ok(super::weights::packed::Fp8Source { act, cache: crate::engine::fp8_pack::cache_dir_of(cfg) })
@@ -337,21 +343,66 @@ pub(in crate::engine) enum Client {
     Batch(super::multi::batch::WidePrompt),
 }
 
-pub(in crate::engine) fn load_with_transport(
-    cfg: &EngineConfig,
-    h6: &Path,
-    resume: Option<&Path>,
-    options: super::Options,
-    readout: Option<&Path>,
-    nic: Option<&Path>,
-    client: Client,
-) -> Reply<Box<dyn GenEngine>> {
-    let (remote, batch) = match client {
-        Client::Local => (None, None),
-        Client::Worker(remote) => (Some(remote), None),
-        Client::Batch(width) => (None, Some(width)),
-    };
-    let synchronous = remote.is_some();
+/// What a load of one lane is asked with, beside its configuration.
+#[derive(Clone, Copy)]
+pub(in crate::engine) struct Ask<'a> {
+    pub(in crate::engine) resume: Option<&'a Path>,
+    pub(in crate::engine) options: super::Options,
+    pub(in crate::engine) readout: Option<&'a Path>,
+    /// Whether the load is given a staged NIC profile.
+    pub(in crate::engine) profile: bool,
+    /// Whether this process is the worker of a parent, which asks for the taps and keeps the prompts itself.
+    pub(in crate::engine) remote: bool,
+}
+
+/// A load of one lane as [`admit`] decides it, before a thread or the card is taken.
+pub(in crate::engine) struct Admitted {
+    /// The configuration the load runs: a calibration measures BF16 and keeps no prompt, and the prompt
+    /// positions a load keeps are settled where `admit` was asked to.
+    cfg: EngineConfig,
+    spec: ModelSpec,
+    resume: Option<PathBuf>,
+    diagnostic: Option<&'static str>,
+    fp8: super::weights::packed::Fp8Source,
+    taps: Option<DirectPlan>,
+    draft: Option<speculative::Config>,
+    steer: Option<crate::engine::direct_steer::SteerPlan>,
+    site: Option<(VisionSpec, Site)>,
+    ple_prefix_reserve: Option<u64>,
+    calib: Option<Calibration>,
+}
+
+/// What a load of one lane of `cfg` is refused for before its card is asked for: the check a standalone
+/// start runs ahead of the load, and ahead of the calibration that measures its table (`scales`).
+pub(crate) fn admit_load(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool, scales: Scales) -> Reply<()> {
+    admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, scales, false).map(drop)
+}
+
+/// [`admit_load`] for a load that runs in a worker its parent starts, as a server's does.
+pub(crate) fn admit_worker(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
+    admit(cfg, Ask { resume: None, options: super::Options::TOKEN, readout: None, profile, remote: true }, scales, false).map(drop)
+}
+
+/// The HBM a load of one lane of `cfg` reserves: the plan of the engine [`admit`] chooses for it, the
+/// block verifier with the prompt positions it keeps, or the one that reads one row a step.
+// TODO(rusty-bends-overhaul): the engine whose bytes are told is the one the load runs.
+pub(crate) fn serving_bytes(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool) -> Reply<u64> {
+    let adm = admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, Scales::Read, false)?;
+    match adm.draft {
+        Some(_) => options.verifier_bytes(&adm.spec, &adm.cfg, profile),
+        None => options.serving_bytes(&adm.spec, adm.cfg.prefix_slots, adm.cfg.probes_file.as_deref(), profile),
+    }
+}
+
+/// Decides a load of one lane, or refuses it with the reason. The load itself runs this
+/// ([`load_with_transport`]), so nothing is refused there that is not refused here. `scales`: whether the
+/// table of an all-FP8 load is read, or measured before the load. `settle`: whether the prompt positions
+/// the load keeps are fitted to the card's memory, which plans the load and needs its kernels: a load
+/// does, the check ahead of it leaves that to the load.
+// TODO(rusty-bends-overhaul): every refusal of a load of one lane that needs no card is made here, in
+// one order, for the load and for the check before it.
+pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, scales: Scales, settle: bool) -> Reply<Admitted> {
+    let Ask { resume, options, readout, profile, remote } = ask;
     // TODO(rusty-bends-overhaul): a calibration measures an ordinary BF16 load that keeps no prompt.
     let calib = Calibration::of(cfg, !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto))?;
     let measured;
@@ -393,22 +444,18 @@ pub(in crate::engine) fn load_with_transport(
         return Err("--q4-direct needs one lane and a context that is a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
-    let taps_here = remote.is_none() && nic.is_some();
+    let taps_here = !remote && profile;
     let diagnostic = options.diagnostic(cfg, readout.is_some(), resume.is_some(), taps_here);
-    let fp8 = direct_precision(cfg, &mut spec, diagnostic).map_err(|e| e.to_string())?;
-    if let Some(note) = quality_note(&spec) {
-        eprintln!("[gaudium] Qwen4 Direct: {note}");
-    }
+    let fp8 = direct_precision_as(cfg, &mut spec, diagnostic, scales).map_err(|e| e.to_string())?;
     // (a worker is told what its parent decided)
     let stored;
-    let cfg = if (cfg.prompt_store.is_some() || cfg.prefix_slots > 0) && diagnostic.is_none() && remote.is_none() {
-        stored = options.kept_config(&spec, cfg, nic.is_some())?;
+    let cfg = if settle && (cfg.prompt_store.is_some() || cfg.prefix_slots > 0) && diagnostic.is_none() && !remote {
+        stored = options.kept_config(&spec, cfg, profile)?;
         &stored
     } else {
         cfg
     };
-    let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
-    let tapped = taps.is_some();
+    let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
     let draft = speculative::validate(cfg, diagnostic)?;
     if draft.is_none() {
         if cfg.steer_file.is_some() {
@@ -420,16 +467,44 @@ pub(in crate::engine) fn load_with_transport(
         crate::engine::option_support::check_direct(cfg, "Direct Qwen4 at one row a step")?;
     }
     let steer = validate_steer(cfg, &spec, calib.is_some())?;
-    let steer_arc = steer.as_ref().map(|p| p.steering.clone());
-    let info = draft.as_ref().and_then(speculative::Config::info);
-    let verify = draft.as_ref().map(speculative::Config::max_k);
+    if let Some(draft) = &draft {
+        speculative::group_of(draft, taps.is_some(), steer.is_some()).map_err(|e| e.to_string())?;
+    }
     let site = vision_site(cfg, &spec)?;
     if site.is_some() && draft.is_none() {
         return Err("Qwen4 Direct vision needs the block verifier".into());
     }
-    let vision = site.as_ref().map(|(vs, _)| vs.clone());
     let ple_prefix_reserve = super::super::ple_storage::direct_prefix_reserve(cfg);
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
+    Ok(Admitted { cfg: cfg.clone(), spec, resume: resume.map(Path::to_owned), diagnostic, fp8, taps, draft, steer, site, ple_prefix_reserve, calib })
+}
+
+pub(in crate::engine) fn load_with_transport(
+    cfg: &EngineConfig,
+    h6: &Path,
+    resume: Option<&Path>,
+    options: super::Options,
+    readout: Option<&Path>,
+    nic: Option<&Path>,
+    client: Client,
+) -> Reply<Box<dyn GenEngine>> {
+    let (remote, batch) = match client {
+        Client::Local => (None, None),
+        Client::Worker(remote) => (Some(remote), None),
+        Client::Batch(width) => (None, Some(width)),
+    };
+    let synchronous = remote.is_some();
+    let ask = Ask { resume, options, readout, profile: nic.is_some(), remote: remote.is_some() };
+    let Admitted { cfg, spec, resume, diagnostic, fp8, taps, draft, steer, site, ple_prefix_reserve, calib } = admit(cfg, ask, Scales::Read, true)?;
+    let cfg = &cfg;
+    if let Some(note) = quality_note(&spec) {
+        eprintln!("[gaudium] Qwen4 Direct: {note}");
+    }
+    let tapped = taps.is_some();
+    let steer_arc = steer.as_ref().map(|p| p.steering.clone());
+    let info = draft.as_ref().and_then(speculative::Config::info);
+    let verify = draft.as_ref().map(speculative::Config::max_k);
+    let vision = site.as_ref().map(|(vs, _)| vs.clone());
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -462,7 +537,7 @@ pub(in crate::engine) fn load_with_transport(
         kernels: cfg.kernels_dir.clone(),
         verbose: cfg.verbose,
         h6: h6.to_path_buf(),
-        resume: resume.map(Path::to_owned),
+        resume,
         save: cfg.q4_save_prefill.clone(),
         profile: cfg.step.profile.clone(),
         options,
