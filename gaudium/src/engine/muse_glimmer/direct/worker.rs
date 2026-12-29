@@ -119,12 +119,12 @@ use crate::{
 };
 use crate::engine::shared::prefix_cache::PrefixStats;
 use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+use gaudium_base::process::{Child, Stdio};
 use std::{
     fs::File,
     io::{self, BufRead, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,

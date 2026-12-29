@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::json::quote_json;

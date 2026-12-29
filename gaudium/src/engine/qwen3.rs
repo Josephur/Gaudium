@@ -5063,7 +5063,7 @@ impl Qwen3Engine {
                 run.pos,
                 run.gdn_parity,
                 run.vis_layout.as_ref(),
-                is_cancelled,
+                &is_cancelled,
                 &mut run.pf_launch,
                 max_tiles,
             )?;

@@ -4,6 +4,22 @@ use super::*;
 use std::fs;
 use std::path::Path;
 
+#[test]
+fn lazy_size_index_equality_observes_but_never_fills_the_cache() {
+    let empty = LosslessSizes::default();
+    let filled = empty.clone();
+    assert_eq!(empty, filled);
+    assert!(empty.get().is_none() && filled.get().is_none());
+    filled.set(Ok(BTreeMap::from([("weights".into(), (8, 6))]))).unwrap();
+    assert_ne!(empty, filled);
+    assert_eq!(filled, filled.clone());
+    let failed = LosslessSizes::default();
+    failed.set(Err("invalid data".into())).unwrap();
+    assert_ne!(failed, empty);
+    assert_ne!(failed, filled);
+    assert_eq!(failed, failed.clone());
+}
+
 pub(crate) fn nano_spec_for_tests() -> NemoChonkSpec {
     NemoChonkSpec::from_params_json(NANO_PARAMS).expect("nano params")
 }

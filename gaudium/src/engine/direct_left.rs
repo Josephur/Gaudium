@@ -10,7 +10,7 @@
 //! at most [`STOP`] or `--stop-limit`, which has to be shorter than the manager's time.
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
-use std::process::Child;
+use gaudium_base::process::Child;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};

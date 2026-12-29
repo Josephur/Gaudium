@@ -1,11 +1,19 @@
-//! Gaudium CLI entry point (Verified Core + Host Subsystems + Intel Gaudi 2 SynapseAI Shell).
+//! Gaudium command-line entry point.
 
 use std::env;
 use std::process;
 
 mod cli;
 
+// A native executable defines its own allocator entry points. Install
+// the same meter the Cargo library supplies to all its executables.
+#[cfg(feature = "openrattle-native")]
+#[global_allocator]
+static ALLOCATOR: gaudium::heap_meter::Meter = gaudium::heap_meter::Meter;
+
 fn main() {
+    #[cfg(feature = "openrattle-native")]
+    gaudium_base::process::run_queue_waiter();
     gaudium::set_build_commit(option_env!("GAUDIUM_BUILD_COMMIT"));
     // A decoder process has nothing of the server's: not its signals, its clock or its options.
     if env::args().nth(1).as_deref() == Some(gaudium::media::soft::process::ARGUMENT) {

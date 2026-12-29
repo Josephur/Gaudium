@@ -303,7 +303,7 @@ pub(crate) fn direct_ple_requested_bytes(model_dir: &Path, ple_tier: Option<PleT
 /// `direct_host::tell`, falling back `auto` to `nvme` when the shared policy keeps the table on
 /// disk. Returns a borrowed or adjusted `EngineConfig` to send to the worker.
 pub(crate) fn tell_worker_ple<'a>(
-    cmd: &mut std::process::Command,
+    cmd: &mut gaudium_base::process::Command,
     cfg: &'a crate::engine::EngineConfig,
     is_qwen4: bool,
 ) -> std::borrow::Cow<'a, crate::engine::EngineConfig> {

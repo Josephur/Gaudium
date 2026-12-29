@@ -1011,7 +1011,7 @@ pub(super) fn swa_stage() -> Program {
 
 /// The best scores of each logits row, of a one-row step and of a block.
 pub(super) fn row_lists() -> [Program; 2] {
-    [direct_row_list::program::<VOCAB_PAD, 1>(), direct_row_list::program::<VOCAB_PAD, ROWS>()]
+    [direct_row_list::program!(VOCAB_PAD, 1), direct_row_list::program!(VOCAB_PAD, ROWS)]
 }
 
 pub(super) fn pf_embed() -> Program {

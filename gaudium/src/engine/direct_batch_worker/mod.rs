@@ -13,6 +13,7 @@ use crate::{
     model_spec::ModelSpec,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
+use gaudium_base::process::{Child, Stdio};
 use std::{
     fs::File,
     io,
@@ -21,7 +22,6 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,

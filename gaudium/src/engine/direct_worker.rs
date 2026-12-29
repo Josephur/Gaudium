@@ -26,6 +26,7 @@ use crate::{
 };
 use crate::engine::shared::prefix_cache::PrefixStats;
 use link::*;
+use gaudium_base::process::{Child, Command, Stdio};
 use std::{
     fs::File,
     io::{self, Read, Seek},
@@ -34,7 +35,6 @@ use std::{
         unix::net::UnixStream,
     },
     path::Path,
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,

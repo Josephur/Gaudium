@@ -12,10 +12,8 @@ use g2cf_exec::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::{
-    io,
-    process::{Child, Command},
-};
+use gaudium_base::process::{Child, Command};
+use std::io;
 
 pub(super) mod command;
 
@@ -495,7 +493,7 @@ pub(super) fn with_more_commands((mut report, total): (MemReport, u64), more: u6
 // TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors
 // never release a grant while the opener could have work in flight.
 pub(super) fn finish_child(
-    child: &mut std::process::Child,
+    child: &mut gaudium_base::process::Child,
     socket: &std::os::unix::net::UnixStream,
     teardown: &Teardown,
     repeats: &mut Repeats,

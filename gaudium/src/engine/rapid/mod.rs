@@ -244,7 +244,7 @@ impl Session {
 
     // TODO(rusty-bends-overhaul): a refused or expired queue grant cannot start another experiment.
     fn gate(&self, event: &str) -> Result<(), String> {
-        let status = std::process::Command::new(&self.queue)
+        let status = gaudium_base::process::Command::new(&self.queue)
             .arg(event)
             .status()
             .map_err(|e| format!("queue {event}: {e}"))?;

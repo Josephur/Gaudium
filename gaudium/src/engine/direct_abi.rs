@@ -16,6 +16,13 @@ use std::{
     collections::{btree_map::Entry, BTreeMap},
     path::Path,
 };
+
+/// Store a load-time signature in the process-lifetime kernel catalog. Just as
+/// for a boxed slice, discard spare capacity before retaining the elements.
+pub(crate) fn leak_slice<T: 'static>(mut values: Vec<T>) -> &'static [T] {
+    values.shrink_to_fit();
+    values.leak()
+}
 use Operand::{Input, Output};
 
 type Error = Box<dyn std::error::Error>;

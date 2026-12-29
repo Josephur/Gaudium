@@ -187,7 +187,7 @@ fn route(t: u64) -> Option<Program> {
     let p = point::contract("gaudium_moe_route")?;
     macro_rules! row {
         ($n:literal) => {{
-            const ABI: abi::Signature = abi::Signature::new(
+            const ABI: abi::Signature = abi::signature!(
                 &[
                     Input(F32),
                     Input(Bf16),
@@ -982,7 +982,7 @@ impl Bound<'_> {
         let mut active = None;
         let mut w12 = 0;
         let mut w3 = 0;
-        let mut expected_split = None;
+        let mut expected_split: Option<String> = None;
         let mut seen_ids_cat = false;
         let mut steered_count = 0usize;
         if let Some(st) = steer {

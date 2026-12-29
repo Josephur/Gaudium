@@ -711,7 +711,7 @@ impl Steps {
 pub(in crate::engine::qwen4::direct) fn in_parallel<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
     std::thread::scope(|scope| {
         let threads: Vec<_> = items.iter().map(|item| scope.spawn(|| make(item))).collect();
-        threads.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        threads.into_iter().map(|t| crate::joined(t.join())).collect()
     })
 }
 
