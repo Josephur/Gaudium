@@ -2250,13 +2250,14 @@ fn registry_direct_weight_patches_check_names_and_tensors_before_calibration() {
         let err = run("typo=valid.json");
         assert!(err.contains("weight patches: unknown model 'typo'"), "{err}");
         // The accepted alias has a valid override. Only the new saved alias gets the bad default.
-        model.write("registry/pending", trial.as_bytes());
+        let both = format!("{active}\n{trial}\n");
+        model.write("registry/pending", both.as_bytes());
         let err = refused_registry_start(&model, &[
             flag, "bad.json", flag, "reg-q3=valid.json", mode,
         ]);
         assert!(err.contains("trial-q3: weight patch 'bad': the checkpoint has no tensor 'missing.weight'"), "{err}");
         assert!(!model.0.join("registry/pending").exists());
-        assert_eq!(std::fs::read_to_string(model.0.join("registry/trial")).unwrap(), trial);
+        assert_eq!(std::fs::read_to_string(model.0.join("registry/trial")).unwrap(), both);
         assert_eq!(std::fs::read_to_string(model.0.join("registry/active")).unwrap(), active);
         let err = run("trial-q3=valid.json");
         assert!(err.contains("weight patches: unknown model 'trial-q3'"), "{err}");

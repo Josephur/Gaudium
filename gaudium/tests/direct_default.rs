@@ -746,7 +746,11 @@ fn serve_qwen4_cli_with_common_h6_and_direct_nic_binds_registry_qwen3() {
     std::fs::create_dir_all(&stock_nic).unwrap();
     std::fs::create_dir_all(&q4_nic).unwrap();
     std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
-    std::fs::write(q4.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    // (a valid expert layout: the registry reads the model too)
+    let config = include_str!("data/qwen4-moe.json")
+        .replace(r#""num_experts": 16"#, r#""num_experts": 256"#)
+        .replace(r#""num_experts_per_tok": 4"#, r#""num_experts_per_tok": 8"#);
+    std::fs::write(q4.join("config.json"), config).unwrap();
     std::fs::copy(c.0.join("config.json"), q3.join("config.json")).unwrap();
     let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
     for dir in [&q4, &q3] {
@@ -783,7 +787,7 @@ fn serve_qwen4_cli_with_common_h6_and_direct_nic_binds_registry_qwen3() {
     // start with an alias of its own takes. An absent profile directory is caught when the saved Qwen3
     // binds with `defaults.stock_nic`.
     let saved_q4 = format!(r#"{{"id":"q4","path":"{}","draft":"","context":4096}}"#, q4.display());
-    std::fs::write(reg.join("active"), format!("{saved_q4}\n")).unwrap();
+    std::fs::write(&pending, format!("{q3_ok}\n{saved_q4}\n")).unwrap();
     let missing_dir_err = c.reject(
         &["--serve", "--lazy", "--h6", h6_str, "--direct-nic", missing_nic.to_str().unwrap()],
         &[("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg_str)],
@@ -800,7 +804,7 @@ fn serve_qwen4_cli_with_common_h6_and_direct_nic_binds_registry_qwen3() {
         r#"{{"id":"reg-q3","path":"{}","draft":"","context":2048}}"#,
         q3.display()
     );
-    std::fs::write(&pending, format!("{q3_bad_ctx}\n")).unwrap();
+    std::fs::write(&pending, format!("{q3_bad_ctx}\n{saved_q4}\n")).unwrap();
     let preflight_err = c.reject(
         &[
             "--serve",
@@ -822,7 +826,7 @@ fn serve_qwen4_cli_with_common_h6_and_direct_nic_binds_registry_qwen3() {
 
     // 3. With `--observatory` + `--q4-direct-nic` + `--direct-nic` and valid saved Qwen3,
     // both Qwen4 and restored Qwen3 pass observatory target validation and reach Direct preflight.
-    std::fs::write(&pending, format!("{q3_ok}\n")).unwrap();
+    std::fs::write(&pending, format!("{q3_ok}\n{saved_q4}\n")).unwrap();
     let obs_err = c.reject(
         &[
             "--observatory",
@@ -894,9 +898,16 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
         .replace(r#""num_experts_per_tok": 4"#, r#""num_experts_per_tok": 8"#);
     std::fs::write(q4.join("config.json"), config).unwrap();
     let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
-    std::fs::write(q4.join("tokenizer.json"), tok).unwrap();
+    std::fs::write(q4.join("tokenizer.json"), &tok).unwrap();
     std::fs::write(q4.join("model.safetensors"), b"").unwrap();
+    let stock_dir = c.0.join("stock");
+    std::fs::create_dir(&stock_dir).unwrap();
+    std::fs::copy(c.0.join("config.json"), stock_dir.join("config.json")).unwrap();
+    std::fs::write(stock_dir.join("tokenizer.json"), &tok).unwrap();
+    std::fs::write(stock_dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
     let cli = format!("stock={}", c.0.display());
+    // (a stock model of the command line itself ends a start at its made-up H6 file)
+    let stock = format!("{{\"id\":\"stock\",\"path\":\"{}\",\"draft\":\"\",\"context\":4096}}\n", stock_dir.display());
     let h6 = c.0.join("common.h6");
     std::fs::write(&h6, b"h6").unwrap();
     let h6 = h6.to_str().unwrap();
@@ -971,10 +982,7 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
     // Both an empty registry and one with a stock owner must carry the
     // explicit pair through restore. A batch cannot honor that pair.
     for mixed in [false, true] {
-        std::fs::write(&pending, &line).unwrap();
-        // (a stock model of the command line itself would end at its made-up H6 file)
-        let accepted = if mixed { format!(r#"{{"id":"stock","path":"{}","draft":"","context":4096}}"#, c.0.display()) } else { String::new() };
-        std::fs::write(&active, &accepted).unwrap();
+        std::fs::write(&pending, format!("{}{line}", if mixed { stock.as_str() } else { "" })).unwrap();
         let mut args = vec!["--observatory", "--serve", "--h6", h6, "--max-ctx", "16384",
             "--q4-direct-nic", nic, "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"];
         if mixed {
@@ -983,21 +991,23 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
         let msg = run(&args);
         assert!(msg.contains("saved") && msg.contains("Qwen4 Direct batch"), "{msg}");
         assert!(!pending.exists() && trial.exists());
-        assert_eq!(std::fs::read_to_string(&active).unwrap(), accepted);
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "");
     }
 
     // The next start uses active. Neither an empty registry nor a surviving
     // stock model can satisfy an explicit Qwen4 request.
-    for extra in [
-        &["--q4-direct-nic", nic][..],
-        &["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"],
-        &["--model", &cli, "--q4-direct-nic", nic],
+    for (kept, extra) in [
+        ("", &["--q4-direct-nic", nic][..]),
+        ("", &["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]),
+        (&stock, &["--q4-direct-nic", nic]),
     ] {
+        std::fs::write(&active, kept).unwrap();
         let mut args = vec!["--serve", "--h6", h6];
         args.extend_from_slice(extra);
         let msg = run(&args);
         assert!(msg.contains("require a Qwen4 Direct model"), "{msg}");
     }
+    std::fs::write(&active, "").unwrap();
     let msg = run(&["--serve", "--h6", h6, "--direct-nic", nic]);
     assert!(msg.contains("--direct-nic requires"), "{msg}");
     let msg = c.reject(&["--serve", "--h6", h6, "--q4-direct-nic", nic], &[]);
@@ -1165,11 +1175,10 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     }
 
     // 2. Positive controls without selectors (multi-lane & mixed) and with reports+token (single-lane):
-    // all pass Qwen4 option validation and reach the FP8 Qwen3 calibration gate (pre-calibration
-    // lane firmware preflight on hosts without staged firmware, or `first_scales::ensure`). The
-    // registry names the models: aliases of the command line would end at the made-up H6 file.
-    let saved = |id: &str, dir: &std::path::Path, ctx: u64, lanes: u64| {
-        format!(r#"{{"id":"{id}","path":"{}","draft":"","context":{ctx},"parallel":{lanes}}}"#, dir.display())
+    // all pass Qwen4 option validation and reach the size of the card. The registry names the models:
+    // aliases of the command line would end at the made-up H6 file.
+    let saved = |id: &str, lanes: u64| {
+        format!(r#"{{"id":"{id}","path":"{}","draft":"","context":8192,"parallel":{lanes}}}"#, q4.display())
     };
     let _ = std::fs::remove_file(&pending);
     for (a_lanes, b_lanes, extra) in [
@@ -1177,20 +1186,18 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
         (1, 2, vec![]),
         (1, 1, vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]),
     ] {
-        let accepted = [saved("q3", &q3_fp8, 8192, 1), saved("a", &q4, 8192, a_lanes), saved("b", &q4, 8192, b_lanes)].join("\n");
-        std::fs::write(reg.join("active"), format!("{accepted}\n")).unwrap();
+        std::fs::write(reg.join("active"), format!("{}\n{}\n", saved("a", a_lanes), saved("b", b_lanes))).unwrap();
         let mut args: Vec<String> = vec![
             "--serve".into(), "--lazy".into(), "--no-vision".into(),
             "--max-ctx".into(), "8192".into(),
-            "--card-queue".into(), queue_tool.to_string_lossy().into(),
-            "--card-queue-dir".into(), queue_dir.to_string_lossy().into(),
             "--h6".into(), valid_h6.to_string_lossy().into(),
         ];
         args.extend(extra.iter().map(|s| s.to_string()));
         let err = run(&args, &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())]);
-        let reached_gate = err.contains("activation scales")
-            || (b_lanes > 1 && err.contains("--q4-direct-nic"));
-        assert!(reached_gate, "{a_lanes} {b_lanes} {extra:?}: {err}");
+        assert!(
+            err.contains("Direct alias a: the card's HBM size is unknown") && !err.contains("skipped"),
+            "{a_lanes} {b_lanes} {extra:?}: {err}"
+        );
     }
 
     // 3. Supported standalone single-lane diagnostic path is preserved, and bogus plan fails with
@@ -1386,7 +1393,7 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
                 "--model".into(), q3_arg.clone(),
                 "--q4-direct".into(), valid_h6.to_string_lossy().into(),
             ],
-            "conflicts with the checkpoint",
+            "-direct-model needs an H6 file", // (the conflict comes behind it: `routed_server_rejects_missing_or_conflicting_owners_before_card_or_calibration`)
         ),
         (
             "single-q4-with-legacy-q3-selector",
@@ -1396,7 +1403,7 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
                 "--model".into(), a_arg.clone(),
                 "--q3-direct".into(), valid_h6.to_string_lossy().into(),
             ],
-            "conflicts with the checkpoint",
+            "-direct-model needs an H6 file", // (the conflict comes behind it: `routed_server_rejects_missing_or_conflicting_owners_before_card_or_calibration`)
         ),
         (
             "image-only-with-legacy-q4-selector",
@@ -1423,8 +1430,8 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
 
     // A saved one-lane Qwen4 with a restored pending 2-lane Qwen4 entry still reports the Qwen4 batch
     // refusal BEFORE any ambiguous multi-card control-node HBM error.
-    std::fs::write(reg.join("active"), format!("{}\n", saved("a", &q4, 8192, 1))).unwrap();
-    std::fs::write(&pending, format!("{batch_pending}\n")).unwrap();
+    std::fs::write(reg.join("active"), "").unwrap();
+    std::fs::write(&pending, format!("{}\n{batch_pending}\n", saved("a", 1))).unwrap();
     let batch_before_hbm = run_no_ctrl(
         &[
             "--serve".into(), "--lazy".into(), "--no-vision".into(),
