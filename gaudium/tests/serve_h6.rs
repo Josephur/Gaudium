@@ -278,6 +278,54 @@ fn cards_that_no_load_accepts_end_both_forms_before_any_setup() {
     }
 }
 
+/// The environment's list goes to every family's load, so it is checked like the option. `IG_PCI` only tells
+/// which cards a job was given: a model that runs whole on each does not take it for a list.
+#[test]
+fn cards_of_the_environment_are_those_the_load_takes() {
+    const TWO: &str = "01:00.0,02:00.0";
+    const HINT: &str = "name its cards with --cards <id>=<pci>";
+    let root = Root::new("env-cards");
+    let before = root.files();
+    let (a, n) = (format!("a={}", root.at("q3")), format!("n={}", root.at("nemo")));
+    let (file, dir, placement) = (root.at("short"), root.at("directory"), root.at("placement"));
+    let queue = ["--card-queue", "unused-tool", "--card-queue-dir", &dir];
+    let no_launch = ("GAUDIUM_CARD_LAUNCH", None);
+    for form in ["serve", "--serve"] {
+        let start = [
+            "--no-comm-layer", "--check-placement", &placement, form, "--model", &a, "--mock-engine", "--h6", &file,
+        ];
+        let split = ["--model", &n];
+        for (args, env, why) in [
+            (&queue[..], &[("GAUDIUM_CARDS", Some(TWO))][..], &["cannot wait in the card queue"][..]),
+            (&[], &[("GAUDIUM_CARDS", Some("bad"))], &["invalid PCI address 'bad'", HINT]),
+            (&queue, &[("GAUDIUM_CARDS", Some("bad"))], &["invalid PCI address 'bad'", HINT]),
+            (&[], &[("GAUDIUM_CARDS", Some("01:00.0,01:00.0"))], &["duplicate PCI card address", HINT]),
+            (&[], &[("GAUDIUM_CARDS", Some("01:00.0")), no_launch], &["--cards needs GAUDIUM_CARD_LAUNCH", HINT]),
+            // (the list was meant for the split model, but the other one would take it too)
+            (&split, &[("GAUDIUM_CARDS", Some(TWO)), no_launch], &["--cards needs GAUDIUM_CARD_LAUNCH", HINT]),
+            // an empty list of its own is no reason to take the environment's
+            (&["--cards", "a="], &[("GAUDIUM_CARDS", Some("01:00.0"))], &["card PCI address list is empty"]),
+        ] {
+            let stderr = root.fails_in(&[&start[..], args].concat(), env);
+            assert!(stderr.contains("SERVE FAIL: model 'a': ") && why.iter().all(|w| stderr.contains(w)), "{form} {args:?} {env:?}: {stderr}");
+            assert_eq!(root.files(), before, "{form} {args:?} {env:?} left something");
+        }
+        // these get past the checks, to a refusal where the aliases are planned
+        let planned = ["--parallel", "2", "--draft-model", "a=mtp"];
+        for (args, env) in [
+            (&["--cards", "a=01:00.0"][..], &[("GAUDIUM_CARDS", Some(TWO))][..]),
+            (&["--cards", "01:00.0"], &[("GAUDIUM_CARDS", Some("bad"))]),
+            (&[], &[("GAUDIUM_CARDS", Some(" ")), no_launch]),
+            (&[], &[("IG_PCI", Some(TWO)), no_launch]),
+            (&[], &[("IG_PCI", Some("bad")), no_launch]),
+        ] {
+            let stderr = root.fails_in(&[&start[..], &queue, &planned, args].concat(), env);
+            assert!(stderr.contains("Direct alias a"), "{form} {args:?} {env:?}: {stderr}");
+            std::fs::remove_dir(&placement).expect("the global option took effect");
+        }
+    }
+}
+
 /// Loaders join file names onto the kernel path, so an empty one has always been the working directory.
 #[test]
 fn an_empty_kernel_path_is_the_working_directory() {

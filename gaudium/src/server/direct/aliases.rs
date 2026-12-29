@@ -1623,12 +1623,12 @@ pub(in crate::server) fn routes_of(
     Ok(routes)
 }
 
-/// The cards a load of an alias of `family` opens with the `--cards` list `asked`: whole copies, or the
-/// ranks of NemoChonk, one engine whose cards the environment may name.
+/// The cards a load of an alias of `family` opens with the `--cards` list `asked`, or with none: whole
+/// copies, or the ranks of NemoChonk, one engine. Both resolve the list as the load does.
 #[cfg(target_os = "linux")]
 fn cards_opened(family: ModelFamily, asked: Option<&str>) -> Result<usize, String> {
     if family != ModelFamily::NemoChonk {
-        return crate::engine::multi_card::seat::served(asked);
+        return crate::engine::multi_card::seat::copies(asked);
     }
     let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(asked)?;
     Ok(crate::engine::nemochonk::cards::pci::parse_pci_list(&list)?.len())

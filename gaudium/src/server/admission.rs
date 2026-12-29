@@ -203,16 +203,19 @@ pub(super) fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (u
 pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
     let Some(own) = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o) else { return Ok(1) };
     match (&own.cards, own.direct_family) {
-        (None, _) | (_, Some(ModelFamily::NemoChonk)) => Ok(1),
+        (None, None) | (_, Some(ModelFamily::NemoChonk)) => Ok(1),
         (Some(_), None) => Err("--cards needs a Direct model".into()),
+        // (without a list of its own a load takes that of `GAUDIUM_CARDS`)
         #[cfg(target_os = "linux")]
-        (Some(list), Some(_)) => {
-            let cards = crate::engine::multi_card::seat::served(Some(list))?;
+        (list, Some(_)) => {
+            let cards = crate::engine::multi_card::seat::copies(list.as_deref())?;
             if cards > 1 && cfg.card_queue.is_some() {
                 return Err(direct::ONE_QUEUE.into());
             }
             Ok(cards)
         }
+        #[cfg(not(target_os = "linux"))]
+        (None, Some(_)) => Ok(1),
         #[cfg(not(target_os = "linux"))]
         (Some(_), Some(_)) => Err("--cards needs Linux".into()),
     }
@@ -874,9 +877,7 @@ pub(super) fn engine_config_of(
         if let Some(p) = opts.lm_head {
             qcfg.lm_head = p;
         }
-        if let Some(cards) = &opts.cards {
-            qcfg.cards = Some(cards.clone());
-        }
+        qcfg.cards = crate::engine::multi_card::pci::named_cards(opts.cards.as_deref());
         if let Some(tr) = opts.nemochonk_transport {
             qcfg.nemochonk_transport = tr;
         }
