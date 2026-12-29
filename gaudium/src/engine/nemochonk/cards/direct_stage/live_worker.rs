@@ -679,6 +679,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             }
             Err(e) => {
                 setup_err = Some(format!("accept worker rank {rank}: {e}"));
+                // (the worker may have connected already: it ends once nobody can accept it)
+                drop(listener);
                 let _ = crate::engine::direct_left::wait(&mut child, Instant::now());
                 break;
             }

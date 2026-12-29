@@ -599,7 +599,7 @@ pub fn stay_down() {
 fn note(pid: u32, fd: std::os::fd::OwnedFd, kind: u64) -> Option<u64> {
     use std::os::fd::IntoRawFd;
     let word = kind | (fd.into_raw_fd() as u64) << 32 | u64::from(pid);
-    if !STARTED.iter().any(|s| s.compare_exchange(0, word, SeqCst, SeqCst).is_ok()) {
+    if word == 0 || !STARTED.iter().any(|s| s.compare_exchange(0, word, SeqCst, SeqCst).is_ok()) {
         // (it is only not let go then: the process stays for it and says so)
         forget(word);
         return None;
@@ -607,9 +607,20 @@ fn note(pid: u32, fd: std::os::fd::OwnedFd, kind: u64) -> Option<u64> {
     Some(word)
 }
 
-/// The note of a worker, for whoever started it.
+/// The note of a worker, for whoever started it. Dropping it releases the guard's copy of the
+/// connection descriptor if `let_go` has not already done so.
+// TODO(rusty-bends-overhaul): a dropped worker Note releases its own STARTED slot and descriptor at most once.
 #[derive(Debug)]
 pub struct Note(u64);
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        let word = std::mem::replace(&mut self.0, 0);
+        if word != 0 && STARTED.iter().any(|s| s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok()) {
+            forget(word);
+        }
+    }
+}
 
 fn descriptor(word: u64) -> i32 {
     (word >> 32 & 0x7fff_ffff) as i32
@@ -628,10 +639,8 @@ pub fn started_a_worker(pid: u32, connection: std::os::fd::BorrowedFd<'_>) -> Op
 
 /// This process looks after the end of the worker itself, or has seen it. Its number may be another one's by now.
 // TODO(rusty-bends-overhaul): the end of one worker never takes the note of another one, whatever its number.
-pub fn worker_ended(Note(word): Note) {
-    if STARTED.iter().any(|s| s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok()) {
-        forget(word);
-    }
+pub fn worker_ended(note: Note) {
+    drop(note);
 }
 
 /// This process started `pid`, not waited for yet, which never has a card and can be ended at any time.
@@ -1143,5 +1152,120 @@ mod tests {
         let mut l = Line::default();
         l.number(usize::MAX);
         assert_eq!(&l.0[..l.1], usize::MAX.to_string().as_bytes());
+    }
+
+    #[test]
+    fn worker_note_release_and_drop_close_duplicate_descriptor() {
+        use std::io::{ErrorKind, Read};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let (line, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let note = started_a_worker(10_001, line.as_fd()).expect("note registered");
+        drop(line);
+        // While the note stands, the guard still holds its duplicate of the stream.
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        worker_ended(note);
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+
+        let dir = std::env::temp_dir().join(format!("gaudium-pg-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let note = started_a_worker(10_002, listener.as_fd()).expect("listener note registered");
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.set_nonblocking(true).unwrap();
+        drop(listener);
+        // While the note stands, the duplicate keeps the listening socket open.
+        assert_eq!(client.read(&mut [0u8; 1]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        // Dropping `Note` directly also releases the slot and closes the duplicate listener fd.
+        drop(note);
+        match client.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            other => panic!("expected listener teardown on client, got {other:?}"),
+        }
+        assert!(UnixStream::connect(&path).is_err(), "listener stayed reachable after Note drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_note_pid_reuse_does_not_clear_another_workers_note() {
+        use std::io::{ErrorKind, Read};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        let (line1, mut peer1) = UnixStream::pair().unwrap();
+        let (line2, mut peer2) = UnixStream::pair().unwrap();
+        peer1.set_nonblocking(true).unwrap();
+        peer2.set_nonblocking(true).unwrap();
+        // Same PID simulates PID reuse across two worker starts.
+        let note1 = started_a_worker(4242, line1.as_fd()).expect("first note");
+        let note2 = started_a_worker(4242, line2.as_fd()).expect("second note");
+        drop((line1, line2));
+
+        worker_ended(note1);
+        assert_eq!(peer1.read(&mut [0u8; 1]).unwrap(), 0);
+        assert_eq!(peer2.read(&mut [0u8; 1]).unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        worker_ended(note2);
+        assert_eq!(peer2.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    /// Runs in a subprocess so filling `STARTED` and calling `let_go` stay isolated from other tests.
+    #[test]
+    fn worker_note_table_full_and_let_go_do_not_leak_descriptors() {
+        use std::io::{ErrorKind, Read};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        const PEER: &str = "PANIC_GUARD_NOTES";
+        if std::env::var_os(PEER).is_none() {
+            let name = "panic_guard::tests::worker_note_table_full_and_let_go_do_not_leak_descriptors";
+            let peer = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(PEER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                peer.status.success() && String::from_utf8_lossy(&peer.stdout).contains("1 passed"),
+                "{peer:?}"
+            );
+            return;
+        }
+
+        let (shared, _far) = UnixStream::pair().unwrap();
+        let mut notes = Vec::with_capacity(STARTED.len());
+        for i in 0..STARTED.len() {
+            notes.push(started_a_worker(20_000 + i as u32, shared.as_fd()).expect("slot available"));
+        }
+
+        // 65th note fails at construction and must not leak its duplicate descriptor.
+        let (extra, mut extra_peer) = UnixStream::pair().unwrap();
+        extra_peer.set_nonblocking(true).unwrap();
+        assert!(started_a_worker(99_999, extra.as_fd()).is_none());
+        drop(extra);
+        assert_eq!(extra_peer.read(&mut [0u8; 1]).unwrap(), 0);
+
+        // Releasing one note frees its slot for a subsequent start.
+        drop(notes.pop().unwrap());
+        let reused = started_a_worker(30_000, shared.as_fd()).expect("freed slot reusable");
+        drop(reused);
+        drop(notes);
+        assert!(STARTED.iter().all(|s| s.load(SeqCst) == 0), "leaked STARTED slot after dropping all notes");
+
+        // Owned worker still gets shut down by `let_go` while its owner holds the socket, and
+        // dropping the `Note` afterward is a safe no-op.
+        let (owned, mut owned_peer) = UnixStream::pair().unwrap();
+        owned_peer.set_nonblocking(true).unwrap();
+        let owned_note = started_a_worker(40_000, owned.as_fd()).expect("owned note");
+        assert_eq!(owned_peer.read(&mut [0u8; 1]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        let_go();
+        assert_eq!(owned_peer.read(&mut [0u8; 1]).unwrap(), 0);
+        drop(owned_note);
+        drop(owned);
+        assert!(STARTED.iter().all(|s| s.load(SeqCst) == 0));
     }
 }
