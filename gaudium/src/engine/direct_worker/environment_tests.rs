@@ -105,7 +105,7 @@ fn mixed_server_preserves_inherited_and_staged_worker_settings() {
     for worker in [
         seat::program(&cfg).unwrap(),
         seat::launcher_command("run {pci}", "card", None, exe).unwrap(),
-        first_scales::calibration_command(exe, &cfg, "--q3-direct", Path::new("h6"), Path::new("table")),
+        first_scales::calibration_command(Command::new(exe), &cfg, "--q3-direct", Path::new("h6"), Path::new("table")),
     ] {
         assert_eq!(worker.get_envs().any(|(k, v)| k == KEY && v.is_none()), original.is_none());
         assert!(worker.get_envs().any(|(k, v)| k == packing::ENV && v == Some(std::ffi::OsStr::new("7"))));
