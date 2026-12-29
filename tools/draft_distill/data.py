@@ -20,6 +20,7 @@ import json
 import os
 import struct
 import sys
+import warnings
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -71,9 +72,11 @@ class FilterStats:
     segments_kept: int = 0
     segments_dropped_too_short: int = 0
     truncated_tail_bytes: int = 0
+    unfinished_requests: int = 0
+    legacy_files: List[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, int]:
-        return {
+    def to_dict(self) -> Dict[str, object]:
+        out: Dict[str, object] = {
             "files_read": self.files_read,
             "requests_seen": self.requests_seen,
             "steps_seen": self.steps_seen,
@@ -88,7 +91,14 @@ class FilterStats:
             "segments_kept": self.segments_kept,
             "segments_dropped_too_short": self.segments_dropped_too_short,
             "truncated_tail_bytes": self.truncated_tail_bytes,
+            "unfinished_requests": self.unfinished_requests,
         }
+        if self.legacy_files:
+            out["legacy_files"] = list(self.legacy_files)
+            out["completeness_note"] = (
+                "old GDMTAPS1 files without tag-3 end records cannot be checked for completeness"
+            )
+        return out
 
 
 @dataclass
@@ -200,6 +210,7 @@ def read_and_filter_captures(
     min_segment_len: int = 8,
     verify_filter: Optional[VerifyFilter] = None,
     require_contiguous_tokens: bool = True,
+    allow_legacy: bool = False,
 ) -> Tuple[List[Segment], int, FilterStats]:
     """Read `taps*.bin` captures and return clean contiguous finite segments.
 
@@ -276,6 +287,9 @@ def read_and_filter_captures(
 
         cur_req_id: Optional[int] = None
         cur_req_step_tok_cursor = 0
+        ended_in_file = 0
+        unfinished_in_file: List[int] = []
+        file_truncated_bytes = 0
         buf_taps: List[np.ndarray] = []
         buf_last: List[np.ndarray] = []
         buf_tin: List[int] = []
@@ -294,20 +308,22 @@ def read_and_filter_captures(
         total_len = len(mv)
         while at < total_len:
             if at + 4 > total_len:
-                stats.truncated_tail_bytes += total_len - at
+                file_truncated_bytes = total_len - at
                 break
             (tag,) = struct.unpack_from("<I", mv, at)
             at += 4
             if tag == 1:
                 if at + 4 > total_len:
-                    stats.truncated_tail_bytes += total_len - (at - 4)
+                    file_truncated_bytes = total_len - (at - 4)
                     break
                 (prompt_len,) = struct.unpack_from("<I", mv, at)
                 need = 4 + 4 * prompt_len
                 if at + need > total_len:
-                    stats.truncated_tail_bytes += total_len - (at - 4)
+                    file_truncated_bytes = total_len - (at - 4)
                     break
                 at += need
+                if cur_req_id is not None:
+                    unfinished_in_file.append(cur_req_id)
                 reset_buf()
                 cur_req_id = global_req_id
                 global_req_id += 1
@@ -315,14 +331,14 @@ def read_and_filter_captures(
                 stats.requests_seen += 1
             elif tag == 2:
                 if at + 24 > total_len:
-                    stats.truncated_tail_bytes += total_len - (at - 4)
+                    file_truncated_bytes = total_len - (at - 4)
                     break
                 _path_flag, _parity, trows, nacc = struct.unpack_from("<4I", mv, at)
                 (cursor,) = struct.unpack_from("<Q", mv, at + 16)
                 at += 24
                 rows_bytes = 12 * nacc
                 if at + rows_bytes > total_len:
-                    stats.truncated_tail_bytes += total_len - (at - 28)
+                    file_truncated_bytes = total_len - (at - 28)
                     break
                 rows_meta = np.frombuffer(mv, dtype=row_dtype, count=nacc, offset=at)
                 at += rows_bytes
@@ -331,13 +347,13 @@ def read_and_filter_captures(
                 truncated = False
                 for name, kind, _layer in hdr.tensors:
                     if at + 4 > total_len:
-                        stats.truncated_tail_bytes += total_len - at
+                        file_truncated_bytes = total_len - at
                         truncated = True
                         break
                     (nb,) = struct.unpack_from("<I", mv, at)
                     at += 4
                     if at + nb > total_len:
-                        stats.truncated_tail_bytes += total_len - (at - 4)
+                        file_truncated_bytes = total_len - (at - 4)
                         truncated = True
                         break
                     if kind == 0 and nb > 0 and name in required_names:
@@ -435,20 +451,20 @@ def read_and_filter_captures(
                     buf_lp.append(lp_i)
             elif tag == 3:
                 if at + 4 > total_len:
-                    stats.truncated_tail_bytes += total_len - (at - 4)
+                    file_truncated_bytes = total_len - (at - 4)
                     break
                 (nd,) = struct.unpack_from("<I", mv, at)
                 at += 4
                 truncated = False
                 for _ in range(nd):
                     if at + 12 > total_len:
-                        stats.truncated_tail_bytes += total_len - at
+                        file_truncated_bytes = total_len - at
                         truncated = True
                         break
                     _layer, npos, elem = struct.unpack_from("<3I", mv, at)
                     nb = npos * hdr.nkv * hdr.dh * elem
                     if at + 12 + nb > total_len:
-                        stats.truncated_tail_bytes += total_len - at
+                        file_truncated_bytes = total_len - at
                         truncated = True
                         break
                     at += 12 + nb
@@ -456,8 +472,37 @@ def read_and_filter_captures(
                     break
                 reset_buf()
                 cur_req_id = None
+                ended_in_file += 1
             else:
                 raise ValueError(f"unknown GDMTAPS1 record tag {tag} in {path} at byte {at - 4}")
+
+        if file_truncated_bytes > 0:
+            stats.truncated_tail_bytes += file_truncated_bytes
+            raise ValueError(
+                f"truncated GDMTAPS1 capture {path}: {file_truncated_bytes} trailing bytes"
+            )
+        if cur_req_id is not None:
+            unfinished_in_file.append(cur_req_id)
+        if unfinished_in_file:
+            if ended_in_file > 0:
+                raise ValueError(
+                    f"cut GDMTAPS1 capture {path}: request(s) {unfinished_in_file} "
+                    "not finished (missing tag-3 end record)"
+                )
+            if not allow_legacy:
+                raise ValueError(
+                    f"cut or old GDMTAPS1 capture {path}: request(s) {unfinished_in_file} "
+                    "not finished (missing tag-3 end record); pass allow_legacy=True / "
+                    "--allow-legacy-taps to read an old file, which cannot be checked for completeness"
+                )
+            stats.unfinished_requests += len(unfinished_in_file)
+            stats.legacy_files.append(str(path))
+            warnings.warn(
+                f"{path}: old GDMTAPS1 file without tag-3 end records cannot be checked for completeness "
+                f"({len(unfinished_in_file)} unfinished request(s))",
+                UserWarning,
+                stacklevel=2,
+            )
 
         reset_buf()
 
@@ -591,6 +636,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         required=True,
         help="Output .npz dataset path (writes sidecar .json manifest alongside)",
     )
+    ap.add_argument(
+        "--allow-legacy-taps",
+        action="store_true",
+        help="Read old GDMTAPS1 files that have no tag-3 end records (their completeness cannot be checked)",
+    )
     args = ap.parse_args(argv)
 
     tap_layers = [int(x.strip()) for x in args.tap_layers.split(",") if x.strip()]
@@ -605,7 +655,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         vocab_size=args.vocab_size,
         min_segment_len=args.min_segment_len,
         verify_filter=vf,
+        allow_legacy=args.allow_legacy_taps,
     )
+    if stats.legacy_files:
+        print(
+            f"[draft_distill] warning: read {len(stats.legacy_files)} old GDMTAPS1 file(s) "
+            "without tag-3 end records; old files cannot be checked for completeness",
+            file=sys.stderr,
+        )
     manifest = save_prepared_dataset(
         args.out,
         segments=segments,

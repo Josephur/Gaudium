@@ -672,10 +672,11 @@ impl SlotRt {
             e3: self.plan.e3,
         };
         self.thread = Some(
-            std::thread::Builder::new()
-                .name("moe-slots".into())
-                .spawn(move || service(ctx))
-                .map_err(|e| format!("moe cache: service thread: {e}"))?,
+            crate::threads::spawn_os(
+                std::thread::Builder::new().name("moe-slots".into()),
+                move || service(ctx),
+            )
+            .map_err(|e| format!("moe cache: service thread: {e}"))?,
         );
         Ok(())
     }

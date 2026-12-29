@@ -1,6 +1,5 @@
 //! Global front-option parsing, runtime configuration, and shared CLI option helpers.
 
-use std::env;
 use std::io::{self, Write};
 use std::process;
 
@@ -16,8 +15,8 @@ pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 pub(super) struct DirectFront {
     count: usize,
     taps: usize,
-    /// `--tap-capture` of prompt rows alone, which the host has without a tap.
     capture: usize,
+    decode_capture: bool,
     store: usize,
     steer: usize,
     edit: usize,
@@ -72,9 +71,13 @@ impl DirectFront {
         self.taps > 0
     }
 
-    /// Whether a capture of prompt rows is among them.
+    /// Whether the options ask for prompt rows, decode rows, or both.
     pub(super) fn captures(&self) -> bool {
         self.capture > 0
+    }
+
+    pub(super) fn captures_decode(&self) -> bool {
+        self.decode_capture
     }
 
     /// Whether a prompt-store option is among them.
@@ -337,7 +340,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let front = DirectFront {
         count: front_count,
         taps: direct_tap_args,
-        capture: if nic_options.captures_prompts_only() { capture_args } else { 0 },
+        capture: capture_args,
+        decode_capture: capture_args != 0 && !nic_options.captures_prompts_only(),
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,
@@ -373,12 +377,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         }
         if live && matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
             eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options except --load-threads");
-            process::exit(2);
-        }
-        if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-            && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
-        {
-            eprintln!("FAIL: Qwen4 capture requires gaudium run (or --generate) on Linux x86-64");
             process::exit(2);
         }
         if matches!(mode, Some("--serve" | "--generate")) {
@@ -553,8 +551,8 @@ pub(super) fn can_score_rows(p: &Qwen3GenParams) -> bool {
 }
 
 /// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
-/// NIC cores is on, and with a log-probability tap when a capture wants each token's own
-/// log-probability as a label (greedy requests: the top-1 probability). A greedy teacher-forced
+/// NIC cores is on. NemoChonk also keeps its existing capture log-probability tap. The Direct
+/// hidden-row capture leaves the sampler's readout options alone. A greedy teacher-forced
 /// run (`--force-tokens-file`) with no penalty, bias or grammar always has a log-probability tap
 /// (returned third, the capture's when there is one): the log-probability of each forced token
 /// under the softmax of the whole row, from which its NLL is reported, with the `top` likeliest.
@@ -562,6 +560,7 @@ pub(super) fn tapped_params(
     params: &Qwen3GenParams,
     rows: Option<&gaudium::logprobs::RowFile>,
     top: u64,
+    nemo_capture_logprobs: bool,
 ) -> (
     Qwen3GenParams,
     Option<gaudium::nic::insight::InsightTap>,
@@ -571,7 +570,7 @@ pub(super) fn tapped_params(
     let mut p = params.clone();
     let tap = (o.radar || o.asks_probes() || o.asks_steer()).then(gaudium::nic::insight::InsightTap::new);
     p.insight = tap.clone();
-    if o.capture_dir.is_some() && p.logprobs.is_none() {
+    if nemo_capture_logprobs && o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
     }
     // a teacher-forced run scores its forced tokens from the request's tap (the capture's, if it

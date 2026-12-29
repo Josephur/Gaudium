@@ -653,10 +653,10 @@ pub(super) fn join_lanes(
     drop(tx);
     if state.lanes.submit_all(idx, jobs) {
         let st = Arc::clone(state);
-        if let Err(e) = thread::Builder::new()
-            .name("gaudium-lanes".into())
-            .spawn(move || drive_lanes(st, idx))
-        {
+        if let Err(e) = crate::threads::spawn_os(
+            thread::Builder::new().name("gaudium-lanes".into()),
+            move || drive_lanes(st, idx),
+        ) {
             state
                 .lanes
                 .fail_waiting(idx, &format!("start the lane session: {e}"));

@@ -153,6 +153,7 @@ pub(crate) fn start_dspine(
         .transpose()?;
     let plan = ds::plan_taps(&model, cfg.max_ctx, [1, 1], cfg.probes_file.as_deref(), profile.is_some())?;
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
+        .and_then(super::Ask::with_decode_capture)
         .map_err(|e| e.to_string())?;
     // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
     let mut cfg = ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;

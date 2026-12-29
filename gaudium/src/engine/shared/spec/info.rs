@@ -20,7 +20,7 @@ pub struct SpecInfo {
 
 /// Family-owned drafting facts shared by a Direct load's announced [`SpecInfo`]
 /// and the server's pre-load planning for an unloaded Direct model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct DirectDrafting {
     /// Whether sampled requests run speculatively too.
     pub samples: bool,
@@ -28,11 +28,27 @@ pub struct DirectDrafting {
     pub multi_lane_width: Option<u64>,
     /// Fixed widths the Direct engine always announces for a drafter kind (`(kind, widths)`).
     pub fixed_widths: &'static [(&'static str, &'static [u64])],
+    /// Additional draft widths contributed by a second drafter (`--draft-beside`), joined the
+    /// same way the loaded engine joins its drafters' widths.
+    pub beside_widths: Option<fn(&std::path::Path) -> Vec<u64>>,
 }
 
 impl DirectDrafting {
+    /// Joins additional draft widths into `target`, widest first and deduplicated.
+    pub fn join_widths(target: &mut Vec<u64>, extra: &[u64]) {
+        target.extend_from_slice(extra);
+        target.sort_unstable_by(|a, b| b.cmp(a));
+        target.dedup();
+    }
+
     /// Resolves planned draft widths and sampling support for a Direct model of `lanes` lanes.
-    pub fn apply(self, kind: &str, lanes: usize, ks: &mut Vec<u64>) -> bool {
+    pub fn apply(
+        self,
+        kind: &str,
+        lanes: usize,
+        beside: Option<&std::path::Path>,
+        ks: &mut Vec<u64>,
+    ) -> bool {
         if let Some((_, fixed)) = self.fixed_widths.iter().find(|(k, _)| *k == kind) {
             *ks = fixed.to_vec();
         } else if lanes > 1 {
@@ -41,6 +57,9 @@ impl DirectDrafting {
                     *ks = vec![width];
                 }
             }
+        }
+        if let (Some(dir), Some(extra)) = (beside, self.beside_widths) {
+            Self::join_widths(ks, &extra(dir));
         }
         self.samples
     }

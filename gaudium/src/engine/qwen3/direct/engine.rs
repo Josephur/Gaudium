@@ -573,7 +573,7 @@ fn calibration(cfg: &EngineConfig, model: &ModelSpec) -> Reply<Option<Calibratio
 fn group_of(cfg: &EngineConfig, model: &ModelSpec, nic: bool) -> Reply<Option<crate::engine::multi_card::relay::Group>> {
     let group = crate::engine::multi_card::relay::Group::of_environment().map_err(|e| e.to_string())?;
     if let Some(group) = &group {
-        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings")];
+        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings"), (crate::nic::options::get().capture_dir.is_some(), "decode capture")];
         group.check(&not_yet).map_err(|e| e.to_string())?;
     }
     Ok(group)
@@ -1157,10 +1157,11 @@ pub(crate) fn load_with_transport(
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
     let (init, started) = mpsc::sync_channel(1);
-    let owner = thread::Builder::new()
-        .name("qwen3-direct".into())
-        .spawn(move || runtime::run(load, runtime::Work::Requests { started: init, requests: rx }).map_err(|e| e.to_string()))
-        .map_err(|e| e.to_string())?;
+    let owner = crate::threads::spawn_os(
+        thread::Builder::new().name("qwen3-direct".into()),
+        move || runtime::run(load, runtime::Work::Requests { started: init, requests: rx }).map_err(|e| e.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
     let Ok(ready) = started.recv() else {
         drop(tx);
         return Err(match owner.join() {

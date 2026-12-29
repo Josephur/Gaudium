@@ -136,10 +136,11 @@ impl Watch {
         let thread = {
             let shared = Arc::clone(&shared);
             let what = what.to_string();
-            std::thread::Builder::new()
-                .name("gaudium-pin-watch".into())
-                .spawn(move || watch_loop(&what, &shared, per_gib))
-                .ok()
+            gaudium_base::threads::spawn_os(
+                std::thread::Builder::new().name("gaudium-pin-watch".into()),
+                move || watch_loop(&what, &shared, per_gib),
+            )
+            .ok()
         };
         Self {
             what: what.to_string(),

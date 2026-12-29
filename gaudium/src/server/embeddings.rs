@@ -723,10 +723,10 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
     });
     if state.embeds.submit(idx, job) {
         let st = Arc::clone(state);
-        if let Err(e) = std::thread::Builder::new()
-            .name(format!("gaudium-embed-{idx}"))
-            .spawn(move || drive_embeddings(st, idx))
-        {
+        if let Err(e) = crate::threads::spawn_os(
+            std::thread::Builder::new().name(format!("gaudium-embed-{idx}")),
+            move || drive_embeddings(st, idx),
+        ) {
             state
                 .embeds
                 .fail_waiting(idx, &format!("failed to start embedding driver: {e}"));

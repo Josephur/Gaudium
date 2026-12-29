@@ -14,10 +14,12 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use crate::engine::insight::tap_file::{Geometry, StepRecord, Writer};
+use crate::engine::insight::tap_file::{open_numbered, Geometry, StepRecord, Writer};
 use crate::nic::options::TapKind;
 
-pub use crate::engine::insight::tap_file::{Step as TapStepMeta, GDMTAPS_MAGIC, RECORD_KIND_STEP, TAP_KIND_HIDDEN};
+pub use crate::engine::insight::tap_file::{
+    Step as TapStepMeta, GDMTAPS_MAGIC, RECORD_KIND_END, RECORD_KIND_STEP, TAP_KIND_HIDDEN,
+};
 
 /// User-facing tap capture configuration derived from `--tap-capture <dir>` and
 /// `--tap-capture-tensors L<a>_out,L<b>_out,...`.
@@ -75,7 +77,7 @@ impl TapCaptureConfig {
             .collect()
     }
 
-    /// Output file path for stage `rank` of `world_size` (`taps.bin` for single-card,
+    /// Base file path for stage `rank` of `world_size` (`taps.bin` for single-card,
     /// `taps-s<rank>.bin` for multi-card stages so workers never contend on one file).
     pub fn stage_file_path(&self, rank: usize, world_size: usize) -> PathBuf {
         if world_size <= 1 {
@@ -96,7 +98,7 @@ pub struct TapCaptureWriter {
 }
 
 impl TapCaptureWriter {
-    /// Opens `<dir>/taps.bin` (or `taps-s<rank>.bin` when `world_size > 1`) and writes the
+    /// Opens the next `taps.bin` or `taps-N.bin` (or `taps-s<rank>.bin` when `world_size > 1`) and writes the
     /// `GDMTAPS1` header for the requested blocks that reside in `[block_start, block_end)`.
     /// Returns `Ok(None)` when this stage owns none of the requested tap blocks.
     pub fn open_for_stage(
@@ -112,9 +114,13 @@ impl TapCaptureWriter {
         }
         fs::create_dir_all(&cfg.dir)
             .map_err(|e| format!("tap capture create {}: {e}", cfg.dir.display()))?;
-        let path = cfg.stage_file_path(rank, world_size);
-        let f = File::create(&path)
-            .map_err(|e| format!("tap capture create {}: {e}", path.display()))?;
+        let (path, f) = if world_size <= 1 {
+            open_numbered(&cfg.dir).map_err(|e| format!("tap capture create {}: {e}", cfg.dir.display()))?
+        } else {
+            let path = cfg.stage_file_path(rank, world_size);
+            let f = File::create(&path).map_err(|e| format!("tap capture create {}: {e}", path.display()))?;
+            (path, f)
+        };
         let geometry = Geometry {
             hidden: cfg.hidden_dim,
             kv_heads: cfg.n_kv_heads,
@@ -195,10 +201,41 @@ impl TapCaptureWriter {
         Ok(())
     }
 
+    /// Appends a request-end record (tag 3 with 0 key dumps) so readers can distinguish a
+    /// completed capture from one cut between records.
+    pub fn end_request(&mut self) -> Result<(), String> {
+        self.writer
+            .end_request()
+            .map_err(|e| format!("tap capture end {}: {e}", self.path.display()))
+    }
+
     pub fn flush(&mut self) -> Result<(), String> {
         self.writer
             .flush()
             .map_err(|e| format!("tap capture flush {}: {e}", self.path.display()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_file_for_test(path: PathBuf, file: fs::File) -> Result<Self, String> {
+        let writer = Writer::new(
+            file,
+            Geometry {
+                hidden: 8,
+                kv_heads: 1,
+                query_heads_per_kv_head: 32,
+                head_dim: 256,
+                kv_elem_bytes: 2,
+            },
+            std::iter::empty::<(&str, TapKind, u32)>(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            path,
+            writer,
+            local_blocks: Vec::new(),
+            hidden_dim: 8,
+            steps: 0,
+        })
     }
 }
 
@@ -256,6 +293,7 @@ mod tests {
             &map,
         )
         .unwrap();
+        w0.end_request().unwrap();
         w0.flush().unwrap();
         assert_eq!(w0.steps_recorded(), 1);
 
@@ -267,6 +305,17 @@ mod tests {
         let request = 32 + 12 + "L2_out".len();
         assert_eq!(&raw[request..request + 16], b"\x01\0\0\0\x02\0\0\0\x28\0\0\0\x29\0\0\0");
         assert!(raw.windows(row_bytes.len()).any(|w| w == row_bytes.as_slice()));
+        assert_eq!(&raw[raw.len() - 8..], &[RECORD_KIND_END.to_le_bytes(), 0u32.to_le_bytes()].concat());
+
+        let mut first = TapCaptureWriter::open_for_stage(&cfg, 0, 1, 0, 52).unwrap().unwrap();
+        first.begin_request(&[42]).unwrap();
+        first.flush().unwrap();
+        let saved = fs::read(first.path()).unwrap();
+        let mut next = TapCaptureWriter::open_for_stage(&cfg, 0, 1, 0, 52).unwrap().unwrap();
+        next.flush().unwrap();
+        assert_eq!(first.path(), dir.join("taps.bin"));
+        assert_eq!(next.path(), dir.join("taps-2.bin"));
+        assert_eq!(fs::read(first.path()).unwrap(), saved);
 
         let _ = fs::remove_dir_all(&dir);
     }

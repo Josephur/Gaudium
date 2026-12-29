@@ -437,9 +437,10 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert_eq!(owner.matches("t.begin(0, p.insight.clone(), self.in_place(report.reused_tokens))").count(), 2);
             assert!(owner.contains("tap.previous(self.s, 0, pos as u64)?") && owner.contains("overlap_radar(previous_keys.take()"));
             assert!(owner.contains("delivery.finish()") && owner.contains("host.while_delivering("));
-            assert!(nic.contains("DirectPlan::for_lanes("));
+            assert!(nic.contains("DirectPlan::select(") && nic.contains("capture_plan(model, lanes)?"));
             assert_on_shared_taps(module, &nic, &[&owner]);
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
+            assert!(owner.contains("nic::bind_capture(") && link.contains("Ask::with_decode_capture"));
             continue;
         }
         if module == "direct_worker" {

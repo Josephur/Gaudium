@@ -1158,11 +1158,14 @@ impl Files {
         let (cancel, shelf) = (Arc::new(AtomicBool::new(false)), Arc::clone(&self.shelf));
         let gone = Arc::clone(&cancel);
         let wait = Fetching::new(shelf);
-        let started = std::thread::Builder::new().name("prompt-fetch".into()).spawn(move || {
-            wait.0.bring(&prompt, &marks, above, &gone);
-            drop(wait);
-            let _ = tx.send(());
-        });
+        let started = crate::threads::spawn_os(
+            std::thread::Builder::new().name("prompt-fetch".into()),
+            move || {
+                wait.0.bring(&prompt, &marks, above, &gone);
+                drop(wait);
+                let _ = tx.send(());
+            },
+        );
         if let Err(e) = started {
             crate::log_behind!("[gaudium] saved prompts: not looked for: {e}");
             return None;

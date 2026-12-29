@@ -1878,10 +1878,11 @@ pub(super) fn load_owner(
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
     let (init, started) = mpsc::sync_channel(1);
-    let owner = thread::Builder::new()
-        .name("mg-direct".into())
-        .spawn(move || owner_loop(load, init, rx))
-        .map_err(|e| e.to_string())?;
+    let owner = crate::threads::spawn_os(
+        thread::Builder::new().name("mg-direct".into()),
+        move || owner_loop(load, init, rx),
+    )
+    .map_err(|e| e.to_string())?;
     let Ok((ledger, tapped)) = started.recv() else {
         drop(tx);
         return Err(match owner.join() {

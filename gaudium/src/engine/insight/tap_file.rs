@@ -1,15 +1,32 @@
 //! GDMTAPS1 framing shared by the capture paths. Callers choose which rows to
 //! read and how to lay out each tensor before passing the bytes here.
 
-use crate::nic::options::TapKind;
+use crate::nic::options::{capture_file_name, TapKind};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 pub const GDMTAPS_MAGIC: &[u8; 8] = b"GDMTAPS1";
 pub const RECORD_KIND_STEP: u32 = 2;
+pub const RECORD_KIND_END: u32 = 3;
 pub const TAP_KIND_HIDDEN: u32 = 0;
 
 const RECORD_KIND_REQUEST: u32 = 1;
 const TAP_KIND_QUERY: u32 = 1;
+
+/// Reserve the next capture file without truncating an earlier load's output, including when
+/// separate Direct worker processes open in the same directory.
+pub(crate) fn open_numbered(dir: &Path) -> io::Result<(PathBuf, File)> {
+    for load in 0..u64::MAX {
+        let path = dir.join(capture_file_name(load));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("capture file numbering exhausted"))
+}
 
 pub(crate) struct Geometry {
     pub(crate) hidden: u32,
@@ -121,6 +138,13 @@ impl<W: Write> Writer<W> {
         self.write_record(&record.0)
     }
 
+    /// Appends a request-end record (`RECORD_KIND_END` with 0 key dumps).
+    pub(crate) fn end_request(&mut self) -> io::Result<()> {
+        let mut record = [0u8; 8];
+        record[..4].copy_from_slice(&RECORD_KIND_END.to_le_bytes());
+        self.write_record(&record)
+    }
+
     pub(super) fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.with_file(|file| file.write_all(bytes))
     }
@@ -180,6 +204,7 @@ mod tests {
         step.tensor(&[0, 1, 2, 3, 4, 5, 6, 7]);
         step.tensor(&[]);
         writer.step(step)?;
+        writer.end_request()?;
         writer.flush()?;
         drop(writer);
 
@@ -191,7 +216,8 @@ mod tests {
             \x02\0\0\0\x01\0\0\0\x01\0\0\0\x04\0\0\0\x02\0\0\0\x0c\0\0\0\0\0\0\0\
             \x08\0\0\0\x09\0\0\0\0\0\0\xbf\
             \xff\xff\xff\xff\x0a\0\0\0\0\0\xc0\x7f\
-            \x08\0\0\0\0\x01\x02\x03\x04\x05\x06\x07\0\0\0\0";
+            \x08\0\0\0\0\x01\x02\x03\x04\x05\x06\x07\0\0\0\0\
+            \x03\0\0\0\0\0\0\0";
         assert_eq!(output, expected);
         Ok(())
     }
@@ -243,6 +269,7 @@ mod tests {
                 .and_then(|()| writer.flush());
             assert_eq!(error.unwrap_err().to_string(), "injected write failure");
             assert!(writer.begin_request(&[43]).is_err());
+            assert!(writer.end_request().is_err());
             assert!(writer.flush().is_err());
             drop(writer);
             assert_eq!(output.len(), limit);

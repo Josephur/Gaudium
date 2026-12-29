@@ -772,17 +772,6 @@ pub fn path_tensors(tensors: &[String], prefixes: &[String], acts: &BTreeMap<Str
     out
 }
 
-/// The names an engine whose tapped tensors are compiler intermediates exposes in its step
-/// graphs (`GraphBuilder::expose`): every tapped tensor, and each with the name prefix of a slot
-/// of a batched step (`slot_prefixes`). A graph exposes the ones it has.
-pub fn exposed_names(tensors: &[String], slot_prefixes: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = tensors.to_vec();
-    for p in slot_prefixes {
-        out.extend(tensors.iter().map(|t| format!("{p}{t}")));
-    }
-    out
-}
-
 /// [`Taps::launch`] of a load's taps; without taps, the tensors' own buffers (slot 0) in the
 /// first pair, nothing counted. (An engine that picks a prepared tap launch by `slot` must find
 /// the untapped launch there: no other slot is prepared without taps.)
@@ -1631,9 +1620,8 @@ impl Taps {
         let (nkv, elem) = (m.nkv, kv_cache::elem_bytes(m.kv_dtype));
         let row1 = m.dh * elem;
         let positions = valid.min(65_536);
-        const RECORD_KIND_KEYS: u32 = 3;
         let mut record = Vec::new();
-        record.extend_from_slice(&RECORD_KIND_KEYS.to_le_bytes());
+        record.extend_from_slice(&tap_file::RECORD_KIND_END.to_le_bytes());
         record.extend_from_slice(&(units.len() as u32).to_le_bytes());
         for l in units {
             let cache = m.key_cache(l, |n| kv_addr.get(n).copied()).map_err(|e| format!("tap capture: {e}"))?;

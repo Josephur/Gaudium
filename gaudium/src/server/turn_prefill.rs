@@ -290,26 +290,29 @@ pub(super) fn told(m: &RegisteredModel, direct: bool) -> String {
 
 /// The thread that reads ahead once the pause is over. It ends when `stopping` says so.
 pub(super) fn spawn(state: Arc<AppState>, stopping: impl Fn() -> bool + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new().name("turn-prefill".into()).spawn(move || {
-        let turn = &state.turn;
-        while !stopping() {
-            let wait = if turn.pending() {
-                // (behind the pause it also waits for the requests at work, which wake nobody)
-                let left = turn.pause.saturating_sub(state.slot.lock().unwrap().last_activity.elapsed());
-                if left.is_zero() {
-                    state.idle_work();
+    crate::threads::spawn_os(
+        std::thread::Builder::new().name("turn-prefill".into()),
+        move || {
+            let turn = &state.turn;
+            while !stopping() {
+                let wait = if turn.pending() {
+                    // (behind the pause it also waits for the requests at work, which wake nobody)
+                    let left = turn.pause.saturating_sub(state.slot.lock().unwrap().last_activity.elapsed());
+                    if left.is_zero() {
+                        state.idle_work();
+                    }
+                    left.max(Duration::from_millis(50))
+                } else {
+                    Duration::from_secs(1)
+                };
+                let mut woken = turn.woken.0.lock().unwrap();
+                if !*woken {
+                    woken = turn.woken.1.wait_timeout(woken, wait).unwrap().0;
                 }
-                left.max(Duration::from_millis(50))
-            } else {
-                Duration::from_secs(1)
-            };
-            let mut woken = turn.woken.0.lock().unwrap();
-            if !*woken {
-                woken = turn.woken.1.wait_timeout(woken, wait).unwrap().0;
+                *woken = false;
             }
-            *woken = false;
-        }
-    })
+        },
+    )
 }
 
 /// A card operation's claim on the card while it waits for the operation lock: a running turn

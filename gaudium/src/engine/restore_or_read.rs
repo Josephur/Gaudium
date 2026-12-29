@@ -423,7 +423,7 @@ impl Drive {
             job(&own);
             own.aside.store(false, Relaxed);
         };
-        if std::thread::Builder::new().name("prompt-aside".into()).spawn(run).is_err() {
+        if crate::threads::spawn_os(std::thread::Builder::new().name("prompt-aside".into()), run).is_err() {
             self.aside.store(false, Relaxed);
         }
     }
@@ -478,10 +478,13 @@ impl Drive {
         let [waits, reads] = End::pair(&self.hanging);
         let (stores, ids) = (Arc::clone(&self.stores), prompt.to_vec());
         let mut incoming = Incoming::new(parts, answers, self.clock.clone(), waits);
-        let started = std::thread::Builder::new().name("prompt-read".into()).spawn(move || {
-            let _reads = reads;
-            let _ = read_file(&stores[form], &ids, above, tile, &tx, &rx);
-        });
+        let started = crate::threads::spawn_os(
+            std::thread::Builder::new().name("prompt-read".into()),
+            move || {
+                let _reads = reads;
+                let _ = read_file(&stores[form], &ids, above, tile, &tx, &rx);
+            },
+        );
         if let Err(e) = started {
             return not_looked_for(&format!("no thread for it: {e}"));
         }

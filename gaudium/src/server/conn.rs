@@ -252,11 +252,12 @@ impl Conn {
                 }
             }
         };
-        thread::Builder::new()
-            .name("gaudium-client-watch".into())
-            .spawn(watch)
-            .ok()
-            .map(|_| ClientWatch(guard))
+        crate::threads::spawn_os(
+            thread::Builder::new().name("gaudium-client-watch".into()),
+            watch,
+        )
+        .ok()
+        .map(|_| ClientWatch(guard))
     }
 
     /// Tells a plain-HTTP client that nothing more will be written (a TCP half close), so it can

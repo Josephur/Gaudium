@@ -86,7 +86,7 @@ impl Queue {
         let left_out = Arc::new(AtomicU64::new(0));
         let missing = Arc::clone(&left_out);
         let run = move || writes(&from, &mut log, &missing, slow);
-        std::thread::Builder::new().name("gaudium-log".into()).spawn(run).ok()?;
+        crate::threads::spawn_os(std::thread::Builder::new().name("gaudium-log".into()), run).ok()?;
         Some(Self { to, left_out })
     }
 

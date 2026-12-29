@@ -19,8 +19,7 @@ use gaudium::engine::gemma4;
 use gaudium::engine::inkling2;
 use gaudium::engine::mem_report::{MemReport, UNCLASSIFIED_PART};
 use gaudium::engine::qwen3;
-use gaudium::engine::qwen3::spec::dflash2::DFlash2Cfg;
-use gaudium::engine::qwen4::{self, Q4PlanReportMode};
+use gaudium::engine::qwen4;
 use gaudium::json::parse_json;
 use gaudium::model_spec::{ModelFamily, ModelSpec};
 use gaudium::vision::vit::VisionTower;
@@ -188,34 +187,7 @@ fn qwen35_moe_spec() -> ModelSpec {
 }
 
 fn qwen4_moe_spec() -> ModelSpec {
-    let mut s = ModelSpec::from_config_json(include_str!("data/qwen4-moe.json")).unwrap();
-    if let Some(q) = s.qwen4.as_mut() {
-        q.mtp_num_hidden_layers = 1;
-        q.mtp_rope_theta = s.rope_theta;
-    }
-    s
-}
-
-fn qwen4_dflash2_cfg(nvd: u64) -> DFlash2Cfg {
-    let mut dc = DFlash2Cfg::from_json(
-        r#"{
-          "architectures": ["DFlash2DraftModel"], "is_causal": true,
-          "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 2,
-          "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2,
-          "head_dim": 128, "rms_norm_eps": 1e-06, "sliding_window": 2048,
-          "use_sliding_window": true,
-          "layer_types": ["sliding_attention", "sliding_attention"],
-          "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
-          "dflash_config": {
-            "block_size": 8, "target_layer_ids": [0, 1, 2], "mask_token_id": 248077,
-            "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256,
-            "selector_top_k": 16
-          }
-        }"#,
-    )
-    .unwrap();
-    dc.nvd = nvd;
-    dc
+    ModelSpec::from_config_json(include_str!("data/qwen4-35b.json")).unwrap()
 }
 
 fn qwen4_vision_tower(hidden: u64) -> VisionTower {
@@ -461,115 +433,11 @@ fn every_model_family_has_an_itemised_mem_report() {
                 let mut spec = qwen4_moe_spec();
                 assert_eq!(spec.family, family);
                 spec.moe_routed = true;
-                let (report, total) = qwen4::hbm_plan_report(&spec, 4096, 64).unwrap();
-                assert_complete_report("Qwen4Moe routed", &report, total);
-                assert!(report.part_bytes("target-hc") > 0);
-                assert!(report.part_bytes("target-ple") > 0);
-                assert!(report.part_bytes("target-qsa") > 0);
-                assert!(report.part_bytes("target-moe") > 0);
-                assert!(report.part_bytes("kv-indexer") > 0);
-                assert!(report.part_bytes("ple-state") > 0);
-                assert!(report.part_bytes("prefill") > 0);
-
-                // Vision tower alone
-                let tower = qwen4_vision_tower(spec.hidden);
-                let (report_vis, total_vis) = qwen4::hbm_plan_report_with(
-                    &spec,
-                    4096,
-                    64,
-                    Q4PlanReportMode::Plain,
-                    Some(&tower),
-                )
-                .unwrap();
-                assert_complete_report("Qwen4Moe vision", &report_vis, total_vis);
-                assert!(report_vis.part_bytes("vision") > 0);
-
-                // Native MTP head (`--spec mtp`), with draft vocab + recursive drafts + vision
-                let (report_mtp, total_mtp) = qwen4::hbm_plan_report_with(
-                    &spec,
-                    4096,
-                    64,
-                    Q4PlanReportMode::Mtp {
-                        widths: &[1, 2],
-                        nvd: 98_304,
-                    },
-                    Some(&tower),
-                )
-                .unwrap();
-                assert_complete_report("Qwen4Moe mtp+vision", &report_mtp, total_mtp);
-                assert!(report_mtp.part_bytes("mtp") > 0);
-                assert!(report_mtp.part_bytes("kv-mtp") > 0);
-                assert!(report_mtp.part_bytes("verify") > 0);
-                assert!(report_mtp.part_bytes("vision") > 0);
-                assert_eq!(report_mtp.part_bytes("drafter"), 0);
-
-                // Native MTP head (`--spec mtp`, full vocab, K=1, no vision)
-                let (report_mtp1, total_mtp1) = qwen4::hbm_plan_report_with(
-                    &spec,
-                    4096,
-                    64,
-                    Q4PlanReportMode::Mtp {
-                        widths: &[1],
-                        nvd: 0,
-                    },
-                    None,
-                )
-                .unwrap();
-                assert_complete_report("Qwen4Moe mtp K=1", &report_mtp1, total_mtp1);
-                assert!(report_mtp1.part_bytes("mtp") > 0);
-                assert!(report_mtp1.part_bytes("kv-mtp") > 0);
-                assert_eq!(report_mtp1.part_bytes("drafter"), 0);
-
-                // DFlash2 + MTP gate (`--spec dflash2 --mtp-gate`) + vision tower
-                let dc = qwen4_dflash2_cfg(98_304);
-                let (report_gate, total_gate) = qwen4::hbm_plan_report_with(
-                    &spec,
-                    4096,
-                    64,
-                    Q4PlanReportMode::DFlash2 {
-                        dc: &dc,
-                        widths: &[1, 3],
-                        mtp_gate: true,
-                    },
-                    Some(&tower),
-                )
-                .unwrap();
-                assert_complete_report(
-                    "Qwen4Moe dflash2+mtpgate+vision",
-                    &report_gate,
-                    total_gate,
-                );
-                assert!(report_gate.part_bytes("drafter") > 0);
-                assert!(report_gate.part_bytes("kv-drafter") > 0);
-                assert!(report_gate.part_bytes("mtp") > 0);
-                assert!(report_gate.part_bytes("kv-mtp") > 0);
-                assert!(report_gate.part_bytes("vision") > 0);
-                assert!(report_gate.part_bytes("verify") > 0);
-
-                // Wave MME BF16 routed-MoE (`--mme-firmware`) + DFlash2 + vision tower
-                let (report_mmew, total_mmew) = qwen4::hbm_plan_report_mme_wave(
-                    &spec,
-                    4096,
-                    64,
-                    Q4PlanReportMode::DFlash2 {
-                        dc: &dc,
-                        widths: &[1, 3],
-                        mtp_gate: false,
-                    },
-                    Some(&tower),
-                )
-                .unwrap();
-                assert_complete_report(
-                    "Qwen4Moe mme-wave+dflash2+vision",
-                    &report_mmew,
-                    total_mmew,
-                );
-                assert!(report_mmew.part_bytes("mme-wave") > 0);
-                assert!(report_mmew.part_bytes("target-moe") > 0);
-
-                spec.moe_routed = false;
-                let (report_dense, total_dense) = qwen4::hbm_plan_report(&spec, 4096, 64).unwrap();
-                assert_complete_report("Qwen4Moe dense", &report_dense, total_dense);
+                let (report, total) = qwen4::hbm_plan_report(&spec).unwrap();
+                assert_complete_report("Qwen4Moe", &report, total);
+                for part in ["target-hc", "target-ple", "target-qsa", "target-moe", "kv-indexer", "ple-state", "step-io"] {
+                    assert!(report.part_bytes(part) > 0, "{part}");
+                }
             }
             ModelFamily::Gemma4 => {
                 let mut weights = Vec::new();

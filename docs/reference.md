@@ -408,11 +408,10 @@ Usage:
   gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
                                             Replay BF16 hyper-connections with a private
                                             H6 table under a separate stock SCAL lease.
-  GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
-                                            for --q4-direct-hot or --q4-direct-hc.
-  GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
-                                            --generate run with Wave MME and no draft.
-                                            Contains weights and prompt-derived data.
+  GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12
+                                            Retired: a start that has one says so and goes
+                                            on. No build records a <capture> of the Qwen4
+                                            replays above any more. They read existing files.
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
@@ -726,7 +725,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         loads an engine again (a server after an idle release or with
                         another model) writes taps-2.bin, taps-3.bin, ... and leaves
                         the earlier files as they are. One lane (--parallel 1). Slows
-                        decode
+                        decode. Give both capture options before --generate or --serve.
+                        Direct Qwen3 and Gemma 4 capture post-layer output rows
+                        (L<l>_out) on one BF16 lane. A file error disables capture
+                        for that load and is logged.
   --tap-capture-tensors <a,b,..>
                         The step tensors to capture, each by the model's own name:
                         L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,
