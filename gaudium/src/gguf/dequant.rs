@@ -88,9 +88,8 @@ const IQ4NL: [i8; 16] = [
 ];
 
 /// The grid tables of the grid-codebook types.
-mod grids {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../third_party/gguf-iq-grids/grids.rs"));
-}
+#[path = "../../../third_party/gguf-iq-grids/grids.rs"]
+mod grids;
 
 /// The sign byte of a 7-bit index: bit 7 makes the number of minus signs even.
 #[inline]

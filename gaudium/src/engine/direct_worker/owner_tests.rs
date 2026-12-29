@@ -225,7 +225,7 @@ fn test_worker(mode: &str) -> Worker {
     Worker {
         // (a load without a drafter)
         ds: dspine::Client::qwen4(&EngineConfig::new("model".into(), "kernels".into()), &crate::engine::qwen4::tests::spec_35b(), None, false).unwrap(),
-        child,
+        child: direct_left::Launched::for_test(child),
         link,
         spec: spec_35b(),
         state: State::Idle,
@@ -578,7 +578,7 @@ fn ready_digest_mismatch_closes_child_cleanly() {
     let teardown = Teardown::default();
     let mut worker = Worker {
         ds: dspine::Client::qwen4(&EngineConfig::new("model".into(), "kernels".into()), &crate::engine::qwen4::tests::spec_35b(), None, false).unwrap(),
-        child,
+        child: direct_left::Launched::for_test(child),
         link: Link::new(parent).unwrap(),
         spec: spec_35b(),
         state: State::Busy,

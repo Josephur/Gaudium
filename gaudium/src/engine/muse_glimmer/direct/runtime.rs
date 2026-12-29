@@ -27,7 +27,7 @@ use crate::engine::direct_pages::{
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
 use crate::engine::direct_close::release_and_close;
-use crate::engine::direct_prefix::{each, short_of_pages};
+use crate::engine::direct_prefix::{each, preparation_context, short_of_pages};
 use crate::engine::direct_refusal::{Ended, Held};
 use crate::engine::direct_row_list;
 use crate::engine::direct_select::SelectTexts;
@@ -2283,7 +2283,7 @@ pub(super) fn prepare_decode_chunk_dag(
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let nodes = decode_chunk_nodes(b, rk, views, src, pages, first)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// What every operation of a window layer, of a full-attention layer with one page of keys, and of the readout takes by itself, in
@@ -2451,7 +2451,7 @@ fn prepare_decode_quad_dag(
         pipe.finish(&mut nodes);
         emit_combine(&mut nodes, &mut prev_combine, DECODE_QUAD_CHUNKS - 1)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// Group `g` of four layers: the end of the full-attention layer below it, its window layers, and its full-attention layer up to the
@@ -2501,7 +2501,7 @@ pub(super) fn prepare_decode_group(
             nodes[start].after.push(t);
         }
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &marks, &what)?, skip))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// The end of the last layer of a drafted step, and the readout of its rows with the kernels `wide`.
@@ -2523,7 +2523,7 @@ pub(super) fn prepare_decode_end(
         append_part(&mut nodes, build_block_readout_nodes(b, bound, wide, texts, layout, v.t)?);
         nodes[first].after.push(first - 1);
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2625,7 +2625,7 @@ fn prepare_decode_plan_with(
                 let mut nodes = Vec::with_capacity(112);
                 append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, l, (!is_full).then_some(0), Some(l + 1), lbf16_arg)?;
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-            }).map_err(|e| format!("{what} prep: {e}"))?
+            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
         }
         Part::Pre(l) => {
             let is_full = is_full_layer(l);
@@ -2637,7 +2637,7 @@ fn prepare_decode_plan_with(
                     append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
                 }
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-            }).map_err(|e| format!("{what} prep: {e}"))?
+            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
         }
         Part::Tail => session.prepare_tiled_windows_reusing(&reuse, |b| {
             let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 112 } else { 24 });
@@ -3295,7 +3295,7 @@ fn prepare_pf_pages_dag(
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let nodes = pf_page_nodes(b, rk, layout, src, pages, first)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// The operations of [`prepare_pf_pages_dag`].
@@ -3391,7 +3391,7 @@ fn prepare_pf_edma_stage_dags(session: &mut DagSession, layout: &ModelLayout) ->
                     pg.stage_cursor,
                 )?;
                 Ok(ops.into_iter().map(|op| Node { op, after: vec![] }).collect())
-            }).map_err(|e| format!("pf_edma_stage[{l},{c}] prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("pf_edma_stage[{l},{c}] prep: {e}")))?);
         }
         all.push(stages);
     }
@@ -3657,7 +3657,7 @@ pub(super) fn prepare_prefill_dags_with(
                     )?;
                     append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, &tv, l)?;
                     Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_pre)?, skip))
-                }).map_err(|e| format!("{what_pre} prep: {e}"))?);
+                }).map_err(|e| preparation_context(e, |e| format!("{what_pre} prep: {e}")))?);
                 let what_post = format!("pf_lbf16_swa_post[{l}]");
                 grp_dags.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
                     let mut nodes = Vec::with_capacity(112);
@@ -3665,7 +3665,7 @@ pub(super) fn prepare_prefill_dags_with(
                         &mut nodes, b, bound, slots, texts, layout, steer, l, tv.ao_in(), &[], Some(l + 1), ctx, banks, *tile_outs,
                     )?;
                     Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_post)?, skip))
-                }).map_err(|e| format!("{what_post} prep: {e}"))?);
+                }).map_err(|e| preparation_context(e, |e| format!("{what_post} prep: {e}")))?);
             }
             let what_fp = format!("pf_lbf16_full_pre[{full_l}]");
             grp_dags.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
@@ -3676,7 +3676,7 @@ pub(super) fn prepare_prefill_dags_with(
                     ctx, banks, *tile_outs,
                 )?;
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_fp)?, skip))
-            }).map_err(|e| format!("{what_fp} prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("{what_fp} prep: {e}")))?);
             pf_group_pre.push(grp_dags);
 
             let what_post = format!("pf_lbf16_post[{g}]");
@@ -3688,7 +3688,7 @@ pub(super) fn prepare_prefill_dags_with(
                     &mut nodes, b, bound, slots, texts, layout, steer, full_l, tv.ao_in(), &[ao_id], None, ctx, banks, *tile_outs,
                 )?;
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_post)?, skip))
-            }).map_err(|e| format!("{what_post} prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("{what_post} prep: {e}")))?);
         } else {
             let dag = session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
                 let (mut nodes, mut est) = (Vec::with_capacity(256), Vec::with_capacity(256));
@@ -3711,7 +3711,7 @@ pub(super) fn prepare_prefill_dags_with(
                     copied = append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, l, Some(l + 1))?;
                 }
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_group_pre[{g}]"))?, skip))
-            }).map_err(|e| format!("pf_group_pre[{g}] prep: {e}"))?;
+            }).map_err(|e| preparation_context(e, |e| format!("pf_group_pre[{g}] prep: {e}")))?;
             pf_group_pre.push(vec![dag]);
 
             pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
@@ -3721,7 +3721,7 @@ pub(super) fn prepare_prefill_dags_with(
                 append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, full_l, None)?;
                 let marks = vec![(0, "the end of the attention".to_string()), (1, "the output and MLP".to_string())];
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
-            }).map_err(|e| format!("pf_post[{g}] prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("pf_post[{g}] prep: {e}")))?);
         }
 
         let mut c0_vec = Vec::with_capacity(PF_PAGES);
@@ -3963,7 +3963,7 @@ fn prepare_prefill_pair_dags(
                 let merged = mg_merge_pair(b, [build(0)?, build(1)?], &reuse, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             });
-            programs.push(dag.map_err(|e| format!("pf_pair s{i}[{g}] prep: {e}"))?);
+            programs.push(dag.map_err(|e| preparation_context(e, |e| format!("pf_pair s{i}[{g}] prep: {e}")))?);
         }
         groups.push(programs.try_into().map_err(|_| "a group of a prompt pair has seven programs")?);
     }
