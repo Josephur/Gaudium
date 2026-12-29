@@ -344,6 +344,13 @@ class ShippedConfig(unittest.TestCase):
             self.assertTrue(any(r.get("quick") for r in rows))
             for r in rows:
                 self.assertIn(r["kind"], ("generate", "vision", "lanes"))
+                if r["kind"] == "lanes":
+                    args = r["serve_args"]
+                    slots = int(args[args.index("--parallel") + 1])
+                    total = int(args[args.index("--max-ctx") + 1])
+                    # The server splits one budget across all slots, in whole KV chunks.
+                    self.assertGreaterEqual(slots, 2, r["name"])
+                    self.assertGreaterEqual(total, slots * 4096, r["name"])
                 if r["kind"] == "generate":
                     self.assertTrue(set(r.get("prompts", names)) <= names, r["name"])
                     self.assertIn("golden", r)

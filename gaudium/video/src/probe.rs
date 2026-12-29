@@ -188,6 +188,16 @@ pub fn card_hbm() -> Result<Option<u64>, String> {
 /// One `DRM_IOCTL_HL_INFO` query of `op` on a control node, filling `out`. `None` when the node
 /// is missing or the driver refuses the query.
 fn info_at<T>(path: &Path, op: u32, out: &mut T) -> Option<()> {
+    // SAFETY: `out` is a repr(C) buffer of `size_of::<T>()` bytes that this call alone uses.
+    unsafe { info_into(path, op, (out as *mut T).cast(), u32::try_from(size_of::<T>()).ok()?) }
+}
+
+/// [`info_at`] for the buffer of any answer. C's variadic functions are called here and not in a generic
+/// function, with the types that C reads: the flags an `int`, the request an `unsigned long`, then a pointer.
+///
+/// # Safety
+/// `out` is valid for writes of `size` bytes.
+unsafe fn info_into(path: &Path, op: u32, out: *mut c_void, size: u32) -> Option<()> {
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: NUL-terminated path opened read-only on non-exclusive control device node.
     let raw_fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_CLOEXEC) };
@@ -195,13 +205,7 @@ fn info_at<T>(path: &Path, op: u32, out: &mut T) -> Option<()> {
         return None;
     }
     let fd = ControlFd(raw_fd);
-    let mut args = HlInfoArgs {
-        return_pointer: (out as *mut T) as u64,
-        return_size: u32::try_from(size_of::<T>()).ok()?,
-        op,
-        arg: 0,
-        pad: 0,
-    };
+    let mut args = HlInfoArgs { return_pointer: out as u64, return_size: size, op, arg: 0, pad: 0 };
     // SAFETY: `fd.0` is valid, `args` points to initialized `HlInfoArgs` and to `out`, a
     // repr(C) buffer of `return_size` bytes.
     let rc = unsafe { ioctl(fd.0, DRM_IOCTL_HL_INFO, (&mut args as *mut HlInfoArgs) as *mut c_void) };
