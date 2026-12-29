@@ -318,6 +318,29 @@ struct InlineModule {
     directories: Vec<(PathBuf, Features)>,
 }
 
+fn function_body(signature: &[(Tok, usize)]) -> Option<usize> {
+    let mut groups = 0;
+    let mut generics = 0;
+    for (i, (token, _)) in signature.iter().enumerate() {
+        match token {
+            Tok::Punct('{') if groups == 0 && generics == 0 => return Some(i),
+            Tok::Punct(';') if groups == 0 && generics == 0 => return None,
+            Tok::Punct('(' | '[' | '{') => groups += 1,
+            Tok::Punct(')' | ']' | '}') => groups -= 1,
+            Tok::Punct('<') if groups == 0 => generics += 1,
+            Tok::Punct('>')
+                if groups == 0
+                    && generics > 0
+                    && !(i > 0 && signature[i - 1].0 == Tok::Punct('-')) =>
+            {
+                generics -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct Tree {
     modules: BTreeSet<Module>,
@@ -353,6 +376,8 @@ impl Tree {
         let mut at = module.clone();
         let mut braces = Scope::new();
         let mut inline = Vec::<InlineModule>::new();
+        let mut functions = Vec::<(usize, Features)>::new();
+        let mut body_features = BTreeMap::new();
         let mut foreign = None;
         let mut paths = ModulePaths::default();
         let mut item_features = Features::default();
@@ -367,16 +392,35 @@ impl Tree {
             let inherited = inline
                 .last()
                 .map_or(&module_features, |frame| &frame.features);
-            let features = || inherited.and(&item_features);
+            let item_gate = |parent: &Features| {
+                let gate = parent.and(&item_features);
+                if let Some((_, outer)) = functions.last() {
+                    gate.and(outer)
+                } else {
+                    gate
+                }
+            };
+            let features = || item_gate(inherited);
             let site = || Site {
                 file: file.to_owned(),
                 module: at.clone(),
                 line: t[i].1,
             };
             match &t[i].0 {
-                Tok::Punct('{') => braces.push(i),
+                Tok::Punct('{') => {
+                    if let Some(gate) = body_features.remove(&i) {
+                        functions.push((braces.len(), gate));
+                    }
+                    braces.push(i);
+                }
                 Tok::Punct('}') => {
                     braces.pop();
+                    if functions
+                        .last()
+                        .is_some_and(|(depth, _)| *depth == braces.len())
+                    {
+                        functions.pop();
+                    }
                     if inline
                         .last()
                         .is_some_and(|frame| frame.depth == braces.len())
@@ -442,7 +486,7 @@ impl Tree {
                             self.modules.insert(name.clone());
                             let mut variants = Vec::new();
                             for (dir, gate) in directories {
-                                let gate = gate.and(&item_features);
+                                let gate = item_gate(gate);
                                 if paths.fixed.is_none() {
                                     variants
                                         .push((dir.join(child), gate.and(&paths.default_features)));
@@ -467,7 +511,7 @@ impl Tree {
                             at = name;
                         } else if punct(i + 2, ';') {
                             for (nested, gate) in directories {
-                                let gate = gate.and(&item_features);
+                                let gate = item_gate(gate);
                                 if gate.conflict {
                                     continue;
                                 }
@@ -555,6 +599,15 @@ impl Tree {
                             .push((site(), link_name.take().unwrap_or_else(|| name.clone())));
                     }
                 }
+                Tok::Word(w)
+                    if w == "fn"
+                        && item_features != Features::default()
+                        && matches!(t.get(i + 1), Some((Tok::Word(_), _))) =>
+                {
+                    if let Some(body) = function_body(&t[i + 2..]) {
+                        body_features.insert(i + 2 + body, features());
+                    }
+                }
                 Tok::Word(w) if t.get(i + 1).is_some_and(|x| x.0 == Tok::Sep) => {
                     let mut path = vec![w.clone()];
                     let mut end = i;
@@ -578,7 +631,12 @@ impl Tree {
                 _ => {}
             }
             paths = ModulePaths::default();
-            item_features = Features::default();
+            // A function's outer attributes precede qualifiers such as `async unsafe fn`.
+            if !matches!(&t[i].0, Tok::Word(w) if ["async", "const", "unsafe", "extern", "default"].contains(&w.as_str()))
+                && !(matches!(&t[i].0, Tok::Text(_)) && i > 0 && is(i - 1, "extern"))
+            {
+                item_features = Features::default();
+            }
             public = false;
             i += 1;
         }
@@ -651,8 +709,9 @@ impl Tree {
             self.references[source].path.clone(),
             Vec::new(),
             Features::default(),
+            0,
         )];
-        while let Some((index, path, trail, features)) = pending.pop() {
+        while let Some((index, path, trail, features, glob_tail)) = pending.pop() {
             if trail.contains(&index) {
                 continue;
             }
@@ -693,6 +752,7 @@ impl Tree {
                                 [&self.references[id].path, &path[1..]].concat(),
                                 trail.clone(),
                                 features.clone(),
+                                glob_tail,
                             ));
                         }
                         continue;
@@ -706,21 +766,42 @@ impl Tree {
                 }
                 None => continue,
             };
-            // Follow aliases even when they were named through an absolute or parent path.
-            for j in 0..target.len() {
-                if let Some(ids) =
-                    self.imports
-                        .get(&(target[..j].to_vec(), Scope::new(), target[j].clone()))
-                {
-                    for &id in ids {
-                        pending.push((
-                            id,
-                            [&self.references[id].path, &target[j + 1..]].concat(),
-                            trail.clone(),
-                            features.clone(),
-                        ));
+            // A glob lookup appends a name before it knows where the namespace lives.
+            // Only that namespace can be followed until it resolves to a scanned module.
+            let namespace_end = target.len() - glob_tail;
+            let glob_tail = if self.modules.contains(&target[..namespace_end]) {
+                0
+            } else {
+                glob_tail
+            };
+            // A named alias replaces one component. A glob forwards the entire suffix
+            // to the re-exported namespace, where a name or another glob can resolve it.
+            for j in 0..target.len() - glob_tail {
+                for (name, suffix, glob) in [
+                    (target[j].as_str(), &target[j + 1..], false),
+                    ("*", &target[j..], true),
+                ] {
+                    if let Some(ids) =
+                        self.imports
+                            .get(&(target[..j].to_vec(), Scope::new(), name.to_owned()))
+                    {
+                        for &id in ids {
+                            let import = &self.references[id];
+                            if !glob || import.import.as_ref().is_some_and(|(_, public)| *public) {
+                                pending.push((
+                                    id,
+                                    [import.path.as_slice(), suffix].concat(),
+                                    trail.clone(),
+                                    features.clone(),
+                                    if glob { suffix.len() } else { glob_tail },
+                                ));
+                            }
+                        }
                     }
                 }
+            }
+            if glob_tail != 0 {
+                continue;
             }
             for j in 1..=target.len() {
                 if let Some(origins) = self.override_targets.get(&target[..j]) {
@@ -1426,11 +1507,94 @@ fn wildcard_exports_cannot_hide_a_family_dependency() {
         )],
     );
     let bad = engine_violations(&tree, false);
-    assert_eq!(bad.len(), 1, "{bad:#?}");
-    assert!(
-        bad.iter().any(|edge| edge
-            .ends_with("[facade] -> engine::qwen4: wildcard re-export crosses model ownership")),
-        "{bad:#?}"
+    assert_eq!(
+        bad,
+        BTreeSet::from([
+            "src/lib.rs:4 [facade] -> engine::qwen4: wildcard re-export crosses model ownership"
+                .to_owned(),
+            "src/lib.rs:10 [engine::qwen3] -> engine::qwen4::execute: sibling family dependency"
+                .to_owned(),
+        ])
+    );
+}
+
+#[test]
+fn public_glob_chains_resolve_named_re_exports() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod bridge {
+            pub use crate::engine::qwen4::run;
+            pub fn shared() {}
+        }
+        mod relay { pub use crate::bridge::*; }
+        mod facade { pub use crate::relay::*; }
+        mod engine {
+            pub mod qwen4 { pub fn run() {} }
+            mod qwen3 {
+                fn probe() {
+                    crate::facade::shared();
+                    crate::facade::run();
+                }
+            }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(
+        bad,
+        BTreeSet::from([
+            "src/lib.rs:13 [engine::qwen3] -> engine::qwen4::run: sibling family dependency"
+                .to_owned()
+        ])
+    );
+}
+
+#[test]
+fn feature_constraints_apply_inside_function_bodies() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod neutral { pub fn run() {} }
+        mod facade {
+            #[cfg(feature = "demo")]
+            pub use crate::engine::qwen4::run;
+            #[cfg(not(feature = "demo"))]
+            pub use crate::neutral::run;
+        }
+        mod engine {
+            pub mod qwen4 { pub fn run() {} }
+            mod qwen3 {
+                #[cfg(not(feature = "demo"))]
+                pub(crate) async unsafe fn fallback<F: Fn() -> u32>() {
+                    if true { crate::facade::run(); }
+                }
+                #[cfg(feature = "demo")]
+                fn enabled() {
+                    crate::facade::run();
+                }
+                fn either() {
+                    crate::facade::run();
+                }
+            }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(
+        bad,
+        BTreeSet::from([
+            "src/lib.rs:18 [engine::qwen3] -> engine::qwen4::run: sibling family dependency"
+                .to_owned(),
+            "src/lib.rs:21 [engine::qwen3] -> engine::qwen4::run: sibling family dependency"
+                .to_owned(),
+        ])
     );
 }
 
