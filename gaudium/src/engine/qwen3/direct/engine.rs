@@ -1454,9 +1454,9 @@ impl GenEngine for Engine {
         } else {
             match &self.steer {
                 Some(st) => {
-                    let start = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start;
-                    steer_start_resolved = Some(start);
-                    match start {
+                    let res = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                    steer_start_resolved = Some(res);
+                    match res.start {
                         crate::engine::direct_steer::SteerStart::Fixed(local_dose) => {
                             let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
                             let snap = crate::engine::direct_steer::InitialDose::snapshot(

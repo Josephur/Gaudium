@@ -1023,7 +1023,10 @@ impl Client {
         if suppress_insight {
             crate::engine::direct_steer::note_untapped_insight(
                 p.insight.as_ref(),
-                steer_state.as_ref().map(|s| s.2),
+                steer_state.as_ref().map(|s| crate::engine::direct_steer::ResolvedStart {
+                    start: s.2,
+                    prior_verdict: s.4,
+                }),
             );
         }
         w.tag((p.insight.is_some() && !suppress_insight) as u8)?;

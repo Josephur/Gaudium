@@ -958,7 +958,10 @@ impl Proxy {
         if !self.tapped {
             crate::engine::direct_steer::note_untapped_insight(
                 p.insight.as_ref(),
-                steer_init.as_ref().map(|s| s.2),
+                steer_init.as_ref().map(|s| crate::engine::direct_steer::ResolvedStart {
+                    start: s.2,
+                    prior_verdict: s.3,
+                }),
             );
         }
         let p_insight = p.insight.as_ref().filter(|_| self.tapped);

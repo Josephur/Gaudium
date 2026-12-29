@@ -354,6 +354,16 @@ export function statusWord(control, st) {
   return st && st.armed ? 'auto-dim (armed)' : 'auto-dim';
 }
 
+// Empty-state note for MapCard ('map') and TensionCard ('tension'): a prompt-only reply
+// (Direct engines without per-token taps) says so instead of promising rows that never arrive.
+export function emptySteerNote(st, live, kind) {
+  if (st && st.prompt && !st.rows) {
+    return 'This model reports only the reading of the prompt.';
+  }
+  if (kind === 'tension') return live ? 'Waiting for the first tokens.' : 'The next reply is shaded token by token.';
+  return live ? 'Waiting for the first readings.' : 'The next reply fills the map.';
+}
+
 // ---- kept with a finished message ----
 
 // Only the newest STEER_KEEP tokens are kept (what the map and the strip draw), with the layers and calibration the

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { weightBody, steerOffered, steerUnavailable, activeSteerProps, resolveChatSteer, updateChatSteer, steerChipState, steerRequest, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
-  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS, mapRowH, doseMark } from '../js/lib/steer.js';
+  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, emptySteerNote, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS, mapRowH, doseMark } from '../js/lib/steer.js';
 import { buildBody } from '../js/lib/api.js';
 import { insightOffered, insightWanted, anyInsight, applyInsight } from '../js/lib/insight.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
@@ -451,6 +451,18 @@ test('a Direct prompt-only steering frame sets statusWord and survives steerSnap
   assert.ok(snapOff);
   assert.equal(verdict(snapOff, snapOff.info).armed, false);
   assert.equal(verdict(snapOff, snapOff.info).dose, 0);
+
+  // Prompt-only replies explain that only the prompt reading is reported (both live and after finish).
+  for (const live of [true, false]) {
+    for (const kind of ['map', 'tension']) {
+      assert.equal(emptySteerNote(st, live, kind), 'This model reports only the reading of the prompt.');
+      assert.equal(emptySteerNote(snap, live, kind), 'This model reports only the reading of the prompt.');
+    }
+  }
+  assert.equal(emptySteerNote(null, true, 'map'), 'Waiting for the first readings.');
+  assert.equal(emptySteerNote(null, false, 'map'), 'The next reply fills the map.');
+  assert.equal(emptySteerNote(null, true, 'tension'), 'Waiting for the first tokens.');
+  assert.equal(emptySteerNote(null, false, 'tension'), 'The next reply is shaded token by token.');
 });
 
 test('live weight changes are model-wide and never turn on token readouts', () => {

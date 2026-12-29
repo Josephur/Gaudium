@@ -2149,9 +2149,9 @@ impl Engine {
             Some(_) => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             None => match &self.steer {
                 Some(st) => {
-                    let start = direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start;
-                    steer_start_resolved = Some(start);
-                    match start {
+                    let res = direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                    steer_start_resolved = Some(res);
+                    match res.start {
                         direct_steer::SteerStart::Fixed(d) => {
                             let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
                             let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));

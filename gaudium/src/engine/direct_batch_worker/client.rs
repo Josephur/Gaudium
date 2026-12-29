@@ -588,7 +588,10 @@ impl GenEngine for Proxy {
             if !self.tapped {
                 super::super::direct_steer::note_untapped_insight(
                     p.insight.as_ref(),
-                    steer_state.as_ref().map(|s| s.2),
+                    steer_state.as_ref().map(|s| super::super::direct_steer::ResolvedStart {
+                        start: s.2,
+                        prior_verdict: s.4,
+                    }),
                 );
                 p_wire.insight = None;
             }
@@ -785,7 +788,7 @@ impl GenEngine for Proxy {
                     }
                 }
                 let mut admits = Vec::new();
-                let mut admit_steers: Vec<(usize, super::super::direct_steer::SteerStart)> = Vec::new();
+                let mut admit_steers: Vec<(usize, super::super::direct_steer::ResolvedStart)> = Vec::new();
                 while !exclusive_active {
                     if active.iter().all(|s| s.is_some()) {
                         break;
@@ -879,7 +882,10 @@ impl GenEngine for Proxy {
                             if let Some((follows, ver, start, last_dose, prior_verdict)) = init_steer {
                                 let probing = matches!(start, super::super::direct_steer::SteerStart::Auto { .. });
                                 lane_steer[free_idx] = Some((follows, ver, last_dose, prior_verdict, probing));
-                                admit_steers.push((free_idx, start));
+                                admit_steers.push((
+                                    free_idx,
+                                    super::super::direct_steer::ResolvedStart { start, prior_verdict },
+                                ));
                             } else {
                                 lane_steer[free_idx] = None;
                             }
@@ -939,8 +945,8 @@ impl GenEngine for Proxy {
                     }
                 }
                 let send_res = (|| -> io::Result<()> {
-                    for &(idx, start) in &admit_steers {
-                        match start {
+                    for &(idx, resolved) in &admit_steers {
+                        match resolved.start {
                             super::super::direct_steer::SteerStart::Fixed(dose) => {
                                 self.link.tag(STEER_DOSE)?;
                                 self.link.send_u64(idx as u64)?;
@@ -971,8 +977,8 @@ impl GenEngine for Proxy {
                         self.link.send_u64(*idx as u64)?;
                         let stripped = if !self.tapped {
                             if let Some(tap) = &job.params.insight {
-                                let start = admit_steers.iter().find(|&&(i, _)| i == *idx).map(|&(_, s)| s);
-                                super::super::direct_steer::note_untapped_insight(Some(tap), start);
+                                let resolved = admit_steers.iter().find(|&&(i, _)| i == *idx).map(|&(_, r)| r);
+                                super::super::direct_steer::note_untapped_insight(Some(tap), resolved);
                                 let mut p = job.params.clone();
                                 p.insight = None;
                                 Some(p)

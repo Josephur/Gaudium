@@ -2078,6 +2078,7 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
         assert_eq!(verdicts_sent.load(Ordering::Relaxed), 1, "resumed run must not emit a second verdict");
         assert_eq!(dose_calls.load(Ordering::Relaxed), doses_before + 1);
         assert!(tap_auto.drain().is_empty(), "resumed run must not emit a duplicate prompt frame");
+        assert!(tap_auto.take_no_readout().is_none(), "resumed auto run must not emit NO_READOUT_REASON");
 
         // Mode::Auto WITHOUT insight: 1 verdict for req.set_verdict, zero insight taps touched.
         let req_no_ins = Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }));

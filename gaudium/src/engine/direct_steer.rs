@@ -781,14 +781,18 @@ pub(crate) fn record_prompt_verdict(
 }
 
 /// Records [`NO_READOUT_REASON`] on an untapped Direct load when a streamed request asked for
-/// `gaudium_insight`, unless the request runs a `Mode::Auto` prompt-boundary probe (which emits
-/// its own `prompt: true` steering frame without NIC taps).
+/// `gaudium_insight`, unless the request runs a `Mode::Auto` prompt-boundary probe or resumes a
+/// reply that already recorded a `Mode::Auto` prompt verdict on Run 1 (so a resumed run never
+/// appends a contradictory `unavailable` banner after the prompt frame).
 pub(crate) fn note_untapped_insight(
     tap: Option<&crate::nic::insight::InsightTap>,
-    start: Option<SteerStart>,
+    resolved: Option<ResolvedStart>,
 ) {
     if let Some(t) = tap {
-        if !matches!(start, Some(SteerStart::Auto { .. })) {
+        let has_prompt_frame = resolved.is_some_and(|r| {
+            matches!(r.start, SteerStart::Auto { .. }) || r.prior_verdict.is_some()
+        });
+        if !has_prompt_frame {
             t.no_readout(NO_READOUT_REASON);
         }
     }
@@ -2206,12 +2210,24 @@ pub(crate) mod tests {
         record_prompt_verdict(&st, Some(&req_no_tap), None, v_prompt);
         assert_eq!(req_no_tap.begin_run(), Some(true));
 
-        // note_untapped_insight suppresses NO_READOUT_REASON only for Mode::Auto probes.
+        // note_untapped_insight suppresses NO_READOUT_REASON for Mode::Auto probes and resumed Auto runs.
         let t_auto = crate::nic::insight::InsightTap::new();
-        note_untapped_insight(Some(&t_auto), Some(SteerStart::Auto { reading: None, verdict_row: 3 }));
+        note_untapped_insight(
+            Some(&t_auto),
+            Some(ResolvedStart { start: SteerStart::Auto { reading: None, verdict_row: 3 }, prior_verdict: None }),
+        );
         assert!(t_auto.take_no_readout().is_none());
+        let t_resumed = crate::nic::insight::InsightTap::new();
+        note_untapped_insight(
+            Some(&t_resumed),
+            Some(ResolvedStart { start: SteerStart::Fixed(1.25), prior_verdict: Some(true) }),
+        );
+        assert!(t_resumed.take_no_readout().is_none());
         let t_fixed = crate::nic::insight::InsightTap::new();
-        note_untapped_insight(Some(&t_fixed), Some(SteerStart::Fixed(1.0)));
+        note_untapped_insight(
+            Some(&t_fixed),
+            Some(ResolvedStart { start: SteerStart::Fixed(1.0), prior_verdict: None }),
+        );
         assert_eq!(t_fixed.take_no_readout().as_deref(), Some(NO_READOUT_REASON));
     }
 }
