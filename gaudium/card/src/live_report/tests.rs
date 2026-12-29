@@ -1135,10 +1135,20 @@ fn startup_and_request_updates_are_written_by_the_worker() {
 fn stalled_metadata(name: &str) -> (PathBuf, PathBuf) {
     let (root, dir) = lock_root(name);
     hold(&root, OWNER);
+    block_metadata(&root);
+    (root, dir)
+}
+
+fn block_metadata(root: &Path) {
     let meta = root.join(".meta");
     fs::remove_file(&meta).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(&meta).status().unwrap().success());
-    (root, dir)
+}
+
+fn read_metadata_fifo(root: &Path) -> fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NONBLOCK: i32 = 0o4000;
+    fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(root.join(".meta")).unwrap()
 }
 
 #[test]
@@ -1165,14 +1175,9 @@ fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state
     });
 
     let started = path.recv_timeout(Duration::from_secs(2));
-    let reader = || {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NONBLOCK: i32 = 0o4000;
-        fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(root.join(".meta")).unwrap()
-    };
     let Ok(path) = started else {
         drop(begin);
-        let _reader = reader();
+        let _reader = read_metadata_fifo(&root);
         caller.join().unwrap();
         panic!("reporter construction waited for the destination");
     };
@@ -1180,7 +1185,7 @@ fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state
     begin.send(()).unwrap();
     let result = answer.recv_timeout(Duration::from_secs(2));
     let old = fs::read_to_string(&path).unwrap();
-    let _reader = reader();
+    let _reader = read_metadata_fifo(&root);
     assert!(result.is_ok(), "the reporting caller waited for the destination");
     assert!(!old.contains(r#""request_seq":1"#), "the writer was still in its first write");
 
@@ -1197,7 +1202,6 @@ fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state
 
 #[test]
 fn a_stalled_destination_does_not_block_reporter_teardown() {
-    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::mpsc;
 
     let (root, dir) = stalled_metadata("stall-drop");
@@ -1223,13 +1227,123 @@ fn a_stalled_destination_does_not_block_reporter_teardown() {
         drop(stop);
         Err(mpsc::RecvTimeoutError::Timeout)
     };
-    const O_NONBLOCK: i32 = 0o4000;
-    let _reader = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK)
-        .open(root.join(".meta")).unwrap();
+    let _reader = read_metadata_fifo(&root);
     caller.join().unwrap();
     assert!(result.is_ok(), "reporter teardown waited for the blocked writer");
     let path = path.unwrap();
     assert!(wait_for(|| !path.exists()), "the writer never removed the closed record");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_detached_writer_removes_the_hbm_sidecar_before_releasing_the_owner() {
+    let (root, dir) = lock_root("shm-detach");
+    hold(&root, OWNER);
+    let shm = root.join("mem_usage");
+    let path = dir.join("status.json");
+    let state = Arc::new(Mutex::new(State::new("test".into(), "v1".into(), "engine".into(), OWNER.into())));
+    let w = Arc::new(writer::Writer::new(
+        Arc::clone(&state), true, path.clone(), dir.join(".status.tmp"), None, Some(root.clone()),
+        Some(root.join("holder")), Some(root.join(".holder.tmp")), Some(OWNER.into()), Some(shm.clone()),
+    ));
+    let run = Arc::clone(&w);
+    let rep = LiveReporter {
+        worker: Some(thread::spawn(move || run.run())),
+        shared: Some(Arc::new(Shared {
+            state, writer: Some(w), sink: Mutex::new(None), model: Mutex::new(None), meter: Mutex::new(None),
+        })),
+    };
+    rep.set_hbm_bytes(5, 0, 0, 0, 0);
+    rep.flush_for_test();
+    assert!(shm.is_file());
+    block_metadata(&root);
+    rep.set_phase("closing", "test cleanup");
+    assert!(wait_for(|| fs::read_to_string(&path).is_ok_and(|s| s.contains("test cleanup"))));
+    drop(rep);
+    let removed_at_drop = !shm.exists();
+    let _reader = read_metadata_fifo(&root);
+    LiveReporter::wait_for_removal_for_test(&path);
+    assert!(removed_at_drop && !shm.exists(), "the old sidecar outlived its opener");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_writer_recovers_a_poisoned_state_and_removes_the_record() {
+    let (root, dir) = lock_root("poison-state");
+    let rep = LiveReporter::in_dir(&dir, "engine", "test", "engine", true);
+    rep.flush_for_test();
+    let path = rep.path().unwrap().to_owned();
+    let state = Arc::clone(&rep.shared.as_ref().unwrap().state);
+    assert!(thread::spawn(move || {
+        let mut s = state.lock().unwrap();
+        s.model = "poisoned state".into();
+        panic!("made-up state owner panic");
+    }).join().is_err());
+    assert!(wait_for(|| fs::read_to_string(&path).is_ok_and(|s| s.contains("poisoned state"))));
+    drop(rep);
+    LiveReporter::wait_for_removal_for_test(&path);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_panicked_writer_removes_its_record_and_the_replacement_can_publish() {
+    let (root, dir) = lock_root("poison-writer");
+    let rep = LiveReporter::in_dir(&dir, "engine", "test", "engine", true);
+    rep.flush_for_test();
+    let path = rep.path().unwrap().to_owned();
+    // Keep the first writer's gate alive and poisoned for the replacement to take.
+    let _gate = writer::record_gate(&path);
+    let w = Arc::clone(rep.shared.as_ref().unwrap().writer.as_ref().unwrap());
+    assert!(thread::spawn(move || {
+        let _last = w.last_writer.lock().unwrap();
+        panic!("made-up writer failure");
+    }).join().is_err());
+    rep.set_model("wake panicking writer");
+    assert!(wait_for(|| rep.worker.as_ref().unwrap().is_finished()));
+    assert!(!path.exists(), "the panicked writer left its record");
+
+    let next = LiveReporter::in_dir(&dir, "engine", "test", "engine", true);
+    next.set_model("replacement");
+    assert_eq!(read_record(&next, &path).get("model").unwrap().as_str(), Some("replacement"));
+    drop((rep, next));
+    LiveReporter::wait_for_removal_for_test(&path);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "invoked in a subprocess with a blocked private destination"]
+fn stalled_exit_child() {
+    let Some(root) = env::var_os("GAUDIUM_TEST_STALLED_EXIT").map(PathBuf::from) else { return };
+    let rep = LiveReporter::in_dir_as(&root.join("live"), &root, Some(OWNER), true);
+    let path = rep.path().unwrap().to_owned();
+    rep.flush_for_test();
+    block_metadata(&root);
+    rep.set_phase("closing", "blocked child");
+    assert!(wait_for(|| fs::read_to_string(&path).is_ok_and(|s| s.contains("blocked child"))));
+    drop(rep);
+}
+
+#[test]
+fn a_blocked_writer_does_not_hold_the_process_open() {
+    let (root, dir) = lock_root("stalled-exit");
+    hold(&root, OWNER);
+    let mut child = std::process::Command::new(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "live_report::tests::stalled_exit_child"])
+        .env("GAUDIUM_TEST_STALLED_EXIT", &root)
+        .spawn().unwrap();
+    if !wait_for(|| child.try_wait().unwrap().is_some()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the child waited for the blocked writer");
+    }
+    assert!(child.wait().unwrap().success());
+    // The writer could be killed by process exit before it has a chance to unlink.
+    // If a record is left, it names the retired child rather than another opener.
+    for record in fs::read_dir(dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "json")) {
+        let raw = fs::read_to_string(record.path()).unwrap();
+        let json = json::parse_json(&raw).unwrap();
+        assert_eq!(json.get("pid").and_then(|v| v.as_u64()), Some(u64::from(child.id())));
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

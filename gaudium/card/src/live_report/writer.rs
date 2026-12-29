@@ -63,7 +63,22 @@ const SLOW_WRITE: Duration = Duration::from_millis(20);
 
 // Two consecutive reporters in one process use the same record name. Only their writers
 // wait for one another, so a retired writer cannot unlink its replacement's record.
+// A live path has one active publisher, even if a replacement starts before the old one retires.
 static RECORD_WRITERS: Mutex<Vec<(PathBuf, Weak<Mutex<()>>)>> = Mutex::new(Vec::new());
+
+pub(super) fn record_gate(path: &Path) -> Arc<Mutex<()>> {
+    let mut writers = RECORD_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    writers.retain(|(_, writer)| writer.strong_count() > 0);
+    if let Some(writer) = writers.iter().find(|(record, _)| record == path)
+        .and_then(|(_, writer)| writer.upgrade())
+    {
+        writer
+    } else {
+        let writer = Arc::new(Mutex::new(()));
+        writers.push((path.to_owned(), Arc::downgrade(&writer)));
+        writer
+    }
+}
 
 #[derive(Default)]
 struct Wake {
@@ -89,8 +104,9 @@ pub(super) struct Writer {
     holder_tmp_path: Option<PathBuf>,
     card_owner: Option<String>,
     shm_path: Option<PathBuf>,
+    shm_access: Mutex<()>,
     #[cfg(test)]
-    last_writer: Mutex<Option<std::thread::ThreadId>>,
+    pub(super) last_writer: Mutex<Option<std::thread::ThreadId>>,
 }
 
 impl Writer {
@@ -122,6 +138,7 @@ impl Writer {
             holder_tmp_path,
             card_owner,
             shm_path,
+            shm_access: Mutex::new(()),
             #[cfg(test)]
             last_writer: Mutex::new(None),
         }
@@ -143,6 +160,9 @@ impl Writer {
 
     pub(super) fn detach(&self) {
         self.detached.store(true, Ordering::Release);
+        // The opener still owns the card here. Only the memory filesystem is touched,
+        // under the lock that excludes any in-progress sidecar update.
+        self.clear_hbm(true);
     }
 
     #[cfg(test)]
@@ -163,20 +183,9 @@ impl Writer {
     }
 
     pub(super) fn run(&self) {
-        let gate = {
-            let mut writers = RECORD_WRITERS.lock().unwrap();
-            writers.retain(|(_, writer)| writer.strong_count() > 0);
-            if let Some(writer) = writers.iter().find(|(path, _)| *path == self.path)
-                .and_then(|(_, writer)| writer.upgrade())
-            {
-                writer
-            } else {
-                let writer = Arc::new(Mutex::new(()));
-                writers.push((self.path.clone(), Arc::downgrade(&writer)));
-                writer
-            }
-        };
-        let record_guard = gate.lock().unwrap();
+        let gate = record_gate(&self.path);
+        let record_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let retirement = Retire(self);
 
         let mut coalesced = 0u64;
         let mut failed = 0u64;
@@ -225,10 +234,10 @@ impl Writer {
         }
         drop(wake);
         let cleanup_start = Instant::now();
-        self.cleanup();
+        drop(retirement);
         let cleanup = cleanup_start.elapsed();
         drop(record_guard);
-        if failed > 0 || coalesced > 0 || slow > 0 || cleanup > SLOW_WRITE {
+        if failed > 0 || slow > 0 || cleanup > SLOW_WRITE {
             let failure = last_error.map_or_else(String::new, |err| format!(" (last error: {err})"));
             eprintln!(
                 "[gaudium] live reporter: {failed} record writes failed{failure}, {coalesced} updates coalesced, {slow} publications over {} ms, longest {:.1} ms, cleanup {:.1} ms",
@@ -237,10 +246,17 @@ impl Writer {
         }
     }
 
-    fn cleanup(&self) {
-        if let Some(shm) = self.shm_path.as_ref().filter(|_| !self.detached.load(Ordering::Acquire)) {
-            let _ = fs::remove_file(shm);
+    fn clear_hbm(&self, detaching: bool) {
+        if let Some(shm) = &self.shm_path {
+            let _access = self.shm_access.lock().unwrap_or_else(|e| e.into_inner());
+            if detaching || !self.detached.load(Ordering::Acquire) {
+                let _ = fs::remove_file(shm);
+            }
         }
+    }
+
+    fn cleanup(&self) {
+        self.clear_hbm(false);
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(&self.tmp_path);
         if let Some((path, tmp)) = &self.job_copy {
@@ -251,6 +267,15 @@ impl Writer {
         if let Some(tmp) = &self.holder_tmp_path {
             let _ = fs::remove_file(tmp);
         }
+    }
+}
+
+/// Declared after the record lock, so a replacement cannot publish until cleanup completes.
+struct Retire<'a>(&'a Writer);
+
+impl Drop for Retire<'_> {
+    fn drop(&mut self) {
+        self.0.cleanup();
     }
 }
 
@@ -278,7 +303,7 @@ fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
     let now_unix = wall_s as u64;
 
     let (payload, holder_note, hbm_used_bytes) = {
-        let mut st = writer.state.lock().unwrap();
+        let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
         let t = st.origin.elapsed().as_secs_f64();
         if !force && (t - st.last_write_s) < 0.5 {
             return ([None, None], Duration::ZERO);
@@ -446,8 +471,11 @@ fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
         note_holder(dir, hp, ht, writer.card_owner.as_deref(), &note, &progress);
     }
 
-    let shm = writer.shm_path.as_ref().filter(|_| !writer.detached.load(Ordering::Acquire));
-    if let (Some(shm_path), Some(used_bytes)) = (shm, hbm_used_bytes) {
+    if let (Some(shm_path), Some(used_bytes)) = (&writer.shm_path, hbm_used_bytes) {
+        let _access = writer.shm_access.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.detached.load(Ordering::Acquire) {
+            return ([primary, copy], started.elapsed());
+        }
         let mut shm_buf = [0u8; 24];
         shm_buf[0..8].copy_from_slice(&1u64.to_ne_bytes());
         shm_buf[8..16].copy_from_slice(&now_unix.to_ne_bytes());
