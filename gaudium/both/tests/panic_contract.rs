@@ -243,9 +243,10 @@ fn trigger_panic(kind: &str) -> ! {
     }
 }
 
+/// Waits for a file with content: the other process creates it a moment before it writes the text.
 fn until(path: &Path, timeout: Duration) {
     let start = Instant::now();
-    while !path.exists() {
+    while !path.metadata().is_ok_and(|m| m.len() > 0) {
         assert!(start.elapsed() < timeout, "timed out waiting for {}", path.display());
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -391,21 +392,48 @@ fn spawn_mock_worker(dir: &Path, worker_kind: &str) -> (Child, UnixStream, Optio
     (child, ours, note)
 }
 
-/// Parent role for main-thread panic, lock-held panic, or second-panic-in-watch with a child worker.
+/// Parent role for main-thread panic, lock-held panic, second-panic-in-watch, or outside SIGILL
+/// on the main thread while a child worker holds the card (`card_taken() == false`, as in the server).
 fn role_parent_with_worker(dir: &Path, kind: &str) {
     signals::install();
     panic_guard::install().unwrap();
-    panic_guard::set_limit(SHORT);
-    let (_worker, _sock, _note) = spawn_mock_worker(dir, "normal");
+    if kind == "ext-main-with-child" {
+        panic_guard::only_the_guard_may_stop();
+        panic_guard::set_limit(Duration::from_secs(5));
+    } else {
+        panic_guard::set_limit(SHORT);
+    }
+    let (mut worker, sock, note) = spawn_mock_worker(dir, "normal");
     match kind {
+        "ext-main-with-child" => {
+            fs::write(dir.join("ready"), panic_guard::current_tid().to_string()).unwrap();
+            while !signals::term_requested() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            if let Some(n) = note {
+                panic_guard::worker_ended(n);
+            }
+            let st = worker.wait().unwrap();
+            assert!(st.success(), "mock worker exited abnormally: {st}");
+            let hit = panic_guard::first_hit().map(|h| (h.signal, h.own));
+            fs::write(
+                dir.join("status"),
+                format!("hit={hit:?} asked={}", panic_guard::asked_to_stop()),
+            )
+            .unwrap();
+        }
         "main-panic" => {
+            let _ = (worker, sock, note);
             panic!("mock main thread panic");
         }
         "watch-second-open-child" => {
+            let _ = (worker, sock, note);
             panic_guard::panic_in_watch_while_open_for_test();
             panic!("first panic before handler panic");
         }
         "lock-held" => {
+            let _ = (worker, sock, note);
             let lock = Arc::new(Mutex::new(()));
             let held = Arc::clone(&lock);
             let ready = Arc::new(AtomicBool::new(false));
@@ -1606,7 +1634,7 @@ fn test_unconfirmed_drain_holds_process() {
         "process exited while mock card was still open"
     );
     // Release the mock card and verify the process exits promptly with EXIT_NOT_IN_ORDER.
-    fs::write(dir.path().join("freed"), "").unwrap();
+    fs::write(dir.path().join("freed"), "1").unwrap();
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
@@ -2083,6 +2111,150 @@ fn test_external_signals() {
     }
 }
 
+/// Native OpenRattle thread naming contract (#1092): verifies that the shared thread-start helper
+/// sets `/proc/self/task/<tid>/comm` via `prctl(PR_SET_NAME)` for `panic-guard`, `spawn_os`,
+/// `spawn_scoped_os`, `spawn_on`, and `spawn_scoped_on`, while leaving unnamed threads' inherited
+/// comm intact.
+fn test_native_thread_names_set_proc_comm() {
+    let dir = CaseDir::new("thread-names");
+    let (code, err, _) = run_case("thread-names", "all", dir.path());
+    assert_eq!(code, Some(0), "thread-names failed: code={code:?}\n{err}");
+    println!("  ok native thread names set /proc/self/task/<tid>/comm");
+}
+
+fn role_thread_names() {
+    fn read_comm(tid: i32) -> String {
+        fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_string()
+    }
+    fn read_self_comm() -> String {
+        // SAFETY: `gettid` takes no arguments and returns the calling thread's kernel tid.
+        read_comm(unsafe { gettid() })
+    }
+    signals::install();
+    panic_guard::install().unwrap();
+    // 1. `panic-guard` watcher thread itself has its kernel comm set.
+    let mut found_guard = false;
+    for entry in fs::read_dir("/proc/self/task").unwrap() {
+        let tid: i32 = entry.unwrap().file_name().to_str().unwrap().parse().unwrap();
+        if read_comm(tid) == "panic-guard" {
+            found_guard = true;
+            break;
+        }
+    }
+    assert!(found_guard, "panic-guard thread comm was not set in /proc/self/task/*/comm");
+
+    // 2. `threads::spawn_os` truncates names > 15 bytes cleanly.
+    let got = threads::spawn_os(
+        std::thread::Builder::new().name("gaudium-idle-park".into()),
+        read_self_comm,
+    )
+    .unwrap()
+    .join()
+    .unwrap();
+    assert_eq!(got, "gaudium-idle-pa");
+
+    // 3. `threads::spawn_on` (tracked via `ParkTracker::start`) sets comm.
+    let got = threads::wait(
+        threads::spawn_on(
+            std::thread::Builder::new().name("gaudium-live-hb".into()),
+            read_self_comm,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got, "gaudium-live-hb");
+
+    // 4. `threads::spawn_scoped_on` (tracked scoped) sets comm.
+    let got = threads::scope(|s| {
+        threads::wait(
+            threads::spawn_scoped_on(
+                std::thread::Builder::new().name("direct-readouts".into()),
+                s,
+                read_self_comm,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    })
+    .unwrap();
+    assert_eq!(got, "direct-readouts");
+
+    // 5. `threads::spawn_scoped_os` (`std::thread::Scope`) sets comm.
+    let got = std::thread::scope(|s| {
+        threads::spawn_scoped_os(
+            std::thread::Builder::new().name("image-group".into()),
+            s,
+            read_self_comm,
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+    });
+    assert_eq!(got, "image-group");
+
+    // 6. Unnamed thread keeps inherited comm (non-empty, matches main thread's comm).
+    let main_comm = read_self_comm();
+    let got = threads::spawn_os(std::thread::Builder::new(), read_self_comm)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got, main_comm);
+}
+
+/// Regression for #1099: a parent process whose child worker holds the card (`card_taken() == false`,
+/// matching the real server) receives an external `tgkill(pid, pid, SIGILL)` on its main thread.
+/// Because `own == 0`, the main thread is NOT parked: `no_way_out()` must return `None` so the parent
+/// drains and closes its child worker cleanly and exits `EXIT_CODE` (70) without `NOT IN ORDER` or
+/// `Do not kill it`.
+fn test_external_main_with_child_worker() {
+    const SYS_TGKILL: std::ffi::c_long = 234;
+    let dir = CaseDir::new("ext-main-with-child");
+    let err_file = File::create(dir.path().join("err")).unwrap();
+    let mut child = Command::new("/proc/self/exe")
+        .env(ROLE_ENV, "parent-worker")
+        .env(DIR_ENV, dir.path())
+        .env(KIND_ENV, "ext-main-with-child")
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .unwrap();
+    until(&dir.path().join("ready"), Duration::from_secs(10));
+    let main_tid: i32 = fs::read_to_string(dir.path().join("ready")).unwrap().trim().parse().unwrap();
+    assert_eq!(main_tid, child.id() as i32, "expected parent main thread tid == pid");
+    std::thread::sleep(Duration::from_millis(20));
+    // SAFETY: sends outside SIGILL directly to the child's main thread.
+    assert_eq!(unsafe { syscall(SYS_TGKILL, child.id() as i32, main_tid, 4i32) }, 0);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+            panic!("ext-main-with-child timed out:\n{err}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+    assert_eq!(status.code(), Some(EXIT_CODE), "ext-main-with-child: {status}\n{err}");
+    assert!(
+        err.contains("(from outside)")
+            && err.contains("went well: no card is open")
+            && !err.contains("NOT IN ORDER")
+            && !err.contains("Do not kill it")
+            && !err.contains("That thread stays parked"),
+        "ext-main-with-child unexpected stderr:\n{err}"
+    );
+    let got = fs::read_to_string(dir.path().join("status")).unwrap_or_default();
+    assert_eq!(got, "hit=Some((4, false)) asked=true", "ext-main-with-child status: {got}\n{err}");
+    assert_clean_card_trace("ext-main-with-child", dir.path());
+    println!("  ok external SIGILL on server main thread with child worker -> exit {EXIT_CODE} (#1099)");
+}
+
 fn main() {
     if let Ok(role) = std::env::var(ROLE_ENV) {
         let dir = PathBuf::from(std::env::var(DIR_ENV).unwrap());
@@ -2098,6 +2270,7 @@ fn main() {
             "sender" => role_sender(&dir, &kind),
             "external-signal" => role_external_signal(&dir, &kind),
             "resilience" => role_resilience(&dir, &kind),
+            "thread-names" => role_thread_names(),
             other => panic!("unknown role: {other}"),
         }
         return;
@@ -2105,6 +2278,7 @@ fn main() {
 
     println!("Running native OpenRattle panic-guard mock-card contract...");
     test_asm_abi_layout();
+    test_native_thread_names_set_proc_comm();
     test_worker_thread_panics();
     test_main_thread_panic();
     test_child_worker_panic();
@@ -2117,5 +2291,6 @@ fn main() {
     test_second_panic_in_handler();
     test_guard_resilience_and_scale();
     test_external_signals();
+    test_external_main_with_child_worker();
     println!("native panic-guard checks passed");
 }

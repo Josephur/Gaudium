@@ -317,7 +317,7 @@ impl Deadline {
             }));
             end_now(end_code(false));
         };
-        if let Err(e) = thread::Builder::new().name("gaudium-stop".into()).spawn(watch) {
+        if let Err(e) = crate::threads::spawn_os(thread::Builder::new().name("gaudium-stop".into()), watch) {
             tell(format_args!("[server] nothing ends a stop that hangs: {e}"));
         }
         Self(phase)

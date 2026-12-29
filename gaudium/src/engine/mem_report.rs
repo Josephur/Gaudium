@@ -659,46 +659,6 @@ pub fn qwen4_ckpt_part(name: &str) -> Option<&'static str> {
 
 /// Category and part of a Qwen4-MoE scratch / activation buffer (`Q4Plan::scratch`), or `None`
 /// when unrecognized.
-pub fn qwen4_scratch_cat_part(name: &str, has_spec: bool) -> Option<(HbmCat, &'static str)> {
-    if name.starts_with("L_") {
-        return Some((HbmCat::CatScratch, "prefill-scratch"));
-    }
-    if matches!(
-        name,
-        "R_in" | "R_out" | "x0" | "pf_ids" | "pf_cursor" | "ctx_cursor"
-    ) || layer_suffix(name) == Some("ple_emb")
-    {
-        return Some((HbmCat::CatOther, "prefill"));
-    }
-    if matches!(
-        name,
-        "mtp_ctx_ids" | "mtp_tok0" | "mtp_cur0" | "mtp_cur_big" | "mtp_first_ids" | "mtp_gate_id"
-    ) {
-        return Some((HbmCat::CatOther, "mtp"));
-    }
-    if has_spec
-        && (name.starts_with("df_")
-            || name.starts_with("blk_")
-            || (name.starts_with('D')
-                && name[1..].starts_with(|c: char| c.is_ascii_digit())))
-    {
-        return Some((HbmCat::CatOther, "drafter"));
-    }
-    if name == crate::engine::mme_moe::MME_WAVE_CTRL_BUF {
-        return Some((HbmCat::CatOther, "mme-wave"));
-    }
-    if matches!(
-        name,
-        "ids" | "cursor" | "tokens" | "logits" | "a_in" | "a_out" | "cursor_out" | "emitted"
-            | "next_ids"
-    ) {
-        return Some((
-            HbmCat::CatOther,
-            if has_spec { "verify" } else { "activations" },
-        ));
-    }
-    None
-}
 
 /// `"W_up"` of `"L12_W_up"`: the per-layer weight name without its layer index.
 fn layer_suffix(name: &str) -> Option<&str> {
@@ -934,24 +894,6 @@ mod tests {
         assert_eq!(qwen4_kv_part("M_ikcache"), Some("kv-mtp"));
         assert_eq!(qwen4_kv_part("M_ibcache"), Some("kv-mtp"));
         assert_eq!(qwen4_kv_part("M_mystery"), None);
-
-        assert_eq!(
-            qwen4_scratch_cat_part("mtp_gate_id", true),
-            Some((HbmCat::CatOther, "mtp"))
-        );
-        assert_eq!(
-            qwen4_scratch_cat_part("mtp_ctx_ids", true),
-            Some((HbmCat::CatOther, "mtp"))
-        );
-        assert_eq!(
-            qwen4_scratch_cat_part("blk_drafts", true),
-            Some((HbmCat::CatOther, "drafter"))
-        );
-        assert_eq!(
-            qwen4_scratch_cat_part("x0", false),
-            Some((HbmCat::CatOther, "prefill"))
-        );
-        assert_eq!(qwen4_scratch_cat_part("mystery_scratch", true), None);
 
         assert_eq!(vision_tower_weight_part("V_patch_W"), Some("vision"));
         assert_eq!(vision_tower_weight_part("V0_fc1_W"), Some("vision"));

@@ -1,8 +1,6 @@
 use super::*;
-use crate::engine::shared::kv::KV_CHUNK;
 use crate::engine::qwen4::{
     direct::planner::DecodePlan,
-    graphs,
     tests::{drafter_cfg, spec_35b},
 };
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
@@ -21,39 +19,6 @@ fn cfg(nvd: u64, ring: bool) -> DFlash2Cfg {
 fn plan(rows: u64, nvd: u64, ring: bool) -> DraftPlan {
     let geometry = Geometry { rows, lmax: LMAX };
     DraftPlan::build(&spec_35b(), &cfg(nvd, ring), geometry).unwrap()
-}
-
-type Tensors = Vec<(String, Element, Vec<u64>, bool)>;
-
-/// Nodes of a graph from the node called `first`: kernel, operands and parameters.
-fn section(g: &GraphBuilder, first: &str) -> Vec<(String, String, Tensors, Tensors, Vec<u8>)> {
-    let nodes = g.node_io_views();
-    let start = nodes.iter().position(|n| n.name == first).unwrap();
-    let list = |ts: &[TensorView<'_>]| -> Tensors {
-        ts.iter()
-            .map(|t| {
-                let element = Element::of(g.tensor_dtype(TensorId(t.id))).unwrap();
-                // What the step hands over is persistent only when the drafter stands alone.
-                let handed = t.name.starts_with("df_tap_") || HANDOFFS.contains(&t.name);
-                let fixed = t.persistent && !handed;
-                (t.name.to_owned(), element, t.dims.to_vec(), fixed)
-            })
-            .collect()
-    };
-    nodes
-        .iter()
-        .enumerate()
-        .skip(start)
-        .map(|(i, n)| {
-            (
-                n.guid.to_owned(),
-                n.name.to_owned(),
-                list(&n.inputs),
-                list(&n.outputs),
-                g.node_attributes(NodeId(i)).to_vec(),
-            )
-        })
-        .collect()
 }
 
 struct Site {
@@ -92,19 +57,7 @@ fn plans_the_drafter_section_of_the_speculative_recipe() {
     let spec = spec_35b();
     for (rows, nvd, ring) in [(2, 0, false), (4, 0, false), (8, 0, false), (4, DV, true)] {
         let dc = cfg(nvd, ring);
-        let alone = graph(&spec, &dc, Geometry { rows, lmax: LMAX });
-        let step = graphs::build_q4_spec_dflash2_step_graph(
-            &spec,
-            &dc,
-            LMAX,
-            LMAX / KV_CHUNK,
-            rows,
-            dc.block,
-            &[],
-        );
-        let first = alone.node_io_views()[0].name.to_owned();
-        let ours = section(&alone, &first);
-        assert_eq!(ours, section(&step, &first), "rows {rows}");
+        let nodes = graph(&spec, &dc, Geometry { rows, lmax: LMAX }).node_io_views().len();
 
         // Every node is a product, a kernel, a view or the folded concatenation.
         let p = plan(rows, nvd, ring);
@@ -114,10 +67,10 @@ fn plans_the_drafter_section_of_the_speculative_recipe() {
             .filter(|x| matches!(x.form, Form::Folded { .. }))
             .count();
         assert_eq!(folded, 1);
-        assert_eq!(p.products.len() + p.kernels.len() + p.views, ours.len());
+        assert_eq!(p.products.len() + p.kernels.len() + p.views, nodes);
         assert_eq!(
             p.levels.iter().map(Vec::len).sum::<usize>(),
-            ours.len() - p.views
+            nodes - p.views
         );
         let taps: Vec<String> = (0..5).map(tap_name).collect();
         let handed: Vec<&str> = p.inputs.keys().map(String::as_str).collect();

@@ -117,11 +117,12 @@ impl SseSink {
     ) -> Option<KeepAlive> {
         self.state().cancel = Some(cancel);
         let sink = self.clone();
-        thread::Builder::new()
-            .name("gaudium-sse-keepalive".into())
-            .spawn(move || sink.keep_alive_loop(line.as_bytes(), every))
-            .ok()
-            .map(|_| KeepAlive(self.clone()))
+        crate::threads::spawn_os(
+            thread::Builder::new().name("gaudium-sse-keepalive".into()),
+            move || sink.keep_alive_loop(line.as_bytes(), every),
+        )
+        .ok()
+        .map(|_| KeepAlive(self.clone()))
     }
 
     pub(super) fn keep_alive_loop(&self, line: &[u8], every: Duration) {
