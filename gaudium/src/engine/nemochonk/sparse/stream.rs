@@ -179,7 +179,7 @@ pub(crate) fn dsa_step_access(step: &DsaStep) -> Access {
 }
 
 /// Derives transitively-reduced dataflow predecessor lists for a slice of [`DsaStep`]s using
-/// shared [`direct_order::predecessors`], enabling automatic ping-pong MME/TPC overlap and
+/// shared [`direct_order::bounded_predecessors`], enabling automatic ping-pong MME/TPC overlap and
 /// chaining any fan-in above [`direct_order::MAX_WAITS`] (`64`) into parallel chains so every
 /// node fits the Direct-SCAL 64-edge packet bound.
 // TODO(rusty-bends-overhaul): prove `dsa_dag_predecessors` preserves every RAW/WAW/WAR dataflow
@@ -190,21 +190,7 @@ pub fn dsa_dag_predecessors(
     control: &[(usize, usize)],
 ) -> Result<Vec<Vec<usize>>> {
     let accesses: Vec<Access> = steps.iter().map(dsa_step_access).collect();
-    let preds = direct_order::predecessors(&accesses, control)?;
-    if preds.iter().all(|p| p.len() <= direct_order::MAX_WAITS) {
-        return Ok(preds);
-    }
-    let mut extra: Vec<(usize, usize)> = control.to_vec();
-    for p in &preds {
-        if p.len() > direct_order::MAX_WAITS {
-            for k in direct_order::MAX_WAITS..p.len() {
-                extra.push((p[k - direct_order::MAX_WAITS], p[k]));
-            }
-        }
-    }
-    extra.sort_unstable();
-    extra.dedup();
-    direct_order::predecessors(&accesses, &extra).map_err(Into::into)
+    direct_order::bounded_predecessors(&accesses, control).map_err(Into::into)
 }
 
 /// Recommended indexer backend selection based on HL-225 silicon measurements:
