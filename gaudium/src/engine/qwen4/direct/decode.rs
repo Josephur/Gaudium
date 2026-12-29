@@ -1570,7 +1570,11 @@ fn run(
             let done = if let Some(capture) = capture.as_mut() {
                 capture.begin(&request.prompt);
                 let done = owner.generate::<true>(&mut session, &request, &load.profile, idx as u64, &mut cache, taps.as_mut(), Some(capture));
-                capture.end();
+                if done.is_ok() {
+                    capture.end();
+                } else {
+                    capture.abort();
+                }
                 done
             } else {
                 owner.generate::<false>(&mut session, &request, &load.profile, idx as u64, &mut cache, taps.as_mut(), None)

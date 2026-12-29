@@ -725,6 +725,11 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
 
     fn clear_all(&mut self) {
         let _ = self.engine.readers.end();
+        if CAPTURE {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.end();
+            }
+        }
         self.steer_retire();
         self.prompts.dropped();
         self.engine.owner.clear();
@@ -809,7 +814,11 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
     }
 
     fn close(mut self, left: Left) -> Reply<()> {
-        self.engine.close(left)
+        let closed = self.engine.close(left);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.abort();
+        }
+        closed
     }
 }
 

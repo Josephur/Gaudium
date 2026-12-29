@@ -443,7 +443,11 @@ impl Resident<'_, '_> {
         let done = if let Some(capture) = capture {
             capture.begin(prompt);
             let done = self.run::<true>(prompt, images, together, params, k, adaptive, budget, remote, taps, Some(capture), cancelled, token);
-            capture.end();
+            if done.is_ok() {
+                capture.end();
+            } else {
+                capture.abort();
+            }
             done
         } else {
             self.run::<false>(prompt, images, together, params, k, adaptive, budget, remote, taps, None, cancelled, token)

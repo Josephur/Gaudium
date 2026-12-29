@@ -1611,7 +1611,11 @@ fn owner_loop(
         let served = if let Some(capture) = capture.as_mut() {
             capture.begin(&req.prompt.iter().map(|&id| id as i32).collect::<Vec<_>>());
             let served = serve_decode::<true>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), Some(capture));
-            capture.end();
+            if served.is_ok() {
+                capture.end();
+            } else {
+                capture.abort();
+            }
             served
         } else {
             serve_decode::<false>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), None)

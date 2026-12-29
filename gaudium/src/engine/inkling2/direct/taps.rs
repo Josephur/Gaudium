@@ -268,7 +268,9 @@ mod tests {
         for rows in plan::lane_rows(&d) {
             let before = retained(&plain, rows);
             let after = retained(&capture, rows);
-            assert_eq!(after.difference(&before).map(String::as_str).collect::<Vec<_>>(), ["A2_out", "A4_out"]);
+            let requested = ["A2_out".to_owned(), "A4_out".to_owned()].into();
+            assert_eq!(after, &before | &requested);
+            assert!(after.len() > before.len());
             for unit in [2, 4] {
                 let span = hidden(&d, &capture, &bufs, unit, rows as u32).unwrap();
                 assert_eq!(span.bytes(), rows * d.hid * 2);
