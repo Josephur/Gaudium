@@ -122,6 +122,17 @@ impl TestFixture {
         Self { cards, default_control, dram_by_node }
     }
 
+    /// Overrides the reported `module_id` for `raw_pci` in this fixture (e.g. `None` to test
+    /// `{module}` launcher substitution preflight).
+    pub(crate) fn with_module_id(mut self, raw_pci: &str, module_id: Option<u8>) -> Self {
+        let pci = PciAddr::parse(raw_pci).expect("valid fixture PCI");
+        self.cards
+            .get_mut(&pci)
+            .expect("fixture PCI must exist")
+            .module_id = module_id;
+        self
+    }
+
     fn run<R>(&self, f: impl FnOnce(&Probes<'_>) -> R) -> R {
         let discover = || Ok(self.cards.clone());
         let default_control = || self.default_control.clone();
@@ -303,6 +314,59 @@ pub(crate) fn resolve_pci_cards_dram(requested: &[PciAddr]) -> Result<Vec<(CardD
         };
         resolve_pci_cards_dram_with(requested, &probes)
     }
+}
+
+/// Resolves every PCI card in `list`, returning `(resolved_cards, min_dram)` in requested order.
+/// Refuses invalid, duplicate, empty, missing, or unreadable cards. In host tests without
+/// [`with_test_probes`], validates syntax/duplicates and returns `(Vec::new(), TEST_CARD_BYTES)`
+/// without touching `/sys/class/accel`.
+// TODO(rusty-bends-overhaul): every card in `list` is resolved with nonzero DRAM and returned
+// in order, and `min_dram` is the minimum across all resolved cards.
+pub(crate) fn pci_placement_for(list: &str) -> Result<(Vec<CardDeviceInfo>, u64), String> {
+    let parsed = pci::parse_pci_list(list)?;
+    #[cfg(test)]
+    {
+        if let Some(fixture) = TEST_PROBES.with(|cell| cell.borrow().clone()) {
+            let resolved = fixture.run(|probes| resolve_pci_cards_dram_with(&parsed, probes))?;
+            let min_dram = resolved
+                .iter()
+                .map(|(_, dram)| *dram)
+                .min()
+                .ok_or_else(|| "card PCI address list is empty".to_string())?;
+            return Ok((resolved.into_iter().map(|(info, _)| info).collect(), min_dram));
+        }
+        return Ok((Vec::new(), TEST_CARD_BYTES));
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(&bytes) = ASSUMED.get() {
+            return Ok((Vec::new(), bytes));
+        }
+        let resolved = resolve_pci_cards_dram_with(&parsed, &live_probes())?;
+        let min_dram = resolved
+            .iter()
+            .map(|(_, dram)| *dram)
+            .min()
+            .ok_or_else(|| "card PCI address list is empty".to_string())?;
+        Ok((resolved.into_iter().map(|(info, _)| info).collect(), min_dram))
+    }
+}
+
+/// Refuses PCI card selection (`--cards` / `GAUDIUM_CARDS`) on an in-process Direct load that
+/// bypasses `GAUDIUM_CARD_LAUNCH` (`seat::program`). In-process loads open only this process's
+/// default card (`probe::control_node`), so planning against `cfg.cards` would disagree with the
+/// card actually opened.
+// TODO(rusty-bends-overhaul): no in-process Direct load plans against `cfg.cards` while opening
+// the process's default control node.
+pub(crate) fn check_in_process_placement(cfg: &EngineConfig) -> Result<(), String> {
+    if let Some(list) = cfg.cards.as_deref() {
+        return Err(format!(
+            "in-process Direct load cannot honor --cards / GAUDIUM_CARDS ({list}): \
+             it opens only this process's default card; unset GAUDIUM_CARDS or use \
+             the routed server with GAUDIUM_CARD_LAUNCH"
+        ));
+    }
+    Ok(())
 }
 
 /// Stated user DRAM size (bytes, before [`SCAL_POOLS`]) for `placement` on the active host

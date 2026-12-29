@@ -2388,6 +2388,39 @@ mod direct_binding {
             });
         }
 
+        // Cardless default host (`TestFixture::from_cards(&[], Ok(None))`, no named cards):
+        // live `measure_first` refuses before invoking calibration, while offline planning with
+        // optional `None` capacity still succeeds.
+        {
+            use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+            let cardless = TestFixture::from_cards(&[], Ok(None));
+            with_test_probes(cardless, || {
+                measured.set(0);
+                let err = measure_first(
+                    &startup_cfg,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0, "must never calibrate on a cardless default host");
+                assert!(
+                    err.contains("gemma") && err.contains("no card is on this machine"),
+                    "expected alias + cardless error, got: {err}"
+                );
+
+                // Offline planning still accepts optional `None` capacity on the same cardless host.
+                let sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+                let _scope = crate::server::direct::scope_selection(&sel);
+                assert!(crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().is_ok());
+            });
+        }
+
         // Once the scale table exists on disk, `mid_card` accepts the FP8 serving load directly.
         let table = table_to_make(&gemma_engine).unwrap();
         let layers = crate::engine::model_spec(&gemma_dir).unwrap().n_layers;
@@ -3120,5 +3153,133 @@ mod direct_binding {
             assert_eq!(own_other.draft_model.as_deref(), Some(other_assistant.as_path()));
             assert_eq!(own_other.draft_beside, None);
         }
+    }
+
+    /// When `GAUDIUM_CARD_LAUNCH` uses `{module}` and any selected PCI card (e.g. the second
+    /// replica) reports `module_id = None`, preflight must fail closed before any other alias
+    /// calibrates, before registry admission accepts, and before `seat::on_each` spawns any
+    /// replica loader thread.
+    #[test]
+    fn missing_launcher_module_id_is_rejected_during_preflight_before_calibration_or_replica_start() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::{pci::PciAddr, seat};
+        use crate::server::direct::measure_first;
+        use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
+
+        if alone_with(&[
+            (ALONE_KEY, "missing-module-preflight"),
+            (seat::LAUNCH, "launcher --module {module} --"),
+        ])
+        .is_some()
+        {
+            return;
+        }
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("missing-module");
+        let gemma_dir = root.0.join("models/gemma-mod");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+
+        // Alias `fp8` (first-load FP8 on valid card `01:00.0`) + alias `gemma` on `01:00.0,02:00.0`
+        // where `02:00.0` has readable HBM but `module_id = None`.
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+        first_fp8(&mut cfg, "fp8");
+        cfg.models.push(ModelSpecEntry { id: "fp8".into(), dir: q3_dir });
+        cfg.per_model[1].1.max_ctx = Some(8192);
+        cfg.per_model[1].1.cards = Some("01:00.0".into());
+
+        let mut startup_cfg = cfg.clone();
+        startup_cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        startup_cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                cards: Some("01:00.0,02:00.0".into()),
+                ..Default::default()
+            },
+        ));
+        let q3_ids = ["first".to_string(), "fp8".to_string()];
+        let g4_ids = ["gemma".to_string()];
+        let mut owners = q3_owner(&q3_ids, q3_h6.clone());
+        owners[3] = Some(DirectAliases { ids: &g4_ids, h6: common_h6.clone(), profile: None });
+        crate::server::direct::prepare(&mut startup_cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(crate::engine::first_scales::needed(&engine_of(&startup_cfg, "fp8")));
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        )
+        .with_module_id("02:00.0", None);
+        let card2 = PciAddr::parse("02:00.0").unwrap().canonical();
+
+        with_test_probes(fixture, || {
+            // 1. `measure_first` rejects `gemma`'s missing module_id BEFORE `fp8` calibrates.
+            let measured = Cell::new(0usize);
+            let err = measure_first(
+                &startup_cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|_, _, _| {
+                    measured.set(measured.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(measured.get(), 0, "another alias must not calibrate when a replica lacks module_id");
+            assert!(
+                err.contains("gemma") && err.contains(&card2) && err.contains("no module number"),
+                "expected alias + card + missing module error, got: {err}"
+            );
+
+            // 2. Registry preflight (`add_with_capacity` and `restore_from_with_capacity`)
+            //    rejects the alias before accepting or publishing.
+            let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+            let of = || Selection::from_owners(&q3_owner(&q3_ids, q3_h6.clone()), defaults.clone(), None, None);
+            let gemma_line = add_line("gemma", &gemma_dir, 8192);
+            let gemma_req = json::parse_json(&gemma_line).unwrap();
+            let mut reg_cfg = cfg.clone();
+            reg_cfg.per_model.push((
+                "gemma".into(),
+                ModelRunOptions { cards: Some("01:00.0,02:00.0".into()), ..Default::default() },
+            ));
+            let add_err = add_with_capacity(
+                &mut reg_cfg.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(add_err.contains(&card2) && add_err.contains("no module number"), "{add_err}");
+
+            publish(&reg, "active", "").unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            let restore_err = restore_from_with_capacity(
+                &mut reg_cfg.clone(),
+                &reg,
+                Some(&mut of()),
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(restore_err.contains(&card2) && restore_err.contains("no module number"), "{restore_err}");
+
+            // 3. `seat::on_each` rejects before spawning ANY replica loader thread.
+            let mut seat_cfg = crate::engine::EngineConfig::new(gemma_dir.clone(), PathBuf::new());
+            seat_cfg.cards = Some("01:00.0,02:00.0".into());
+            let spawned = std::sync::atomic::AtomicUsize::new(0);
+            let seat_err = seat::on_each(&seat_cfg, None, &|_| {
+                spawned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("should not run".into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(seat_err.contains(&card2) && seat_err.contains("no module number"), "{seat_err}");
+        });
     }
 }

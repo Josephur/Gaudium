@@ -348,6 +348,7 @@ pub(in crate::engine) fn load_with_transport(
     nic: Option<&Path>,
     client: Client,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
     let (remote, batch) = match client {
         Client::Local => (None, None),
         Client::Worker(remote) => (Some(remote), None),

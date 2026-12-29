@@ -61,9 +61,10 @@ fn model_cap(positions: u64) -> u64 {
     (positions / KV_CHUNK).max(1) * KV_CHUNK
 }
 
-/// The PCI card list for alias `id` alone, if it selects cards explicitly (`--cards`) or via
-/// environment (`GAUDIUM_CARDS`, plus `IG_PCI` for NemoChonk). Never inspects any other alias.
-fn cards_list_for(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String> {
+/// The PCI card list for alias `id` alone (plus whether `id` is NemoChonk), if it selects cards
+/// explicitly (`--cards`) or via environment (`GAUDIUM_CARDS`, plus `IG_PCI` for NemoChonk).
+/// Never inspects any other alias.
+fn cards_list_for(cfg: &ServerConfig, id: &str) -> Result<(Option<String>, bool), String> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let entry = cfg.models.iter().find(|m| m.id == id);
     let is_nemochonk = own.and_then(|o| o.direct_family) == Some(ModelFamily::NemoChonk)
@@ -71,30 +72,42 @@ fn cards_list_for(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String
         || entry.is_some_and(|m| crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&m.dir).is_ok());
     if let Some(explicit) = own.and_then(|o| o.cards.as_deref()) {
         if is_nemochonk && !explicit.trim().is_empty() {
-            return Ok(Some(explicit.split_whitespace().collect::<Vec<_>>().join(",")));
+            return Ok((Some(explicit.split_whitespace().collect::<Vec<_>>().join(",")), true));
         }
-        return Ok(Some(explicit.to_owned()));
+        return Ok((Some(explicit.to_owned()), is_nemochonk));
     }
     if is_nemochonk {
-        return crate::engine::nemochonk::runtime::engine::resolve_cards_list(None).map(Some);
+        return crate::engine::nemochonk::runtime::engine::resolve_cards_list(None).map(|l| (Some(l), true));
     }
-    Ok(std::env::var("GAUDIUM_CARDS").ok().filter(|s| !s.trim().is_empty()))
+    Ok((std::env::var("GAUDIUM_CARDS").ok().filter(|s| !s.trim().is_empty()), false))
 }
 
 /// The stated user HBM (bytes) of the card(s) alias `id` in `cfg` gets. Uses only `id`'s own
 /// placement (never another alias's `--cards` list), takes the minimum when `id` spans cards,
+/// validates launcher substitutions (`{module}`) for every selected card of seat-launched families,
 /// and refuses any missing, unknown, duplicate, or unreadable selected card before device open.
 // TODO(rusty-bends-overhaul): capacity resolution for `id` depends only on `id`'s own placement.
 pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, String> {
     if cfg.mock_engine.is_some() {
         return Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES));
     }
-    let list = cards_list_for(cfg, id)?;
-    let placement = match list.as_deref() {
-        Some(cards) => crate::engine::direct_hbm::Placement::Pci(cards),
-        None => crate::engine::direct_hbm::Placement::Default,
-    };
-    crate::engine::direct_hbm::card_dram_for(placement)
+    let (list, is_nemochonk) = cards_list_for(cfg, id)?;
+    match list.as_deref() {
+        Some(cards) => {
+            let (resolved, dram) = crate::engine::direct_hbm::pci_placement_for(cards)?;
+            if !is_nemochonk {
+                #[cfg(target_os = "linux")]
+                crate::engine::multi_card::seat::check_launch_for(
+                    std::env::var(crate::engine::multi_card::seat::LAUNCH).ok().as_deref(),
+                    &resolved,
+                )?;
+                #[cfg(not(target_os = "linux"))]
+                let _ = resolved;
+            }
+            Ok(Some(dram))
+        }
+        None => crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::Placement::Default),
+    }
 }
 
 /// Default single-card capacity when no specific model alias is named.

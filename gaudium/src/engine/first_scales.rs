@@ -58,9 +58,17 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     if shared {
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
     }
-    if cfg.cards.is_some() {
-        // Verify selected PCI cards exist and report HBM before creating any probe file or child.
-        super::direct_hbm::card_dram_for(super::direct_hbm::placement_of(cfg))?;
+    // Verify a physical card (selected PCI card(s) or default card) exists and reports HBM, and
+    // validate launcher substitutions (`{module}`) for every selected card before creating a probe
+    // file or spawning a calibration child.
+    super::direct_hbm::limit_for(cfg)?;
+    #[cfg(target_os = "linux")]
+    if let Some(list) = cfg.cards.as_deref() {
+        let (resolved, _) = super::direct_hbm::pci_placement_for(list)?;
+        super::multi_card::seat::check_launch_for(
+            std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
+            &resolved,
+        )?;
     }
     // (before minutes of card time: the place takes a file)
     let dir = table.parent().ok_or("a table without a folder")?;
@@ -217,7 +225,8 @@ mod tests {
         let text = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
             "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
             "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
-            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18"#;
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18,
+            "max_position_embeddings": 131072"#;
         std::fs::write(model.join("config.json"), super::super::gemma4::tests::spec_json(text, 42, 6)).unwrap();
         let mut cfg = EngineConfig::new(dir.join("absent"), "kernels".into());
         cfg.precision = WeightPrecision::Fp8;
@@ -243,7 +252,8 @@ mod tests {
         let text = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
             "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
             "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
-            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18"#;
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18,
+            "max_position_embeddings": 131072"#;
         std::fs::write(model.join("config.json"), super::super::gemma4::tests::spec_json(text, 42, 6)).unwrap();
 
         let mut cfg = EngineConfig::new(model, "kernels".into());
@@ -257,6 +267,35 @@ mod tests {
             let miss = PciAddr::parse("09:00.0").unwrap().canonical();
             let err = with_test_probes(fixture, || ensure(&cfg, Path::new("h6"), false)).unwrap_err();
             assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+
+            // Cardless default host (`cards = None`, `default_control = Ok(None)`): live
+            // calibration refuses before probe creation or spawn, while offline Gemma 4
+            // `calibration_bytes(..., None)` still succeeds.
+            let mut default_cfg = cfg.clone();
+            default_cfg.cards = None;
+            let cardless = TestFixture::from_cards(&[], Ok(None));
+            with_test_probes(cardless, || {
+                let err_ensure = ensure(&default_cfg, Path::new("h6"), false).unwrap_err();
+                assert!(
+                    err_ensure.contains("no card is on this machine"),
+                    "ensure must refuse cardless default host: {err_ensure}"
+                );
+                let mut cal = EngineConfig::new(default_cfg.model_dir.clone(), PathBuf::new());
+                cal.precision = WeightPrecision::Bf16;
+                cal.fp8_calibrate = true;
+                cal.prefix_slots = 0;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    assert!(
+                        super::super::gemma4::direct::calibration_bytes(&cal, None).is_ok(),
+                        "offline calibration_bytes must stay cardless-compatible"
+                    );
+                    let err_cal = super::super::gemma4::direct::calibrate(&cal, Path::new("h6"))
+                        .err()
+                        .expect("live calibrate must refuse cardless host");
+                    assert!(err_cal.contains("no card is on this machine"), "{err_cal}");
+                }
+            });
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -1,7 +1,7 @@
 //! `--fp8-calibrate --g4-direct`: the activation scales of an FP8 load, measured over prompts read
 //! with the BF16 matrices ([`crate::engine::direct_calibrate`]). The sites and the table are those
 //! of the graph path, so a table made by either serves both.
-use super::engine::{admit, card_bytes};
+use super::engine::admit;
 use super::plan::TILE;
 use super::runtime::{Beside, Resident};
 use crate::engine::direct_calibrate::Calibration;
@@ -49,10 +49,12 @@ pub(crate) fn calibration_bytes(cfg: &EngineConfig, usable: Option<u64>) -> Repl
 
 /// Opens the calibration load `cfg` asks for.
 pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
     let cal = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
     let mut cfg = cfg.clone();
     (cfg.precision, cfg.fp8_calibrate, cfg.prefix_slots) = (WeightPrecision::Bf16, false, 0);
-    let adm = admit(&cfg, card_bytes(&cfg)?, false)?;
+    let card = crate::engine::direct_hbm::limit_for(&cfg)?;
+    let adm = admit(&cfg, Some(card), false)?;
     adm.check_host([])?;
     crate::signals::register_direct()?;
     let files = WeightFiles::open(&cfg.model_dir, [])?;

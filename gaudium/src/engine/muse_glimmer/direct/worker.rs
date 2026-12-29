@@ -2473,10 +2473,7 @@ mod tests {
 
     #[test]
     fn one_lane_open_frame_carries_hbm_limit_and_clears_cards() {
-        let spec = ModelSpec {
-            family: crate::model_spec::ModelFamily::MuseGlimmer,
-            ..crate::engine::gemma4::tests::e4b()
-        };
+        let spec = ModelSpec::from_config_json(&crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap();
         for cap in [None, Some(48u64 << 30)] {
             let (mut parent, mut child) = pair();
             let mut cfg = EngineConfig::new("model".into(), "kernels".into());

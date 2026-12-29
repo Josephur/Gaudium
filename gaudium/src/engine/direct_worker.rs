@@ -572,14 +572,10 @@ fn the_switch_of_the_reports_reaches_the_worker() {
     assert!(command(None).get_envs().any(|(key, value)| key == ENV && value.is_some_and(|v| v == "1")));
 }
 
-#[cfg(test)]
-static CARD_ENV_LOCK: Mutex<()> = Mutex::new(());
-
 /// A worker that does not get these would not know which of several cards is its own.
 #[cfg(test)]
 #[test]
 fn the_card_of_the_server_reaches_the_worker() {
-    let _guard = CARD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // (no other test reads the control node's name: it is put back at once)
     for (key, value) in [(crate::media::probe::ACCEL_INDEX_ENV, "3"), (crate::media::probe::CARD_CONTROL_ENV, "scan:/tmp/none")] {
         let before = std::env::var_os(key);
@@ -595,35 +591,34 @@ fn the_card_of_the_server_reaches_the_worker() {
 
 /// A PCI-selected worker (both single-lane Qwen and batch/Glimmer via `seat::program`) must drop
 /// the parent's default card-selection variables so the child never resolves card A when admitted
-/// on card B.
+/// on card B. Runs in an isolated subprocess so `GAUDIUM_CARDS` never leaks into concurrent tests.
 #[cfg(test)]
 #[test]
 fn a_pci_selected_worker_drops_the_parents_default_card() {
     use crate::engine::multi_card::{pci::{CardDeviceInfo, PciAddr}, seat};
     use std::path::PathBuf;
 
-    let _guard = CARD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vars = [
         (crate::media::probe::CARD_CONTROL_ENV, "/dev/accel/accel_controlD0"),
         (crate::media::probe::ACCEL_INDEX_ENV, "0"),
         ("GAUDIUM_CARDS", "01:00.0"),
     ];
-    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            for (k, v) in &self.0 {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
+    if std::env::var_os("TEST_WORKER_ENV_ALONE").is_none() {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.env("TEST_WORKER_ENV_ALONE", "1");
+        for &(k, v) in &vars {
+            cmd.env(k, v);
         }
+        let out = cmd
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
     }
-    let _restore = Restore(vars.iter().map(|&(k, v)| {
-        let prev = std::env::var_os(k);
-        std::env::set_var(k, v);
-        (k, prev)
-    }).collect());
 
     let mut cfg = EngineConfig::new("m".into(), "k".into());
     cfg.cards = Some("02:00.0".into());

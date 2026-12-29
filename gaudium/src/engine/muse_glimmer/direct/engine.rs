@@ -1763,6 +1763,8 @@ pub(super) fn load_owner(
     nic: Option<&Path>,
     parent: Option<u32>,
 ) -> Reply<Engine> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
+    crate::engine::direct_hbm::limit_for(cfg)?;
     let spec = descriptor(cfg)?;
     if cfg.lanes != 1 {
         return Err("the Direct Muse Glimmer owner serves one lane".into());

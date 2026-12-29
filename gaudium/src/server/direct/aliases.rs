@@ -1705,6 +1705,13 @@ fn measure_first_with(
     for (id, h6, engine, table) in due {
         let cap = cap_for(id);
         if routes.get(id).is_some_and(|r| r.fits(id, cap).is_ok()) {
+            // Live calibration requires a real physical card capacity; optional `None` is only
+            // for offline planning.
+            if cap.is_none() {
+                return Err(format!(
+                    "Direct alias {id}: the card's HBM size is unknown: no card is on this machine, or it is resetting"
+                ));
+            }
             check_calibration_plan(&engine, id, cap).map_err(Refusal::text)?;
             to_measure.push((id, h6, engine));
         } else {

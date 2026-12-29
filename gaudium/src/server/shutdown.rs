@@ -447,10 +447,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             _ => None,
         };
         if let Some(planned) = resident {
-            let card_hbm = match cfg.models.first() {
-                Some(entry) => context::capacity_for(&cfg, &entry.id)?,
-                None => context::default_capacity(&cfg)?,
-            };
+            if let Some(entry) = cfg.models.first() {
+                let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
+                let (qcfg, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
+                crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
+            }
+            let card_hbm = context::default_capacity(&cfg)?;
             if let Some(capacity) = card_hbm.map(crate::engine::direct_hbm::limit_of).filter(|&n| n < planned) {
                 return Err(format!("Direct-SCAL needs {planned} HBM bytes, and a load may use {capacity}"));
             }

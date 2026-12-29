@@ -958,6 +958,8 @@ pub(crate) fn load_with_transport(
     images: bool,
     remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
+    crate::engine::direct_hbm::limit_for(cfg)?;
     if cfg.lanes != 1 {
         return Err("this Direct Qwen3 owner runs one lane".into());
     }

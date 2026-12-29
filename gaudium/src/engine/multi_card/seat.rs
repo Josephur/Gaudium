@@ -38,6 +38,27 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
     Ok(launch.split_whitespace().map(|w| w.replace("{pci}", pci).replace("{module}", &module)).collect())
 }
 
+/// Validates that `launch` (when configured) can be instantiated for every resolved card in
+/// `resolved` (in particular, if `launch` uses `{module}`, every selected card must report a
+/// module ID). Reuses [`words`] so preflight and worker startup enforce identical rules.
+// TODO(rusty-bends-overhaul): every card in `resolved` yields a non-empty launcher command
+// before any calibration or replica start.
+pub fn check_launch_for(
+    launch: Option<&str>,
+    resolved: &[pci::CardDeviceInfo],
+) -> Result<(), String> {
+    let Some(launch) = launch.map(str::trim).filter(|l| !l.is_empty()) else {
+        return Ok(());
+    };
+    for info in resolved {
+        let w = words(launch, &info.pci.canonical(), info.module_id)?;
+        if w.is_empty() {
+            return Err(format!("{LAUNCH} is empty"));
+        }
+    }
+    Ok(())
+}
+
 /// Removes parent card-selection environment variables from a PCI-selected worker or calibration
 /// command so the child uses only the card `GAUDIUM_CARD_LAUNCH` exposes, never the parent's
 /// default card (`GAUDIUM_CARD_CONTROL` / `GAUDI_CARD_ACCEL_INDEX`) or multi-card `GAUDIUM_CARDS`.
@@ -123,9 +144,12 @@ pub fn several(cfg: &EngineConfig) -> Result<bool, String> {
 /// `load` on every card `cfg` names, all at once, as one engine. Fails with the first card that fails,
 /// after the others have ended. `host`: what they share in host memory; it goes with their engine.
 pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn Fn(&EngineConfig) -> Result<Box<dyn GenEngine>, String> + Sync)) -> Result<Box<dyn GenEngine>, String> {
-    let cards = pci::parse_pci_list(cfg.cards.as_deref().unwrap_or(""))?;
-    // Resolve one shared per-card HBM cap (minimum across all selected cards, clamped by any
-    // user cap) so every card of the alias plans identically before `UsersOverCards::new`.
+    let list = cfg.cards.as_deref().unwrap_or("");
+    let cards = pci::parse_pci_list(list)?;
+    // Validate every selected card's launcher substitutions (e.g. `{module}`) before spawning any
+    // replica loader thread, and resolve one shared per-card HBM cap across all selected cards.
+    let (resolved, _) = crate::engine::direct_hbm::pci_placement_for(list)?;
+    check_launch_for(std::env::var(LAUNCH).ok().as_deref(), &resolved)?;
     let shared_limit = crate::engine::direct_hbm::limit_opt_for(cfg)?;
     let board = BoardFile::new();
     let share = host.as_ref().map_or_else(Default::default, |h| h.share());
