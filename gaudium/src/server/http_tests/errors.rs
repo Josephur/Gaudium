@@ -522,7 +522,7 @@ mod cases {
             .unwrap();
         let pid = worker.id();
         let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
-        crate::engine::direct_left::started(pid, std::os::fd::AsFd::as_fd(&line));
+        crate::engine::direct_left::started(&worker, std::os::fd::AsFd::as_fd(&line));
         let state = Arc::clone(&h.state);
         let (ready, is) = std::sync::mpsc::channel();
         let hangs = move |with: fn(&mut crate::server::EngineSlot)| {

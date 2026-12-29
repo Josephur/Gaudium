@@ -540,7 +540,7 @@ pub(crate) fn start_with_grant(
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Muse Glimmer Direct worker: {e}"))?;
-    crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    crate::engine::direct_left::started(&child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let vision_spec = super::engine::image_spec(cfg, &spec);

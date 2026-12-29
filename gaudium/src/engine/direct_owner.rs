@@ -510,19 +510,72 @@ pub(super) fn finish_child(
     }
 }
 
+/// The first word of a worker, ahead of its answer to the load: this byte, no code of an answer, and the number
+/// of its parent.
+const STOPPABLE: u8 = 0xa5;
+const STOPPABLE_WORDS: usize = 5;
+
+unsafe extern "C" {
+    fn send(socket: i32, from: *const u8, len: usize, flags: i32) -> isize;
+    fn recv(socket: i32, to: *mut u8, len: usize, flags: i32) -> isize;
+    fn getppid() -> i32;
+}
+
+/// In a worker whose handler for SIGTERM is in place: tells the server so through the connection, which is its
+/// standard input. A server learns it there without a descriptor or a number to look the worker up by.
+#[allow(unsafe_code)]
+pub(crate) fn tell_stoppable() {
+    const MSG_DONTWAIT_NOSIGNAL: i32 = 0x40 | 0x4000;
+    // SAFETY: `getppid` has no arguments; `send` reads the whole array. An input that is no socket takes nothing,
+    // and the worker then says itself what is wrong with it.
+    unsafe {
+        let mut words = [STOPPABLE; STOPPABLE_WORDS];
+        words[1..].copy_from_slice(&getppid().to_le_bytes());
+        send(0, words.as_ptr(), words.len(), MSG_DONTWAIT_NOSIGNAL);
+    }
+}
+
+/// Takes the word of [`tell_stoppable`] off `socket` if that comes next, and leaves anything else there. Whether
+/// the worker behind it is this process's own child: a launcher in between has no such handler.
+#[allow(unsafe_code)]
+fn take_stoppable(socket: &UnixStream) -> Option<bool> {
+    const MSG_PEEK_DONTWAIT: i32 = 2 | 0x40;
+    let (mut words, fd) = ([0u8; STOPPABLE_WORDS], socket.as_raw_fd());
+    // SAFETY: at most the size of the array, twice. (The word is sent at once, so it is there whole or not at all.)
+    unsafe {
+        if recv(fd, words.as_mut_ptr(), words.len(), MSG_PEEK_DONTWAIT) != words.len() as isize || words[0] != STOPPABLE {
+            return None;
+        }
+        recv(fd, words.as_mut_ptr(), words.len(), 0);
+    }
+    Some(words[1..] == std::process::id().to_le_bytes())
+}
+
 /// Waits for the first answer of a worker that loads: until its socket has something to read or it
 /// has left. A stop asked for meanwhile is passed on to it once; the worker ends its load at the
 /// next boundary, closes the device and answers with the reason.
-// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once, and the wait
-// ends only with the worker's answer or its exit.
 pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
-    let mut told = false;
-    while !crate::signals::wait_readable(socket.as_raw_fd(), 100) {
-        if !matches!(child.try_wait(), Ok(None)) {
+    await_start_by(child, socket, stop, crate::signals::stop_child)
+}
+
+/// The same, where `by_status` stops a worker that has not said that it can be stopped, if it can find that out.
+// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once and never before its
+// handler is in place, and the wait ends only with the worker's answer or its exit.
+fn await_start_by(child: &mut Child, socket: &UnixStream, stop: &LoadStop, by_status: impl Fn(&mut Child) -> bool) {
+    let (mut told, mut stoppable) = (false, false);
+    loop {
+        if crate::signals::wait_readable(socket.as_raw_fd(), 100) {
+            match take_stoppable(socket) {
+                Some(own) => stoppable = own,
+                None => return,
+            }
+        } else if !matches!(child.try_wait(), Ok(None)) {
+            // (what it said just before it left is still there)
+            take_stoppable(socket);
             return;
         }
         if !told && stop.asked() {
-            told = crate::signals::stop_child(child);
+            told = if stoppable { crate::signals::terminate_child(child) } else { by_status(child) };
         }
     }
 }
@@ -1180,6 +1233,38 @@ mod tests {
         let mut said = String::new();
         socket.read_to_string(&mut said).unwrap();
         assert_eq!(said, "1\n");
+    }
+
+    /// The server has no descriptor to read the worker's status with, or does not know its number.
+    #[test]
+    fn a_worker_that_says_it_can_be_stopped_is_stopped_without_its_status() {
+        use std::io::Read;
+        let word = |parent: u32| {
+            let bytes: String = parent.to_le_bytes().iter().map(|b| format!("\\{b:03o}")).collect();
+            format!("printf '\\245{bytes}' >&0")
+        };
+        let counts = "n=0; trap 'n=$((n+1))' TERM";
+        let own = word(std::process::id());
+        // (it is asked before the word too, and must not be signalled then: it would end without an answer)
+        for (script, said) in [
+            (format!("sleep 0.3; {counts}; {own}; while [ $n = 0 ]; do sleep 0.05; done; sleep 0.3; echo $n >&0"), "1\n"),
+            // behind a launcher the word is about another process
+            (format!("{}; sleep 0.5; echo 0 >&0", word(1)), "0\n"),
+            // it answers, or leaves, right behind its word
+            (format!("{own}; echo 3 >&0"), "3\n"),
+            (format!("{own}; exit 0"), ""),
+        ] {
+            let (mut child, mut socket) = loading(&script);
+            let stop = LoadStop::default();
+            if said != "3\n" && !script.ends_with("exit 0") {
+                stop.stop();
+            }
+            await_start_by(&mut child, &socket, &stop, |_| false);
+            let mut answer = String::new();
+            socket.read_to_string(&mut answer).unwrap();
+            assert_eq!(answer, said, "{script}");
+            assert!(child.wait().unwrap().success(), "{script}");
+        }
     }
 
     #[test]

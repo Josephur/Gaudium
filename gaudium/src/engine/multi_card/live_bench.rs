@@ -577,7 +577,7 @@ pub fn run_transport_bench_with_flags(
         let listener =
             UnixListener::bind(&spath).map_err(|e| format!("bind {}: {e}", spath.display()))?;
         let child = spawn_card_process(&exe, worker_flag, &spath, info, rank, n)?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        crate::engine::direct_left::started(&child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }

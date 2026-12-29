@@ -11,6 +11,7 @@
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use gaudium_base::process::Child;
+use gaudium_base::presence::Presence;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -75,25 +76,34 @@ fn closes_by(asked: Instant, stop: Option<Instant>) -> Duration {
     stop.map_or(CLOSES, |end| CLOSES.min(end.saturating_duration_since(asked)))
 }
 
-/// Every worker of this server that has not left, and whether it failed: the server looks after that one,
-/// or has given up waiting for it.
-static WORKERS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+/// A worker of this server that has not left.
+struct Worker {
+    pid: u32,
+    /// The server looks after it, or has given up waiting for it.
+    failed: bool,
+    presence: Presence,
+}
+
+static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 /// The closes under way ([`Closing`]).
 static CLOSING: AtomicUsize = AtomicUsize::new(0);
 
-fn workers() -> MutexGuard<'static, Vec<(u32, bool)>> {
+// TODO(rusty-bends-overhaul): a worker leaves this list only once the kernel says that it has ended or was collected.
+// What cannot be found out keeps it there.
+fn workers() -> MutexGuard<'static, Vec<Worker>> {
     let mut all = WORKERS.lock().unwrap_or_else(|p| p.into_inner());
-    all.retain(|&(pid, _)| is_ours(pid));
+    all.retain(|w| w.presence.there());
     all
 }
 
 /// A worker that may open the card has started. It closes the card and ends once `connection` does.
 // TODO(rusty-bends-overhaul): every process that may open the card is in this list until it has left.
-pub(crate) fn started(pid: u32, connection: BorrowedFd<'_>) {
+pub(crate) fn started(child: &Child, connection: BorrowedFd<'_>) {
+    let pid = child.id();
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::started_a_worker(pid, connection);
     let _ = connection;
-    workers().push((pid, false));
+    workers().push(Worker { pid, failed: false, presence: Presence::of(child) });
 }
 
 /// The worker `pid` that was [`started`] with the listener it finds this process by has connected.
@@ -106,12 +116,12 @@ pub(crate) fn connected(pid: u32, connection: BorrowedFd<'_>) {
 /// Whether a worker that failed is still there. The server must not leave before it: the next one would
 /// find the card taken, or a service manager would kill the worker.
 pub(crate) fn stays() -> bool {
-    workers().iter().any(|&(_, failed)| failed)
+    workers().iter().any(|w| w.failed)
 }
 
 /// The workers that are still there, failed or not.
 fn here() -> Vec<u32> {
-    workers().iter().map(|&(pid, _)| pid).collect()
+    workers().iter().map(|w| w.pid).collect()
 }
 
 /// The workers that are still there, as the log names them (`None`: there is none).
@@ -121,7 +131,7 @@ pub(crate) fn who_is_here() -> Option<String> {
 }
 
 fn named(pids: &[u32]) -> String {
-    pids.iter().map(|&p| format!("worker {p} (state {})", state(p).unwrap_or_else(|| "ended".into()))).collect::<Vec<_>>().join(", ")
+    pids.iter().map(|&p| format!("worker {p} (state {})", state(p))).collect::<Vec<_>>().join(", ")
 }
 
 /// A worker is being closed, until dropped.
@@ -157,26 +167,12 @@ fn told(pid: u32) -> bool {
     of(pid, "comm").is_some_and(|c| c.trim_end() == FAULT)
 }
 
-/// The state of process `pid` as the kernel names it (`None`: it has ended).
-fn state(pid: u32) -> Option<String> {
-    state_in(&of(pid, "status")?)
-}
-
-/// A process whose first thread has ended shows `Z` too, while another thread of it may hold the card.
-// TODO(rusty-bends-overhaul): a process counts as ended only once its last thread has.
-fn state_in(status: &str) -> Option<String> {
-    let field = |name| status.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
-    let state = field("State:")?;
-    let threads = field("Threads:").and_then(|n| n.parse().ok()).unwrap_or(1);
-    let ended = state.starts_with('X') || state.starts_with('Z') && threads <= 1;
-    (!ended).then(|| state.to_string())
-}
-
-/// Whether `pid` is still there and a child of this server. A collected one's number may be used again.
-fn is_ours(pid: u32) -> bool {
-    let Some(status) = of(pid, "status") else { return false };
-    let parent = status.lines().find_map(|l| l.strip_prefix("PPid:")).and_then(|n| n.trim().parse().ok());
-    parent == Some(std::process::id()) && state_in(&status).is_some()
+/// The state of process `pid` in the kernel's words, for the log only: it cannot always be read, and a process
+/// whose first thread has ended shows `Z` while another thread of it may hold the card. [`Presence`] says whether
+/// a worker is there.
+fn state(pid: u32) -> String {
+    let status = of(pid, "status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("State:")).map_or("unknown", str::trim).to_string()
 }
 
 /// Waits until `child`, `asked` to close, has left cleanly. Otherwise why the card must stay closed: it
@@ -186,6 +182,11 @@ fn is_ours(pid: u32) -> bool {
 pub(super) fn wait(child: &mut Child, asked: Instant) -> Result<(), String> {
     let _closing = closes_now();
     let left = wait_within(child, asked, closes, LEAVES);
+    if !matches!(child.try_wait(), Ok(None)) {
+        // (its number may be used again from here on)
+        let pid = child.id();
+        workers().retain(|w| w.pid != pid);
+    }
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::ended(child.id());
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
@@ -212,7 +213,7 @@ fn wait_within(child: &mut Child, asked: Instant, closes: impl Fn(Instant) -> Du
             tell(format_args!("[gaudium] Direct worker {pid} is still closing after {} s; the server waits for it up to {} s", leaves.as_secs(), closes.as_secs()));
         }
         if told || asked.elapsed() >= closes {
-            look_after(pid, leaves);
+            look_after(child, leaves);
             return Err(if told { format!("worker {pid} ended with an error") } else { format!("worker {pid} has not left within {} s", closes.as_secs()) });
         }
         std::thread::sleep(Duration::from_millis(if asked.elapsed().as_millis() < 100 { 1 } else { 20 }));
@@ -236,15 +237,19 @@ pub(super) fn left_or_told(child: &mut Child) -> bool {
     !matches!(child.try_wait(), Ok(None)) || told(child.id())
 }
 
-/// Tells in the log when the worker `pid` has left, or that it stays. The card is closed for good by now, so
+/// Tells in the log when the worker `child` has left, or that it stays. The card is closed for good by now, so
 /// this server starts no other one, whichever it is.
-fn look_after(pid: u32, longest: Duration) {
-    {
+fn look_after(child: &Child, longest: Duration) {
+    let pid = child.id();
+    let presence = {
         let mut all = workers();
-        all.retain(|&(p, _)| p != pid);
-        all.push((pid, true));
-    }
-    let look = move || watch(pid, longest, |said| tell(format_args!("[gaudium] Direct {said}")));
+        // (the one it was listed with: a new one could find no free descriptor)
+        let known = all.iter().position(|w| w.pid == pid).map(|at| all.swap_remove(at).presence);
+        let presence = known.unwrap_or_else(|| Presence::of(child));
+        all.push(Worker { pid, failed: true, presence: presence.clone() });
+        presence
+    };
+    let look = move || watch(pid, &presence, longest, |said| tell(format_args!("[gaudium] Direct {said}")));
     if let Err(e) = std::thread::Builder::new().name("direct-left".into()).spawn(look) {
         tell(format_args!("[gaudium] Direct worker {pid} is not looked after: {e}"));
     }
@@ -252,11 +257,12 @@ fn look_after(pid: u32, longest: Duration) {
 
 /// Looks until the worker `pid` has left, however long that takes, and says so then. Once it is there for
 /// `longest`, it says that too.
-fn watch(pid: u32, longest: Duration, mut say: impl FnMut(String)) {
+fn watch(pid: u32, presence: &Presence, longest: Duration, mut say: impl FnMut(String)) {
     let (start, mut waits) = (Instant::now(), true);
-    while let Some(s) = state(pid) {
+    while presence.there() {
         if waits && start.elapsed() >= longest {
             waits = false;
+            let s = state(pid);
             say(format!("worker {pid} is still there after {} s, in state {s}. It may hold the card and is left alone. This server does not leave by itself before it, and a stop waits for it for up to {} s: do not kill it, a kill with work under way can reset the card", longest.as_secs(), stop_limit().as_secs()));
         }
         std::thread::sleep(Duration::from_millis(if waits { 50 } else { 250 }));
@@ -336,11 +342,11 @@ mod tests {
     fn a_server_that_stops_outlives_its_worker_for_a_limited_time() {
         for (lasts, limit, signals, left) in [("0.3", LONG, 1, true), ("1", LONG, 1, true), ("1", LONG, 2, true), ("60", SHORT * 5, 2, false)] {
             let mut w = worker(&format!("sleep {lasts}; :"));
-            let (start, mut said, mut pids) = (Instant::now(), Vec::new(), vec![w.id()]);
+            let (start, mut said, (pid, presence)) = (Instant::now(), Vec::new(), (w.id(), Presence::of(&w)));
             let asked = || if start.elapsed() < SHORT { 1 } else { signals };
-            let here = || { pids.retain(|&p| is_ours(p)); pids.clone() };
+            let here = || presence.there().then_some(pid).into_iter().collect();
             assert_eq!(outlive_until(here, start + limit, SHORT * 4, (1, asked), |s| said.push(s)), left, "{said:?}");
-            assert_eq!(state(w.id()).is_none(), left, "the server ended first, or ended the worker");
+            assert_eq!(!presence.there(), left, "the server ended first, or ended the worker");
             assert!(start.elapsed() < Duration::from_secs(20));
             assert!(said[0].starts_with(&format!("the server stops once Direct worker {}", w.id())), "{said:?}");
             assert_eq!(said.iter().filter(|s| s.contains("asked to stop again")).count(), signals - 1, "{said:?}");
@@ -359,19 +365,55 @@ mod tests {
     fn a_worker_that_leaves_late_is_told_twice() {
         for (lasts, words) in [("0.05", &["has left"][..]), ("0.6", &["is still there", "has left"])] {
             let (mut w, mut said) = (worker(&format!("sleep {lasts}; :")), Vec::new());
-            watch(w.id(), SHORT * 3, |s| said.push(s));
+            watch(w.id(), &Presence::of(&w), SHORT * 3, |s| said.push(s));
             assert!(said.len() == words.len() && said.iter().zip(words).all(|(s, w)| s.contains(w)), "{said:?}");
             w.wait().unwrap();
         }
     }
 
+    /// A server without a free descriptor cannot read what the kernel writes about a worker. The worker holds the
+    /// card all the same, whether the descriptors ran out before it started or later.
     #[test]
-    fn a_worker_whose_first_thread_ended_is_still_there() {
-        let status = |state, threads| format!("Name:\tgaudium-fault\nState:\t{state}\nPPid:\t1\nThreads:\t{threads}\n");
-        for (state, threads, there) in [("S (sleeping)", 9, true), ("Z (zombie)", 2, true), ("Z (zombie)", 1, false), ("X (dead)", 1, false)] {
-            assert_eq!(state_in(&status(state, threads)), there.then(|| state.to_string()));
+    fn a_worker_stays_listed_while_no_descriptor_is_free() {
+        const PEER: &str = "DIRECT_LEFT_CROWDED";
+        unsafe extern "C" {
+            fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
         }
-        assert_eq!(state_in(""), None);
+        if std::env::var_os(PEER).is_none() {
+            let name = concat!(module_path!(), "::a_worker_stays_listed_while_no_descriptor_is_free").strip_prefix("gaudium::").unwrap();
+            let peer = Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(PEER, "1").output().unwrap();
+            assert!(peer.status.success() && String::from_utf8_lossy(&peer.stdout).contains("1 passed"), "{peer:?}");
+            return;
+        }
+        let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (mut early, mut late) = (worker("exec sleep 60"), worker("exec sleep 60"));
+        started(&early, line.as_fd());
+        const RLIMIT_NOFILE: i32 = 7;
+        // SAFETY: the limit of this process alone, which only this test runs in.
+        assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &[64, 64]) }, 0);
+        let mut fill = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            fill.push(file);
+        }
+        started(&late, line.as_fd());
+        assert_eq!((of(early.id(), "status"), told(early.id())), (None, false), "a descriptor was free");
+        let both = vec![early.id(), late.id()];
+        assert_eq!(here(), both);
+        assert!(!outlive(), "the server ended beside its workers");
+        assert_eq!(who_is_here().unwrap(), format!("worker {} (state unknown), worker {} (state unknown)", both[0], both[1]));
+        // (given up: it is still the same worker, and the server does not leave before it)
+        assert!(wait_within(&mut early, Instant::now(), |_| SHORT, SHORT).unwrap_err().contains("has not left"));
+        assert!(stays() && here().len() == 2);
+        for w in [&mut early, &mut late] {
+            assert!(matches!(w.try_wait(), Ok(None)), "the worker was ended");
+            w.kill().unwrap();
+        }
+        // (nobody has waited for them: their end alone takes them off the list)
+        let (end, asked) = (Instant::now() + LONG, || 0);
+        assert!(outlive_until(here, end, LONG, (0, asked), drop) && who_is_here().is_none() && !stays());
+        for w in [&mut early, &mut late] {
+            w.wait().unwrap();
+        }
     }
 
     /// A stop waits for a healthy worker too, which nobody has given up yet.
@@ -380,12 +422,9 @@ mod tests {
         let mut w = worker("sleep 60; :");
         let id = w.id();
         let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
-        started(id, line.as_fd());
+        started(&w, line.as_fd());
         assert!(here().contains(&id) && who_is_here().unwrap().contains(&format!("worker {id} (state ")));
-        assert!(!workers().contains(&(id, true)), "it has not failed");
-        // (a process of somebody else is none of this server's, whatever its number was before)
-        started(1, line.as_fd());
-        assert!(!here().contains(&1));
+        assert!(!workers().iter().any(|w| w.pid == id && w.failed), "it has not failed");
         w.kill().unwrap();
         assert_eq!(wait_within(&mut w, Instant::now(), |_| LONG, SHORT).map_err(|e| e.contains("exit=")), Err(true));
         assert!(!here().contains(&id));
@@ -409,12 +448,11 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(20), "the server waited for the exit");
             assert_eq!(left_or_told(&mut w), closes == LONG);
             assert!(matches!(w.try_wait(), Ok(None)), "the worker was ended");
-            let listed = || workers().iter().find(|&&(p, _)| p == w.id()).copied();
-            assert_eq!(listed(), Some((w.id(), true)));
+            assert!(workers().iter().any(|l| l.pid == w.id() && l.failed));
             // (only this test ends it: it holds no card)
             w.kill().unwrap();
             let (id, mut said) = (w.id(), Vec::new());
-            watch(id, LONG, |s| said.push(s));
+            watch(id, &Presence::of(&w), LONG, |s| said.push(s));
             assert!(said.len() == 1 && said[0].contains("has left"), "a worker that nobody asked for its code has left too: {said:?}");
             assert!(!here().contains(&id));
             w.wait().unwrap();

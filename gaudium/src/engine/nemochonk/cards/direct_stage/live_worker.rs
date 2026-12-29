@@ -607,7 +607,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             worker_tiles(launch.lanes, launch.wide_profile.is_some()),
             launch.wide_profile.as_deref(),
         )?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        crate::engine::direct_left::started(&child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }

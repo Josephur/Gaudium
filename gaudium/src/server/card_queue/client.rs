@@ -1,11 +1,11 @@
 //! Device open-stats check, queue tool invocation, waiter subprocess lifecycle, and background
 //! tick loop for [`CardQueue`].
 
+#[cfg(not(feature = "openrattle-native"))]
+use gaudium_base::process::QueueWaiter;
 use gaudium_base::process::{Child, Command, ExitStatus, Stdio};
 use std::fs;
 use std::io;
-#[cfg(not(feature = "openrattle-native"))]
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -173,17 +173,52 @@ pub fn wait_device_free(c: &Control, wait: Duration) -> Result<DevState, String>
 // Waiter process and queue tool lifecycle
 // ---------------------------------------------------------------------------------------------
 
-#[cfg(not(feature = "openrattle-native"))]
-const PR_SET_PDEATHSIG: i32 = 1;
-#[cfg(not(feature = "openrattle-native"))]
-const ESRCH: i32 = 3;
-#[cfg(not(feature = "openrattle-native"))]
-const SIGTERM: i32 = 15;
+/// A waiter told to leave the queue that has not ended yet.
+pub(super) struct Leaving {
+    waiter: Child,
+    /// It got the signal. Without that it would stay in the queue for as long as the server does.
+    asked: bool,
+}
 
-#[cfg(not(feature = "openrattle-native"))]
-unsafe extern "C" {
-    fn prctl(option: i32, ...) -> i32;
-    fn getppid() -> i32;
+impl Leaving {
+    pub(super) fn new(waiter: Child) -> Self {
+        Self { waiter, asked: false }
+    }
+
+    /// Sends the waiter the signal, unless it has got it.
+    fn ask(&mut self, terminate: impl Fn(&mut Child) -> bool) {
+        self.asked = self.asked || terminate(&mut self.waiter);
+    }
+
+    /// How it ended, once it has. A waiter that could not be sent the signal is asked again here: there may have been no
+    /// free descriptor for it.
+    // TODO(rusty-bends-overhaul): a waiter that leaves has got its signal, or is asked again at every tick.
+    fn look(&mut self, terminate: impl Fn(&mut Child) -> bool) -> Option<io::Result<ExitStatus>> {
+        self.ask(terminate);
+        ended(&mut self.waiter)
+    }
+}
+
+#[test]
+fn a_waiter_that_could_not_be_told_to_leave_is_told_again() {
+    use std::cell::Cell;
+    let mut leaving = Leaving::new(Command::new("sleep").arg("60").spawn().unwrap());
+    let asked = Cell::new(0);
+    // the first two times nothing can be sent
+    let terminate = |waiter: &mut Child| {
+        asked.set(asked.get() + 1);
+        asked.get() > 2 && crate::signals::terminate_child(waiter)
+    };
+    for _ in 0..2 {
+        assert!(leaving.look(terminate).is_none());
+    }
+    let status = loop {
+        if let Some(status) = leaving.look(terminate) {
+            break status.unwrap();
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!((asked.get(), status.code()), (3, None), "told again behind the signal, or not by it");
 }
 
 /// A reaped waiter can no longer be polled. Its exit code is unknown, so
@@ -460,7 +495,6 @@ impl CardQueue {
         }
     }
 
-    #[allow(unsafe_code)]
     fn spawn_waiter(&self, tool_v2: bool) -> Result<Child, String> {
         let lease = self.cfg.lease_min.to_string();
         let mut c = self.tool();
@@ -489,24 +523,7 @@ impl CardQueue {
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(feature = "openrattle-native")]
         c.queue_waiter();
-        #[cfg(not(feature = "openrattle-native"))]
-        {
-            let server = std::process::id() as i32;
-            // SAFETY: `prctl(PR_SET_PDEATHSIG)` and `getppid` are async-signal-safe and touch only the
-            // child.
-            unsafe {
-                c.pre_exec(move || {
-                    prctl(PR_SET_PDEATHSIG, SIGTERM as u64, 0, 0, 0);
-                    // (a server that died before the call above sends no signal)
-                    if getppid() != server {
-                        return Err(std::io::Error::from_raw_os_error(ESRCH));
-                    }
-                    Ok(())
-                });
-            }
-        }
         let waiter = c.spawn().map_err(|e| {
             format!(
                 "cannot start the card queue's waiter ({}): {e}",
@@ -534,14 +551,13 @@ impl CardQueue {
         }
     }
 
-    #[allow(unsafe_code)]
     fn tick(&self) {
         let stopping = self.stopping();
         let mut g = self.lock();
         let mut changed = false;
         let mut late_grant = false;
         // a waiter that was told to leave: granted after all, or gone
-        let left = g.leaving.as_mut().and_then(ended);
+        let left = g.leaving.as_mut().and_then(|l| l.look(crate::signals::terminate_child));
         if let Some(status) = left {
             g.leaving = None;
             if granted(status.as_ref().is_ok_and(ExitStatus::success), self.holder_is_this_server()) {
@@ -609,9 +625,9 @@ impl CardQueue {
                     changed = true;
                 } else if !wants {
                     if g.member.apply(CsEvent::CsEvCancel).leave_queue {
-                        if let Some(mut c) = g.waiter.take() {
-                            crate::signals::terminate_child(&mut c);
-                            g.leaving = Some(c);
+                        g.leaving = g.waiter.take().map(Leaving::new);
+                        if let Some(l) = &mut g.leaving {
+                            l.ask(crate::signals::terminate_child);
                         }
                     }
                     changed = true;

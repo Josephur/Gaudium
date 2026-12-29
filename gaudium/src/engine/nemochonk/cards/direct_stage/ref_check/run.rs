@@ -208,7 +208,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
             n,
             "nemochonk-ref",
         )?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        crate::engine::direct_left::started(&child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }

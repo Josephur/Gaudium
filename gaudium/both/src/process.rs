@@ -16,6 +16,8 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 mod linux;
 
@@ -237,12 +239,12 @@ impl Command {
         let [stdout, stderr] = output;
         // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
         let (pid, state) = match number {
-            linux::Number::Known(pid) => (pid, State::Running(handle)),
+            linux::Number::Known(pid) => (pid, State::Running(Arc::new(handle))),
             // Reaped by somebody else already: nothing is left to own.
-            linux::Number::Reaped => (NO_PROCESS, State::Lost),
+            linux::Number::Reaped => (unnumbered(), State::Lost),
             // The target runs and may hold a device. It stays under its
             // handle for its owner to end in order, without a number.
-            linux::Number::Untold => (NO_PROCESS, State::Running(handle)),
+            linux::Number::Untold => (unnumbered(), State::Running(Arc::new(handle))),
         };
         let mut child = Child {
             pid,
@@ -288,16 +290,25 @@ pub struct Child {
 
 enum State {
     /// Not reaped by this process yet. The handle names this child only.
-    Running(File),
+    Running(Arc<File>),
     Exited(ExitStatus),
     /// Somebody else reaped it. Its status is gone and nothing names it.
     Lost,
 }
 
-/// The number of a child whose own number is not known: it was lost before
+/// A number for a child whose own number is not known: it was lost before
 /// the launch returned, or the kernel did not tell it. It is above every
-/// number Linux gives a process, so it can reach none.
-const NO_PROCESS: i32 = i32::MAX;
+/// number Linux gives a process, so it can reach none, and no two children
+/// get the same, so whoever keeps children by number keeps them apart.
+// TODO(rusty-bends-overhaul): two children of one process never share a number that is not the kernel's.
+fn unnumbered() -> i32 {
+    // PID_MAX_LIMIT of the 64-bit kernel.
+    const LAST_PROCESS: i32 = 1 << 22;
+    static NEXT: AtomicI32 = AtomicI32::new(i32::MAX);
+    let next = |n: i32| (n > LAST_PROCESS + 1).then(|| n - 1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
+        .unwrap_or(LAST_PROCESS + 1)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExitStatus(i32);
@@ -324,6 +335,14 @@ impl std::fmt::Display for ExitStatus {
 impl Child {
     pub fn id(&self) -> u32 {
         self.pid as u32
+    }
+
+    /// The handle of the launch, until this process has reaped the child.
+    pub(crate) fn handle(&self) -> Option<Arc<File>> {
+        match &self.state {
+            State::Running(handle) => Some(Arc::clone(handle)),
+            _ => None,
+        }
     }
 
     // TODO(rusty-bends-overhaul): only the handle of the launch ever carries a signal.

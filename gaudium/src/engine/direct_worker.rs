@@ -328,7 +328,7 @@ fn spawn(
         return Err(crate::engine::direct_load::STOPPED.into());
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
-    direct_left::started(child.id(), std::os::fd::AsFd::as_fd(link.socket()));
+    direct_left::started(&child, std::os::fd::AsFd::as_fd(link.socket()));
     // Drop the parent's copies of the child descriptors before waiting.
     drop(cmd);
     let mut worker = Worker {

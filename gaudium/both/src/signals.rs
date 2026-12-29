@@ -180,18 +180,20 @@ impl Drop for LoadStopClaim {
 }
 
 /// Sends SIGTERM to `child` once it catches the signal, and returns whether it was sent. Before
-/// that the signal would end it without the clean way out its handler leads to.
+/// that the signal would end it without the clean way out its handler leads to. A status that cannot
+/// be read (no free descriptor, a child without a known number) is no word on the handler: nothing is
+/// sent, and the caller asks again or learns from the child itself that it is ready.
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
 pub fn stop_child(child: &mut crate::process::Child) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
     catches(&status, SIGTERM) && terminate_child(child)
 }
 
-/// Request termination without waiting for the child to install a handler.
-/// The queue and vision runner call this while they still own the wait.
-/// Use `stop_child` for workers that must advertise a handler first.
-/// TODO(rusty-bends-overhaul): native termination can only reach the original child.
-#[allow(unsafe_code)]
+/// Sends SIGTERM to `child` whether or not it handles it, and returns whether it was sent. False: it
+/// has ended, or the signal could not be sent now. An owner that still has the child asks again.
+/// The queue and the vision runner use it, and owners of a worker that said it has its handler.
+/// Use [`stop_child`] for a worker that has not.
+// TODO(rusty-bends-overhaul): the signal reaches the original child or nobody, whoever else collects children.
 pub fn terminate_child(child: &mut crate::process::Child) -> bool {
     #[cfg(feature = "openrattle-native")]
     {
@@ -199,13 +201,22 @@ pub fn terminate_child(child: &mut crate::process::Child) -> bool {
         // reaps it between a status check and this signal.
         child.terminate().is_ok()
     }
-    #[cfg(not(feature = "openrattle-native"))]
+    // Also check the cached status. A second call after wait must not
+    // use the number again, even if another process has acquired it.
+    #[cfg(all(not(feature = "openrattle-native"), feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    {
+        // (behind a panic the guard collects children too)
+        crate::panic_guard::terminate(child.id(), || matches!(child.try_wait(), Ok(None)))
+    }
+    #[cfg(not(any(
+        feature = "openrattle-native",
+        all(feature = "rattle", target_os = "linux", target_arch = "x86_64")
+    )))]
+    #[allow(unsafe_code)]
     {
         unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        // Also check the cached status. A second call after wait must not
-        // use the number again, even if another process has acquired it.
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
         }
