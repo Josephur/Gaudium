@@ -101,6 +101,47 @@ impl DirectArgs {
         }
     }
 
+    /// Check explicit server selectors before reading checkpoints or installing global options.
+    /// Only routes that actually open a standalone server (`--q3-direct` without DFusion on at
+    /// most one model, `--q4-direct` with a diagnostic plan on one model, or bare `--q4-direct`
+    /// without `--model`) run the standalone front guard; selectors that produce routed aliases
+    /// check only single-model tap profiles here and defer routed option validation to
+    /// `run_routed_server`.
+    // TODO(rusty-bends-overhaul): pre-open server front checks match the actual standalone vs
+    // routed target of `DirectArgs::serve` for both `serve` and `--serve`.
+    pub fn check_serve_front(
+        &self,
+        front: &DirectFront,
+        model_count: usize,
+        standalone_q3: bool,
+        diagnostic_q4: bool,
+        q4_profile: bool,
+        stock_profile: bool,
+    ) -> Result<(), String> {
+        if !self.ids.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        if model_count == 1 && self.h6.iter().filter(|h| h.is_some()).count() > 1 {
+            return Err("select one Direct backend per model".into());
+        }
+        for (target, file) in FAMILIES.into_iter().zip(&self.h6) {
+            if file.is_none() {
+                continue;
+            }
+            let standalone = match target.engine {
+                DirectEngine::Qwen3 => standalone_q3 && model_count <= 1,
+                DirectEngine::Qwen4 => model_count == 0 || (model_count == 1 && diagnostic_q4),
+                _ => false,
+            };
+            if standalone {
+                check_controls(target.engine, front, q4_profile, stock_profile);
+            } else if model_count <= 1 {
+                check_tap_profile(target.engine, front, q4_profile, stock_profile);
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_override(&self) -> bool {
         self.h6.iter().any(Option::is_some)
     }
@@ -200,8 +241,14 @@ pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: boo
         eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls");
         std::process::exit(2);
     }
+    check_tap_profile(engine, front, q4_profile, stock_profile);
+}
+
+/// Single-model Direct loads with NIC taps require the engine's parsed profile flag before
+/// global setup or model loading.
+pub fn check_tap_profile(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     if front.taps() {
-        let (profile, flag) = if engine == Qwen4 {
+        let (profile, flag) = if engine == DirectEngine::Qwen4 {
             (q4_profile, "--q4-direct-nic")
         } else {
             (stock_profile, "--direct-nic")
