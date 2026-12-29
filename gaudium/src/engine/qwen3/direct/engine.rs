@@ -316,7 +316,7 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
         _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
     };
     // (several lanes verify the drafts of all in one step of one width)
-    let of_block = if cfg.lanes > 1 { &[7] } else { of_block };
+    let of_block = if cfg.lanes > 1 { &[crate::engine::qwen3::DIRECT_LANE_WIDTH] } else { of_block };
     let mut widths = setup.draft_k.clone();
     if widths.is_empty() {
         widths = of_block.to_vec()
@@ -889,16 +889,32 @@ pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
     let park = runtime::park_plan(cfg, &model, &source, nic).map_err(|e| e.to_string())?;
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
 }
+fn block_spec_info(method: &'static str, draft_k: Vec<u64>, fp8: bool) -> SpecInfo {
+    SpecInfo {
+        method,
+        draft_k,
+        samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: Some(if fp8 { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
+    }
+}
+
 /// How a load of `cfg` drafts (`None`: it has no drafter).
 pub(super) fn drafting(cfg: &EngineConfig) -> Reply<Option<SpecInfo>> {
     let (source, draft_k, _) = proposals(cfg)?;
-    Ok(source.drafter().map(|d| SpecInfo {
-        method: d.method(),
-        draft_k,
-        samples: true,
-        tree: None,
-        drafter_matrix: Some(if d.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
-    }))
+    Ok(source.drafter().map(|d| block_spec_info(d.method(), draft_k, d.fp8())))
+}
+
+#[cfg(test)]
+pub(crate) fn loaded_spec_info_for_test(cfg: &EngineConfig) -> Reply<Option<SpecInfo>> {
+    let Some(setup) = cfg.spec.as_ref() else { return Ok(None) };
+    let (_, draft_k) = admit(cfg, setup)?;
+    let method = match &setup.method {
+        SpecMethod::DSpine { .. } => "dspine",
+        SpecMethod::DFlash2 { .. } => "dflash2",
+        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
+    };
+    Ok(Some(block_spec_info(method, draft_k, false)))
 }
 
 /// The step taps of a load of `cfg`, with the staged images (`nic`) or without them.
@@ -1376,7 +1392,7 @@ impl GenEngine for Engine {
         (!self.widths.is_empty()).then(|| SpecInfo {
             method: self.proposed.0,
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
             tree: None,
             drafter_matrix: self.proposed.1,
         })

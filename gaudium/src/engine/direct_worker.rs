@@ -15,6 +15,14 @@ mod fusion;
 pub(super) use crate::vision::preprocess::checked_direct_image as checked_image;
 mod link;
 pub(crate) use dspine::{preflight_dspine, start_dspine};
+#[cfg(test)]
+pub(crate) fn qwen4_spec_info_for_test(
+    cfg: &EngineConfig,
+    model: &ModelSpec,
+    draft: Option<std::path::PathBuf>,
+) -> Result<Option<crate::engine::shared::spec::SpecInfo>, String> {
+    dspine::Client::qwen4(cfg, model, draft, false).map(|c| c.spec_info())
+}
 mod owner;
 use crate::engine::qwen4::direct::{decode, Options};
 use crate::engine::{direct_left, insight::direct::link::Ask};
