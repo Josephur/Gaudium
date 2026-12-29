@@ -1794,7 +1794,7 @@ impl Resident {
         Ok(self.session.release(p)?)
     }
 
-    /// Releases every program and drains and closes the session.
+    /// Releases every program and drains and closes the session, also behind a step that failed.
     pub(crate) fn close(mut self) -> Result<()> {
         // The readers settle before a program or the session is released.
         let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));

@@ -2819,6 +2819,19 @@ fn a_missing_first_report_keeps_the_card_closed() {
     }
 }
 
+/// A request that failed and a session that did not close are both told, the request's error first and as
+/// its client got it.
+#[cfg(test)]
+#[test]
+fn a_failed_close_keeps_the_error_of_the_request() {
+    const READ: &str = "calibration read: \"L0_h\"\ncompletion timeout";
+    let teardown = crate::engine::direct_close::Teardown::default();
+    let run = ended("Qwen3", Ok(()), Err("D2H did not drain".into()), Err(READ.into()), &teardown);
+    let left = teardown.lock().unwrap().clone().unwrap();
+    assert_eq!(run.unwrap_err().to_string(), left);
+    assert!(left.starts_with(READ) && left.matches("completion timeout").count() == 1 && left.contains("D2H did not drain"), "{left}");
+}
+
 // A linear verify step commits a contiguous prefix. Its last row supplies
 // the next anchor, including when every candidate was accepted.
 // TODO(rusty-bends-overhaul): no uncommitted position enters a readout,
