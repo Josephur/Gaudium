@@ -198,3 +198,198 @@ fn only_a_parsed_profile_authorizes_a_tap() {
         );
     }
 }
+
+#[test]
+fn serve_registry_trial_validates_direct_owner_and_preserves_rollback() {
+    let c = Checkpoint::new("reg-serve");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let q3 = models.join("q3");
+    let mg = models.join("glimmer");
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&mg).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    std::fs::copy(c.0.join("config.json"), q3.join("config.json")).unwrap();
+    std::fs::write(
+        mg.join("config.json"),
+        r#"{
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "model_type": "gemma4",
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 5376,
+                "intermediate_size": 21504,
+                "vocab_size": 262144,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 16,
+                "num_global_key_value_heads": 4,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "sliding_window": 1024,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
+            }
+        }"#,
+    )
+    .unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    for dir in [&q3, &mg] {
+        std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let h6 = c.0.join("q3.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+
+    // Conflicting explicit CLI assignment fails before touching pending registry state.
+    let pending = reg.join("pending");
+    let bad_trial = format!(
+        r#"{{"id":"g4-trial","path":"{}","draft":"","context":4096}}"#,
+        mg.display()
+    );
+    std::fs::write(&pending, format!("{bad_trial}\n")).unwrap();
+    let conflict = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--q4-direct",
+            h6.to_str().unwrap(),
+            "--q4-direct-model",
+            "q3",
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(conflict.contains("conflicts with the checkpoint"), "{conflict}");
+    assert!(pending.exists(), "conflicting CLI assignment must not consume pending trial");
+
+    // Single-model --q3-direct with managed registry routes through the routed server,
+    // rejects adding an unconfigured family (Gemma 4 without --h6 / GAUDIUM_H6),
+    // and renames pending -> trial so the next start rolls back.
+    let missing_h6 = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--q3-direct",
+            h6.to_str().unwrap(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        missing_h6.contains("Direct needs an H6 file") && missing_h6.contains("--g4-direct"),
+        "{missing_h6}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // Common --h6 override reaches the newly added family while preserving --q3-direct on q3.
+    let missing_common = c.0.join("missing-common.h6");
+    std::fs::write(&pending, format!("{bad_trial}\n")).unwrap();
+    let common_err = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--q3-direct",
+            h6.to_str().unwrap(),
+            "--h6",
+            missing_common.to_str().unwrap(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        common_err.contains("--g4-direct-model needs an H6 file"),
+        "{common_err}"
+    );
+}
+
+#[test]
+fn serve_registry_only_startup_routes_persisted_aliases_through_direct() {
+    let c = Checkpoint::new("reg-only");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let q3 = models.join("q3");
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    std::fs::copy(c.0.join("config.json"), q3.join("config.json")).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    std::fs::write(q3.join("tokenizer.json"), &tok).unwrap();
+    std::fs::write(q3.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+
+    let reject_no_cli_model = |args: &[&str], env: &[(&str, &str)]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env_remove("GAUDIUM_H6")
+            .env_remove("GAUDIUM_MODEL")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_QUEUE_CONFIG")
+            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
+            .env("GAUDIUM_MODEL_REGISTRY", &reg)
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    let line = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":4096}}"#,
+        q3.display()
+    );
+    let pending = reg.join("pending");
+
+    // 1. Registry-only startup with no H6 rejects a pending text trial instead of skipping Direct.
+    std::fs::write(&pending, format!("{line}\n")).unwrap();
+    let no_h6 = reject_no_cli_model(&["--serve", "--lazy"], &[]);
+    assert!(
+        no_h6.contains("Direct needs an H6 file") && no_h6.contains("--q3-direct"),
+        "{no_h6}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // 2. Registry-only startup with active text entry and no H6 skips the unowned entry
+    // and never falls through to an unrouted live text server.
+    std::fs::write(reg.join("active"), format!("{line}\n")).unwrap();
+    let active_no_h6 = reject_no_cli_model(&["--serve", "--lazy"], &[]);
+    assert!(
+        active_no_h6.contains("at least one --model") && active_no_h6.contains("Direct needs an H6 file"),
+        "{active_no_h6}"
+    );
+
+    // 3. Common --h6 flag and GAUDIUM_H6 env both reach registry-only Direct binding identically.
+    let missing_h6 = c.0.join("missing-common.h6");
+    std::fs::write(reg.join("active"), "").unwrap();
+    std::fs::write(&pending, format!("{line}\n")).unwrap();
+    let by_flag = reject_no_cli_model(
+        &["--serve", "--lazy", "--h6", missing_h6.to_str().unwrap()],
+        &[],
+    );
+    std::fs::write(&pending, format!("{line}\n")).unwrap();
+    let by_env = reject_no_cli_model(
+        &["--serve", "--lazy"],
+        &[("GAUDIUM_H6", missing_h6.to_str().unwrap())],
+    );
+    assert!(by_flag.contains("--q3-direct-model needs an H6 file"), "{by_flag}");
+    assert_eq!(by_flag, by_env);
+
+    // 4. With a valid H6 file, a registry-only pending trial runs Direct admission
+    // (rejecting non-multiple-of-4096 context before any card open).
+    let valid_h6 = c.0.join("valid.h6");
+    std::fs::write(&valid_h6, b"h6").unwrap();
+    let bad_ctx_line = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":2048}}"#,
+        q3.display()
+    );
+    std::fs::write(&pending, format!("{bad_ctx_line}\n")).unwrap();
+    let bad_ctx = reject_no_cli_model(
+        &["--serve", "--lazy", "--h6", valid_h6.to_str().unwrap()],
+        &[],
+    );
+    assert!(bad_ctx.contains("multiple of 4096"), "{bad_ctx}");
+}

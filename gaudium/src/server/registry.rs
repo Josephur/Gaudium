@@ -31,7 +31,7 @@ fn root() -> Option<PathBuf> {
 }
 
 /// Whether the model screen of this server can change how its models are loaded.
-pub(super) fn managed() -> bool {
+pub fn managed() -> bool {
     root().is_some()
 }
 
@@ -133,12 +133,21 @@ fn location(base: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, String> {
+pub(super) fn add_with(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    v: &JsonValue,
+    selection: Option<&mut direct::Selection>,
+    admit_now: bool,
+) -> Result<String, String> {
     let id = label(field(v, "id"))?;
     if cfg.models.iter().any(|m| m.id.eq_ignore_ascii_case(id)) {
         return Err("That model name is already registered.".into());
     }
     let dir = location(base, field(v, "path"))?;
+    if dir.join("model_index.json").is_file() {
+        return Err("Image models cannot be registered as text models.".into());
+    }
     let draft = field(v, "draft");
     let draft_model = if draft.is_empty() {
         None
@@ -156,7 +165,8 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
         ));
     }
     // The context above is the model's total; `parallel` slots share it (`ctx_budget`).
-    let slots = match v.get("parallel") {
+    let parallel_asked = v.get("parallel");
+    let slots = match parallel_asked {
         None => 1,
         Some(p) => p
             .as_u64()
@@ -191,29 +201,46 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
         id: id.into(),
         dir: dir.clone(),
     });
-    cfg.per_model.push((
-        id.into(),
-        ModelRunOptions {
-            draft_model,
-            max_ctx: Some(ctx),
-            parallel: Some(slots),
-            ..Default::default()
-        },
-    ));
+    // Preserve any prior per-model CLI options when registering or restoring an alias.
+    // TODO(rusty-bends-overhaul): a registered alias merges into its existing per-model options
+    // instead of pushing a shadowed duplicate entry.
+    let recorded_slots = if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == id) {
+        if let Some(d) = draft_model {
+            own.draft_model = Some(d);
+        }
+        own.max_ctx.get_or_insert(ctx);
+        if parallel_asked.is_some() || own.parallel.is_none() {
+            own.parallel = Some(slots);
+        }
+        own.parallel.unwrap_or(slots)
+    } else {
+        cfg.per_model.push((
+            id.into(),
+            ModelRunOptions {
+                draft_model,
+                max_ctx: Some(ctx),
+                parallel: Some(slots),
+                ..Default::default()
+            },
+        ));
+        slots
+    };
     if !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
-    if cfg.mock_engine.is_none() {
-        let (engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
-        let cap = super::context::capacity(cfg)?;
-        if let Some(crate::engine::LaunchCheck::Refused(reason)) =
-            crate::engine::launch_check(&engine, cap)?
-        {
-            return Err(reason);
+    if let Some(sel) = selection {
+        sel.bind_added(cfg, id, &dir)?;
+        if cfg.mock_engine.is_none() && admit_now {
+            let cap = super::context::capacity(cfg)?;
+            sel.admit_added(cfg, id, &dir, cap)?;
         }
+    } else if cfg.mock_engine.is_none() {
+        crate::engine::direct_target::DirectTarget::from_spec(&text, &spec)
+            .map_err(|e| format!("model '{id}': {e}"))?;
+        return Err(format!("missing Direct owner for alias '{id}'"));
     }
     Ok(format!(
-        r#"{{"id":{},"path":{},"draft":{},"context":{ctx},"parallel":{slots}}}"#,
+        r#"{{"id":{},"path":{},"draft":{},"context":{ctx},"parallel":{recorded_slots}}}"#,
         jq(id),
         jq(field(v, "path")),
         jq(draft)
@@ -259,9 +286,16 @@ fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
 }
 
 pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
+    restore_with(cfg, None)
+}
+
+pub(super) fn restore_with(
+    cfg: &mut ServerConfig,
+    selection: Option<&mut direct::Selection>,
+) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
-    TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
+    TRIAL.store(restore_from_with(cfg, &base, selection)?, Ordering::Release);
     // (changes are judged against this for as long as the server runs)
     let mut base = cfg.clone();
     fusion::keep(&mut base);
@@ -273,7 +307,20 @@ pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
 /// Applies the registry to `cfg`; `true` when it is a trial that [`commit`] must confirm.
 // TODO(rusty-bends-overhaul): `pending` is tried once (it becomes `trial` before it is read),
 // and only a new entry can fail a start: an accepted one that no longer loads is skipped.
+#[cfg(test)]
 pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, String> {
+    restore_from_with(cfg, base, None)
+}
+
+/// Applies the registry to `cfg`, binding any added text aliases into `selection` before
+/// evaluating saved context and format entries.
+// TODO(rusty-bends-overhaul): Phase 2 context/format entries always observe the Direct owner
+// of every Phase 1 addition, and skipped/refused entries never leak into `cfg` or `selection`.
+pub(super) fn restore_from_with(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    mut selection: Option<&mut direct::Selection>,
+) -> Result<bool, String> {
     let accepted = active(base)?;
     let trial = base.join("pending").exists();
     let lines = if trial {
@@ -285,22 +332,6 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
     // (the context and the formats of a model are checked together, with the drafter it ends up with)
     let (loads, entries): (Vec<_>, Vec<_>) = lines.lines().partition(|l| load_entry(l).is_some());
     let old = |line: &str| !trial || accepted.lines().any(|l| l == line);
-    for line in entries {
-        // a refused entry may have changed the configuration before it was refused
-        let mut next = cfg.clone();
-        match apply(&mut next, base, line) {
-            Ok(()) => {
-                if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
-                    o.origin = Origin::Kept;
-                }
-                *cfg = next;
-            }
-            Err(e) if old(line) => {
-                eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
-            }
-            Err(e) => return Err(format!("model registry: {e}")),
-        }
-    }
     // (of each kind the last line counts, with whether it is new)
     type Kept<T> = Option<(T, bool)>;
     let mut models = Vec::<(String, Kept<u64>, Kept<JsonValue>)>::new();
@@ -314,6 +345,32 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
             Load::Formats(v) => models[i].2 = Some((v, !old(line))),
         }
     }
+    let has_load = |id: &str| models.iter().any(|(own, ..)| own == id);
+    let mut deferred_new = Vec::<String>::new();
+    for line in entries {
+        // a refused entry may have changed the configuration before it was refused
+        let mut next = cfg.clone();
+        let mut next_sel = selection.as_deref().cloned();
+        match apply_with(&mut next, base, line, next_sel.as_mut(), &has_load) {
+            Ok(added_id) => {
+                if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
+                    o.origin = Origin::Kept;
+                }
+                if let Some(id) = added_id.filter(|id| !old(line) && has_load(id)) {
+                    deferred_new.push(id);
+                }
+                *cfg = next;
+                if let (Some(sel), Some(updated)) = (selection.as_deref_mut(), next_sel) {
+                    *sel = updated;
+                }
+            }
+            Err(e) if old(line) => {
+                eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
+            }
+            Err(e) => return Err(format!("model registry: {e}")),
+        }
+    }
+    let _active_selection = selection.as_deref().map(direct::scope_selection);
     for (id, ctx, choice) in models {
         let (new_ctx, new_choice) = (ctx.is_some_and(|c| c.1), choice.as_ref().is_some_and(|c| c.1));
         let (ctx, choice) = (ctx.map(|c| c.0), choice.map(|c| c.0));
@@ -344,6 +401,16 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
         }
         if choice.is_some() && (lost || none) {
             formats::lost(cfg, &id, e);
+        }
+        if none && deferred_new.iter().any(|added| added == &id) && cfg.mock_engine.is_none() {
+            if let (Some(sel), Some(entry)) = (
+                selection.as_deref(),
+                cfg.models.iter().find(|m| m.id == id),
+            ) {
+                let cap = context::capacity(cfg)?;
+                sel.admit_added(cfg, &id, &entry.dir, cap)
+                    .map_err(|err| format!("model registry: {err}"))?;
+            }
         }
     }
     Ok(trial)
@@ -382,10 +449,18 @@ fn load_entry(line: &str) -> Option<(String, Load)> {
     Some((field(&v, "id").to_string(), load))
 }
 
-fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> {
+fn apply_with(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    line: &str,
+    selection: Option<&mut direct::Selection>,
+    has_load: &dyn Fn(&str) -> bool,
+) -> Result<Option<String>, String> {
     let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
     if v.get("head").is_none() {
-        return add(cfg, base, &v).map(|_| ());
+        let id = field(&v, "id").to_string();
+        add_with(cfg, base, &v, selection, !has_load(&id))?;
+        return Ok(Some(id));
     }
     let id = label(field(&v, "id"))?;
     let id = cfg
@@ -403,7 +478,7 @@ fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> 
     o.file = o.file.with_file_name(name);
     o.modes = crate::dfusion::Modes::parse("paused")?;
     (o.origin, o.off) = (Origin::New, None);
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn commit() -> Result<(), String> {
@@ -649,7 +724,11 @@ pub(super) fn handle(
             if lines.lines().count() >= 64 {
                 return Err("Registry is full.".into());
             }
-            add(&mut state.cfg.clone(), &base, v)?
+            let mut sel = match &state.comparison {
+                Some(direct::Comparison::Aliases(_)) => direct::selection_snapshot(),
+                _ => None,
+            };
+            add_with(&mut served.clone(), &base, v, sel.as_mut(), true)?
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else {
@@ -687,7 +766,7 @@ pub(super) fn handle(
             let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
             let mut next = served.clone();
             if !record.is_empty() {
-                apply(&mut next, &base, &record)?;
+                apply_with(&mut next, &base, &record, None, &|_| false)?;
             }
             let mut kept = Vec::new();
             if sized {

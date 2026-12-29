@@ -20,6 +20,31 @@ pub struct DirectAliases<'a> {
     pub profile: Option<PathBuf>,
 }
 
+/// Shared Direct defaults for text aliases added after CLI selection (such as
+/// model-registry additions): a common H6 override (`--h6` / `GAUDIUM_H6`), the
+/// shared stock-firmware NIC profile (`--direct-nic`, never applied to Qwen4),
+/// and server-wide card/transport defaults.
+#[derive(Clone, Default)]
+pub struct DirectDefaults {
+    pub h6: Option<PathBuf>,
+    pub stock_nic: Option<PathBuf>,
+    pub cards: Option<String>,
+    pub nemochonk_transport: Option<crate::engine::nemochonk::cards::transport::TransportConfig>,
+}
+
+impl DirectDefaults {
+    pub fn from_env() -> Self {
+        Self {
+            h6: std::env::var_os("GAUDIUM_H6")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
+            stock_nic: None,
+            cards: None,
+            nemochonk_transport: None,
+        }
+    }
+}
+
 use crate::engine::direct_target::{DirectTarget, FAMILIES};
 
 /// The card queue hands out one card.
@@ -815,27 +840,240 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The Direct options this server started with. A changed context is checked against them the
-/// way a start checks it ([`admit`]).
-struct Selection {
+/// The Direct options this server started with, extended with any text aliases
+/// bound during registry restore. A changed context or format is checked against
+/// them the way a start checks it ([`admit`]).
+#[derive(Clone)]
+pub(in crate::server) struct Selection {
     /// The aliases, the H6 file and the NIC profile of each family.
     families: PerFamily<Option<(Vec<String>, PathBuf, Option<PathBuf>)>>,
+    defaults: DirectDefaults,
     reader: Option<String>,
     schedule: Option<String>,
 }
-static SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
+
+static SELECTION: std::sync::RwLock<Option<Selection>> = std::sync::RwLock::new(None);
+
+thread_local! {
+    /// Active selection during `registry::restore_from_with` (and isolated unit tests),
+    /// kept thread-local so failed trials or concurrent tests never mutate global state.
+    static SCOPED_SELECTION: std::cell::RefCell<Option<Selection>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::server) struct SelectionGuard(Option<Selection>);
+
+impl Drop for SelectionGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        SCOPED_SELECTION.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Temporarily scope `sel` on the current thread so Phase 2 registry checks
+/// (`context::with`, `formats::apply`, `context::check`) observe every Direct
+/// alias bound in Phase 1 without mutating the process-wide `SELECTION`.
+pub(in crate::server) fn scope_selection(sel: &Selection) -> SelectionGuard {
+    let prev = SCOPED_SELECTION.with(|cell| cell.borrow_mut().replace(sel.clone()));
+    SelectionGuard(prev)
+}
+
+pub(in crate::server) fn selection_snapshot() -> Option<Selection> {
+    if let Some(sel) = SCOPED_SELECTION.with(|cell| cell.borrow().clone()) {
+        return Some(sel);
+    }
+    SELECTION.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(in crate::server) fn install_selection(sel: Selection) {
+    *SELECTION.write().unwrap_or_else(|e| e.into_inner()) = Some(sel);
+}
+
+impl Selection {
+    pub(in crate::server) fn from_owners(
+        owners: &PerFamily<Option<DirectAliases<'_>>>,
+        defaults: DirectDefaults,
+        reader: Option<&str>,
+        schedule: Option<&str>,
+    ) -> Self {
+        Self {
+            families: owners.each_ref().map(|a| {
+                a.as_ref().map(|a| (a.ids.to_vec(), a.h6.clone(), a.profile.clone()))
+            }),
+            defaults,
+            reader: reader.map(str::to_string),
+            schedule: schedule.map(str::to_string),
+        }
+    }
+
+    pub(in crate::server) fn has_any(&self) -> bool {
+        self.families.iter().any(|f| f.as_ref().is_some_and(|(ids, ..)| !ids.is_empty()))
+    }
+
+    pub(in crate::server) fn as_owners(&self) -> PerFamily<Option<DirectAliases<'_>>> {
+        self.families.each_ref().map(|f| {
+            f.as_ref().map(|(ids, h6, profile)| DirectAliases {
+                ids: ids.as_slice(),
+                h6: h6.clone(),
+                profile: profile.clone(),
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) fn owner_for(&self, id: &str) -> Option<(ModelFamily, PathBuf, Option<PathBuf>)> {
+        self.families.iter().enumerate().find_map(|(i, f)| {
+            let (ids, h6, profile) = f.as_ref()?;
+            ids.iter().any(|own| own == id).then(|| (FAMILIES[i].family, h6.clone(), profile.clone()))
+        })
+    }
+
+    /// Bind a newly registered or restored text alias using the same checkpoint policy as
+    /// startup, preserving existing per-family H6/NIC profiles or using shared defaults.
+    // TODO(rusty-bends-overhaul): a bound alias matches its checkpoint family, never overwrites
+    // an existing assignment or profile, and never borrows another family's H6 or Qwen4 NIC.
+    pub(in crate::server) fn bind_added(
+        &mut self,
+        cfg: &mut ServerConfig,
+        id: &str,
+        dir: &std::path::Path,
+    ) -> Result<ModelFamily, String> {
+        if dir.join("model_index.json").is_file() {
+            return Err(format!("image alias '{id}' cannot be assigned to a text owner"));
+        }
+        if self.families.iter().any(|f| {
+            f.as_ref()
+                .is_some_and(|(ids, ..)| ids.iter().any(|own| own.eq_ignore_ascii_case(id)))
+        }) {
+            return Err(format!("model alias '{id}' is already assigned to a Direct owner"));
+        }
+        let text = crate::model_text::ModelText::open(dir)?;
+        let target = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{id}': {e}"))?;
+        let slot = FAMILIES
+            .iter()
+            .position(|&t| t == target)
+            .ok_or("unknown Direct family")?;
+        if matches!(target.family, ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe)
+            && cfg.per_model.iter().any(|(k, opts)| k == id && opts.own_mtp)
+        {
+            return Err(format!(
+                "model '{id}': Direct checkpoint MTP for Qwen is pending (#784)"
+            ));
+        }
+        if let Some((ids, h6, profile)) = &mut self.families[slot] {
+            if cfg.mock_engine.is_none() && !h6.is_file() {
+                return Err(format!("{} needs an H6 file", target.alias));
+            }
+            if profile.as_ref().is_some_and(|p| !p.is_absolute() || !p.is_dir()) {
+                return Err("Direct NIC profile must be an absolute directory".into());
+            }
+            ids.push(id.to_string());
+        } else {
+            let h6 = self.defaults.h6.clone().ok_or_else(|| {
+                format!(
+                    "Direct needs an H6 file for {} '{id}'. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted)",
+                    target.alias, target.flag
+                )
+            })?;
+            if cfg.mock_engine.is_none() && !h6.is_file() {
+                return Err(format!("{} needs an H6 file", target.alias));
+            }
+            let profile = if target.family == ModelFamily::Qwen4Moe {
+                None
+            } else {
+                self.defaults.stock_nic.clone()
+            };
+            if profile.as_ref().is_some_and(|p| !p.is_absolute() || !p.is_dir()) {
+                return Err("Direct NIC profile must be an absolute directory".into());
+            }
+            let nic_opts = crate::nic::options::get();
+            if nic_opts.capture_dir.is_some() && target.family != ModelFamily::NemoChonk {
+                return Err(
+                    "Direct aliases support context radar, mind reader, observatory and steering"
+                        .into(),
+                );
+            }
+            if nic_opts.observatory && profile.is_none() {
+                return Err(
+                    "Observatory requires Direct and its staged observer profile for every Direct model (--direct-nic or --q4-direct-nic)."
+                        .into(),
+                );
+            }
+            self.families[slot] = Some((vec![id.to_string()], h6, profile));
+        }
+        if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == id) {
+            if own.cards.is_none() {
+                own.cards = self.defaults.cards.clone();
+            }
+            if target.family == ModelFamily::NemoChonk && own.nemochonk_transport.is_none() {
+                own.nemochonk_transport = self.defaults.nemochonk_transport;
+            }
+        }
+        Ok(target.family)
+    }
+
+    /// Run Direct preflight admission for a newly bound alias on a cloned configuration
+    /// so `cfg` stays clean (pre-`prepare`) for `registry::BASE`.
+    // TODO(rusty-bends-overhaul): a registered live text alias is admitted by its Direct
+    // planner before writing `pending` or opening a card, never by the graph runtime.
+    pub(in crate::server) fn admit_added(
+        &self,
+        cfg: &ServerConfig,
+        id: &str,
+        dir: &std::path::Path,
+        capacity: Option<u64>,
+    ) -> Result<(), String> {
+        let mut check = cfg.clone();
+        crate::nic::options::set_several_models(super::super::serves_several_models(&check));
+        match plan_as_set_with(self, &mut check, id, capacity)
+            .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
+        {
+            Ok(_) => {}
+            Err(Refusal::Other(why))
+                if check.card_queue.is_none()
+                    && (why.contains("activation-scale table")
+                        || why.contains("activation scale table")) =>
+            {
+                let (engine, _) =
+                    engine_config_of(&check, id, dir, served_max_ctx(&check, id, dir));
+                if !crate::engine::first_scales::needed(&engine) {
+                    return Err(why);
+                }
+            }
+            Err(refused) => return Err(refused.text()),
+        }
+        let ctx = served_max_ctx(&check, id, dir);
+        super::super::vision_serve_of(&check, id, dir, ctx)?;
+        Ok(())
+    }
+}
 
 /// Serves `ids` from the Direct owners of their families, for the tests of the model screen.
 #[cfg(test)]
 pub(in crate::server) fn select_for_tests(ids: PerFamily<Vec<String>>, h6: PathBuf) {
     let families = ids.map(|ids| (!ids.is_empty()).then(|| (ids, h6.clone(), None)));
-    assert!(SELECTION.set(Selection { families, reader: None, schedule: None }).is_ok(), "one test selects");
+    let mut guard = SELECTION.write().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        guard
+            .replace(Selection {
+                families,
+                defaults: DirectDefaults::default(),
+                reader: None,
+                schedule: None,
+            })
+            .is_none(),
+        "one test selects"
+    );
 }
 
 /// The family whose Direct owner serves `id`; `None` when no Direct owner serves it.
 pub(in crate::server) fn family_of(id: &str) -> Option<ModelFamily> {
-    let named = |f: &Option<(Vec<String>, PathBuf, Option<PathBuf>)>| f.as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id));
-    SELECTION.get()?.families.iter().position(named).map(|f| FAMILIES[f].family)
+    let sel = selection_snapshot()?;
+    let named = |f: &Option<(Vec<String>, PathBuf, Option<PathBuf>)>| {
+        f.as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id))
+    };
+    sel.families.iter().position(named).map(|f| FAMILIES[f].family)
 }
 
 /// Why a start does not take a model: it needs more of the card than a load may use, or anything else.
@@ -881,7 +1119,8 @@ fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectA
 /// The settings of a load of model `id` before its memory is planned: enough for the family's own check of
 /// the formats, and quick. `None`: it runs on the old engine.
 pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Result<Qwen3Config, String>> {
-    let one = owner_of(SELECTION.get()?, id)?;
+    let sel = selection_snapshot()?;
+    let one = owner_of(&sel, id)?;
     Some((|| {
         prepare(cfg, one.each_ref().map(Option::as_ref))?;
         super::super::check_draft_format_of(cfg, id)?;
@@ -922,7 +1161,11 @@ pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option
 }
 
 fn plan_as_set(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
-    let sel = SELECTION.get()?;
+    let sel = selection_snapshot()?;
+    plan_as_set_with(&sel, cfg, id, capacity)
+}
+
+fn plan_as_set_with(sel: &Selection, cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
     let one = owner_of(sel, id)?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
@@ -1624,18 +1867,59 @@ pub(in crate::server) fn routes_of(
 }
 
 pub fn run_routed_server(
-    mut cfg: ServerConfig,
+    cfg: ServerConfig,
     owners: PerFamily<Option<DirectAliases<'_>>>,
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
-    let _ = SELECTION.set(Selection {
-        families: owners.each_ref().map(|a| {
-            a.as_ref().map(|a| (a.ids.to_vec(), a.h6.clone(), a.profile.clone()))
-        }),
-        reader: reader.map(str::to_string),
-        schedule: schedule.map(str::to_string),
-    });
+    run_routed_server_with_defaults(cfg, owners, DirectDefaults::from_env(), reader, schedule)
+}
+
+pub fn run_routed_server_with_defaults(
+    cfg: ServerConfig,
+    owners: PerFamily<Option<DirectAliases<'_>>>,
+    defaults: DirectDefaults,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+) -> Result<(), String> {
+    run_routed_server_inner(cfg, owners, defaults, reader, schedule, false)
+}
+
+/// Entry point for registry-only or image-plus-registry startup where a managed
+/// registry may add text models after CLI parsing.
+pub fn run_managed_server_with_defaults(
+    cfg: ServerConfig,
+    defaults: DirectDefaults,
+) -> Result<(), String> {
+    run_routed_server_inner(cfg, Default::default(), defaults, None, None, true)
+}
+
+/// Entry point for `run_server` when a managed registry may add text models to a
+/// server that started without any text aliases on the command line (e.g. image-only
+/// or registry-only startup).
+pub(in crate::server) fn run_managed_server(cfg: ServerConfig) -> Result<(), String> {
+    run_managed_server_with_defaults(cfg, DirectDefaults::from_env())
+}
+
+fn run_routed_server_inner(
+    mut cfg: ServerConfig,
+    initial_owners: PerFamily<Option<DirectAliases<'_>>>,
+    defaults: DirectDefaults,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+    allow_unrouted: bool,
+) -> Result<(), String> {
+    let managed = super::super::registry::managed();
+    let mut selection = Selection::from_owners(&initial_owners, defaults, reader, schedule);
+    if selection.has_any() {
+        select_families(
+            cfg.models.iter().map(|m| m.id.as_str()),
+            initial_owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
+        )?;
+    }
+    if managed && cfg.mock_engine.is_none() {
+        check_owners(&cfg, &initial_owners)?;
+    }
     if cfg.mock_engine.is_some() {
         crate::engine::direct_hbm::assume(crate::engine::direct_hbm::TEST_CARD_BYTES);
     }
@@ -1643,12 +1927,29 @@ pub fn run_routed_server(
         use crate::weight_patch::view;
         view::clear_left(&view::place(cfg.cache_dir.as_deref()));
     }
-    super::super::registry::restore(&mut cfg)?;
+    super::super::registry::restore_with(&mut cfg, Some(&mut selection))?;
+    if allow_unrouted && !selection.has_any() {
+        return super::super::run_server_with(cfg, None);
+    }
+    install_selection(selection.clone());
+    let owners = selection.as_owners();
     select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
         owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
     )?;
-    let managed = super::super::registry::managed();
+    let image_service = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && cfg.models.iter().any(|m| m.dir.join("model_index.json").is_file());
+    if !image_service {
+        let targets = [
+            (owners[1].is_some(), owners[1].as_ref().is_some_and(|a| a.profile.is_some())),
+            (owners[0].is_some(), owners[0].as_ref().is_some_and(|a| a.profile.is_some())),
+            (owners[2].is_some(), owners[2].as_ref().is_some_and(|a| a.profile.is_some())),
+            (owners[3].is_some(), owners[3].as_ref().is_some_and(|a| a.profile.is_some())),
+            (owners[4].is_some(), owners[4].as_ref().is_some_and(|a| a.profile.is_some())),
+            (owners[5].is_some(), owners[5].as_ref().is_some_and(|a| a.profile.is_some())),
+        ];
+        crate::observatory::validate_targets(&targets)?;
+    }
     super::super::fusion::settle(&mut cfg, managed)?;
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
     if cfg
@@ -1717,7 +2018,9 @@ pub fn run_routed_server(
         // (a wrong option is told first: it needs no card)
         capacity?;
         // Only a model on the graph runtime can use the vendor's decoder library.
-        cfg.vdec.library &= cfg.models.iter().any(|m| !routes.contains_key(&m.id));
+        cfg.vdec.library &= cfg.models.iter().any(|m| {
+            !m.dir.join("model_index.json").is_file() && !routes.contains_key(&m.id)
+        });
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
     }
 }

@@ -288,3 +288,349 @@ fn only_the_button_of_a_page_says_what_a_person_wants() {
     assert!(!by_person(&from("cross-site"), &page) && !by_person(&from("none"), &page));
     assert!(!by_person(&from("same-origin"), &v(r#"{"action":"load","model":"a"}"#)));
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_binding {
+    use super::*;
+    use crate::server::direct::{DirectAliases, DirectDefaults, Selection};
+    use crate::server::registry::{add_with, publish, restore_from_with};
+
+    fn write_checkpoint(dir: &Path, config: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("config.json"), config).unwrap();
+        fs::write(
+            dir.join("tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[
+                ("<|endoftext|>", true),
+                ("<|im_start|>", true),
+                ("<|im_end|>", true),
+            ]),
+        )
+        .unwrap();
+        fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+
+    const QWEN3_CFG: &str = r#"{
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "attention_bias": false,
+        "hidden_size": 4096,
+        "intermediate_size": 12288,
+        "num_hidden_layers": 36,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 151936,
+        "max_position_embeddings": 40960,
+        "rms_norm_eps": 1e-6,
+        "rope_scaling": null,
+        "rope_theta": 1000000,
+        "sliding_window": null,
+        "tie_word_embeddings": false,
+        "eos_token_id": 151645,
+        "bos_token_id": 151643
+    }"#;
+
+    const GEMMA_ASSISTANT_CFG: &str = r#"{
+        "architectures": ["Gemma4AssistantForCausalLM"],
+        "backbone_hidden_size": 5376,
+        "centroid_intermediate_top_k": 32,
+        "model_type": "gemma4_assistant",
+        "num_centroids": 2048,
+        "tie_word_embeddings": true,
+        "use_ordered_embeddings": false,
+        "text_config": {
+            "attention_bias": false,
+            "attention_k_eq_v": true,
+            "chunk_size_feed_forward": 0,
+            "enable_moe_block": false,
+            "global_head_dim": 512,
+            "head_dim": 256,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size": 1024,
+            "hidden_size_per_layer_input": 0,
+            "intermediate_size": 8192,
+            "is_encoder_decoder": false,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "model_type": "gemma4_text",
+            "num_attention_heads": 32,
+            "num_global_key_value_heads": 4,
+            "num_hidden_layers": 4,
+            "num_key_value_heads": 16,
+            "num_kv_shared_layers": 4,
+            "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+            },
+            "sliding_window": 1024,
+            "tie_word_embeddings": true,
+            "use_double_wide_mlp": false,
+            "vocab_size": 262144,
+            "vocab_size_per_layer_input": 0
+        }
+    }"#;
+
+    fn direct_site(label: &str) -> (Dir, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, ServerConfig) {
+        let root = Dir(std::env::temp_dir().join(format!("gaudium-reg-direct-{label}-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&root.0);
+        let models_dir = root.0.join("models");
+        let reg = root.0.join("registry");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(reg.join("roots"), models_dir.to_str().unwrap()).unwrap();
+
+        let q3_dir = models_dir.join("q3");
+        write_checkpoint(&q3_dir, QWEN3_CFG);
+        let mg_dir = models_dir.join("glimmer");
+        write_checkpoint(&mg_dir, &crate::engine::muse_glimmer::tests::glimmer_15_config());
+        let q4_dir = models_dir.join("q4");
+        crate::engine::qwen4::direct::fp8_request(&q4_dir);
+        fs::write(
+            q4_dir.join("tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]),
+        )
+        .unwrap();
+        fs::write(q4_dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+
+        let q3_h6 = root.0.join("q3.h6");
+        let common_h6 = root.0.join("common.h6");
+        fs::write(&q3_h6, b"q3").unwrap();
+        fs::write(&common_h6, b"common").unwrap();
+
+        let e = build_embed_harness(&[("first", false, None)], 65_536, 64, 1, Vec::new(), None);
+        let mut cfg = e.h.state.cfg.clone();
+        cfg.mock_engine = None;
+        cfg.max_ctx = 65_536;
+        cfg.models = vec![ModelSpecEntry { id: "first".into(), dir: q3_dir.clone() }];
+        cfg.per_model = vec![(
+            "first".into(),
+            ModelRunOptions {
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        )];
+        (root, reg, q3_dir, mg_dir, q3_h6, common_h6, cfg)
+    }
+
+    fn add_line(id: &str, dir: &Path, ctx: u64) -> String {
+        format!(r#"{{"id":"{id}","path":"{}","draft":"","context":{ctx}}}"#, dir.display())
+    }
+
+    /// A restored second alias sharing a checkpoint binds to the family's Direct owner
+    /// before Phase 2 restores its saved context and format entries, preserving per-family
+    /// H6/NIC and existing aliases.
+    #[test]
+    fn restored_second_alias_sharing_checkpoint_binds_before_context_and_formats() {
+        let (root, reg, q3_dir, mg_dir, q3_h6, common_h6, mut cfg) = direct_site("shared-alias");
+        let q3_nic = root.0.join("q3-nic");
+        let stock_nic = root.0.join("stock-nic");
+        fs::create_dir_all(&q3_nic).unwrap();
+        fs::create_dir_all(&stock_nic).unwrap();
+        let img_dir = root.0.join("models/image");
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::write(img_dir.join("model_index.json"), "{}").unwrap();
+        cfg.models.push(ModelSpecEntry { id: "picture".into(), dir: img_dir });
+
+        // Restore a second alias sharing `q3_dir` AND a MuseGlimmer alias from a new family,
+        // with saved context and format entries for both newly added aliases.
+        let mg_formats = r#"{"formats":{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"none","draft":null},"id":"mg-added"}"#;
+        let active = format!(
+            "{}\n{}\n{{\"context\":16384,\"id\":\"first-copy\"}}\n{{\"context\":16384,\"id\":\"mg-added\"}}\n{mg_formats}\n",
+            add_line("first-copy", &q3_dir, 8192),
+            add_line("mg-added", &mg_dir, 8192),
+        );
+        publish(&reg, "active", &active).unwrap();
+
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: Some(q3_nic.clone()) }),
+            None, None, None, None, None,
+        ];
+        let defaults = DirectDefaults {
+            h6: Some(common_h6.clone()),
+            stock_nic: Some(stock_nic.clone()),
+            ..Default::default()
+        };
+        let mut sel = Selection::from_owners(&owners, defaults, None, None);
+        assert_eq!(restore_from_with(&mut cfg, &reg, Some(&mut sel)), Ok(false));
+
+        // Exact per-family H6/NIC preserved for the shared-checkpoint Qwen3 alias;
+        // common H6 + stock NIC applied to the newly activated MuseGlimmer family;
+        // image alias stays isolated and unbound.
+        assert_eq!(sel.owner_for("first"), Some((ModelFamily::Qwen35Dense, q3_h6.clone(), Some(q3_nic.clone()))));
+        assert_eq!(sel.owner_for("first-copy"), Some((ModelFamily::Qwen35Dense, q3_h6, Some(q3_nic))));
+        assert_eq!(sel.owner_for("mg-added"), Some((ModelFamily::MuseGlimmer, common_h6, Some(stock_nic))));
+        assert_eq!(sel.owner_for("picture"), None);
+
+        // Saved context and formats evaluated against the newly bound Direct owners.
+        let ctx_of = |id: &str| cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx);
+        assert_eq!(ctx_of("first"), Some(8192));
+        assert_eq!(ctx_of("first-copy"), Some(16384));
+        assert_eq!(ctx_of("mg-added"), Some(16384));
+        let mg_opts = &cfg.per_model.iter().find(|(k, _)| k == "mg-added").unwrap().1;
+        assert_eq!(mg_opts.precision, Some(crate::engine::fp8_graph::WeightPrecision::Fp8All));
+        assert_eq!(mg_opts.kv_fp8_values, Some(true));
+        assert!(mg_opts.started.is_some());
+    }
+
+    /// Without a common H6 override, a registry trial adding another family fails and rolls back
+    /// instead of borrowing another family's H6; Qwen4 never borrows stock_nic.
+    #[test]
+    fn missing_common_h6_rejects_other_family_and_rolls_back_trial() {
+        let (root, reg, q3_dir, mg_dir, q3_h6, common_h6, cfg) = direct_site("no-common-h6");
+        let stock_nic = root.0.join("stock-nic");
+        fs::create_dir_all(&stock_nic).unwrap();
+        let q4_dir = root.0.join("models/q4");
+
+        // Accepted active adds a second Qwen3 alias (valid with --q3-direct alone).
+        let accepted = format!("{}\n", add_line("q3-second", &q3_dir, 8192));
+        publish(&reg, "active", &accepted).unwrap();
+        // Trial tries to add MuseGlimmer when no common H6 is configured.
+        publish(&reg, "pending", &format!("{accepted}{}\n", add_line("mg-new", &mg_dir, 8192))).unwrap();
+
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let mut trial_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let mut trial_cfg = cfg.clone();
+        let err = restore_from_with(&mut trial_cfg, &reg, Some(&mut trial_sel)).unwrap_err();
+        assert!(err.contains("Direct needs an H6 file") && err.contains("--mg-direct"), "{err}");
+
+        // Next start rolls back cleanly to `active` (only `first` and `q3-second`).
+        let mut rolled_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let mut rolled_cfg = cfg.clone();
+        assert_eq!(restore_from_with(&mut rolled_cfg, &reg, Some(&mut rolled_sel)), Ok(false));
+        assert_eq!(ids_of(&rolled_cfg), ["first", "q3-second"]);
+        assert_eq!(rolled_sel.owner_for("q3-second"), Some((ModelFamily::Qwen35Dense, q3_h6, None)));
+        assert_eq!(rolled_sel.owner_for("mg-new"), None);
+
+        // Qwen4 bound via common H6 must never inherit `--direct-nic` (stock_nic).
+        let mut q4_sel = Selection::from_owners(
+            &owners,
+            DirectDefaults {
+                h6: Some(common_h6.clone()),
+                stock_nic: Some(stock_nic),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let mut q4_cfg = cfg.clone();
+        q4_sel.bind_added(&mut q4_cfg, "q4-reg", &q4_dir).unwrap();
+        assert_eq!(q4_sel.owner_for("q4-reg"), Some((ModelFamily::Qwen4Moe, common_h6, None)));
+    }
+
+    fn ids_of(cfg: &ServerConfig) -> Vec<&str> {
+        cfg.models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    /// Management preflight (`add_with(..., admit_now = true)`) rejects duplicates, image models,
+    /// drafter-only checkpoints, invalid Direct contexts, missing H6, and non-Direct live servers,
+    /// while preserving prior per-model CLI options when merging an alias.
+    #[test]
+    fn management_preflight_validates_direct_and_preserves_prior_per_model_options() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("preflight");
+        let img_dir = root.0.join("models/img");
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::write(img_dir.join("model_index.json"), "{}").unwrap();
+        let asst_dir = root.0.join("models/assistant");
+        write_checkpoint(&asst_dir, GEMMA_ASSISTANT_CFG);
+
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let base_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let parse = |s: &str| json::parse_json(s).unwrap();
+
+        // Valid Qwen3 addition at 8192 passes Direct preflight.
+        let mut ok_cfg = cfg.clone();
+        let mut ok_sel = base_sel.clone();
+        add_with(&mut ok_cfg, &reg, &parse(&add_line("second", &q3_dir, 8192)), Some(&mut ok_sel), true).unwrap();
+        assert_eq!(ok_sel.owner_for("second"), Some((ModelFamily::Qwen35Dense, q3_h6.clone(), None)));
+
+        // Non-multiple-of-4096 context is rejected at Direct preflight (not deferred to card open).
+        let mut bad_ctx = cfg.clone();
+        let mut bad_sel = base_sel.clone();
+        assert!(add_with(&mut bad_ctx, &reg, &parse(&add_line("bad-ctx", &q3_dir, 2048)), Some(&mut bad_sel), true).is_err());
+
+        // Image checkpoint, Gemma4Assistant, and case-insensitive duplicate (including image alias) are rejected.
+        let mut with_img = cfg.clone();
+        with_img.models.push(ModelSpecEntry { id: "Pic".into(), dir: img_dir.clone() });
+        for (line, needle) in [
+            (add_line("img-reg", &img_dir, 4096), "Image models"),
+            (add_line("asst-reg", &asst_dir, 4096), "drafter, not a standalone checkpoint"),
+            (add_line("FIRST", &q3_dir, 4096), "already registered"),
+            (add_line("pic", &q3_dir, 4096), "already registered"),
+        ] {
+            let err = add_with(&mut with_img.clone(), &reg, &parse(&line), Some(&mut base_sel.clone()), true).unwrap_err();
+            assert!(err.contains(needle), "{line} -> {err}");
+        }
+
+        // Live non-mock server without Direct selection never falls back to graph runtime.
+        let err = add_with(&mut cfg.clone(), &reg, &parse(&add_line("no-owner", &q3_dir, 4096)), None, true).unwrap_err();
+        assert!(err.contains("missing Direct owner"), "{err}");
+
+        // Missing H6 file on disk is rejected at preflight.
+        let missing_h6 = root.0.join("gone.h6");
+        let bad_owners = [
+            Some(DirectAliases { ids: &ids, h6: missing_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        let mut missing_sel = Selection::from_owners(&bad_owners, DirectDefaults::default(), None, None);
+        let err = add_with(&mut cfg.clone(), &reg, &parse(&add_line("second", &q3_dir, 4096)), Some(&mut missing_sel), true).unwrap_err();
+        assert!(err.contains("needs an H6 file"), "{err}");
+
+        // Prior per-model CLI options for a registered alias are merged and preserved, not shadowed.
+        // With 2 lanes and FP8 KV, Qwen3 Direct requires >= 8192 positions per lane (16384 total).
+        let mut prior_cfg = cfg.clone();
+        prior_cfg.per_model.push((
+            "prior-alias".into(),
+            ModelRunOptions {
+                kv_dtype: Some(crate::verified::KvDtype::KvFp8),
+                switch_hold_secs: Some(45),
+                parallel: Some(2),
+                ..Default::default()
+            },
+        ));
+        let mut prior_sel = base_sel.clone();
+        add_with(&mut prior_cfg, &reg, &parse(&add_line("prior-alias", &q3_dir, 16384)), Some(&mut prior_sel), true).unwrap();
+        let matches: Vec<_> = prior_cfg.per_model.iter().filter(|(k, _)| k == "prior-alias").collect();
+        assert_eq!(matches.len(), 1, "must merge instead of pushing a duplicate per_model entry");
+        assert_eq!(matches[0].1.kv_dtype, Some(crate::verified::KvDtype::KvFp8));
+        assert_eq!(matches[0].1.switch_hold_secs, Some(45));
+        assert_eq!(matches[0].1.parallel, Some(2));
+        assert_eq!(matches[0].1.max_ctx, Some(16384));
+    }
+
+    /// `run_routed_server` rejects an unassigned CLI text alias and a conflicting explicit
+    /// assignment before any card open, calibration, or registry restore.
+    #[test]
+    fn routed_server_rejects_missing_or_conflicting_owners_before_card_or_calibration() {
+        let (_root, _reg, q3_dir, mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("owners-precheck");
+        cfg.models.push(ModelSpecEntry { id: "unassigned".into(), dir: mg_dir });
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let err = crate::server::run_routed_server(cfg.clone(), owners, None, None).unwrap_err();
+        assert!(err.contains("missing Direct owner for alias 'unassigned'"), "{err}");
+
+        // Conflicting explicit family (assigning Qwen3 checkpoint to Qwen4) is rejected without switching.
+        let mut one = cfg;
+        one.models = vec![ModelSpecEntry { id: "first".into(), dir: q3_dir }];
+        let q4_owners = [
+            None,
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: None }),
+            None, None, None, None,
+        ];
+        let err = crate::server::run_routed_server(one, q4_owners, None, None).unwrap_err();
+        assert!(err.contains("conflicts with the checkpoint") && err.contains("--q3-direct"), "{err}");
+    }
+}

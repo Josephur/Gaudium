@@ -1159,9 +1159,13 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
     let diagnostic = !matches!((direct_reader.as_deref(), direct_plan.as_deref()),
         (None, None) | (Some("reports"), Some("token")));
+    let managed_registry = gaudium::server::registry_managed();
+    let standalone_q3 = cfg.dfusion.is_none() && !managed_registry;
+    let registry_only =
+        managed_registry && cfg.models.is_empty() && cfg.mock_engine.is_none() && !build_cache;
     if !build_cache && (cfg.mock_engine.is_none() || direct.configured()) {
         let inferred = cfg.models.len() == 1 && !direct.has_override();
-        direct.serve(&cfg.models, cfg.dfusion.is_none(), diagnostic)?;
+        direct.serve(&cfg.models, standalone_q3, diagnostic)?;
         if inferred {
             for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
                 if file.is_some() {
@@ -1170,6 +1174,8 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             }
         }
     }
+    let common_h6 = direct.default_h6();
+    let shared_stock_nic = stock_nic.clone();
     let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
     let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
@@ -1180,15 +1186,25 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
     }
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(
-        stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()],
-    )?;
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = if registry_only {
+        if stock_nic.is_some() && q3_nic.is_some() {
+            return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
+        }
+        if q3_nic.is_some() {
+            return Err("--q3-direct-nic requires --q3-direct".into());
+        }
+        (None, [None, None, None, None])
+    } else {
+        gaudium::observatory::stock_profiles(
+            stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()],
+        )?
+    };
     // The image pipeline samples host residuals. It sends no observer commands.
     if image_service {
         if gaudium::nic::options::get().any() || gaudium::prompt_store::config().is_some() {
             return Err("image aliases do not support decoder taps or a prompt store".into());
         }
-    } else {
+    } else if !registry_only {
         gaudium::observatory::validate_targets(&[
             (direct_h6.is_some(), direct_nic.is_some()),
             (q3_h6.is_some(), q3_nic.is_some()),
@@ -1246,7 +1262,28 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             h6: file.clone(),
             profile: profiles[i].clone(),
         }));
-        return gaudium::server::run_routed_server(cfg, owners, direct_reader.as_deref(), direct_plan.as_deref());
+        let defaults = gaudium::server::DirectDefaults {
+            h6: common_h6,
+            stock_nic: shared_stock_nic,
+            cards: server_cards,
+            nemochonk_transport: Some(server_nc_transport),
+        };
+        return gaudium::server::run_routed_server_with_defaults(
+            cfg,
+            owners,
+            defaults,
+            direct_reader.as_deref(),
+            direct_plan.as_deref(),
+        );
+    }
+    if registry_only {
+        let defaults = gaudium::server::DirectDefaults {
+            h6: common_h6,
+            stock_nic: shared_stock_nic,
+            cards: server_cards,
+            nemochonk_transport: Some(server_nc_transport),
+        };
+        return gaudium::server::run_managed_server_with_defaults(cfg, defaults);
     }
     if let Some(h6) = q3_h6 {
         if build_cache || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {

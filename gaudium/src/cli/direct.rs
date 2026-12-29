@@ -79,7 +79,7 @@ impl DirectArgs {
         self.common.is_some() || self.has_override() || self.ids.iter().any(|ids| !ids.is_empty())
     }
 
-    fn default_h6(&self) -> Option<PathBuf> {
+    pub fn default_h6(&self) -> Option<PathBuf> {
         self.common.clone().or_else(|| {
             std::env::var_os("GAUDIUM_H6")
                 .filter(|p| !p.is_empty())
