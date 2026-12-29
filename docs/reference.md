@@ -38,6 +38,14 @@ decoder=$(tools/rattle/native decoder-check)
 
 This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget.
 
+The native driver keeps the outputs of each crate in `$CARGO_TARGET_DIR/openrattle/crates-v1` (by default `gaudium/target/openrattle/crates-v1`). To reuse them across checkouts, give each checkout its own target directory and the same private folder with `--cache DIR`. The executable then stays with its checkout. Do not share one target directory, because the last build replaces the executable of the others.
+
+A crate is reused only when the compiler, the standard library, the SDK, the driver, the options and the sources of this crate and of every crate before it are the same. The compiler reads a private copy of the hashed sources without the caller's environment, so an input missing from the digest stops the build. Each hit is checked after it is copied, and a missing or damaged set is rebuilt. New sets are stored only after the link and a second check of all inputs. A change to the CLI alone reuses the engine library.
+
+The cache holds at most four sets per crate and 2 GiB in total. Each successful build removes the sets used longest ago and what a killed build left. Running builds keep their own copies. Use a folder that only you can write. Checksums detect damage but cannot authenticate a cache from an untrusted builder.
+
+The driver always rechecks the toolchain and SDK, assembles the host inputs and links the executable. Use `tools/rattle/native gaudium --sdk "$work/sdk" --no-cache` to bypass both cache reads and writes. Compare the executable and its JSON record with a cached build before using a new recipe.
+
 The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
 
 ## Native checkpoint tool
