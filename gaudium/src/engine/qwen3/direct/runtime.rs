@@ -2656,7 +2656,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
             if let Some(capture) = capture.as_mut() {
-                capture.end();
+                if result.is_ok() {
+                    capture.end();
+                } else {
+                    capture.abort();
+                }
             }
             drop(launches);
             if let Some(end) = answered(

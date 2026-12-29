@@ -663,6 +663,15 @@ pub(super) struct Observations {
     pub(super) hbm: u64,
 }
 
+/// Writes the request-end record (tag 3 with 0 key dumps) and flushes the capture writer.
+fn finish_request_writer(writer: &mut Option<TapCaptureWriter>) -> Result<(), String> {
+    if let Some(w) = writer.as_mut() {
+        w.end_request()?;
+        w.flush()?;
+    }
+    Ok(())
+}
+
 impl Observations {
     pub(super) fn new(
         arena: &StageArenaPlan,
@@ -845,9 +854,7 @@ impl Observations {
                 r.query.clear();
             }
             Observation::End => {
-                if let Some(w) = &mut r.writer {
-                    w.flush()?;
-                }
+                finish_request_writer(&mut r.writer)?;
                 if let Some(nic) = self.nic.as_mut().filter(|_| r.tap.is_some()) {
                     match &mut nic.readers {
                         Readers::Single(t) => t.end()?,
@@ -1113,13 +1120,15 @@ mod tests {
                         query: vec![],
                     };
                     r.capture(lane, 2, &[7, 8], &[8, 9]).unwrap();
-                    let mut w = r.writer.unwrap();
-                    w.flush().unwrap();
+                    finish_request_writer(&mut r.writer).unwrap();
+                    let w = r.writer.unwrap();
                     let data = std::fs::read(w.path()).unwrap();
-                    assert_eq!(&data[data.len() - 8..], &[tag; 8]);
+                    assert_eq!(&data[data.len() - 8..], b"\x03\0\0\0\0\0\0\0");
+                    let body = &data[..data.len() - 8];
+                    assert_eq!(&body[body.len() - 8..], &[tag; 8]);
                     assert_eq!(
                         u32::from_le_bytes(
-                            data[data.len() - 12..data.len() - 8].try_into().unwrap()
+                            body[body.len() - 12..body.len() - 8].try_into().unwrap()
                         ),
                         8
                     );

@@ -726,9 +726,9 @@ pub(in crate::engine) fn load_with_transport(
         calib: calib.clone(),
     };
     let config = spec.clone();
-    let worker = thread::Builder::new()
-        .name("q4-direct".to_owned())
-        .spawn(move || {
+    let worker = crate::threads::spawn_os(
+        thread::Builder::new().name("q4-direct".to_owned()),
+        move || {
             match draft {
                 Some(df) => speculative::run(config, load, df, tx, rx,
                     #[cfg(feature = "rapid-family")]
@@ -737,8 +737,9 @@ pub(in crate::engine) fn load_with_transport(
                 None => run(config, load, tx, rx),
             }
             .map_err(|e| e.to_string())
-        })
-        .map_err(|e| e.to_string())?;
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let Ok((ledger, profile)) = started.recv() else {
         return Err(worker
             .join()

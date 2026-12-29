@@ -1811,7 +1811,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--circuit-breaker is not available",
         ),
         (
             &["--busy-wait", "100", "--vision-suite", "missing.json"][..],

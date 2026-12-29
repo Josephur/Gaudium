@@ -118,6 +118,7 @@ impl Plan {
         };
         Ok(Capture {
             writer,
+            request_open: false,
             path,
             planes,
             row_bytes: width_bytes,
@@ -158,6 +159,7 @@ fn checked(
 
 pub(crate) struct Capture<W: Write = File> {
     writer: Option<tap_file::Writer<W>>,
+    request_open: bool,
     path: PathBuf,
     planes: BTreeMap<(u32, bool), Vec<View>>,
     row_bytes: u64,
@@ -167,6 +169,7 @@ pub(crate) struct Capture<W: Write = File> {
 impl<W: Write> Capture<W> {
     pub(crate) fn begin(&mut self, prompt: &[i32]) {
         self.write(|file| file.begin_request(prompt));
+        self.request_open = self.writer.is_some();
     }
 
     /// Read the rows only after the step drains and the sampler commits their tokens, before a
@@ -222,13 +225,25 @@ impl<W: Write> Capture<W> {
     }
 
     pub(crate) fn end(&mut self) {
-        self.write(tap_file::Writer::flush);
+        if std::mem::take(&mut self.request_open) {
+            self.write(|file| file.end_request().and_then(|()| file.flush()));
+        }
+    }
+
+    /// Preserve partial data after an interrupted device request. The missing end
+    /// record lets the reader refuse the cut request.
+    pub(crate) fn abort(&mut self) {
+        if std::mem::take(&mut self.request_open) {
+            self.write(tap_file::Writer::flush);
+            self.writer = None;
+        }
     }
 
     fn write(&mut self, write: impl FnOnce(&mut tap_file::Writer<W>) -> io::Result<()>) {
         // File I/O is optional. Device transfer errors above still go through the owner's drain.
         if let Some(Err(error)) = self.writer.as_mut().map(write) {
             self.writer = None;
+            self.request_open = false;
             disabled(&self.path, error);
         }
     }
@@ -316,6 +331,7 @@ mod tests {
         )?;
         let mut capture = Capture {
             writer: Some(writer),
+            request_open: false,
             path: "taps.bin".into(),
             planes: BTreeMap::new(),
             row_bytes: 4,
@@ -328,6 +344,53 @@ mod tests {
         capture.begin(&[8]);
         capture.end();
         assert!(capture.writer.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_request_seals_once_and_a_failed_request_stays_cut() -> io::Result<()> {
+        fn records(name: &str, unit: u32, complete: bool) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            {
+                let writer = tap_file::Writer::new(
+                    &mut bytes,
+                    tap_file::Geometry {
+                        hidden: 2,
+                        kv_heads: 1,
+                        query_heads_per_kv_head: 1,
+                        head_dim: 2,
+                        kv_elem_bytes: 2,
+                    },
+                    [(name, TapKind::Hidden, unit)].into_iter(),
+                )?;
+                let mut capture = Capture {
+                    writer: Some(writer),
+                    request_open: false,
+                    path: "taps.bin".into(),
+                    planes: BTreeMap::new(),
+                    row_bytes: 4,
+                    stride: 4,
+                };
+                capture.end();
+                capture.begin(&[7, 8]);
+                if complete {
+                    capture.end();
+                    capture.end();
+                } else {
+                    capture.abort();
+                    capture.end();
+                    capture.begin(&[9]);
+                    capture.end();
+                }
+            }
+            Ok(bytes)
+        }
+
+        for (name, unit) in [("L30_out", 30), ("L47_out", 47)] {
+            let complete = records(name, unit, true)?;
+            let cut = records(name, unit, false)?;
+            assert_eq!(complete.strip_prefix(cut.as_slice()), Some(&[3, 0, 0, 0, 0, 0, 0, 0][..]));
+        }
         Ok(())
     }
 

@@ -344,10 +344,11 @@ impl CardQueue {
                 self.cfg.tool.display()
             );
         }
-        thread::Builder::new()
-            .name("gaudium-card".into())
-            .spawn(move || me.run())
-            .expect("spawn card-queue thread");
+        crate::threads::spawn_os(
+            thread::Builder::new().name("gaudium-card".into()),
+            move || me.run(),
+        )
+        .expect("spawn card-queue thread");
     }
 
     /// A request needs the card: counted until the guard is dropped.
