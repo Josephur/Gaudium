@@ -951,12 +951,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let q4_profile = direct_nic.is_some();
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
     direct.check_front(turn.front(), q4_profile, stock_profile);
-    let direct_front = turn.front().standalone();
-    turn.begin()?;
-    if let Some(limit) = stop_limit {
-        gaudium::engine::direct_left::set_stop_limit(limit);
-    }
-
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
@@ -964,6 +958,16 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
+    let live = !build_cache && (!mock_engine || direct.configured());
+    if live && models.len() == 1 && !models[0].dir.join("model_index.json").is_file() {
+        direct.check_inferred_front(turn.front());
+    }
+    let direct_front = turn.front().standalone();
+    turn.begin_as(live)?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
+
     // With no kernel directory the image-only listener uses the host flow reference.
     let image_service = cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && models.iter().any(|m| m.dir.join("model_index.json").is_file());
@@ -1168,7 +1172,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let diagnostic = !matches!((direct_reader.as_deref(), direct_plan.as_deref()),
         (None, None) | (Some("reports"), Some("token")));
     if !build_cache && (cfg.mock_engine.is_none() || direct.configured()) {
-        let inferred = cfg.models.len() == 1 && !direct.has_override();
+        // (an alias named on the command line keeps the options of a routed server)
+        let inferred = cfg.models.len() == 1 && !direct.has_override() && direct.ids.iter().all(Vec::is_empty);
         direct.serve(&cfg.models, cfg.dfusion.is_none(), diagnostic)?;
         if inferred {
             for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
@@ -1178,6 +1183,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
+    // (a text model that only the registry names takes these)
+    let defaults = gaudium::server::DirectDefaults {
+        h6: direct.default_h6(),
+        stock_nic: stock_nic.clone(),
+        cards: server_cards.clone(),
+        nemochonk_transport: Some(server_nc_transport),
+    };
     let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
     let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
@@ -1254,7 +1266,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             h6: file.clone(),
             profile: profiles[i].clone(),
         }));
-        return gaudium::server::run_routed_server(cfg, owners, direct_reader.as_deref(), direct_plan.as_deref());
+        return gaudium::server::run_routed_server_with_defaults(
+            cfg,
+            owners,
+            defaults,
+            direct_reader.as_deref(),
+            direct_plan.as_deref(),
+        );
     }
     if let Some(h6) = q3_h6 {
         if build_cache || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
@@ -1277,6 +1295,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
         return gaudium::server::build_cache(&cfg, &build_cache_only);
+    }
+    if cfg.mock_engine.is_none() && gaudium::server::registry_managed() {
+        return gaudium::server::run_managed_server_with_defaults(cfg, defaults);
     }
     run_server(cfg)
 }

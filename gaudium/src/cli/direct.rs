@@ -73,6 +73,16 @@ impl DirectArgs {
         }
     }
 
+    /// Refuse global options that no Direct family takes where the checkpoint is going to name
+    /// the one owner. Its name is not needed for that, so none of them has taken effect.
+    // TODO(rusty-bends-overhaul): an inferred standalone owner never starts behind a global
+    // option it does not take, and such an option creates or changes nothing first.
+    pub fn check_inferred_front(&self, front: &DirectFront) {
+        if !self.has_override() && self.ids.iter().all(Vec::is_empty) && !front.standalone() {
+            refuse_front();
+        }
+    }
+
     pub fn has_override(&self) -> bool {
         self.h6.iter().any(Option::is_some)
     }
@@ -81,7 +91,7 @@ impl DirectArgs {
         self.common.is_some() || self.has_override() || self.ids.iter().any(|ids| !ids.is_empty())
     }
 
-    fn default_h6(&self) -> Option<PathBuf> {
+    pub fn default_h6(&self) -> Option<PathBuf> {
         self.common.clone().or_else(|| {
             std::env::var_os("GAUDIUM_H6")
                 .filter(|p| !p.is_empty())
@@ -165,8 +175,7 @@ impl DirectArgs {
 pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     use DirectEngine::*;
     if !front.standalone() || (front.steers() && !matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)) {
-        eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
-        std::process::exit(2);
+        refuse_front();
     }
     if front.taps() {
         let (profile, needs) = if engine == Qwen4 {
@@ -179,6 +188,11 @@ pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: boo
             std::process::exit(2);
         }
     }
+}
+
+fn refuse_front() -> ! {
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    std::process::exit(2);
 }
 
 fn missing(target: DirectTarget) -> String {
