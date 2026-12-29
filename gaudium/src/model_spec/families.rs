@@ -283,13 +283,13 @@ pub(super) fn parse_gemma4(
 
 impl ModelSpec {
     pub(super) fn of_params_json(text: &str) -> Result<Self, SpecError> {
-        let nc = crate::engine::nemochonk::spec::NemoChonkSpec::from_params_json(text)
+        let nc = super::nemochonk::NemoChonkSpec::from_params_json(text)
             .map_err(|e| SpecError::InvalidDims(e.to_string()))?;
         Ok(Self::from_nemochonk_spec(nc))
     }
 
     /// Builds a [`ModelSpec`] from a validated NemoChonk `params.json` specification.
-    pub fn from_nemochonk_spec(nc: crate::engine::nemochonk::spec::NemoChonkSpec) -> Self {
+    pub fn from_nemochonk_spec(nc: super::nemochonk::NemoChonkSpec) -> Self {
         let layer_types = nc
             .blocks
             .iter()
@@ -322,17 +322,17 @@ impl ModelSpec {
         let gdn_conv_k = nc.gdp.conv_kernel_size;
         let default_state = nc.default_state_opts(1, 1);
         let kv_dtype = match default_state.kv_format {
-            crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale
-            | crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128Ue8m0 => {
+            super::nemochonk::KvCacheFormat::Fp8Group128F32Scale
+            | super::nemochonk::KvCacheFormat::Fp8Group128Ue8m0 => {
                 crate::verified::KvDtype::KvFp8
             }
-            crate::engine::nemochonk::spec::KvCacheFormat::Bf16 => crate::verified::KvDtype::KvBf16,
+            super::nemochonk::KvCacheFormat::Bf16 => crate::verified::KvDtype::KvBf16,
         };
         let indexer_kv_dtype = Some(match default_state.indexer_format {
-            crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128 => {
+            super::nemochonk::IndexerCacheFormat::Fp8Group128 => {
                 crate::verified::KvDtype::KvFp8
             }
-            crate::engine::nemochonk::spec::IndexerCacheFormat::Bf16 => {
+            super::nemochonk::IndexerCacheFormat::Bf16 => {
                 crate::verified::KvDtype::KvBf16
             }
         });
