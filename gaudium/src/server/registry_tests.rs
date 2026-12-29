@@ -551,7 +551,7 @@ mod direct_binding {
         for formats in [None, Some(&formats)] {
             let result = crate::server::registry::register_with_capacity(
                 &cfg, &reg, &request, Some(&mut selection.clone()), formats, &[], &|| Ok(()),
-                &|_| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
+                &|_, _| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
             );
             let err = result.unwrap_err();
             assert!(err.contains("new: weight patch 'inherited': the checkpoint has no tensor 'missing.weight'"), "{err}");
