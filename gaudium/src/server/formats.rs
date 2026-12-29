@@ -192,14 +192,24 @@ fn choice_of(cfg: &ServerConfig, id: &str, l: &Loaded) -> Choice {
 }
 
 /// `cfg` with model `id` in the formats of `choice`. Only what differs from the start's own options is
-/// changed, so the formats of the start leave them exactly as they were.
-// TODO(rusty-bends-overhaul): a choice is applied to the options of the start, never to another choice,
-// and `with(cfg, id, start's own choice)` has the options of the start.
+/// changed, so the formats of the start leave them exactly as they were. When the start's own options are
+/// not loadable on their own (for example FP8 without a scale table under a card queue), `choice` is still
+/// applied in full so a supported saved or requested format can override the unusable default.
+// TODO(rusty-bends-overhaul): a choice is applied to the options of the start, never to another choice;
+// `with(cfg, id, start's own choice)` keeps the options of the start, and an unusable default never blocks
+// applying a supported explicit choice.
 pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<ServerConfig, String> {
+    if direct::family_of(id).is_none() {
+        return Err("This model runs on the old engine.".into());
+    }
     let mut cfg = started(cfg, id);
-    // (a start that its family's check alone does not take may still be one its plan takes)
-    let from = judged(&cfg, id).map(|(c, _)| c).or_else(|_| loaded_as(&cfg, id, None).map(|a| a.choice).map_err(Refusal::text))?;
-    if from == *choice {
+    // (a start that its family's check alone does not take may still be one its plan takes; if neither
+    // loads, apply `choice` in full rather than blocking a supported explicit choice on an unusable default)
+    let from = judged(&cfg, id)
+        .map(|(c, _)| c)
+        .or_else(|_| loaded_as(&cfg, id, None).map(|a| a.choice).map_err(Refusal::text))
+        .ok();
+    if from.as_ref() == Some(choice) {
         return Ok(cfg);
     }
     let (_, shape) = shape_of(&cfg, id)?;
@@ -213,7 +223,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         });
     let o = options_of(&mut cfg, id);
     o.started = Some(Box::new(Started::of(o)));
-    if from.weights != choice.weights {
+    if from.as_ref().is_none_or(|f| f.weights != choice.weights) {
         o.precision = Some(choice.weights.precision().ok_or("Low-bit files are models of their own.")?);
     }
     let fp8 = choice.weights.precision().is_some_and(|p| p.converts());
@@ -224,14 +234,14 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         o.fp8_act = None;
         o.fp8_cache = o.fp8_cache.take().filter(|_| choice.draft_fp8 == Some(true));
     }
-    if (from.weights, from.cache) != (choice.weights, choice.cache) {
+    if from.as_ref().is_none_or(|f| (f.weights, f.cache) != (choice.weights, choice.cache)) {
         let (dtype, values) = crate::core::kv_cache::parse_kv_cache(choice.cache.word()).ok_or("Unknown cache format")?;
         (o.kv_dtype, o.kv_fp8_values) = (Some(dtype), values);
-        if from.cache.keys() != choice.cache.keys() {
+        if from.as_ref().is_none_or(|f| f.cache.keys() != choice.cache.keys()) {
             o.kv_scales = None;
         }
     }
-    if from.drafter != choice.drafter {
+    if from.as_ref().is_none_or(|f| f.drafter != choice.drafter) {
         (o.draft_model, o.own_mtp) = match &choice.drafter {
             Drafter::None => (None, false),
             Drafter::Own => (None, true),
@@ -241,13 +251,16 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         // (the second drafter was asked for beside the first one)
         o.draft_beside = None;
     }
-    let kind = planned_drafter_of(&cfg, id).and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
+    let mut probe = cfg.clone();
+    let probe_own = options_of(&mut probe, id);
+    probe_own.direct_family = probe_own.direct_family.or_else(|| direct::family_of(id));
+    let kind = planned_drafter_of(&probe, id).and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
     // (a drafter with one format has no option for it)
     let chosen = kind.is_some_and(|k| table::draft_format(&shape, k, true) == Some(Support::Built));
     let o = options_of(&mut cfg, id);
     if !chosen {
         o.draft_fp8 = None;
-    } else if (from.weights, &from.drafter, from.draft_fp8) != (choice.weights, &choice.drafter, choice.draft_fp8) {
+    } else if from.as_ref().is_none_or(|f| (f.weights, &f.drafter, f.draft_fp8) != (choice.weights, &choice.drafter, choice.draft_fp8)) {
         o.draft_fp8 = choice.draft_fp8;
     }
     Ok(cfg)
@@ -309,16 +322,12 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     })
 }
 
-/// [`loaded_as`] with `choice`, which must be what the load runs. A drafter whose format the engine settles
-/// itself has that one.
-// TODO(rusty-bends-overhaul): an admitted choice is the one asked for in every part the engine leaves open.
+/// [`loaded_as`] with `choice`, which must be what the load runs in every part, including drafter format.
+// TODO(rusty-bends-overhaul): an admitted choice matches the resolved load in every part, never silently rewriting drafter format.
 pub(super) fn admit(cfg: &ServerConfig, id: &str, choice: &Choice, capacity: Option<u64>) -> Result<Admitted, Refusal> {
     let next = with(cfg, id, choice).map_err(Refusal::Other)?;
-    let (_, shape) = shape_of(cfg, id).map_err(Refusal::Other)?;
     let same = |got: &Choice, kind: Option<Kind>| {
-        let settled = kind.is_some_and(|k| table::draft_format(&shape, k, true).is_none());
-        let asked = Choice { draft_fp8: if settled { got.draft_fp8 } else { choice.draft_fp8 }, ..choice.clone() };
-        if *got == asked { Ok(()) } else { Err(Refusal::Other(format!("The engine would load {} instead.", label(got, kind)))) }
+        if *got == *choice { Ok(()) } else { Err(Refusal::Other(format!("The engine would load {} instead.", label(got, kind)))) }
     };
     // (what the check of the formats answers by itself needs no plan)
     if let Ok((got, kind)) = judged(&next, id) {
