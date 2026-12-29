@@ -637,6 +637,522 @@ mod direct_binding {
         assert!(err.contains("conflicts with the checkpoint") && err.contains("--q3-direct"), "{err}");
     }
 
+    /// Registry reload validates Qwen4 reader/schedule against each alias's effective lane
+    /// count across pending trials, accepted active skips (including Phase 2 load entries),
+    /// CLI-over-registration `--parallel <id>=N` overrides, and default selector-free startups.
+    #[test]
+    fn q4_registry_reload_enforces_reader_and_schedule_per_alias_parallel_count() {
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("q4-reload-opts");
+        let q4_dir = root.0.join("models/q4");
+        cfg.kernels_dir = PathBuf::new();
+        cfg.vision = false;
+        cfg.models = vec![ModelSpecEntry { id: "q4-one".into(), dir: q4_dir.clone() }];
+        cfg.per_model = vec![(
+            "q4-one".into(),
+            ModelRunOptions {
+                max_ctx: Some(4096),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        )];
+        let ids = ["q4-one".to_string()];
+        let owners = [
+            None,
+            Some(DirectAliases { ids: &ids, h6: common_h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+        let add_q4 = |id: &str, ctx: u64, par: Option<u64>| match par {
+            Some(n) => format!(
+                r#"{{"id":"{id}","path":"{}","draft":"","context":{ctx},"parallel":{n}}}"#,
+                q4_dir.display()
+            ),
+            None => format!(
+                r#"{{"id":"{id}","path":"{}","draft":"","context":{ctx}}}"#,
+                q4_dir.display()
+            ),
+        };
+
+        // 1. Explicit reports+token on a 1-lane server rejects a pending multi-lane Qwen4 trial
+        // and rolls back to active on the next start.
+        let sel_token = Selection::from_owners(
+            &owners,
+            DirectDefaults::default(),
+            Some("reports"),
+            Some("token"),
+        );
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-batch", 8192, Some(2)))).unwrap();
+        let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut sel_token.clone())).unwrap_err();
+        assert!(err.contains("Direct alias q4-batch") && err.contains("Qwen4 Direct batch"), "{err}");
+        let mut rolled_cfg = cfg.clone();
+        let mut rolled_sel = sel_token.clone();
+        assert_eq!(restore_from_with(&mut rolled_cfg, &reg, Some(&mut rolled_sel)), Ok(false));
+        assert_eq!(ids_of(&rolled_cfg), ["q4-one"]);
+        assert_eq!(rolled_sel.owner_for("q4-batch"), None);
+
+        // 2. An accepted active multi-lane Qwen4 entry (even with a Phase 2 context line) is
+        // skipped cleanly under explicit reports+token without leaking into cfg or selection,
+        // while a valid 1-lane alias binds cleanly (both in mock-engine reload and live bind).
+        let active_with_phase2 = format!(
+            "{}\n{{\"context\":16384,\"id\":\"q4-batch\"}}\n{}\n",
+            add_q4("q4-batch", 8192, Some(2)),
+            add_q4("q4-single", 4096, Some(1)),
+        );
+        publish(&reg, "active", &active_with_phase2).unwrap();
+        let mut mock_cfg = cfg.clone();
+        mock_cfg.mock_engine = Some(100.0);
+        let mut act_sel = sel_token.clone();
+        assert_eq!(restore_from_with(&mut mock_cfg, &reg, Some(&mut act_sel)), Ok(false));
+        assert_eq!(ids_of(&mock_cfg), ["q4-one", "q4-single"]);
+        assert_eq!(act_sel.owner_for("q4-batch"), None);
+        assert_eq!(
+            act_sel.owner_for("q4-single"),
+            Some((ModelFamily::Qwen4Moe, common_h6.clone(), None))
+        );
+        // Live (non-mock) reload also skips `q4-batch` cleanly at Phase 1 without leaking it;
+        // `q4-single` passes reader/schedule validation (succeeding if kernel objects exist, or
+        // reaching kernel-object planning rather than a reader/schedule refusal).
+        let mut live_sel = sel_token.clone();
+        let mut live_cfg = cfg.clone();
+        live_sel.bind_added(&mut live_cfg, "q4-single", &q4_dir).unwrap();
+        assert_eq!(
+            live_sel.owner_for("q4-single"),
+            Some((ModelFamily::Qwen4Moe, common_h6.clone(), None))
+        );
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-single", 4096, Some(1)))).unwrap();
+        match restore_from_with(&mut cfg.clone(), &reg, Some(&mut sel_token.clone())) {
+            Ok(true) => {}
+            Err(err) => assert!(
+                err.contains("direct_embedp_gaudi2.o"),
+                "1-lane Qwen4 with reports+token should pass reader/schedule validation: {err}"
+            ),
+            Ok(false) => panic!("pending trial must report trial=true"),
+        }
+
+        // 3. CLI-over-registration lane precedence: prior CLI `--parallel q4-prior=2` is enforced
+        // even when the registry JSON omits `"parallel"` or requests `"parallel": 1`, while prior
+        // CLI `--parallel q4-cli-one=1` overrides JSON `"parallel": 2` and passes as 1-lane.
+        publish(&reg, "active", "").unwrap();
+        for json_par in [None, Some(1)] {
+            publish(&reg, "pending", &format!("{}\n", add_q4("q4-prior", 8192, json_par))).unwrap();
+            let mut prior_cfg = cfg.clone();
+            prior_cfg.per_model.push((
+                "q4-prior".into(),
+                ModelRunOptions { parallel: Some(2), ..Default::default() },
+            ));
+            let err = restore_from_with(&mut prior_cfg, &reg, Some(&mut sel_token.clone())).unwrap_err();
+            assert!(
+                err.contains("Direct alias q4-prior") && err.contains("Qwen4 Direct batch"),
+                "{json_par:?} -> {err}"
+            );
+        }
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-cli-one", 4096, Some(2)))).unwrap();
+        let mut cli_one_cfg = cfg.clone();
+        cli_one_cfg.per_model.push((
+            "q4-cli-one".into(),
+            ModelRunOptions { parallel: Some(1), ..Default::default() },
+        ));
+        match restore_from_with(&mut cli_one_cfg, &reg, Some(&mut sel_token.clone())) {
+            Ok(true) => {}
+            Err(err) => assert!(
+                err.contains("direct_embedp_gaudi2.o"),
+                "CLI --parallel=1 override should pass reader/schedule validation as 1-lane: {err}"
+            ),
+            Ok(false) => panic!("pending trial must report trial=true"),
+        }
+
+        // 4. Default without selectors accepts both single-lane and multi-lane Qwen4 registry additions.
+        let sel_default = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-batch", 16_384, Some(2)))).unwrap();
+        let mut ok_cfg = cfg.clone();
+        let mut ok_sel = sel_default.clone();
+        assert_eq!(restore_from_with(&mut ok_cfg, &reg, Some(&mut ok_sel)), Ok(true));
+        assert_eq!(ids_of(&ok_cfg), ["q4-one", "q4-batch"]);
+        assert_eq!(
+            ok_sel.owner_for("q4-batch"),
+            Some((ModelFamily::Qwen4Moe, common_h6.clone(), None))
+        );
+
+        // 5. Direct reload with bogus or diagnostic selectors rejects added Qwen4 aliases (1-lane
+        // or 2-lane) and Phase 2 context updates on existing multi-lane Qwen4 aliases.
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("reports"), Some("windowed"), "(1-lane)"),
+        ] {
+            let bad_sel = Selection::from_owners(&owners, DirectDefaults::default(), reader, schedule);
+            publish(&reg, "pending", &format!("{}\n", add_q4("q4-added", 4096, Some(1)))).unwrap();
+            let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut bad_sel.clone())).unwrap_err();
+            assert!(err.contains(needle), "{reader:?} {schedule:?} -> {err}");
+        }
+        let mut batch_cfg = cfg;
+        batch_cfg.per_model[0].1.parallel = Some(2);
+        batch_cfg.per_model[0].1.max_ctx = Some(8192);
+        let bad_batch_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, Some("bogus"));
+        publish(&reg, "pending", "{\"context\":16384,\"id\":\"q4-one\"}\n").unwrap();
+        let err = restore_from_with(&mut batch_cfg, &reg, Some(&mut bad_batch_sel.clone())).unwrap_err();
+        assert!(err.contains("--q4-direct-plan needs"), "{err}");
+    }
+
+    /// `routes_of` directly validates Qwen4 reader/schedule across multi-lane, mixed-lane,
+    /// single-lane, mixed-family, membership, and empty/absent Qwen4 owner cases.
+    #[test]
+    fn routes_of_validates_q4_reader_and_schedule_across_lane_counts_and_membership() {
+        use crate::server::direct::{routes_of, Route};
+        let (root, _reg, q3_dir, _mg_dir, _q3_h6, h6, mut base) = direct_site("q4-routes-opts");
+        let q4_dir = root.0.join("models/q4");
+        base.kernels_dir = PathBuf::new();
+        base.vision = false;
+        base.parallel = 1;
+        base.models = vec![
+            ModelSpecEntry { id: "a".into(), dir: q4_dir.clone() },
+            ModelSpecEntry { id: "b".into(), dir: q4_dir.clone() },
+        ];
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let q4_owners = || [None, Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None];
+
+        // 1. Both multi-lane (server default --parallel 2 and per-alias overrides):
+        // default (None, None) plans Q4Batch routes; any explicit selector or bogus value fails closed.
+        for cfg in [
+            ServerConfig {
+                parallel: 2,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(8192), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+            ServerConfig {
+                parallel: 1,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+        ] {
+            let routes = routes_of(&cfg, q4_owners(), None, None, false).unwrap();
+            assert!(matches!(routes.get("a"), Some(Route::Q4Batch { .. })));
+            assert!(matches!(routes.get("b"), Some(Route::Q4Batch { .. })));
+            for (reader, schedule, needle) in [
+                (None, Some("bogus"), "--q4-direct-plan needs"),
+                (Some("bogus"), None, "--q4-direct-g2r1 needs"),
+                (None, Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+                (Some("parallel"), Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+                (Some("reports"), None, "Qwen4 Direct batch"),
+                (Some("parallel"), None, "Qwen4 Direct batch"),
+                (Some("reports"), Some("windowed"), "Qwen4 Direct batch"),
+                (None, Some("fused"), "Qwen4 Direct batch"),
+                (Some("reports"), Some("token"), "Qwen4 Direct batch"),
+            ] {
+                let err = routes_of(&cfg, q4_owners(), reader, schedule, false)
+                    .err()
+                    .unwrap_or_else(|| panic!("expected err for {reader:?} {schedule:?}"));
+                assert!(err.contains(needle), "{reader:?} {schedule:?} -> {err}");
+            }
+        }
+
+        // Helper: 1-lane Qwen4 `verifier_bytes` reads kernel objects after passing option,
+        // geometry, and format validation; without built objects it stops at the object read.
+        let assert_passed_q4_options = |res: Result<std::collections::BTreeMap<String, Route>, String>, check: &dyn Fn(&std::collections::BTreeMap<String, Route>)| {
+            match res {
+                Ok(routes) => check(&routes),
+                Err(err) => assert!(
+                    err.contains("direct_embedp_gaudi2.o"),
+                    "expected Qwen4 reader/schedule validation to pass, got: {err}"
+                ),
+            }
+        };
+
+        // 2. Mixed lane counts (a=1, b=2 via server default 1 + b=2 or server default 2 + a=1):
+        for cfg in [
+            ServerConfig {
+                parallel: 1,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+            ServerConfig {
+                parallel: 2,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+        ] {
+            assert_passed_q4_options(routes_of(&cfg, q4_owners(), None, None, false), &|routes| {
+                assert!(matches!(routes.get("a"), Some(Route::Qwen4 { .. })));
+                assert!(matches!(routes.get("b"), Some(Route::Q4Batch { .. })));
+            });
+            let err = routes_of(&cfg, q4_owners(), Some("reports"), Some("token"), false)
+                .err()
+                .unwrap();
+            assert!(err.contains("Direct alias b") && err.contains("Qwen4 Direct batch"), "{err}");
+            let err = routes_of(&cfg, q4_owners(), None, Some("bogus"), false).err().unwrap();
+            assert!(err.contains("--q4-direct-plan needs"), "{err}");
+        }
+
+        // 3. Single-lane Qwen4 aliases (including per-alias override under --parallel 2):
+        for cfg in [
+            ServerConfig {
+                parallel: 1,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(4096), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+            ServerConfig {
+                parallel: 2,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+        ] {
+            for (reader, schedule) in [(None, None), (Some("reports"), Some("token"))] {
+                assert_passed_q4_options(routes_of(&cfg, q4_owners(), reader, schedule, false), &|routes| {
+                    assert!(matches!(routes.get("a"), Some(Route::Qwen4 { .. })));
+                    assert!(matches!(routes.get("b"), Some(Route::Qwen4 { .. })));
+                });
+            }
+            for (reader, schedule) in [(Some("reports"), Some("windowed")), (Some("parallel"), None), (Some("reports"), None)] {
+                let err = routes_of(&cfg, q4_owners(), reader, schedule, false).err().unwrap();
+                assert!(err.contains("(1-lane)"), "{reader:?} {schedule:?} -> {err}");
+            }
+        }
+
+        // 4. Multi-lane non-Qwen4 alias beside single-lane Qwen4 alias preserves reports+token.
+        let mut mixed_fam = base.clone();
+        mixed_fam.parallel = 2;
+        mixed_fam.models = vec![
+            ModelSpecEntry { id: "q3".into(), dir: q3_dir },
+            ModelSpecEntry { id: "a".into(), dir: q4_dir },
+        ];
+        mixed_fam.per_model = vec![
+            ("q3".into(), ModelRunOptions { max_ctx: Some(16_384), ..Default::default() }),
+            ("a".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+        ];
+        let q3_ids = vec!["q3".to_string()];
+        let q4_one = vec!["a".to_string()];
+        assert_passed_q4_options(
+            routes_of(
+                &mixed_fam,
+                [
+                    Some(DirectAliases { ids: &q3_ids, h6: h6.clone(), profile: None }),
+                    Some(DirectAliases { ids: &q4_one, h6: h6.clone(), profile: None }),
+                    None, None, None, None,
+                ],
+                Some("reports"),
+                Some("token"),
+                false,
+            ),
+            &|routes| {
+                assert!(matches!(routes.get("q3"), Some(Route::Q3Batch { .. })));
+                assert!(matches!(routes.get("a"), Some(Route::Qwen4 { .. })));
+            },
+        );
+
+        // 5. Direct membership check and empty/absent Qwen4 owner checks on `routes_of`.
+        let ghost = vec!["ghost".to_string()];
+        let err = routes_of(
+            &base,
+            [None, Some(DirectAliases { ids: &ghost, h6: h6.clone(), profile: None }), None, None, None, None],
+            None,
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("missing Direct alias"), "{err}");
+        let empty: Vec<String> = Vec::new();
+        for owners in [
+            [None, None, None, None, None, None],
+            [None, Some(DirectAliases { ids: &empty, h6, profile: None }), None, None, None, None],
+        ] {
+            let err = routes_of(&base, owners, Some("reports"), Some("token"), false).err().unwrap();
+            assert!(err.contains("Qwen4 schedule flags require --q4-direct-model"), "{err}");
+        }
+    }
+
+    /// `run_routed_server` rejects unsupported Qwen4 reader/schedule settings before
+    /// `first_scales::ensure` calibration or filesystem side effects (`view::clear_left`).
+    #[test]
+    fn run_routed_server_rejects_q4_options_before_calibration_or_side_effects() {
+        let (root, _reg, _q3_dir, _mg_dir, _q3_h6, h6, mut cfg) = direct_site("q4-precal");
+        let q4_dir = root.0.join("models/q4");
+        let q3_fp8 = root.0.join("models/q3-fp8");
+        let queue_dir = root.0.join("queue");
+        let cache_dir = root.0.join("cache");
+        fs::create_dir_all(&queue_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        write_checkpoint(
+            &q3_fp8,
+            r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","quantization_config":{"quant_method":"fp8"},"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936}"#,
+        );
+        // Stale weight-patch marker proves `view::clear_left` does not run on rejected options
+        // (and IS cleared when the positive control passes option preflight).
+        let view_dir = crate::weight_patch::view::place(Some(&cache_dir));
+        let stale = view_dir.join("gaudium-edited-stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("in-use"), b"").unwrap();
+
+        cfg.vision = false;
+        cfg.parallel = 1;
+        cfg.cache_dir = Some(cache_dir);
+        cfg.card_queue = Some(CardQueueConfig {
+            dir: queue_dir,
+            owner: "test/owner".into(),
+            lease_min: 10,
+            lane: CardLane::User,
+            limits: crate::core::card_share::IdleLimits {
+                yield_s: 60,
+                pause_s: 30,
+                fair_s: 30,
+                release_s: 120,
+                max_wait_s: 120,
+            },
+            control: CardControl::Scan(root.0.join("unused-scan")),
+            beat_s: 30,
+            release_wait_s: 60,
+            recheck_s: 15,
+            tool: root.0.join("unused-queue-tool"),
+        });
+        cfg.models = vec![
+            ModelSpecEntry { id: "q3".into(), dir: q3_fp8 },
+            ModelSpecEntry { id: "a".into(), dir: q4_dir.clone() },
+            ModelSpecEntry { id: "b".into(), dir: q4_dir },
+        ];
+        cfg.per_model = vec![
+            ("q3".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+            ("a".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+            ("b".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+        ];
+        let q3_ids = vec!["q3".to_string()];
+        let q4_ids = vec!["a".to_string(), "b".to_string()];
+        let owners = || [
+            Some(DirectAliases { ids: &q3_ids, h6: h6.clone(), profile: None }),
+            Some(DirectAliases { ids: &q4_ids, h6: h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("bogus"), None, "--q4-direct-g2r1 needs"),
+            (None, Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+            (Some("reports"), Some("windowed"), "Qwen4 Direct batch"),
+            (Some("parallel"), None, "Qwen4 Direct batch"),
+            (Some("reports"), Some("token"), "Qwen4 Direct batch"),
+        ] {
+            let err = crate::server::run_routed_server(cfg.clone(), owners(), reader, schedule).unwrap_err();
+            assert!(err.contains(needle), "{reader:?} {schedule:?} -> {err}");
+            assert!(
+                !err.contains("activation scales") && !err.contains("--q4-direct-nic"),
+                "must fail before pre-calibration preflight and first_scales::ensure: {err}"
+            );
+            assert!(stale.exists(), "must fail before view::clear_left side effect");
+        }
+
+        // Mixed lanes (a=1, b=2) with explicit reports+token also fails before calibration.
+        let mut mixed = cfg.clone();
+        mixed.per_model[1].1.parallel = Some(1);
+        let err = crate::server::run_routed_server(mixed, owners(), Some("reports"), Some("token")).unwrap_err();
+        assert!(err.contains("Direct alias b") && err.contains("Qwen4 Direct batch"), "{err}");
+        assert!(!err.contains("activation scales") && !err.contains("--q4-direct-nic"), "{err}");
+        assert!(stale.exists());
+
+        // Control: default (None, None) passes Qwen4 option validation and reaches the
+        // calibration gate (`preflight_alias_firmware` -> `first_scales::ensure`).
+        if crate::engine::fp8_pack::configured_act(&crate::engine::EngineConfig::new(
+            cfg.models[0].dir.clone(),
+            cfg.kernels_dir.clone(),
+        ))
+        .is_none()
+        {
+            let err = crate::server::run_routed_server(cfg, owners(), None, None).unwrap_err();
+            assert!(!stale.exists(), "control should pass preflight and run view::clear_left");
+            assert!(
+                err.contains("activation scales") || err.contains("--q4-direct-nic"),
+                "control should reach calibration gate: {err}"
+            );
+        }
+    }
+
+    /// A managed start without a Qwen4 alias on the command line keeps its Qwen4 selectors until the
+    /// registry has bound its models. Wrong values still fail before `pending` is read.
+    #[test]
+    fn managed_q4_selectors_wait_for_the_restored_owner() {
+        const KEY: &str = "GAUDIUM_MODEL_REGISTRY";
+        let reg = std::env::var(KEY).unwrap_or_else(|_| {
+            let name = format!("gaudium-reg-q4-late-owner-{}", std::process::id());
+            std::env::temp_dir().join(name).to_str().unwrap().to_string()
+        });
+        if alone_with(&[(KEY, &reg)]).is_some() {
+            return;
+        }
+        let (root, _, _, _, q3_h6, common_h6, mut cfg) = direct_site("q4-late-owner");
+        let reg = Dir(PathBuf::from(reg));
+        fs::create_dir_all(&reg.0).unwrap();
+        fs::write(reg.0.join("roots"), root.0.join("models").to_str().unwrap()).unwrap();
+        let cache_dir = root.0.join("cache");
+        let stale = crate::weight_patch::view::place(Some(&cache_dir)).join("gaudium-edited-stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("in-use"), b"").unwrap();
+        cfg.cache_dir = Some(cache_dir);
+        cfg.vision = false;
+        cfg.kernels_dir = PathBuf::new();
+        let ids = ["first".to_string()];
+        let q4 = root.0.join("models/q4");
+        let late = |lanes: u64| {
+            format!(r#"{{"id":"late","path":"{}","draft":"","context":8192,"parallel":{lanes}}}"#, q4.display())
+        };
+        let (pending, trial) = (reg.0.join("pending"), reg.0.join("trial"));
+        let start = |reader, schedule, line: &str| {
+            let _ = fs::remove_file(&trial);
+            fs::write(&pending, line).unwrap();
+            let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+            crate::server::run_routed_server_with_defaults(
+                cfg.clone(), q3_owner(&ids, q3_h6.clone()), defaults, reader, schedule,
+            )
+            .unwrap_err()
+        };
+
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("bogus"), None, "--q4-direct-g2r1 needs"),
+            (None, Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+        ] {
+            let err = start(reader, schedule, &late(1));
+            assert!(err.contains(needle), "{reader:?} {schedule:?}: {err}");
+            assert!(pending.exists() && !trial.exists(), "a wrong value must not consume pending");
+        }
+
+        // The restored alias decides by its own lanes.
+        let err = start(Some("reports"), Some("token"), &late(2));
+        assert!(err.contains("Direct alias late") && err.contains("Qwen4 Direct batch"), "{err}");
+        assert!(!pending.exists() && trial.exists() && stale.exists());
+        // One lane takes the pair, so its admission gets as far as reading the missing kernels.
+        let err = start(Some("reports"), Some("token"), &late(1));
+        assert!(err.contains("Direct alias late: read ") && err.contains(".o:"), "{err}");
+        assert!(!pending.exists() && trial.exists());
+
+        // No restored alias takes the pair: the start is refused before calibration. (The mock engine
+        // skips only the weight patches, which the library tests keep for a model that is not here.)
+        cfg.mock_engine = Some(60.0);
+        let _ = fs::remove_file(&trial);
+        fs::write(&pending, "").unwrap();
+        let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+        let err = crate::server::run_routed_server_with_defaults(
+            cfg, q3_owner(&ids, q3_h6), defaults, Some("reports"), Some("token"),
+        )
+        .unwrap_err();
+        assert!(err.contains("Qwen4") && err.contains("require"), "{err}");
+    }
+
     /// Finding 1: an accepted deferred alias whose checkpoint changes to an unsupported geometry
     /// (causing both saved load settings and base registration to fail) is removed transactionally
     /// from `cfg` and `Selection` so healthy aliases still start; a new trial with the same
@@ -1167,6 +1683,170 @@ mod direct_binding {
         assert_eq!(own.kv_fp8_values, Some(false));
     }
 
+    /// The shared management registration handler (`registry::handle_in`) enforces Qwen4
+    /// reader/schedule controls with CLI-over-registration lane precedence before invoking
+    /// the lane preflight callback, publishing `pending`/`chosen`, or mutating scoped policy.
+    #[test]
+    fn management_handler_enforces_q4_controls_before_preflight_and_pending() {
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, _) = direct_site("handler-q4-opts");
+        let q4_dir = root.0.join("models/q4");
+        let q4_fp8_dir = root.0.join("models/q4-fp8-first");
+        crate::engine::qwen4::direct::fp8_request(&q4_fp8_dir);
+        let _ = fs::remove_file(q4_fp8_dir.join("act.txt"));
+        fs::copy(q4_dir.join("tokenizer.json"), q4_fp8_dir.join("tokenizer.json")).unwrap();
+        fs::copy(q4_dir.join("model.safetensors"), q4_fp8_dir.join("model.safetensors")).unwrap();
+        let mut e = build_embed_harness(&[("q4-one", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            state.cfg.mock_engine = None;
+            state.cfg.kernels_dir = PathBuf::new();
+            state.cfg.vision = false;
+            state.cfg.max_ctx = 65_536;
+            state.cfg.models = vec![ModelSpecEntry { id: "q4-one".into(), dir: q4_dir.clone() }];
+            state.cfg.per_model = vec![
+                (
+                    "q4-one".into(),
+                    ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() },
+                ),
+                (
+                    "q4-cli-batch".into(),
+                    ModelRunOptions { parallel: Some(2), ..Default::default() },
+                ),
+                (
+                    "q4-cli-single".into(),
+                    ModelRunOptions { parallel: Some(1), ..Default::default() },
+                ),
+                (
+                    "q4-fp8-batch".into(),
+                    ModelRunOptions {
+                        precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8),
+                        ..Default::default()
+                    },
+                ),
+            ];
+            state.comparison = Some(crate::server::direct::Comparison::Aliases(BTreeMap::from([(
+                "q4-one".into(),
+                crate::server::direct::Route::Qwen4 {
+                    h6: common_h6.clone(),
+                    profile: None,
+                    bytes: 1,
+                },
+            )])));
+        }
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/v1/chat/completions/control".into(),
+            path: "/v1/chat/completions/control".into(),
+            query: HashMap::new(),
+            headers: HashMap::from([
+                ("content-type".into(), "application/json".into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ]),
+            body: Vec::new(),
+            streamed: None,
+        };
+        let ids = ["q4-one".to_string()];
+        let owners = [
+            None,
+            Some(DirectAliases { ids: &ids, h6: common_h6, profile: None }),
+            None, None, None, None,
+        ];
+        let sel_token = Selection::from_owners(
+            &owners,
+            DirectDefaults::default(),
+            Some("reports"),
+            Some("token"),
+        );
+
+        let preflight_calls = std::cell::Cell::new(0usize);
+        let counting_preflight = || -> Result<(), String> {
+            preflight_calls.set(preflight_calls.get() + 1);
+            Ok(())
+        };
+
+        // 1. Multi-lane registration (JSON `parallel: 2`, CLI `--parallel q4-cli-batch=2`
+        // overriding JSON `parallel: 1`, and first-load FP8 2-lane) fails closed under explicit
+        // reports+token before invoking the lane preflight callback, publishing pending/chosen,
+        // or leaking `several_models`.
+        let _scoped = crate::server::direct::scope_selection(&sel_token);
+        crate::nic::options::planned_apart(|| {
+            crate::nic::options::set_several_models(false);
+            let notes_before = crate::nic::options::load_notes();
+            for (id, dir, json_par) in [
+                ("q4-batch", &q4_dir, 2),
+                ("q4-cli-batch", &q4_dir, 1),
+                ("q4-fp8-batch", &q4_fp8_dir, 2),
+            ] {
+                let body = json::parse_json(&format!(
+                    r#"{{"action":"register","id":"{id}","path":"{}","draft":"","context":8192,"parallel":{json_par}}}"#,
+                    dir.display()
+                ))
+                .unwrap();
+                let out = Arc::new(Mutex::new(Vec::new()));
+                let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+                crate::server::registry::handle_in(
+                    &e.h.state, &req, true, &mut conn, "register", &body, &reg, &counting_preflight,
+                );
+                let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+                assert!(reply.starts_with("HTTP/1.1 400"), "{id}: {reply}");
+                assert!(
+                    reply.contains(&format!("Direct alias {id}")) && reply.contains("Qwen4 Direct batch"),
+                    "{id}: {reply}"
+                );
+                assert_eq!(preflight_calls.get(), 0, "{id} must reject before preflight callback");
+                assert!(!reg.join("pending").exists() && !reg.join("chosen").exists());
+                assert!(!crate::nic::options::several_models());
+                assert_eq!(crate::nic::options::load_notes(), notes_before);
+            }
+        });
+
+        // 2. CLI `--parallel q4-cli-single=1` overriding JSON `parallel: 2` passes Qwen4 reader/schedule
+        // validation as 1-lane (reaching kernel-object planning rather than a batch refusal) with
+        // zero lane-preflight invocations.
+        let cli_single_body = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q4-cli-single","path":"{}","draft":"","context":4096,"parallel":2}}"#,
+            q4_dir.display()
+        ))
+        .unwrap();
+        let out_single = Arc::new(Mutex::new(Vec::new()));
+        let mut conn_single = crate::server::conn::Conn::memory(Arc::clone(&out_single));
+        crate::server::registry::handle_in(
+            &e.h.state, &req, true, &mut conn_single, "register", &cli_single_body, &reg, &counting_preflight,
+        );
+        let reply_single = String::from_utf8(out_single.lock().unwrap().clone()).unwrap();
+        assert!(
+            reply_single.starts_with("HTTP/1.1 200") || reply_single.contains("direct_embedp_gaudi2.o"),
+            "CLI --parallel=1 override should pass reader/schedule validation: {reply_single}"
+        );
+        assert_eq!(preflight_calls.get(), 0, "1-lane Qwen4 must not invoke multi-lane firmware preflight");
+        let _ = fs::remove_file(reg.join("pending"));
+        let _ = fs::remove_file(reg.join("chosen"));
+
+        // 3. Bogus or diagnostic server selection fails before preflight or publishing pending.
+        drop(_scoped);
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("reports"), Some("windowed"), "(1-lane)"),
+        ] {
+            let bad_sel = Selection::from_owners(&owners, DirectDefaults::default(), reader, schedule);
+            let _bad = crate::server::direct::scope_selection(&bad_sel);
+            let body = json::parse_json(&format!(
+                r#"{{"action":"register","id":"q4-bad","path":"{}","draft":"","context":4096,"parallel":1}}"#,
+                q4_dir.display()
+            ))
+            .unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+            crate::server::registry::handle_in(
+                &e.h.state, &req, true, &mut conn, "register", &body, &reg, &counting_preflight,
+            );
+            let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 400") && reply.contains(needle), "{reply}");
+            assert_eq!(preflight_calls.get(), 0);
+            assert!(!reg.join("pending").exists() && !reg.join("chosen").exists());
+        }
+    }
+
     /// Saved context overrides must not make `--ghost-drafts` admission order-dependent when
     /// another accepted alias fails Phase 2 and is removed, shrinking the server to one model.
     #[test]
@@ -1302,6 +1982,7 @@ mod direct_binding {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (root, reg, q3_dir, _mg_dir, _q3_h6, common_h6, mut base) = direct_site("multi-ctrl");
+        let q4_dir = root.0.join("models/q4");
         let emb_dir = root.0.join("models/q3-emb");
         let emb_cfg = QWEN3_CFG
             .replace("Qwen3ForCausalLM", "Qwen3VLForEmbedding")
@@ -1442,7 +2123,7 @@ mod direct_binding {
                 ..Default::default()
             },
         ));
-        let mut p2_sel = Selection::from_owners(&empty_owners, defaults, None, None);
+        let mut p2_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
         p2_sel.bind_added(&mut phase2_cfg, "reg-q3", &q3_dir).unwrap();
         let _scoped = crate::server::direct::scope_selection(&p2_sel);
         let bad_p2 = crate::server::context::check_with(&phase2_cfg, "reg-q3", Err(ambiguous.into()))
@@ -1452,6 +2133,100 @@ mod direct_binding {
         let ok_p2 = crate::server::context::check_with(&phase2_cfg, "reg-q3", Err(ambiguous.into()))
             .unwrap_err();
         assert!(ok_p2.contains(ambiguous), "{ok_p2}");
+        drop(_scoped);
+
+        // 7. Qwen4 preflight runs BEFORE ambiguous card-control HBM probing in restore, live
+        // registration, and Phase 2 checks, while valid multi-lane Qwen4 still fails closed on it.
+        let q4_batch_line = format!(
+            r#"{{"id":"reg-q4-batch","path":"{}","draft":"","context":8192,"parallel":2}}"#,
+            q4_dir.display()
+        );
+        let q4_batch_req = json::parse_json(&q4_batch_line).unwrap();
+        let mut q4_base = base.clone();
+        q4_base.vision = false;
+        q4_base.kernels_dir = PathBuf::new();
+
+        // Pending & live 2-lane Qwen4 under explicit reports+token fail in bind_added with 0 probes.
+        let probes_before = probes.load(Ordering::Relaxed);
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{q4_batch_line}\n")).unwrap();
+        let mut q4_tok_sel =
+            Selection::from_owners(&empty_owners, defaults.clone(), Some("reports"), Some("token"));
+        let err = restore_from_with_capacity(&mut q4_base.clone(), &reg, Some(&mut q4_tok_sel), &err_cap)
+            .unwrap_err();
+        assert!(err.contains("Direct alias reg-q4-batch") && err.contains("Qwen4 Direct batch"), "{err}");
+        let mut q4_live_tok_sel =
+            Selection::from_owners(&empty_owners, defaults.clone(), Some("reports"), Some("token"));
+        let err = add_with_capacity(
+            &mut q4_base.clone(),
+            &reg,
+            &q4_batch_req,
+            Some(&mut q4_live_tok_sel),
+            true,
+            &err_cap,
+        )
+        .unwrap_err();
+        assert!(err.contains("Direct alias reg-q4-batch") && err.contains("Qwen4 Direct batch"), "{err}");
+        // Accepted active 2-lane Qwen4 skipped under reports+token also performs 0 HBM probes.
+        publish(&reg, "active", &format!("{q4_batch_line}\n")).unwrap();
+        let mut q4_skip_cfg = q4_base.clone();
+        let mut q4_skip_sel =
+            Selection::from_owners(&empty_owners, defaults.clone(), Some("reports"), Some("token"));
+        assert_eq!(
+            restore_from_with_capacity(&mut q4_skip_cfg, &reg, Some(&mut q4_skip_sel), &err_cap),
+            Ok(false)
+        );
+        assert!(q4_skip_cfg.models.is_empty());
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            probes_before,
+            "rejected/skipped Qwen4 reader/schedule must never probe card capacity"
+        );
+
+        // Valid selector-free 2-lane Qwen4 pending & live registrations still fail closed on ambiguous HBM.
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{q4_batch_line}\n")).unwrap();
+        let mut q4_ok_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+        let err = restore_from_with_capacity(&mut q4_base.clone(), &reg, Some(&mut q4_ok_sel), &err_cap)
+            .unwrap_err();
+        assert!(err.contains(ambiguous), "{err}");
+        let mut q4_live_ok_sel = Selection::from_owners(&empty_owners, defaults, None, None);
+        let err = add_with_capacity(
+            &mut q4_base.clone(),
+            &reg,
+            &q4_batch_req,
+            Some(&mut q4_live_ok_sel),
+            true,
+            &err_cap,
+        )
+        .unwrap_err();
+        assert!(err.contains(ambiguous), "{err}");
+
+        // Phase 2 `context::check_with` reports bogus Qwen4 plan BEFORE ambiguous HBM.
+        let mut q4_p2_cfg = q4_base;
+        q4_p2_cfg.models.push(ModelSpecEntry {
+            id: "q4-existing".into(),
+            dir: q4_dir,
+        });
+        q4_p2_cfg.per_model.push((
+            "q4-existing".into(),
+            ModelRunOptions {
+                max_ctx: Some(8192),
+                parallel: Some(2),
+                ..Default::default()
+            },
+        ));
+        let q4_ids = ["q4-existing".to_string()];
+        let q4_owners = [
+            None,
+            Some(DirectAliases { ids: &q4_ids, h6: common_h6, profile: None }),
+            None, None, None, None,
+        ];
+        let q4_bad_p2_sel = Selection::from_owners(&q4_owners, DirectDefaults::default(), None, Some("bogus"));
+        let _scoped_q4 = crate::server::direct::scope_selection(&q4_bad_p2_sel);
+        let err = crate::server::context::check_with(&q4_p2_cfg, "q4-existing", Err(ambiguous.into()))
+            .unwrap_err();
+        assert!(err.contains("--q4-direct-plan needs"), "{err}");
     }
 
     /// Non-`GAUDIUM_*` marker for isolated child re-execution in host tests.
@@ -1477,6 +2252,27 @@ mod direct_binding {
 
     fn ctx_of(cfg: &ServerConfig, id: &str) -> Option<u64> {
         cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx)
+    }
+
+    #[test]
+    fn occupied_port_leaves_no_served_format_catalog() {
+        use std::net::TcpListener;
+
+        let (_root, _, _, _, h6, _, mut cfg) = direct_site("occupied-port");
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = reservation.local_addr().unwrap();
+        cfg.host = addr.ip().to_string();
+        cfg.port = addr.port();
+        cfg.lazy = true;
+        cfg.mock_engine = Some(100.0);
+        let id = "occupied-port-q3";
+        cfg.models[0].id = id.into();
+        cfg.per_model[0].0 = id.into();
+        let ids = [id.into()];
+        let err = crate::server::run_routed_server(cfg, q3_owner(&ids, h6), None, None).unwrap_err();
+        assert!(err.contains(&format!("bind {addr}:")), "{err}");
+        assert!(crate::server::formats::served(id).is_none(), "failed start published its formats");
+        assert!(crate::server::direct::family_of(id).is_none(), "failed start published its owner");
     }
 
     fn q3_owner(ids: &[String], h6: PathBuf) -> [Option<DirectAliases<'_>>; 6] {
@@ -1513,23 +2309,37 @@ mod direct_binding {
     }
 
     #[test]
-    fn readable_default_card_leaves_short_h6_authentication_enabled() {
+    fn restored_stock_profile_authenticates_short_h6_with_readable_card() {
         use crate::engine::direct_hbm::{TestFixture, with_test_probes};
 
-        let (root, _, _, _, h6, _, mut cfg) = direct_site("short-h6");
+        let (root, reg, q3_dir, _, h6, _, mut cfg) = direct_site("short-h6");
+        publish(&reg, "active", &add_line("saved", &q3_dir, 4096)).unwrap();
+        cfg.models.clear();
+        cfg.per_model.clear();
         cfg.lazy = true;
         cfg.kernels_dir = root.0.clone();
-        let ids = ["first".into()];
-        let mut owners = q3_owner(&ids, h6);
-        owners[0].as_mut().unwrap().profile = Some(root.0.clone());
+        let defaults = DirectDefaults {
+            h6: Some(h6),
+            stock_nic: Some(root.0.clone()),
+            ..Default::default()
+        };
+        let run = |card| with_test_probes(card, || {
+            let mut cfg = cfg.clone();
+            let mut selection = Selection::from_owners(&Default::default(), defaults.clone(), None, None);
+            restore_from_with(&mut cfg, &reg, Some(&mut selection))?;
+            crate::server::run_routed_server(cfg, selection.as_owners(), None, None)
+        });
+
+        let node = || Ok(Some("/dev/accel/accel_controlD0".into()));
+        let unreadable = TestFixture::from_cards(&[], node());
+        let err = run(unreadable).unwrap_err();
+        assert!(err.contains("saved") && err.contains("the driver did not answer"), "{err}");
+
         let readable = TestFixture::from_cards(
             &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
-            Ok(Some("/dev/accel/accel_controlD0".into())),
+            node(),
         );
-        let err = with_test_probes(readable, || {
-            crate::server::run_routed_server(cfg, owners, None, None)
-        })
-        .unwrap_err();
+        let err = run(readable).unwrap_err();
         assert!(err.contains("invalid Direct H6 extent"), "{err}");
     }
 
@@ -2101,6 +2911,146 @@ mod direct_binding {
         let v = json::parse_json(&add_line("new", &q3_dir, 8192)).unwrap();
         let chosen = json::parse_json(&formats("fp8", "none")).unwrap();
         assert!(register(&mock, &reg, &v, None, Some(&chosen), &[], &|| Ok(())).unwrap_err().contains("Direct model"));
+    }
+
+    /// Startup catalog collection (`formats::collect_served` / `formats::each`) propagates the
+    /// thread-local scoped Direct selection to its worker threads, preserves nested scopes and
+    /// concurrent thread isolation, and rolls back cleanly without latching global `SELECTION`
+    /// or `SERVED` when `run_routed_server` fails.
+    #[test]
+    fn scoped_catalog_collection_propagates_selection_across_workers_nested_scopes_and_failed_startup() {
+        let (root, _reg, q3_dir, _mg_dir, q3_h6, common_h6, mut base) = direct_site("catalog-scope");
+        let q4_dir = root.0.join("models/q4");
+        base.kernels_dir = PathBuf::new();
+        base.vision = false;
+        base.parallel = 1;
+        base.models = vec![
+            ModelSpecEntry { id: "cat-q3".into(), dir: q3_dir.clone() },
+            ModelSpecEntry { id: "cat-q4".into(), dir: q4_dir.clone() },
+        ];
+        base.per_model = vec![
+            ("cat-q3".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+            ("cat-q4".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+        ];
+
+        let q3_ids = ["cat-q3".to_string()];
+        let q4_ids = ["cat-q4".to_string()];
+        let owners_both = [
+            Some(DirectAliases { ids: &q3_ids, h6: q3_h6.clone(), profile: None }),
+            Some(DirectAliases { ids: &q4_ids, h6: common_h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+        let owners_q3 = [
+            Some(DirectAliases { ids: &q3_ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let owners_q4 = [
+            None,
+            Some(DirectAliases { ids: &q4_ids, h6: common_h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+        let sel_both = Selection::from_owners(&owners_both, DirectDefaults::default(), None, None);
+        let sel_q3 = Selection::from_owners(&owners_q3, DirectDefaults::default(), None, None);
+        let sel_q4 = Selection::from_owners(&owners_q4, DirectDefaults::default(), None, None);
+
+        let check_catalog_entry = |cfg: &ServerConfig, served: &HashMap<String, (crate::server::formats::Choice, Option<crate::engine::load_formats::Kind>)>, id: &str| {
+            let entry = served.get(id).unwrap_or_else(|| panic!("missing served formats for {id}"));
+            let fields = crate::server::formats::catalog_with(cfg, id, Some(entry));
+            let parsed = json::parse_json(&format!("{{{fields}}}")).unwrap();
+            assert!(
+                !matches!(parsed.get("formats"), None | Some(JsonValue::Null)),
+                "{id} catalog formats must not be null: {fields}"
+            );
+            assert!(
+                parsed.get("formatsLabel").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty()),
+                "{id} catalog formatsLabel must be a non-empty string: {fields}"
+            );
+        };
+
+        // 1. Scoped selection on startup thread propagates into `formats::each` worker threads
+        // for both aliases, with nested scopes restoring the outer scope on drop.
+        {
+            let _outer = crate::server::direct::scope_selection(&sel_both);
+            let both = crate::server::formats::collect_served(&base);
+            assert_eq!(both.len(), 2, "both Direct aliases must resolve through worker threads");
+            check_catalog_entry(&base, &both, "cat-q3");
+            check_catalog_entry(&base, &both, "cat-q4");
+
+            {
+                let _inner = crate::server::direct::scope_selection(&sel_q4);
+                let only_q4 = crate::server::formats::collect_served(&base);
+                assert!(only_q4.contains_key("cat-q4") && !only_q4.contains_key("cat-q3"));
+                check_catalog_entry(&base, &only_q4, "cat-q4");
+            }
+
+            let restored_outer = crate::server::formats::collect_served(&base);
+            assert!(restored_outer.contains_key("cat-q3") && restored_outer.contains_key("cat-q4"));
+        }
+        assert!(
+            crate::server::direct::scoped_selection_snapshot().is_none(),
+            "dropping nested guards must clear thread-local scoped selection"
+        );
+
+        // 2. Concurrent threads with distinct scoped selections isolate their spawned workers
+        // across `formats::each` without cross-talk or mutating process-wide `SELECTION`.
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for (sel, expected, absent) in [
+                (&sel_q3, "cat-q3", "cat-q4"),
+                (&sel_q4, "cat-q4", "cat-q3"),
+                (&sel_q3, "cat-q3", "cat-q4"),
+                (&sel_q4, "cat-q4", "cat-q3"),
+            ] {
+                let base = &base;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let _guard = crate::server::direct::scope_selection(sel);
+                    for _ in 0..3 {
+                        barrier.wait();
+                        let got = crate::server::formats::collect_served(base);
+                        assert!(
+                            got.contains_key(expected) && !got.contains_key(absent),
+                            "worker saw wrong scoped selection: expected {expected}, absent {absent}, got {:?}",
+                            got.keys().collect::<Vec<_>>()
+                        );
+                        check_catalog_entry(base, &got, expected);
+                    }
+                });
+            }
+        });
+
+        // 3. Failed `run_routed_server` startup (failing at `planned_routes` after entering
+        // `_startup_selection`) restores any outer thread-local scope and never latches
+        // `SELECTION` or `SERVED` with the failed alias.
+        let mut fail_cfg = base;
+        fail_cfg.mock_engine = Some(100.0);
+        fail_cfg.models = vec![ModelSpecEntry { id: "failed-startup-q3".into(), dir: q3_dir }];
+        fail_cfg.per_model = vec![(
+            "failed-startup-q3".into(),
+            ModelRunOptions { max_ctx: Some(2048), parallel: Some(1), ..Default::default() },
+        )];
+        let fail_ids = ["failed-startup-q3".to_string()];
+        let fail_owners = [
+            Some(DirectAliases { ids: &fail_ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        {
+            let _outer = crate::server::direct::scope_selection(&sel_q3);
+            let err = crate::server::run_routed_server(fail_cfg, fail_owners, None, None).unwrap_err();
+            assert!(err.contains("multiple of 4096"), "{err}");
+            assert_eq!(
+                crate::server::direct::family_of("cat-q3"),
+                Some(ModelFamily::Qwen35Dense),
+                "outer thread-local scope must survive failed startup"
+            );
+            assert_eq!(crate::server::direct::family_of("failed-startup-q3"), None);
+        }
+        assert!(crate::server::direct::scoped_selection_snapshot().is_none());
+        assert_eq!(crate::server::direct::family_of("failed-startup-q3"), None);
+        assert!(
+            crate::server::formats::served("failed-startup-q3").is_none(),
+            "failed startup must not latch SERVED"
+        );
     }
 
     /// An unusable default (first-load Qwen3.8 with `Fp8All`, no scale table, and a card queue)

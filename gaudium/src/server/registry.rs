@@ -465,8 +465,11 @@ pub(super) fn restore_with(
         }
         // TODO(rusty-bends-overhaul): only aliases that survived restore can receive a patch,
         // and every selected tensor is checked before arming the trial or calibrating a model.
-        if let Some(selection) = selection.filter(|_| cfg.mock_engine.is_none()) {
-            crate::weight_patch::options().validate_aliases(cfg, selection.ids())?;
+        if let Some(selection) = selection {
+            selection.check_restored_targets()?;
+            if cfg.mock_engine.is_none() {
+                crate::weight_patch::options().validate_aliases(cfg, selection.ids())?;
+            }
         }
         Ok(())
     })?;

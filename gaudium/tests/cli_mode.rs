@@ -2134,6 +2134,15 @@ fn refused_registry_start(model: &Checkpoint, args: &[&str]) -> String {
 }
 
 #[test]
+fn restored_qwen4_options_take_precedence_over_an_unreadable_stock_card() {
+    let model = saved_qwen3("registry-option-before-card");
+    let err = refused_registry_start(&model, &[
+        "serve", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token",
+    ]);
+    assert!(err.contains("Direct-SCAL server options require a Qwen4 Direct model"), "{err}");
+}
+
+#[test]
 fn registry_direct_observatory_checks_the_restored_stock_profile() {
     let model = saved_qwen3("registry-observer");
     let active = std::fs::read_to_string(model.0.join("registry/active")).unwrap();

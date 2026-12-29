@@ -56,6 +56,8 @@ mod tool_loop_tests;
 
 mod errors;
 mod harness;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod managed_nic_tests;
 mod media;
 mod models;
 mod nemochonk;

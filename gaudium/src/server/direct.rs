@@ -9,8 +9,8 @@ mod aliases;
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
 pub(super) use aliases::{
-    admit, family_of, lanes_widths, load_as_run, plan, run_managed_server, scales_to_come,
-    scope_selection, selection_snapshot, settings, Refusal, Selection,
+    admit, family_of, install_selection, lanes_widths, load_as_run, plan, run_managed_server, scales_to_come,
+    scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
 };
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
@@ -297,6 +297,10 @@ pub fn run_direct_server(
             "--serve --q4-direct diagnostic mode does not support GAUDIUM_MODEL_REGISTRY".into(),
         );
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (reader, schedule);
     if cfg.max_ctx != KV_CHUNK {
         return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
     }
@@ -304,10 +308,6 @@ pub fn run_direct_server(
     let model = &cfg.models[0];
     let qcfg = super::engine_config_of(&cfg, &model.id, &model.dir, cfg.max_ctx).0;
     crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let _ = (reader, schedule);
     if !h6.is_file()
         || nic
             .as_ref()

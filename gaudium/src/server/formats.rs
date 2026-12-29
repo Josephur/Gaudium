@@ -96,12 +96,17 @@ pub(super) fn lost(cfg: &mut ServerConfig, id: &str, why: String) {
 /// What each Direct model loads, as this server was started.
 static SERVED: std::sync::OnceLock<HashMap<String, (Choice, Option<Kind>)>> = std::sync::OnceLock::new();
 
+/// Collect the served formats of every Direct model in `cfg` under the active selection.
+pub(super) fn collect_served(cfg: &ServerConfig) -> HashMap<String, (Choice, Option<Kind>)> {
+    let ids: Vec<&str> = cfg.models.iter().map(|m| m.id.as_str()).filter(|id| direct::family_of(id).is_some()).collect();
+    let all = each(&ids, |id| Some((id.to_string(), current(cfg, id)?)));
+    all.into_iter().flatten().collect()
+}
+
 /// Notes [`SERVED`] of `cfg`. (Asked at the start, not later: the checks of a load also note which features
 /// a model can take, so they never run beside one.)
 pub(super) fn note_served(cfg: &ServerConfig) {
-    let ids: Vec<&str> = cfg.models.iter().map(|m| m.id.as_str()).filter(|id| direct::family_of(id).is_some()).collect();
-    let all = each(&ids, |id| Some((id.to_string(), current(cfg, id)?)));
-    let _ = SERVED.set(all.into_iter().flatten().collect());
+    let _ = SERVED.set(collect_served(cfg));
 }
 
 /// The formats model `id` loads on this server; `None` for a model of the old engine.
@@ -111,8 +116,12 @@ pub(super) fn served(id: &str) -> Option<&'static (Choice, Option<Kind>)> {
 
 /// The fields of model `id` in the catalog of the model screen.
 pub(super) fn catalog(base: &ServerConfig, id: &str) -> String {
+    catalog_with(base, id, served(id))
+}
+
+pub(super) fn catalog_with(base: &ServerConfig, id: &str, served: Option<&(Choice, Option<Kind>)>) -> String {
     let lost = own(base, id).and_then(|o| o.formats_lost.as_deref());
-    let (set, name) = served(id).map_or(("null".into(), "null".into()), |(c, kind)| (json_of(c), jq(&label(c, *kind))));
+    let (set, name) = served.map_or(("null".into(), "null".into()), |(c, kind)| (json_of(c), jq(&label(c, *kind))));
     format!(r#""formats":{set},"formatsLabel":{name},"formatsChanged":{},"formatsLost":{}"#, changed(base, id), lost.map_or("null".into(), jq))
 }
 
@@ -839,27 +848,27 @@ impl Screen<'_> {
 }
 
 /// `make` of every item, side by side: each asks the checks of a start.
+// TODO(rusty-bends-overhaul): worker threads inherit any thread-local Direct selection scope
+// without mutating process-wide `SELECTION`, preserving nested scopes and concurrent isolation.
 pub(super) fn each<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let sel = direct::selection_snapshot();
+    let scoped = direct::scoped_selection_snapshot();
     #[cfg(test)]
     let test_probes = crate::engine::direct_hbm::snapshot_test_probes();
     std::thread::scope(|scope| {
         let all: Vec<_> = items
             .iter()
             .map(|item| {
-                let sel = &sel;
+                let make = &make;
+                let scoped = scoped.clone();
                 #[cfg(test)]
                 let probes = test_probes.clone();
-                scope.spawn({
-                    let make = &make;
-                    move || {
-                        let _sel = sel.as_ref().map(direct::scope_selection);
-                        #[cfg(test)]
-                        if let Some(fixture) = probes {
-                            return crate::engine::direct_hbm::with_test_probes(fixture, || make(item));
-                        }
-                        make(item)
+                scope.spawn(move || {
+                    let _selection = scoped.as_ref().map(direct::scope_selection);
+                    #[cfg(test)]
+                    if let Some(fixture) = probes {
+                        return crate::engine::direct_hbm::with_test_probes(fixture, || make(item));
                     }
+                    make(item)
                 })
             })
             .collect();
