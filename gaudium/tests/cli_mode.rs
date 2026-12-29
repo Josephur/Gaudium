@@ -400,11 +400,17 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
     // and a whole line of DFusion's options that is in order passes: the global option takes
-    // effect, and the run ends at what it lacks next
+    // effect once preflight succeeds, and the run ends at what it lacks next
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
+    // without `--kernels`, `--serve` fails preflight before global setup creates placement state
+    let no_kernels = [&["--check-placement", path, "--serve"][..], &whole[..]].concat();
+    assert_refused(&no_kernels, "missing --kernels");
+    assert!(!dir.exists(), "{no_kernels:?} created {path}");
+    let df_model = Checkpoint::qwen3("dfusion-whole");
+    let df_alias = format!("a={}", df_model.path());
     for (mode, rest, by) in [
         ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
-        ("--serve", &[], "missing --kernels"),
+        ("--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent"][..], "--q3-direct-model needs an H6 file"),
     ] {
         let args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
         let result = output(&args);
@@ -1599,6 +1605,200 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
     }
 }
 
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
+    let g4 = Checkpoint::gemma4("legacy-serve-g4");
+    let q3 = Checkpoint::qwen3_bf16("legacy-serve-q3");
+    let q4 = Checkpoint::qwen4("legacy-serve-q4");
+    let edit = g4.0.join("edit.json");
+    let bad_tensor = g4.0.join("bad-tensor.json");
+    let placement = g4.0.join("placement");
+    let absent = g4.0.join("absent.json");
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_tensor,
+        r#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"no_such.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    let edit_s = edit.to_str().unwrap();
+    let edit_for_a = format!("a={edit_s}");
+    let bad_s = bad_tensor.to_str().unwrap();
+    let place_s = placement.to_str().unwrap();
+    let absent_s = absent.to_str().unwrap();
+    let named_g4 = format!("a={}", g4.path());
+    let named_q3 = format!("a={}", q3.path());
+    let named_q3_b = format!("b={}", q3.path());
+    let named_q4 = format!("a={}", q4.path());
+    let named_q4_b = format!("b={}", q4.path());
+
+    // 1. Legacy family selectors that produce routed aliases (`--g4-direct`, non-diagnostic
+    //    `--q4-direct`, `--q3-direct --dfusion-file`, and multi-model `--q3-direct`) accept
+    //    `--weight-patch` and `--allow-runtime-patch` on both `serve` and `--serve` and reach
+    //    routed validation + H6 checks instead of failing the standalone guard.
+    for (selector_args, explicit_alias_flag, expected_h6) in [
+        (
+            vec!["--g4-direct", "absent", "--model", &named_g4],
+            Some("--g4-direct-model"),
+            "--g4-direct-model needs an H6 file",
+        ),
+        (
+            vec!["--q4-direct", "absent", "--model", &named_q4],
+            Some("--q4-direct-model"),
+            "--q4-direct-model needs an H6 file",
+        ),
+        (
+            vec!["--q3-direct", "absent", "--dfusion-file", "absent", "--model", &named_q3],
+            Some("--q3-direct-model"),
+            "--q3-direct-model needs an H6 file",
+        ),
+        (
+            vec!["--q3-direct", "absent", "--model", &named_q3, "--model", &named_q3_b],
+            None,
+            "--q3-direct-model needs an H6 file",
+        ),
+    ] {
+        for flag in ["--weight-patch", "--allow-runtime-patch"] {
+            for value in [edit_s, edit_for_a.as_str()] {
+                for mode in ["serve", "--serve"] {
+                    let args = [
+                        &[flag, value, mode][..],
+                        &selector_args,
+                        &["--kernels", "absent"],
+                    ]
+                    .concat();
+                    let err = String::from_utf8(output(&args).stderr).unwrap();
+                    assert!(
+                        err.contains(expected_h6),
+                        "{args:?}: {err}"
+                    );
+                    if let Some(alias_flag) = explicit_alias_flag {
+                        let explicit_args = [
+                            &args[..],
+                            &[alias_flag, "a"],
+                        ]
+                        .concat();
+                        assert_eq!(
+                            err,
+                            String::from_utf8(output(&explicit_args).stderr).unwrap(),
+                            "{args:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Routed validation runs on `serve --g4-direct` and `--serve --g4-direct`.
+    for mode in ["serve", "--serve"] {
+        assert_refused(
+            &[
+                "--weight-patch",
+                bad_s,
+                mode,
+                "--g4-direct",
+                "absent",
+                "--model",
+                &named_g4,
+                "--kernels",
+                "absent",
+            ],
+            "the checkpoint has no tensor 'no_such.weight'",
+        );
+        assert_refused(
+            &[
+                "--allow-runtime-patch",
+                &format!("other={edit_s}"),
+                mode,
+                "--g4-direct",
+                "absent",
+                "--model",
+                &named_g4,
+                "--kernels",
+                "absent",
+            ],
+            "weight patches: unknown model 'other'",
+        );
+    }
+
+    // 2. Genuinely standalone routes and missing NIC profiles still fail before global setup
+    //    on BOTH `serve` and `--serve` (no placement dir created, no patch file read).
+    for mode in ["serve", "--serve"] {
+        for (front, cmd, expected) in [
+            // Standalone Q3 (`--q3-direct` without DFusion on one model)
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s][..],
+                &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"][..],
+                "without global runtime options",
+            ),
+            (
+                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            // Standalone diagnostic Q4 (both explicit `--q4-direct` and inferred `--h6`)
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--q4-direct", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            (
+                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--h6", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            // Explicit routed `--g4-direct` with taps but no `--direct-nic`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
+                "Direct NIC taps require --direct-nic",
+            ),
+            // Inferred routed alias with taps but no NIC profile (Q3 and Q4)
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
+                "Direct NIC taps require --direct-nic",
+            ),
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--h6", "absent", "--model", &named_q4, "--kernels", "absent"],
+                "Direct NIC taps require --q4-direct-nic",
+            ),
+            // Missing inferred H6 on both `serve` and `--serve`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--model", &named_q3, "--kernels", "absent"],
+                "Direct needs an H6 file",
+            ),
+            // Missing `--kernels` on both `serve` and `--serve`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--model", &named_q3],
+                "missing --kernels",
+            ),
+            // Multi-model `--observatory` missing `--q4-direct-nic`
+            (
+                &["--weight-patch", absent_s, "--check-placement", place_s, "--observatory"],
+                &["--h6", "absent", "--model", &named_q3, "--model", &named_q4_b, "--kernels", "absent", "--direct-nic", q3.path()],
+                "Observatory requires Direct",
+            ),
+            // `--observatory-trace` incompatible with serving
+            (
+                &["--check-placement", place_s, "--observatory-trace", "capture"],
+                &[],
+                "use --observatory before --serve",
+            ),
+        ] {
+            let args = [front, &[mode], cmd].concat();
+            assert_refused(&args, expected);
+            assert!(!placement.exists(), "{args:?} applied global setup before validation");
+        }
+    }
+}
+
 struct Checkpoint(PathBuf);
 
 impl Checkpoint {
@@ -1661,7 +1861,43 @@ impl Checkpoint {
             "tokenizer.json",
             gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
         );
-        let header = br#"{"model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+        let header = br#"{"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 8]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn gemma4(label: &str) -> Self {
+        let checkpoint = Self::empty(label);
+        checkpoint.write(
+            "config.json",
+            br#"{
+            "architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
+            "tie_word_embeddings": true, "eos_token_id": [1, 106],
+            "text_config": {
+                "model_type": "gemma4_text", "vocab_size": 262144, "num_hidden_layers": 5,
+                "head_dim": 256, "global_head_dim": 512, "final_logit_softcapping": 30.0,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "rope_parameters": {
+                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                    "full_attention": {"rope_theta": 1000000.0, "rope_type": "proportional", "partial_rotary_factor": 0.25}
+                },
+                "hidden_size": 1536, "intermediate_size": 6144, "num_attention_heads": 8,
+                "num_key_value_heads": 1, "num_global_key_value_heads": null,
+                "sliding_window": 512, "attention_k_eq_v": false,
+                "hidden_size_per_layer_input": 256, "vocab_size_per_layer_input": 262144,
+                "num_kv_shared_layers": 0, "use_double_wide_mlp": true
+            }
+        }"#,
+        );
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
         let mut weights = (header.len() as u64).to_le_bytes().to_vec();
         weights.extend(header);
         weights.extend([0; 8]);

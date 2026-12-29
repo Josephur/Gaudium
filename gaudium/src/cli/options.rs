@@ -20,6 +20,9 @@ pub(super) struct DirectFront {
     steer: usize,
     edit: usize,
     load: usize,
+    firmware: bool,
+    observatory: bool,
+    observatory_trace: bool,
     generation_first: bool,
 }
 
@@ -54,6 +57,29 @@ impl DirectFront {
     pub(super) fn taps(&self) -> bool {
         self.taps > 0
     }
+
+    /// Whether a prompt-store option is among them.
+    pub(super) fn has_store(&self) -> bool {
+        self.store > 0
+    }
+
+    /// Whether `--observatory` or `--observatory-trace` is among them.
+    pub(super) fn observatory(&self) -> bool {
+        self.observatory
+    }
+
+    /// Side-effect-free front-option-vs-mode checks so incompatible mode combinations fail
+    /// before reading checkpoints, checking required paths, or installing process-wide state.
+    pub(super) fn check_mode(&self, mode: &str) {
+        if matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate") && self.firmware {
+            eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+            process::exit(2);
+        }
+        if self.observatory && !matches!((mode, self.observatory_trace), ("--serve", false) | ("--generate", true)) {
+            eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+            process::exit(2);
+        }
+    }
 }
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
@@ -70,6 +96,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut edit_args = 0;
     #[allow(unused_mut)]
     let mut direct_load_args = 0;
+    let mut observatory = false;
+    let mut observatory_trace = false;
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
@@ -90,6 +118,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         let before = args.len();
         let direct_tap = matches!(args.get(1).map(String::as_str),
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
+        let is_observatory = matches!(args.get(1).map(String::as_str), Some("--observatory" | "--observatory-trace"));
+        let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
         match patches.take_one(args).and_then(|taken| {
@@ -106,6 +136,12 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                     direct_steer_args += before - args.len();
                 } else if edit {
                     edit_args += before - args.len();
+                }
+                if is_observatory {
+                    observatory = true;
+                }
+                if is_observatory_trace {
+                    observatory_trace = true;
                 }
                 continue;
             }
@@ -248,6 +284,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         steer: direct_steer_args,
         edit: edit_args,
         load: direct_load_args,
+        firmware: mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some(),
+        observatory,
+        observatory_trace,
         generation_first,
     };
     let standalone_load_only = front.load_only();
