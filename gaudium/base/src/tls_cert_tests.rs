@@ -394,6 +394,29 @@ fn clients_that_trust_the_authority_accept_the_server() {
 }
 
 #[test]
+fn certificate_publication_explains_missing_hard_link_support() {
+    let dir = temp_dir();
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join(SERVER_CERT);
+    let tmp = beside(&path, "tmp");
+    fs::write(&tmp, "candidate").unwrap();
+    let mut staged = Staged {
+        tmp,
+        path: path.clone(),
+        replace: false,
+        committed: false,
+        created: false,
+        backup: None,
+    };
+    let error = staged.commit_with_link(|_, _| Err(io::ErrorKind::Unsupported.into())).unwrap_err();
+    assert!(error.contains(path.to_str().unwrap()) && error.contains("supports and permits hard links"), "{error}");
+    assert!(!path.exists());
+    fs::write(&path, "already there").unwrap();
+    assert!(staged.commit().is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "already there");
+}
+
+#[test]
 fn a_run_that_fails_while_putting_files_in_place_leaves_the_directory_as_it_was() {
     require_crypto();
     let fail_at = |p: Option<PathBuf>| FAIL_COMMIT.with(|f| *f.borrow_mut() = p);

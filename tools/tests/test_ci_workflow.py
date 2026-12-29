@@ -157,6 +157,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(commands[:2], ["tools/hygiene.sh --self-test", "tools/hygiene.sh"])
         for part in ("pip\" install ./cli", "unittest discover -s cli/tests", "gaudium-chat\" --help"):
             self.assertIn(part, commands[2])
+        self.assertEqual(commands[3:], ["tools/check-native --source-only"])
         self.assertFalse([s for s in job["steps"] if "continue-on-error" in s])
         for event, github in EVENTS.items():
             for failed in [None] + names[1:]:
