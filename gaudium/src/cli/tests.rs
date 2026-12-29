@@ -117,6 +117,36 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Broken { No, Write, Flush }
+
+    /// An output that keeps what it is told, and breaks at the start or once the table is written.
+    struct Told {
+        text: Vec<u8>,
+        broken: Broken,
+        after: bool,
+        out: PathBuf,
+        before: Option<Vec<u8>>,
+    }
+
+    impl Told {
+        fn check(&self, broken: Broken) -> std::io::Result<()> {
+            let written = fs::read(&self.out).ok() != self.before;
+            if self.broken == broken && (written || !self.after) { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
+        }
+    }
+
+    impl std::io::Write for Told {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.check(Broken::Write)?;
+            self.text.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.check(Broken::Flush)
+        }
+    }
+
     const CLOSE: &str = "Direct worker did not drain D2H";
     const POISONED: &str = "Direct-SCAL teardown status poisoned";
     const MISFIT: &str = "the table does not fit these texts: calibrate again with texts like them";
@@ -138,7 +168,7 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
     fs::write(&ids, "1,2,3").unwrap();
     let spec = gaudium::engine::model_spec(&dir).unwrap();
     let out = dir.join("made").join("act.txt");
-    let run = |table: &str, work, close_error, poison: bool| {
+    let run_with = |table: &str, work, close_error, poison: bool, [stdout, stderr]: [Broken; 2], after| {
         let teardown = Arc::new(Mutex::new(None));
         if poison {
             let _ = std::panic::catch_unwind(|| {
@@ -148,13 +178,14 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
         }
         let args = [
             "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels", "--q3-direct", "unused-h6",
-            "--prompt-ids-file", ids.to_str().unwrap(), table, out.to_str().unwrap(),
+            "--prompt-ids-file", ids.to_str().unwrap(), table, out.to_str().unwrap(), "--verbose",
         ].map(str::to_owned);
         let closed = Arc::<AtomicBool>::default();
-        let mut told = Vec::new();
+        let told = |broken| Told { text: vec![], broken, after, out: out.clone(), before: fs::read(&out).ok() };
+        let (mut stdout, mut stderr) = (told(stdout), told(stderr));
         let mut turn = super::Turn::new(None, Default::default(), |_| {});
         let result = turn.offer(&["--fp8-calibrate"], |turn| {
-            super::commands::run_fp8_calibrate_with(&args, turn, &mut told, |cfg, _| {
+            super::commands::run_fp8_calibrate_with(&args, turn, (&mut stdout, &mut stderr), |cfg, _| {
                 assert!(cfg.fp8_calibrate);
                 let engine: Box<dyn GenEngine> = Box::new(Measurer {
                     spec: spec.clone(), work, close_error, teardown: teardown.clone(), closed: closed.clone(),
@@ -164,7 +195,11 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
             })
         }).unwrap();
         assert!(closed.load(Ordering::Relaxed), "the load closes however the run ends");
-        (result, String::from_utf8(told).unwrap())
+        (result, String::from_utf8(stdout.text).unwrap(), String::from_utf8(stderr.text).unwrap())
+    };
+    let run = |table: &str, work, close_error, poison| {
+        let (result, told, _) = run_with(table, work, close_error, poison, [Broken::No; 2], false);
+        (result, told)
     };
 
     // (scales that hold a value of 1, and scales that clip it)
@@ -198,6 +233,36 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
         let (made, _) = gaudium::engine::fp8_pack::read_q3_sites(&out, &dir).unwrap();
         assert_eq!((made.len(), made["L0_h"].amax), (1, 1.0));
     }
+
+    // Once the table is written, an output that breaks does not make the run fail. Before that it does,
+    // and an older table stays.
+    let broken = "write the calibration report: broken pipe";
+    for how in [Broken::Write, Broken::Flush] {
+        for (outputs, sites, report) in [([how, Broken::No], true, how == Broken::Flush), ([Broken::No, how], how == Broken::Flush, true), ([how, how], how == Broken::Flush, how == Broken::Flush)] {
+            fs::write(&out, fits).unwrap();
+            let (result, told, err) = run_with("--out", Work::Whole, None, false, outputs, true);
+            assert_eq!(result, Ok(()));
+            assert_eq!((told.contains("FP8 CALIBRATION OK"), err.contains("[calibrate] L0_h k=")), (report, sites), "{told}{err}");
+            assert_eq!(err.contains("is written, but not all of its report: broken pipe"), outputs[0] != Broken::No && sites, "{err}");
+            assert_ne!(fs::read(&out).unwrap(), fits);
+            assert_eq!(gaudium::engine::fp8_pack::read_q3_sites(&out, &dir).unwrap().0["L0_h"].amax, 1.0);
+        }
+        for (table, bytes, want) in [("--out", fits, broken), ("--check", fits, broken), ("--check", clips, MISFIT)] {
+            fs::write(&out, bytes).unwrap();
+            let (result, told, _) = run_with(table, Work::Whole, None, false, [how, Broken::No], false);
+            assert_eq!(result, Err(want.to_owned()));
+            assert!(!told.contains("FP8 CALIBRATION OK"), "{told}");
+            assert_eq!(fs::read(&out).unwrap(), bytes);
+        }
+    }
+
+    // a table that cannot be written is a failure, and no success is told (its place is a folder)
+    fs::remove_file(&out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let (result, told) = run("--out", Work::Whole, None, false);
+    assert!(result.is_err_and(|e| e.starts_with(&format!("write {}: ", out.display()))));
+    assert_eq!((told.as_str(), fs::read_dir(out.parent().unwrap()).unwrap().count()), ("", 1));
+    fs::remove_dir(&out).unwrap();
 
     // --check writes nothing and says that a table fits only after a clean close
     for (table, close_error, want) in [

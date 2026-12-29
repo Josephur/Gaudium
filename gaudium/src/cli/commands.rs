@@ -185,7 +185,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     run_fp8_calibrate_with(
         args,
         turn,
-        &mut std::io::stdout(),
+        (&mut std::io::stdout(), &mut std::io::stderr()),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         |cfg, selected| {
             let h6 = selected.h6.as_path();
@@ -206,7 +206,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
 pub(super) fn run_fp8_calibrate_with(
     args: &[String],
     turn: &mut super::turn::Turn,
-    stdout: &mut impl Write,
+    (stdout, stderr): (&mut impl Write, &mut impl Write),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     load_direct: impl FnOnce(&Qwen3Config, &super::direct::Selection) -> Result<Box<dyn MeasuresScales>, String>,
 ) -> Result<(), String> {
@@ -321,7 +321,6 @@ pub(super) fn run_fp8_calibrate_with(
     let engine = load_direct(&cfg, &selected)?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let engine: Box<dyn MeasuresScales> = return Err("Direct requires Linux x86-64".into());
-    let told = |e: std::io::Error| format!("write the calibration report: {e}");
     let (measured, table, rows, fit) = super::generate::run_and_close(engine, |engine| engine.teardown_status(), |engine| {
         let mut rows = 0usize;
         for (name, ids) in &prompts {
@@ -358,45 +357,54 @@ pub(super) fn run_fp8_calibrate_with(
             fit += &format!("[calibrate] {}: {lost} of {} sites clip on these texts, {} measured sites have no scale\n", path.display(), clips.len(), missing.len());
             if check.is_some() && (lost > 0 || !missing.is_empty()) {
                 // (the misfit is the result, whether or not its lines could be written)
-                let _ = stdout.write_all(fit.as_bytes());
+                let _ = tell(stdout, &fit);
                 return Err("the table does not fit these texts: calibrate again with texts like them".into());
             }
         }
         Ok((measured, table, rows, fit))
     })?;
     // TODO(rusty-bends-overhaul): write a table or report success only after a clean Direct close.
-    stdout.write_all(fit.as_bytes()).map_err(told)?;
+    tell(stdout, &fit).map_err(|e| format!("write the calibration report: {e}"))?;
     if check.is_some() {
         return Ok(());
     }
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
     let kept = measured.kept();
-    match source {
-        Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
-        None => store_act_scales(&out, &table, &kept, &framing),
-    }.map_err(|e| format!("write {}: {e}", out.display()))?;
-    if verbose {
-        for (site, a) in &table {
-            eprintln!("[calibrate] {site} k={} amax={} rms={} lost={:.4}", a.k, a.amax, a.rms, measured.lost(site));
-        }
+    let mut sites = String::new();
+    for (site, a) in table.iter().filter(|_| verbose) {
+        sites += &format!("[calibrate] {site} k={} amax={} rms={} lost={:.4}\n", a.k, a.amax, a.rms, measured.lost(site));
     }
+    let mut report = String::new();
     for site in &kept {
-        writeln!(stdout, "[calibrate] {site}: the scale for its largest value ({}) turns {:.0} % of the others into zero: the layer's feed-forward block stays in BF16", table[site].amax, 100.0 * measured.lost(site)).map_err(told)?;
+        report += &format!("[calibrate] {site}: the scale for its largest value ({}) turns {:.0} % of the others into zero: the layer's feed-forward block stays in BF16\n", table[site].amax, 100.0 * measured.lost(site));
     }
     let (kmin, kmax) = table.values().fold((i32::MAX, i32::MIN), |(lo, hi), a| {
         (lo.min(a.k), hi.max(a.k))
     });
-    writeln!(
-        stdout,
-        "FP8 CALIBRATION OK: {} sites from {} prompts ({} rows), k in [{kmin}, {kmax}] -> {}",
+    report += &format!(
+        "FP8 CALIBRATION OK: {} sites from {} prompts ({rows} rows), k in [{kmin}, {kmax}] -> {}\n",
         table.len(),
         prompts.len(),
-        rows,
         out.display()
-    )
-    .map_err(told)
+    );
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    match source {
+        Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
+        None => store_act_scales(&out, &table, &kept, &framing),
+    }.map_err(|e| format!("write {}: {e}", out.display()))?;
+    // TODO(rusty-bends-overhaul): no step behind the written table makes the run fail.
+    let _ = tell(stderr, &sites);
+    if let Err(e) = tell(stdout, &report) {
+        let _ = tell(stderr, &format!("[calibrate] {} is written, but not all of its report: {e}\n", out.display()));
+    }
+    Ok(())
+}
+
+/// Writes `text` through to the end of `out`, past its buffer.
+fn tell(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    out.flush()
 }
 
 /// Keep the command discoverable until Direct can produce and reload these tables. Its options
