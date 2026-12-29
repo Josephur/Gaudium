@@ -307,13 +307,13 @@ pub(super) fn run_server_with_selection(
         // `--max-ctx` (or the model's own `--model-ctx`), the total of its parallel slots: each
         // slot's share, clamped to the model's own limit.
         let budget = ctx_budget::CtxBudget::of(&cfg, &entry.id);
+        let max_ctx = admission::served_max_ctx_over(&cfg, &entry.id, &entry.dir, budget);
         if !embed_settings_of(&cfg, &entry.id, &spec).is_ok_and(|(emb, _, _)| emb) {
             budget.per_slot().map_err(|e| format!("model '{}': {e}", entry.id))?;
-            if let Some(line) = budget.log_line(&entry.id) {
+            if let Some(line) = budget.log_line(&entry.id, max_ctx) {
                 eprintln!("{line}");
             }
         }
-        let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
         let mut vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
         // the graph engine of Gemma 4 reads images only
