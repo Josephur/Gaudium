@@ -25,6 +25,7 @@
 # Only files tracked by git go in, and the staged tree is checked before it is packed: the
 # engine is its one binary, and no object file, library, compiled recipe or SDK file is in it.
 set -euo pipefail
+umask 022
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 sdk_version=""
@@ -151,7 +152,8 @@ done < <(find "$stage" -type f -print0)
 # --- checksums of everything in the archive, then the archive itself (same bytes for the same inputs) ---
 (cd "$stage" && find . -type f ! -name SHA256SUMS -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
 archive="$out/$name.tar.gz"
-tar -C "$stage_root" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf - "$name" \
+# The modes do not depend on the umask that the checkout was made with.
+tar -C "$stage_root" --sort=name --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX --mtime="@$epoch" -cf - "$name" \
   | gzip -n -9 > "$archive"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 

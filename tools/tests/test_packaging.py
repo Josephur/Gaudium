@@ -80,6 +80,9 @@ class CargoArchive(Packaging):
         done, archive = self.package("--bin", self.binary(f" ({HEAD[:12]})"))
         self.assertEqual(done.returncode, 0, done.stderr)
         files = self.contents(archive)
+        with tarfile.open(archive) as tar:  # whatever umask made this checkout
+            self.assertEqual({oct(m.mode) for m in tar if m.isdir() or m.mode & 0o100}, {"0o755"})
+            self.assertEqual({oct(m.mode) for m in tar if m.isfile() and not m.mode & 0o100}, {"0o644"})
         info = files["BUILD-INFO.txt"].decode()
         self.assertRegex(info, r"(?m)^builder +cargo: Built with Cargo and Rust\.$")
         self.assertRegex(info, r"(?m)^processor +any x86-64 ")

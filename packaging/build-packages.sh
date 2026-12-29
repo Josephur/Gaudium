@@ -19,6 +19,7 @@
 #
 # Each package is checked after it is built: its file list must be the staged tree, and the engine must be its only ELF file.
 set -euo pipefail
+umask 022
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 archive=""; out=""; formats="deb,rpm,archlinux"; nfpm=nfpm
