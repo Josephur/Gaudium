@@ -1,6 +1,15 @@
 //! Native Linux subprocesses. The pinned OpenRattle library can build commands,
-//! but does not yet start them on Linux. Keep all code in the parent. The
-//! platform's spawn implementation applies the descriptor actions in the child.
+//! but does not yet start them on Linux. The parent prepares the launch.
+//! Only the Linux assembly routine runs between cloning and exec in the child.
+//!
+//! Every launch returns the kernel's handle to its child together with the
+//! child. Signals and waits go through that handle, so they need no new
+//! descriptor later and never reach a process that took over the number.
+//!
+//! The target may open a device as soon as it runs, so whatever a launch
+//! needs is secured before its child exists, and no launch fails and ends a
+//! target that has started. Only a queue waiter that could not become the
+//! queue tool is ended by its launch: its target never ran.
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
@@ -171,12 +180,22 @@ impl Command {
     fn start(&mut self, capture: bool) -> io::Result<Child> {
         // Discard borrowed descriptor numbers on every exit, including failures
         // while encoding arguments or preparing the child's pipes.
-        let pass = std::mem::take(&mut self.pass);
+        let mut pass = std::mem::take(&mut self.pass);
         let mut args = Vec::new();
-        if let Some(parent) = self.queue_parent {
+        let handoff = if let Some(parent) = self.queue_parent {
+            if self.command.get_args().next() != Some(OsStr::new("lock")) {
+                return Err(bad_input());
+            }
+            let (reader, writer) = io::pipe()?;
+            let writer = linux::above_stdio(writer.as_raw_fd())?;
+            pass.push(writer.as_raw_fd());
             args.push(CString::new(WAITER).unwrap());
             args.push(CString::new(parent.to_string()).unwrap());
-        }
+            args.push(CString::new(writer.as_raw_fd().to_string()).unwrap());
+            Some((reader, writer))
+        } else {
+            None
+        };
         args.push(argument(self.command.get_program())?);
         for arg in self.command.get_args() {
             args.push(argument(arg)?);
@@ -210,17 +229,30 @@ impl Command {
                 }
             };
         }
-        let pid = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
+        // A target that cannot be started or numbered fails the launch here,
+        // before it runs.
+        let (handle, pid) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
-        Ok(Child {
+        // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
+        let mut child = Child {
             pid,
-            status: None,
+            state: State::Running(handle),
             stdin,
             stdout,
             stderr,
-        })
+        };
+        if let Some((reader, writer)) = handoff {
+            drop(writer);
+            if let Err(e) = await_exec(reader) {
+                // The child is still this program's own image, not the queue tool.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        Ok(child)
     }
 
     pub fn output(&mut self) -> io::Result<Output> {
@@ -243,7 +275,15 @@ pub struct Child {
     pub stdout: Option<io::PipeReader>,
     pub stderr: Option<io::PipeReader>,
     pid: i32,
-    status: Option<ExitStatus>,
+    state: State,
+}
+
+enum State {
+    /// Not reaped by this process yet. The handle names this child only.
+    Running(File),
+    Exited(ExitStatus),
+    /// Somebody else reaped it. Its status is gone and nothing names it.
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -273,19 +313,52 @@ impl Child {
         self.pid as u32
     }
 
-    // TODO(rusty-bends-overhaul): after waitpid reaps this child its PID is never signalled again.
-    pub fn kill(&mut self) -> io::Result<()> {
-        if self.status.is_some() {
-            return Ok(());
+    // TODO(rusty-bends-overhaul): only the handle of the launch ever carries a signal.
+    fn signal(&self, signal: i32) -> io::Result<()> {
+        match &self.state {
+            State::Running(handle) => linux::signal(handle, signal),
+            _ => Err(io::Error::from_raw_os_error(linux::ESRCH)),
         }
-        linux::stop(self.pid)
     }
 
-    fn reap(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
-        if self.status.is_none() {
-            self.status = linux::reap(self.pid, block)?.map(ExitStatus);
+    /// Ends the child at once. A child that is already reaped needs no
+    /// signal: that is no error, and `try_wait` tells the two apart.
+    pub fn kill(&mut self) -> io::Result<()> {
+        match self.signal(linux::SIGKILL) {
+            Err(e) if e.raw_os_error() == Some(linux::ESRCH) => Ok(()),
+            sent => sent,
         }
-        Ok(self.status)
+    }
+
+    /// Asks the child to end with SIGTERM, whether or not it handles the
+    /// signal yet. `Ok`: sent to this child, which is not reaped. It may
+    /// have exited already. ESRCH: it is reaped and nobody was signalled.
+    /// Any other error is the kernel's own.
+    pub fn terminate(&self) -> io::Result<()> {
+        self.signal(linux::SIGTERM)
+    }
+
+    // TODO(rusty-bends-overhaul): an exit or a loss is final, and both release the handle.
+    fn reap(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
+        let found = match &self.state {
+            State::Exited(status) => return Ok(Some(*status)),
+            State::Lost => return Err(io::Error::from_raw_os_error(linux::ECHILD)),
+            State::Running(handle) => linux::reap(handle, block),
+        };
+        match found {
+            Ok(Some(word)) => {
+                let status = ExitStatus(word);
+                self.state = State::Exited(status);
+                Ok(Some(status))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                if error.raw_os_error() == Some(linux::ECHILD) {
+                    self.state = State::Lost;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -312,13 +385,31 @@ impl Child {
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         drop(self.stdin.take());
         self.reap(true)?
-            .ok_or_else(|| io::Error::from_raw_os_error(10))
+            .ok_or_else(|| io::Error::from_raw_os_error(linux::ECHILD))
     }
 }
 
-// posix_spawn cannot install a Linux parent-death signal. Only a queue
-// waiter re-enters the current image under this private argv[0]. It arms
-// the signal before replacing itself with the queue tool, retaining the PID.
+/// The launcher stays alive until the waiter has armed its death signal
+/// and the status pipe has closed on exec. A bare EOF is not success.
+fn await_exec(pipe: io::PipeReader) -> io::Result<()> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    pipe.take(9).read_to_end(&mut data)?;
+    let os_error = |bytes: &[u8]| {
+        let code = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        io::Error::from_raw_os_error(if code > 0 { code } else { 5 })
+    };
+    match data.as_slice() {
+        [0, 0, 0, 0] => Ok(()),
+        [0, 0, 0, 0, _, _, _, _] => Err(os_error(&data[4..])),
+        [_, _, _, _] => Err(os_error(&data)),
+        _ => Err(io::Error::from_raw_os_error(5)),
+    }
+}
+
+// Only a queue waiter re-enters the current image under this private
+// argv[0]. It arms the parent-death signal before replacing itself with
+// the queue tool, retaining the PID.
 const WAITER: &str = "gaudium/queue-waiter";
 
 /// Call before starting the normal engine, registering handlers or opening
@@ -329,10 +420,11 @@ pub fn run_queue_waiter() {
         return;
     }
     let parent = words.next().and_then(|s| s.to_str()?.parse::<i32>().ok());
+    let descriptor = words.next().and_then(|s| s.to_str()?.parse::<i32>().ok());
     let args: io::Result<Vec<_>> = words.map(|s| argument(&s)).collect();
-    if let (Some(parent), Ok(args)) = (parent, args) {
-        if parent > 0 && args.get(1).map(|s| s.as_bytes()) == Some(&b"lock"[..]) {
-            linux::exec_waiter(parent, &args);
+    if let (Some(parent), Some(fd), Ok(args)) = (parent, descriptor, args) {
+        if parent > 0 && fd >= 3 && args.get(1).map(|s| s.as_bytes()) == Some(&b"lock"[..]) {
+            linux::exec_waiter(parent, fd, &args);
         }
     }
     std::process::exit(126);

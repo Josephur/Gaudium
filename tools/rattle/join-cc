@@ -7,6 +7,10 @@
 # Usage:
 #   join-cc [cc args...]            Normal linker invocation from rustc/cc
 #   join-cc --again PROGRAM         Re-join PROGRAM from PROGRAM.unjoined
+#
+# `--again` reuses a host image only when PROGRAM, PROGRAM.unjoined and the record of the
+# previous join still agree. Otherwise it changes nothing and exits with status 3: the caller
+# has to have the program linked again from its objects.
 set -euo pipefail
 
 die() { echo "tools/rattle/join-cc: $*" >&2; exit 2; }
@@ -87,8 +91,61 @@ join() {
   write_link_provenance "$src" "$dst"
 }
 
+# Prints why the previous join of PROGRAM gives no ground to reuse PROGRAM.unjoined, or nothing.
+# A new join would write a new record for whatever bytes the host image holds now, so a changed
+# image must be refused here, before the record that still names the old bytes is replaced.
+stale_join_reason() {
+  python3 - "$1" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+program = Path(sys.argv[1])
+unjoined = Path(f"{program}.unjoined")
+record_path = Path(f"{program}.rattle-link.json")
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def reason() -> str:
+    if not program.is_file():
+        return f"{program} is missing"
+    if not unjoined.is_file():
+        return f"host image {unjoined} is missing"
+    if not record_path.is_file():
+        return f"link record {record_path} is missing"
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        return f"link record {record_path} is unreadable ({err})"
+    if not isinstance(record, dict):
+        return f"link record {record_path} is not a JSON object"
+    if record.get("link_mode") != "rattle link --unproved --image":
+        return f"link record {record_path} is not from a mixed-host join"
+    for key, path, what in (
+        ("unjoined_sha256", unjoined, "host image"),
+        ("output_sha256", program, "joined program"),
+    ):
+        recorded = record.get(key)
+        found = sha256_file(path)
+        if recorded != found:
+            return f"{what} {path} has sha256 {found}, its link record holds {recorded}"
+    return ""
+
+sys.stdout.write(reason())
+PY
+}
+
 if [ "${1:-}" = "--again" ]; then
   [ $# -eq 2 ] || die "usage: join-cc --again PROGRAM"
+  stale=$(stale_join_reason "$2") || die "could not check the previous join of $2"
+  if [ -n "$stale" ]; then
+    echo "tools/rattle/join-cc: not re-joining, link the program again: $stale" >&2
+    exit 3
+  fi
   join "$2.unjoined" "$2"
   exit 0
 fi

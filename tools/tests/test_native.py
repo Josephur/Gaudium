@@ -115,7 +115,7 @@ class ClientBuild(unittest.TestCase):
                     self.assertIn(name + "/openrattle-native", command)
                 self.assertFalse(Path(command[-1]).is_absolute())
             host = next(cmd for cmd in calls if "-pie" in cmd)
-            for leaf in native.ASSEMBLY:
+            for leaf in (native.PROCESS_ASM, *native.ASSEMBLY):
                 self.assertEqual(host.count("gaudium/" + leaf), 1)
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)
             link = calls[-1]
@@ -124,6 +124,35 @@ class ClientBuild(unittest.TestCase):
             self.assertEqual(link[link.index("--table-space") + 1], str(16 << 20))
             for crate in sdk.CRATES:
                 self.assertIn(str(work / "sdk" / (crate + ".rto")), link)
+
+    def test_host_contracts_link_and_record_only_the_required_process_leaf(self):
+        report = dict(source="s", compiler="c", stdlib="l")
+        tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
+                "RATTLE_LIBRARY": "lib"}
+        leaf = native.PROCESS_ASM
+        for program in ("process-check", "host-check", "decoder-check", "checkpoint"):
+            with self.subTest(program=program), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                hosts = []
+
+                def record(command, **options):
+                    if "-pie" in command:
+                        hosts.append(list(map(str, command)))
+                    if command[1] == "link":
+                        Path(command[command.index("--output") + 1]).write_bytes(b"image")
+
+                with patch.object(subprocess, "run", side_effect=record), \
+                     patch.object(identity, "inspect_toolchain", return_value=(report, tool)), \
+                     patch.dict(os.environ, {"CARGO_TARGET_DIR": folder}), \
+                     patch.object(sys, "argv", ["native", program, "--no-cache"]):
+                    native.main()
+                self.assertEqual(len(hosts), 1)
+                expected = {} if program == "checkpoint" else {
+                    leaf: identity.sha256_file(native.ENGINE / leaf)}
+                manifest = root / "openrattle" / f"gaudium-{program}.json"
+                self.assertEqual(json.loads(manifest.read_text()).get("assembly", {}), expected)
+                self.assertEqual([arg for arg in hosts[0] if arg.endswith((".S", ".s"))],
+                                 ["gaudium/" + name for name in expected])
 
     def test_data_and_assembly_are_part_of_the_source_digest(self):
         with tempfile.TemporaryDirectory() as folder:
