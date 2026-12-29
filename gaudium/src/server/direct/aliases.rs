@@ -1591,6 +1591,7 @@ fn measure_first_with(
     capacity_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
     measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
+    super::super::check_startup_drafters(cfg)?;
     let mut due = Vec::new();
     for family in owners.iter().flatten() {
         for id in family.ids {
@@ -2269,6 +2270,7 @@ fn run_routed_server_inner(
                 super::super::check_model_cards(&cfg, id, &spec)?;
             }
         }
+        super::super::check_startup_drafters(&cfg)?;
         drop(_scoped_selection);
         install_selection(selection.clone());
         let lanes_ready: &dyn Fn() -> Result<(), String> = &crate::engine::qwen4::direct::worker::preflight_lanes;

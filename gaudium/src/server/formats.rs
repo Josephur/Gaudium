@@ -172,12 +172,28 @@ fn loaded(_: &crate::engine::EngineConfig) -> Result<Loaded, String> {
     Err("Direct workers require Linux x86-64".into())
 }
 
+/// Ensures a server-discovered drafter path is absolute so `json_of` / `parse` round-trips
+/// cleanly in the registry and model screen without touching already-absolute symlink spellings.
+// TODO(rusty-bends-overhaul): every persisted or offered `Drafter::File` path is absolute and
+// accepted by `parse`, while already-absolute paths incur no filesystem I/O.
+fn persistable_drafter(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        path.canonicalize()
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&path)))
+            .unwrap_or(path)
+    }
+}
+
 /// `l` as a choice, with the drafter that `cfg` names.
 fn choice_of(cfg: &ServerConfig, id: &str, l: &Loaded) -> Choice {
     let drafter = match own(cfg, id) {
         _ if l.drafter.is_none() => Drafter::None,
         Some(o) if o.own_mtp => Drafter::Own,
-        o => o.and_then(|o| o.draft_model.clone()).map_or(Drafter::None, Drafter::File),
+        o => o
+            .and_then(|o| o.draft_model.clone())
+            .map_or(Drafter::None, |p| Drafter::File(persistable_drafter(p))),
     };
     Choice { weights: l.weights, cache: l.cache, drafter, draft_fp8: l.draft_fp8 }
 }
@@ -460,7 +476,7 @@ pub(super) fn parse(v: &JsonValue) -> Result<Choice, String> {
 fn drafters(cfg: &ServerConfig, id: &str, folders: &[PathBuf]) -> Vec<Drafter> {
     let Ok((spec, shape)) = shape_of(cfg, id) else { return Vec::new() };
     let mut found = vec![Drafter::None];
-    let mut add = |d: Drafter| if !found.contains(&d) { found.push(d) };
+    let mut add = |d: Drafter| if !found.iter().any(|old| same_drafter(old, &d)) { found.push(d) };
     if let Some(nc) = &spec.nemochonk {
         if nc.mtp.is_some() {
             add(Drafter::Own);
@@ -473,7 +489,11 @@ fn drafters(cfg: &ServerConfig, id: &str, folders: &[PathBuf]) -> Vec<Drafter> {
     let same = |other: &str| other == id || alike(cfg, id, other);
     for (_, o) in cfg.per_model.iter().filter(|(k, _)| same(k)) {
         let first = o.started.as_ref().and_then(|s| s.drafter.0.clone());
-        first.into_iter().chain(o.draft_model.clone()).for_each(|d| add(Drafter::File(d)));
+        first
+            .into_iter()
+            .chain(o.draft_model.clone())
+            .filter(|d| d.as_os_str() != "off")
+            .for_each(|d| add(Drafter::File(persistable_drafter(d))));
     }
     let known: std::collections::BTreeSet<_> = found.iter().filter_map(|d| match d { Drafter::File(p) => p.canonicalize().ok(), _ => None }).collect();
     let mut beside: Vec<PathBuf> = folders.iter().filter(|p| drafts_for(p, &spec) && p.canonicalize().is_ok_and(|p| !known.contains(&p))).cloned().collect();
@@ -888,10 +908,15 @@ fn option_json(o: &Opt, part: Part, screen: &Screen) -> String {
 }
 
 /// `choice`, when its drafter is one of `drafters`: a path of the client's is read only when this server found
-/// that folder itself.
+/// that folder itself. Always returns an absolute path for [`Drafter::File`] so persisted registry lines
+/// round-trip through [`parse`].
 fn offered(choice: Choice, drafters: &[Drafter]) -> Result<Choice, String> {
     if let Some(found) = drafters.iter().find(|d| same_drafter(d, &choice.drafter)) {
-        Ok(Choice { drafter: found.clone(), ..choice })
+        let drafter = match found {
+            Drafter::File(p) if !p.is_absolute() => Drafter::File(persistable_drafter(p.clone())),
+            _ => found.clone(),
+        };
+        Ok(Choice { drafter, ..choice })
     } else {
         Err("This drafter is not one of this model's. Choose one of the drafters shown.".into())
     }

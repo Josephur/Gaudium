@@ -104,6 +104,18 @@ pub(super) fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// Validates cross-model drafter settings (`--draft-k`, `--draft-fp8`, `--draft-beside`)
+/// shared by server startup (`run_server_with`, `run_routed_server_inner`, `measure_first`)
+/// and off-card cache builds (`build_cache`).
+// TODO(rusty-bends-overhaul): invalid drafter settings are rejected by one shared check
+// before any first-load calibration, card open, or recipe build.
+pub(super) fn check_startup_drafters(cfg: &ServerConfig) -> Result<(), String> {
+    check_draft_k_target(cfg)?;
+    check_draft_format(cfg)?;
+    check_second_drafter(cfg)?;
+    Ok(())
+}
+
 /// Check the entire serving configuration even when an offline build
 /// selects only a subset of models. MTP and block drafters own their widths.
 pub(super) fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
@@ -1092,9 +1104,7 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
             "--build-cache-only '{id}': no --model with that id"
         ));
     }
-    check_draft_k_target(cfg)?;
-    check_draft_format(cfg)?;
-    check_second_drafter(cfg)?;
+    check_startup_drafters(cfg)?;
     check_bucket_targets(cfg)?;
     let cache = server_recipe_cache(cfg);
     if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
