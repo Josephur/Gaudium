@@ -162,6 +162,11 @@ fn text(v: &JsonValue, path: &[&str]) -> String {
     field(v, path).as_str().unwrap().into()
 }
 
+/// How often the log says which build runs.
+fn builds_named(log: &str) -> usize {
+    log.matches(concat!("[server] gaudium ", env!("CARGO_PKG_VERSION"))).count()
+}
+
 #[test]
 fn two_aliases_of_one_checkpoint_keep_their_own_settings_through_a_switch_and_back() {
     let site = Site::new("settings");
@@ -189,6 +194,7 @@ fn two_aliases_of_one_checkpoint_keep_their_own_settings_through_a_switch_and_ba
             assert_eq!(field(budget, &["per_slot"]).as_u64(), Some(total / slots), "{id}");
         }
     }
+    assert_eq!(builds_named(&server.log()), 1, "{}", server.log());
 }
 
 #[test]
@@ -254,6 +260,8 @@ fn a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured() {
     let refused = |more: &[&str]| {
         let mut server = site.serve(free_port(), false, &[&common[..], more].concat());
         assert!(!server.up(), "{more:?}");
+        // before a calibration could start, and once
+        assert_eq!(builds_named(&server.log()), 1, "{}", server.log());
         server.log()
     };
     let named = ["--q4-direct", &h6, "--q4-direct-model", "a", "--q4-direct-model", "b"];
