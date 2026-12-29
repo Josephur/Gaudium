@@ -19,8 +19,11 @@ ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
 # edition for shared sources and the file's dialect for OpenRattle sources.
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
+BOTH = ("gaudium_both", "both/src/lib.rs")
+PROCESS_ASM = ENGINE / "both/src/process/spawn_x86_64.S"
 STREAM_ASM = ENGINE / "card/src/synapse/xfer/stream_x86_64.s"
 PROGRAMS = {
+    "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "stream-check": [
         ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
         ("gaudium_stream_check", "card/tests/stream_contract.rs"),
@@ -35,7 +38,7 @@ PROGRAMS = {
     "host-check": [
         SNAPSHOT,
         FILES,
-        ("gaudium_both", "both/src/lib.rs"),
+        BOTH,
         ("gaudium_base", "base/src/openrattle_media.rs"),
         ("gaudium_pictures", "pictures/src/lib.rs"),
         ("gaudium_host_check", "pictures/tests/host_contract.rs"),
@@ -52,6 +55,8 @@ def source_hash(crates):
         )
         if name == "gaudium_pictures":
             files.append(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
+        if name == BOTH[0]:
+            files.append(PROCESS_ASM)
         if name == "gaudium_stream":
             files.append(STREAM_ASM)
         for path in files:
@@ -59,9 +64,53 @@ def source_hash(crates):
     return digest.hexdigest()
 
 
+def check_process_abi(cc):
+    # Verify the Linux x86-64 syscall numbers, clone_args offsets and signal/wait
+    # ABI constants relied on by both/src/process/linux.rs and spawn_x86_64.S.
+    subprocess.run([cc, "-std=c11", "-fsyntax-only", "-x", "c", "-"], check=True,
+                   text=True, input="""\
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/sched.h>
+#include <poll.h>
+#include <signal.h>
+#include <stddef.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#if !defined(__linux__) || !defined(__x86_64__)
+#error The native process backend requires Linux x86-64
+#endif
+_Static_assert(SYS_close == 3 && SYS_rt_sigaction == 13 && SYS_rt_sigprocmask == 14, "core syscalls");
+_Static_assert(SYS_dup2 == 33 && SYS_clone == 56 && SYS_execve == 59 && SYS_exit == 60 && SYS_fcntl == 72, "child syscalls");
+_Static_assert(SYS_openat == 257 && SYS_pidfd_send_signal == 424 && SYS_clone3 == 435, "process syscalls");
+_Static_assert(CLONE_VM == 0x100 && CLONE_PIDFD == 0x1000 && CLONE_VFORK == 0x4000, "clone flags");
+_Static_assert((CLONE_VM | CLONE_PIDFD | CLONE_VFORK | SIGCHLD) == 0x5111, "legacy clone fallback flags");
+_Static_assert(CLONE_CLEAR_SIGHAND == 0x100000000ULL && CLONE_ARGS_SIZE_VER0 == 64, "clone3 layout");
+_Static_assert(offsetof(struct clone_args, flags) == 0 && offsetof(struct clone_args, pidfd) == 8, "clone_args");
+_Static_assert(offsetof(struct clone_args, child_tid) == 16 && offsetof(struct clone_args, parent_tid) == 24, "clone_args");
+_Static_assert(offsetof(struct clone_args, exit_signal) == 32 && offsetof(struct clone_args, stack) == 40, "clone_args");
+_Static_assert(offsetof(struct clone_args, stack_size) == 48 && offsetof(struct clone_args, tls) == 56, "clone_args");
+_Static_assert(AT_FDCWD == -100 && O_RDONLY == 0 && O_WRONLY == 1, "openat flags");
+_Static_assert(F_GETFD == 1 && F_SETFD == 2 && FD_CLOEXEC == 1 && F_DUPFD_CLOEXEC == 1030, "descriptor flags");
+_Static_assert(SIG_SETMASK == 2 && SIGKILL == 9 && SIGPIPE == 13 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
+_Static_assert(EPERM == 1 && ENOENT == 2 && ESRCH == 3 && EINTR == 4 && EIO == 5 && ECHILD == 10 && EACCES == 13 && ENOTDIR == 20 && EINVAL == 22 && ENOSYS == 38, "errors");
+_Static_assert(sizeof(siginfo_t) == 128 && offsetof(siginfo_t, si_code) == 8, "wait information");
+_Static_assert(offsetof(siginfo_t, si_pid) == 16 && offsetof(siginfo_t, si_status) == 24, "wait information");
+_Static_assert(P_PIDFD == 3 && WNOHANG == 1 && WEXITED == 4 && sizeof(id_t) == 4, "wait by handle");
+_Static_assert(CLD_EXITED == 1 && CLD_KILLED == 2 && CLD_DUMPED == 3, "wait codes");
+_Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, "process ABI");
+""")
+
+
 def compile_program(crates, tool, work, binary):
     compiler = tool["RATTLE_COMPILER"]
-    interfaces, objects, exports, assembly = [], [], [], []
+    cc = os.environ.get("CC", "cc")
+    assembly = []
+    if BOTH in crates:
+        check_process_abi(cc)
+        assembly.append(PROCESS_ASM)
+    interfaces, objects, exports = [], [], []
 
     def include(path):
         interfaces.extend(["--interface", path.with_suffix(".rti"),
@@ -77,7 +126,7 @@ def compile_program(crates, tool, work, binary):
     for name, entry in crates:
         print(f"OpenRattle {name}", file=sys.stderr)
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
-        if name in {"gaudium_base", "gaudium_stream"}:
+        if name in {"gaudium_base", "gaudium_both", "gaudium_stream"}:
             args.extend(["--feature", f"{name}/openrattle-native"])
         if name == "gaudium_stream":
             assembly.append(STREAM_ASM)
@@ -99,7 +148,7 @@ def compile_program(crates, tool, work, binary):
     name = crates[-1][0]
     imports, image = work / "imports.o", work / "host"
     run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
-    run(os.environ.get("CC", "cc"), "-fPIE", "-pie", imports, *assembly, "-lm", "-ldl", "-pthread", "-o", image)
+    run(cc, "-fPIE", "-pie", imports, *assembly, "-lm", "-ldl", "-pthread", "-o", image)
     run(compiler, "link", "--unproved", "--crate-name", name, "--image", image,
         "--output", binary, *objects)
 

@@ -45,6 +45,44 @@ host_check=$(tools/rattle/native host-check)
 
 Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
 
+## Host subprocess checks
+
+At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+
+```sh
+process_check=$(tools/rattle/native process-check)
+"$process_check"
+```
+
+Run the same child socket, environment, two-pipe capture, error and reaping tests in
+`gaudium/` with `cargo test --locked -p gaudium-both --test process_contract`. Cargo uses
+the Rust process library. The native build checks the Linux ABI against the build host's
+headers and uses a small x86-64 assembly routine for launch. The tests run offline without
+opening a queue or a device.
+
+The native launcher requires Linux 5.4 or later. It uses `clone3` and falls back to `clone`
+when the kernel returns `EINVAL`, `ENOSYS` or `EPERM`. The fallback resets caught signal
+handlers before running the program. Both paths obtain the child PID and its process
+descriptor together. In addition to pipes and redirection copies the parent needs one free
+descriptor. The launch fails with `EMFILE` if that descriptor is unavailable. An executable
+lookup uses the child's `PATH`. A failed attempt releases its process descriptor. Redirecting
+a stream does not leave its owned source open at the original descriptor after exec unless
+the caller grants it with `inherit_fd`. The parent keeps its own descriptor flags.
+
+Signals and waits use the process descriptor so reuse of a numeric PID cannot redirect them.
+`Child::kill` sends SIGKILL and succeeds if the child is already reaped.
+`Child::terminate` sends SIGTERM regardless of the child's handlers and returns `ESRCH`
+after reaping. A wait returns `ECHILD` once another owner has reaped the child.
+The launching thread waits for a queue waiter to arm its parent-death signal and complete
+the exec handoff. The native fixtures exercise a full descriptor table, automatic reaping,
+closed streams, inherited signals, both launch paths and repeated failed lookups.
+
+A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
+The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
+waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
+
+Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
+
 ## Host transfer checks
 
 Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build on Linux x86-64, run the following at the project root.
