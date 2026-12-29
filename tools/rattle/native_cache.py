@@ -36,6 +36,7 @@ def is_folder(path):
 
 def discard(path):
     if is_folder(path):
+        path.chmod(0o700)
         shutil.rmtree(path)
     else:
         path.unlink()
@@ -56,6 +57,23 @@ def locked(path, mode=fcntl.LOCK_EX):
         os.close(fd)
 
 
+def clear(path):
+    """Remove what a killed build left at a path, unless a running build has it locked."""
+    try:
+        if not is_folder(path):
+            path.unlink()
+            return
+        path.chmod(0o700)
+        fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(path)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass  # in use, or not removable: this build has a folder of its own
+
+
 @contextmanager
 def workspace(target):
     """A private build folder, locked while its build lives.
@@ -66,19 +84,17 @@ def workspace(target):
     root = target / "work-v1"
     with locked(root):
         for path in root.iterdir():
-            try:
-                with locked(path, fcntl.LOCK_EX | fcntl.LOCK_NB):
-                    shutil.rmtree(path, ignore_errors=True)
-            except BlockingIOError:
-                pass
+            clear(path)
         work = Path(tempfile.mkdtemp(dir=root))
         fd = os.open(work, os.O_DIRECTORY)
         fcntl.flock(fd, fcntl.LOCK_EX)
     try:
         yield work
     finally:
-        shutil.rmtree(work)
-        os.close(fd)
+        # Under the lock of the root, so that no other build looks at a folder that disappears.
+        with locked(root):
+            shutil.rmtree(work)
+            os.close(fd)
 
 
 class CrateCache:
@@ -143,24 +159,28 @@ class CrateCache:
                     for path in outputs(name):
                         shutil.move(self.work / path, stage / path)
                     (stage / RECORD).write_bytes(self._record(stage, entry.name, name))
-                    if entry.parent.is_symlink():
+                    if os.path.lexists(entry.parent) and not is_folder(entry.parent):
                         entry.parent.unlink()
                     entry.parent.mkdir(exist_ok=True)
-                    if entry.exists() or entry.is_symlink():
-                        entry.replace(Path(temp) / "previous")
+                    entry.parent.chmod(0o700)
+                    if os.path.lexists(entry):
+                        discard(entry)
                     stage.replace(entry)
             self._evict()
         self.pending.clear()
 
     def _evict(self):
         """Keep the entries used last, within both limits, and nothing else."""
-        entries = [entry for crate in self.root.iterdir() if is_folder(crate)
-                   for entry in crate.iterdir()]
+        crates = [path for path in self.root.iterdir() if is_folder(path)]
+        for crate in crates:
+            crate.chmod(0o700)
+        entries = [entry for crate in crates for entry in crate.iterdir()]
         entries.sort(key=lambda path: path.lstat().st_mtime_ns, reverse=True)
         kept, total = Counter(), 0
         for entry in entries:
             size = MAX_BYTES + 1
             if is_folder(entry) and identity.HEX64_RE.fullmatch(entry.name):
+                entry.chmod(0o700)
                 size = sum(path.lstat().st_size for path in entry.iterdir())
             if kept[entry.parent] == VARIANTS or total + size > MAX_BYTES:
                 discard(entry)

@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Build Gaudium with pinned OpenRattle and run its CPU-only host contracts."""
+
+import argparse
+import filecmp
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from time import monotonic
+import tomllib
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+RATTLE = ROOT / "tools" / "rattle"
+sys.path.insert(0, str(RATTLE))
+import native_source  # noqa: E402
+
+
+class CheckError(Exception):
+    """A failed phase of the native host check."""
+
+
+def run(label, command, env, *, stdout=None, timeout=None):
+    print(label, flush=True)
+    start = monotonic()
+    try:
+        result = subprocess.run(command, cwd=ROOT, env=env, check=True,
+                                stdout=stdout, timeout=timeout, text=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+        raise CheckError(f"{label} failed ({error})") from error
+    print(f"{label} passed in {monotonic() - start:.1f} s", flush=True)
+    return result.stdout
+
+
+def build_sdk(source, work, env):
+    with (ROOT / "gaudium" / "Cargo.toml").open("rb") as manifest:
+        pin = tomllib.load(manifest)["workspace"]["dependencies"]["g2cf-exec"]["rev"]
+    if not re.fullmatch(r"[0-9a-f]{40}", pin):
+        raise CheckError("expected a full G2CFirm SDK commit in gaudium/Cargo.toml")
+    source_tree = work / "sdk-source"
+    source_tree.mkdir()
+    archive = work / "sdk.tar"
+    run("Read the pinned G2CFirm SDK sources",
+        ["git", "-C", source, "archive", "--format=tar", "-o", archive, pin], env)
+    run("Unpack the G2CFirm SDK sources", ["tar", "-xf", archive, "-C", source_tree], env)
+    sdk = work / "sdk"
+    run("Build and check the G2CFirm SDK",
+        [sys.executable, "-B", source_tree / "scripts" / "openrattle_sdk.py", sdk], env)
+    return sdk
+
+
+def build_program(program, env, *options, label=None):
+    output = run(label or f"Build {program}", [RATTLE / "native", program, *options], env,
+                 stdout=subprocess.PIPE)
+    binary = Path(output.strip())
+    if not binary.is_absolute() or not binary.is_file():
+        raise CheckError(f"native did not report an executable for {program}")
+    return binary
+
+
+def check_native(args):
+    # The identity verifier supports deliberate overrides for toolchain work.
+    # A CI check always uses the checked-in pin, including when it builds the SDK.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GAUDIUM_OPENRATTLE_")}
+    if not env.get("RATTLE_HOME", "").strip():
+        raise CheckError("set RATTLE_HOME to the prebuilt pinned checkout from tools/rattle/openrattle.pin")
+    env["RATTLE_HOME"] = str(Path(env["RATTLE_HOME"]).expanduser().resolve())
+    env["HABANA_VISIBLE_DEVICES"] = ""
+    run("Verify the pinned OpenRattle compiler and standard library",
+        [RATTLE / "identity.py", "--mode", "build"], env, stdout=subprocess.DEVNULL)
+    target = args.target_dir.resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    env["CARGO_TARGET_DIR"] = str(target)
+    with tempfile.TemporaryDirectory(prefix="native-check-", dir=target) as temporary:
+        work = Path(temporary)
+        sdk = args.sdk.resolve() if args.sdk else build_sdk(args.sdk_source.resolve(), work, env)
+        if args.cache:
+            cache_options = ("--cache", args.cache.resolve())
+            engine = build_program("gaudium", env, "--sdk", sdk, *cache_options,
+                                   label="Build gaudium with crate cache")
+            clean_env = {**env, "CARGO_TARGET_DIR": str(work)}
+            clean = build_program("gaudium", clean_env, "--sdk", sdk, "--no-cache",
+                                  label="Build gaudium without crate cache")
+            if not filecmp.cmp(engine, clean, shallow=False):
+                raise CheckError("cached and uncached gaudium executables differ")
+            print("Cached and uncached gaudium executables match byte for byte", flush=True)
+        else:
+            cache_options = ("--no-cache",)
+            engine = build_program("gaudium", env, "--sdk", sdk, *cache_options,
+                                   label="Build gaudium without crate cache")
+
+        run("Run gaudium --version", [engine, "--version"], env, timeout=60)
+        for program in ("host-check", "process-check", "stream-check", "checkpoint", "decoder-check"):
+            binary = build_program(program, env, *cache_options)
+            if program == "checkpoint":
+                command = [RATTLE / "check-checkpoint", binary, engine]
+            else:
+                command = [binary]
+            run(f"Run {program}", command, env, timeout=180)
+            if program == "decoder-check":
+                run("Run the linked engine decoder check", [binary, "--engine", engine], env, timeout=180)
+    print("Native OpenRattle host check passed (five contracts and engine smoke checks)", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-only", action="store_true",
+                        help="check the Unix process boundary without the native compiler")
+    sdk = parser.add_mutually_exclusive_group()
+    sdk.add_argument("--sdk", type=Path, help="prebuilt pinned G2CFirm SDK directory")
+    sdk.add_argument("--sdk-source", type=Path, help="G2CFirm SDK Git repository containing the pinned commit")
+    parser.add_argument("--target-dir", type=Path, help="output directory (default: CARGO_TARGET_DIR or gaudium/target)")
+    parser.add_argument("--cache", type=Path, metavar="DIR",
+                        help="use a trusted crate cache and compare the executable with a clean build")
+    args = parser.parse_args()
+    if args.source_only and any((args.sdk, args.sdk_source, args.target_dir, args.cache)):
+        parser.error("--source-only cannot be combined with native build options")
+    if not args.source_only and not (args.sdk or args.sdk_source):
+        parser.error("provide --sdk or --sdk-source for a native build")
+    if args.target_dir is None:
+        args.target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "gaudium" / "target"))
+
+    problems = list(native_source.check(ROOT))
+    if problems:
+        raise CheckError("\n" + "\n".join(problems))
+    print("OpenRattle source check passed", flush=True)
+    if not args.source_only:
+        check_native(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (CheckError, OSError, ValueError, KeyError) as error:
+        sys.exit(f"tools/check-native: {error}")
