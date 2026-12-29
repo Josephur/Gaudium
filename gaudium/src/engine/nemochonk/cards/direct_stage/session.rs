@@ -381,6 +381,16 @@ impl KernelBank {
             .handles
             .get(p.file)
             .ok_or_else(|| format!("kernel '{}' missing StagedKernel handle", p.file))?;
+        // (Rapid: a candidate's code and pin in place of the staged object)
+        #[cfg(feature = "rapid-stage")]
+        let candidate = super::rapid::pinned_kernel(p);
+        #[cfg(feature = "rapid-stage")]
+        let (raw, handle, replaced) = match &candidate {
+            Some(c) => (c.elf.as_ref(), c.handle, Pinned { spec: KernelSpec { text_sha384: c.pin, ..p.spec }, ..*p }),
+            None => (raw.as_slice(), handle, *p),
+        };
+        #[cfg(feature = "rapid-stage")]
+        let p = &replaced;
         let text = Object::elf(raw, ".text")
             .map_err(|e| format!("extract .text from {}: {e}", p.file))?;
         let auth = p
@@ -409,10 +419,20 @@ impl KernelBank {
             .handles
             .get(def.file)
             .ok_or_else(|| format!("N2 kernel '{}' missing handle", def.file))?;
+        #[cfg(feature = "rapid-stage")]
+        let candidate = super::rapid::bound_kernel(def.file);
+        #[cfg(feature = "rapid-stage")]
+        let (raw, handle) = match &candidate {
+            Some(c) => (c.elf.as_ref(), c.handle),
+            None => (raw.as_slice(), handle),
+        };
         let text = Object::elf(raw, ".text")
             .map_err(|e| format!("extract .text from {}: {e}", def.file))?;
         let spec = KernelSpec {
+            #[cfg(not(feature = "rapid-stage"))]
             text_sha384: def.pin,
+            #[cfg(feature = "rapid-stage")]
+            text_sha384: candidate.as_ref().map_or(def.pin, |c| c.pin),
             operands: def.operands,
             scalar_words: def.scalars,
             validate: def.validate,

@@ -295,6 +295,9 @@ pub enum Observation {
 /// Control-plane commands sent from coordinator to one card worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerCmd {
+    /// One operation of the Rapid runner.
+    #[cfg(feature = "rapid-stage")]
+    Rapid(String),
     Observe { step_seq: u64, lane: usize, request: u64, event: Observation },
     Prefix { step_seq: u64, epoch: u64, part: PrefixPart },
     /// Execute one decode or speculative-verify step for the given lane slices.
@@ -386,6 +389,9 @@ impl Outcome {
 /// Control-plane replies sent from one card worker back to the coordinator.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkerReply {
+    /// The answer to one operation of the Rapid runner, with the scores it asked for.
+    #[cfg(feature = "rapid-stage")]
+    Rapid(String, Vec<f32>),
     Observed { step_seq: u64, lane: usize, request: u64, bytes: Vec<u8> },
     Prefix { step_seq: u64, epoch: u64, rank: usize, data: PrefixData },
     /// Worker opened its PCI card, loaded weights, staged kernels, and is ready for work.

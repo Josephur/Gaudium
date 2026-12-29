@@ -132,6 +132,12 @@ impl DirectStageBackend {
             prefill_options.apply_default_schedule(default_order);
         }
         let stage_order = default_order.decode(schedule.decode(stage_order));
+        // (Rapid: a named preset, or the one the engine chose for this load by itself)
+        #[cfg(feature = "rapid-stage")]
+        super::super::rapid::opened(
+            "schedule",
+            if schedule != Schedule::Default { &schedule } else { &default_order },
+        );
         if !use_compact_reports || (schedule != Schedule::Default && expert_blocks == 0) {
             stage_order.require_inside(arena.rank, 0, expert_blocks)?;
         }
@@ -655,6 +661,8 @@ impl DirectStageBackend {
         let prewarm_enabled = !backend.bypass_decode_cache
             && std::env::var("GAUDIUM_NEMO_PREWARM")
                 .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        #[cfg(feature = "rapid-stage")]
+        super::super::rapid::opened("prewarm", &u8::from(prewarm_enabled));
         if prewarm_enabled {
             // (a load all in BF16 has room for both, as its admission checked)
             let prompt_first = prefill_room::prompt_first(&tiles, backend.arena.border_rows) && !backend.checked_tiles();

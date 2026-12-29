@@ -320,6 +320,8 @@ pub(in crate::engine::nemochonk::cards) fn compile_unified_stage_writing(
                         let nodes = b.with_tiled_reuse(nodes, reuse)?;
                         let listed = order_shape(&nodes);
                         let nodes = order.issue(nodes)?;
+                        #[cfg(feature = "rapid-stage")]
+                        let nodes = crate::engine::nemochonk::cards::direct_stage::rapid::issue(nodes)?;
                         shapes = Some((listed, order_shape(&nodes)));
                         Ok(nodes)
                     })

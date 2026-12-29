@@ -110,9 +110,9 @@ Host tests require OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3` and the `openssl` 
 tools/hygiene.sh
 ```
 
-The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `q4-direct-single`, `q4-direct-t64-trim` and `rapid-family`. It does not cover the builds with Rattle: run `tools/rattle/cargo check --all-targets --features rattle-trial` when you touch code they use. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
+The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `q4-direct-single`, `q4-direct-t64-trim`, `rapid-family` and `rapid-stage`. It does not cover the builds with Rattle: run `tools/rattle/cargo check --all-targets --features rattle-trial` when you touch code they use. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
 
-CI also runs the tests of Rapid and type-checks the engine with its NemoChonk runner added, which reaches the engine only as text replacements (`tools/rapid_lib/adapter.py`). When you move or change a file it replaces text in, commit and run `tools/rapid doctor --engine HEAD --compile`, and `python3 -B -m unittest tools/tests/test_rapid.py` when you change the tool.
+Rapid's NemoChonk runner is engine code behind the feature `rapid-stage`. Keep each of its entry points in the engine under that feature and beside the served code, never in place of it, so that a build without the feature stays the same. CI runs Rapid's tests. Run `python3 -B -m unittest tools/tests/test_rapid.py` when you change the tool.
 
 The Rust suite includes the engine duplication check. It detects large exact cross-file copies. Smaller or renamed copies still need review.
 

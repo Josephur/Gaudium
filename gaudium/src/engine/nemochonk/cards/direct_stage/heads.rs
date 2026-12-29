@@ -114,12 +114,21 @@ impl DirectStageBackend {
         head_pick: Option<HeadPick>,
     ) -> Result<(Vec<i32>, Vec<f32>, Vec<u16>), String> {
         let h_bf16 = self.download_bf16(s_hfinal)?;
+        #[cfg(feature = "rapid-stage")]
+        super::rapid::scored([s_hfinal, s_logits], rows, vocab_size, unemb_logits_in_fp32, head_layout);
 
         // The card named the largest score of every row: the scores stay there.
         if let Some(pick) = head_pick.filter(|_| !self.return_head_logits_f32) {
             match pick.kind {
                 HeadPickKind::F32 { of, best } => {
                     let best_bytes = self.download_bytes(best)?;
+                    #[cfg(feature = "rapid-stage")]
+                    return Ok((
+                        super::rapid::picked(direct_f32_rows::tokens(of, &best_bytes), rows),
+                        Vec::new(),
+                        h_bf16,
+                    ));
+                    #[cfg(not(feature = "rapid-stage"))]
                     return Ok((direct_f32_rows::tokens(of, &best_bytes)?, Vec::new(), h_bf16));
                 }
                 HeadPickKind::Bf16ListsOnly { rows: p_rows, vocab: p_vocab } => {

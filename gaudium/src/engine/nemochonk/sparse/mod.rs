@@ -67,6 +67,8 @@ pub use geometry::{
     DSA_FP8_MME_ENV, DSA_FP8_MME_MIN_ROWS, IDX_FASTPATH_ENV,
 };
 pub use indexer::lower_indexer_scan;
+#[cfg(feature = "rapid-stage")]
+pub(crate) use kernels::rapid_pins;
 pub use reference::{encode_ukey, topk_single_stage, topk_two_stage, ue8m0_240};
 pub use steps::{
     balanced_masked_softmax_hs, balanced_pack_ns, bitmap_groups, default_chunks_batch,

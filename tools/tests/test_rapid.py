@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import struct
 import subprocess
-from unittest import mock
 import sys
 import tempfile
 import unittest
@@ -132,44 +131,27 @@ class RapidTest(unittest.TestCase):
         self.assertIn("--prompt {a,b,ab,stream}",run("run","--help"))
         self.assertEqual(results.parse(log(status="unused-kernel",times="-"))["rounds"][0]["verdict"],"FAILED")
 
-    # TODO(rusty-bends-overhaul): a Rapid frame never shares its number with a frame of the engine.
-    def test_worker_messages_use_numbers_the_engine_leaves_free(self):
-        cmd,reply=adapter.TAGS
-        engine="const TAG_CLOSE: u8 = 6;\npub(super) const RTAG_ACK: u8 = 104;\n"
-        adapter.check_tags(engine)
-        for taken in (f"const TAG_NEW: u8 = {cmd};",f"pub(super) const RTAG_NEW: u8 = {reply};"):
-            with self.assertRaisesRegex(ValueError,"now uses worker message number"):
-                adapter.check_tags(engine+taken)
-        with self.assertRaisesRegex(ValueError,"cannot read"):
-            adapter.check_tags("enum Tag { Close = 6 }")
-
-    # `doctor --compile` type-checks the engine with the runner added, where the exported copy is, and says which engine failed.
-    def test_the_compile_check_runs_in_the_exported_engine_and_names_a_failure(self):
-        seen=[]
-        def export(tree,rev,target): (target/"gaudium").mkdir(); seen.append((tree,rev))
-        def run(cmd,cwd): seen.append((cmd,cwd.name)); return mock.Mock(returncode=code)
-        with mock.patch.object(adapter,"export",export), mock.patch.object(adapter.subprocess,"run",run):
-            code=0
-            adapter.check("tree","0123456789abcdef")
-            self.assertEqual(seen[0],("tree","0123456789abcdef"))
-            self.assertEqual(seen[1],(["cargo","check","--locked","-p","gaudium","--bin","rapid-stage"],"gaudium"))
-            code=101
-            with self.assertRaisesRegex(ValueError,"0123456789ab does not compile with the runner added"):
-                adapter.check("tree","0123456789abcdef")
-
-    # The runner shares the engine's scheduler, so an engine from before it is refused, not compiled.
-    def test_an_engine_without_the_shared_scheduler_is_refused(self):
+    # The runner is compiled from the engine commit, so the commit must carry the runner this client speaks to.
+    def test_an_engine_is_refused_unless_it_carries_the_runner_of_this_tool(self):
         tree=self.temp/"engine"; tree.mkdir()
-        def commit(name):
-            (tree/name).parent.mkdir(parents=True,exist_ok=True); (tree/name).write_text("\n")
+        def commit(files):
+            for name,text in files.items():
+                (tree/name).parent.mkdir(parents=True,exist_ok=True); (tree/name).write_bytes(text)
             adapter.git(tree,"add","-A")
             adapter.git(tree,"-c","user.name=t","-c","user.email=t@localhost","-c","commit.gpgsign=false","commit","-qm","t")
             return adapter.revision(tree,"HEAD")
         adapter.git(tree,"init","-q")
-        old,new=commit("README"),commit(adapter.SCHEDULER)
-        for check in (adapter.check_scheduler,adapter.edits):
-            with self.assertRaisesRegex(ValueError,"older than this runner"): check(tree,old)
-        adapter.check_scheduler(tree,new)
+        runner={adapter.RUNNER/path.name: path.read_bytes() for path in adapter.RUST.glob("*.rs")}
+        self.assertIn(adapter.RUNNER/"mod.rs",runner)
+        with self.assertRaisesRegex(ValueError,"has no gaudium/Cargo.toml"): adapter.compatible(tree,commit({"README":b"\n"}))
+        old=commit({adapter.MANIFEST:b"[features]\nrapid-family = []\n",**runner})
+        for check in (adapter.compatible,lambda tree,rev: adapter.export(tree,rev,self.temp)):
+            with self.assertRaisesRegex(ValueError,"older than this tool: its engine has no feature rapid-stage"): check(tree,old)
+        adapter.compatible(tree,commit({adapter.MANIFEST:b"[features]\nrapid-family = []\nrapid-stage = []\n"}))
+        with self.assertRaisesRegex(ValueError,r"is not the one of this tool \(mod\.rs\)"):
+            adapter.compatible(tree,commit({adapter.RUNNER/"mod.rs":runner[adapter.RUNNER/"mod.rs"]+b"// changed\n"}))
+        (tree/adapter.RUNNER/"mod.rs").write_bytes(runner[adapter.RUNNER/"mod.rs"]); (tree/adapter.RUNNER/"rank.rs").unlink()
+        with self.assertRaisesRegex(ValueError,r"is not the one of this tool \(rank\.rs\)"): adapter.compatible(tree,commit({}))
 
     def test_a_removed_engine_switch_is_not_offered(self):
         with self.assertRaisesRegex(ValueError,"unknown field 'merge'"):

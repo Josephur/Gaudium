@@ -1001,3 +1001,8 @@ fn release_all_caches_sparing(
     }
     Ok(released > 0)
 }
+
+/// The runner of `tools/rapid`: one load, many programs. Only its own binary has it.
+#[cfg(feature = "rapid-stage")]
+#[path = "../../../rapid/mod.rs"]
+pub mod rapid;
