@@ -26,7 +26,7 @@ use crate::engine::shared::session_size;
 use crate::graph::GraphBuilder;
 use crate::verified::HbmCat;
 use g2cf_exec::tpc::KERNEL_BYTES;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The widest prompt tile the plan tries first; it halves down to [`MIN_TILE`] when a context
 /// does not fit. A tile reads most of an expert bank whatever its width, so wide ones cost least a row.
@@ -34,7 +34,7 @@ pub(crate) const MAX_TILE: u64 = 1024;
 pub(crate) const MIN_TILE: u64 = 8;
 
 /// What the readers of the step taps take, and what they read of a step ([`super::taps`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TapRows {
     /// HBM they take beside the arena.
     pub bytes: u64,
@@ -42,6 +42,8 @@ pub(crate) struct TapRows {
     pub radar: Option<usize>,
     /// The application whose rows the mind reader reads.
     pub probed: Option<usize>,
+    /// The application outputs selected for the capture file.
+    pub capture: BTreeSet<usize>,
     /// Whether the observatory reads the rows and the experts of all of them.
     pub all: bool,
     /// Whether every tensor of a lane's own step is read (`--dump`).
@@ -55,7 +57,7 @@ impl TapRows {
         let (place, own) = of(name);
         let Some(('A', Some(app), what)) = split_name(own) else { return false };
         match (place, what) {
-            (None, "out") => self.all || self.probed == Some(app),
+            (None, "out") => self.all || self.probed == Some(app) || self.capture.contains(&app),
             (None, "rids") => self.all,
             (None | Some(Place::Lane(_)), "qb") => self.radar == Some(app),
             _ => false,

@@ -726,15 +726,16 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         another model) writes taps-2.bin, taps-3.bin, ... and leaves
                         the earlier files as they are. One lane (--parallel 1). Slows
                         decode. Give both capture options before --generate or --serve.
-                        Direct Qwen3 and Gemma 4 capture post-layer output rows
-                        (L<l>_out) on one BF16 lane. A file error disables capture
-                        for that load and is logged.
+                        Direct Qwen3, Gemma 4 and Muse Glimmer capture L<l>_out.
+                        Direct Qwen4 captures L<l>_R_out and Inkling 2 captures A<a>_out.
+                        These captures require one lane with BF16 weights and K/V.
+                        A file error disables capture for that load and is logged.
   --tap-capture-tensors <a,b,..>
                         The step tensors to capture, each by the model's own name:
                         L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,
                         the layer's residual) and L<l>_qb (the query block of attention
                         layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of
-                        the looped trunk). Direct serves them on NemoChonk only.
+                        the looped trunk). Direct query block capture is available on NemoChonk.
                         Two names are rows of a prompt, which every Direct family has
                         without a tap, on any number of lanes (only before --serve):
                         steer_prompt (needs --steer) writes <dir>/steer-<n>.json for
