@@ -220,13 +220,31 @@ _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, 
 """)
 
 
+def c_toolchain(cc):
+    """The C compiler, assembler and linker of the leaves and the host image, without their paths."""
+    def ask(*command):
+        # The answers must not depend on the caller's language.
+        return subprocess.run(command, env={**os.environ, "LC_ALL": "C"}, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def version(program):
+        found = shutil.which(program)
+        if found is None:
+            raise identity.IdentityError(f"cannot find the C toolchain program {program}")
+        return {"version": ask(found, "--version").splitlines()[0],
+                "sha256": identity.sha256_file(Path(found).resolve())}
+
+    return {"compiler": version(cc), "target": ask(cc, "-dumpmachine"),
+            "assembler": version(ask(cc, "-print-prog-name=as")),
+            "linker": version(ask(cc, "-print-prog-name=ld"))}
+
+
 def assembly_inputs(crates):
     return [path for name, _ in crates for path in ASSEMBLY.get(name, ())]
 
 
-def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, features=None):
+def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, features=None, cc="cc"):
     compiler = tool["RATTLE_COMPILER"]
-    cc = os.environ.get("CC", "cc")
     if BOTH in crates:
         check_process_abi(cc)
     root = work / "src"
@@ -245,9 +263,10 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
     def run(*command, env=None):
         subprocess.run(command, cwd=root, env=env, check=True)
 
-    def rattle(*command):
-        # The key covers every option. Keep the caller's environment out.
-        run(compiler, *command, env={})
+    def rattle(step, *command):
+        # The key covers every option. Keep the caller's environment out. A
+        # compiler that cannot build for the pinned processor refuses the step.
+        run(compiler, step, "--processor", tool["RATTLE_DEFAULT_PROCESSOR"], *command, env={})
 
     for name in tool["RATTLE_STD_CRATES"].split():
         include(Path(tool["RATTLE_LIBRARY"]) / name / name)
@@ -331,6 +350,10 @@ def main():
     crates = PROGRAMS[args.program]
     # The host contracts are no release and keep Cargo's bare features.
     features = native_features.resolve(ENGINE) if args.sdk is not None else None
+    if args.sdk is not None:
+        native_sdk.check_commit(native_features.read_manifest(ENGINE / "Cargo.toml"))
+    cc = os.environ.get("CC") or "cc"
+    c_tools = c_toolchain(cc)
     sources, inputs = source_snapshot(crates)
     recipe = identity.sha256_records(driver.items())
     with native_cache.workspace(target) as work:
@@ -338,11 +361,13 @@ def main():
         binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
         cache = None if args.no_cache else native_cache.CrateCache(
             args.cache.resolve() if args.cache else target, work, tool, recipe)
-        compile_program(crates, tool, work, binary, inputs, sdk, cache, features)
+        compile_program(crates, tool, work, binary, inputs, sdk, cache, features, cc)
         current, _ = identity.inspect_toolchain(mode="build")
         if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")) \
                 or toolchain_stamp(tool) != stamp:
             raise identity.IdentityError("OpenRattle inputs changed during compilation")
+        if c_toolchain(cc) != c_tools:
+            raise identity.IdentityError("the C toolchain changed during compilation")
         if (sources, inputs) != source_snapshot(crates) or driver != driver_snapshot():
             raise SystemExit("source changed during compilation, retry the build")
         if cache:
@@ -360,9 +385,11 @@ def main():
             "driver_sha256": driver[Path(DRIVER.name)],
             "recipe_sha256": recipe,
             "toolchain": {key: report[key] for key in ("source", "compiler", "stdlib")},
+            "c_toolchain": c_tools,
         }
         if sdk:
-            info["sdk"] = {"source_sha256": native_sdk.SOURCE,
+            info["sdk"] = {"commit": native_sdk.COMMIT,
+                           "source_sha256": native_sdk.SOURCE,
                            "artifacts_sha256": native_sdk.ARTIFACTS}
             # What `cargo build --release --features release` enables, by package.
             info["features"] = features
