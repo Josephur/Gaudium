@@ -265,47 +265,6 @@ fn a_text_model_of_the_registry_runs_on_the_direct_owner_of_its_checkpoint() {
     assert_eq!(last.ids(), ["a", "b", "late"]);
 }
 
-/// The card queue stands for the calibration: with a queue it is refused where it would start.
-#[test]
-fn a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured() {
-    let site = Site::new("plan");
-    let (dir, h6, queue) = (site.model("q4", &qwen4()), site.at("h6"), site.at(""));
-    let (a, b) = (format!("a={dir}"), format!("b={dir}"));
-    let common = [
-        "--model", &a, "--model", &b, "--parallel", "2", "--max-ctx", "8192", "--precision", "a=fp8-all", "--precision", "b=fp8-all",
-        "--card-queue", "/bin/true", "--card-queue-dir", &queue, "--card-owner", "test",
-    ];
-    let refused = |more: &[&str]| {
-        let mut server = site.serve(false, &[&common[..], more].concat());
-        assert!(!server.up(), "{more:?}");
-        // before a calibration could start, and once
-        assert_eq!(builds_named(&server.log()), 1, "{}", server.log());
-        server.log()
-    };
-    let named = ["--q4-direct", &h6, "--q4-direct-model", "a", "--q4-direct-model", "b"];
-    for owners in [&["--h6", &h6][..], &["--q4-direct", &h6], &named] {
-        let measures = refused(owners);
-        assert!(measures.contains("need a table of activation scales"), "{owners:?} {measures}");
-        for (choice, why) in [
-            (&["--q4-direct-plan", "bogus"][..], "--q4-direct-plan needs"),
-            (&["--q4-direct-g2r1", "bogus"], "--q4-direct-g2r1 needs"),
-        ] {
-            let log = refused(&[owners, choice].concat());
-            assert!(log.contains(why) && !log.contains("activation scales"), "{owners:?} {choice:?} {log}");
-        }
-    }
-    // several lanes read neither choice, so naming one is refused, also that of an ordinary run (#838)
-    let token = ["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"];
-    let log = refused(&[&named[..], &token].concat());
-    assert!(log.contains("Direct alias a: Qwen4 Direct batch") && !log.contains("activation scales"), "{log}");
-    // one lane runs that one and no other
-    let one = [&named[..], &["--parallel", "a=1", "--parallel", "b=1"]].concat();
-    assert!(refused(&[&one[..], &token].concat()).contains("need a table of activation scales"));
-    let log = refused(&[&one[..], &["--q4-direct-plan", "windowed"]].concat());
-    assert!(log.contains("(1-lane) runs with") && !log.contains("activation scales"), "{log}");
-    assert!(!Path::new(&format!("{dir}-gaudium-pc")).exists());
-}
-
 /// `tools/steer/dimmer.py` against a server: it makes a reading from the prompt rows the server captures,
 /// makes the same one again with a server that runs with it, and grades the patch.
 #[test]

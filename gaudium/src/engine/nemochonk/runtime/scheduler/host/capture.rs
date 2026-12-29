@@ -262,7 +262,7 @@ impl Blocks {
     fn fresh(&mut self, mut dst: &mut [u8], compact: bool) -> Result<(), String> {
         while !dst.is_empty() {
             if self.current.is_none() {
-                let frame = self.ready.recv().map_err(|_| "incomplete prefix capture")?;
+                let frame = crate::threads::recv(&self.ready).map_err(|_| "incomplete prefix capture")?;
                 // The scheduler may have sent either window before seeing the retry.
                 if frame.compact && !compact {
                     let _ = self.recycle.try_send(frame.map);

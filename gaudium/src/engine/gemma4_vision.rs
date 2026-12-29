@@ -1,5 +1,5 @@
-//! Image input of the Gemma 4 engine: the checkpoint's image path on the card, its host
-//! preprocessing, and the hand-over of the soft tokens to the text prefill.
+//! Image input of the Gemma 4 engine: the checkpoint's image path and its host preprocessing.
+//! `gemma4/direct/image.rs` runs it on the card.
 //!
 //! The four sizes take an image one of two ways, read from `vision_config.model_type`:
 //!
@@ -21,11 +21,9 @@
 //! divided by 255, no normalisation. The soft tokens replace the embeddings of the image's
 //! placeholder rows (not scaled like a token embedding). The decoder's positions stay
 //! `0, 1, 2, ...`; the 12B and the 31B (`use_bidirectional_attention: "vision"`) let the rows of
-//! one image attend each other both ways in their sliding layers (`prefill units`, below).
+//! one image attend each other both ways in their sliding layers.
 //!
-//! Decisions (the resized size and its token bound, the units and the extension of a row's window)
-//! come from `verified/gemma4_vision.bend`; the feature buffer's columns and the row selection of
-//! the embedding stage are the family-independent ones of `verified/inkling2_vision.bend`.
+//! The resized size and its token bound come from `verified/gemma4_vision.bend`.
 
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
@@ -38,13 +36,14 @@ use crate::verified::{
 use crate::vision::preprocess::{resize_rgb, PreparedImage, RgbImage};
 use crate::vision::{FrameSpread, ImageProcessor, VideoSpec, VisionSpec};
 
-#[path = "gemma4_vision_graphs.rs"]
-pub mod graphs;
 #[path = "gemma4_vision_run.rs"]
 pub mod run;
 #[cfg(test)]
 #[path = "gemma4_vision_tests.rs"]
 pub(crate) mod tests;
+
+/// LayerNorm epsilon of the unified embedder (the library's default: its config has no field).
+pub const LN_EPS: f32 = 1e-5;
 
 /// The family's image text: the template writes the pad, the processor puts the begin and end
 /// tokens around it (read from `tokenizer_config.json` when there is one).
@@ -677,7 +676,7 @@ fn rope_turn(d: &G4vDims) -> impl Fn(u64, usize, usize) -> [u16; 2] {
 /// The cosines and sines `[N, dh / 2]` of the rotation pairs of a head, for the tower's patches in
 /// pooling order: the pairs of the first half of the head (channels `j` and `j + dh / 4`), then
 /// those of the second.
-// TODO(rusty-bends-overhaul): both channels of a pair turn by the pair's angle in `tower_rope`.
+// TODO(rusty-bends-overhaul): both channels of a pair turn by the pair's angle (`rope_turn`).
 pub fn tower_pairs(d: &G4vDims, gh: usize, gw: usize) -> [Vec<f32>; 2] {
     let (quart, turn) = (g4v_rot_quarter(d.dh), rope_turn(d));
     let firsts: Vec<u64> = (0..quart).chain(2 * quart..3 * quart).collect();
@@ -690,32 +689,5 @@ pub fn tower_pairs(d: &G4vDims, gh: usize, gw: usize) -> [Vec<f32>; 2] {
         }
     }
     out
-}
-
-/// The tower's rotation tables `{dh, nh N}` (BF16, as the reference casts them) of its patches
-/// in pooling order: channel `k` of a head turns with the patch's column or row
-/// (`g4v_rope_row_axis`: the first half of the head the column, the second the row) by the
-/// frequency `g4v_rope_freq` selects; inside a half, channels `j` and `j + dh / 4` are a pair
-/// with the frequency `theta^(-2 j / (dh / 2))` (in f32, as the reference computes it). Returns
-/// `(cos, sin)`, each patch's row repeated for every head.
-pub fn tower_rope(d: &G4vDims, gh: usize, gw: usize) -> (Vec<u16>, Vec<u16>) {
-    let dh = d.dh as usize;
-    let turn = rope_turn(d);
-    let order = pooling_order(gh, gw, d.pool as usize);
-    let nh = d.nh as usize;
-    let mut cs = Vec::with_capacity(order.len() * nh * dh);
-    let mut sn = Vec::with_capacity(order.len() * nh * dh);
-    let mut c1 = vec![0u16; dh];
-    let mut s1 = vec![0u16; dh];
-    for &(y, x) in &order {
-        for k in 0..dh {
-            [c1[k], s1[k]] = turn(k as u64, y, x);
-        }
-        for _ in 0..nh {
-            cs.extend_from_slice(&c1);
-            sn.extend_from_slice(&s1);
-        }
-    }
-    (cs, sn)
 }
 

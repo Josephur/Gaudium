@@ -52,13 +52,13 @@ fn accumulate_dispatch(x: &[f32], kdim: usize, rows: usize, w: &[f32], n: usize,
 
 /// `out[v] = bf16( bf16(src[v] * scale) @ w )` for every row `v`: `src` = `[rows][kdim]` bf16
 /// bytes, `scale` = per-input-channel factors (or one value for all), `w` = `[kdim][n]` f32.
-fn table(src: &[u8], rows: usize, kdim: usize, scale: &[f32], w: &[f32], n: usize) -> Vec<u8> {
+fn table(src: &[u8], rows: usize, kdim: usize, scale: &[f32], w: &[f32], n: usize) -> Result<Vec<u8>, crate::threads::Parked> {
     let mut out = vec![0u8; rows * n * 2];
     let threads = std::thread::available_parallelism()
         .map_or(1, |p| p.get())
         .min(32);
     let rows_per = rows.div_ceil(threads).next_multiple_of(GROUP).max(GROUP);
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for (ci, chunk) in out.chunks_mut(rows_per * n * 2).enumerate() {
             let v0 = ci * rows_per;
             sc.spawn(move || {
@@ -86,8 +86,8 @@ fn table(src: &[u8], rows: usize, kdim: usize, scale: &[f32], w: &[f32], n: usiz
                 }
             });
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// Builds `(TG [V][R], TSV [V][2R])` as bf16 bytes.
@@ -105,12 +105,12 @@ pub fn build_serial_tables(
     hid: usize,
     rank: usize,
     code: usize,
-) -> (Vec<u8>, Vec<u8>) {
+) -> Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
     assert_eq!(lm.len(), vocab * hid * 2);
     assert_eq!(cb.len(), vocab * code * 2);
     assert_eq!(w_last.len(), hid * rank);
     assert_eq!(pv.len(), 2 * rank * code);
-    let tg = table(lm, vocab, hid, nw, w_last, rank);
+    let tg = table(lm, vocab, hid, nw, w_last, rank)?;
     // [2R][C] -> [C][2R] so the code channel is the contraction index of the row-major kernel
     let mut pv_t = vec![0f32; code * 2 * rank];
     for j in 0..2 * rank {
@@ -118,8 +118,8 @@ pub fn build_serial_tables(
             pv_t[c * 2 * rank + j] = pv[j * code + c];
         }
     }
-    let tsv = table(cb, vocab, code, &[(code as f32).sqrt()], &pv_t, 2 * rank);
-    (tg, tsv)
+    let tsv = table(cb, vocab, code, &[(code as f32).sqrt()], &pv_t, 2 * rank)?;
+    Ok((tg, tsv))
 }
 
 #[cfg(test)]
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn rope128_pairs_rotate_by_the_position_angle() {
-        let (c, s) = rope128_tables(1e7, 8);
+        let (c, s) = rope128_tables(1e7, 8).unwrap();
         // position 0: identity rotation
         assert!(c[..128].iter().all(|&x| x == 1.0) && s[..128].iter().all(|&x| x == 0.0));
         let pos = 5usize;
@@ -163,7 +163,7 @@ mod tests {
         let pv: Vec<f32> = (0..2 * rank * code)
             .map(|i| bf16_round(val(i + 5)))
             .collect();
-        let (tg, tsv) = build_serial_tables(&lm, &nw, &w_last, &cb, &pv, vocab, hid, rank, code);
+        let (tg, tsv) = build_serial_tables(&lm, &nw, &w_last, &cb, &pv, vocab, hid, rank, code).unwrap();
         assert_eq!(tg.len(), vocab * rank * 2);
         assert_eq!(tsv.len(), vocab * 2 * rank * 2);
 

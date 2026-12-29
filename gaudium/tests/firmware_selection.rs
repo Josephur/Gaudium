@@ -470,8 +470,9 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
     );
     for (extra, selectors, expected) in [
         // The switch applies to every Direct Qwen4 alias and stops none: each selection reaches the
-        // deliberately absent deployment. Lanes read their prompts in the same tiles (without
-        // single-lane reader/plan selectors, which the multi-lane batch worker does not consume).
+        // deliberately absent checkpoint. Lanes read their prompts in the same tiles (without
+        // single-lane reader/plan selectors, which the multi-lane batch worker does not consume). The
+        // mock engine takes any file for H6. Without one the start ends before it reads the switch.
         (vec!["--parallel", "a=2", "--parallel", "b=2"], false, "applies to: a, b\n"),
         (vec!["--parallel", "b=2"], false, "applies to: a, b\n"),
         // A one-lane alias takes it with or without a drafter, at any context: its verifier plans
@@ -480,13 +481,13 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
         (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=1048576"], true, "applies to: a, b\n"),
         (vec!["--draft-model", "b=d"], true, "needs an H6 file"),
     ] {
+        let h6 = if expected.contains("H6") { &["absent-h6"][..] } else { &["Cargo.toml", "--mock-engine"] };
         let mut cmd = command();
         cmd.args([
             "--serve", "--lazy", "--model", "a=missing",
             "--model", "b=missing", "--parallel", "1", "--max-ctx", "4096",
-            "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-model", "b",
-            "--kernels", "absent",
-        ]);
+            "--q4-direct-model", "a", "--q4-direct-model", "b", "--kernels", "absent", "--q4-direct",
+        ]).args(h6);
         if selectors {
             cmd.args(["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]);
         }
@@ -524,7 +525,7 @@ fn prompt_commit_by_default_stops_no_other_start() {
     // the aliases it applies to are named as with 1
     let stderr = run(&[
         "--serve", "--lazy", "--model", "a=missing", "--parallel", "1", "--max-ctx", "4096",
-        "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
+        "--q4-direct", "Cargo.toml", "--mock-engine", "--q4-direct-model", "a", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
     ], None);
     assert!(stderr.contains("applies to: a\n"), "{stderr}");
 }

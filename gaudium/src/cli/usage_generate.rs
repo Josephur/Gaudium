@@ -330,11 +330,6 @@ pub(super) fn print_tail() {
          \x20                       weights using one final row (default 1, 0 disables).\n\
          \x20                       Keep narrow tiles for cache stops, images and steering.\n\
          \n\
-         Gemma 4 environment variables:\n\
-         \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
-         \x20                       --parallel > 1 require row). Changes compiled graphs; streams may\n\
-         \x20                       differ between settings at exact BF16 logit ties.\n\
-         \n\
          Inkling 2 environment variables (debugging; none changes a served stream unless noted):\n\
          \x20 GAUDIUM_IK_AMAX_BF16  1: decode the 4-bit expert matrices with their per-expert scale terms\n\
          \x20                       rounded to BF16 first, as the publisher's reference loader ends up\n\
