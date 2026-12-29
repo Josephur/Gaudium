@@ -95,8 +95,9 @@ impl DirectFront {
 /// effect in the returned setup, which the command calls with its name once it has read its own
 /// options (`turn.rs`): only its parser tells a request for help from a value. The command
 /// checks the returned [`DirectFront`] against those options first, before anything takes effect.
-/// The setup is also told whether the command is live: an offline one opens no Direct owner.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, bool))> {
+/// The setup is also told whether the command is live: an offline one opens no Direct owner. It
+/// owns what it read (`'static`): newer editions otherwise hold `args` borrowed with it.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, bool) + 'static)> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order

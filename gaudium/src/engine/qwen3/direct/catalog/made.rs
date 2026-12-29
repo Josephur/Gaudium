@@ -1,6 +1,7 @@
 //! Contracts for the sizes of a checkpoint that `catalog.rs` lists nothing for: the listed text
 //! of a kernel, or its build for the model's heads, with the operands, scalars and index space
 //! its rule gives the node's own shapes. Each one is made once and kept, as the listed ones are.
+use crate::engine::direct_abi::leak_slice;
 use super::{paged::SOFT16_PIN, *};
 use g2cf_exec::{
     packets::PacketError,
@@ -553,12 +554,12 @@ fn keep(key: Key, shape: Shape) -> Result<Program> {
     let known = table.by_text.iter().position(|t| t.0 == shape.text);
     let slot = known.unwrap_or(table.by_text.len());
     let validate = *CHECKS.as_flattened().get(slot).ok_or("too many kernel texts with contracts of their own")?;
-    let fixed: Vec<&'static [u32]> = key.2.iter().map(|d| &*Box::leak(d.clone().into_boxed_slice())).collect();
-    let scalars: &'static [u32] = Box::leak(shape.scalars.into_boxed_slice());
-    let sig: &'static Sig = Box::leak(Box::new(Sig { ops: shape.ops, dims: Box::leak(fixed.into_boxed_slice()), space: shape.space, scalars }));
+    let fixed: Vec<&'static [u32]> = key.2.iter().map(|d| leak_slice(d.clone())).collect();
+    let scalars: &'static [u32] = leak_slice(shape.scalars);
+    let sig: &'static Sig = Box::leak(Box::new(Sig { ops: shape.ops, dims: leak_slice(fixed), space: shape.space, scalars }));
     let entry: &'static Entry = Box::leak(Box::new(Entry {
-        guid: Box::leak(key.0.clone().into_boxed_str()),
-        params: Box::leak(key.1.clone().into_boxed_slice()),
+        guid: key.0.clone().leak(),
+        params: leak_slice(key.1.clone()),
         program: Program {
             file: shape.file,
             spec: KernelSpec { text_sha384: shape.text, operands: sig.ops, scalar_words: scalars.len(), validate },

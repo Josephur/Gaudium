@@ -5,6 +5,7 @@
 //! tile  WIDTH CAPACITY PAIRED TAIL AT LEN LIMIT CUT TOGETHER     the next submission of a prompt
 //! walk  WIDTH CAPACITY PAIRED TAIL AT LEN LIMIT CUT TOGETHER     each submission up to its end
 //! order N {READS WRITES {FROM TO}..}.. EDGES {BEFORE AFTER}..     the predecessors of each operation
+//! bound N {READS WRITES {FROM TO}..}.. EDGES {BEFORE AFTER}..     predecessors held to MAX_WAITS
 //! issue WEIGHTS N {MATRIX BYTES WAITS {BEFORE}..}..              the order to issue them in
 //! place N {MATRIX BYTES WAITS {BEFORE}..}.. M {OPERATION}..      the places of a given order
 //! plan  WEIGHTS N {MATRIX BYTES READS WRITES {FROM TO}..}.. GROUPS {FROM TO}.. EDGES {BEFORE AFTER}..
@@ -21,12 +22,11 @@
 //!
 //! The lists of `order` and `plan` are the planner's own, of operations as the request names them.
 //! One may be longer than the 64 predecessors a packet can name: the planner keeps every conflict
-//! that no other implies, and leaves the bound to its callers. So an answer is no program yet. A
-//! family still has to pass it through its own rule: one adds chain edges where a list is longer,
-//! and one turns each predecessor into its device nodes and refuses more than 64 of those.
+//! that no other implies, and leaves the bound to its callers. `bound` applies the shared
+//! `MAX_WAITS` reduction (`bounded_predecessors`) until every operation's list fits one packet.
 //!
 //! Nothing here plans. It reads the words, calls the engine's planner and writes what that said.
-use super::direct_order::{chains, predecessors, Access, MAX_WAITS};
+use super::direct_order::{bounded_predecessors, chains, predecessors, repair_predecessors, Access, MAX_WAITS};
 use super::direct_prompt::{Plan, Submission, Tail, Tile};
 use super::priority::{issue, mapping, Weights, Work, CRITICAL};
 use std::ops::Range;
@@ -410,6 +410,18 @@ fn waits(out: &mut String, after: &[Vec<usize>]) -> bool {
     true
 }
 
+fn bounded_waits(out: &mut String, after: &[Vec<usize>]) -> bool {
+    for (at, list) in after.iter().enumerate() {
+        if !bounded_waits_hold(list, at) {
+            return false;
+        }
+        out.push_str(" [");
+        numbers(out, list);
+        out.push(']');
+    }
+    true
+}
+
 /// ` order A,B,.. at P,Q,..` of an order and its places, or ` refused: ..` with the planner's words.
 fn order_and_places(out: &mut String, order: Result<Vec<usize>, String>, work: &[Work]) -> bool {
     let order = match order {
@@ -452,6 +464,46 @@ fn order(w: &mut Words) -> Option<String> {
                 return Some(String::from(REFUSED));
             }
         }
+        Err(why) => {
+            out.push_str(" refused: ");
+            out.push_str(&why);
+        }
+    }
+    Some(out)
+}
+
+fn bound(w: &mut Words) -> Option<String> {
+    let mut ops = Vec::new();
+    for _ in 0..w.operations()? {
+        ops.push(access(w)?);
+    }
+    let control = edges(w)?;
+    w.end()?;
+    let mut out = String::from("bound");
+    for &(before, behind) in &control {
+        if before >= behind || behind >= ops.len() {
+            return match bounded_predecessors(&ops, &control) {
+                Ok(_) => Some(String::from(REFUSED)),
+                Err(why) => {
+                    out.push_str(" refused: ");
+                    out.push_str(&why);
+                    Some(out)
+                }
+            };
+        }
+    }
+    match listed(w, &ops, &control)? {
+        Ok(after) => match repair_predecessors(&ops, &control, after) {
+            Ok(after) => {
+                if !bounded_waits(&mut out, &after) {
+                    return Some(String::from(REFUSED));
+                }
+            }
+            Err(why) => {
+                out.push_str(" refused: ");
+                out.push_str(&why);
+            }
+        },
         Err(why) => {
             out.push_str(" refused: ");
             out.push_str(&why);
@@ -531,6 +583,7 @@ pub(super) fn answer(line: &str) -> String {
         Some("tile") => tiles(&mut w, false),
         Some("walk") => tiles(&mut w, true),
         Some("order") => order(&mut w),
+        Some("bound") => bound(&mut w),
         Some("issue") => issued(&mut w),
         Some("place") => placed(&mut w),
         Some("plan") => planned(&mut w),
@@ -573,6 +626,16 @@ fn waits_hold(list: &[usize], at: usize) -> bool {
 
 #[cfg(not(feature = "proved-bounds"))]
 fn waits_hold(_: &[usize], _: usize) -> bool {
+    true
+}
+
+#[cfg(feature = "proved-bounds")]
+fn bounded_waits_hold(list: &[usize], at: usize) -> bool {
+    super::bounds::bounded_waits_hold(list, at)
+}
+
+#[cfg(not(feature = "proved-bounds"))]
+fn bounded_waits_hold(_: &[usize], _: usize) -> bool {
     true
 }
 

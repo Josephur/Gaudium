@@ -65,7 +65,7 @@ pub fn started() -> Option<&'static Started> {
 /// Gives a child process the two variables [`prepare`] set back as they were before, so a
 /// child started without [`FLAG`] loads the stock NIC
 /// firmware. Does nothing when this process loads no firmware of its own.
-pub fn restore_for_child(cmd: &mut std::process::Command) {
+pub fn restore_for_child(cmd: &mut gaudium_base::process::Command) {
     let Some(s) = started() else {
         return;
     };

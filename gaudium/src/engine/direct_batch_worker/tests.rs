@@ -332,7 +332,7 @@ fn proxy_on(profile: WorkerProfile, link: Link, lanes: usize) -> Proxy {
         profile,
         link,
         // `Drop` waits for a child: one that has already ended.
-        child: std::process::Command::new("true").spawn().unwrap(),
+        child: crate::engine::direct_left::Launched::for_test(std::process::Command::new("true").spawn().unwrap()),
         spec,
         max_ctx: 4096,
         lanes,

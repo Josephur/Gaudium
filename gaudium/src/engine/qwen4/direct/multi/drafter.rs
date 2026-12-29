@@ -36,7 +36,7 @@ pub(super) fn config(model: &ModelSpec, root: &Path, lmax: u64) -> Result<DFlash
 fn taps_program(t: u64) -> Result<Program> {
     macro_rules! fixed {
         ($t:literal) => {{
-            const ABI: abi::Signature = abi::Signature::new(
+            const ABI: abi::Signature = abi::signature!(
                 &[
                     Input(Bf16),
                     Input(Bf16),
