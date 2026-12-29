@@ -227,10 +227,9 @@ jobs:
           python3 -m unittest discover -s tools/quality -p 'test_*.py' -v
 
       - name: Release binary
-        working-directory: gaudium
         run: |
-          GAUDIUM_BUILD_COMMIT=${GITHUB_SHA::12} cargo build --release --locked --features release
-          target/release/gaudium --version
+          GAUDIUM_BUILD_COMMIT=${GITHUB_SHA::12} packaging/engine.py build
+          "$(packaging/engine.py path)" --version
 
       # Fork pull requests cannot receive repository secrets. Keep the remaining checks running,
       # and run the SDK checks after a maintainer brings the changes to a trusted branch.

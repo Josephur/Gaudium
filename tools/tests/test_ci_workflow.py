@@ -179,7 +179,10 @@ class WorkflowTests(unittest.TestCase):
     def test_the_release_and_its_warnings_check_take_the_release_features(self):
         """Only gaudium/Cargo.toml lists them. tools/rattle/native reads the same list."""
         command, _ = self.step("build", "Release binary")["run"].splitlines()
-        self.assertRegex(command, r" cargo build --release --locked --features release$")
+        self.assertRegex(command, r"^GAUDIUM_BUILD_COMMIT=\S+ packaging/engine\.py build$")
+        dry = subprocess.run(["packaging/engine.py", "command"], cwd=WORKFLOW.parents[2], check=True,
+                             capture_output=True, text=True).stdout
+        self.assertEqual(dry, "cargo build --release --locked --features release\n")
         self.assertRegex(self.step("warnings", "Optional features")["run"], r" --features release,")
 
     def test_the_archive_goes_through_the_artifact_store(self):

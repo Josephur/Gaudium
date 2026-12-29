@@ -113,6 +113,7 @@ pub(super) fn accept_connections<S: Send + Sync + 'static>(state: &Arc<S>, liste
 }
 
 pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
+    super::say_build();
     struct WatchCleanup;
     impl Drop for WatchCleanup {
         fn drop(&mut self) {

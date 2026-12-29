@@ -2,9 +2,8 @@
 # Builds the release archive of Gaudium from an already built tree.
 #
 #   packaging/package-release.sh --sdk-version <apt version of the Intel Gaudi SDK packages>
-#                                [--builder cargo|native]   default: cargo
-#                                [--bin <gaudium binary>]   default: gaudium/target/release/gaudium,
-#                                                           native: gaudium/target/openrattle/gaudium
+#                                [--builder cargo|native]   default: that of packaging/engine.py, which decides it
+#                                [--bin <gaudium binary>]   default: where packaging/engine.py build puts it
 #                                [--out <dir>]              default: dist, native: dist/native
 #
 # `--builder` says what made the binary. `native` is `tools/rattle/native gaudium` (OpenRattle, an unproved link):
@@ -29,7 +28,7 @@ umask 022
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 sdk_version=""
-builder=cargo
+builder=$(python3 -B "$root/packaging/engine.py" builder)
 bin=""
 out=""
 
@@ -45,29 +44,28 @@ while (($#)); do
   esac
 done
 
-# What depends on the builder: where the binary is, and what the documents say about it (no "|" or "&" in the texts).
+# What depends on the builder: the output folder, and what the documents say (no "|" or "&" in the texts).
 case $builder in
   cargo)
-    bin=${bin:-$root/gaudium/target/release/gaudium}; out=${out:-$root/dist}
-    made="cargo build --release --features release in gaudium/"
+    out=${out:-$root/dist}
     built_with="Built with Cargo and Rust."
     processor="any x86-64 (faster paths are chosen at run time)"
     processor_need="Any x86-64 processor. The engine chooses its faster paths at run time." ;;
   native)
-    bin=${bin:-$root/gaudium/target/openrattle/gaudium}; out=${out:-$root/dist/native}
-    made="tools/rattle/native gaudium"
+    out=${out:-$root/dist/native}
     level=$(sed -n 's/^default_processor=//p' "$root/tools/rattle/openrattle.pin")
     built_with="Built with OpenRattle for $level processors. The link of the executable is unproved."
     processor="$level with OS support for AVX state (no other code path: SIGILL without it)"
     processor_need="An **$level** processor, and an operating system that supports its AVX state. The whole executable uses these instructions and stops with \`SIGILL\` without them. Where \`ld.so --help\` lists hardware capabilities, look for \`$level (supported, searched)\`." ;;
   *) die "--builder is cargo or native (got '$builder')" ;;
 esac
+bin=${bin:-$(python3 -B "$root/packaging/engine.py" path --builder "$builder")}
 
 [[ $sdk_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] \
   || die "--sdk-version must look like 1.24.2-481 (got '$sdk_version')"
 sdk_release=${sdk_version%%-*}
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "the archive is built on Linux x86_64 only"
-[[ -x $bin ]] || die "no engine binary at $bin ($made)"
+[[ -x $bin ]] || die "no engine binary at $bin (packaging/engine.py build --builder $builder)"
 git -C "$root" rev-parse --git-dir >/dev/null 2>&1 || die "$root is not a git checkout"
 
 version=$("$root/packaging/crate-version.sh")
