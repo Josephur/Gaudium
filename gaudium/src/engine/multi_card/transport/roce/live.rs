@@ -630,8 +630,7 @@ impl LiveSdkExchangeExecutor {
         .map_err(|e| format!("ExchangeSession::open_for_scale: {e}"))?;
         if cfg.device_span_timestamps {
             if let Err(e) = session.set_device_span_timestamps(true) {
-                let _ = session.close();
-                return Err(format!("set_device_span_timestamps(true): {e}"));
+                return Err(crate::engine::direct_owner::load_failed(format!("set_device_span_timestamps(true): {e}"), session.close()));
             }
         }
         let memory = session.memory().to_vec();
@@ -662,8 +661,7 @@ impl LiveSdkExchangeExecutor {
             .map_err(|e| format!("ExchangeSession::join: {e}"))?;
         if cfg.device_span_timestamps {
             if let Err(e) = session.set_device_span_timestamps(true) {
-                let _ = session.close();
-                return Err(format!("set_device_span_timestamps(true): {e}"));
+                return Err(crate::engine::direct_owner::load_failed(format!("set_device_span_timestamps(true): {e}"), session.close()));
             }
         }
         let memory = session.memory().to_vec();

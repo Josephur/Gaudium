@@ -441,7 +441,7 @@ pub(crate) fn upload_mxfp4_pool(
         let threads = max_threads.min(n).max(1);
         let per_t = n.div_ceil(threads);
         let experts_ref = &experts;
-        std::thread::scope(|sc| {
+        crate::threads::scope_result(|sc| {
             let mut joins = Vec::with_capacity(threads);
             let mut c_iter = dst_c[..n * ec].chunks_mut(per_t * ec);
             let mut s_iter = dst_s[..n * es].chunks_mut(per_t * es);
@@ -476,7 +476,7 @@ pub(crate) fn upload_mxfp4_pool(
             let mut first_err = None;
             let mut chunk_normal = true;
             for j in joins {
-                match j.join() {
+                match crate::threads::wait(j) {
                     Ok(Ok(norm)) => chunk_normal &= norm,
                     Ok(Err(e)) => {
                         first_err.get_or_insert(e);
@@ -515,7 +515,7 @@ pub(crate) fn upload_mxfp4_pool(
             let next_n = (e_cnt - next_e0).min(chunk);
             let cur_c_ref = &cur_c[..n * ec];
             let cur_s_ref = &cur_s[..n * es];
-            let (pack_res, upload_res) = std::thread::scope(|sc| {
+            let (pack_res, upload_res) = crate::threads::scope(|sc| {
                 let pack_h = sc.spawn(|| pack_chunk(next_e0, next_n, &mut nxt_c, &mut nxt_s));
                 let up_res = (|| -> Result<(), String> {
                     direct_load::upload(
@@ -533,11 +533,10 @@ pub(crate) fn upload_mxfp4_pool(
                     )
                     .map_err(|err| err.to_string())
                 })();
-                let p_res = pack_h
-                    .join()
+                let p_res = crate::threads::wait(pack_h)
                     .unwrap_or_else(|_| Err("MXFP4 overlap pack thread panicked".to_string()));
                 (p_res, up_res)
-            });
+            })?;
             upload_res?;
             all_normal &= pack_res?;
             std::mem::swap(&mut cur_c, &mut nxt_c);

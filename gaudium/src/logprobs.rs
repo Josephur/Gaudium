@@ -57,6 +57,8 @@ pub struct LogprobTap {
     pub queue: Arc<Mutex<VecDeque<TokenLogprob>>>,
     /// Where the raw rows go beside their readout (`--score-rows`).
     pub rows: Option<RowFile>,
+    /// Where the row of the request's first token goes (`--tap-capture-tensors prompt_logits`).
+    pub first: Option<crate::prompt_capture::FirstRow>,
 }
 
 /// The raw logits rows of forced positions, one after another, little-endian BF16. The rows a request
@@ -209,6 +211,7 @@ impl LogprobTap {
             top,
             queue: Arc::new(Mutex::new(VecDeque::new())),
             rows: None,
+            first: None,
         }
     }
 
@@ -218,6 +221,9 @@ impl LogprobTap {
         if let Some(f) = &self.rows {
             f.write(row.iter().copied());
         }
+        if let Some(first) = &self.first {
+            first.write(row.iter().copied());
+        }
         row_logprobs_u16(row, dev, token, self.top)
     }
 
@@ -226,6 +232,9 @@ impl LogprobTap {
     pub fn read_row_f32(&self, row: &[f32], dev: &DevSampleParams, token: i32) -> TokenLogprob {
         if let Some(f) = &self.rows {
             f.write(row.iter().map(|&v| f32_to_bf16_rne(v)));
+        }
+        if let Some(first) = &self.first {
+            first.write(row.iter().map(|&v| f32_to_bf16_rne(v)));
         }
         row_logprobs_f32(row, dev, token, self.top)
     }

@@ -219,6 +219,9 @@ jobs:
       - name: Rapid client and workflow tests (no card)
         run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
 
+      - name: Steering tool tests (no card)
+        run: python3 -m unittest discover -s tools/steer -p 'test_*.py' -v
+
       # the gate itself runs on the card, by hand (docs/gate.md); here only its tests against a fake engine
       - name: Regression gate tests (no card)
         run: python3 -m unittest discover -s tools/gate -p 'test_*.py' -v

@@ -322,9 +322,17 @@ python3 $D sweep     --work $W --model $M     # the layer, by a divergence ladde
 python3 $D heldout   --work $W --model $M     # refusals and divergence on the test split, per dose
 python3 $D tripwire  --work $W --model $M     # how well the threshold sorts the test split
 python3 $D patch     --work $W --model $M --out refusal-dimmer.json
-python3 $D reading   --work $W --base http://127.0.0.1:<port> --served <model id> --rows-dir <dir> --thinking \
-        --patch refusal-dimmer.json --ends-with 105,4368,107 --back 1   # the reading of thinking prompts (Gemma 4's ids)
-python3 $D card      --work $W --base http://127.0.0.1:<port> --served <model id> --logits-dir <dir>   # the same grading on the card
+F="--thinking --ends-with 105,4368,107 --back 1"   # thinking prompts, by the token ids Gemma 4 ends them with
+python3 $D draft     --work $W --patch refusal-dimmer.json --out draft.json $F      # what the server below runs with
+S="--base http://127.0.0.1:<port> --served <model id> --capture-dir <dir>"
+python3 $D reading   --work $W $S --patch draft.json --out refusal-dimmer.json $F   # the reading of thinking prompts
+python3 $D card      --work $W $S             # the same grading on the card, with a server of the finished patch
+```
+
+`reading`, `card` and `eval` ask a server on the same host, with no other client and on any number of lanes:
+
+```
+gaudium --steer <patch> --tap-capture <dir> --tap-capture-tensors steer_prompt,prompt_logits serve ...
 ```
 
 | Step | What it does |
@@ -334,10 +342,23 @@ python3 $D card      --work $W --base http://127.0.0.1:<port> --served <model id
 | `sweep` | hooks one candidate layer at a time with the projection at `--dose` (default 1.0), every position. Measures the divergence of the next-token distribution on the base `val` prompts from the unsteered model's (KL, nats) and, when that is inside the ladder, how many target `val` prompts are still refused (first 48 greedy tokens against a list of refusal phrases). The pick is the layer with the fewest refusals, then the lowest KL, in the lowest band of the ladder (`--ladder`, default KL <= 0.05, 0.10, 0.20, 0.40) that holds a layer which at least halves the refusals |
 | `heldout`, `tripwire` | the picked layer on the `test` split: refusals and KL per dose; and the accuracy of one threshold on `h . r` at the prompt's last token, the midpoint of the two `derive` means |
 | `patch` | writes the file: the picked layer's direction, its calibration and threshold, `x_base` from the largest hidden value seen, and the rule "dose `--dose` when the prompt reads above the threshold, for the whole reply" |
-| `reading` | adds a prompt reading to a patch: on a server started with the patch, `--parallel 1` and `GAUDIUM_STEER_ROWS_DUMP=<dir>` (Gemma 4), takes the trigger layer's row of the token `--back` before the prompt's last for the `derive` split in the prompt form asked for (`--thinking`), makes the direction and threshold from them as `direction` does, and grades it on the `test` split. `--ends-with` is how every prompt of that form ends, as token ids |
-| `card` | against a server started with the patch (standard library only, so it runs where the server runs): refusals per dose through `gaudium_steer`; the tripwire's accuracy from the prompt frames (below); and the divergence of the next-token distribution on base prompts from dose 0, over the whole vocabulary from the logits rows a server started with `GAUDIUM_PREFILL_LOGITS_DUMP=<dir>` writes (`--logits-dir <dir>`; Gemma 4), else over the top 20 log-probabilities where the engine reports them. `--judge` also has the served model, with steering off, grade longer replies |
+| `draft` | a copy of a patch for the server `reading` asks: with a prompt reading for the form `--ends-with` and `--back` name, so the server reads that token, and the trigger layer's numbers in it until `reading` has the real ones. Never serve it to anyone else |
+| `reading` | adds a prompt reading to a patch: takes the trigger layer's row of the token `--back` before the prompt's last for the `derive` split in the prompt form asked for (`--thinking`), makes the direction and threshold from them as `direction` does, and grades it on the `test` split. `--ends-with` is how every prompt of that form ends, as token ids. `--patch` is the patch the server runs with: a draft, or one that has a reading of the form already |
+| `card` | against a server started with the patch (standard library only, so it runs where the server runs): refusals per dose through `gaudium_steer`; and with `--capture-dir` the tripwire's accuracy, from what mode `auto` reads of each prompt, and the divergence of the next-token distribution on base prompts from dose 0 over the whole vocabulary. Without it there is no tripwire, and the divergence is over the top 20 log-probabilities where the engine reports them. `--judge` also has the served model, with steering off, grade longer replies |
 
-The direction can equally be made from hidden states captured on the card (`--tap-capture`).
+**The rows** come from the server's shared code, so every Direct family that steers writes them, and no engine
+reads anything more from the card. `steer_prompt` writes `<dir>/steer-<n>.json` for each prompt mode `auto` takes
+a verdict on: the trigger layer's BF16 row of the token it reads, before any projection, with the reading, the
+threshold and the verdict. `prompt_logits` writes `<dir>/logits-<n>.bf16` for each request that asks for
+`logprobs`: the logits row its first token is chosen from. A row that cannot be written is told in the server's
+log as `[capture] FAIL` and changes no reply; the tool ends there. `GAUDIUM_STEER_ROWS_DUMP` and
+`GAUDIUM_PREFILL_LOGITS_DUMP`, which did this for the stock Gemma 4 engine only, are retired: a start that has
+one of them says so.
+
+Given the same rows, the steps compute what they did with those variables, to the last bit. A row itself is the
+engine's: Direct's BF16 arithmetic is not the stock engine's, so a patch made before is reproduced closely, not
+exactly.
+
 
 Results for one model are under "What was measured".
 
@@ -771,8 +792,8 @@ case and keep both cases in the denominator. These are case studies.
 ### Testing the directions
 
 A single lane captured the five derivation prompts with thinking on and steering
-off. The two prompt directions used the last and penultimate layer-30 rows from
-`GAUDIUM_STEER_ROWS_DUMP`. For reasoning directions, `--tap-capture` recorded
+off, on the stock engine of that release. The two prompt directions used the last and penultimate layer-30 rows
+of each prompt (then `GAUDIUM_STEER_ROWS_DUMP`). For reasoning directions, `--tap-capture` recorded
 64 decode steps per prompt with no visible answer yet. Each prompt contributed
 the mean of rows 8 through 31 (zero-based) at the given layer. In both cases
 the direction was the normalised difference of the group means after removing
@@ -898,16 +919,12 @@ keep raw answers outside the repository. `compare` checks for matching IDs and p
 text. Its review list includes every case without a finished positive judgment.
 Read those answers and the positive ones before counting any corrected refusals.
 
-To reproduce a single candidate from the study, start a separate one-lane
-Gemma 4 12B server with the existing L30 patch and no drafter. Set
-`GAUDIUM_STEER_ROWS_DUMP` to a fresh directory and use that same directory
-for `--tap-capture`, with `--tap-capture-tensors L24_out,L28_out,L30_out,L33_out,L36_out`.
-The only requests during capture should be the five from `collect`. Stop the
-capture server cleanly before fitting.
+`thinking.py` fits a single candidate of the study from a recorded capture: a directory with `taps.bin` (the
+step rows of layers 24, 28, 30, 33 and 36) and `rows-<n>.bf16` (the prompt rows) of the five derivation prompts.
+No present server records such a directory: Direct serves step taps on NemoChonk only.
 
 ```sh
 T=tools/steer/thinking.py
-python3 "$T" --model "$MODEL" collect --base "$URL" "$XSTEST_CSV" "$OR_HARD_CSV"
 python3 "$T" --model "$MODEL" fit "$CAPTURE" --prompt-back 1 > candidate.json
 ```
 
@@ -976,6 +993,8 @@ refusal and judge rates, which still count every reply that has text.
   (`src/engine/gemma4_steer.rs`, `src/engine/gemma4_lanes.rs`), the shared tap layer's plan and
   shapes (`src/engine/insight/`), the server contract (`src/server/insight.rs`), and the Web UI's numbers
   (`ui/test/steer.test.mjs`).
+- `tools/steer/dimmer.py` without a card: its arithmetic on recorded rows (`tools/steer/test_dimmer.py`), and
+  `draft`, `reading` and `card` against a server with the mock engine (`gaudium/tests/direct_routes.rs`).
 - On the card: the measurements above.
 
 ## What remains

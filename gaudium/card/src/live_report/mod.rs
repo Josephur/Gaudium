@@ -129,7 +129,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::thread;
-use std::thread::JoinHandle;
+use gaudium_base::threads::{self, JoinHandle};
 #[cfg(test)]
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

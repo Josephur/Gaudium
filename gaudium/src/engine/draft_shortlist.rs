@@ -526,7 +526,7 @@ pub fn pack_shortlist_head_fp8_with_threads(
     if threads == 1 || rows_per_chunk >= v_res {
         pack_chunk(&mut w_fp8, &mut w_scale_bf16, ordered_ids);
     } else {
-        std::thread::scope(|scope| -> Result<(), String> {
+        crate::threads::scope_result(|scope| -> Result<(), String> {
             let mut chunks = w_fp8
                 .chunks_mut(rows_per_chunk * dim)
                 .zip(w_scale_bf16.chunks_mut(rows_per_chunk))
@@ -541,7 +541,7 @@ pub fn pack_shortlist_head_fp8_with_threads(
             }
             let mut failed = false;
             for h in handles {
-                if h.join().is_err() {
+                if crate::threads::wait(h).is_err() {
                     failed = true;
                 }
             }

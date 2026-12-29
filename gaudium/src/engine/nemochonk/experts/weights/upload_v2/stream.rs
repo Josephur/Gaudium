@@ -504,7 +504,7 @@ fn pack_v2_expert_range(
     } else {
         let mut slots: Vec<Option<V2Fp8ExpertPacked>> = (0..n).map(|_| None).collect();
         let per = n.div_ceil(threads).max(1);
-        std::thread::scope(|sc| -> Result<(), String> {
+        crate::threads::scope_result(|sc| -> Result<(), String> {
             let mut handles = Vec::new();
             for (ci, out_chunk) in slots.chunks_mut(per).enumerate() {
                 let s0 = ci * per;
@@ -526,7 +526,7 @@ fn pack_v2_expert_range(
                 }));
             }
             for h in handles {
-                h.join().map_err(|_| "V2 FP8 pack thread panicked".to_string())??;
+                crate::threads::wait(h).map_err(|_| "V2 FP8 pack thread panicked".to_string())??;
             }
             Ok(())
         })?;
@@ -640,20 +640,19 @@ fn run_v2_sync_assembly(
         fill_w2_meta();
         return Ok(());
     }
-    std::thread::scope(|sc| {
+    crate::threads::scope_result(|sc| {
         let h1 = sc.spawn(fill_w2_codes);
         let r2 = if threads >= 3 {
             let h2 = sc.spawn(fill_w1);
             fill_w2_meta();
-            h2.join()
+            crate::threads::wait(h2)
                 .map_err(|_| "V2 sync w1 assembly thread panicked".to_string())
         } else {
             fill_w1();
             fill_w2_meta();
             Ok(())
         };
-        let r1 = h1
-            .join()
+        let r1 = crate::threads::wait(h1)
             .map_err(|_| "V2 sync w2 assembly thread panicked".to_string());
         r1?;
         r2?;
@@ -774,7 +773,7 @@ pub(super) fn emit_v2_pool(
                     (0..packed.len()).map(|_| None).collect();
                 let per = packed.len().div_ceil(threads).max(1);
                 let packed_ref = &packed;
-                std::thread::scope(|sc| -> Result<(), String> {
+                crate::threads::scope_result(|sc| -> Result<(), String> {
                     let mut hs = Vec::new();
                     for (ci, out_c) in slots.chunks_mut(per).enumerate() {
                         let s0 = ci * per;
@@ -787,7 +786,7 @@ pub(super) fn emit_v2_pool(
                         }));
                     }
                     for h in hs {
-                        h.join().map_err(|_| "V2 expand_kn thread panicked".to_string())??;
+                        crate::threads::wait(h).map_err(|_| "V2 expand_kn thread panicked".to_string())??;
                     }
                     Ok(())
                 })?;

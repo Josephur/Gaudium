@@ -1094,7 +1094,7 @@ pub fn encode_tiled_4e_bf16_parallel(
         return encode_tiled_4e_bf16(weights, rows, cols, tile_rows);
     }
     let chunk_len = specs.len().div_ceil(workers);
-    let results: Vec<Result<Vec<Lbf16Tile>, String>> = std::thread::scope(|sc| {
+    let results: Vec<Result<Vec<Lbf16Tile>, String>> = crate::threads::scope(|sc| {
         let handles: Vec<_> = specs
             .chunks(chunk_len)
             .map(|chunk| {
@@ -1120,11 +1120,11 @@ pub fn encode_tiled_4e_bf16_parallel(
         handles
             .into_iter()
             .map(|h| {
-                h.join()
+                crate::threads::wait(h)
                     .unwrap_or_else(|_| Err("LBF16 worker thread panicked".into()))
             })
             .collect()
-    });
+    })?;
     let mut tiles = Vec::with_capacity(specs.len());
     for part in results {
         tiles.extend(part?);
@@ -1174,7 +1174,7 @@ pub fn encode_tiled_kn_from_nk_4e_bf16_parallel(
         return encode_tiled_kn_from_nk_4e_bf16(weights_nk, n, k, tile_n);
     }
     let chunk_len = specs.len().div_ceil(workers);
-    let results: Vec<Result<Vec<Lbf16Tile>, String>> = std::thread::scope(|sc| {
+    let results: Vec<Result<Vec<Lbf16Tile>, String>> = crate::threads::scope(|sc| {
         let handles: Vec<_> = specs
             .chunks(chunk_len)
             .map(|chunk| {
@@ -1216,11 +1216,11 @@ pub fn encode_tiled_kn_from_nk_4e_bf16_parallel(
         handles
             .into_iter()
             .map(|h| {
-                h.join()
+                crate::threads::wait(h)
                     .unwrap_or_else(|_| Err("LBF16 worker thread panicked".into()))
             })
             .collect()
-    });
+    })?;
     let mut tiles = Vec::with_capacity(specs.len());
     for part in results {
         tiles.extend(part?);
