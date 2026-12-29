@@ -1303,10 +1303,10 @@ fn an_owner_tells_its_own_error_and_those_of_its_close() {
     }
 }
 
-/// A cause that several steps give is not told again without its step.
+/// A cause that several steps give is told with its step, and no step ahead of an earlier one.
 #[cfg(test)]
 #[test]
-fn an_owner_tells_a_cause_that_its_close_repeats_once() {
+fn an_owner_tells_a_repeated_cause_with_its_step_and_in_order() {
     const LOST: &str = "completion timeout";
     let close = |work: &str, nic: Option<&str>, session: Option<&str>| {
         // (a load notes a failed session before it closes)
@@ -1323,6 +1323,11 @@ fn an_owner_tells_a_cause_that_its_close_repeats_once() {
     assert_eq!(close(LOST, Some(LOST), Some(LOST)), "Direct NIC close: completion timeout; then Direct-SCAL close: completion timeout");
     let nested = "verify, Direct NIC close: completion timeout";
     assert_eq!(close(nested, Some(LOST), Some("free")), "verify, Direct NIC close: completion timeout; then Direct-SCAL close: free");
+    // the session repeats the cause of the work, and the readouts failed for another one in between
+    const NIC: &str = "mailbox did not settle";
+    assert_eq!(close(LOST, Some(NIC), Some(LOST)), "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: completion timeout");
+    assert_eq!(close(LOST, Some(NIC), Some(NIC)), "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: mailbox did not settle");
+    assert_eq!(close(LOST, Some(NIC), None), "completion timeout; then Direct NIC close: mailbox did not settle");
 }
 
 #[cfg(test)]
