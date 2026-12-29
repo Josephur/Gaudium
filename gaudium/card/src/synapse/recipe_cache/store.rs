@@ -1,9 +1,6 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 use super::sha256::Sha256;
 
@@ -12,29 +9,9 @@ use super::sha256::Sha256;
 // ============================================================================
 
 /// Extension of a cached recipe file.
-pub const RECIPE_EXT: &str = ".recipe";
+const RECIPE_EXT: &str = ".recipe";
 /// Extension of a cached recipe's SHA-256 sidecar.
-pub const SHA256_EXT: &str = ".sha256";
-
-/// Entries (`<name>-<hash>`) this process has loaded, looked up or written: a trim run by this
-/// process never removes them (`recipe_trim`).
-pub fn in_use_registry() -> &'static Mutex<BTreeSet<String>> {
-    static IN_USE: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
-    IN_USE.get_or_init(|| Mutex::new(BTreeSet::new()))
-}
-
-fn note_in_use(stem: &str) {
-    let mut set = in_use_registry().lock().unwrap_or_else(|p| p.into_inner());
-    if !set.contains(stem) {
-        set.insert(stem.to_owned());
-    }
-}
-
-/// Sets a file's modification time to now. Recency of cache entries is kept this way rather than
-/// in access times, which `noatime` / `relatime` mounts do not keep.
-fn touch(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.set_modified(SystemTime::now())
-}
+const SHA256_EXT: &str = ".sha256";
 
 /// A fixed shard's writer lock. Its staging directory can only be used while this lock lives.
 pub(in crate::synapse) struct CompileLock {
@@ -50,7 +27,7 @@ impl Drop for CompileLock {
     }
 }
 
-pub(super) fn file_sha256(path: &Path) -> io::Result<String> {
+fn file_sha256(path: &Path) -> io::Result<String> {
     let mut input = fs::File::open(path)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 64 * 1024];
@@ -113,50 +90,17 @@ impl RecipeCache {
         Some(root.join(format!("{}{SHA256_EXT}", Self::stem(name, fingerprint_hex))))
     }
 
-    /// Marks the entry as held by this process before it is written, so a trim in this process
-    /// leaves a recipe that is being serialized alone.
-    pub fn mark_in_use(&self, name: &str, fingerprint_hex: &str) {
-        if self.root.is_some() {
-            note_in_use(&Self::stem(name, fingerprint_hex));
-        }
-    }
-
     /// Returns cached recipe path iff the `.recipe` file exists and matches its stored `.sha256`
-    /// without marking the entry held in `IN_USE` or bumping sidecar recency (for non-resident
-    /// workspace-size inspection that must stay evictable under `--cache-max-gb`).
-    pub fn lookup_verified_readonly(
-        &self,
-        name: &str,
-        fingerprint_hex: &str,
-    ) -> Option<PathBuf> {
+    /// digest.
+    pub fn lookup_verified(&self, name: &str, fingerprint_hex: &str) -> Option<PathBuf> {
         let rpath = self.recipe_path(name, fingerprint_hex)?;
         let mpath = self.meta_path(name, fingerprint_hex)?;
         self.verified_path(rpath, &mpath)
     }
 
-    /// Returns cached recipe path iff the `.recipe` file exists and matches its stored `.sha256`.
-    ///
-    /// A hit sets the sidecar's modification time to now (the entry's recency for trims). The
-    /// entry is marked as held by this process before anything is read, so a trim in this
-    /// process either removed it before (a miss) or keeps it. A trim in another process may
-    /// remove the files at any moment: a file that is gone fails its read (a miss), and the bytes
-    /// that were read are checked against the sidecar. Writers publish only complete files. The
-    /// caller loads the recipe again by its path; a file removed after this check fails that
-    /// load, which callers take as a miss as well.
-    pub fn lookup_verified(&self, name: &str, fingerprint_hex: &str) -> Option<PathBuf> {
-        let rpath = self.recipe_path(name, fingerprint_hex)?;
-        let mpath = self.meta_path(name, fingerprint_hex)?;
-        note_in_use(&Self::stem(name, fingerprint_hex));
-        let path = self.verified_path(rpath, &mpath)?;
-        let _ = touch(&mpath);
-        Some(path)
-    }
-
-    /// Check the digest without loading the recipe or protecting it from evictions.
+    /// Check the digest without deserializing the recipe.
     pub fn contains_verified(&self, name: &str, fp: &str) -> bool {
-        self.recipe_path(name, fp)
-            .zip(self.meta_path(name, fp))
-            .is_some_and(|(recipe, meta)| self.verified_path(recipe, &meta).is_some())
+        self.lookup_verified(name, fp).is_some()
     }
 
     fn verified_path(&self, recipe: PathBuf, meta: &Path) -> Option<PathBuf> {
@@ -199,29 +143,6 @@ impl RecipeCache {
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(e),
         }
-    }
-
-    /// Reclaim interrupted staging from an earlier run. A locked shard belongs to a live
-    /// writer, including writers in a different PID namespace.
-    pub fn reclaim_abandoned_stages(&self) -> io::Result<()> {
-        let Some(root) = &self.root else { return Ok(()) };
-        let locks = root.join(".compile-locks");
-        if locks.is_dir() {
-            for item in fs::read_dir(&locks)? {
-                let item = item?;
-                let name = item.file_name();
-                if let Some(shard) = name.to_str()
-                    .and_then(|n| n.strip_suffix(".stage"))
-                    .filter(|stem| stem.len() == 2)
-                    .and_then(|stem| u8::from_str_radix(stem, 16).ok())
-                {
-                    if let Some(lock) = Self::try_shard(&locks, shard)? {
-                        remove_stage(&lock.stage)?;
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Publish a complete serialized recipe and its digest while holding the writer lock.

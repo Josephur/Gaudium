@@ -832,7 +832,7 @@ Serve options:
                         262144 per slot); an embedding model's input limit is not split
   --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)
                         and cache DSpine tables for Qwen. Serving ignores the legacy
-                        GAUDIUM_RECIPE_CACHE setting for recipe preparation and trim.
+                        GAUDIUM_RECIPE_CACHE setting.
   --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.
                         Edited weight views still use --cache-dir.
   --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.

@@ -274,24 +274,6 @@ pub fn load_cached_parallel<F>(
 where
     F: Fn(usize) -> GraphBuilder + Sync,
 {
-    load_cached_parallel_held(n, threads, api, cache, driver_version, build, |_| true)
-}
-
-/// Like [`load_cached_parallel`], but registers an entry as held in `IN_USE` and updates its
-/// recency sidecar only when `hold(i)` is true (non-resident inspection entries stay evictable).
-pub fn load_cached_parallel_held<F, H>(
-    n: usize,
-    threads: usize,
-    api: &Arc<SynapseApi>,
-    cache: &RecipeCache,
-    driver_version: &str,
-    build: F,
-    hold: H,
-) -> Vec<CachedRecipe>
-where
-    F: Fn(usize) -> GraphBuilder + Sync,
-    H: Fn(usize) -> bool + Sync,
-{
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     let slots: Vec<Mutex<Option<CachedRecipe>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -301,7 +283,7 @@ where
         if i >= n {
             break;
         }
-        let res = build(i).load_cached_with_hold(api, cache, driver_version, hold(i));
+        let res = build(i).load_cached(api, cache, driver_version);
         *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(res);
     };
     let threads = threads.clamp(1, n.max(1));
