@@ -84,7 +84,7 @@ decoder=$(tools/rattle/native decoder-check)
 "$decoder" --engine "$engine"
 ```
 
-This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set, and an SDK host adapter that none of the C compilers listed there made. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
 
 The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete. `packaging/engine.py` holds the choice of the release executable and the way back ([releasing](releasing.md#the-choice-of-the-release-executable)).
 
@@ -1859,11 +1859,6 @@ Qwen prefill environment variables:
                         of four 512-row tiles with BF16 KV and converted
                         weights using one final row (default 1, 0 disables).
                         Keep narrow tiles for cache stops, images and steering.
-
-Gemma 4 environment variables:
-  GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
-                        --parallel > 1 require row). Changes compiled graphs; streams may
-                        differ between settings at exact BF16 logit ties.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_AMAX_BF16  1: decode the 4-bit expert matrices with their per-expert scale terms

@@ -141,7 +141,7 @@ mod tests {
         let report = memory_plan(&plan, config, cache, bytes, 0).unwrap();
         assert_eq!(
             report.totals().into_iter().sum::<u64>(),
-            config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT
+            session_size::bytes(&reserved(config).unwrap())
         );
         assert!(memory_plan(&plan, config, cache, config.hbm_bytes, 0).is_err());
     }

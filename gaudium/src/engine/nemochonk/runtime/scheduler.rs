@@ -1575,7 +1575,7 @@ pub(crate) fn serve_lane_feed_with_vision(
     let rings = &cluster.rings;
     let live = &*cluster.live;
 
-    let run_res: Result<(), String> = std::thread::scope(|scope| {
+    let run_res: Result<(), String> = crate::threads::scope_result(|scope| {
         let mut pump_handles = Vec::with_capacity(n_stages);
         for (rank, (m, rx)) in cluster.members.iter_mut().zip(stage_rxs).enumerate() {
             let sock = &m.sock;
@@ -2089,7 +2089,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                 stage_txs[0]
                                     .send(Microbatch::EncodeImages { images: req_imgs })
                                     .map_err(|_| "rank 0 pump exited during EncodeImages".to_string())?;
-                                match done_rx.recv() {
+                                match crate::threads::recv(&done_rx) {
                                     Ok(Ok((0, WorkerReply::ImagesEncoded { embeddings_bf16, .. }, _))) => {
                                         Ok(embeddings_bf16)
                                     }
@@ -2121,7 +2121,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                 }
                                 let mut per_rank: Vec<Option<Vec<Vec<u16>>>> = vec![None; n_stages];
                                 for _ in 0..dispatched {
-                                    match done_rx.recv() {
+                                    match crate::threads::recv(&done_rx) {
                                         Ok(Ok((
                                             r,
                                             WorkerReply::ImagesEncoded { embeddings_bf16, .. },
@@ -3017,7 +3017,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             // the last held step when no card has a reply outstanding.
             stats.paced_waits += u64::from(wake.is_some());
             let first = match wake {
-                None => done_rx.recv().map_err(|_| ()),
+                None => crate::threads::recv(&done_rx).map_err(|_| ()),
                 Some(us) => match done_rx.recv_timeout(std::time::Duration::from_micros(us)) {
                     Ok(msg) => Ok(msg),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -3488,7 +3488,7 @@ pub(crate) fn serve_lane_feed_with_vision(
         // Drop stage senders so all N pump threads finish cleanly.
         drop(stage_txs);
         for h in pump_handles {
-            let _ = h.join();
+            let _ = crate::threads::wait(h);
         }
         match fatal {
             Some(e) => {

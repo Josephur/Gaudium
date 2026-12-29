@@ -246,7 +246,8 @@ pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
 /// Like [`serving_bytes`], sizing offline against an explicit card HBM capacity (`card_dram_bytes`)
 /// instead of probing a local control node.
 pub(crate) fn serving_bytes_for_dram(cfg: &EngineConfig, nic: bool, card_dram_bytes: u64) -> Reply<u64> {
-    Ok(admit_with_budget(cfg, Path::new(""), nic, None, direct_hbm::limit_of(card_dram_bytes))?.total)
+    let budget = direct_hbm::limit_with_cap(card_dram_bytes, cfg.hbm_limit_bytes);
+    Ok(admit_with_budget(cfg, Path::new(""), nic, None, budget)?.total)
 }
 
 /// What [`admit`] refuses of a load of `cfg`, before its worker is started. Where the card of the load

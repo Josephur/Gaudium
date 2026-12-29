@@ -200,6 +200,68 @@ fn buckets_flag_is_retired_without_staging_firmware() {
     );
 }
 
+/// `--q4-nic-profile preflight-lanes` for the profile at `root`, as a server's start runs it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn preflight_lanes(root: &std::path::Path) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .env_remove("HABANA_SCAL_DEBUG_BIN_PATH")
+        .env("SCAL_CFG_OVERRIDE_PATH", root.join("config.json"))
+        .env("HABANA_SCAL_BIN_PATH", root.join("images"))
+        .args(["--q4-nic-profile", "preflight-lanes"])
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The environment only names a profile: its files decide.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn lanes_preflight_reads_the_profile_the_environment_names() {
+    let root = std::env::temp_dir().join(format!("gaudium-preflight-lanes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let refused = |what: &str| {
+        let (code, said) = preflight_lanes(&root);
+        assert_eq!(code, Some(2), "{what}: {said}");
+        for part in ["NIC PROFILE FAIL: ", "--q4-direct-nic", root.to_str().unwrap()] {
+            assert!(said.contains(part), "{what}: {said}");
+        }
+    };
+    refused("no directory");
+    std::fs::create_dir_all(root.join("images")).unwrap();
+    refused("an empty directory");
+    std::fs::write(root.join("config.json"), "{}").unwrap();
+    std::fs::write(root.join("images/eng_g2cf_mme.bin"), [0; 64]).unwrap();
+    refused("a foreign patch and image");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Needs a staged profile of this release, named by `SCAL_CFG_OVERRIDE_PATH` and `HABANA_SCAL_BIN_PATH`,
+/// and the SDK it was staged on. It opens no card.
+#[test]
+#[ignore = "needs a staged profile of this release and the SDK"]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn lanes_preflight_takes_a_valid_profile_and_no_changed_copy() {
+    let config = std::path::PathBuf::from(std::env::var_os("SCAL_CFG_OVERRIDE_PATH").expect("SCAL_CFG_OVERRIDE_PATH"));
+    let root = config.parent().unwrap();
+    let (code, said) = preflight_lanes(root);
+    assert_eq!(code, Some(0), "{said}");
+
+    let copy = std::env::temp_dir().canonicalize().unwrap().join(format!("gaudium-changed-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&copy);
+    assert!(Command::new("cp").arg("-a").arg(root).arg(&copy).status().unwrap().success());
+    assert_eq!(preflight_lanes(&copy).0, Some(0), "the copy is as good as the profile");
+    let patch = std::fs::read_to_string(copy.join("config.json")).unwrap();
+    std::fs::write(copy.join("config.json"), format!("{patch} ")).unwrap();
+    assert_eq!(preflight_lanes(&copy).0, Some(2), "a changed patch");
+    std::fs::write(copy.join("config.json"), patch).unwrap();
+    let image = copy.join("images/eng_g2cf_mme.bin");
+    let mut bytes = std::fs::read(&image).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&image, bytes).unwrap();
+    assert_eq!(preflight_lanes(&copy).0, Some(2), "a changed image");
+    std::fs::remove_dir_all(&copy).unwrap();
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn direct_nic_discovery_is_explicit_and_cannot_start_via_wave() {
@@ -408,8 +470,9 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
     );
     for (extra, selectors, expected) in [
         // The switch applies to every Direct Qwen4 alias and stops none: each selection reaches the
-        // deliberately absent deployment. Lanes read their prompts in the same tiles (without
-        // single-lane reader/plan selectors, which the multi-lane batch worker does not consume).
+        // deliberately absent checkpoint. Lanes read their prompts in the same tiles (without
+        // single-lane reader/plan selectors, which the multi-lane batch worker does not consume). The
+        // mock engine takes any file for H6. Without one the start ends before it reads the switch.
         (vec!["--parallel", "a=2", "--parallel", "b=2"], false, "applies to: a, b\n"),
         (vec!["--parallel", "b=2"], false, "applies to: a, b\n"),
         // A one-lane alias takes it with or without a drafter, at any context: its verifier plans
@@ -418,13 +481,13 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
         (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=1048576"], true, "applies to: a, b\n"),
         (vec!["--draft-model", "b=d"], true, "needs an H6 file"),
     ] {
+        let h6 = if expected.contains("H6") { &["absent-h6"][..] } else { &["Cargo.toml", "--mock-engine"] };
         let mut cmd = command();
         cmd.args([
             "--serve", "--lazy", "--model", "a=missing",
             "--model", "b=missing", "--parallel", "1", "--max-ctx", "4096",
-            "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-model", "b",
-            "--kernels", "absent",
-        ]);
+            "--q4-direct-model", "a", "--q4-direct-model", "b", "--kernels", "absent", "--q4-direct",
+        ]).args(h6);
         if selectors {
             cmd.args(["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]);
         }
@@ -462,7 +525,7 @@ fn prompt_commit_by_default_stops_no_other_start() {
     // the aliases it applies to are named as with 1
     let stderr = run(&[
         "--serve", "--lazy", "--model", "a=missing", "--parallel", "1", "--max-ctx", "4096",
-        "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
+        "--q4-direct", "Cargo.toml", "--mock-engine", "--q4-direct-model", "a", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
     ], None);
     assert!(stderr.contains("applies to: a\n"), "{stderr}");
 }

@@ -9,17 +9,24 @@ import identity
 
 CRATES = ("g2cf_proto", "g2cf_mme_desc", "g2cf_exec")
 ADAPTER = "g2cf_exec_host.o"
-INPUTS = tuple(Path(f"{crate}.{ext}") for crate in CRATES for ext in identity.STD_EXTENSIONS)
-INPUTS += (Path(ADAPTER),)
+MODULES = tuple(Path(f"{crate}.{ext}") for crate in CRATES for ext in identity.STD_EXTENSIONS)
+INPUTS = MODULES + (Path(ADAPTER),)
 
 REPOSITORY = "https://github.com/Josephur/G2CFirm-SDK"
 # The commit of gaudium/Cargo.toml. SOURCE is the digest that the SDK's
-# scripts/openrattle_sdk.py computes for it. Change all three together.
-COMMIT = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9"
+# scripts/openrattle_sdk.py computes for it. Change all of them together.
+COMMIT = "e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339"
 # Only the engine-independent host libraries and adapter enter the link. Bind
 # their bytes separately from the manifest supplied by the build directory.
-SOURCE = "fa07b867fe0ee77db349fffe28c05aef85e649c7a2de04608bd7ee1d1ea4a664"
-ARTIFACTS = "9fa1be5b86c3434e23454e653b9243ba51fda95a6113aca49503b427abf23f4b"
+SOURCE = "1cc6222c5a043c1fe32cf8714cc88cd5c079b8ea3039d5a02e6f068250f2288a"
+# ARTIFACTS covers what OpenRattle compiles, which is the same on every host.
+ARTIFACTS = "7f5e0d74be39d4afb24a53faef70e8c7a8038265feceb7ce14380b91a2c81ea2"
+# The adapter is C and comes from the host's own compiler: each object that one
+# of ours makes of the pinned source, with the options of the SDK's script.
+ADAPTERS = {
+    "9c868fa103141f450e90b25999f8bf13f932dacf539b44ba22b79de62e100888": "Debian 14.2.0-19",
+    "c361c071a77666f93e767a64fc7cf65d89bbc7189500697ff4f07293f5b604d8": "Ubuntu 13.3.0-6ubuntu2~24.04.2",
+}
 
 
 def check_commit(manifest):
@@ -32,7 +39,7 @@ def check_commit(manifest):
             raise identity.IdentityError(
                 f"gaudium/Cargo.toml does not take {name} from the G2CFirm SDK commit {COMMIT} that "
                 "tools/rattle/native_sdk.py pins. Build that SDK with OpenRattle and update "
-                "COMMIT, SOURCE and ARTIFACTS there")
+                "COMMIT, SOURCE, ARTIFACTS and ADAPTERS there")
 
 
 def stage(directory, tool, work):
@@ -65,6 +72,12 @@ def stage(directory, tool, work):
         shutil.copyfile(source, target / path)
         if identity.sha256_file(target / path) != record["artifacts"].get(path.name):
             raise identity.IdentityError(f"G2CFirm SDK manifest mismatch for {path}")
-    if identity.sha256_tree(target, list(INPUTS)) != ARTIFACTS:
+    if identity.sha256_tree(target, list(MODULES)) != ARTIFACTS:
         raise identity.IdentityError("unrecognized G2CFirm SDK objects or build options")
+    adapter = identity.sha256_file(target / ADAPTER)
+    if adapter not in ADAPTERS:
+        raise identity.IdentityError(
+            f"unrecognized G2CFirm SDK host adapter {adapter}. If this host's C compiler is a new one, build "
+            f"the adapter of the SDK commit {COMMIT} with it again and add that digest to ADAPTERS in "
+            "tools/rattle/native_sdk.py")
     return target

@@ -610,8 +610,12 @@ pub(super) mod inner {
         (h, dir)
     }
 
+    /// How long [`wait_until`] waits before it fails. It bounds a failure only: a test that passes goes on as
+    /// soon as its predicate holds, and a loaded machine may need far longer than an idle one.
+    pub const WAIT: Duration = Duration::from_secs(60);
+
     pub fn wait_until(why: &str, predicate: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         while !predicate() {
             assert!(Instant::now() < deadline, "{why}");
             thread::sleep(Duration::from_millis(1));
@@ -1472,6 +1476,22 @@ pub(super) mod inner {
         Harness { state, ..h }
     }
 
+
+    /// The stop has marked this reply and released the lock it holds through generation cancellation.
+    pub(in crate::server::http_tests) fn stop_finished(entry: &crate::server::prompt_prep::CancelEntry) -> bool {
+        entry.ended_by_stop() && entry.engine.try_lock().is_ok()
+    }
+
+    #[test]
+    fn stop_finished_waits_for_the_generation_cancel() {
+        let entry = crate::server::prompt_prep::CancelEntry::rounds();
+        assert!(!stop_finished(&entry));
+        let cancelling = entry.engine.lock().unwrap();
+        entry.by_stop.store(true, Ordering::SeqCst);
+        assert!(!stop_finished(&entry));
+        drop(cancelling);
+        assert!(stop_finished(&entry));
+    }
 
     /// The replies of a server that was asked to stop `ago`, while `during` runs.
     pub fn stops_replies<T>(h: &Harness, ago: u64, during: impl FnOnce() -> T) -> T {

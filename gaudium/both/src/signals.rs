@@ -15,20 +15,74 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 static TERM_FLAG: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 static STOPS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[repr(C)]
+struct SignalState {
+    term_flag: AtomicBool,
+    stops: AtomicUsize,
+    from_outside: AtomicUsize,
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+// TODO(rusty-bends-overhaul): SignalState size, alignment and field offsets match panic_park_x86_64.S.
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<SignalState>() == 24);
+    assert!(align_of::<SignalState>() == 8);
+    assert!(offset_of!(SignalState, term_flag) == 0);
+    assert!(offset_of!(SignalState, stops) == 8);
+    assert!(offset_of!(SignalState, from_outside) == 16);
+};
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn signal_state_abi() -> (usize, usize, usize, usize) {
+    use std::mem::{offset_of, size_of};
+    (
+        offset_of!(SignalState, term_flag),
+        offset_of!(SignalState, stops),
+        offset_of!(SignalState, from_outside),
+        size_of::<SignalState>(),
+    )
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub(crate) fn arm_state() {
+    // SAFETY: `SIGNAL_STATE` is `'static` with interior-mutable atomics.
+    unsafe {
+        let _ = gaudium_signal_arm((&SIGNAL_STATE as *const SignalState).cast_mut());
+    }
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+static SIGNAL_STATE: SignalState = SignalState {
+    term_flag: AtomicBool::new(false),
+    stops: AtomicUsize::new(0),
+    from_outside: AtomicUsize::new(0),
+};
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn gaudium_signal_arm(state: *mut SignalState) -> usize;
+}
+
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 extern "C" fn on_term_signal(_sig: i32) {
     TERM_FLAG.store(true, Ordering::Relaxed);
     STOPS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The stop signals that did not come from this process itself.
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "rattle", not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 static FROM_OUTSIDE: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "rattle", not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 extern "C" fn on_term_from(signal: i32, info: *const crate::panic_guard::Info, _: *mut std::ffi::c_void) {
     if !crate::panic_guard::is_own(info) {
         FROM_OUTSIDE.fetch_add(1, Ordering::Relaxed);
@@ -38,13 +92,19 @@ extern "C" fn on_term_from(signal: i32, info: *const crate::panic_guard::Info, _
 
 /// Of [`stops_asked`], those that somebody else sent: not the panic guard's own. The kernel keeps only one of two
 /// that wait at the same time.
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub fn stops_from_outside() -> usize {
+    #[cfg(feature = "openrattle-native")]
+    return SIGNAL_STATE.from_outside.load(Ordering::Relaxed);
+    #[cfg(not(feature = "openrattle-native"))]
     FROM_OUTSIDE.load(Ordering::Relaxed)
 }
 
 /// The SIGINT / SIGTERM signals this process got.
 pub fn stops_asked() -> usize {
+    #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+    return SIGNAL_STATE.stops.load(Ordering::Relaxed);
+    #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
     STOPS.load(Ordering::Relaxed)
 }
 
@@ -78,9 +138,15 @@ pub fn claim_child_exits() -> std::io::Result<()> {
 
 #[allow(unsafe_code)]
 fn set_handlers() {
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+    {
+        // SAFETY: `SIGNAL_STATE` is `'static` with interior-mutable atomics; returns raw asm handler address.
+        let handler = unsafe { gaudium_signal_arm((&SIGNAL_STATE as *const SignalState).cast_mut()) };
+        return crate::panic_guard::set_raw_stop_handlers([SIGINT, SIGTERM], handler);
+    }
+    #[cfg(all(feature = "rattle", not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     return crate::panic_guard::set_stop_handlers([SIGINT, SIGTERM], on_term_from);
-    #[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64")))]
     // SAFETY: the handler only performs async-signal-safe atomic operations.
     unsafe {
         // The signal ABI takes either a C function address or a sentinel word.
@@ -101,7 +167,7 @@ fn ignore_broken_pipe() {
 
 /// Installs the stop-request handler for SIGINT / SIGTERM and clears any earlier request.
 pub fn install() {
-    TERM_FLAG.store(false, Ordering::Relaxed);
+    term_flag().store(false, Ordering::Relaxed);
     WANTED.store(true, Ordering::Relaxed);
     set_handlers();
 }
@@ -114,27 +180,30 @@ pub fn reassert() {
     if WANTED.load(Ordering::Relaxed) {
         set_handlers();
     }
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::reassert();
 }
 
 /// Asks this process to stop as SIGTERM from outside does. Takes no lock and no memory.
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn ask_for_stop() {
     if WANTED.load(Ordering::Relaxed) {
         crate::panic_guard::terminate_self();
     } else {
-        TERM_FLAG.store(true, Ordering::Relaxed);
+        term_flag().store(true, Ordering::Relaxed);
     }
 }
 
 /// True once SIGINT / SIGTERM has been received since the last `install`.
 pub fn term_requested() -> bool {
-    TERM_FLAG.load(Ordering::Relaxed)
+    term_flag().load(Ordering::Relaxed)
 }
 
 /// The stop-request flag itself, for APIs that take a cancellation `AtomicBool`.
 pub fn term_flag() -> &'static AtomicBool {
+    #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+    return &SIGNAL_STATE.term_flag;
+    #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
     &TERM_FLAG
 }
 

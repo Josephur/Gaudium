@@ -61,7 +61,7 @@ pub(super) const PREFIX_PART: &str = "kv-prefix";
 /// The memory report's line of the parked prompts.
 const PARK_PART: &str = "kv-park";
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
-use crate::engine::direct_owner::{load_failed, STOCK_RESERVE as SESSION_BYTES};
+use crate::engine::{direct_owner::load_failed, shared::session_size::STOCK_RESERVE as SESSION_BYTES};
 use crate::engine::direct_refusal;
 
 /// The drafter of `layout`, if it has one.
@@ -1185,7 +1185,7 @@ impl fusion::Fusion for Wire<'_> {
         self.reply
             .send(Ok(Event::Fusion(call, Some(tx))))
             .map_err(gone)?;
-        rx.recv().map_err(gone)?
+        crate::threads::recv(&rx).map_err(gone)?
     }
 }
 

@@ -242,15 +242,15 @@ impl DirectStageBackend {
             let dags_n = compiled.dags.len();
             let nodes = compiled.total_nodes;
             let prog_pages = compiled.command_pages;
-            if let Err((uninserted, msg)) = self.decode_packed_cache.try_insert_miss_if_idle(
+            let gone = Released::default();
+            let kept = self.decode_packed_cache.try_insert_miss_if_idle(
                 &live.sram_guard,
                 &mut live.session,
                 key,
                 compiled,
-            ) {
-                uninserted.release(&mut live.session);
-                return Err(format!("decode_packed_cache insert failed: {msg}"));
-            }
+                &gone,
+            );
+            inserted("decode_packed_cache", kept, &gone, |p| p.release(&mut live.session))?;
             if self.profile_enabled {
                 write_stage_stderr_line(&format!(
                     "[PROFILE packed-cache stage {}] MISS lanes={} rows={total_rows} | dags={dags_n} nodes={nodes} pages={prog_pages} prep={:.2}ms | cache_entries={} cache_pages={} free_pages={}\n",

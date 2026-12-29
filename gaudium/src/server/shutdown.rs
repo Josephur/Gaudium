@@ -307,13 +307,13 @@ pub(super) fn run_server_with_selection(
         // `--max-ctx` (or the model's own `--model-ctx`), the total of its parallel slots: each
         // slot's share, clamped to the model's own limit.
         let budget = ctx_budget::CtxBudget::of(&cfg, &entry.id);
+        let max_ctx = admission::served_max_ctx_over(&cfg, &entry.id, &entry.dir, budget);
         if !embed_settings_of(&cfg, &entry.id, &spec).is_ok_and(|(emb, _, _)| emb) {
             budget.per_slot().map_err(|e| format!("model '{}': {e}", entry.id))?;
-            if let Some(line) = budget.log_line(&entry.id) {
+            if let Some(line) = budget.log_line(&entry.id, max_ctx) {
                 eprintln!("{line}");
             }
         }
-        let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
         let mut vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
         // the graph engine of Gemma 4 reads images only
@@ -504,6 +504,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    let addr = if cfg.port == 0 {
+        listener.local_addr().map_err(|e| format!("bound address: {e}"))?.to_string()
+    } else {
+        addr
+    };
     let _ = listener.set_nonblocking(true);
 
     let n_models = models.len();
@@ -733,11 +738,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
 /// The end of a server that was asked to stop, or leaves. It says how it is until then, and ends by its
 /// limit whatever hangs.
-pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     let stopped = state.fault_exit.stop();
     let deadline = fault_exit::Deadline::new(state, stopped);
     let ends = AtomicBool::new(false);
-    thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         s.spawn(|| accept_while(state, listener, || !ends.load(Ordering::Acquire)));
         s.spawn(|| fault_exit::end_replies(state, stopped, &ends));
         // (also behind a panic, which would else wait for that thread for good)
@@ -770,7 +775,7 @@ pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_wo
 
 /// Closes the engine and whatever else the server runs. A panic in it, or a request that a panic ended,
 /// leaves no engine open: its worker would never be asked to close the card.
-pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let failed = |_| Err("the shutdown failed with a panic".to_string());
     let released = catch_unwind(AssertUnwindSafe(|| close_in_order(state, fusion_worker))).unwrap_or_else(failed);
@@ -793,7 +798,7 @@ pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<thread::Joi
     released
 }
 
-pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     state.fault_exit.begin();
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
     // Interrupt any lesson or turn prefill before joining the DFusion worker.
@@ -804,7 +809,7 @@ pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<thread
         cq.stop();
     }
     if let Some(worker) = fusion_worker {
-        let _ = worker.join();
+        let _ = crate::threads::wait(worker);
     }
     let released = state.park(false, "server shutdown");
     if let Some((_, runtime)) = &state.dfusion {

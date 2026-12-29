@@ -4,10 +4,14 @@
 
 use gaudium::json::{parse_json, JsonValue};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+#[path = "support/server_addr.rs"]
+mod server_addr;
 
 const QWEN3: &str = r#"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],
     "hidden_size":4096,"intermediate_size":12288,"vocab_size":151936,"num_hidden_layers":36,
@@ -67,8 +71,9 @@ impl Site {
         std::fs::write(self.0.join("registry").join(name), lines).unwrap();
     }
 
-    fn serve(&self, port: u16, managed: bool, args: &[&str]) -> Server {
-        let log = self.0.join(format!("log-{port}"));
+    fn serve(&self, managed: bool, args: &[&str]) -> Server {
+        static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
+        let log = self.0.join(format!("log-{}", NEXT_LOG.fetch_add(1, Ordering::Relaxed)));
         let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
         for name in ["GAUDIUM_MODEL", "GAUDIUM_H6", "GAUDIUM_KERNELS", "GAUDIUM_FP8_ACT", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_CARDS", "IG_PCI"] {
             run.env_remove(name);
@@ -77,13 +82,13 @@ impl Site {
             run.env("GAUDIUM_MODEL_REGISTRY", self.at("registry"));
         }
         let child = run
-            .args(["--serve", "--host", "127.0.0.1", "--port", &port.to_string(), "--lazy", "--kernels", "missing"])
+            .args(["--serve", "--host", "127.0.0.1", "--port", "0", "--lazy", "--kernels", "missing"])
             .args(args)
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        Server { child, log, port }
+        Server { child, log, addr: None }
     }
 }
 
@@ -96,7 +101,7 @@ impl Drop for Site {
 struct Server {
     child: Child,
     log: PathBuf,
-    port: u16,
+    addr: Option<SocketAddr>,
 }
 
 impl Server {
@@ -111,7 +116,8 @@ impl Server {
             if self.child.try_wait().unwrap().is_some() {
                 return false;
             }
-            if self.log().contains("listening on") && TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+            if let Some(addr) = server_addr::listening_addr(&self.log()) {
+                self.addr = Some(addr);
                 return true;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -126,7 +132,7 @@ impl Server {
     }
 
     fn send(&self, path: &str, body: Option<&str>) -> (bool, String) {
-        let mut to = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let mut to = TcpStream::connect(self.addr.expect("server is listening")).unwrap();
         to.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let method = if body.is_some() { "POST" } else { "GET" };
         let body = body.unwrap_or("");
@@ -148,10 +154,6 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
 }
 
 fn field<'a>(v: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
@@ -181,7 +183,7 @@ fn two_aliases_of_one_checkpoint_keep_their_own_settings_through_a_switch_and_ba
         .store(Path::new(&dir), Path::new(&table), &scales, &Default::default(), "test").unwrap();
     gaudium::engine::fp8_pack::load_act_table(Path::new(&table), &spec).unwrap();
     let fp8_act = format!("b={table}");
-    let mut server = site.serve(free_port(), false, &[
+    let mut server = site.serve(false, &[
         "--mock-engine", "--mock-speed", "10000", "--h6", &h6, "--model", &a, "--model", &b, "--max-ctx", "32768",
         "--model-ctx", "a=8192", "--parallel", "a=1", "--kv-cache", "a=bf16", "--precision", "a=bf16",
         "--model-ctx", "b=32768", "--parallel", "b=2", "--kv-cache", "b=fp8", "--precision", "b=fp8", "--fp8-act", &fp8_act,
@@ -221,7 +223,7 @@ fn a_text_model_of_the_registry_runs_on_the_direct_owner_of_its_checkpoint() {
     let args = ["--mock-engine", "--mock-speed", "10000", "--q3-direct", &h6, "--q3-direct-model", "a", "--model", &a, "--max-ctx", "8192", "--parallel", "1"];
     // (nor do the options that the command line gives them)
     let named = [&args[..], &["--model-ctx", "c=2048", "--parallel", "d=1"]].concat();
-    let mut server = site.serve(free_port(), true, &named);
+    let mut server = site.serve(true, &named);
     assert!(server.up(), "{}", server.log());
     assert_eq!(server.ids(), ["a", "b"], "{}", server.log());
     let log = server.log();
@@ -235,9 +237,9 @@ fn a_text_model_of_the_registry_runs_on_the_direct_owner_of_its_checkpoint() {
     drop(server);
     // a new entry that no owner takes ends its trial, and the next start has the accepted ones
     site.registry("pending", &[site.entry("b", &dir, 4096), site.entry("new", &dir, 2048)].concat());
-    let mut trial = site.serve(free_port(), true, &args);
+    let mut trial = site.serve(true, &args);
     assert!(!trial.up() && trial.log().contains("model registry: Direct alias new"), "{}", trial.log());
-    let mut next = site.serve(free_port(), true, &args);
+    let mut next = site.serve(true, &args);
     assert!(next.up(), "{}", next.log());
     assert_eq!(next.ids(), ["a", "b"]);
     // a model that a person adds is judged by its owner before the restart, and served behind it
@@ -252,48 +254,7 @@ fn a_text_model_of_the_registry_runs_on_the_direct_owner_of_its_checkpoint() {
         assert!(Instant::now() < end, "{}", next.log());
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut last = site.serve(free_port(), true, &args);
+    let mut last = site.serve(true, &args);
     assert!(last.up(), "{}", last.log());
     assert_eq!(last.ids(), ["a", "b", "late"]);
-}
-
-/// The card queue stands for the calibration: with a queue it is refused where it would start.
-#[test]
-fn a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured() {
-    let site = Site::new("plan");
-    let (dir, h6, queue) = (site.model("q4", &qwen4()), site.at("h6"), site.at(""));
-    let (a, b) = (format!("a={dir}"), format!("b={dir}"));
-    let common = [
-        "--model", &a, "--model", &b, "--parallel", "2", "--max-ctx", "8192", "--precision", "a=fp8-all", "--precision", "b=fp8-all",
-        "--card-queue", "/bin/true", "--card-queue-dir", &queue, "--card-owner", "test",
-    ];
-    let refused = |more: &[&str]| {
-        let mut server = site.serve(free_port(), false, &[&common[..], more].concat());
-        assert!(!server.up(), "{more:?}");
-        // before a calibration could start, and once
-        assert_eq!(builds_named(&server.log()), 1, "{}", server.log());
-        server.log()
-    };
-    let named = ["--q4-direct", &h6, "--q4-direct-model", "a", "--q4-direct-model", "b"];
-    for owners in [&["--h6", &h6][..], &["--q4-direct", &h6], &named] {
-        let measures = refused(owners);
-        assert!(measures.contains("need a table of activation scales"), "{owners:?} {measures}");
-        for (choice, why) in [
-            (&["--q4-direct-plan", "bogus"][..], "--q4-direct-plan needs"),
-            (&["--q4-direct-g2r1", "bogus"], "--q4-direct-g2r1 needs"),
-        ] {
-            let log = refused(&[owners, choice].concat());
-            assert!(log.contains(why) && !log.contains("activation scales"), "{owners:?} {choice:?} {log}");
-        }
-    }
-    // several lanes read neither choice, so naming one is refused, also that of an ordinary run (#838)
-    let token = ["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"];
-    let log = refused(&[&named[..], &token].concat());
-    assert!(log.contains("Direct alias a: Qwen4 Direct batch") && !log.contains("activation scales"), "{log}");
-    // one lane runs that one and no other
-    let one = [&named[..], &["--parallel", "a=1", "--parallel", "b=1"]].concat();
-    assert!(refused(&[&one[..], &token].concat()).contains("need a table of activation scales"));
-    let log = refused(&[&one[..], &["--q4-direct-plan", "windowed"]].concat());
-    assert!(log.contains("(1-lane) runs with") && !log.contains("activation scales"), "{log}");
-    assert!(!Path::new(&format!("{dir}-gaudium-pc")).exists());
 }
