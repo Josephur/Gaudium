@@ -553,8 +553,8 @@ pub(super) fn can_score_rows(p: &Qwen3GenParams) -> bool {
 }
 
 /// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
-/// NIC cores is on, and with a log-probability tap when a capture wants each token's own
-/// log-probability as a label (greedy requests: the top-1 probability). A greedy teacher-forced
+/// NIC cores is on. NemoChonk also keeps its existing capture log-probability tap. The Direct
+/// hidden-row capture leaves the sampler's readout options alone. A greedy teacher-forced
 /// run (`--force-tokens-file`) with no penalty, bias or grammar always has a log-probability tap
 /// (returned third, the capture's when there is one): the log-probability of each forced token
 /// under the softmax of the whole row, from which its NLL is reported, with the `top` likeliest.
@@ -562,6 +562,7 @@ pub(super) fn tapped_params(
     params: &Qwen3GenParams,
     rows: Option<&gaudium::logprobs::RowFile>,
     top: u64,
+    nemo_capture_logprobs: bool,
 ) -> (
     Qwen3GenParams,
     Option<gaudium::nic::insight::InsightTap>,
@@ -571,7 +572,7 @@ pub(super) fn tapped_params(
     let mut p = params.clone();
     let tap = (o.radar || o.asks_probes() || o.asks_steer()).then(gaudium::nic::insight::InsightTap::new);
     p.insight = tap.clone();
-    if o.capture_dir.is_some() && p.logprobs.is_none() {
+    if nemo_capture_logprobs && o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
     }
     // a teacher-forced run scores its forced tokens from the request's tap (the capture's, if it

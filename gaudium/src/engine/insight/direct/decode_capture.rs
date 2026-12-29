@@ -1,0 +1,341 @@
+//! Capture the committed BF16 rows that a Direct model already retains until its next decode.
+
+use super::{TapSource, View, source::Step};
+use crate::core::kv_cache;
+use crate::engine::insight::{TapModel, tap_file};
+use crate::nic::options::{self, CAPTURE_FLAG, Options, TapKind};
+use g2cf_exec::runtime::dag::DagSession;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::path::PathBuf;
+
+pub(crate) struct Plan {
+    dir: PathBuf,
+    geometry: tap_file::Geometry,
+    hidden_stride: u64,
+    tensors: Vec<(String, u32)>,
+}
+
+impl Plan {
+    pub(crate) fn selected(
+        model: &TapModel,
+        lanes: u64,
+        bf16: bool,
+    ) -> Result<Option<Self>, String> {
+        Self::select(options::get(), model, lanes, bf16)
+    }
+
+    fn select(
+        opts: &Options,
+        model: &TapModel,
+        lanes: u64,
+        bf16: bool,
+    ) -> Result<Option<Self>, String> {
+        let Some(dir) = &opts.capture_dir else {
+            return Ok(None);
+        };
+        if lanes != 1 || !bf16 || !model.hidden_bf16 {
+            return Err(format!(
+                "{CAPTURE_FLAG} for {} Direct requires a one-lane BF16 generation load",
+                model.family
+            ));
+        }
+        let tensors = opts.capture_tensors.iter().map(|name| {
+            match options::parse_tensor(name) {
+                Some((unit, TapKind::Hidden)) if unit < model.units && *name == model.tensor_name(unit, TapKind::Hidden) => {
+                    Ok((name.clone(), u32::try_from(unit).map_err(|_| "tap unit exceeds file format")?))
+                }
+                _ => Err(format!("{CAPTURE_FLAG} for {} Direct cannot capture {name}: select a post-layer hidden row of this checkpoint", model.family)),
+            }
+        }).collect::<Result<Vec<_>, String>>()?;
+        if tensors.is_empty() {
+            return Err(format!(
+                "{CAPTURE_FLAG} requires at least one decode tensor"
+            ));
+        }
+        let dim = |n| u32::try_from(n).map_err(|_| "tap geometry exceeds file format".to_string());
+        Ok(Some(Self {
+            dir: dir.clone(),
+            geometry: tap_file::Geometry {
+                hidden: dim(model.hidden)?,
+                kv_heads: dim(model.nkv)?,
+                query_heads_per_kv_head: dim(model.gq)?,
+                head_dim: dim(model.dh)?,
+                kv_elem_bytes: dim(kv_cache::elem_bytes(model.kv_dtype))?,
+            },
+            hidden_stride: model.hidden_stride,
+            tensors,
+        }))
+    }
+
+    pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
+        let width_bytes = u64::from(self.geometry.hidden) * 2;
+        if width_bytes == 0 || width_bytes > self.hidden_stride {
+            return Err(format!("{CAPTURE_FLAG}: invalid stride of a hidden row"));
+        }
+        let mut planes = BTreeMap::new();
+        for width in source.widths() {
+            for &odd in source.parities() {
+                let row_views = self
+                    .tensors
+                    .iter()
+                    .map(|(_, unit)| {
+                        let view = source.hidden(u64::from(*unit), 0, width, odd)?;
+                        checked(view, width, width_bytes, self.hidden_stride)?;
+                        Ok(view)
+                    })
+                    .collect::<Result<_, String>>()?;
+                planes.insert((width, odd), row_views);
+            }
+        }
+        if planes.is_empty() {
+            return Err(format!("{CAPTURE_FLAG}: no bound decode width"));
+        }
+        fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("{CAPTURE_FLAG}: {}: {e}", self.dir.display()))?;
+        let (path, file) = tap_file::open_numbered(&self.dir)
+            .map_err(|e| format!("{CAPTURE_FLAG}: {}: {e}", self.dir.display()))?;
+        let tensors = self
+            .tensors
+            .iter()
+            .map(|(name, unit)| (name, TapKind::Hidden, *unit));
+        let writer = tap_file::Writer::new(file, self.geometry, tensors)
+            .map_err(|e| format!("{CAPTURE_FLAG}: {}: {e}", path.display()))?;
+        Ok(Capture {
+            writer,
+            path,
+            planes,
+            row_bytes: width_bytes,
+            stride: self.hidden_stride,
+        })
+    }
+}
+
+// TODO(rusty-bends-overhaul): the visible bytes of every bound row lie within both the tensor
+// view and its resident allocation, and fit in a GDMTAPS1 record.
+fn checked((buffer, span): View, width: u32, row_bytes: u64, stride: u64) -> Result<(), String> {
+    let extent = u64::from(width.saturating_sub(1))
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row_bytes));
+    let end = span
+        .address()
+        .checked_sub(buffer.address())
+        .and_then(|offset| offset.checked_add(span.bytes()));
+    if width == 0
+        || extent.is_none_or(|n| n > span.bytes())
+        || end.is_none_or(|end| end > buffer.bytes())
+        || row_bytes
+            .checked_mul(u64::from(width))
+            .is_none_or(|n| n > u64::from(u32::MAX))
+    {
+        return Err(format!(
+            "{CAPTURE_FLAG}: hidden rows exceed their bound view"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct Capture {
+    writer: tap_file::Writer<File>,
+    path: PathBuf,
+    planes: BTreeMap<(u32, bool), Vec<View>>,
+    row_bytes: u64,
+    stride: u64,
+}
+
+impl Capture {
+    pub(crate) fn begin(&mut self, prompt: &[i32]) -> Result<(), String> {
+        self.writer
+            .begin_request(prompt)
+            .map_err(|e| self.failed(e))
+    }
+
+    /// Read the rows only after the step drains and the sampler commits their tokens, before a
+    /// successor can overwrite the planes. Padding and rejected candidates never enter the file.
+    pub(crate) fn step(
+        &mut self,
+        session: &mut DagSession,
+        step: Step,
+        input: &[i32],
+        output: &[i32],
+        logprobs: &[f32],
+    ) -> Result<(), String> {
+        let accepted = step.committed;
+        if step.lane != 0
+            || accepted == 0
+            || accepted > step.width as usize
+            || accepted != input.len()
+            || accepted != output.len()
+        {
+            return Err(self.failed("invalid decode metadata"));
+        }
+        let planes = self
+            .planes
+            .get(&(step.width, step.odd))
+            .ok_or_else(|| self.failed("unbound decode width or parity"))?;
+        let metadata = tap_file::Step {
+            path_code: u32::from(step.width > 1),
+            slot: u32::from(step.odd),
+            total_rows: step.width,
+            cursor: step.pos as u64,
+            toks_in: input,
+            toks_out: output,
+            top1: logprobs,
+        };
+        let raw = planes.iter().map(|&(buffer, span)| {
+            let offset = span.address() - buffer.address();
+            let bytes = (accepted as u64 - 1) * self.stride + self.row_bytes;
+            session
+                .download_range(buffer, offset, bytes)
+                .map_err(|e| self.failed(e))
+        });
+        let record = encode(
+            &metadata,
+            self.row_bytes as usize,
+            self.stride as usize,
+            raw,
+        )?;
+        self.writer.step(record).map_err(|e| self.failed(e))
+    }
+
+    pub(crate) fn end(&mut self) -> Result<(), String> {
+        self.writer.flush().map_err(|e| self.failed(e))
+    }
+
+    fn failed(&self, error: impl std::fmt::Display) -> String {
+        format!("{CAPTURE_FLAG}: {}: {error}", self.path.display())
+    }
+}
+
+fn encode(
+    meta: &tap_file::Step<'_>,
+    row_bytes: usize,
+    stride: usize,
+    raw: impl Iterator<Item = Result<Vec<u8>, String>>,
+) -> Result<tap_file::StepRecord, String> {
+    let accepted = meta.toks_in.len();
+    let expected = (accepted - 1) * stride + row_bytes;
+    let mut record = tap_file::StepRecord::new(meta, accepted, 0);
+    for bytes in raw {
+        let mut bytes = bytes?;
+        if bytes.len() != expected {
+            return Err(format!("{CAPTURE_FLAG}: incomplete hidden rows"));
+        }
+        // Keep the leading committed rows and strip their HBM row padding.
+        if row_bytes != stride {
+            for row in 1..accepted {
+                bytes.copy_within(row * stride..row * stride + row_bytes, row * row_bytes);
+            }
+            bytes.truncate(accepted * row_bytes);
+        }
+        record.tensor(&bytes);
+    }
+    Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_capture_names_existing_bf16_hidden_units_on_one_lane() {
+        use crate::engine::insight::{QueryOrder, Unit};
+        let model = TapModel {
+            family: "Test",
+            unit: Unit::Layer,
+            units: 4,
+            hidden: 2,
+            hidden_stride: 8,
+            hidden_bf16: true,
+            attention_units: vec![1],
+            nkv: 1,
+            gq: 1,
+            dh: 2,
+            query_order: QueryOrder::HeadGroupRows,
+            kv_dtype: kv_cache::KvDtype::KvBf16,
+            kv_chunk: 4096,
+            default_radar_unit: Some(1),
+            watchdog_unit: 3,
+            hidden_name: |i| format!("L{i}_out"),
+            query_name: |i| format!("L{i}_qb"),
+            kcache_name: |i| format!("L{i}_kcache"),
+            kstep_name: None,
+        };
+        assert!(
+            Plan::select(&Options::default(), &model, 2, false)
+                .unwrap()
+                .is_none()
+        );
+        let mut opts = Options {
+            capture_dir: Some("taps".into()),
+            ..Options::default()
+        };
+        for name in ["A1_out", "L1_qb", "L4_out", "L1_R_out"] {
+            opts.capture_tensors = vec![name.into()];
+            assert!(Plan::select(&opts, &model, 1, true).is_err(), "{name}");
+        }
+        opts.capture_tensors = vec!["L3_out".into(), "L0_out".into()];
+        assert!(Plan::select(&opts, &model, 2, true).is_err());
+        assert!(Plan::select(&opts, &model, 1, false).is_err());
+        let plan = Plan::select(&opts, &model, 1, true).unwrap().unwrap();
+        assert_eq!(
+            plan.tensors,
+            vec![("L3_out".into(), 3), ("L0_out".into(), 0)]
+        );
+    }
+
+    #[test]
+    fn packs_the_committed_prefix_of_padded_rows_in_header_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut file = Vec::new();
+        let mut writer = tap_file::Writer::new(
+            &mut file,
+            tap_file::Geometry {
+                hidden: 2,
+                kv_heads: 1,
+                query_heads_per_kv_head: 1,
+                head_dim: 2,
+                kv_elem_bytes: 2,
+            },
+            [
+                ("L2_out", TapKind::Hidden, 2),
+                ("L0_out", TapKind::Hidden, 0),
+            ]
+            .into_iter(),
+        )?;
+        writer.begin_request(&[7, 8])?;
+        let step = tap_file::Step {
+            path_code: 1,
+            slot: 0,
+            total_rows: 4,
+            cursor: 2,
+            toks_in: &[9, 10],
+            toks_out: &[10, 11],
+            top1: &[-0.5, -0.25],
+        };
+        assert!(encode(&step, 4, 6, [Ok(vec![0; 9])].into_iter()).is_err());
+        writer.step(encode(
+            &step,
+            4,
+            6,
+            [
+                Ok(vec![1, 2, 3, 4, 99, 99, 5, 6, 7, 8]),
+                Ok(vec![11, 12, 13, 14, 99, 99, 15, 16, 17, 18]),
+            ]
+            .into_iter(),
+        )?)?;
+        writer.flush()?;
+        drop(writer);
+        assert_eq!(&file[..8], tap_file::GDMTAPS_MAGIC);
+        assert_eq!(&file[36..42], b"L2_out");
+        assert_eq!(&file[54..60], b"L0_out");
+        assert_eq!(&file[96..104], &[4, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(
+            &file[136..],
+            &[
+                8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 0, 0, 0, 11, 12, 13, 14, 15, 16, 17, 18,
+            ]
+        );
+        Ok(())
+    }
+}

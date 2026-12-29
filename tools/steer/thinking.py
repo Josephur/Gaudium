@@ -23,19 +23,18 @@ def samples(directory, layer, back, warmup):
 
     count = len(benign.SPLITS["derive"]) + len(benign.SPLITS["base"])
     capture = taps.Capture(directory / "taps.bin")
-    if capture.hidden != 3840:
-        raise ValueError("this experiment uses Gemma 4 12B's 3,840-wide hidden rows")
     requests = capture.requests[int(warmup):]
     if len(requests) != count or any(len(r["steps"]) != 64 for r in requests):
         raise ValueError("unexpected capture size, check the warmup and request order")
-    paths = set(directory.glob("rows-*.bf16"))
-    if paths != {directory / f"rows-{i}.bf16" for i in range(count)}:
-        raise ValueError("expected exactly one prompt row file per study request")
+    if back is not None:
+        if capture.hidden != 3840 or layer != 30:
+            raise ValueError("the study's prompt rows were captured at layer 30 of Gemma 4 12B")
+        paths = set(directory.glob("rows-*.bf16"))
+        if paths != {directory / f"rows-{i}.bf16" for i in range(count)}:
+            raise ValueError("expected exactly one prompt row file per study request")
     rows = []
     for i, request in enumerate(requests):
         if back is not None:
-            if layer != 30:
-                raise ValueError("the study's prompt rows were captured at layer 30")
             path = directory / f"rows-{i}.bf16"
             if path.stat().st_size % (capture.hidden * 2):
                 raise ValueError("truncated prompt row")
@@ -115,7 +114,7 @@ def main():
     commands = parser.add_subparsers(required=True, dest="action")
     p = commands.add_parser("fit")
     p.add_argument("directory", type=Path)
-    p.add_argument("--layer", type=int, choices=(24, 28, 30, 33, 36), default=30)
+    p.add_argument("--layer", type=int, default=30)
     p.add_argument("--prompt-back", type=int, choices=(0, 1), help="use a prompt token instead of reasoning")
     p.add_argument("--warmup", action="store_true", help="skip one warmup request without insight")
     p.add_argument("--readings-from", type=Path, help="use the original L30 patch for both chat decisions")

@@ -2,6 +2,7 @@
 //! scale-out NICs stock. Discovery runs before allocating any model memory.
 use super::{layout::Layout, ModelSpec, Result};
 use crate::engine::insight::direct::observer::{Model, Observer, Source};
+use crate::engine::insight::direct::decode_capture;
 use crate::{
     core::kv_cache,
     engine::{
@@ -27,16 +28,30 @@ pub(super) use stock::open;
 /// whether the load's worker opens on images with the readers' own; a model that routes experts is served
 /// without readers where they lack it.
 pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, [lanes, each]: [u64; 2], probes: Option<&Path>, profile: bool) -> std::result::Result<Option<DirectPlan>, String> {
+    capture_plan(model, lanes)?;
     if model.is_embedding {
         return Ok(None);
     }
     let lanes = if lanes > 1 { Lanes { count: lanes, rows: lanes * each } } else { Lanes::ONE };
-    let plan = DirectPlan::for_lanes(described(model), max_ctx, lanes, probes)?;
+    let plan = DirectPlan::select(described(model), max_ctx, lanes, probes, true)?;
     if model.is_moe() {
         return stock::on_routed_images(plan, profile);
     }
     stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     Ok(plan)
+}
+
+pub(super) fn capture_plan(model: &ModelSpec, lanes: u64) -> std::result::Result<Option<decode_capture::Plan>, String> {
+    if crate::nic::options::get().capture_dir.is_none() {
+        return Ok(None);
+    }
+    decode_capture::Plan::selected(&tap_model(model, model.kv_dtype), lanes,
+        !model.is_embedding && !model.fp8_weights && model.kv_dtype == kv_cache::KvDtype::KvBf16)
+}
+
+pub(super) fn bind_capture(plan: decode_capture::Plan, model: &ModelSpec, layout: &Layout, slab: ResidentBuffer) -> Result<decode_capture::Capture> {
+    let model = tap_model(model, model.kv_dtype);
+    Ok(plan.bind(&Resident(slab, Rows { layout, slab: slab.span(), model: &model }))?)
 }
 
 /// The step tensors of a load, as the taps read them: a row of the key cache holds every head, and a

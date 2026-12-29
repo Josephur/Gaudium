@@ -44,6 +44,10 @@ impl DirectDefaults {
 
 use crate::engine::direct_target::{DirectTarget, FAMILIES};
 
+fn captures_steps(family: ModelFamily) -> bool {
+    matches!(family, ModelFamily::NemoChonk | ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Gemma4)
+}
+
 fn check_profile_dir(profile: Option<&std::path::Path>) -> Result<(), String> {
     if profile.is_some_and(|p| !p.is_absolute() || !p.is_dir()) {
         return Err("Direct NIC profile must be an absolute directory".into());
@@ -1031,11 +1035,8 @@ impl Selection {
             };
             check_profile_dir(profile.as_deref())?;
             let nic_opts = crate::nic::options::get();
-            if nic_opts.capture_dir.is_some() && target.family != ModelFamily::NemoChonk {
-                return Err(
-                    "Direct aliases support context radar, mind reader, observatory and steering"
-                        .into(),
-                );
+            if nic_opts.capture_dir.is_some() && !captures_steps(target.family) {
+                return Err(format!("{}: alias {id} does not support Direct decode capture", crate::nic::options::CAPTURE_FLAG));
             }
             if nic_opts.observatory && profile.is_none() {
                 return Err(
@@ -2397,14 +2398,13 @@ fn run_routed_server_inner(
     let ids = owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids));
     check_routed_options(ids, &cfg.per_model, None, cfg.card_queue.as_ref(), &cfg.profile)?;
     let options = crate::nic::options::get();
-    let captures = owners.iter().zip(FAMILIES).all(|(owner, target)| {
-        owner.is_none() || target.family == ModelFamily::NemoChonk
-    });
-    if options.watchdog || options.recorder || (options.capture_dir.is_some() && !captures)
-    {
+    if options.watchdog || options.recorder {
         return Err(
             "Direct aliases support context radar, mind reader, observatory and steering".into(),
         );
+    }
+    if options.capture_dir.is_some() && owners.iter().zip(FAMILIES).any(|(owner, target)| owner.is_some() && !captures_steps(target.family)) {
+        return Err(format!("{}: a served alias does not support Direct decode capture", crate::nic::options::CAPTURE_FLAG));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {

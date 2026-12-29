@@ -47,7 +47,8 @@ class Capture:
     """One capture file: `.requests`, each `{"prompt": ids, "steps": [...], "keys": {layer: array}}`."""
 
     def __init__(self, path):
-        b = open(path, "rb").read()
+        with open(path, "rb") as source:
+            b = source.read()
         assert b[:8] == b"GDMTAPS1", "not a tap capture"
         self.hidden, self.nkv, self.gq, self.dh, self.elem, n = struct.unpack_from("<6I", b, 8)
         at = 32

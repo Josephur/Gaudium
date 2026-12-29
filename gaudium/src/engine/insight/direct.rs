@@ -6,6 +6,7 @@
 //! independent private row copies while the model computes the next step.
 //! The observer samples retained HBM asynchronously and drains at request end.
 pub(crate) mod capture;
+pub(crate) mod decode_capture;
 pub(crate) mod stock;
 pub(crate) mod lanes;
 pub(crate) mod link;

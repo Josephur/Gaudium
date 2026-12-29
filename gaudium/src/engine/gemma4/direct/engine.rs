@@ -37,6 +37,7 @@ pub(crate) struct Admitted {
     pub(crate) kept: Kept,
     /// The step taps the load runs, and the HBM of their readers.
     pub(crate) taps: Option<DirectPlan>,
+    pub(super) capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
     pub(crate) tap_bytes: u64,
     /// The image input, and the embedder's sizes in the layout.
     pub(crate) images: Option<(G4vGeo, Soft)>,
@@ -185,6 +186,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         cfg.fp8_calibrate,
     )?;
     let taps = taps::plan(&d, ctx, cfg.lanes.max(1), rows, cfg.probes_file.as_deref(), profile)?;
+    let capture = taps::capture_plan(&d, cfg.lanes.max(1))?;
     let watched = taps.as_ref().is_some_and(DirectPlan::observes_lanes);
     let (own, block) = Drafter::parts(draft.iter().map(|x| x.1.clone()));
     let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: own, block, suppress: suppress.clone(), steer: steer.clone(), watched };
@@ -224,7 +226,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, layout, more, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, capture, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, layout, more, report, total })
 }
 
 /// `runtime::short_of_commands`, counted once for the same load. `encoders`: whether it has a vision
