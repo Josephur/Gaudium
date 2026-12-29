@@ -86,7 +86,7 @@ decoder=$(tools/rattle/native decoder-check)
 
 This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
 
-The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
+The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete. `packaging/engine.py` holds the choice of the release executable and the way back ([releasing](releasing.md#the-choice-of-the-release-executable)).
 
 ## Native checkpoint tool
 
@@ -1713,7 +1713,8 @@ Engine environment variables:
                         prints the tensor shapes of a node it refuses
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
-                        version (release builds set it; unset = the version alone)
+                        version (release builds set it; unset = the version alone).
+                        A native OpenRattle build also names OpenRattle there
 SDK environment variables the engine reads and completes:
   GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries
                         already there and adds the SDK's TPC kernel library

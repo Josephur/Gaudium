@@ -362,6 +362,7 @@ impl Service {
 }
 
 pub fn serve(cfg: ServerConfig, flags: &[&str]) -> Result<(), String> {
+    super::say_build();
     for &flag in flags {
         if !matches!(
             flag,
