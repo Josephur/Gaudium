@@ -616,12 +616,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     // Optional eager warm-up in a background thread so HTTP/UI responds immediately!
-    if let Some((first, why)) = state.ask_first_load(first_load::restored(), cfg.lazy) {
+    if let Some(first) = state.ask_first_load(first_load::restored(), cfg.lazy) {
         let st = Arc::clone(&state);
         thread::Builder::new()
             .name("gaudium-eager-load".into())
             .spawn(move || {
-                st.load_first(first, why);
+                st.load_first(first);
                 let _ = trim_start.send(());
             })
             .ok();

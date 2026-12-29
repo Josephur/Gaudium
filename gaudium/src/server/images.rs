@@ -1020,6 +1020,10 @@ impl Service {
         service
     }
 
+    pub(super) fn set_resident(&self, id: &str) {
+        *self.loaded.lock().unwrap() = Some(id.into());
+    }
+
     pub(super) fn waiting(&self, id: &str) -> usize {
         self.pending.waiting(id)
     }

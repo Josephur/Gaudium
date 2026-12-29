@@ -219,6 +219,7 @@ pub(in crate::server) fn handle_model_load(state: &AppState, req: &HttpRequest, 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let (Some(images), Some(id)) = (&state.images, model) {
         if load && images.contains(id) {
+            state.slot.lock().unwrap().loads.withdraw_start();
             return images.preload(Some(state), id, stream);
         }
         if load && state.model_named(id).is_none() {
@@ -227,6 +228,10 @@ pub(in crate::server) fn handle_model_load(state: &AppState, req: &HttpRequest, 
     }
     let idx = state.find_model(model);
     if load {
+        // (a refused model takes the card from nobody)
+        if state.refusal(idx).is_none() {
+            state.slot.lock().unwrap().loads.picked(idx);
+        }
         match state.switch_to(idx) {
             Ok(()) => write_json(stream, 200, "{\"success\":true}"),
             Err(e) => write_error(stream, 503, "server_error", &e),

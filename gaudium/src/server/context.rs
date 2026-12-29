@@ -114,6 +114,20 @@ pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, Stri
     check_on(cfg, id, capacity(cfg)?).map(|c| c.images_left_out)
 }
 
+/// Refuses a change that leaves the widths of `--draft-k` without a drafter. `cfg` is the whole configuration of the
+/// next start: one that is still put together may pass through states without such a drafter.
+// TODO(rusty-bends-overhaul): a change that the start would refuse for `--draft-k` is refused before the restart.
+pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
+    let mut cfg = cfg.clone();
+    // (the start knows the families by then, and with them the kind of a drafter; `off` names none)
+    for (id, own) in &mut cfg.per_model {
+        own.draft_model.take_if(|d| d.as_os_str() == "off");
+        own.direct_family = own.direct_family.or_else(|| direct::family_of(id));
+    }
+    check_draft_k_target(&cfg)
+        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.".into())
+}
+
 /// What a passed check knows of the load.
 struct Checked {
     /// The device memory of the load was planned in full. A graph engine plans it only while it loads,

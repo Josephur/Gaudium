@@ -483,6 +483,19 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     assert!(check_draft_k_target(&widths).is_err());
     fusion::settle(&mut widths, true).unwrap();
     assert_eq!(check_draft_k_target(&widths), Ok(()));
+    // a change that leaves the widths of `--draft-k` without a drafter is refused in words, before the restart
+    let mut fixed = cfg.clone();
+    (fixed.dfusion, fixed.draft_k) = (None, vec![7, 15]);
+    let refused = crate::server::context::check_draft_k(&fixed).unwrap_err();
+    // (another model that drafts with them keeps the change; `off` names no drafter)
+    fixed.models.push(ModelSpecEntry { id: "plain".into(), dir: base.clone() });
+    for (drafter, kept) in [("off", Err(refused.clone())), ("a-dspine", Ok(()))] {
+        let own = ModelRunOptions { draft_model: Some(drafter.into()), ..Default::default() };
+        fixed.per_model.retain(|(k, _)| k != "plain");
+        fixed.per_model.push(("plain".into(), own));
+        assert_eq!(crate::server::context::check_draft_k(&fixed), kept, "{drafter}");
+    }
+    assert!(refused.contains("--draft-k") && refused.contains("no other model drafts with it"), "{refused}");
 
     // the screen lists it with the formats to load instead, and it fits them
     let now = Choice { weights: Weights::Fp8, ..bf16.clone() };

@@ -1,7 +1,7 @@
 //! The private model registry across restarts.
 use super::embed_http_tests::{build_embed_harness, make_temp_model};
 use super::*;
-use crate::server::first_load::{by_person, read, First, Pick, Why};
+use crate::server::first_load::{by_person, read, After, Ask, First, Pick, Why};
 use crate::server::load_origin::By;
 use crate::server::registry::{forwarded, publish, restore_from};
 use std::fs;
@@ -142,7 +142,7 @@ fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_
     let e = build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
     let state = &e.h.state;
     let first = |chosen: Option<&str>, last: Option<&str>| First { chosen: chosen.map(pick), last: last.map(pick) };
-    let asks = |f: First, lazy| state.ask_first_load(f, lazy);
+    let asks = |f: First, lazy| state.ask_first_load(f, lazy).map(|a| (a.idx, a.why));
     assert_eq!(asks(first(None, None), false), Some((0, Why::Start)));
     assert_eq!(asks(first(Some("gone"), Some("gone")), false), Some((0, Why::Start)));
     assert_eq!(asks(first(None, Some("last")), false), Some((1, Why::Last)));
@@ -162,25 +162,28 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
     let state = &e.h.state;
     let never = || false;
     let fail = || state.ensure_loaded_using(1, true, &never, &never, |_| Err("broken".into())).unwrap_err();
+    let after = || state.after_failure(1);
     let next = || {
-        let next = state.ask_after_failure(1);
-        state.slot.lock().unwrap().loads.answered(0, &Ok(()));
-        next
+        let After::Load(idx, number) = after() else { panic!("the first model is not asked for") };
+        let mut s = state.slot.lock().unwrap();
+        assert!(idx == 0 && s.loads.stands(number));
+        s.loads.withdraw_start();
+        assert!(!s.loads.stands(number) && !s.loads.is_asked());
     };
     assert_eq!(fail(), "broken");
-    assert_eq!(state.ask_after_failure(0), None, "not the model that failed");
-    assert_eq!(next(), Some(0));
-    // somebody else wants the card
+    assert_eq!(state.after_failure(0), After::Nothing, "not the model that failed");
+    next();
+    // somebody else is first; when they are done it is decided again
     state.slot.lock().unwrap().loads.ask(0, By::Screen, Some("tab-7"));
-    assert_eq!(state.ask_after_failure(1), None, "a pick that waits for the card");
+    assert_eq!(after(), After::Wait, "a pick that waits for the card");
     state.slot.lock().unwrap().loads.answered(0, &Ok(()));
-    state.slot.lock().unwrap().waiting[0] = 1;
-    assert_eq!(next(), None, "a chat waits");
-    state.slot.lock().unwrap().waiting[0] = 0;
+    state.slot.lock().unwrap().waiting[1] = 1;
+    assert_eq!(after(), After::Wait, "a chat waits for the broken model");
+    state.slot.lock().unwrap().waiting[1] = 0;
     let block = state.cancel_turn_prefill();
-    assert_eq!(next(), None, "a card operation waits");
+    assert_eq!(after(), After::Wait, "a card operation waits");
     drop(block);
-    assert_eq!(next(), Some(0));
+    next();
     // a park ends the load: the card stays released, before and after the park has it
     let (running, runs) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -192,14 +195,87 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
                 }
                 Err("stopped".into())
             });
-            (ended.unwrap_err(), state.ask_after_failure(1))
+            (ended.unwrap_err(), state.after_failure(1))
         });
         runs.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         state.park(true, "parked by the test").unwrap();
-        assert_eq!(load.join().unwrap(), ("stopped".into(), None));
+        let (ended, then) = load.join().unwrap();
+        // (`Wait` while the park still releases the card)
+        assert!(ended == "stopped" && matches!(then, After::Wait | After::Nothing), "{ended} {then:?}");
     });
-    assert_eq!(state.ask_after_failure(1), None);
+    assert_eq!(after(), After::Nothing);
     assert!(matches!(state.slot.lock().unwrap().lifecycle, Lifecycle::Parked));
+}
+
+/// Loads of a start that come to the card after somebody else: each case acts while the start's load waits for it.
+#[test]
+fn a_load_of_the_start_gives_way_to_what_is_asked_after_it() {
+    let harness = || build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
+    let person = |model: &str| Pick { model: model.into(), disabled: 0, client: String::new(), person: true };
+    let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|| false, |_| Err("broken".into())).unwrap_err();
+    // `meanwhile` runs while the load has to wait for the card
+    let run = |state: &AppState, ask: Ask, meanwhile: &dyn Fn()| {
+        std::thread::scope(|scope| {
+            let op = state.card_op.lock().unwrap();
+            let load = scope.spawn(move || state.load_first(ask));
+            while state.turn.blockers.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            meanwhile();
+            drop(op);
+            load.join().unwrap();
+        });
+    };
+    let last = |state: &AppState| state.ask_first_load(First { chosen: None, last: Some(person("last")) }, false).unwrap();
+    let begun = |state: &AppState| state.slot.lock().unwrap().loads.json(|i| state.models[i].id.clone());
+
+    // a pick, an unload: the start's load never begins
+    let e = harness();
+    let state = &e.h.state;
+    let before = state.slot.lock().unwrap().lifecycle.clone();
+    run(state, last(state), &|| state.slot.lock().unwrap().loads.ask(0, By::Screen, Some("tab-7")));
+    assert!(begun(state).contains(r#""model":"first","by":"screen","client":"tab-7","active":true"#), "{}", begun(state));
+    state.slot.lock().unwrap().loads.answered(0, &Ok(()));
+    run(state, last(state), &|| state.slot.lock().unwrap().loads.withdraw_start());
+    assert_eq!(begun(state), "null");
+    assert_eq!(std::mem::discriminant(&state.slot.lock().unwrap().lifecycle), std::mem::discriminant(&before));
+    // `/models/load` of another model notes no ask of its own: nothing stays shown as loading
+    run(state, last(state), &|| state.slot.lock().unwrap().loads.picked(0));
+    assert_eq!(begun(state), "null");
+    // with nobody else there it loads
+    run(state, last(state), &|| ());
+    assert_eq!(state.slot.lock().unwrap().lifecycle, Lifecycle::Ready(1), "{}", begun(state));
+
+    // the first model after a failure: not when something else came first
+    let e = harness();
+    let state = &e.h.state;
+    broken(state);
+    let After::Load(idx, number) = state.after_failure(1) else { panic!() };
+    state.slot.lock().unwrap().lifecycle = Lifecycle::Parked;
+    let ended = state.load_at_start(idx, number, Some(1));
+    assert!(!ended && begun(state).contains(r#""model":"last""#), "{}", begun(state));
+    assert!(!state.slot.lock().unwrap().loads.is_asked());
+    broken(state);
+    let After::Load(idx, number) = state.after_failure(1) else { panic!() };
+    assert!(state.load_at_start(idx, number, Some(1)));
+    assert_eq!(state.slot.lock().unwrap().lifecycle, Lifecycle::Ready(0));
+
+    // an image model that came meanwhile stays, whether the first model is asked for already or not
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let mut e = harness();
+        let mut none = e.h.state.cfg.clone();
+        (none.models, none.per_model) = (Vec::new(), Vec::new());
+        std::sync::Arc::get_mut(&mut e.h.state).unwrap().images = Some(crate::server::images::Service::scripted(none, Default::default()));
+        let state = &e.h.state;
+        broken(state);
+        let After::Load(idx, number) = state.after_failure(1) else { panic!() };
+        let images = state.images.as_ref().unwrap();
+        images.set_resident("image");
+        assert!(!state.load_at_start(idx, number, Some(1)) && images.resident());
+        assert!(!state.slot.lock().unwrap().loads.is_asked());
+        assert_eq!(state.after_failure(1), After::Nothing);
+    }
 }
 
 #[test]
