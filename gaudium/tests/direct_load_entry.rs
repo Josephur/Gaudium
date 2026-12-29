@@ -132,7 +132,6 @@ fn cli_stderr(model_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
 struct Children {
     program: PathBuf,
     log: PathBuf,
-    env_log: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -144,14 +143,13 @@ impl Children {
         let program = PROGRAM.get_or_init(|| {
             let dir = std::env::temp_dir().join(format!("gaudium-direct-entry-child-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            let (path, log, env_log) = (dir.join("gaudium"), dir.join("started"), dir.join("started.env"));
+            let (path, log) = (dir.join("gaudium"), dir.join("started"));
             let real = env!("CARGO_BIN_EXE_gaudium");
             fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nprintf 'GAUDIUM_DRAFT_FP8=%s|GAUDIUM_DRAFT_HEAD_FP8=%s|GAUDIUM_DRAFT_FP8_ACT=%s|GAUDIUM_DRAFT_VOCAB=%s|GAUDIUM_DRAFT_RING=%s|GAUDIUM_MTP_GATE=%s\\n' \"$GAUDIUM_DRAFT_FP8\" \"$GAUDIUM_DRAFT_HEAD_FP8\" \"$GAUDIUM_DRAFT_FP8_ACT\" \"$GAUDIUM_DRAFT_VOCAB\" \"$GAUDIUM_DRAFT_RING\" \"$GAUDIUM_MTP_GATE\" >> '{}'\nexit 7\n",
+                    "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nexit 7\n",
                     log.display(),
-                    env_log.display(),
                 ),
             )
             .unwrap();
@@ -160,39 +158,30 @@ impl Children {
             path
         });
         let log = program.with_file_name("started");
-        let env_log = program.with_file_name("started.env");
         let _ = fs::remove_file(&log);
-        let _ = fs::remove_file(&env_log);
         Self {
             program: program.clone(),
             log,
-            env_log,
         }
     }
 
-    /// Whether an admitted load that ended with `why` started its calibration, which it does on a machine
-    /// whose card tells its size ([`card_control`]). On any other it is refused for the card, and nothing is
-    /// started.
-    fn calibrated(&self, what: &str, why: &str) -> bool {
-        let n = self.started().len();
+    /// Verifies that an admitted load without local kernels or firmware images failed closed at the
+    /// expected post-admission preflight gate (card HBM on a cardless machine, or `card_needles` on
+    /// a machine whose card answers) and spawned no calibration child.
+    fn reached_calibration_gate(&self, what: &str, why: &str, card_needles: &[&str]) {
+        assert_eq!(self.started(), Vec::<String>::new(), "{what}: {why}");
         if card_control().is_none() {
             assert!(why.contains("HBM size") || why.contains("GAUDIUM_CARD_CONTROL"), "{what}: {why}");
-            assert_eq!(n, 0, "{what}: {why}");
-            return false;
+            return;
         }
-        assert!(why.contains("calibration") && why.contains("did not finish"), "{what}: {why}");
-        assert_eq!(n, 1, "{what}: {:?}", self.started());
-        true
+        for needle in card_needles {
+            assert!(why.contains(needle), "{what}: expected {needle:?} in {why}");
+        }
     }
 
     /// The command lines it was started with since [`Self::named`], the contract left out.
     fn started(&self) -> Vec<String> {
         fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect()
-    }
-
-    /// Recorded drafter environment lines for each child started since [`Self::named`].
-    fn started_env(&self) -> Vec<String> {
-        fs::read_to_string(&self.env_log).unwrap_or_default().lines().map(str::to_owned).collect()
     }
 }
 
@@ -1177,13 +1166,23 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         ("GAUDIUM_CARD_CONTROL", card_control()),
         ("GAUDI_CARD_ACCEL_INDEX", None),
         ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("SCAL_CFG_OVERRIDE_PATH", None),
+        ("HABANA_SCAL_BIN_PATH", None),
+        ("HABANA_SCAL_DEBUG_BIN_PATH", None),
+        ("GAUDIUM_DIRECT_STOCK_CONFIG", None),
+        ("GAUDIUM_DIRECT_ROUTED_PROFILE", None),
     ]);
     let children = Children::named();
     let s = Scratch::new("calibration");
     let h6 = s.h6();
-    for (name, config, precision, calibrates) in [
-        ("q3", QWEN3_CONFIG, WeightPrecision::Fp8, "--q3-direct"),
-        ("q4", QWEN4_CONFIG, WeightPrecision::Fp8All, "--q4-direct"),
+    for (name, config, precision, card_gate) in [
+        (
+            "q3",
+            QWEN3_CONFIG,
+            WeightPrecision::Fp8,
+            &["so its activation scales are not measured either", "SCAL_CFG_OVERRIDE_PATH"][..],
+        ),
+        ("q4", QWEN4_CONFIG, WeightPrecision::Fp8All, &["direct_embedp_gaudi2.o"][..]),
     ] {
         let dir = s.checkpoint(name, "config.json", config);
         let mut cfg = EngineConfig::new(dir.clone(), s.0.join("missing-kernels"));
@@ -1269,15 +1268,11 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
                 }
             }
         }
-        let e = DirectLoad::with_h6(&h6).open(&cfg).err().expect("the named program measures nothing");
-        if !children.calibrated(name, &e) {
-            continue;
-        }
-        let started = children.started();
-        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains(calibrates), "{started:?}");
-        assert!(started[0].contains(dir.to_str().unwrap()), "{started:?}");
-        fs::remove_file(&children.log).unwrap();
-        let _ = fs::remove_file(&children.env_log);
+        DirectLoad::with_h6(&h6)
+            .preflight(&cfg)
+            .unwrap_or_else(|e| panic!("{name}: admitted load must pass preflight: {e}"));
+        let e = DirectLoad::with_h6(&h6).open(&cfg).err().expect("missing card, kernels or firmware stops before open");
+        children.reached_calibration_gate(name, &e, card_gate);
     }
 
     // Qwen3.8-27B FP8 with no activation table must validate its DFlash2 drafter checkpoint
@@ -1355,16 +1350,18 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         method: SpecMethod::DFlash2 { draft_model: q38_df_valid },
         draft_k: vec![],
     });
+    DirectLoad::with_h6(&h6)
+        .preflight(&valid_q38)
+        .unwrap_or_else(|e| panic!("q38 valid must pass preflight: {e}"));
     let e = DirectLoad::with_h6(&h6)
         .open(&valid_q38)
         .err()
-        .expect("recording child does not produce a scale table");
-    if children.calibrated("q38 valid", &e) {
-        let started = children.started();
-        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
-        fs::remove_file(&children.log).unwrap();
-        let _ = fs::remove_file(&children.env_log);
-    }
+        .expect("missing card or firmware stops before open");
+    children.reached_calibration_gate(
+        "q38 valid",
+        &e,
+        &["so its activation scales are not measured either", "SCAL_CFG_OVERRIDE_PATH"],
+    );
 
     // Qwen3.8-27B FP8 DSpine must refuse `--draft-fp8-calibrate`, missing `--draft-fp8-act`, and
     // incomplete `--draft-fp8-act` before starting target calibration, while a valid table passes
@@ -1459,16 +1456,18 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         draft_k: vec![],
     });
     valid_q38_ds.step.draft_fp8_act = Some(ds_valid_act);
+    DirectLoad::with_h6(&h6)
+        .preflight(&valid_q38_ds)
+        .unwrap_or_else(|e| panic!("q38 dspine valid must pass preflight: {e}"));
     let e = DirectLoad::with_h6(&h6)
         .open(&valid_q38_ds)
         .err()
-        .expect("recording child does not produce a scale table");
-    if children.calibrated("q38 dspine valid", &e) {
-        let started = children.started();
-        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
-        fs::remove_file(&children.log).unwrap();
-        let _ = fs::remove_file(&children.env_log);
-    }
+        .expect("missing card or firmware stops before open");
+    children.reached_calibration_gate(
+        "q38 dspine valid",
+        &e,
+        &["so its activation scales are not measured either", "SCAL_CFG_OVERRIDE_PATH"],
+    );
 
     // Gemma 4 and Muse Glimmer K=0 FP8 loads with unused `draft_fp8 = Some(...)`, multi-lane
     // Qwen4 FP8All with `--profile-steps`, and default 1-lane Qwen3 with `gdn_verify = Mme`
@@ -1583,6 +1582,11 @@ fn first_load_calibration_child_does_not_inherit_parent_drafter_env() {
         ("GAUDIUM_CARD_CONTROL", card_control()),
         ("GAUDI_CARD_ACCEL_INDEX", None),
         ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("SCAL_CFG_OVERRIDE_PATH", None),
+        ("HABANA_SCAL_BIN_PATH", None),
+        ("HABANA_SCAL_DEBUG_BIN_PATH", None),
+        ("GAUDIUM_DIRECT_STOCK_CONFIG", None),
+        ("GAUDIUM_DIRECT_ROUTED_PROFILE", None),
         ("GAUDIUM_DRAFT_FP8", Some("0")),
         ("GAUDIUM_DRAFT_HEAD_FP8", Some("bf16")),
     ]);
@@ -1603,23 +1607,18 @@ fn first_load_calibration_child_does_not_inherit_parent_drafter_env() {
             method: SpecMethod::DFlash2 { draft_model: q4_draft.clone() },
             draft_k: vec![],
         });
+        DirectLoad::with_h6(&h6)
+            .preflight(&cfg)
+            .unwrap_or_else(|e| panic!("lanes={lanes}: admitted load must pass preflight: {e}"));
         let e = DirectLoad::with_h6(&h6)
             .open(&cfg)
             .err()
-            .expect("recording child does not produce a scale table");
-        if !children.calibrated(&format!("lanes={lanes}"), &e) {
-            continue;
-        }
-        let started = children.started();
-        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q4-direct"), "{started:?}");
-        let envs = children.started_env();
-        assert_eq!(
-            envs,
-            vec!["GAUDIUM_DRAFT_FP8=|GAUDIUM_DRAFT_HEAD_FP8=|GAUDIUM_DRAFT_FP8_ACT=|GAUDIUM_DRAFT_VOCAB=|GAUDIUM_DRAFT_RING=|GAUDIUM_MTP_GATE="],
-            "lanes={lanes}: calibration child inherited parent drafter env: {envs:?}"
+            .expect("missing card or kernels stops before open");
+        assert!(
+            !e.contains("a drafter precision needs a drafter"),
+            "lanes={lanes}: failed with drafter precision error: {e}"
         );
-        fs::remove_file(&children.log).unwrap();
-        fs::remove_file(&children.env_log).unwrap();
+        children.reached_calibration_gate(&format!("lanes={lanes}"), &e, &["direct_q4_taps_gaudi2.o"]);
     }
 
     // Even direct CLI `--fp8-calibrate` with ambient `GAUDIUM_DRAFT_FP8=0` must not fail with

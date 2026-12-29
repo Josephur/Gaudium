@@ -1310,6 +1310,170 @@ fn scales_are_measured_on_the_images_of_the_worker() {
     }
 }
 
+/// Machine-independent check that every admitted first-load FP8 configuration spawns exactly one
+/// `--fp8-calibrate` child with the matching Direct family flag and model path, regardless of
+/// whether the host has a card, built kernel objects, or pinned firmware profiles.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn admitted_first_loads_spawn_one_calibration_child_with_family_flag() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("GAUDIUM_DIRECT_STOCK_CONFIG", None),
+        ("GAUDIUM_DIRECT_ROUTED_PROFILE", None),
+    ]);
+    let root = TempDir::new("calib-spawn");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let log = root.path().join("started");
+    let recorder = root.path().join("recorder.sh");
+    fs::write(&recorder, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 7\n", log.display())).unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (family, json, precision, flag) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8, "--q3-direct"),
+        ("q35", qwen35_dense_json().to_string(), WeightPrecision::Fp8, "--q3-direct"),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All, "--q4-direct"),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8, "--mg-direct"),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8, "--g4-direct"),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir.clone(), root.path().join("missing-kernels"));
+        cfg.precision = precision;
+        DirectLoad::with_h6(&h6)
+            .preflight(&cfg)
+            .unwrap_or_else(|e| panic!("{family}: admitted load must pass preflight: {e}"));
+        let _ = fs::remove_file(&log);
+        let err = crate::engine::first_scales::ensure_by(&cfg, &h6, None, false, || {
+            Ok(gaudium_base::process::Command::new(&recorder))
+        })
+        .unwrap_err();
+        assert!(err.contains("calibration") && err.contains("did not finish"), "{family}: {err}");
+        let started: Vec<String> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(started.len(), 1, "{family}: {started:?}");
+        assert!(
+            started[0].starts_with("--fp8-calibrate") && started[0].contains(flag),
+            "{family}: {started:?}"
+        );
+        assert!(started[0].contains(dir.to_str().unwrap()), "{family}: {started:?}");
+    }
+}
+
+/// Machine-independent check that a spawned `--fp8-calibrate` child process does not inherit parent
+/// drafter environment variables (for both 1-lane and multi-lane Qwen4 DFlash2 loads).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn first_load_calibration_child_strips_parent_drafter_env() {
+    use std::os::unix::fs::PermissionsExt;
+    const ALONE: &str = "TEST_CALIBRATION_STRIPS_DRAFTER_ENV";
+    if std::env::var_os(ALONE).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(ALONE, "1")
+            .env("GAUDIUM_DRAFT_FP8", "0")
+            .env("GAUDIUM_DRAFT_HEAD_FP8", "bf16")
+            .env_remove("GAUDIUM_DRAFT_FP8_ACT")
+            .env_remove("GAUDIUM_DRAFT_VOCAB")
+            .env_remove("GAUDIUM_DRAFT_RING")
+            .env_remove("GAUDIUM_MTP_GATE")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_DIRECT_STOCK_CONFIG")
+            .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{run:?}"
+        );
+        return;
+    }
+
+    let root = TempDir::new("calib-strip-drafter-env");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let q4 = root.path().join("q4");
+    fs::create_dir_all(&q4).unwrap();
+    fs::write(q4.join("config.json"), qwen4_moe_json()).unwrap();
+    let q4_draft = qwen4_dflash2_dir(&root, "q4-dflash2");
+
+    let log = root.path().join("started");
+    let env_log = root.path().join("started.env");
+    let recorder = root.path().join("recorder.sh");
+    fs::write(
+        &recorder,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'GAUDIUM_DRAFT_FP8=%s|GAUDIUM_DRAFT_HEAD_FP8=%s|GAUDIUM_DRAFT_FP8_ACT=%s|GAUDIUM_DRAFT_VOCAB=%s|GAUDIUM_DRAFT_RING=%s|GAUDIUM_MTP_GATE=%s\\n' \"$GAUDIUM_DRAFT_FP8\" \"$GAUDIUM_DRAFT_HEAD_FP8\" \"$GAUDIUM_DRAFT_FP8_ACT\" \"$GAUDIUM_DRAFT_VOCAB\" \"$GAUDIUM_DRAFT_RING\" \"$GAUDIUM_MTP_GATE\" >> '{}'\nexit 7\n",
+            log.display(),
+            env_log.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for lanes in [1u64, 2] {
+        // Construct and admit with parent BF16 drafter env vars active.
+        std::env::remove_var("GAUDIUM_DRAFT_FP8_ACT");
+        std::env::remove_var("GAUDIUM_DRAFT_VOCAB");
+        std::env::remove_var("GAUDIUM_DRAFT_RING");
+        std::env::remove_var("GAUDIUM_MTP_GATE");
+        let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
+        assert_eq!(cfg.step.draft_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        cfg.lanes = lanes;
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: q4_draft.clone() },
+            draft_k: vec![],
+        });
+        DirectLoad::with_h6(&h6)
+            .preflight(&cfg)
+            .unwrap_or_else(|e| panic!("lanes={lanes}: admitted load must pass preflight: {e}"));
+
+        // Set every remaining drafter env var before spawning the calibration child so the child
+        // process proves all six are cleared.
+        std::env::set_var("GAUDIUM_DRAFT_FP8_ACT", "/tmp/unused-draft-act.txt");
+        std::env::set_var("GAUDIUM_DRAFT_VOCAB", "8192");
+        std::env::set_var("GAUDIUM_DRAFT_RING", "1");
+        std::env::set_var("GAUDIUM_MTP_GATE", "1");
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(&env_log);
+        let err = crate::engine::first_scales::ensure_by(&cfg, &h6, None, false, || {
+            Ok(gaudium_base::process::Command::new(&recorder))
+        })
+        .unwrap_err();
+        assert!(err.contains("calibration") && err.contains("did not finish"), "lanes={lanes}: {err}");
+        let started: Vec<String> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(started.len(), 1, "lanes={lanes}: {started:?}");
+        assert!(
+            started[0].starts_with("--fp8-calibrate") && started[0].contains("--q4-direct"),
+            "lanes={lanes}: {started:?}"
+        );
+        let envs: Vec<String> = fs::read_to_string(&env_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            envs,
+            vec!["GAUDIUM_DRAFT_FP8=|GAUDIUM_DRAFT_HEAD_FP8=|GAUDIUM_DRAFT_FP8_ACT=|GAUDIUM_DRAFT_VOCAB=|GAUDIUM_DRAFT_RING=|GAUDIUM_MTP_GATE="],
+            "lanes={lanes}: calibration child inherited parent drafter env: {envs:?}"
+        );
+    }
+}
+
 /// A load that opens the card in this process is refused before its scales are measured where its open would
 /// refuse the images, and the refusal names what to change. A load with a worker of its own is not.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
