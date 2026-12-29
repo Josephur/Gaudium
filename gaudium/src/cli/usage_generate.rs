@@ -1505,8 +1505,10 @@ pub(super) fn print_tail() {
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
          \x20                       It belongs to the first prompt and runs past EOS; the prompts\n\
-         \x20                       after it generate freely. --max-new counts its tokens: a larger\n\
-         \x20                       one generates on freely past its end, a smaller one cuts it short.\n\
+         \x20                       after it, its repeats (--repeat) and the text requests of\n\
+         \x20                       --after-ids-file and --after-prompt-file generate freely.\n\
+         \x20                       --max-new counts its tokens: a larger one generates on freely\n\
+         \x20                       past its end, a smaller one cuts it short.\n\
          \x20                       Given several times: the n-th belongs to the n-th request, which\n\
          \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
          \x20                       reply request n (from 0) got earlier in the run. Requests count\n\

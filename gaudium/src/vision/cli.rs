@@ -222,7 +222,10 @@ fn timing_line(tag: &str, r: &GenReport) -> String {
 /// again `repeat - 1` times under the first sampler setting (recipes and tables warm), then
 /// optionally a text-only request (`after`) once per sampler setting, in setting order, which
 /// must give the tokens it gives on an engine that never saw an image. Each run prints its
-/// tokens as `REPEAT<n> TOKENS:` / `AFTER TOKENS:` lines.
+/// tokens as `REPEAT<n> TOKENS:` / `AFTER TOKENS:` lines. All of them generate freely: a forced
+/// reference belongs to the first request alone. Returns whether a cancellation ended them early.
+// TODO(rusty-bends-overhaul): no request made here carries forced tokens, and none starts after a
+// cancelled one.
 pub fn run_extra_requests(
     engine: &mut dyn GenEngine,
     dfusion: Option<&crate::dfusion::Runtime>,
@@ -233,13 +236,14 @@ pub fn run_extra_requests(
     repeat: usize,
     after: Option<&[i32]>,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Some(params) = settings.first() else {
-        return Ok(());
+        return Ok(false);
     };
+    let free = |p: &GenParams| GenParams { force_tokens: None, ..p.clone() };
     for run in 1..repeat {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(imgs) = images {
             engine.set_request_images(imgs.to_vec())?;
@@ -247,29 +251,35 @@ pub fn run_extra_requests(
         engine.set_request_audio(audio.to_vec())?;
         let request = crate::dfusion::Request::new(None, images.is_some() || !audio.is_empty());
         let r = crate::dfusion::generate_request(
-            dfusion, engine, prompt_ids, params, request, Some(cancel), &mut |_| {},
+            dfusion, engine, prompt_ids, &free(params), request, Some(cancel), &mut |_| {},
         )?;
         eprintln!("REPEAT{run} TOKENS: {:?}", r.generated_tokens);
         eprintln!("{}", timing_line(&format!("repeat {run}"), &r));
         if let Some(v) = engine.last_vision_report() {
             eprintln!("{}", format_vision_report(&v, &r));
         }
+        if r.stopped_by_cancel {
+            return Ok(true);
+        }
     }
     if let Some(ids) = after {
         for (k, p) in settings.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(true);
             }
-            let r = crate::dfusion::generate(dfusion, engine, ids, p, None, Some(cancel), &mut |_| {})?;
+            let r = crate::dfusion::generate(dfusion, engine, ids, &free(p), None, Some(cancel), &mut |_| {})?;
             eprintln!("AFTER TOKENS: {:?}", r.generated_tokens);
             let tag = match k {
                 0 => "text after image".to_string(),
                 _ => format!("text after image, sampler setting {k}"),
             };
             eprintln!("{}", timing_line(&tag, &r));
+            if r.stopped_by_cancel {
+                return Ok(true);
+            }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

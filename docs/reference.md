@@ -2824,8 +2824,10 @@ Generate options:
                         and report every position where greedy K=0 disagrees, with logits,
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax).
                         It belongs to the first prompt and runs past EOS; the prompts
-                        after it generate freely. --max-new counts its tokens: a larger
-                        one generates on freely past its end, a smaller one cuts it short.
+                        after it, its repeats (--repeat) and the text requests of
+                        --after-ids-file and --after-prompt-file generate freely.
+                        --max-new counts its tokens: a larger one generates on freely
+                        past its end, a smaller one cuts it short.
                         Given several times: the n-th belongs to the n-th request, which
                         runs for its length; '-' leaves a request free, '@<n>' forces the
                         reply request n (from 0) got earlier in the run. Requests count
