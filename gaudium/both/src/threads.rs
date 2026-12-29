@@ -438,6 +438,10 @@ mod native {
                 Err(TrySendError::Disconnected(v)) => return Err(SendError(v)),
                 Err(TrySendError::Full(v)) => value = v,
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if asked {
+                crate::panic_guard::before_sleep(1);
+            }
             if asked && !worker.tracker.sleep_while_it_works(worker.slot, seen) {
                 return Err(SendError(value));
             }

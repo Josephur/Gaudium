@@ -513,10 +513,10 @@ fn role_waiting_owner(dir: &Path, kind: &str) {
     card.drain_unmap_close(Duration::ZERO);
 }
 
-/// The kernel says this thread of ours sleeps.
-fn sleeps(tid: i32) -> bool {
-    let stat = fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap();
-    stat.rsplit(") ").next().unwrap().starts_with('S')
+/// The kernel says this thread of ours sleeps, or is no more.
+fn rests(tid: i32) -> bool {
+    fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+        .map_or(true, |stat| stat.rsplit(") ").next().unwrap().starts_with('S'))
 }
 
 fn spin_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -584,7 +584,7 @@ fn role_startup(dir: &Path, kind: &str) {
                 // SAFETY: `gettid` takes no arguments.
                 let owner = unsafe { gettid() };
                 std::thread::spawn(move || {
-                    spin_until("the owner's wait", || sleeps(owner));
+                    spin_until("the owner's wait", || rests(owner));
                     GO.store(true, SeqCst);
                 });
                 threads::wait(worker)
@@ -652,7 +652,7 @@ fn role_sender(dir: &Path, kind: &str) {
         spin_until("the change", || HAPPENED.load(SeqCst));
         // (what happened is a park, an end or a sleep: nothing of it is still under way)
         let worker = WORKER.load(SeqCst);
-        spin_until("the worker's rest", || !Path::new(&format!("/proc/self/task/{worker}")).exists() || sleeps(worker));
+        spin_until("the worker's rest", || rests(worker));
     }
     fn asleep() {
         LOOKED.store(true, SeqCst);
@@ -681,7 +681,7 @@ fn role_sender(dir: &Path, kind: &str) {
         WORKER.store(unsafe { gettid() }, SeqCst);
         spin_until("the owner's look", || LOOKED.load(SeqCst));
         if asleep_first {
-            spin_until("the owner's sleep", || sleeps(OWNER.load(SeqCst)));
+            spin_until("the owner's sleep", || rests(OWNER.load(SeqCst)));
         }
     };
     let what_c = what.to_owned();

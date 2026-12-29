@@ -876,7 +876,7 @@ pub fn set_before_sleep_hook_for_test(at: u8, hook: fn()) {
 }
 
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
-fn before_sleep(at: u8) {
+pub(crate) fn before_sleep(at: u8) {
     if BEFORE_SLEEP_AT.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
         let hook = BEFORE_SLEEP_HOOK.lock().unwrap().take();
         if let Some(hook) = hook {
@@ -1337,8 +1337,6 @@ impl ParkTracker {
     /// Sleeps until [`Self::changes`] is no longer `seen`, but not beside a thread that does nothing
     /// more, which it says with `false`. The caller read `seen` before it looked at what it waits for.
     pub(crate) fn sleep_while_it_works(&self, idx: usize, seen: u32) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        before_sleep(1);
         let progress = self.slot_at(idx).map_or(Progress::Ended, |slot| Self::look(slot, false));
         #[cfg(any(test, feature = "test-support"))]
         before_sleep(2);
