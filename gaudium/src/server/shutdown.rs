@@ -504,6 +504,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    let addr = if cfg.port == 0 {
+        listener.local_addr().map_err(|e| format!("bound address: {e}"))?.to_string()
+    } else {
+        addr
+    };
     let _ = listener.set_nonblocking(true);
 
     let n_models = models.len();
