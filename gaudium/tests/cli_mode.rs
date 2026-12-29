@@ -423,6 +423,74 @@ fn the_direct_guard_reads_options_and_never_their_values() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn standalone_direct_accepts_load_threads_and_refuses_other_global_options() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-direct-threads-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("missing-model");
+    let placement = dir.join("placement");
+    let generate = [
+        "--generate", "--q3-direct", "unused-h6", "--model", model.to_str().unwrap(),
+        "--kernels", "unused-kernels", "--prompt", "hi",
+    ];
+
+    let control = output(&generate);
+    assert_eq!(control.status.code(), Some(1), "{control:?}");
+    assert!(String::from_utf8_lossy(&control.stderr).contains("tokenizer"), "{control:?}");
+
+    let mut args = vec!["--load-threads", "4"];
+    args.extend(generate);
+    let with_threads = output(&args);
+    assert_eq!(with_threads.status, control.status, "{with_threads:?}");
+    assert_eq!(with_threads.stderr, control.stderr);
+
+    args.splice(2..2, ["--check-placement", placement.to_str().unwrap()]);
+    let refused = output(&args);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("FAIL: Direct-SCAL requires"), "{stderr}");
+    assert!(!placement.exists());
+
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn fp8_calibration_validates_options_before_global_setup() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-fp8-check-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let placement = dir.join("placement");
+    let table = dir.join("table");
+    let path = table.to_str().unwrap();
+    let front = ["--load-threads", "4", "--check-placement", placement.to_str().unwrap()];
+    let calibrate = ["--fp8-calibrate", "--model", "unused-model", "--kernels", "unused-kernels"];
+
+    let mut args = front.to_vec();
+    args.extend(calibrate);
+    args.extend(["--check", path, "--out", path]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: --check measures a table and writes none");
+    assert!(!placement.exists() && !table.exists());
+
+    args.extend(["--max-ctx", "invalid"]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: invalid --max-ctx");
+    assert!(!placement.exists() && !table.exists());
+
+    args.truncate(args.len() - 2);
+    args.push("--help");
+    assert_usage(&output(&args), &args);
+    assert!(!placement.exists() && !table.exists());
+
+    let mut args = front.to_vec();
+    args.extend(["--out", path]);
+    args.extend(calibrate);
+    args.extend(["--check", path]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: --check measures a table and writes none");
+    assert!(!placement.exists() && !table.exists());
+
+    std::fs::remove_dir(&dir).unwrap();
+}
+
 #[test]
 fn a_missing_mode_does_not_run_the_self_check() {
     for args in [
@@ -502,4 +570,87 @@ fn cache_maintenance_accepts_options_before_the_command() {
     ]);
     std::fs::remove_dir(&dir).unwrap();
     assert!(result.status.success(), "{result:?}");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn load_threads_defers_setup_validates_repeats_and_keeps_literal_values_data() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-load-threads-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Genuine help requests with --load-threads succeed without installing global options.
+    for args in [
+        &["--load-threads", "4", "--help"][..],
+        &["--load-threads", "4", "-h"],
+        &["--load-threads", "4", "--load-threads", "8", "--help"],
+        &["--load-threads", "4", "--generate", "--help"],
+        &["--load-threads", "4", "--serve", "--help"],
+        &["--load-threads", "4", "--serve", "--stop-limit", "320", "--stop-limit", "5", "--help"],
+        &["--load-threads", "4", "--check-placement", path, "--serve", "--help"],
+        &["--load-threads", "4", "--vision-suite", "absent", "--", "--help"],
+    ] {
+        assert_usage(&output(args), args);
+        assert!(!dir.exists(), "help created {path} for {args:?}");
+    }
+    let version = output(&["--load-threads", "4", "--version"]);
+    assert!(version.status.success(), "{version:?}");
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("gaudium "));
+
+    // Invalid and repeated values (including behind valid ones and alongside --stop-limit) are refused.
+    for (args, by) in [
+        (&["--load-threads"][..], "--load-threads needs"),
+        (&["--load-threads", "4"], "unknown or incomplete command"),
+        (&["--load-threads", "0", "--help"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "257", "--help"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "oops", "--help"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "--help", "--generate"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "4", "--load-threads", "oops", "--help"], "--load-threads expects 1 to 256"),
+        (
+            &["--load-threads", "4", "--check-placement", path, "--serve", "--stop-limit", "320", "--stop-limit", "oops"],
+            "--stop-limit expects",
+        ),
+        (
+            &["--load-threads", "4", "--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"],
+            "unknown --serve flag",
+        ),
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
+        assert!(result.stdout.is_empty() && !dir.exists(), "{args:?} printed or created {path}");
+    }
+
+    // Literal option-shaped text stays data, never parsed as a front flag.
+    for option in ["--prompt", "--system"] {
+        let control = output(&["--generate", option, "hello", "--invalid-test-argument"]);
+        let actual = output(&["--generate", option, "--load-threads", "--invalid-test-argument"]);
+        assert_eq!(actual.status, control.status, "{option}");
+        assert_eq!(actual.stdout, control.stdout, "{option}");
+        assert_eq!(actual.stderr, control.stderr, "{option}");
+    }
+    assert_refused(&["--tokenize", "absent", "--load-threads"], "TOKENIZE FAIL");
+    let suite_literal = output(&["--vision-suite", "absent", "--", "--prompt", "--load-threads"]);
+    let suite_err = String::from_utf8_lossy(&suite_literal.stderr);
+    assert_eq!(suite_literal.status.code(), Some(2), "{suite_err}");
+    assert!(suite_err.contains("VISION SUITE FAIL") && !suite_err.contains("after --"), "{suite_err}");
+
+    // Real command setup starts cleanly with --load-threads (and repeated valid values), even
+    // when GAUDIUM_LOAD_THREADS in the environment is invalid and in mixed builds with panic guard.
+    for args in [
+        &["--load-threads", "4", "--tokenize", "absent", "hello"][..],
+        &["--load-threads", "4", "--load-threads", "8", "--tokenize", "absent", "hello"],
+    ] {
+        let result = command(args).env("GAUDIUM_LOAD_THREADS", "oops").output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("TOKENIZE FAIL"), "{args:?}: {stderr}");
+    }
+    let started = command(&["--load-threads", "4", "--check-placement", path, "--tokenize", "absent", "hello"])
+        .output()
+        .unwrap();
+    let started_err = String::from_utf8_lossy(&started.stderr);
+    assert_eq!(started.status.code(), Some(1), "{started_err}");
+    assert!(started_err.contains("TOKENIZE FAIL") && dir.is_dir(), "{started_err}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -66,8 +66,18 @@ impl<'a> Turn<'a> {
         asked
     }
 
-    /// For a parser after its last option: the global options take effect, and from here the
-    /// command may read, write and set up. An error when the line is another command's.
+    /// For a parser after its last option: the command's name, with nothing set up. An error
+    /// when the line is another command's.
+    pub(super) fn command(&mut self) -> Result<&'static str, String> {
+        self.named.ok_or_else(|| {
+            self.ended = true;
+            self.asked |= self.help;
+            "the arguments do not name this command".into()
+        })
+    }
+
+    /// The global options take effect, and from here the command may read, write and set up.
+    /// An error when the line is another command's.
     pub(super) fn begin(&mut self) -> Result<bool, String> {
         self.begin_with_flags(&[])
     }
@@ -75,11 +85,7 @@ impl<'a> Turn<'a> {
     /// The same for a parser whose options the global ones are judged by: `flags` are the
     /// options it read, without their values.
     pub(super) fn begin_with_flags(&mut self, flags: &[&str]) -> Result<bool, String> {
-        let Some(name) = self.named else {
-            self.ended = true;
-            self.asked |= self.help;
-            return Err("the arguments do not name this command".into());
-        };
+        let name = self.command()?;
         Ok(self.set_up(Some(name), flags))
     }
 
