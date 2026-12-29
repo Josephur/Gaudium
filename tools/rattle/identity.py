@@ -97,22 +97,28 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_records(records) -> str:
+    """Hash path and digest pairs in the same order as the SDK manifest."""
+    h = hashlib.sha256()
+    for rel, digest in sorted(records):
+        h.update(f"{digest}  {rel.as_posix()}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def sha256_tree(root: Path, rel_files: list[Path] | None = None) -> str:
     """Deterministic digest of a directory tree or explicit relative file list."""
-    h = hashlib.sha256()
     if rel_files is None:
         if not root.is_dir():
             raise IdentityError(f"expected directory: {root}")
-        files = sorted(p.relative_to(root) for p in root.rglob("*") if p.is_file())
-    else:
-        files = sorted(rel_files)
-    for rel in files:
+        rel_files = [p.relative_to(root) for p in root.rglob("*") if p.is_file()]
+
+    def record(rel):
         full = root / rel
         if not full.is_file():
             raise IdentityError(f"missing tracked input file: {rel}")
-        digest = sha256_file(full)
-        h.update(f"{digest}  {rel.as_posix()}\n".encode("utf-8"))
-    return h.hexdigest()
+        return rel, sha256_file(full)
+
+    return sha256_records(record(rel) for rel in rel_files)
 
 
 def parse_hex_allowlist(env_name: str, raw: str, pattern: re.Pattern[str], label: str) -> list[str]:
