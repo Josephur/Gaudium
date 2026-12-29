@@ -119,12 +119,12 @@ use crate::{
 };
 use crate::engine::shared::prefix_cache::PrefixStats;
 use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+use gaudium_base::process::Stdio;
 use std::{
     fs::File,
     io::{self, BufRead, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -431,7 +431,7 @@ impl Link {
 
 struct Proxy {
     link: Link,
-    child: Child,
+    child: crate::engine::direct_left::Launched,
     spec: ModelSpec,
     vision_spec: Option<VisionSpec>,
     limits: ImageLimits,
@@ -540,7 +540,7 @@ pub(crate) fn start_with_grant(
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Muse Glimmer Direct worker: {e}"))?;
-    crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let vision_spec = super::engine::image_spec(cfg, &spec);

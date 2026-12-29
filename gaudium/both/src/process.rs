@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
 
 mod linux;
 
@@ -229,8 +230,7 @@ impl Command {
                 }
             };
         }
-        // A target that cannot be started or numbered fails the launch here,
-        // before it runs.
+        // A target that cannot be started fails the launch here, before it runs.
         let (handle, pid) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
@@ -238,7 +238,7 @@ impl Command {
         // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
         let mut child = Child {
             pid,
-            state: State::Running(handle),
+            state: State::Running(Arc::new(handle)),
             stdin,
             stdout,
             stderr,
@@ -280,7 +280,7 @@ pub struct Child {
 
 enum State {
     /// Not reaped by this process yet. The handle names this child only.
-    Running(File),
+    Running(Arc<File>),
     Exited(ExitStatus),
     /// Somebody else reaped it. Its status is gone and nothing names it.
     Lost,
@@ -311,6 +311,14 @@ impl std::fmt::Display for ExitStatus {
 impl Child {
     pub fn id(&self) -> u32 {
         self.pid as u32
+    }
+
+    /// The handle of the launch, until this process has reaped the child.
+    pub(crate) fn handle(&self) -> Option<Arc<File>> {
+        match &self.state {
+            State::Running(handle) => Some(Arc::clone(handle)),
+            _ => None,
+        }
     }
 
     // TODO(rusty-bends-overhaul): only the handle of the launch ever carries a signal.

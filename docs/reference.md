@@ -78,8 +78,11 @@ the exec handoff. The native fixtures exercise a full descriptor table, automati
 closed streams, inherited signals, both launch paths and repeated failed lookups.
 
 A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
-The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
-waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
+For a queue waiter both launchers also unblock SIGTERM and restore its default action, so that its
+owner's stop and the parent-death signal always end it. Both builds check that a child is asked to
+stop only once it handles SIGTERM and then ends by its own handler, and that direct termination stops
+reaching it once reaped. Whether a child is still there is asked of the kernel through its handle,
+which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
