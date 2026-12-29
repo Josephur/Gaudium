@@ -847,18 +847,12 @@ fn edited_engine_preserves_weight_patch_view_lifetime_drop_order_and_zero_overhe
     let ckpt_dir = TempDir::new("patch-ckpt");
     let model_dir = write_bf16_safetensors_checkpoint(&ckpt_dir, &qwen3_dense_json(false));
 
-    let patch_file = root.write(
-        "patch.json",
-        br#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+    let patch = Arc::new(
+        crate::weight_patch::Patch::parse(
+            r#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+        )
+        .unwrap(),
     );
-    let mut opts = crate::weight_patch::Options::default();
-    let mut args = vec![
-        "gaudium".into(),
-        "--weight-patch".into(),
-        patch_file.to_string_lossy().into_owned(),
-    ];
-    assert!(opts.take_one(&mut args).unwrap());
-    let patch = opts.for_model(None).unwrap();
 
     // Standalone live_patches are refused (never silently dropped).
     let mut live_cfg = EngineConfig::new(model_dir.clone(), root.path().join("kernels"));

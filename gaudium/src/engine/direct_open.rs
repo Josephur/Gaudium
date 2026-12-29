@@ -190,15 +190,6 @@ impl DirectLoad {
         if h6.as_os_str().is_empty() {
             return Err(missing_h6_message(detected));
         }
-        super::direct_target::check_h6_file(&h6)?;
-        if let Some(nic) = &self.nic {
-            if !nic.is_absolute() || !nic.is_dir() {
-                return Err(format!(
-                    "Direct NIC profile must be an existing absolute directory: {}",
-                    nic.display()
-                ));
-            }
-        }
         if cfg.lanes == 0 {
             return Err("Direct requires at least one lane".into());
         }
@@ -274,6 +265,7 @@ impl DirectLoad {
             calibrating: false,
         };
         plan.admit()?;
+        plan.check_paths()?;
         Ok(plan)
     }
 
@@ -334,6 +326,7 @@ impl DirectLoad {
             calibrating: true,
         };
         plan.admit_calibrator()?;
+        plan.check_paths()?;
         Ok(plan)
     }
 
@@ -529,6 +522,21 @@ fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> 
 }
 
 impl DirectPlan {
+    /// What the load reads and keeps on disk is there. Asked last, so that a wrong option is told
+    /// before a file that is missing.
+    fn check_paths(&self) -> Result<(), String> {
+        if let Some(store) = &self.cfg.prompt_store {
+            crate::prompt_store::Store::check_dir(store)?;
+        }
+        if let Some(nic) = self.nic.as_ref().filter(|nic| !nic.is_absolute() || !nic.is_dir()) {
+            return Err(format!(
+                "Direct NIC profile must be an existing absolute directory: {}",
+                nic.display()
+            ));
+        }
+        super::direct_target::check_h6_file(&self.h6)
+    }
+
     /// Effective Qwen4 Direct options for this plan (explicit override or default schedule).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn resolved_qwen4_options(&self) -> Result<super::qwen4::direct::Options, String> {
