@@ -268,7 +268,8 @@ fn a_start_is_refused_before_scales_are_measured_only_where_its_route_is() {
                     let load = engine_config_of(&cfg, &id, &dir, served_max_ctx(&cfg, &id, &dir)).0;
                     assert!(crate::engine::first_scales::needed(&load), "{id}: nothing to measure");
                     // (the start plans everything before the first measurement, which is not run here)
-                    direct::measure_first_unpreflighted(&cfg, &owners, [None, None], &|_, _| Ok(None), &|_, _, _| Ok(())).map(drop)
+                    let card = crate::engine::direct_hbm::TEST_CARD_BYTES;
+                    direct::measure_first_unpreflighted(&cfg, &owners, [None, None], &|_, _| Ok(Some(card)), &|_, _, _| Ok(())).map(drop)
                 }
             })
         });
