@@ -151,7 +151,7 @@ pub(in super::super) fn each_weight(
             }
         }
     }
-    let (cos, sin) = packer.build_rope_tables(plan.max_ctx as usize);
+    let (cos, sin) = packer.build_rope_tables(plan.max_ctx as usize)?;
     let exponents = values::exponents(store, spec)?;
     let codes: BTreeSet<String> = matrices.iter().filter(|(_, m)| m.code == 1).map(|(name, _)| name.clone()).collect();
     let mut names: Vec<_> = sizes.keys().copied().collect();

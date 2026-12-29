@@ -995,7 +995,7 @@ pub(in super::super) fn pack_weight(
         "df_one" => return Ok(i32s(vec![1])),
         "df_masks" => return Ok(i32s(vec![c.mask_id; (bytes / 4) as usize])),
         "rope128_c" | "rope128_s" => {
-            let (rc, rs) = tables::rope128_tables(c.theta, (bytes / (128 * 4)) as usize);
+            let (rc, rs) = tables::rope128_tables(c.theta, (bytes / (128 * 4)) as usize)?;
             return Ok(tables::f32_bytes(if name == "rope128_c" {
                 &rc
             } else {

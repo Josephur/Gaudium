@@ -5,6 +5,7 @@ use crate::engine::multi_card::program_cache::{
     ensure_idle_for_eviction, PreparedProgramCache, ProgramCacheStats,
 };
 use crate::engine::multi_card::sram_guard::SramFlightGuard;
+use crate::engine::nemochonk::cards::window_fit::Released;
 use g2cf_exec::runtime::dag::DagSession;
 use std::cell::Cell;
 
@@ -72,12 +73,13 @@ impl DecodePackedCache {
 
     /// Inserts a freshly compiled packed program, evicting idle unpinned LRU entries whenever
     /// either the entry cap or `max_command_pages` would be exceeded.
-    pub(crate) fn try_insert_miss_if_idle(
+    pub(in crate::engine::nemochonk::cards) fn try_insert_miss_if_idle(
         &mut self,
         flight: &SramFlightGuard,
         session: &mut DagSession,
         key: PackedProgramKey,
         value: CachedPackedWritingProgram,
+        gone: &Released,
     ) -> Result<(), (CachedPackedWritingProgram, String)> {
         let need_pages = value.command_pages;
         if need_pages > self.max_command_pages {
@@ -104,7 +106,7 @@ impl DecodePackedCache {
                 |_| used.get() <= budget,
                 |s, old| {
                     used.set(used.get().saturating_sub(old.command_pages));
-                    old.release(s);
+                    gone.note(old.release(s));
                 },
             );
             self.used_command_pages = used.get();
@@ -126,7 +128,7 @@ impl DecodePackedCache {
         let used = &mut self.used_command_pages;
         match self.inner.try_insert_miss(key, value, &[], |old| {
             *used = used.saturating_sub(old.command_pages);
-            old.release(session);
+            gone.note(old.release(session));
         }) {
             Ok(_) => {
                 *used = used.saturating_add(need_pages);

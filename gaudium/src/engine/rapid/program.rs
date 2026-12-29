@@ -337,12 +337,13 @@ impl Pool {
             &[],
             &[],
         )?;
-        b.decode_packed_cache.make_room_if_idle(
+        let gone = Released::default();
+        gone.behind(b.decode_packed_cache.make_room_if_idle(
             &live.sram_guard,
             &mut live.session,
             |_| false,
-            |session, old| old.release(session),
-        )?;
+            |session, old| gone.note(old.release(session)),
+        ))?;
         if stats(b).iter().any(|c| c.entries != 0) {
             return Err("pinned program survived switch. Refusing stale code".into());
         }

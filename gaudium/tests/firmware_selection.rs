@@ -200,6 +200,68 @@ fn buckets_flag_is_retired_without_staging_firmware() {
     );
 }
 
+/// `--q4-nic-profile preflight-lanes` for the profile at `root`, as a server's start runs it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn preflight_lanes(root: &std::path::Path) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .env_remove("HABANA_SCAL_DEBUG_BIN_PATH")
+        .env("SCAL_CFG_OVERRIDE_PATH", root.join("config.json"))
+        .env("HABANA_SCAL_BIN_PATH", root.join("images"))
+        .args(["--q4-nic-profile", "preflight-lanes"])
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The environment only names a profile: its files decide.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn lanes_preflight_reads_the_profile_the_environment_names() {
+    let root = std::env::temp_dir().join(format!("gaudium-preflight-lanes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let refused = |what: &str| {
+        let (code, said) = preflight_lanes(&root);
+        assert_eq!(code, Some(2), "{what}: {said}");
+        for part in ["NIC PROFILE FAIL: ", "--q4-direct-nic", root.to_str().unwrap()] {
+            assert!(said.contains(part), "{what}: {said}");
+        }
+    };
+    refused("no directory");
+    std::fs::create_dir_all(root.join("images")).unwrap();
+    refused("an empty directory");
+    std::fs::write(root.join("config.json"), "{}").unwrap();
+    std::fs::write(root.join("images/eng_g2cf_mme.bin"), [0; 64]).unwrap();
+    refused("a foreign patch and image");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Needs a staged profile of this release, named by `SCAL_CFG_OVERRIDE_PATH` and `HABANA_SCAL_BIN_PATH`,
+/// and the SDK it was staged on. It opens no card.
+#[test]
+#[ignore = "needs a staged profile of this release and the SDK"]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn lanes_preflight_takes_a_valid_profile_and_no_changed_copy() {
+    let config = std::path::PathBuf::from(std::env::var_os("SCAL_CFG_OVERRIDE_PATH").expect("SCAL_CFG_OVERRIDE_PATH"));
+    let root = config.parent().unwrap();
+    let (code, said) = preflight_lanes(root);
+    assert_eq!(code, Some(0), "{said}");
+
+    let copy = std::env::temp_dir().canonicalize().unwrap().join(format!("gaudium-changed-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&copy);
+    assert!(Command::new("cp").arg("-a").arg(root).arg(&copy).status().unwrap().success());
+    assert_eq!(preflight_lanes(&copy).0, Some(0), "the copy is as good as the profile");
+    let patch = std::fs::read_to_string(copy.join("config.json")).unwrap();
+    std::fs::write(copy.join("config.json"), format!("{patch} ")).unwrap();
+    assert_eq!(preflight_lanes(&copy).0, Some(2), "a changed patch");
+    std::fs::write(copy.join("config.json"), patch).unwrap();
+    let image = copy.join("images/eng_g2cf_mme.bin");
+    let mut bytes = std::fs::read(&image).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&image, bytes).unwrap();
+    assert_eq!(preflight_lanes(&copy).0, Some(2), "a changed image");
+    std::fs::remove_dir_all(&copy).unwrap();
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn direct_nic_discovery_is_explicit_and_cannot_start_via_wave() {

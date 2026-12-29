@@ -517,15 +517,15 @@ impl<'a> WeightPacker<'a> {
 
     /// Builds `{128, lmax}` F32 `rope_c` and `rope_s` tables matching `attn_prep_gaudi2.c`, with
     /// the checkpoint's own positions (`engine/rope.rs`).
-    pub fn build_rope_tables(&self, lmax: usize) -> (Vec<u8>, Vec<u8>) {
+    pub fn build_rope_tables(&self, lmax: usize) -> Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
         rope_tables(&self.spec.own_rope(), lmax)
     }
 }
 
 /// The `{128, lmax}` F32 cos and sin tables of every slot at its own number.
-pub fn rope_tables(rope: &crate::engine::rope::Rope, lmax: usize) -> (Vec<u8>, Vec<u8>) {
-    let (c, s) = rope.rows(0, lmax, |_| 0, |slot, _| slot as i64);
-    (f32_slice_to_bytes(&c), f32_slice_to_bytes(&s))
+pub fn rope_tables(rope: &crate::engine::rope::Rope, lmax: usize) -> Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
+    let (c, s) = rope.rows(0, lmax, |_| 0, |slot, _| slot as i64)?;
+    Ok((f32_slice_to_bytes(&c), f32_slice_to_bytes(&s)))
 }
 
 fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -659,7 +659,7 @@ mod tests {
         let spec8 = ModelSpec::from_config_json(cfg8).unwrap();
         let store = SafetensorsStore::empty();
         let packer8 = WeightPacker::new(&store, &spec8);
-        let (rc, rs) = packer8.build_rope_tables(2);
+        let (rc, rs) = packer8.build_rope_tables(2).unwrap();
         let read_f32 = |b: &[u8], i: usize| {
             f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
         };
@@ -701,7 +701,7 @@ mod tests {
         assert_eq!(spec27.gdn_qkvz_dim(), 16384);
         assert_eq!(spec27.gdn_ba_dim(), 128);
         let packer27 = WeightPacker::new(&store, &spec27);
-        let (rc27, rs27) = packer27.build_rope_tables(2);
+        let (rc27, rs27) = packer27.build_rope_tables(2).unwrap();
         assert!((read_f32(&rc27, 128) - 1.0f32.cos()).abs() < 1e-6);
         assert!((read_f32(&rc27, 128 + 16) - 1.0f32.cos()).abs() < 1e-6);
         assert_eq!(read_f32(&rc27, 128 + 32), 1.0);
@@ -710,7 +710,7 @@ mod tests {
         // A table long enough to be filled by several threads is bit-identical to the
         // position-by-position formula, at every row (the tables decide token exactness).
         let lmax = 5000usize;
-        let (rc, rs) = packer27.build_rope_tables(lmax);
+        let (rc, rs) = packer27.build_rope_tables(lmax).unwrap();
         let (theta, rot) = (spec27.rope_theta, spec27.rotary_dim as usize);
         let np = rot / 4;
         for pos in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 4999] {

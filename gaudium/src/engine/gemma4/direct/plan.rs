@@ -1386,7 +1386,7 @@ fn lane_acts(d: &G4Dims, w: &LayerWeights, l: usize, a: &Acts, [lane, lanes, row
 
 /// The load's whole HBM need: the layout and the session's own reserve.
 pub(crate) fn session_bytes(layout_bytes: u64) -> u64 {
-    layout_bytes.next_multiple_of(4096) + crate::engine::direct_owner::STOCK_RESERVE
+    layout_bytes.next_multiple_of(4096) + crate::engine::shared::session_size::STOCK_RESERVE
 }
 
 /// Refuses a plan that does not fit `usable` bytes, with the numbers.

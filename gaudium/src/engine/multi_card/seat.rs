@@ -179,7 +179,7 @@ pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn
     let share = host.as_ref().map_or_else(Default::default, |h| h.share());
     #[cfg(test)]
     let test_probes = crate::engine::direct_hbm::snapshot_test_probes();
-    let engines: Vec<Result<Box<dyn GenEngine>, String>> = std::thread::scope(|scope| {
+    let engines: Vec<Result<Box<dyn GenEngine>, String>> = crate::threads::scope(|scope| {
         let each: Vec<_> = (0..cards.len())
             .map(|at| {
                 let own = EngineConfig {
@@ -198,8 +198,8 @@ pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn
                 })
             })
             .collect();
-        each.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("its load panicked".into()))).collect()
-    });
+        each.into_iter().map(|t| crate::threads::wait(t).unwrap_or_else(|_| Err("its load panicked".into()))).collect()
+    })?;
     let engines = engines.into_iter().zip(&cards).map(|(e, card)| e.map_err(|e| format!("card {card}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let mut all = UsersOverCards::new(engines)?;
     if let Some(mut host) = host.take() {

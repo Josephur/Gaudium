@@ -1,0 +1,156 @@
+//! What a Direct session takes of its card beside the data it is opened for.
+//!
+//! The one place that reads the SDK's session budget. Its opens allocate from the same calculation, so
+//! no family keeps numbers of its own for setup pages, H6, run tables or route words. Pure arithmetic:
+//! planners use it without a device.
+
+use crate::engine::mem_report::MemReport;
+use crate::verified::HbmCat;
+use g2cf_exec::runtime::dag::{DagCandidate, DagConfig, DagProfile, DagReservation};
+
+/// The runner's own headroom in the data of a session. The SDK does not ask for it.
+const HEADROOM: u64 = 64 << 20;
+
+/// The SDK's name for a session: `routed` runs a Compact matrix image, `wide` has the larger command pool.
+pub(crate) const fn profile(routed: bool, wide: bool) -> DagProfile {
+    match (routed, wide) {
+        (false, false) => DagProfile::Stock,
+        (false, true) => DagProfile::StockWide,
+        (true, false) => DagProfile::Compact,
+        (true, true) => DagProfile::CompactWide,
+    }
+}
+
+/// Setup pages and private storage of a session: all it takes beside its data and its commands.
+const fn own(routed: bool) -> u64 {
+    let l = profile(routed, false).limits();
+    (l.hbm_shared - l.commands) + (l.global_hbm - l.data)
+}
+
+/// Most bytes for commands a session has without the larger pool.
+pub(crate) const fn commands(routed: bool) -> u64 {
+    profile(routed, false).limits().commands
+}
+
+/// Bytes for commands the larger pool adds.
+pub(crate) const MORE_COMMANDS: u64 = profile(true, true).limits().commands - commands(true);
+// It is the same whichever matrix image a session opens.
+const _: () = assert!(profile(false, true).limits().commands - commands(false) == MORE_COMMANDS);
+
+/// What a stock session takes beside its arena: headroom, the whole common command pool and H6.
+pub(crate) const STOCK_RESERVE: u64 = HEADROOM + commands(false) + own(false);
+
+/// What a session that routes experts takes beside a stock one: a third setup page, and its run
+/// tables and route words, twice, so that one of them lies within an ARC window.
+pub(crate) const ROUTED_MORE: u64 = own(true) - own(false);
+
+/// What the open of `config` takes, by part, or why the SDK refuses it.
+// TODO(rusty-bends-overhaul): an open allocates `bytes` of this and nothing else on the card.
+pub(crate) fn reserved(config: DagConfig, profile: DagProfile) -> Result<DagReservation, String> {
+    DagCandidate::from(config).reservation(profile).map_err(|e| e.to_string())
+}
+
+/// All bytes of a reservation, over both pools. `need` holds every part once.
+pub(crate) const fn bytes(r: &DagReservation) -> u64 {
+    r.need.global_hbm + r.need.hbm_shared
+}
+
+/// The configuration of a session for an arena of `arena` bytes, with `more` bytes for commands beyond
+/// the common ones, which it has only on a wide profile.
+pub(crate) fn config(arena: u64, routed: bool, more: u64) -> Result<DagConfig, String> {
+    let config = DagConfig {
+        hbm_bytes: arena.checked_add(HEADROOM).ok_or("Direct HBM size overflow")?,
+        shared_bytes: commands(routed).checked_add(more).ok_or("Direct command size overflow")?,
+    };
+    reserved(config, profile(routed, more > 0))?;
+    Ok(config)
+}
+
+/// What a plan charges for an arena of `arena` bytes, which for a session that routes experts includes
+/// [`ROUTED_MORE`].
+// TODO(rusty-bends-overhaul): the offline total and the live allocation include exactly the same
+// page-rounded layout, data reserve and SDK pools.
+pub(crate) fn stock_total(arena: u64) -> Result<u64, String> {
+    config(arena, false, 0)?;
+    arena.checked_add(STOCK_RESERVE).ok_or_else(|| "Direct HBM reservation overflow".into())
+}
+
+/// `report` of the parts of an arena of `arena` bytes, completed to what the session takes, and that total.
+pub(crate) fn stock_report(mut report: MemReport, arena: u64) -> Result<(MemReport, u64), String> {
+    let total = stock_total(arena)?;
+    let padding = arena.checked_sub(report.total_bytes()).ok_or("Direct layout exceeds its arena")?;
+    report.add(HbmCat::CatOther, "session", "data reserve, commands, H6 and page padding", STOCK_RESERVE + padding);
+    Ok((report, total))
+}
+
+/// `report` of `total` bytes with `more` for commands ([`MORE_COMMANDS`]).
+pub(crate) fn with_more_commands((mut report, total): (MemReport, u64), more: u64) -> (MemReport, u64) {
+    if more > 0 {
+        report.add(HbmCat::CatOther, "session", "more room for commands", more);
+    }
+    (report, total + more)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g2cf_exec::{runtime::dag::CommandFootprint, tpc::H6_BYTES};
+
+    const ARENA: u64 = 51 << 30;
+
+    /// The numbers as they were written out by hand in five places before this module.
+    #[test]
+    fn the_sdk_gives_the_sizes_every_family_planned_with() {
+        assert_eq!(STOCK_RESERVE, (192 << 20) + H6_BYTES);
+        assert_eq!(ROUTED_MORE, 4096 + (3 << 20));
+        assert_eq!(MORE_COMMANDS, 96 << 20);
+        assert_eq!([commands(false), commands(true)], [(128 << 20) - 2 * 4096, (128 << 20) - 3 * 4096]);
+        let part = |routed| {
+            let r = reserved(config(ARENA, routed, 0).unwrap(), profile(routed, false)).unwrap();
+            assert_eq!(bytes(&r), r.data + r.commands + r.setup + r.coefficients + r.compact);
+            assert_eq!((r.data, r.alignment), (ARENA + (64 << 20), 0));
+            [r.setup, r.coefficients, r.compact]
+        };
+        assert_eq!(part(false), [2 * 4096, H6_BYTES, 0]);
+        assert_eq!(part(true), [3 * 4096, H6_BYTES, 3 << 20]);
+    }
+
+    #[test]
+    fn a_stock_plan_charges_what_its_open_takes() {
+        for more in [0, MORE_COMMANDS] {
+            let config = config(ARENA, false, more).unwrap();
+            let r = reserved(config, profile(false, more > 0)).unwrap();
+            assert_eq!(stock_total(ARENA).unwrap() + more, bytes(&r));
+            let resident = CommandFootprint { command_pages: 96, kernel_windows: 2 };
+            let b = DagCandidate::from(config).breakdown(profile(false, more > 0), resident).unwrap();
+            assert_eq!((b.reservation, b.limits.hbm_shared), (r, (128 << 20) + more));
+        }
+        let (report, total) = stock_report(MemReport::new(), ARENA).unwrap();
+        assert!(report.matches_plan(total) && total == ARENA + STOCK_RESERVE);
+        let (report, wide) = with_more_commands((report, total), MORE_COMMANDS);
+        assert!(report.matches_plan(wide) && wide == total + (96 << 20));
+    }
+
+    /// An arena that routes experts already holds [`ROUTED_MORE`] as data, and the open takes the run
+    /// tables once more. The third setup page comes out of the commands.
+    #[test]
+    fn a_routed_open_takes_its_run_tables_beside_the_ones_its_arena_counts() {
+        for more in [0, MORE_COMMANDS] {
+            let r = reserved(config(ARENA + ROUTED_MORE, true, more).unwrap(), profile(true, more > 0)).unwrap();
+            assert_eq!(bytes(&r), stock_total(ARENA + ROUTED_MORE).unwrap() + more + r.compact);
+        }
+    }
+
+    #[test]
+    fn sizes_the_sdk_cannot_open_are_refused() {
+        for routed in [false, true] {
+            assert!(config(ARENA + 1, routed, 0).is_err());
+            assert!(config(u64::MAX, routed, 0).is_err());
+            assert!(config(1 << 40, routed, 0).is_err());
+            assert!(config(ARENA, routed, MORE_COMMANDS + 4096).is_err());
+            assert!(config(ARENA, routed, u64::MAX).is_err());
+        }
+        assert!(stock_total(u64::MAX).is_err());
+        assert!(stock_report(MemReport::new(), ARENA + 1).is_err());
+    }
+}
