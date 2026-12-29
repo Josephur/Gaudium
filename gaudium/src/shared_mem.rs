@@ -13,8 +13,10 @@ use std::ffi::{c_char, c_void, CStr};
 use std::fs::{File, OpenOptions};
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::{fs::MetadataExt, process::CommandExt};
-use std::process::Command;
+use std::os::unix::fs::MetadataExt;
+#[cfg(not(feature = "openrattle-native"))]
+use std::os::unix::process::CommandExt;
+use gaudium_base::process::Command;
 
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
@@ -56,6 +58,11 @@ fn held(place: &str) -> Option<(File, i32)> {
 /// Lets the process `cmd` starts inherit what this process made at `place`. No other process gets it.
 pub fn pass(cmd: &mut Command, place: &str) {
     if let Some((_, fd)) = held(place) {
+        // SAFETY: the owner retains the mapping's file through this launch.
+        // The spawn action clears CLOEXEC only for the requested child.
+        #[cfg(feature = "openrattle-native")]
+        unsafe { cmd.inherit_fd(fd) }
+        #[cfg(not(feature = "openrattle-native"))]
         // SAFETY: only a call that is allowed between fork and exec. It changes the child's descriptor alone.
         unsafe {
             cmd.pre_exec(move || {

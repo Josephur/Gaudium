@@ -7,7 +7,7 @@ use crate::live_report::LiveReporter;
 use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,7 +19,7 @@ use std::time::Instant;
 /// Handle to one live worker managed by [`CardCluster`].
 pub enum WorkerHandle {
     /// OS child process monitored via `direct_left`.
-    Process(Child),
+    Process(crate::engine::direct_left::Launched),
     /// In-process thread handle used for deterministic host tests without a card.
     Thread(Option<std::thread::JoinHandle<Result<(), String>>>),
 }
@@ -28,8 +28,8 @@ impl WorkerHandle {
     pub(super) fn wait_clean(&mut self, sock: &UnixStream, teardown: &Teardown) -> Result<(), String> {
         let _ = sock.shutdown(std::net::Shutdown::Both);
         match self {
-            Self::Process(child) => {
-                match crate::engine::direct_left::wait(child, Instant::now()) {
+            Self::Process(worker) => {
+                match crate::engine::direct_left::wait(worker, Instant::now()) {
                     Ok(()) => Ok(()),
                     Err(why) => {
                         let msg = format!("multi-card worker teardown unconfirmed ({why})");
@@ -80,6 +80,8 @@ pub fn configure_worker_command_with_flag(
         .env("GAUDI_CARD_WORLD_SIZE", spec.world_size.to_string())
         .env("GAUDI_LIVE_TAG", spec.live_tag(base_live_tag))
         .stdin(Stdio::null());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cmd.envs(crate::engine::direct_load::packing::child_env());
     if let Some(dir) = cardlock_dir {
         cmd.env("GAUDI_CARDLOCK_DIR", dir);
     }

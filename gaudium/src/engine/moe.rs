@@ -918,11 +918,7 @@ pub(crate) fn bind_ext_layer_weights(
     let pfx = format!("L{l}_");
     // every key of layer l sorts inside [pfx, "L<l>`"): '`' is the byte after '_'
     let end = format!("L{l}`");
-    let bounds = (
-        std::ops::Bound::Included(pfx.as_str()),
-        std::ops::Bound::Excluded(end.as_str()),
-    );
-    for (name, &addr) in weights_addr.range::<str, _>(bounds) {
+    for (name, &addr) in weights_addr.range::<String, _>(&pfx..&end) {
         let suffix = &name[pfx.len()..];
         if is_ext_layer_weight(suffix) {
             pool.insert(format!("L_{suffix}"), addr);

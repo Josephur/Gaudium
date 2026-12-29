@@ -428,8 +428,12 @@ pub struct LeftOut {
 
 impl LeftOut {
     fn new(name: &str, kind: MediaKind, why: &str, reason: &str) -> Self {
-        let mut title = name.to_string();
-        title[..1].make_ascii_uppercase();
+        let mut title = String::with_capacity(name.len());
+        let mut chars = name.chars();
+        if let Some(first) = chars.next() {
+            title.push(first.to_ascii_uppercase());
+            title.push_str(chars.as_str());
+        }
         let shown = if kind == MediaKind::Audio { "heard" } else { "shown" };
         Self {
             kind,
