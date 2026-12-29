@@ -34,6 +34,17 @@ pub const FAMILIES: [DirectTarget; 6] = [
     target!(NemoChonk, NemoChonk, "--nemochonk-direct", "--nemochonk-direct-model"),
 ];
 
+/// Refuses weights no Direct engine reads, from the checkpoint's description alone. The geometry of
+/// such a file is that of its BF16 release, so nothing else notices before the weights are uploaded.
+// TODO(rusty-bends-overhaul): no checkpoint with AutoRound or GPTQ weights reaches a device open.
+pub(crate) fn check_weights(spec: &crate::model_spec::ModelSpec) -> Result<(), String> {
+    let Some(quantized) = &spec.autoround else { return Ok(()) };
+    let format = if quantized.quant_method == "gptq" { "GPTQ" } else { "AutoRound" };
+    Err(format!(
+        "Direct does not load {format} weights yet (#1036). Use a BF16 or FP8 checkpoint of this model"
+    ))
+}
+
 impl DirectTarget {
     pub fn for_model(family: ModelFamily) -> Result<Self, String> {
         use ModelFamily::*;
@@ -64,6 +75,7 @@ impl DirectTarget {
                     .into(),
             );
         }
+        check_weights(spec)?;
         Self::for_model(spec.family)
     }
 
@@ -124,5 +136,25 @@ mod tests {
             }
         }
         assert!(DirectTarget::for_model(Gemma4Assistant).is_err());
+    }
+
+    /// The size of the checkpoint is one Direct runs, so only its weights can refuse it.
+    #[test]
+    fn autoround_and_gptq_weights_are_refused_by_their_description() {
+        let dir = std::env::temp_dir().join(format!("gaudium-direct-weights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let block_fp8 = crate::engine::moe::tests::QWEN36_MOE_CONFIG;
+        let target = |config: &str| {
+            std::fs::write(dir.join("config.json"), config).unwrap();
+            DirectTarget::checkpoint(&ModelText::open(&dir).unwrap())
+        };
+        assert_eq!(target(block_fp8).unwrap().engine, E::Qwen3);
+        for (method, name) in [("auto-round", "AutoRound"), ("autoround", "AutoRound"), ("GPTQ", "GPTQ")] {
+            let config = block_fp8.replacen(r#""quant_method": "fp8""#, &format!(r#""quant_method": "{method}", "bits": 4"#), 1);
+            assert_ne!(config, block_fp8);
+            let refusal = target(&config).unwrap_err();
+            assert!(refusal.contains(&format!("{name} weights")) && refusal.contains("BF16 or FP8"), "{refusal}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
