@@ -29,6 +29,24 @@ struct Measure {
     vocab: usize,
 }
 
+/// The HBM bytes [`calibrate`] reserves for `cfg`, checked against `usable` (`direct_hbm::limit_of`).
+/// Runs under clean standalone child NIC options (matching `gaudium --fp8-calibrate`), so serving
+/// `--observatory` / `--context-radar` / `--mind-reader` / `--steer` flags never leak into
+/// calibration preflight.
+// TODO(rusty-bends-overhaul): matches the standalone BF16 load `calibrate` admits, before opening any card.
+pub(crate) fn calibration_bytes(cfg: &EngineConfig, usable: Option<u64>) -> Reply<u64> {
+    let _ = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
+    let mut cfg = cfg.clone();
+    (cfg.precision, cfg.fp8_calibrate, cfg.prefix_slots) = (WeightPrecision::Bf16, false, 0);
+    (cfg.probes_file, cfg.steer_file) = (None, None);
+    crate::nic::options::planned_apart(|| {
+        crate::nic::options::without_options(|| {
+            crate::nic::options::set_several_models(false);
+            Ok(admit(&cfg, usable, false)?.total)
+        })
+    })
+}
+
 /// Opens the calibration load `cfg` asks for.
 pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>> {
     let cal = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;

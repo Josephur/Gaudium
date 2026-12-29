@@ -407,6 +407,7 @@ pub fn serve(cfg: ServerConfig, flags: &[&str]) -> Result<(), String> {
     let cfg = &state.cfg;
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    super::registry::commit()?;
     crate::signals::install();
     crate::live_report::enable_in_memory();
     telemetry::start(|_| {});
