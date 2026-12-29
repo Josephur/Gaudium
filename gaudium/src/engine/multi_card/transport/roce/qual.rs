@@ -3,7 +3,7 @@
 //!
 //! Exercises exact Flash-422B pipeline border payloads (`10 KiB`, `33,792 B`, `40 KiB`,
 //! `135,168 B`, `8.25 MiB`, `10.0 MiB`, and `16.0 MiB`) across `2..=8` HLS2 Gaudi 2 cards
-//! (default 4-card Flash chain `0,2,1,3`) through [`LiveScaleUpHub`] (`G2CFirm-SDK@07f01384`):
+//! (default 4-card Flash chain `0,2,1,3`) through [`LiveScaleUpHub`] (`G2CFirm-SDK`):
 //!
 //! - Both single-hop `ExchangeStepSpec::send_recv` and simultaneous `(N - 1)`-hop
 //!   `ExchangeStepSpec::send_recv_matrix` (`0->1, 1->2, 2->3` in one launch).
@@ -45,7 +45,7 @@ pub const ROCE_BORDER_QUAL_FLAG: &str = "--roce-border-qual";
 /// - `135,168 B`: Flash-422B 3-stream wide-residual `T=4` MTP-3 decode border (`4 * 33,792 B`)
 /// - `8.25 MiB`: Flash-422B 3-stream `T=256` prefill tile border (`256 * 33,792 B`)
 /// - `10.0 MiB`: 1-stream `T=1,024` prefill tile border (`1,024 * 10,240 B`)
-/// - `16.0 MiB`: `G2CFirm-SDK@07f01384` `MAX_EXCHANGE_BYTES` ceiling
+/// - `16.0 MiB`: `G2CFirm-SDK` `MAX_EXCHANGE_BYTES` ceiling
 pub const FLASH_BORDER_PAYLOADS: &[(&str, u64)] = &[
     ("10KiB_decode_1stream_T1", 10_240),
     ("33792B_flash_3stream_T1", 33_792),
