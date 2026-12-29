@@ -184,7 +184,7 @@ Check free space on the filesystems you will use for local and remote builds and
 
 Check space again and clean up after each task, including after integration and when aborting or handing off. Remove only stale build outputs and large scratch that you can confirm belong to your task and are idle. Use the scheduler's cleanup for managed targets. Leave other contributors' work and all active or shared files and caches alone.
 
-Keep relevant logs, proofs and artifacts needed for pending checks or review. In the handoff, state what you kept for ongoing work, who will release it and when. Release it when it is no longer needed.
+Keep the logs, proofs and artifacts needed for pending checks or review. Before removing a worktree, check for ignored files too. Move any evidence you still need to an approved location outside the worktree, or defer removal until you can release it. At handoff, say what you kept, who will release it and when.
 
 ## 8. Restore serving
 
