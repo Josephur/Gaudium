@@ -338,7 +338,7 @@ impl Drop for Deadline {
 /// Ends the process without exit handlers, which may be what hangs.
 #[allow(unsafe_code)]
 fn end_now(code: i32) -> ! {
-    extern "C" {
+    unsafe extern "C" {
         fn _exit(code: i32) -> !;
     }
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]

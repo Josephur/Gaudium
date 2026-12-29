@@ -42,7 +42,7 @@ pub(crate) enum FileAdvice {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
-    extern "C" {
+    unsafe extern "C" {
         fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     }
     if let (Ok(off), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) {
