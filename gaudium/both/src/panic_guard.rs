@@ -1726,6 +1726,31 @@ mod tests {
         assert_eq!(&l.0[..l.1], usize::MAX.to_string().as_bytes());
     }
 
+    /// Wait briefly for a peer `UnixStream` to observe EOF (or `ConnectionReset` when `allow_reset`
+    /// is true) after closing our end and releasing the guard's duplicate descriptor. Sibling tests
+    /// in this binary spawn child processes (`Command::new`); during the brief window between `fork`
+    /// and `execve`, the child transiently holds `CLOEXEC` descriptors open and a single nonblocking
+    /// `read` can observe `WouldBlock` (#1028).
+    fn wait_for_peer_close(stream: &mut std::os::unix::net::UnixStream, allow_reset: bool) {
+        use std::io::{ErrorKind, Read};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut buf = [0u8; 1];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return,
+                Err(e) if allow_reset && e.kind() == ErrorKind::ConnectionReset => return,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "peer did not observe descriptor close within deadline: {e:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                other => panic!("expected peer teardown after worker note release, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn worker_note_release_and_drop_close_duplicate_descriptor() {
         use std::io::{ErrorKind, Read};
@@ -1739,7 +1764,7 @@ mod tests {
         // While the note stands, the guard still holds its duplicate of the stream.
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap_err().kind(), ErrorKind::WouldBlock);
         worker_ended(note);
-        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+        wait_for_peer_close(&mut peer, false);
 
         let dir = std::env::temp_dir().join(format!("gaudium-pg-note-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1754,11 +1779,7 @@ mod tests {
         assert_eq!(client.read(&mut [0u8; 1]).unwrap_err().kind(), ErrorKind::WouldBlock);
         // Dropping `Note` directly also releases the slot and closes the duplicate listener fd.
         drop(note);
-        match client.read(&mut [0u8; 1]) {
-            Ok(0) => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
-            other => panic!("expected listener teardown on client, got {other:?}"),
-        }
+        wait_for_peer_close(&mut client, true);
         assert!(UnixStream::connect(&path).is_err(), "listener stayed reachable after Note drop");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1779,11 +1800,11 @@ mod tests {
         drop((line1, line2));
 
         worker_ended(note1);
-        assert_eq!(peer1.read(&mut [0u8; 1]).unwrap(), 0);
+        wait_for_peer_close(&mut peer1, false);
         assert_eq!(peer2.read(&mut [0u8; 1]).unwrap_err().kind(), ErrorKind::WouldBlock);
 
         worker_ended(note2);
-        assert_eq!(peer2.read(&mut [0u8; 1]).unwrap(), 0);
+        wait_for_peer_close(&mut peer2, false);
     }
 
     /// Runs in a subprocess so filling `STARTED` and calling `let_go` stay isolated from other tests.
