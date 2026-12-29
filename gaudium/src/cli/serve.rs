@@ -11,8 +11,9 @@ use gaudium::server::{
 
 use super::options::{parse_amount, parse_switch, MAX_PREFIX_SLOTS};
 
-pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
+pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut direct = super::direct::DirectArgs::default();
+    let mut retired: Option<&'static str> = None;
     let mut direct_nic = None;
     let mut q3_nic: Option<PathBuf> = None;
     // One staged profile for every Direct backend on the stock compute firmware.
@@ -111,6 +112,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     let mut embeddings = false;
     let mut switch_hold_secs = 0u64;
     let mut exit_on_card_fault = None;
+    let mut stop_limit = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
     let mut profile: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
     // `<id>=<path>` options are collected per served model id.
@@ -142,6 +144,9 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         if flag.starts_with("--dfusion-") {
             df_args.set(flag, next_val(&mut i, flag)?)?;
             i += 1;
@@ -156,6 +161,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         }
         serve_flags.push(flag);
         match flag {
+            "--help" | "-h" => {}
             "--serve" => {}
             "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {
@@ -167,7 +173,9 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
                     return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
                 }
             }
-            "--q4-step-prefill" => return Err(super::direct::RETIRED_STEP.into()),
+            "--q4-step-prefill" => {
+                retired.get_or_insert(super::direct::RETIRED_STEP);
+            }
             "--cards" => {
                 let raw = next_val(&mut i, flag)?;
                 if let Some((id, list)) = raw.split_once('=') {
@@ -522,7 +530,10 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
             "--no-cache" => no_cache = true,
             "--cache-max-gb" | "--cache-keep-days" | "--cache-trim-every" => {
-                return Err(super::direct::RETIRED_CACHE_TRIM.into())
+                if args.get(i + 1).is_some_and(|v| !matches!(v.as_str(), "--help" | "-h")) {
+                    i += 1;
+                }
+                retired.get_or_insert(super::direct::RETIRED_CACHE_TRIM);
             }
             "--profile-steps" => {
                 profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&next_val(
@@ -541,9 +552,21 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
                 let s = next_val(&mut i, "--mock-speed")?;
                 mock_speed = Some(gaudium::engine::mock::parse_speed(&s)?);
             }
-            "--build-cache" => return Err(super::direct::RETIRED_BUILD_CACHE.into()),
-            "--prepare-recipes" => return Err(super::direct::RETIRED_PREPARE_RECIPES.into()),
-            "--build-cache-only" => return Err(super::direct::RETIRED_BUILD_CACHE_ONLY.into()),
+            "--build-cache" => {
+                retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE);
+            }
+            "--prepare-recipes" => {
+                if args.get(i + 1).is_some_and(|v| !matches!(v.as_str(), "--help" | "-h")) {
+                    i += 1;
+                }
+                retired.get_or_insert(super::direct::RETIRED_PREPARE_RECIPES);
+            }
+            "--build-cache-only" => {
+                if args.get(i + 1).is_some_and(|v| !matches!(v.as_str(), "--help" | "-h")) {
+                    i += 1;
+                }
+                retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE_ONLY);
+            }
             "--idle-park" => {
                 let s = next_val(&mut i, "--idle-park")?;
                 idle_park_secs = s
@@ -553,11 +576,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             }
             "--exit-on-card-fault" => exit_on_card_fault = Some(PathBuf::from(next_val(&mut i, "--exit-on-card-fault")?)),
             "--stop-limit" => {
-                use gaudium::engine::direct_left::{set_stop_limit, STOP_RANGE};
-                let raw = next_val(&mut i, "--stop-limit")?;
-                let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
-                let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
-                set_stop_limit(std::time::Duration::from_secs(secs));
+                super::options::note_stop_limit(&mut stop_limit, &next_val(&mut i, "--stop-limit")?)?;
             }
             "--switch-hold" => {
                 let raw = next_val(&mut i, "--switch-hold")?;
@@ -909,6 +928,13 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             other => return Err(format!("unknown --serve flag '{other}'")),
         }
         i += 1;
+    }
+    if let Some(msg) = retired {
+        return Err(msg.into());
+    }
+    let direct_front = turn.begin_with_flags(&serve_flags)?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
     }
 
     let q4_profile = direct_nic.is_some();

@@ -226,9 +226,11 @@ fn qwen4_child_command_matches_direct_cli_capabilities() {
         s.cases.len() + 1
     );
 
-    // Extra --q4-direct-nic is refused for Qwen4 vision rows.
+    // Extra --q4-direct-nic is refused when parsed by a flag parser (the binary CLI supplies the
+    // real `--generate` parser; see `cli::tests::vision_suite_qwen4_planning_*`).
     let mut bad_opts = opts.clone();
     bad_opts.extra = vec!["--q4-direct-nic".into(), "/nic".into()];
+    bad_opts.parse_generate_flags = Some(|_| Ok(vec!["--q4-direct-nic".into()]));
     let err = child_command(&s, &bad_opts, q4, df2, Path::new("/out/q4-df2")).unwrap_err();
     assert!(err.contains("--q4-direct-nic"), "{err}");
 }

@@ -40,10 +40,11 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
     let path = dir.join("act.txt");
     fs::write(&path, format!("# qwen3-direct-source {}\nL0_h 2 30 1\n", "0".repeat(64))).unwrap();
     let args = [
-        "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
+        "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let error = super::run_fp8_calibrate(&args).unwrap_err();
+    let mut turn = super::Turn::new(|_, _| true);
+    let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
     fs::remove_dir_all(dir).unwrap();
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
 }
@@ -298,4 +299,172 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
     assert!(parse_force_tokens("1,-2,3").unwrap_err().contains("'-2'"));
     assert!(parse_force_tokens("2147483648").is_err());
     assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
+}
+#[test]
+fn the_first_stop_limit_holds_and_every_one_is_checked() {
+    use super::options::note_stop_limit;
+    let secs = std::time::Duration::from_secs;
+    let mut held = None;
+    note_stop_limit(&mut held, "320").unwrap();
+    note_stop_limit(&mut held, "5").unwrap();
+    assert_eq!(held, Some(secs(320)), "the limit is set once, by the first");
+    for bad in ["oops", "", "-1", "18446744073709551615"] {
+        assert!(note_stop_limit(&mut held, bad).unwrap_err().contains("--stop-limit expects"), "{bad}");
+    }
+    assert_eq!(held, Some(secs(320)));
+    let mut held = None;
+    note_stop_limit(&mut held, "5").unwrap();
+    assert_eq!(held, Some(secs(5)));
+}
+
+/// A parser of the options `--text <value>` and `--flag`, as the commands write theirs.
+fn toy(args: &[String], turn: &mut super::Turn) -> Result<&'static str, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if turn.reads(args, i) {
+            return Ok("help");
+        }
+        match args[i].as_str() {
+            "--help" | "-h" | "--toy" | "--flag" => {}
+            "--text" => i += 1,
+            other => return Err(format!("unknown {other}")),
+        }
+        i += 1;
+    }
+    turn.begin().map(|_| "began")
+}
+
+#[test]
+fn a_command_is_named_by_an_option_of_its_own_parser_never_by_a_value() {
+    let began = std::cell::Cell::new(0);
+    let read = |line: &str| {
+        let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+        let mut turn = super::Turn::new(|mode, _| {
+            assert_eq!(mode, Some("--toy"));
+            began.set(began.get() + 1);
+            true
+        });
+        turn.offer(&["--toy"], |turn| toy(&args, turn))
+    };
+    for line in ["--toy", "--flag --toy", "--text --flag --toy", "--toy --text --help", "--text -h --toy"] {
+        let before = began.get();
+        assert_eq!(read(line), Some(Ok("began")), "{line}");
+        assert_eq!(began.get(), before + 1, "{line}");
+    }
+    // not its command: the name is a value, is missing, or stands behind what it cannot read
+    for line in ["--text --toy", "--flag", "--help", "--other --toy", "--text"] {
+        assert_eq!(read(line), None, "{line}");
+    }
+    for line in ["--toy --help", "--help --toy", "--flag -h --text x --toy", "--toy --help --other"] {
+        assert_eq!(read(line), Some(Ok("help")), "{line}");
+    }
+    assert_eq!(read("--toy --other"), Some(Err("unknown --other".into())));
+    assert_eq!(began.get(), 5, "only a command that is named and not asked for help begins");
+}
+
+#[test]
+fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
+    let asks = |line: &str| super::turn::help_by_place(&line.split(' ').map(str::to_string).collect::<Vec<_>>());
+    for line in ["gaudium --help", "gaudium -h", "gaudium --inspect-model dir --help", "gaudium --probe-copy 1 -h", "gaudium --tokenize --help", "gaudium --tokenize dir text --help", "gaudium --detokenize dir --help"] {
+        assert!(asks(line), "{line}");
+    }
+    for line in ["gaudium", "gaudium --doctor", "gaudium --tokenize dir --help", "gaudium --tokenize dir -h", "gaudium --tokenize dir --help --bogus", "gaudium --inspect-model dir"] {
+        assert!(!asks(line), "{line}");
+    }
+}
+
+#[test]
+fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
+    let asked = |line: &str, placed: bool| {
+        let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+        let mut turn = super::Turn::new(|_, _| unreachable!("no command begins"));
+        assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
+        turn.asked_without_a_parser(&args, placed)
+    };
+    // the first word, an option of a parser that read the whole line, a command by place
+    for (line, placed) in [("gaudium --help --other", false), ("gaudium --flag --help", false), ("gaudium --text x -h", false), ("gaudium --other dir --help", true)] {
+        assert!(asked(line, placed), "{line}");
+    }
+    // a value, a line the parser could not read to its end, a first word that is no command
+    for line in ["gaudium --text --help", "gaudium --text --help --other", "gaudium --flag --help --other", "gaudium --other --help", "gaudium --flag", "gaudium"] {
+        assert!(!asked(line, false), "{line}");
+    }
+}
+
+#[test]
+fn help_among_handed_on_options_is_read_by_their_parser() {
+    let asked = |line: &str| {
+        let args: Vec<String> = line.split(' ').filter(|word| !word.is_empty()).map(str::to_string).collect();
+        super::Turn::forwarded(|turn| toy(&args, turn))
+    };
+    // (help that is read before what the parser refuses is help, as in a line of its own)
+    for line in ["--help", "--flag -h", "--text x --help", "--text --help -h", "--help --other"] {
+        assert_eq!(asked(line), Ok(true), "{line}");
+    }
+    for line in ["", "--flag", "--text --help", "--text -h --flag", "--toy --text x"] {
+        assert_eq!(asked(line), Ok(false), "{line}");
+    }
+    // what the parser refuses is refused before the command they are handed to starts
+    for line in ["--other", "--other --help", "--flag --other -h"] {
+        assert_eq!(asked(line), Err("unknown --other".into()), "{line}");
+    }
+}
+
+#[test]
+fn vision_suite_qwen4_planning_uses_shared_generate_parser_and_never_treats_values_as_flags() {
+    use gaudium::vision::suite::{child_command, RowPlan, Suite, SuiteOptions};
+    use std::path::{Path, PathBuf};
+
+    let suite_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vision_suite/suite.json");
+    let suite = Suite::load(&suite_path).unwrap();
+    let q4 = suite
+        .models
+        .iter()
+        .find(|m| m.name == "qwen4-35b-a3b-bf16")
+        .unwrap();
+    let k0 = q4.methods.iter().find(|k| k.name == "k0").unwrap();
+    let df2 = q4.methods.iter().find(|k| k.name == "dflash2").unwrap();
+
+    let base_opts = SuiteOptions {
+        models_dir: Some(PathBuf::from("/models")),
+        kernels: Some(PathBuf::from("/k")),
+        h6: Some(PathBuf::from("/h6/coeffs.bin")),
+        parse_generate_flags: Some(super::generate::parse_forwarded_flags),
+        ..Default::default()
+    };
+
+    // `--system --spec` and `--prompt --q4-direct-nic` are values, never flags.
+    let mut collision = base_opts.clone();
+    collision.extra = vec![
+        "--system".into(),
+        "--spec".into(),
+        "--prompt".into(),
+        "--q4-direct-nic".into(),
+    ];
+    let c0 = child_command(&suite, &collision, q4, k0, Path::new("/out/q4-k0")).unwrap();
+    assert_eq!(
+        c0.plan,
+        RowPlan {
+            compare_k0: false,
+            after_request_index: Some(suite.n_requests()),
+            supports_cache_dir: false,
+        }
+    );
+    assert!(
+        !c0.args.contains(&"--compare-k0".to_string()),
+        "value '--spec' after '--system' must not add --compare-k0: {:?}",
+        c0.args
+    );
+
+    // An actual `--q4-direct-nic` flag is still refused.
+    let mut bad_nic = base_opts.clone();
+    bad_nic.extra = vec!["--q4-direct-nic".into(), "/nic".into()];
+    let err = child_command(&suite, &bad_nic, q4, df2, Path::new("/out/q4-df2")).unwrap_err();
+    assert!(err.contains("--q4-direct-nic"), "{err}");
+
+    // A real `--dfusion-file` flag activates verification (`compare_k0: true`).
+    let mut dfusion = base_opts;
+    dfusion.extra = vec!["--dfusion-file".into(), "seed.dfusion".into()];
+    let c_df = child_command(&suite, &dfusion, q4, k0, Path::new("/out/q4-df")).unwrap();
+    assert!(c_df.plan.compare_k0 && c_df.args.contains(&"--compare-k0".to_string()));
 }

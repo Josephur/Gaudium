@@ -33,6 +33,9 @@ pub struct SuiteOptions {
     pub only: Vec<String>,
     /// Options added to every child (after the suite's own).
     pub extra: Vec<String>,
+    /// Shared CLI `--generate` option parser used to inspect row options without duplicating
+    /// flag/value arity rules (populated by the binary CLI).
+    pub parse_generate_flags: Option<fn(&[String]) -> Result<Vec<String>, String>>,
 }
 
 pub(super) fn selected(only: &[String], model: &str, method: &str) -> bool {
@@ -54,7 +57,7 @@ pub struct ChildCommand {
 fn detect_row_engine(
     model_path: &Path,
     row: &ModelRow,
-    combined_args: &[String],
+    parsed_flags: &[String],
 ) -> Result<Option<DirectEngine>, String> {
     if model_path.exists() {
         let text = crate::model_text::ModelText::open(model_path)?;
@@ -62,7 +65,7 @@ fn detect_row_engine(
         return Ok(Some(target.engine));
     }
     for target in FAMILIES {
-        if combined_args.iter().any(|a| a == target.flag) {
+        if parsed_flags.iter().any(|a| a == target.flag) {
             return Ok(Some(target.engine));
         }
     }
@@ -75,15 +78,15 @@ fn detect_row_engine(
 fn plan_for_engine(
     engine: Option<DirectEngine>,
     suite: &Suite,
-    combined_args: &[String],
+    parsed_flags: &[String],
 ) -> Result<RowPlan, String> {
     if engine == Some(DirectEngine::Qwen4) {
-        if combined_args.iter().any(|a| a == "--q4-direct-nic") {
+        if parsed_flags.iter().any(|a| a == "--q4-direct-nic") {
             return Err(
                 "Direct Qwen4 vision rows do not accept --q4-direct-nic (diagnostic NIC profile is BF16 text-only at 4096 context and unsupported with images or standalone DFlash2 verification)".into(),
             );
         }
-        let verify = combined_args
+        let verify = parsed_flags
             .iter()
             .any(|a| a == "--spec" || a == "--dfusion-file");
         return Ok(RowPlan {
@@ -124,9 +127,13 @@ pub fn child_command(
         row_extra.push(subst(x)?);
     }
     row_extra.extend(opts.extra.iter().cloned());
+    let parsed_flags = match opts.parse_generate_flags {
+        Some(parse) => parse(&row_extra)?,
+        None => method.args.clone(),
+    };
     let model_path = PathBuf::from(&model);
-    let engine = detect_row_engine(&model_path, row, &row_extra)?;
-    let plan = plan_for_engine(engine, suite, &row_extra)?;
+    let engine = detect_row_engine(&model_path, row, &parsed_flags)?;
+    let plan = plan_for_engine(engine, suite, &parsed_flags)?;
 
     let mut a = vec!["--generate".to_string(), "--model".into(), model];
     if let Some(k) = &opts.kernels {

@@ -401,10 +401,14 @@ def main(argv=None):
     rows = [r for r in cfg["rows"] if (a.full or r.get("quick") or a.only) and (not a.only or any(r["name"].startswith(o) for o in a.only))]
     if a.list:
         for r in cfg["rows"]:
-            print(f"{'quick' if r.get('quick') else 'full ':5s} {r['kind']:8s} {r['name']}")
+            tag = f"  [DEFERRED: {r['deferred']}]" if r.get("deferred") else ""
+            print(f"{'quick' if r.get('quick') else 'full ':5s} {r['kind']:8s} {r['name']}{tag}")
         return 0
     if not rows:
         ap.error("no row selected")
+    if all(r.get("deferred") for r in rows):
+        details = "; ".join(f"{r['name']}: {r['deferred']}" for r in rows)
+        ap.error(f"every selected gate row is deferred on Direct: {details}")
     if not a.models or not a.kernels:
         ap.error("--models and --kernels are needed")
     a.models = os.path.abspath(a.models)
@@ -414,15 +418,18 @@ def main(argv=None):
     print(f"gate: {len(rows)} row(s), {'full' if a.full else 'quick'}; engine {engine_version(a.gaudium)}; out {a.out}")
     results, t_all = [], time.monotonic()
     for row in rows:
-        rdir = os.path.join(a.out, row["name"].replace("/", "__"))
-        os.makedirs(rdir, exist_ok=True)
-        missing = [p for p in sub_models(row.get("requires", []), a.models) if not os.path.exists(p)]
         print(f"\n== {row['name']} ({row['kind']})", flush=True)
         t0 = time.monotonic()
-        if missing:
-            res = {"status": "skip", "failures": [], "notes": [f"not on this host: {', '.join(os.path.basename(m) for m in missing)}"]}
+        if row.get("deferred"):
+            res = {"status": "deferred", "failures": [], "notes": [f"deferred: {row['deferred']}"]}
         else:
-            res = getattr(gate, row["kind"])(row, rdir)
+            rdir = os.path.join(a.out, row["name"].replace("/", "__"))
+            os.makedirs(rdir, exist_ok=True)
+            missing = [p for p in sub_models(row.get("requires", []), a.models) if not os.path.exists(p)]
+            if missing:
+                res = {"status": "skip", "failures": [], "notes": [f"not on this host: {', '.join(os.path.basename(m) for m in missing)}"]}
+            else:
+                res = getattr(gate, row["kind"])(row, rdir)
         res.update({"row": row["name"], "seconds": round(time.monotonic() - t0, 1)})
         results.append(res)
         for n in res.get("notes", []):

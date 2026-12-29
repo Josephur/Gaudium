@@ -273,11 +273,22 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
         );
     }
 
-    // Prompt text that looks like a retired flag must not be rejected as a retired flag.
-    let prompt_like_flag = c.reject(&["--generate", "--prompt", "--build-cache", "--h6", h6], &[]);
+    // Option values that look like retired flags must never trigger retirement or wrong dispatch.
+    for args in [
+        &["--generate", "--prompt", "--build-cache", "--h6", h6][..],
+        &["--generate", "--prompt", "--trim-cache", "--h6", h6][..],
+        &["--generate", "--system", "--trim-cache", "--h6", h6][..],
+    ] {
+        let msg = c.reject(args, &[]);
+        assert!(
+            !msg.contains("has been retired") && msg.contains("no tokenizer"),
+            "{args:?}: {msg}"
+        );
+    }
+    let ui_dir_collision = c.reject(&["--serve", "--ui-dir", "--build-cache", "--h6", h6], &[]);
     assert!(
-        !prompt_like_flag.contains("has been retired") && prompt_like_flag.contains("no tokenizer"),
-        "{prompt_like_flag}"
+        !ui_dir_collision.contains("has been retired") && ui_dir_collision.contains("needs an H6 file"),
+        "{ui_dir_collision}"
     );
 }
 
@@ -467,6 +478,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
         out_dir: root.join("out"),
         only: Vec::new(),
         extra: Vec::new(),
+        parse_generate_flags: None,
     };
 
     let mut runnable = 0usize;
@@ -544,6 +556,51 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("--q4-direct-nic"), "{stderr}");
     assert!(!tap_out.exists(), "rejected Qwen4 tap run must not create --out");
+
+    // Qwen4 K=0 with `-- --system --spec` must NOT treat `--spec` (value of `--system`) as
+    // speculation: the spawned child command must omit `--compare-k0` and pass Qwen4 CLI admission.
+    let q4_collision_out = root.join("q4-collision-out");
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .env_remove("GAUDIUM_H6")
+        .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+        .env_remove("GAUDIUM_QUEUE_CONFIG")
+        .args([
+            "--vision-suite",
+            suite_path.to_str().unwrap(),
+            "--only",
+            "qwen4-35b-a3b-bf16/k0",
+            "--models",
+            models_dir.to_str().unwrap(),
+            "--kernels",
+            root.join("missing-kernels").to_str().unwrap(),
+            "--h6",
+            missing_h6.to_str().unwrap(),
+            "--out",
+            q4_collision_out.to_str().unwrap(),
+            "--",
+            "--system",
+            "--spec",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let cmd_txt = std::fs::read_to_string(
+        q4_collision_out.join("qwen4-35b-a3b-bf16--k0/command.txt"),
+    )
+    .unwrap();
+    let child_stderr = std::fs::read_to_string(
+        q4_collision_out.join("qwen4-35b-a3b-bf16--k0/stderr.txt"),
+    )
+    .unwrap();
+    assert!(
+        !cmd_txt.lines().any(|l| l == "--compare-k0")
+            && !cmd_txt.lines().any(|l| l == "--after-prompt-file"),
+        "Qwen4 K=0 with `--system --spec` must omit --compare-k0 and --after-prompt-file:\n{cmd_txt}"
+    );
+    assert!(
+        child_stderr.contains("tokenizer"),
+        "Qwen4 K=0 child should pass CLI admission and fail only at missing tokenizer:\n{child_stderr}"
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
 }
