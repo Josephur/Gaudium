@@ -1114,6 +1114,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     // TODO(rusty-bends-overhaul): a managed registry start never bypasses restoration into the
     // standalone diagnostic Qwen4 path or silently drops pending registry additions.
     if managed_registry && diagnostic {
+        // A routed alias says first which value, lane count or schedule it refuses.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for id in &direct.ids[1] {
+            let lanes = per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.parallel).unwrap_or(parallel);
+            gaudium::engine::qwen4::direct::Options::routed(direct_reader.as_deref(), direct_plan.as_deref(), lanes)
+                .map_err(|e| format!("Direct alias {id}: {e} (diagnostic --q4-direct-plan and --q4-direct-g2r1 modes do not support GAUDIUM_MODEL_REGISTRY)"))?;
+        }
         return Err(
             "diagnostic --q4-direct-plan and --q4-direct-g2r1 modes do not support GAUDIUM_MODEL_REGISTRY; unset GAUDIUM_MODEL_REGISTRY or use --q4-direct-g2r1 reports --q4-direct-plan token"
                 .into(),

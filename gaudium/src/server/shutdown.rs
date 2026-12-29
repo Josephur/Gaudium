@@ -138,6 +138,14 @@ pub(super) fn accept_connections<S: Send + Sync + 'static>(state: &Arc<S>, liste
 }
 
 pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
+    run_server_with_selection(cfg, comparison, None)
+}
+
+pub(super) fn run_server_with_selection(
+    cfg: ServerConfig,
+    comparison: Option<direct::Comparison>,
+    selection: Option<direct::Selection>,
+) -> Result<(), String> {
     struct WatchCleanup;
     impl Drop for WatchCleanup {
         fn drop(&mut self) {
@@ -498,6 +506,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let dfusion = fusion::open(&cfg, &models, comparison.as_ref(), &refused)?;
     registry::commit()?;
+    // TODO(rusty-bends-overhaul): only publish the routed owner and formats after the listener
+    // has been reserved and the configuration has passed startup checks.
+    if let Some(selection) = selection {
+        formats::note_served(&cfg);
+        direct::install_selection(selection);
+    }
     let state = Arc::new(AppState {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         images,
