@@ -232,7 +232,10 @@ def c_toolchain(cc):
         found = shutil.which(program)
         if found is None:
             raise identity.IdentityError(f"cannot find the C toolchain program {program}")
-        return {"version": ask(found, "--version").splitlines()[0],
+        answer = ask(found, "--version")
+        if not answer:
+            raise identity.IdentityError(f"the C toolchain program {program} names no version")
+        return {"version": answer.splitlines()[0],
                 "sha256": identity.sha256_file(Path(found).resolve())}
 
     return {"compiler": version(cc), "target": ask(cc, "-dumpmachine"),
@@ -382,7 +385,7 @@ def main():
         info = {
             "program": args.program,
             "processor": tool["RATTLE_DEFAULT_PROCESSOR"],
-            "link": "openrattle-native-unproved",
+            "link": identity.NATIVE_LINK,
             "source_sha256": identity.sha256_records(sources.items()),
             "binary_sha256": identity.sha256_file(binary),
             "driver_sha256": driver[Path(DRIVER.name)],

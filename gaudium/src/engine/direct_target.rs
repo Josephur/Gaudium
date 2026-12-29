@@ -61,6 +61,23 @@ pub const FAMILIES: [DirectTarget; 6] = [
     target!(NemoChonk, NemoChonk, "--nemochonk-direct", "--nemochonk-direct-model"),
 ];
 
+/// Refuses weights no Direct engine reads, from the checkpoint's description alone. The geometry of
+/// such a file is that of its BF16 release, so nothing else notices before the weights are uploaded.
+// TODO(rusty-bends-overhaul): no checkpoint with AutoRound or GPTQ weights, or with a declared format
+// no engine reads, reaches a device open.
+pub(crate) fn check_weights(spec: &crate::model_spec::ModelSpec) -> Result<(), String> {
+    if let Some(format) = &spec.unread_weights {
+        return Err(format!(
+            "this checkpoint declares {format} weights, which no engine reads. Use a BF16 or FP8 checkpoint of this model"
+        ));
+    }
+    let Some(quantized) = &spec.autoround else { return Ok(()) };
+    let format = if quantized.quant_method == "gptq" { "GPTQ" } else { "AutoRound" };
+    Err(format!(
+        "Direct does not load {format} weights yet (#1036). Use a BF16 or FP8 checkpoint of this model"
+    ))
+}
+
 impl DirectTarget {
     pub fn for_model(family: ModelFamily) -> Result<Self, String> {
         use ModelFamily::*;
@@ -97,6 +114,7 @@ impl DirectTarget {
                     .into(),
             );
         }
+        check_weights(spec)?;
         Self::for_model(spec.family)
     }
 
@@ -122,6 +140,7 @@ impl DirectTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_spec::ModelSpec;
     use DirectEngine as E;
     use ModelFamily::*;
 
@@ -157,5 +176,129 @@ mod tests {
             }
         }
         assert!(DirectTarget::for_model(Gemma4Assistant).is_err());
+    }
+
+    /// The size of the checkpoint is one Direct runs, so only its weights can refuse it.
+    #[test]
+    fn autoround_and_gptq_weights_are_refused_by_their_description() {
+        let dir = std::env::temp_dir().join(format!("gaudium-direct-weights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let block_fp8 = crate::engine::moe::tests::QWEN36_MOE_CONFIG;
+        let target = |config: &str| {
+            std::fs::write(dir.join("config.json"), config).unwrap();
+            DirectTarget::checkpoint(&ModelText::open(&dir).unwrap())
+        };
+        assert_eq!(target(block_fp8).unwrap().engine, E::Qwen3);
+        for (method, name) in [("auto-round", "AutoRound"), ("autoround", "AutoRound"), ("GPTQ", "GPTQ")] {
+            let config = block_fp8.replacen(r#""quant_method": "fp8""#, &format!(r#""quant_method": "{method}", "bits": 4"#), 1);
+            assert_ne!(config, block_fp8);
+            let refusal = target(&config).unwrap_err();
+            assert!(refusal.contains(&format!("{name} weights")) && refusal.contains("BF16 or FP8"), "{refusal}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `config`, and `declared` as its `quantization_config`.
+    fn declaring(config: &str, declared: &str) -> ModelSpec {
+        let mut config = config.trim_start().strip_prefix('{').unwrap().to_owned();
+        if let Some(at) = config.find(r#""quantization_config""#) {
+            let end = at + config[at..].find('}').unwrap() + 1;
+            config.replace_range(at..end, r#""before": 0"#);
+        }
+        ModelSpec::from_config_json(&format!(r#"{{"quantization_config": {declared}, {config}"#)).unwrap()
+    }
+
+    const FP8: &str = r#"{"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "weight_block_size": [128, 128]}"#;
+    const FLOAT_CODES: &str = r#"{"config_groups": {"FP8_BLOCK": {"format": "float-quantized", "weights": {"num_bits": 8, "type": "float"}}},
+        "format": "float-quantized", "quant_method": "compressed-tensors", "quantization_status": "compressed"}"#;
+    const QWEN3_8B: &str = r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 4096, "intermediate_size": 12288,
+        "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "vocab_size": 151936}"#;
+    const GEMMA4: &str = r#"{"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4", "text_config": {"model_type": "gemma4_text",
+        "hidden_size": 2560, "intermediate_size": 10240, "num_hidden_layers": 42, "num_attention_heads": 8, "num_key_value_heads": 2,
+        "head_dim": 256, "vocab_size": 262144}}"#;
+
+    fn accepted(config: &str, declared: &str, family: ModelFamily, fp8: bool) {
+        let spec = declaring(config, declared);
+        assert_eq!((spec.family, spec.fp8_quantized, &spec.unread_weights), (family, fp8, &None), "{declared}");
+        check_weights(&spec).unwrap();
+    }
+
+    // The declarations of the published checkpoints Direct loads.
+    #[test]
+    fn the_fp8_file_of_dense_qwen3_is_read() {
+        accepted(QWEN3_8B, FP8, Qwen3, true);
+    }
+
+    #[test]
+    fn the_fp8_file_of_qwen38_is_read() {
+        accepted(crate::vision::test_util::QWEN38_27B_CONFIG, FP8, Qwen35Dense, true);
+    }
+
+    #[test]
+    fn the_fp8_files_of_qwen36_and_holo4_are_read() {
+        for declared in [FP8, FLOAT_CODES] {
+            accepted(crate::engine::moe::tests::QWEN36_MOE_CONFIG, declared, Qwen35Moe, true);
+        }
+    }
+
+    #[test]
+    fn the_fp8_file_of_qwen4_is_read_without_a_code_format() {
+        let declared = r#"{"quant_method": "fp8", "weight_per_tensor": false, "activation_scheme": "dynamic", "weight_block_size": [128, 128]}"#;
+        accepted(include_str!("../../tests/data/qwen4-moe.json"), declared, Qwen4Moe, true);
+    }
+
+    #[test]
+    fn the_fp8_file_of_glimmer_is_read() {
+        accepted(&crate::engine::muse_glimmer::tests::glimmer_15_config(), FLOAT_CODES, MuseGlimmer, true);
+    }
+
+    #[test]
+    fn the_fp8_file_of_gemma4_is_read() {
+        accepted(GEMMA4, FLOAT_CODES, Gemma4, true);
+    }
+
+    #[test]
+    fn the_nvfp4_codes_of_inkling2_are_its_own() {
+        let config = crate::engine::inkling2::vision::tests::CONFIG;
+        accepted(config, r#"{"quant_method": "modelopt", "quant_algo": "NVFP4"}"#, Inkling2, false);
+        for declared in [r#"{"quant_method": "modelopt", "quant_algo": "INT4_AWQ"}"#, FP8] {
+            assert!(check_weights(&declaring(config, declared)).is_err(), "{declared}");
+        }
+    }
+
+    #[test]
+    fn nemochonk_declares_its_codes_in_its_own_file() {
+        let spec = ModelSpec::from_config_json(crate::model_spec::nemochonk::tests::NANO_PARAMS).unwrap();
+        assert_eq!((spec.family, &spec.unread_weights), (NemoChonk, &None));
+        check_weights(&spec).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_without_a_declaration_has_plain_weights() {
+        for declared in ["null", r#""none""#] {
+            accepted(QWEN3_8B, declared, Qwen3, false);
+        }
+    }
+
+    #[test]
+    fn weights_no_engine_reads_are_refused_by_their_name() {
+        for (declared, name) in [
+            (r#"{"quant_method": "awq", "bits": 4}"#, "awq"),
+            (r#"{"quant_method": "BitsAndBytes", "load_in_4bit": true}"#, "bitsandbytes"),
+            (r#"{"quant_method": "modelopt", "quant_algo": "NVFP4"}"#, "modelopt"),
+            (r#"{"quant_method": "something-new"}"#, "something-new"),
+            (r#"{"quant_method": "fp8", "fmt": "e5m2"}"#, "fp8 (e5m2)"),
+            (r#"{"quant_method": "compressed-tensors", "format": "pack-quantized"}"#, "compressed-tensors (pack-quantized)"),
+            (r#"{"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"}"#, "compressed-tensors (nvfp4-pack-quantized)"),
+            (r#"{"quant_method": "compressed-tensors"}"#, "compressed-tensors (no format)"),
+            (r#"{"load_in_4bit": true}"#, "no quant_method"),
+        ] {
+            for config in [QWEN3_8B, crate::engine::moe::tests::QWEN36_MOE_CONFIG, GEMMA4] {
+                let spec = declaring(config, declared);
+                assert!(!spec.fp8_quantized, "{declared}");
+                let refusal = check_weights(&spec).unwrap_err();
+                assert!(refusal.contains(name) && refusal.contains("BF16 or FP8"), "{refusal}");
+            }
+        }
     }
 }
