@@ -444,7 +444,11 @@ impl Drop for LiveReporter {
         if let Some(worker) = self.worker.take() {
             // Allow a healthy writer to publish and unlink its last record. A stalled writer
             // retains only telemetry state and can finish on its own after the device is freed.
-            let deadline = Instant::now() + writer::STOP_GRACE;
+            #[cfg(not(test))]
+            let grace = writer::STOP_GRACE;
+            #[cfg(test)]
+            let grace = writer.and_then(|w| w.stop_grace_for_test()).unwrap_or(writer::STOP_GRACE);
+            let deadline = Instant::now() + grace;
             while !worker.is_finished() {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {

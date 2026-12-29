@@ -80,6 +80,58 @@ pub(super) fn record_gate(path: &Path) -> Arc<Mutex<()>> {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TestEvent {
+    Published {
+        record_json: Option<String>,
+        holder_text: Option<String>,
+        detached: bool,
+    },
+    CleaningUp {
+        record_existed: bool,
+    },
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy)]
+pub(super) struct TestWriterConfig {
+    pub(super) hold_after_flush: bool,
+    pub(super) stop_grace: Option<Duration>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_TEST_CONFIG: std::cell::Cell<TestWriterConfig> = const {
+        std::cell::Cell::new(TestWriterConfig {
+            hold_after_flush: false,
+            stop_grace: None,
+        })
+    };
+}
+
+#[cfg(test)]
+pub(super) fn configure_next_writer_for_test(cfg: TestWriterConfig) {
+    NEXT_TEST_CONFIG.with(|cell| cell.set(cfg));
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestSyncState {
+    stopped: bool,
+    path_writes: u64,
+    flushes: u64,
+    completed: u64,
+    retired: bool,
+    hold_after_flush: bool,
+    held_after_flush: bool,
+    stop_grace: Option<Duration>,
+    events: Vec<TestEvent>,
+}
+
+#[cfg(test)]
+const TEST_FAIL_FAST: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct Wake {
     stop: bool,
@@ -107,6 +159,8 @@ pub(super) struct Writer {
     shm_access: Mutex<()>,
     #[cfg(test)]
     pub(super) last_writer: Mutex<Option<std::thread::ThreadId>>,
+    #[cfg(test)]
+    test_sync: (Mutex<TestSyncState>, Condvar),
 }
 
 impl Writer {
@@ -123,6 +177,8 @@ impl Writer {
         card_owner: Option<String>,
         shm_path: Option<PathBuf>,
     ) -> Self {
+        #[cfg(test)]
+        let test_cfg = NEXT_TEST_CONFIG.with(|cell| cell.take());
         Self {
             state,
             heartbeat,
@@ -141,6 +197,15 @@ impl Writer {
             shm_access: Mutex::new(()),
             #[cfg(test)]
             last_writer: Mutex::new(None),
+            #[cfg(test)]
+            test_sync: (
+                Mutex::new(TestSyncState {
+                    hold_after_flush: test_cfg.hold_after_flush,
+                    stop_grace: test_cfg.stop_grace,
+                    ..TestSyncState::default()
+                }),
+                Condvar::new(),
+            ),
         }
     }
 
@@ -154,8 +219,14 @@ impl Writer {
     }
 
     pub(super) fn stop(&self) {
-        self.wake.lock().unwrap().stop = true;
+        self.wake.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         self.changed.notify_one();
+        #[cfg(test)]
+        {
+            let (lock, cv) = &self.test_sync;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+            cv.notify_all();
+        }
     }
 
     pub(super) fn detach(&self) {
@@ -170,16 +241,143 @@ impl Writer {
         *self.last_writer.lock().unwrap()
     }
 
+    #[cfg(test)]
+    pub(super) fn stop_grace_for_test(&self) -> Option<Duration> {
+        self.test_sync.0.lock().unwrap_or_else(|e| e.into_inner()).stop_grace
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_for_test(&self) -> u64 {
+        let wake = self.wake.lock().unwrap();
+        wake.requested - wake.taken
+    }
+
+    #[cfg(test)]
+    pub(super) fn requested_for_test(&self) -> u64 {
+        self.wake.lock().unwrap().requested
+    }
+
+    #[cfg(test)]
+    pub(super) fn path_writes_for_test(&self) -> u64 {
+        self.test_sync.0.lock().unwrap_or_else(|e| e.into_inner()).path_writes
+    }
+
+    #[cfg(test)]
+    pub(super) fn flushes_for_test(&self) -> u64 {
+        self.test_sync.0.lock().unwrap_or_else(|e| e.into_inner()).flushes
+    }
+
+    #[cfg(test)]
+    pub(super) fn events_for_test(&self) -> Vec<TestEvent> {
+        self.test_sync.0.lock().unwrap_or_else(|e| e.into_inner()).events.clone()
+    }
+
+    #[cfg(test)]
+    fn wait_test_sync(&self, what: &str, mut pred: impl FnMut(&TestSyncState) -> bool) {
+        let (lock, cv) = &self.test_sync;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, TEST_FAIL_FAST, |st| !pred(st))
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(pred(&guard), "timed out waiting for live writer: {what}");
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_path_writes_for_test(&self, target: u64) {
+        self.wait_test_sync("record path publication", |st| st.path_writes >= target);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_flushes_for_test(&self, target: u64) {
+        self.wait_test_sync("flush completion", |st| st.flushes >= target);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_completed_for_test(&self, target: u64) {
+        self.wait_test_sync("requested update publication", |st| st.completed >= target);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_retired_for_test(&self) {
+        self.wait_test_sync("writer retirement", |st| st.retired);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_until_held_after_flush_for_test(&self) {
+        self.wait_test_sync("worker to pause after flush", |st| st.held_after_flush);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_until_stop_requested_for_test(&self) {
+        self.wait_test_sync("drop to request stop", |st| st.stopped);
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_flush_for_test(&self) {
+        let (lock, cv) = &self.test_sync;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).hold_after_flush = false;
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn note_path_written_for_test(&self) {
+        let (lock, cv) = &self.test_sync;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).path_writes += 1;
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn after_flush_for_test(&self) {
+        let event = TestEvent::Published {
+            record_json: fs::read_to_string(&self.path).ok(),
+            holder_text: self.holder_path.as_ref().and_then(|p| fs::read_to_string(p).ok()),
+            detached: self.detached.load(Ordering::Acquire),
+        };
+        let (lock, cv) = &self.test_sync;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.events.push(event);
+        st.flushes += 1;
+        cv.notify_all();
+        if st.hold_after_flush {
+            st.held_after_flush = true;
+            cv.notify_all();
+            let (mut st, _) = cv
+                .wait_timeout_while(st, TEST_FAIL_FAST, |s| s.hold_after_flush)
+                .unwrap_or_else(|e| e.into_inner());
+            st.held_after_flush = false;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn before_cleanup_for_test(&self) {
+        let record_existed = self.path.is_file();
+        let (lock, _) = &self.test_sync;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .events
+            .push(TestEvent::CleaningUp { record_existed });
+    }
+
+    #[cfg(test)]
+    fn note_retired_for_test(&self) {
+        let (lock, cv) = &self.test_sync;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).retired = true;
+        cv.notify_all();
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn flush_for_test(&self) {
-        let mut wake = self.wake.lock().unwrap();
+        let mut wake = self.wake.lock().unwrap_or_else(|e| e.into_inner());
         wake.requested += 1;
         let requested = wake.requested;
         self.changed.notify_one();
         let (wake, _) = self.changed.wait_timeout_while(
-            wake, Duration::from_secs(5), |w| w.completed < requested,
-        ).unwrap();
-        assert!(wake.completed >= requested, "live writer did not publish");
+            wake, Duration::from_secs(10), |w| w.completed < requested,
+        ).unwrap_or_else(|e| e.into_inner());
+        let completed = wake.completed;
+        drop(wake);
+        assert!(completed >= requested, "live writer did not publish");
     }
 
     pub(super) fn run(&self) {
@@ -215,6 +413,8 @@ impl Writer {
 
             // Neither the mailbox nor the state lock is held by any filesystem operation.
             let (errors, elapsed) = flush(self, pending > 0);
+            #[cfg(test)]
+            self.after_flush_for_test();
             longest = longest.max(elapsed);
             if elapsed > SLOW_WRITE {
                 slow = slow.saturating_add(1);
@@ -230,6 +430,12 @@ impl Writer {
             {
                 wake.completed = wake.taken;
                 self.changed.notify_all();
+            }
+            #[cfg(test)]
+            {
+                let (lock, cv) = &self.test_sync;
+                lock.lock().unwrap_or_else(|e| e.into_inner()).completed = wake.taken;
+                cv.notify_all();
             }
         }
         drop(wake);
@@ -256,6 +462,8 @@ impl Writer {
     }
 
     fn cleanup(&self) {
+        #[cfg(test)]
+        self.before_cleanup_for_test();
         self.clear_hbm(false);
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(&self.tmp_path);
@@ -276,6 +484,8 @@ struct Retire<'a>(&'a Writer);
 impl Drop for Retire<'_> {
     fn drop(&mut self) {
         self.0.cleanup();
+        #[cfg(test)]
+        self.0.note_retired_for_test();
     }
 }
 
@@ -460,6 +670,8 @@ fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
     let started = Instant::now();
     let primary = publish(&writer.path, &writer.tmp_path, &payload).err();
     let copy = writer.job_copy.as_ref().and_then(|(path, tmp)| publish(path, tmp, &payload).err());
+    #[cfg(test)]
+    writer.note_path_written_for_test();
 
     let lock_dir = writer.lock_dir.as_ref().filter(|_| !writer.detached.load(Ordering::Acquire));
     if let (Some(dir), Some(hp), Some(ht), Some((note, progress))) = (
