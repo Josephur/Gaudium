@@ -236,7 +236,7 @@ impl Qwen3Config {
             embed_mode: false,
             embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
             embed_pooling: None,
-            cards: std::env::var("GAUDIUM_CARDS").ok().filter(|s| !s.trim().is_empty()),
+            cards: crate::engine::multi_card::pci::named_cards(None),
             card_at: None,
             hbm_limit_bytes: None,
             nemochonk_transport: crate::engine::multi_card::transport::TransportConfig::default(),

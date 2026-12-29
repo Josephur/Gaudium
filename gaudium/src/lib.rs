@@ -14,10 +14,11 @@ pub use gaudium_base::{
     own_files, prefix_park, safetensors, signals, tls, tls_cert, verified,
 };
 pub use gaudium_pictures::{audio, image, pdf};
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub use gaudium_base::panic_guard;
 #[allow(unused_imports)]
 pub(crate) use gaudium_base::{card_meter, logit_row, wide};
+pub(crate) use gaudium_base::threads;
 pub use gaudium_card::{live_profile, live_report, mme, synapse};
 
 pub mod media {
@@ -67,6 +68,7 @@ pub mod model_text;
 pub mod moe_cache;
 pub mod nic;
 pub mod observatory;
+pub mod prompt_capture;
 pub mod prompt_store;
 pub mod proto;
 pub mod sampler;

@@ -35,25 +35,23 @@ fn while_delivering<T>(
     preview: impl FnOnce(&[u32]) -> std::io::Result<()> + Send,
     compute: impl FnOnce(&Sender<Vec<u32>>) -> Result<T>,
 ) -> Result<Option<T>> {
-    std::thread::scope(|scope| {
+    crate::threads::scope_result(|scope| {
         let (send, receive) = channel::<Vec<u32>>();
-        let reader = std::thread::Builder::new()
-            .name("direct-readouts".into())
-            .spawn_scoped(scope, move || -> std::result::Result<bool, String> {
-                if deliver()? {
-                    return Ok(true);
-                }
-                if let Ok(ids) = receive.recv() {
-                    preview(&ids).map_err(|e| e.to_string())?;
-                }
-                Ok(false)
-            })?;
+        let builder = std::thread::Builder::new().name("direct-readouts".into());
+        let reader = crate::threads::spawn_scoped_on(builder, scope, move || -> std::result::Result<bool, String> {
+            if deliver()? {
+                return Ok(true);
+            }
+            if let Ok(ids) = crate::threads::recv(&receive) {
+                preview(&ids).map_err(|e| e.to_string())?;
+            }
+            Ok(false)
+        })?;
         // Unblock a waiting reader on K=0 and also when the drafter
         // fails. Always join before propagating either error.
         let result = compute(&send);
         drop(send);
-        let stop = reader
-            .join()
+        let stop = crate::threads::wait(reader)
             .map_err(|_| "Direct readout thread panicked")??;
         let result = result?;
         Ok((!stop).then_some(result))

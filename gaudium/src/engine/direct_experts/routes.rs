@@ -20,10 +20,6 @@ pub(crate) const ROUTE_ARENA: u64 = 1 << 20;
 /// How the refusal of a program reads for which no words are left.
 pub(crate) const NO_WORDS: &str = "route words for the experts' programs";
 
-/// What a session that routes experts takes beside a plain one: another setup page, and the room
-/// of its run tables and route words, twice, so that one of them lies within an ARC window.
-pub(crate) const SETUP: u64 = crate::engine::shared::session_size::ROUTED_MORE;
-
 /// `s`, just opened, as every session that routes experts starts. Each of them passes here.
 ///
 /// The SDK's own setup would end a list of slots early whose last ones are empty, in the programs

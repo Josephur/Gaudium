@@ -1,6 +1,7 @@
 //! Keys, safety validation, and fixed HBM control slab for packed multi-lane writing steps.
 
 use super::super::layout::{HeadLogitsLayout, HeadPick};
+use crate::engine::direct_prefix::release;
 use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, StageDecodeUnit};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
 use crate::engine::nemochonk::cards::stage_loader::StageArenaPlan;
@@ -529,9 +530,7 @@ pub(crate) struct CachedPackedWritingProgram {
 }
 
 impl CachedPackedWritingProgram {
-    pub(crate) fn release(self, session: &mut DagSession) {
-        for dag in self.dags {
-            let _ = session.release(dag);
-        }
+    pub(crate) fn release(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
+        release(session, self.dags)
     }
 }

@@ -116,6 +116,61 @@ fn a_changed_context_returns_after_a_restart_and_is_checked_like_a_new_entry() {
     }
 }
 
+/// What a start checks and what a load takes come from one lookup, for every family that runs whole on a card.
+/// (The variables are those of a process, so each case has one of its own.)
+#[cfg(target_os = "linux")]
+#[test]
+fn admission_counts_the_cards_that_the_load_takes() {
+    use crate::engine::multi_card::seat::several;
+    use crate::model_spec::ModelFamily::{Gemma4, Inkling2, MuseGlimmer, NemoChonk, Qwen35Dense, Qwen35Moe, Qwen4Moe};
+    // (the launcher, which nothing starts here, tells such a process its case)
+    const LAUNCHER: &str = "admission-test {pci} ";
+    const TWO: &str = "01:00.0,02:00.0";
+    let launch = std::env::var("GAUDIUM_CARD_LAUNCH").unwrap_or_default();
+    let Some(case) = launch.strip_prefix(LAUNCHER) else {
+        for (case, env) in [
+            ("two", &[("GAUDIUM_CARDS", TWO)][..]),
+            ("bad", &[("GAUDIUM_CARDS", "bad")]),
+            ("one", &[("GAUDIUM_CARDS", " "), ("IG_PCI", TWO)]),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::http_tests::registry_tests::admission_counts_the_cards_that_the_load_takes"])
+                .env_remove("GAUDIUM_CARDS")
+                .env_remove("IG_PCI")
+                .env("GAUDIUM_CARD_LAUNCH", format!("{LAUNCHER}{case}"))
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{case}: {said}{}", String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    };
+    let e = build_embed_harness(&[("m", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+    let mut cfg = e.h.state.cfg.clone();
+    let dir = cfg.models[0].dir.clone();
+    let mut of = |family, own: Option<&str>| {
+        cfg.per_model = vec![("m".into(), ModelRunOptions { direct_family: family, cards: own.map(Into::into), ..Default::default() })];
+        (cards_of(&cfg, "m"), several(&engine_config_of(&cfg, "m", &dir, 4096).0))
+    };
+    for family in [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2] {
+        let (counted, loads) = of(Some(family), None);
+        match case {
+            "two" => assert_eq!((counted, loads), (Ok(2), Ok(true)), "{family:?}"),
+            "one" => assert_eq!((counted, loads), (Ok(1), Ok(false)), "{family:?}"),
+            _ => assert!(counted.unwrap_err().contains("--cards <id>=<pci>") && loads.is_err(), "{family:?}"),
+        }
+        // its own list wins, also over one that is wrong
+        assert_eq!(of(Some(family), Some("03:00.0")), (Ok(1), Ok(false)), "{family:?}");
+        assert_eq!(of(Some(family), Some(TWO)), (Ok(2), Ok(true)), "{family:?}");
+        let (counted, loads) = of(Some(family), Some(""));
+        assert!(counted.is_err() && loads.is_err(), "{family:?}");
+    }
+    // one engine over its cards, and a model that no Direct owner loads
+    assert_eq!(of(Some(NemoChonk), None).0, Ok(1));
+    assert_eq!(of(None, None).0, Ok(1));
+}
+
 #[test]
 fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_others() {
     let (base, _model, _) = setup("registry-first");
@@ -3440,7 +3495,7 @@ mod direct_binding {
     /// between them without invoking the calibration callback.
     #[test]
     fn first_load_preflight_checks_the_bf16_calibration_plan_before_accepting_or_calibrating() {
-        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::direct_hbm::{limit_of, SCAL_OVERHEAD, TEST_CARD_BYTES};
         use crate::engine::first_scales::{needed, table_to_make};
         use crate::engine::fp8_graph::WeightPrecision;
         use crate::server::direct::measure_first;
@@ -3498,7 +3553,7 @@ mod direct_binding {
         );
         // Inject a capacity strictly between the provisional FP8 serving plan and the BF16 calibration plan.
         let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
-        let mid_card = mid_usable + SCAL_POOLS;
+        let mid_card = mid_usable + SCAL_OVERHEAD;
         assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
 
         let measured = Cell::new(0);
@@ -3791,7 +3846,7 @@ mod direct_binding {
     /// nor `--direct-nic`), never failing calibration preflight with "needs a staged NIC profile".
     #[test]
     fn first_load_gemma_calibration_preflight_ignores_serving_observatory_options() {
-        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::direct_hbm::{limit_of, SCAL_OVERHEAD, TEST_CARD_BYTES};
         use crate::engine::first_scales::needed;
         use crate::engine::fp8_graph::WeightPrecision;
         use crate::server::direct::measure_first_unpreflighted;
@@ -3857,7 +3912,7 @@ mod direct_binding {
             crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().unwrap().bytes
         };
         let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
-        let mid_card = mid_usable + SCAL_POOLS;
+        let mid_card = mid_usable + SCAL_OVERHEAD;
         assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
 
         let measured = Cell::new(0);
@@ -4913,7 +4968,7 @@ mod direct_binding {
 
     #[test]
     fn removing_the_last_cli_override_checks_the_load_before_accepting_the_trial() {
-        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::engine::direct_hbm::SCAL_OVERHEAD;
         use crate::server::direct::{plan, scope_selection};
         use crate::server::registry::restore_from_with_capacity;
         if alone_with(&[(ALONE_KEY, "last-cli-override")]).is_some() {
@@ -4932,7 +4987,7 @@ mod direct_binding {
         };
         let (small, large) = (bytes(8192), bytes(32_768));
         assert!(small < large);
-        let card = SCAL_POOLS + small + (large - small) / 2;
+        let card = SCAL_OVERHEAD + small + (large - small) / 2;
         cli.per_model[0].1.max_ctx = Some(32_768);
         let saved = "{\"context\":8192,\"id\":\"first\"}\n";
         publish(&reg, "active", saved).unwrap();

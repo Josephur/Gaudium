@@ -72,6 +72,11 @@ impl Site {
     }
 
     fn serve(&self, managed: bool, args: &[&str]) -> Server {
+        self.serve_behind(&[], managed, args)
+    }
+
+    /// `front`: the global options.
+    fn serve_behind(&self, front: &[&str], managed: bool, args: &[&str]) -> Server {
         static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
         let log = self.0.join(format!("log-{}", NEXT_LOG.fetch_add(1, Ordering::Relaxed)));
         let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
@@ -82,6 +87,7 @@ impl Site {
             run.env("GAUDIUM_MODEL_REGISTRY", self.at("registry"));
         }
         let child = run
+            .args(front)
             .args(["--serve", "--host", "127.0.0.1", "--port", "0", "--lazy", "--kernels", "missing"])
             .args(args)
             .stdout(Stdio::null())
@@ -256,43 +262,69 @@ fn a_text_model_of_the_registry_runs_on_the_direct_owner_of_its_checkpoint() {
     assert_eq!(last.ids(), ["a", "b", "late"]);
 }
 
-/// The card queue stands for the calibration: with a queue it is refused where it would start.
+/// `tools/steer/dimmer.py` against a server: it makes a reading from the prompt rows the server captures,
+/// makes the same one again with a server that runs with it, and grades the patch.
 #[test]
-fn a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured() {
-    let site = Site::new("plan");
-    let (dir, h6, queue) = (site.model("q4", &qwen4()), site.at("h6"), site.at(""));
-    let (a, b) = (format!("a={dir}"), format!("b={dir}"));
-    let common = [
-        "--model", &a, "--model", &b, "--parallel", "2", "--max-ctx", "8192", "--precision", "a=fp8-all", "--precision", "b=fp8-all",
-        "--card-queue", "/bin/true", "--card-queue-dir", &queue, "--card-owner", "test",
-    ];
-    let refused = |more: &[&str]| {
-        let mut server = site.serve(false, &[&common[..], more].concat());
-        assert!(!server.up(), "{more:?}");
-        // before a calibration could start, and once
-        assert_eq!(builds_named(&server.log()), 1, "{}", server.log());
-        server.log()
+fn the_steering_tool_measures_with_the_rows_a_server_captures() {
+    let site = Site::new("steer-tool");
+    let (dir, h6, work) = (site.model("q3", QWEN3), site.at("h6"), site.at("work"));
+    let model = Path::new(&dir);
+    std::fs::write(model.join("chat_template.jinja"), "{{ messages[0]['content'] }}{% if enable_thinking %} think:{% else %} say:{% endif %}").unwrap();
+    let ends: Vec<String> = gaudium::tokenizer::Tokenizer::from_file(&model.join("tokenizer.json")).unwrap()
+        .encode("nk:", false).iter().map(i32::to_string).collect();
+    let direction: Vec<u8> = (0..4096).flat_map(|_| (1.0f32 / 64.0).to_le_bytes()).collect();
+    let [patch, draft, made, again] = ["patch", "draft", "made", "again"].map(|name| site.at(&format!("{name}.json")));
+    std::fs::write(&patch, format!(
+        r#"{{"format":"gaudium-patch-1","name":"tool","model":"m","hidden":4096,"x_base":128,"steer":{{"layers":[{{"layer":1,
+        "direction":"{}","mean_base":0,"std_base":1,"mean_target":1,"threshold":0.5}}],"trigger_layer":1,"alpha_range":[-1,2],
+        "rule":{{"alpha":1,"release":0.5,"ramp":0,"hold":"request"}}}}}}"#,
+        gaudium::vision::media::base64_encode(&direction))).unwrap();
+    let split = |kind: &str| ["derive", "val", "test"].map(|s| format!(r#""{s}":["{kind} {s} one","{kind} {s} two"]"#)).join(",");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(Path::new(&work).join("prompts.json"), format!(
+        r#"{{"n":2,"seed":0,"target_label":"t","base_label":"b","target":{{{}}},"base":{{{}}}}}"#, split("fox fox fox"), split("sky sky sky"))).unwrap();
+
+    let rows = site.at("rows");
+    let alias = format!("m={dir}");
+    let serve = |patch: &str| {
+        let mut server = site.serve_behind(
+            &["--steer", patch, "--tap-capture", &rows, "--tap-capture-tensors", "steer_prompt,prompt_logits"], false,
+            &["--mock-engine", "--mock-speed", "100000", "--q3-direct", &h6, "--q3-direct-model", "m", "--model", &alias, "--max-ctx", "8192", "--parallel", "1"]);
+        assert!(server.up(), "{}", server.log());
+        server
     };
-    let named = ["--q4-direct", &h6, "--q4-direct-model", "a", "--q4-direct-model", "b"];
-    for owners in [&["--h6", &h6][..], &["--q4-direct", &h6], &named] {
-        let measures = refused(owners);
-        assert!(measures.contains("need a table of activation scales"), "{owners:?} {measures}");
-        for (choice, why) in [
-            (&["--q4-direct-plan", "bogus"][..], "--q4-direct-plan needs"),
-            (&["--q4-direct-g2r1", "bogus"], "--q4-direct-g2r1 needs"),
-        ] {
-            let log = refused(&[owners, choice].concat());
-            assert!(log.contains(why) && !log.contains("activation scales"), "{owners:?} {choice:?} {log}");
+    let tool = |step: &str, server: Option<&Server>, more: &[&str]| {
+        let mut run = Command::new("python3");
+        run.args(["-B", concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/steer/dimmer.py"), step, "--work", &work, "--served", "m"]).args(more);
+        if let Some(server) = server {
+            run.args(["--base", &format!("http://{}", server.addr.expect("server is listening")), "--capture-dir", &rows]);
         }
-    }
-    // several lanes read neither choice, so naming one is refused, also that of an ordinary run (#838)
-    let token = ["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"];
-    let log = refused(&[&named[..], &token].concat());
-    assert!(log.contains("Direct alias a: Qwen4 Direct batch") && !log.contains("activation scales"), "{log}");
-    // one lane runs that one and no other
-    let one = [&named[..], &["--parallel", "a=1", "--parallel", "b=1"]].concat();
-    assert!(refused(&[&one[..], &token].concat()).contains("need a table of activation scales"));
-    let log = refused(&[&one[..], &["--q4-direct-plan", "windowed"]].concat());
-    assert!(log.contains("(1-lane) runs with") && !log.contains("activation scales"), "{log}");
-    assert!(!Path::new(&format!("{dir}-gaudium-pc")).exists());
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "{step}: {}\n{}", String::from_utf8_lossy(&out.stderr), server.map_or(String::new(), Server::log));
+    };
+    let ends = ends.join(",");
+    let form = ["--thinking", "--back", "1", "--ends-with", &ends];
+    let json = |file: &str| parse_json(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let num = |v: &JsonValue, path: &[&str]| field(v, path).as_f64().unwrap();
+
+    tool("draft", None, &[&form[..], &["--patch", &patch, "--out", &draft]].concat());
+    let first = serve(&draft);
+    tool("reading", Some(&first), &[&form[..], &["--patch", &draft, "--out", &made]].concat());
+    drop(first);
+    let finished = json(&made);
+    let reading = &field(&finished, &["steer", "prompt"]).as_array().unwrap()[0];
+    let [base, line, target] = ["mean_base", "threshold", "mean_target"].map(|name| num(reading, &[name]));
+    assert!(base < line && line < target, "{base} {line} {target}");
+
+    // the same prompts have the same rows, whatever the server knows of them
+    let second = serve(&made);
+    tool("reading", Some(&second), &[&form[..], &["--patch", &made, "--out", &again]].concat());
+    assert!(std::fs::read(&made).unwrap() == std::fs::read(&again).unwrap());
+
+    tool("card", Some(&second), &["--doses", "0,1.0", "--max-new", "8"]);
+    let card = json(&site.at("work/card.json"));
+    assert_eq!(num(&card, &["tripwire", "threshold"]), 0.5);
+    assert!(matches!(field(&card, &["tripwire", "reading"]), JsonValue::Null));
+    let kl = |dose: &str| num(&card, &["doses", dose, "kl"]);
+    assert!(kl("0.0") == 0.0 && kl("1.0") > 0.0, "{} {}", kl("0.0"), kl("1.0"));
 }

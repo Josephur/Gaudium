@@ -1538,6 +1538,13 @@ fn encoder_split(tower: Option<&Tower>) -> Result<[u64; 2]> {
     Ok(tower.map(DirectVit::hbm_split).transpose()?.unwrap_or_default())
 }
 
+/// The session's report and the free driver memory needed for its configured pools.
+#[derive(Clone)]
+pub(super) struct Planned {
+    pub report: crate::engine::mem_report::MemReport,
+    pub required_free: u64,
+}
+
 /// The memory report of one command plan, with the on-card encoder.
 fn plan(
     l: &Layout,
@@ -1546,12 +1553,14 @@ fn plan(
     park: Option<&ParkPlan>,
     lanes: Option<&batch::Plan>,
     plan: StockCommandPlan,
-) -> Result<crate::engine::mem_report::MemReport> {
-    let (_, ledger) = memory(l, extra, plan)?;
+    wide: bool,
+) -> Result<Planned> {
+    let (mut config, ledger) = memory(l, extra, plan)?;
     let mut report = super::engine::report(l, extra, ledger, plan)?;
     if tower.is_some() {
         use crate::verified::HbmCat::{CatScratch, CatWeights};
         let [weights, scratch] = encoder_split(tower)?;
+        config.hbm_bytes += weights + scratch;
         report.add(CatWeights, "vision tower", "BF16 encoder and merger", weights);
         report.add(CatScratch, "vision workspace", "encoder activations", scratch);
     }
@@ -1561,9 +1570,7 @@ fn plan(
         report.add(CatKv, "lanes", "K/V of every lane, beside the one prompts are read in", kv);
         report.add(CatCheckpoints, "lanes", "recurrent state of every lane", state);
         report.add(CatScratch, "lanes", "step workspace and positions", work);
-        if p.wide > 0 {
-            report.add(crate::verified::HbmCat::CatOther, "lanes", "more room for commands", p.wide);
-        }
+        config.hbm_bytes += p.total();
         if p.draft_bytes() > 0 {
             report.add(CatScratch, "lanes-drafter", "context rows of every lane's drafter and the steps that verify their drafts", p.draft_bytes());
         }
@@ -1575,9 +1582,18 @@ fn plan(
         }
     }
     if let Some(p) = park {
+        config.hbm_bytes += p.bytes();
         report.add(crate::verified::HbmCat::CatKv, PARK_PART, "prompts parked beside the held one (--prefix-park-gb)", p.bytes());
     }
-    Ok(report)
+    let notes = crate::engine::direct_trace::notes_bytes();
+    config.hbm_bytes += notes;
+    report.add(crate::verified::HbmCat::CatOther, "trace", "engine trace notes", notes);
+    let profile = session_size::profile(l.geom.experts > 0, wide);
+    let taken = session_size::reserved(config, profile)?;
+    if !report.matches_plan(session_size::bytes(&taken)) {
+        return Err("Direct Qwen3 memory plan does not match its session".into());
+    }
+    Ok(Planned { report, required_free: crate::engine::direct_hbm::required_free(&taken, profile) })
 }
 
 /// The memory report's line of the parked prompts.
@@ -1893,9 +1909,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         }
     };
     live.set_phase("loading", format!("opening Direct {source}"));
-    let wide = lanes.as_ref().map_or(0, |l| l.wide);
+    let wide = lanes.as_ref().map_or_else(|| more(cfg), |l| l.wide);
     config.hbm_bytes += crate::engine::direct_trace::notes_room();
-    crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes).saturating_add(wide))?;
+    let pool = session_size::profile(routed, wide > 0);
+    let reservation = session_size::reserved(config, pool)?;
+    crate::engine::direct_hbm::check_free(&reservation, pool)?;
     let arcs = VerifiedArcs::default();
     let mut s = match (&images, &load.nic) {
         (Some(images), _) => {
@@ -1926,7 +1944,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         let whole = lanes.is_none() && !routed && !matches!(load.proposals, super::engine::Proposals::Embed { .. }) && step::whole::applies(&layout);
         let choice = if whole { choice.beside_steps(profile, layout.paged_groups(), step::whole::wanted(&layout, &rows)?) } else { choice };
         let coverage = choice.coverage;
-        let report = plan(&layout, extra, tower.as_ref(), park.as_ref(), lanes.as_ref(), choice.plan)?;
+        let report = plan(&layout, extra, tower.as_ref(), park.as_ref(), lanes.as_ref(), choice.plan, wide > 0)?.report;
         let ledger = report.totals();
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
@@ -2942,12 +2960,12 @@ fn overlap_radar<R>(
     issue: impl FnOnce() -> Result<R>,
 ) -> Result<R> {
     let Some(task) = old else { return issue() };
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("prefill-radar".into())
-            .spawn_scoped(scope, task)?;
+    crate::threads::scope_result(|scope| {
+        let worker = crate::threads::spawn_scoped_on(
+            std::thread::Builder::new().name("prefill-radar".into()), scope, task,
+        )?;
         let tile = issue();
-        worker.join().map_err(|_| "prefill radar thread failed")??;
+        crate::threads::wait(worker).map_err(|_| "prefill radar thread failed")??;
         tile
     })
 }
@@ -3914,11 +3932,11 @@ pub(super) fn lanes_plan(
     gs: &[(u32, crate::graph::GraphBuilder)],
     vs: Option<&crate::vision::VisionSpec>,
     taps: Option<&DirectPlan>,
-) -> Result<crate::engine::mem_report::MemReport> {
+) -> Result<Planned> {
     let cfg = &crate::engine::EngineConfig { vision_max_patches: if vs.is_some() { cfg.vision_max_patches } else { 0 }, ..cfg.clone() };
     let tower = vision_tower(cfg, vs)?;
     let (choice, lanes) = lanes_beside(model, one, vs.is_some(), tower.as_ref(), taps, batch::Plan::of(cfg, model, one, gs, batch::Tapped::of(taps))?)?;
-    plan(one, taps.map_or(0, DirectPlan::hbm_bytes), tower.as_ref(), None, Some(&lanes), choice.plan)
+    plan(one, taps.map_or(0, DirectPlan::hbm_bytes), tower.as_ref(), None, Some(&lanes), choice.plan, lanes.wide > 0)
 }
 
 /// Whether the common command memory leaves whole steps of a settled load of one lane out: what
@@ -3951,7 +3969,7 @@ pub(super) fn plans(
     source: &super::engine::Proposals,
     profile: bool,
     images: Option<bool>,
-) -> Result<Vec<crate::engine::mem_report::MemReport>> {
+) -> Result<Vec<Planned>> {
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
     let steer_layer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), model)?
@@ -3969,7 +3987,7 @@ pub(super) fn plans(
         return Ok(vec![lanes_plan(cfg, model, &layout, &gs, vs.as_ref(), taps.as_ref())?]);
     }
     let tower = vision_tower(cfg, vs.as_ref())?;
-    let base = |park: Option<&ParkPlan>| -> Result<Vec<crate::engine::mem_report::MemReport>> {
+    let base = |park: Option<&ParkPlan>| -> Result<Vec<Planned>> {
         let mut choices = Vec::new();
         for visual in [false, true] {
             if images.is_some_and(|value| value != visual) {
@@ -3980,7 +3998,7 @@ pub(super) fn plans(
         }
         choices
             .into_iter()
-            .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), park, None, choice.plan))
+            .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), park, None, choice.plan, more(cfg) > 0))
             .collect()
     };
     let park = park_plan(cfg, model, source, profile)?;
@@ -4018,14 +4036,16 @@ pub(super) fn park_plan(
         .map(|p| p.layer);
     let (_, layout) = source.layout_observed_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), observed(cfg), watched(cfg, model), steer_layer)?;
     if cfg.park_told.is_some() {
-        return super::reuse::park_for(cfg, &layout, 0);
+        return super::reuse::park_for(cfg, &layout, 0, None);
     }
-    let rest = plans(&crate::engine::EngineConfig { park: None, ..cfg.clone() }, model, source, profile, None)?
-        .iter()
-        .map(|r| r.total_bytes())
-        .max()
-        .unwrap_or(0);
-    super::reuse::park_for(cfg, &layout, rest)
+    use crate::engine::direct_hbm::{card_dram_for, placement_of};
+    let plans = plans(&crate::engine::EngineConfig { park: None, ..cfg.clone() }, model, source, profile, None)?;
+    let rest = plans.iter().map(|p| p.report.total_bytes()).max().ok_or("missing Direct plans")?;
+    let required = plans.iter().map(|p| p.required_free).max().ok_or("missing Direct plans")?;
+    let physical_room = card_dram_for(placement_of(cfg))?.map(|card| card.saturating_sub(required));
+    let cap_room = cfg.hbm_limit_bytes.map(|cap| cap.saturating_sub(rest));
+    let usable = physical_room.into_iter().chain(cap_room).min().map(|room| rest + room);
+    super::reuse::park_for(cfg, &layout, rest, usable)
 }
 
 /// Reports prefill progress to the parent (when running as a remote worker) and then syncs any

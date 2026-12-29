@@ -29,12 +29,12 @@ pub mod tls_cert;
 pub mod wide;
 
 // what lies in the crates below, under the names it always had here
-pub use gaudium_both::{before_a_card, environment, process};
+pub use gaudium_both::{before_a_card, environment, process, threads};
 #[cfg(target_os = "linux")]
-pub use gaudium_both::presence;
+pub use gaudium_both::{c_error, presence};
 #[cfg(feature = "rattle")]
 pub use gaudium_both::both;
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub use gaudium_both::panic_guard;
 #[cfg(feature = "rattle-trial")]
 pub use gaudium_both::trial_panic;

@@ -193,6 +193,7 @@ pub(super) fn overlap(a: Bytes, s: Span) -> bool {
 }
 
 /// Every width and context of one format, a thread each.
+#[cfg(test)]
 fn steps(spec: &ModelSpec) {
     std::thread::scope(|scope| {
         for ctx in CONTEXTS {

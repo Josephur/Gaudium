@@ -111,9 +111,7 @@ impl Request {
         // owner's next step can advance its cumulative counters. A dropped caller
         // disconnects the channel, including when the token callback unwinds.
         if let Some(delivered) = &self.delivered {
-            delivered
-                .recv()
-                .map_err(|_| "direct token receiver closed")?;
+            crate::threads::recv(delivered).map_err(|_| "direct token receiver closed")?;
         }
         Ok(())
     }
@@ -1240,11 +1238,20 @@ fn memory_plan(
     Ok(report)
 }
 
+pub(super) fn check_before_open(config: DagConfig) -> std::result::Result<(), String> {
+    let patch = std::env::var_os("SCAL_CFG_OVERRIDE_PATH");
+    let images = std::env::var_os("HABANA_SCAL_BIN_PATH");
+    let wide = crate::engine::direct_owner::wide_commands_of(patch.as_deref().map(Path::new), images.as_deref().map(Path::new));
+    let profile = session_size::profile(true, wide > 0);
+    let reservation = session_size::reserved(config, profile)?;
+    crate::engine::direct_hbm::check_free(&reservation, profile)
+}
+
 impl Reader {
     // TODO(rusty-bends-overhaul): The original opener only admits the original
     // Compact digest. Either G2R1 mode requires both report ports on this owner.
     fn open(self, config: DagConfig) -> Result<DagSession> {
-        crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
+        check_before_open(config)?;
         Ok(match self {
             Self::Compact => opened(DagSession::open_compact_mme(config)?)?,
             Self::G2r1Parallel | Self::G2r1Reports => opened(DagSession::open_compact_mme_reports(config)?)?,

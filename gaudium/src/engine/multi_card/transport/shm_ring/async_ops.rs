@@ -6,6 +6,7 @@
 //! integrity checksums, and slot handshakes with stage compute on the alternate border bank.
 
 use super::super::BorderBankState;
+use crate::threads;
 use super::{
     payload_checksum, AsyncTransferToken, BorderBank, BorderBankTracker, CardMemoryIo, CardRank,
     CardSpan, HopTiming, HostMemoryTransport, ShmRingMapping, TransferKind, TransferTag,
@@ -43,14 +44,14 @@ pub(super) struct AsyncRxJob {
 
 pub(super) struct AsyncPump<J> {
     tx: Option<mpsc::Sender<J>>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<threads::JoinHandle<()>>,
 }
 
 impl<J> AsyncPump<J> {
     pub(super) fn shutdown(&mut self) {
         self.tx.take();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let _ = threads::wait(h);
         }
     }
 }
@@ -160,51 +161,50 @@ fn ensure_tx_pump<'a>(
     if slot.is_none() {
         let (tx, rx) = mpsc::channel::<AsyncTxJob>();
         let ab = Arc::clone(aborted);
-        let handle = std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                for job in rx {
-                    let res = (|| -> Result<HopTiming, String> {
-                        super::wait_slot_state(
-                            &ab,
-                            &job.ring,
-                            job.slot,
-                            SLOT_EMPTY,
-                            job.timeout,
-                            &job.what,
-                        )?;
-                        // SAFETY: `state == SLOT_EMPTY` grants exclusive write access to this slot.
-                        unsafe {
-                            let payload = job.ring.slot_payload_mut(job.slot, job.payload.len());
-                            payload.copy_from_slice(&job.payload);
-                            let checksum = if job.verify_integrity {
-                                payload_checksum(payload)
-                            } else {
-                                0
-                            };
-                            let sh = job.ring.slot_header_mut(job.slot);
-                            sh.step_seq = job.tag.step_seq;
-                            sh.lane_mask = job.tag.lane_mask;
-                            sh.stage_hop = job.tag.stage_hop;
-                            sh.kind = job.tag.kind as u16;
-                            sh.bytes = job.payload.len() as u64;
-                            sh.checksum = checksum;
-                            sh.flags = if job.verify_integrity { SLOT_FLAG_CHECKSUM } else { 0 };
-                        }
-                        job.ring
-                            .slot_header(job.slot)
-                            .state
-                            .store(SLOT_READY, Ordering::Release);
-                        job.ring.ring_header().tx_count.fetch_add(1, Ordering::Relaxed);
-                        Ok(HopTiming {
-                            bytes: job.payload.len() as u64,
-                            elapsed_us: job.started_at.elapsed().as_secs_f64() * 1e6,
-                            dma_us: job.dma_us,
-                        })
-                    })();
-                    let _ = job.done_tx.send(res.map(|t| (t, job.payload)));
-                }
-            })
+        let builder = std::thread::Builder::new().name(name.to_owned());
+        let handle = threads::spawn_on(builder, move || {
+            for job in rx {
+                let res = (|| -> Result<HopTiming, String> {
+                    super::wait_slot_state(
+                        &ab,
+                        &job.ring,
+                        job.slot,
+                        SLOT_EMPTY,
+                        job.timeout,
+                        &job.what,
+                    )?;
+                    // SAFETY: `state == SLOT_EMPTY` grants exclusive write access to this slot.
+                    unsafe {
+                        let payload = job.ring.slot_payload_mut(job.slot, job.payload.len());
+                        payload.copy_from_slice(&job.payload);
+                        let checksum = if job.verify_integrity {
+                            payload_checksum(payload)
+                        } else {
+                            0
+                        };
+                        let sh = job.ring.slot_header_mut(job.slot);
+                        sh.step_seq = job.tag.step_seq;
+                        sh.lane_mask = job.tag.lane_mask;
+                        sh.stage_hop = job.tag.stage_hop;
+                        sh.kind = job.tag.kind as u16;
+                        sh.bytes = job.payload.len() as u64;
+                        sh.checksum = checksum;
+                        sh.flags = if job.verify_integrity { SLOT_FLAG_CHECKSUM } else { 0 };
+                    }
+                    job.ring
+                        .slot_header(job.slot)
+                        .state
+                        .store(SLOT_READY, Ordering::Release);
+                    job.ring.ring_header().tx_count.fetch_add(1, Ordering::Relaxed);
+                    Ok(HopTiming {
+                        bytes: job.payload.len() as u64,
+                        elapsed_us: job.started_at.elapsed().as_secs_f64() * 1e6,
+                        dma_us: job.dma_us,
+                    })
+                })();
+                let _ = job.done_tx.send(res.map(|t| (t, job.payload)));
+            }
+        })
             .map_err(|e| format!("spawn {name}: {e}"))?;
         *slot = Some(AsyncPump { tx: Some(tx), handle: Some(handle) });
     }
@@ -221,80 +221,79 @@ fn ensure_rx_pump<'a>(
     if slot.is_none() {
         let (tx, rx) = mpsc::channel::<AsyncRxJob>();
         let ab = Arc::clone(aborted);
-        let handle = std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                for mut job in rx {
-                    let res = (|| -> Result<Vec<u8>, String> {
-                        super::wait_slot_state(
-                            &ab,
-                            &job.ring,
-                            job.slot,
-                            SLOT_READY,
-                            job.timeout,
-                            &job.what,
-                        )?;
-                        let (got_tag, got_bytes, want_checksum, has_checksum) = {
-                            let sh = job.ring.slot_header(job.slot);
-                            let kind = TransferKind::from_u16(sh.kind).ok_or_else(|| {
-                                job.ring.abort();
-                                format!("{}: corrupt transfer kind {}", job.what, sh.kind)
-                            })?;
-                            (
-                                TransferTag {
-                                    step_seq: sh.step_seq,
-                                    lane_mask: sh.lane_mask,
-                                    stage_hop: sh.stage_hop,
-                                    kind,
-                                },
-                                sh.bytes,
-                                sh.checksum,
-                                (sh.flags & SLOT_FLAG_CHECKSUM) != 0,
-                            )
-                        };
-                        if got_tag != job.tag || got_bytes != job.expected_bytes {
+        let builder = std::thread::Builder::new().name(name.to_owned());
+        let handle = threads::spawn_on(builder, move || {
+            for mut job in rx {
+                let res = (|| -> Result<Vec<u8>, String> {
+                    super::wait_slot_state(
+                        &ab,
+                        &job.ring,
+                        job.slot,
+                        SLOT_READY,
+                        job.timeout,
+                        &job.what,
+                    )?;
+                    let (got_tag, got_bytes, want_checksum, has_checksum) = {
+                        let sh = job.ring.slot_header(job.slot);
+                        let kind = TransferKind::from_u16(sh.kind).ok_or_else(|| {
                             job.ring.abort();
-                            return Err(format!(
-                                "{}: recv mismatch got tag={got_tag:?} bytes={got_bytes}, expected tag={:?} bytes={}",
-                                job.what, job.tag, job.expected_bytes
-                            ));
-                        }
-                        // SAFETY: `state == SLOT_READY` (Acquire) grants exclusive read access;
-                        // `got_bytes == job.expected_bytes == job.buf.len()`.
-                        let copy_res: Result<(), String> = unsafe {
-                            let payload = job.ring.slot_payload(job.slot, got_bytes as usize);
-                            if job.verify_integrity || has_checksum {
-                                if job.verify_integrity && !has_checksum {
-                                    job.ring.abort();
-                                    return Err(format!(
-                                        "{}: expected integrity checksum, but sender omitted it",
-                                        job.what
-                                    ));
-                                }
-                                let got_checksum = payload_checksum(payload);
-                                if got_checksum != want_checksum {
-                                    job.ring.abort();
-                                    return Err(format!(
-                                        "{}: integrity checksum mismatch got {got_checksum:#018x}, expected {want_checksum:#018x}",
-                                        job.what
-                                    ));
-                                }
+                            format!("{}: corrupt transfer kind {}", job.what, sh.kind)
+                        })?;
+                        (
+                            TransferTag {
+                                step_seq: sh.step_seq,
+                                lane_mask: sh.lane_mask,
+                                stage_hop: sh.stage_hop,
+                                kind,
+                            },
+                            sh.bytes,
+                            sh.checksum,
+                            (sh.flags & SLOT_FLAG_CHECKSUM) != 0,
+                        )
+                    };
+                    if got_tag != job.tag || got_bytes != job.expected_bytes {
+                        job.ring.abort();
+                        return Err(format!(
+                            "{}: recv mismatch got tag={got_tag:?} bytes={got_bytes}, expected tag={:?} bytes={}",
+                            job.what, job.tag, job.expected_bytes
+                        ));
+                    }
+                    // SAFETY: `state == SLOT_READY` (Acquire) grants exclusive read access;
+                    // `got_bytes == job.expected_bytes == job.buf.len()`.
+                    let copy_res: Result<(), String> = unsafe {
+                        let payload = job.ring.slot_payload(job.slot, got_bytes as usize);
+                        if job.verify_integrity || has_checksum {
+                            if job.verify_integrity && !has_checksum {
+                                job.ring.abort();
+                                return Err(format!(
+                                    "{}: expected integrity checksum, but sender omitted it",
+                                    job.what
+                                ));
                             }
-                            job.buf.copy_from_slice(payload);
-                            Ok(())
-                        };
-                        // Release slot immediately so upstream peer can overlap the next hop!
-                        job.ring
-                            .slot_header(job.slot)
-                            .state
-                            .store(SLOT_EMPTY, Ordering::Release);
-                        job.ring.ring_header().rx_count.fetch_add(1, Ordering::Relaxed);
-                        copy_res?;
-                        Ok(job.buf)
-                    })();
-                    let _ = job.done_tx.send(res);
-                }
-            })
+                            let got_checksum = payload_checksum(payload);
+                            if got_checksum != want_checksum {
+                                job.ring.abort();
+                                return Err(format!(
+                                    "{}: integrity checksum mismatch got {got_checksum:#018x}, expected {want_checksum:#018x}",
+                                    job.what
+                                ));
+                            }
+                        }
+                        job.buf.copy_from_slice(payload);
+                        Ok(())
+                    };
+                    // Release slot immediately so upstream peer can overlap the next hop!
+                    job.ring
+                        .slot_header(job.slot)
+                        .state
+                        .store(SLOT_EMPTY, Ordering::Release);
+                    job.ring.ring_header().rx_count.fetch_add(1, Ordering::Relaxed);
+                    copy_res?;
+                    Ok(job.buf)
+                })();
+                let _ = job.done_tx.send(res);
+            }
+        })
             .map_err(|e| format!("spawn {name}: {e}"))?;
         *slot = Some(AsyncPump { tx: Some(tx), handle: Some(handle) });
     }
@@ -430,7 +429,7 @@ impl<M: CardMemoryIo> HostMemoryTransport<M> {
             .ok_or_else(|| format!("unknown host async TX token {}", token.id))?;
         let res = match op.completed {
             Some(r) => r,
-            None => op.rx.recv().map_err(|_| {
+            None => threads::recv(&op.rx).map_err(|_| {
                 format!(
                     "rank {} async TX pump dropped before completing seq {}",
                     self.rank.0, token.tag.step_seq
@@ -568,7 +567,7 @@ impl<M: CardMemoryIo> HostMemoryTransport<M> {
             .ok_or_else(|| format!("unknown host async RX token {}", token.id))?;
         let buf_res = match op.completed {
             Some(r) => r,
-            None => op.rx.recv().map_err(|_| {
+            None => threads::recv(&op.rx).map_err(|_| {
                 format!(
                     "rank {} async RX pump dropped before completing seq {}",
                     self.rank.0, token.tag.step_seq

@@ -263,9 +263,8 @@ impl LiveReporter {
         note_progress();
         let start = {
             let writer = Arc::clone(&writer);
-            thread::Builder::new()
-                .name("gaudium-live-hb".into())
-                .spawn(move || writer.run())
+            let builder = thread::Builder::new().name("gaudium-live-hb".into());
+            threads::spawn_on(builder, move || writer.run())
         };
         let (writer, worker) = match start {
             Ok(handle) => (Some(writer), Some(handle)),
@@ -456,7 +455,7 @@ impl Drop for LiveReporter {
                 }
                 thread::sleep(left.min(std::time::Duration::from_millis(1)));
             }
-            let _ = worker.join();
+            let _ = threads::wait(worker);
         }
     }
 }
