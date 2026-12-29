@@ -11,6 +11,7 @@ mod bounds;
 mod files;
 mod gguf;
 mod grammar;
+mod hostmem;
 mod media;
 mod model_spec;
 mod model_text;

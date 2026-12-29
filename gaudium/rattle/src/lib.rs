@@ -8,6 +8,7 @@ pub mod bounds;
 pub mod files;
 pub mod gguf;
 pub mod grammar;
+pub mod hostmem;
 pub mod media;
 pub mod model_spec;
 pub mod model_text;
