@@ -17,3 +17,31 @@ pub struct SpecInfo {
     /// no drafter checkpoint of its own).
     pub drafter_matrix: Option<SynDataType>,
 }
+
+/// Family-owned drafting facts shared by a Direct load's announced [`SpecInfo`]
+/// and the server's pre-load planning for an unloaded Direct model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectDrafting {
+    /// Whether sampled requests run speculatively too.
+    pub samples: bool,
+    /// Single width verified when several lanes share a step (when present in the planned set).
+    pub multi_lane_width: Option<u64>,
+    /// Fixed widths the Direct engine always announces for a drafter kind (`(kind, widths)`).
+    pub fixed_widths: &'static [(&'static str, &'static [u64])],
+}
+
+impl DirectDrafting {
+    /// Resolves planned draft widths and sampling support for a Direct model of `lanes` lanes.
+    pub fn apply(self, kind: &str, lanes: usize, ks: &mut Vec<u64>) -> bool {
+        if let Some((_, fixed)) = self.fixed_widths.iter().find(|(k, _)| *k == kind) {
+            *ks = fixed.to_vec();
+        } else if lanes > 1 {
+            if let Some(width) = self.multi_lane_width {
+                if ks.contains(&width) {
+                    *ks = vec![width];
+                }
+            }
+        }
+        self.samples
+    }
+}

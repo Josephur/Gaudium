@@ -214,6 +214,8 @@ mod sides;
 pub(crate) use engine::serving_lanes;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::{admit_load, admitted_formats, qualify as qualify_target, with_values};
+#[cfg(test)]
+pub(crate) use engine::loaded_spec_info_for_test;
 use engine::{Ask, Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{

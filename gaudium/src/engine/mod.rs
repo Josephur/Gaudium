@@ -159,15 +159,6 @@ enum DecodeRecipe {
     Plain(u64),
     Sampled(u64),
     Verify(u64, u64, bool),
-    GemmaVerify(u64, u64, u64),
-    GemmaDraft(u64, u64),
-    GemmaSampledHead,
-    InklingStep {
-        rows: u64,
-        bucket: u64,
-        sampled: bool,
-    },
-    InklingSampledHead,
 }
 
 /// Engine-independent load configuration (model dir, kernels, context capacity, recipe cache).
@@ -819,197 +810,6 @@ impl GenEngine for qwen3::Qwen3Engine {
         } else {
             serve_lanes_serially(self, feed)
         }
-    }
-}
-
-impl GenEngine for gemma4::Gemma4Engine {
-    fn media_device_id(&self) -> Option<u32> {
-        Some(self.synapse_device_id())
-    }
-
-    fn patch_weights(&mut self, selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
-        self.switch_weights(selection)
-    }
-    fn spec(&self) -> &ModelSpec {
-        gemma4::Gemma4Engine::spec(self)
-    }
-    fn max_ctx(&self) -> u64 {
-        gemma4::Gemma4Engine::max_ctx(self)
-    }
-    fn hbm_bytes(&self) -> [u64; 5] {
-        gemma4::Gemma4Engine::hbm_bytes(self)
-    }
-    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
-        gemma4::Gemma4Engine::teardown_status(self)
-    }
-    fn is_poisoned(&self) -> bool {
-        gemma4::Gemma4Engine::is_poisoned(self)
-    }
-    fn generate_cancellable(
-        &mut self,
-        prompt_ids: &[i32],
-        params: &GenParams,
-        cancel: Option<&AtomicBool>,
-        on_token: &mut dyn FnMut(i32),
-    ) -> Result<GenReport, String> {
-        gemma4::Gemma4Engine::generate_cancellable(self, prompt_ids, params, cancel, on_token)
-    }
-    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
-        Some(gemma4::Gemma4Engine::live_profile(self))
-    }
-    fn spec_info(&self) -> Option<shared::spec::SpecInfo> {
-        gemma4::Gemma4Engine::spec_info(self)
-    }
-    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
-        gemma4::Gemma4Engine::fp8_calibration(self)
-    }
-    fn set_speculative(&mut self, on: bool) -> Result<(), String> {
-        gemma4::Gemma4Engine::set_speculative(self, on)
-    }
-    fn lanes(&self) -> usize {
-        gemma4::Gemma4Engine::lanes(self)
-    }
-    fn vision_shares_decode_rope(&self) -> bool {
-        gemma4::Gemma4Engine::vision_shares_decode_rope(self)
-    }
-    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
-        if gemma4::Gemma4Engine::lanes(self) > 1 {
-            gemma4::Gemma4Engine::serve_lanes(self, feed)
-        } else {
-            serve_lanes_serially(self, feed)
-        }
-    }
-    fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
-        gemma4::Gemma4Engine::vision_spec(self)
-    }
-    fn set_request_images(
-        &mut self,
-        images: Vec<crate::vision::PreparedImage>,
-    ) -> Result<(), String> {
-        gemma4::Gemma4Engine::set_request_images(self, images)
-    }
-    fn last_vision_report(&self) -> Option<crate::vision::VisionReport> {
-        gemma4::Gemma4Engine::last_vision_report(self)
-    }
-    fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
-        gemma4::Gemma4Engine::read_vision_embeddings(self)
-    }
-    fn audio_budget(&self) -> Option<gemma4::audio::AudioBudget> {
-        gemma4::Gemma4Engine::audio_budget(self)
-    }
-    fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
-        gemma4::Gemma4Engine::set_request_audio(self, clips)
-    }
-    fn read_audio_embeddings(&mut self) -> Result<Vec<u8>, String> {
-        gemma4::Gemma4Engine::read_audio_embeddings(self)
-    }
-}
-
-impl GenEngine for inkling2::Inkling2Engine {
-    fn media_device_id(&self) -> Option<u32> {
-        Some(self.synapse_device_id())
-    }
-
-    fn spec(&self) -> &ModelSpec {
-        inkling2::Inkling2Engine::spec(self)
-    }
-    fn max_ctx(&self) -> u64 {
-        inkling2::Inkling2Engine::max_ctx(self)
-    }
-    fn hbm_bytes(&self) -> [u64; 5] {
-        inkling2::Inkling2Engine::hbm_bytes(self)
-    }
-    fn lanes(&self) -> usize {
-        inkling2::Inkling2Engine::lanes(self)
-    }
-    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
-        inkling2::Inkling2Engine::serve_lanes(self, feed)
-    }
-    fn is_poisoned(&self) -> bool {
-        inkling2::Inkling2Engine::is_poisoned(self)
-    }
-    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
-        inkling2::Inkling2Engine::teardown_status(self)
-    }
-    fn generate_cancellable(
-        &mut self,
-        prompt_ids: &[i32],
-        params: &GenParams,
-        cancel: Option<&AtomicBool>,
-        on_token: &mut dyn FnMut(i32),
-    ) -> Result<GenReport, String> {
-        inkling2::Inkling2Engine::generate_cancellable(self, prompt_ids, params, cancel, on_token)
-    }
-    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
-        Some(inkling2::Inkling2Engine::live_profile(self))
-    }
-    fn prefix_stats(&self) -> Option<shared::prefix_cache::PrefixStats> {
-        inkling2::Inkling2Engine::prefix_stats(self)
-    }
-    fn spec_info(&self) -> Option<shared::spec::SpecInfo> {
-        inkling2::Inkling2Engine::spec_info(self)
-    }
-    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
-        inkling2::Inkling2Engine::fp8_calibration(self)
-    }
-    fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
-        inkling2::Inkling2Engine::vision_spec(self)
-    }
-    fn set_request_images(
-        &mut self,
-        images: Vec<crate::vision::PreparedImage>,
-    ) -> Result<(), String> {
-        inkling2::Inkling2Engine::set_request_images(self, images)
-    }
-    fn last_vision_report(&self) -> Option<crate::vision::VisionReport> {
-        inkling2::Inkling2Engine::last_vision_report(self)
-    }
-    fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
-        inkling2::Inkling2Engine::read_vision_embeddings(self)
-    }
-}
-
-impl GenEngine for embed::Qwen3EmbedEngine {
-    fn spec(&self) -> &ModelSpec {
-        embed::Qwen3EmbedEngine::spec(self)
-    }
-    fn max_ctx(&self) -> u64 {
-        embed::Qwen3EmbedEngine::max_ctx(self)
-    }
-    fn hbm_bytes(&self) -> [u64; 5] {
-        embed::Qwen3EmbedEngine::hbm_bytes(self)
-    }
-    fn is_embedding(&self) -> bool {
-        true
-    }
-    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
-        Some(embed::Qwen3EmbedEngine::live_profile(self))
-    }
-    fn is_poisoned(&self) -> bool {
-        embed::Qwen3EmbedEngine::is_poisoned(self)
-    }
-    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
-        embed::Qwen3EmbedEngine::teardown_status(self)
-    }
-    fn before_release(&mut self) {
-        embed::Qwen3EmbedEngine::before_release(self)
-    }
-    fn generate_cancellable(
-        &mut self,
-        _prompt_ids: &[i32],
-        _params: &GenParams,
-        _cancel: Option<&AtomicBool>,
-        _on_token: &mut dyn FnMut(i32),
-    ) -> Result<GenReport, String> {
-        Err("embedding model does not support text generation; use /v1/embeddings or --embed".into())
-    }
-    fn embed_batch(
-        &mut self,
-        inputs: &[Vec<i32>],
-        opts: &EmbedOpts,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<EmbedReport, String> {
-        embed::Qwen3EmbedEngine::embed_batch(self, inputs, opts, cancel)
     }
 }
 
@@ -1708,17 +1508,10 @@ mod lane_drafter_tests {
             cancel: Default::default(),
             out: Box::new(|_| {}),
         };
-        let g4_shares = super::gemma4::Gemma4Engine::vision_shares_decode_rope_policy();
-        assert!(
-            g4_shares,
-            "Gemma 4 shares engine-wide request media state and must keep vision_shares_decode_rope = true"
-        );
-        let _g4_trait_fn: fn(&super::gemma4::Gemma4Engine) -> bool =
-            <super::gemma4::Gemma4Engine as super::GenEngine>::vision_shares_decode_rope;
-        assert!(!mk_job(false, false).exclusive(g4_shares));
-        assert!(mk_job(true, false).exclusive(g4_shares));
-        assert!(mk_job(false, true).exclusive(g4_shares));
-        assert!(mk_job(true, true).exclusive(g4_shares));
+        assert!(!mk_job(false, false).exclusive(true));
+        assert!(mk_job(true, false).exclusive(true));
+        assert!(mk_job(false, true).exclusive(true));
+        assert!(mk_job(true, true).exclusive(true));
         assert!(!mk_job(false, false).exclusive(false));
         assert!(!mk_job(true, false).exclusive(false));
         assert!(mk_job(false, true).exclusive(false));

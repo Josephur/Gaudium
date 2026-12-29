@@ -28,6 +28,7 @@ use std::{
 pub(super) const BLOCK: usize = ROWS as usize;
 /// The single draft width this engine verifies.
 pub(super) const WIDTH: u64 = DRAFT_K as u64;
+const _: () = assert!(WIDTH == crate::engine::muse_glimmer::DIRECT_WIDTH);
 
 /// What a loaded engine can run besides the plain `K = 0` loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,7 @@ impl Mode {
                     "dfusion"
                 },
                 draft_k: vec![WIDTH],
-                samples: true,
+                samples: crate::engine::muse_glimmer::DIRECT_DRAFTING.samples,
                 tree: None,
                 drafter_matrix: match drafter {
                     Drafter::Absent => None,

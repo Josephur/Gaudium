@@ -49,6 +49,154 @@ pub fn needed(cfg: &EngineConfig) -> bool {
     table_to_make(cfg).is_some()
 }
 
+/// The context that `gaudium --fp8-calibrate` plans for the built-in first-load texts on `model_dir`.
+/// Falls back to `KV_CHUNK` when no tokenizer is present in offline geometry-only fixtures.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn calibration_ctx(model_dir: &Path) -> u64 {
+    use super::shared::kv::KV_CHUNK as CHUNK;
+    static CTX: super::direct_plans::Plans<u64> = super::direct_plans::Plans::new(16);
+    let canon = model_dir.canonicalize().unwrap_or_else(|_| model_dir.to_path_buf());
+    let tok_meta = std::fs::metadata(canon.join("tokenizer.json"))
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    let key = format!("{} {tok_meta:?}", canon.display());
+    CTX.get(key, || {
+        let longest = (|| -> Option<u64> {
+            let model = crate::model_text::ModelText::open(model_dir).ok()?;
+            let tok = model.tokenizer().ok()?;
+            let embeds = super::model_spec(model_dir).ok()?.is_embedding;
+            let mut max_len = 1u64;
+            for (_, text) in texts() {
+                let rows = if embeds {
+                    model.embedding_ids(&tok, &text).ok()?
+                } else {
+                    vec![model.request_ids(&tok, &text).ok()?]
+                };
+                for (ids, _) in rows {
+                    max_len = max_len.max(ids.len() as u64);
+                }
+            }
+            Some(max_len)
+        })()
+        .unwrap_or(1);
+        Ok::<_, ()>(CHUNK
+            .max(crate::core::budget::ctx_for_prompt(longest))
+            .next_multiple_of(CHUNK))
+    })
+    .unwrap_or(CHUNK)
+}
+
+/// Checks the actual one-lane BF16 calibration load that [`ensure`] spawns for `engine`, called `what` in a
+/// refusal, against the `capacity` of its card (bytes of memory, `None`: planned without a card), before a
+/// first load is accepted or a calibration child is started. Runs under standalone child NIC options
+/// (`nic::options::without_options`, `several_models = false`) because the calibration child has none of
+/// the taps of its load.
+// TODO(rusty-bends-overhaul): a first-load FP8 alias whose standalone BF16 calibration load does
+// not fit `capacity` is refused before calibration starts or a trial is accepted, without leaking
+// serving NIC options into calibration preflight.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn check_calibration_plan(engine: &EngineConfig, what: &str, capacity: Option<u64>) -> Result<(), super::direct_hbm::Refusal> {
+    use super::direct_hbm::Refusal;
+    use crate::model_spec::ModelFamily as F;
+    crate::nic::options::planned_apart(|| {
+        crate::nic::options::without_options(|| {
+            crate::nic::options::set_several_models(false);
+            let spec = super::model_spec(&engine.model_dir).map_err(Refusal::Other)?;
+            let mut cal = EngineConfig::new(engine.model_dir.clone(), engine.kernels_dir.clone());
+            cal.max_ctx = calibration_ctx(&engine.model_dir);
+            cal.precision = super::fp8_graph::WeightPrecision::Bf16;
+            cal.fp8_calibrate = true;
+            cal.prefix_slots = 0;
+            cal.prompt_store = None;
+            cal.park = None;
+            cal.probes_file = None;
+            cal.steer_file = None;
+            cal.weight_patch = None;
+            cal.vision_max_patches = 0;
+            cal.audio_max_tokens = 0;
+            cal.spec = None;
+            cal.draft_beside = None;
+            cal.lanes = 1;
+            cal.kv_dtype = crate::verified::KvDtype::KvBf16;
+            cal.kv_fp8_values = None;
+            // `ensure` spawns one standalone calibration child via `seat::program`,
+            // which selects `cards[card_at.map_or(0, |s| s.at)]` (the first card for a multi-replica
+            // alias). Check BF16 calibration against that standalone calibration card's own DRAM
+            // rather than the replica-minimum serving capacity.
+            let (cal_cards, cal_capacity) = match engine.cards.as_deref() {
+                Some(list) => {
+                    let parsed = super::multi_card::pci::parse_pci_list(list)
+                        .map_err(|e| Refusal::Other(format!("{what}: {e}")))?;
+                    let idx = engine.card_at.as_ref().map_or(0, |s| s.at);
+                    let first = parsed.get(idx).ok_or_else(|| {
+                        Refusal::Other(format!("{what}: no calibration card {idx} of {}", parsed.len()))
+                    })?;
+                    let single = first.canonical();
+                    let dram = if capacity.is_some() && parsed.len() > 1 {
+                        super::direct_hbm::card_dram_for(
+                            super::direct_hbm::Placement::Pci(&single),
+                        )
+                        .map_err(|e| Refusal::Other(format!("{what}: {e}")))?
+                    } else {
+                        capacity
+                    };
+                    (Some(single), dram)
+                }
+                None => (None, capacity),
+            };
+            cal.cards = cal_cards;
+            cal.card_at = None;
+            let usable = match (
+                cal_capacity.map(super::direct_hbm::limit_of),
+                engine.hbm_limit_bytes,
+            ) {
+                (Some(c), Some(u)) => Some(c.min(u)),
+                (a, b) => a.or(b),
+            };
+            cal.hbm_limit_bytes = usable;
+            let map_err = |e: String| {
+                if super::direct_hbm::is_no_room(&e) {
+                    Refusal::Room(format!("{what}: first-load FP8 calibration in BF16 does not fit: {e}"))
+                } else {
+                    Refusal::Other(format!("{what}: first-load FP8 calibration: {e}"))
+                }
+            };
+            let bytes = match spec.family {
+                F::Gemma4 => super::gemma4::direct::calibration_bytes(&cal, usable).map_err(map_err)?,
+                F::Qwen3 | F::Qwen35Dense | F::Qwen35Moe => {
+                    super::qwen3::direct::serving_bytes(&cal, false).map_err(map_err)?
+                }
+                F::MuseGlimmer => super::muse_glimmer::direct::serving_bytes_for(&cal, false).map_err(map_err)?,
+                F::Qwen4Moe => {
+                    let measured = EngineConfig {
+                        precision: super::fp8_graph::WeightPrecision::Bf16,
+                        fp8_calibrate: false,
+                        prefix_slots: 0,
+                        ..cal
+                    };
+                    let mut q4_spec = spec;
+                    q4_spec.moe_routed = true;
+                    super::qwen4::direct::resolve_formats(&measured, &mut q4_spec).map_err(map_err)?;
+                    super::qwen4::direct::Options::TOKEN
+                        .verifier_bytes(&q4_spec, &measured, false)
+                        .map_err(map_err)?
+                }
+                _ => return Ok(()),
+            };
+            if let Some(usable) = usable.filter(|&n| n < bytes) {
+                use super::direct_hbm::gib;
+                return Err(Refusal::Room(format!(
+                    "{what} needs {:.2} GiB of card memory to measure its FP8 activation scales in BF16 (first load), {:.0} MiB more than the {:.2} GiB a load may use. Measure the table once with `gaudium --fp8-calibrate` on a larger card and name it with --fp8-act, or load in BF16.",
+                    gib(bytes),
+                    ((bytes - usable) as f64 / (1u64 << 20) as f64).ceil(),
+                    gib(usable),
+                )));
+            }
+            Ok(())
+        })
+    })
+}
+
 /// How the folder starts that a calibration writes its table into, beside the table's own place.
 const MEASURING: &str = ".measuring-scales-";
 
@@ -74,7 +222,7 @@ fn beside(table: &Path) -> io::Result<OwnFolder> {
     clear_calibration_scratch(table);
     let own = OwnFolder::new(dir, MEASURING)?;
     // (the finished table gets its name as a link, so a place without links is told before any card time)
-    std::fs::hard_link(own.path().join(LOCK), own.path().join("link"))?;
+    crate::own_files::check_hard_links(&own.path().join(LOCK), &own.path().join("link"))?;
     Ok(own)
 }
 
@@ -105,16 +253,66 @@ pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &s
     run
 }
 
-/// Makes the table a Direct load of `cfg` is missing, on the card, in a process of its own that has released
-/// the card when this returns. Nothing in this process may have the card open. `shared`: the card is handed
-/// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
-// TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
-pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String> {
-    ensure_by(cfg, h6, shared, || program(cfg))
+/// Checks, without a card, that the process that measures the scales of `cfg` finds the images its load opens:
+/// those of the staged profile its worker gets (`nic`), else those a worker without one is started on.
+// TODO(rusty-bends-overhaul): no calibration is started on images its load refuses.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn check_images(cfg: &EngineConfig, nic: Option<&Path>) -> Result<(), String> {
+    let spec = super::model_spec(&cfg.model_dir)?;
+    super::direct_worker::preflight_one_lane(&spec, nic).map_err(|why| images_refused(cfg, &spec, nic, &why))
 }
 
-/// [`ensure`] with the program that measures; the arguments of the calibration are added to it.
-fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce() -> Result<Command, String>) -> Result<(), String> {
+/// The staged profile with a NIC image this process was started on, if any. The SDK's plain sessions refuse
+/// such a directory, so a load on it opens through the profile, with readers or without.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn own_nic_profile() -> Option<PathBuf> {
+    super::direct_owner::staged_profile().filter(|p| super::shared::nic_profile::holds_nic(p))
+}
+
+/// Checks, without a card, that a load of one lane opens on the images this process was started on: the
+/// Reports MME image where it routes experts (`routed`), else the stock one, alone or in a staged profile.
+// TODO(rusty-bends-overhaul): passes exactly where the open of such a load accepts the images.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn check_own_images(routed: bool) -> Result<(), String> {
+    if routed {
+        return super::direct_experts::routes::Images::checked(None).map(drop).map_err(|e| e.to_string());
+    }
+    match own_nic_profile() {
+        Some(root) => super::insight::direct::stock::preflight(&root),
+        None => g2cf_exec::runtime::stock_sram_preflight().map_err(|e| e.to_string()),
+    }
+}
+
+/// The refusal of [`check_images`]: what is wrong with the images (`why`), and the option to add.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn images_refused(cfg: &EngineConfig, spec: &ModelSpec, nic: Option<&Path>, why: &str) -> String {
+    use crate::model_spec::ModelFamily::Qwen4Moe;
+    let add = match (nic, spec.family == Qwen4Moe, spec.is_moe()) {
+        (Some(nic), ..) => return format!("the activation scales of {} cannot be measured on the profile {}: {why}. Name a staged profile of this release, or a table with --fp8-act", cfg.model_dir.display(), nic.display()),
+        // (a load of this model outside --serve takes the profile for BF16 only)
+        (_, true, _) => "Add --q4-direct-nic <profile directory> to --serve, or start the program on the Reports matrix image (docs/g2cfirm.md)",
+        (_, _, true) => "Name the directory of the Reports matrix image in GAUDIUM_DIRECT_ROUTED_PROFILE",
+        _ => "Add --direct-nic <profile directory>, or name the pinned stock-sram.json in GAUDIUM_DIRECT_STOCK_CONFIG",
+    };
+    format!("the activation scales of {} cannot be measured on the firmware images this program was started on: {why}. {add}, or a table with --fp8-act", cfg.model_dir.display())
+}
+
+/// Makes the table a Direct load of `cfg` is missing, on the card, in a process of its own that has released
+/// the card when this returns. Nothing in this process may have the card open. `nic`: the staged profile the
+/// load's own worker gets, on which the scales are measured too. `shared`: the card is handed
+/// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
+// TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
+pub fn ensure(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, shared: bool) -> Result<(), String> {
+    ensure_by(cfg, h6, nic, shared, || {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        check_images(cfg, nic)?;
+        program(cfg)
+    })
+}
+
+/// [`ensure`] with the program that measures, once its images are checked; the arguments of the calibration
+/// are added to it.
+pub(super) fn ensure_by(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, shared: bool, program: impl FnOnce() -> Result<Command, String>) -> Result<(), String> {
     // (a model that cannot be read is refused by the checks of the start, in their order and words)
     let Ok(spec) = super::model_spec(&cfg.model_dir) else { return Ok(()) };
     let Some(table) = missing(cfg, &spec) else { return Ok(()) };
@@ -156,7 +354,9 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     let mut run = calibration_command(program, cfg, flag, h6, &output(&own));
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;
+    let _copy = super::direct_owner::one_lane_environment(&mut run, &spec, nic)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = nic;
     let publication = run_calibration(run, own, &table, &cfg.model_dir, &spec, &by_hand)?;
     tell(format_args!("{}", publication.message(&cfg.model_dir, &table, start.elapsed())));
     Ok(())
@@ -452,7 +652,7 @@ mod tests {
             assert!(needed(&cfg) && names_beside(&table).is_empty(), "{what}: {:?}", names_beside(&table));
         }
         // the whole way, from the arguments of the calibration to the table
-        let whole = |what: &str| ensure_by(&cfg, Path::new("h6"), false, || Ok(child(what)));
+        let whole = |what: &str| ensure_by(&cfg, Path::new("h6"), None, false, || Ok(child(what)));
         let e = whole("fails").unwrap_err();
         assert!(e.contains("exit status: 23"), "{e}");
         assert!(needed(&cfg) && names_beside(&table).is_empty());
@@ -543,7 +743,7 @@ mod tests {
         run("good").unwrap();
         assert_eq!((read(), names_beside(&table)), (scales(1.0), vec![TABLE.to_string()]));
         assert!(!needed(&cfg));
-        ensure(&cfg, Path::new("h6"), false).unwrap();
+        ensure(&cfg, Path::new("h6"), None, false).unwrap();
         assert_eq!(fp8_pack::load_act_table(&table, &spec).unwrap().len(), 4 * 42);
         // each family's own rule for a table that keeps a block in BF16
         std::fs::write(&table, scales(1.0).replace("L2_m 2 ", "L2_m bf16 ")).unwrap();
@@ -553,7 +753,7 @@ mod tests {
         // a link that leads nowhere is not taken for a free name after minutes of work
         std::fs::remove_file(&table).unwrap();
         std::os::unix::fs::symlink(dir.join("absent"), &table).unwrap();
-        assert!(ensure(&cfg, Path::new("h6"), false).unwrap_err().contains("link"));
+        assert!(ensure(&cfg, Path::new("h6"), None, false).unwrap_err().contains("link"));
         assert_eq!(names_beside(&table), [TABLE]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -626,11 +826,11 @@ mod tests {
                 std::fs::remove_dir_all(dir).unwrap();
                 // the whole way, with the notices before and after the measuring
                 let (dir, cfg) = without_a_table("log");
-                ensure_by(&cfg, Path::new("h6"), false, || Ok(subprocess("success"))).unwrap();
+                ensure_by(&cfg, Path::new("h6"), None, false, || Ok(subprocess("success"))).unwrap();
                 assert!(!needed(&cfg));
                 let table = fp8_pack::act_path_of(&cfg);
                 fs::remove_file(&table).unwrap();
-                ensure_by(&cfg, Path::new("h6"), false, || Ok(subprocess("reuse"))).unwrap();
+                ensure_by(&cfg, Path::new("h6"), None, false, || Ok(subprocess("reuse"))).unwrap();
                 assert_eq!(fs::read_to_string(table).unwrap(), scales(2.5));
                 std::fs::remove_dir_all(dir).unwrap();
                 return;
@@ -717,12 +917,12 @@ mod tests {
     fn a_server_with_a_card_queue_is_told_the_command_and_opens_nothing() {
         let (dir, mut cfg) = without_a_table("shared");
         let model = std::mem::replace(&mut cfg.model_dir, dir.join("absent"));
-        ensure(&cfg, Path::new("h6"), true).expect("the load names the missing model");
+        ensure(&cfg, Path::new("h6"), None, true).expect("the load names the missing model");
         cfg = EngineConfig::new(model, "kernels".into());
-        ensure(&cfg, Path::new("h6"), true).unwrap();
+        ensure(&cfg, Path::new("h6"), None, true).unwrap();
         cfg.precision = WeightPrecision::Fp8All;
         if fp8_pack::configured_act(&cfg).is_none() {
-            let e = ensure(&cfg, Path::new("h6"), true).unwrap_err();
+            let e = ensure(&cfg, Path::new("h6"), None, true).unwrap_err();
             assert!(e.contains("--fp8-calibrate") && e.contains("--g4-direct") && e.contains("queue"), "{e}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -742,7 +942,7 @@ mod tests {
                 Err("ambiguous default control".into()),
             );
             let miss = PciAddr::parse("09:00.0").unwrap().canonical();
-            let err = with_test_probes(fixture, || ensure(&cfg, Path::new("h6"), false)).unwrap_err();
+            let err = with_test_probes(fixture, || ensure(&cfg, Path::new("h6"), None, false)).unwrap_err();
             assert!(err.contains(&miss) && err.contains("not found"), "{err}");
 
             // Cardless default host (`cards = None`, `default_control = Ok(None)`): live
@@ -752,7 +952,7 @@ mod tests {
             default_cfg.cards = None;
             let cardless = TestFixture::from_cards(&[], Ok(None));
             with_test_probes(cardless, || {
-                let err_ensure = ensure(&default_cfg, Path::new("h6"), false).unwrap_err();
+                let err_ensure = ensure(&default_cfg, Path::new("h6"), None, false).unwrap_err();
                 assert!(
                     err_ensure.contains("no card is on this machine"),
                     "ensure must refuse cardless default host: {err_ensure}"
@@ -767,7 +967,7 @@ mod tests {
                         super::super::gemma4::direct::calibration_bytes(&cal, None).is_ok(),
                         "offline calibration_bytes must stay cardless-compatible"
                     );
-                    let err_cal = super::super::gemma4::direct::calibrate(&cal, Path::new("h6"))
+                    let err_cal = super::super::gemma4::direct::calibrate(&cal, Path::new("h6"), None)
                         .err()
                         .expect("live calibrate must refuse cardless host");
                     assert!(err_cal.contains("no card is on this machine"), "{err_cal}");

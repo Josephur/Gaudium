@@ -108,8 +108,9 @@ pub(super) fn stock_config_with(bytes: u64, more: u64) -> Result<DagConfig, Stri
 /// Every configuration an owner opens with: sized by [`session_size`], and only if the card has the room.
 fn checked_config(bytes: u64, routed: bool, more: u64) -> Result<DagConfig, String> {
     let config = session_size::config(bytes, routed, more)?;
-    let total = session_size::stock_total(bytes)?.checked_add(more).ok_or("Direct HBM reservation overflow")?;
-    super::direct_hbm::check_free(total)?;
+    let profile = session_size::profile(routed, more > 0);
+    let reservation = session_size::reserved(config, profile)?;
+    super::direct_hbm::check_free(&reservation, profile)?;
     Ok(config)
 }
 
@@ -160,8 +161,8 @@ pub(crate) fn own_more_commands(routed: bool) -> Result<u64, String> {
     Ok(if wide.map_err(|e| format!("{}: {e}", root.display()))? { CommandArea::WIDE } else { 0 })
 }
 
-/// As [`stock_config`], for a session that routes experts; `bytes` includes
-/// [`super::direct_experts::routes::SETUP`], and `wide` is [`wide_commands`] of the load, beside them.
+/// As [`stock_config`], for a session that routes experts. The SDK sizes its private storage
+/// beside the caller's data, and `wide` is the load's extra shared command space.
 pub(super) fn routed_config(bytes: u64, wide: u64) -> Result<DagConfig, String> {
     checked_config(bytes, true, wide)
 }
@@ -610,11 +611,16 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
     apply_stock_config(cmd, path.as_deref().map(Path::new))
 }
 
-/// The setup of the card for one lane of a model of `spec` in a process of its own, beside a server that may
-/// name another for Qwen4, whose workers inherit it. What is returned must live until the process has ended.
+/// The setup of the card for one lane of a model of `spec` in a process of its own: the staged profile its
+/// worker gets (`nic`), else what a worker of its family without one gets, which for Qwen4 is what this
+/// process has. What is returned must live until the process has ended.
 // TODO(rusty-bends-overhaul): the same choice as the workers of these families make.
-pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
+pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec, nic: Option<&Path>) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
     use crate::model_spec::ModelFamily::Qwen4Moe;
+    if let Some(root) = nic {
+        profile_environment(cmd, root);
+        return Ok(None);
+    }
     match (spec.family == Qwen4Moe, spec.is_moe()) {
         (true, _) => Ok(None),
         (_, true) => routed_environment(cmd, 1),
@@ -735,6 +741,7 @@ fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), Stri
 /// receives grant overrides, and any configured `--load-threads` override is
 /// forwarded explicitly so the parent never mutates its own environment.
 pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
+    crate::prompt_capture::hand_to(cmd);
     let Some((owner, dir)) = grant else {
         cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(OPEN);

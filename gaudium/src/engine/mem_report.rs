@@ -545,138 +545,6 @@ pub fn trunk_weight_part(name: &str) -> &'static str {
     }
 }
 
-/// The part of a Gemma 4 weight or table tensor, or `None` when unrecognized.
-pub fn gemma4_weight_part(name: &str) -> Option<&'static str> {
-    if crate::engine::gemma4::spec::is_spec_weight(name) {
-        return Some("drafter");
-    }
-    match name {
-        "embed_table" | "embed_scale" => Some("embedding"),
-        "rope_c" | "rope_s" | "rope_sc" | "rope_ss" => Some("rope"),
-        "ple_table" | "ple_scale" | "W_plm" | "plm_scale" | "ple_mix" | "w_plm" => Some("ple"),
-        "w_final" => Some("tables"),
-        // (activation steering's direction, `engine::gemma4::steer_rt::STEER_R`)
-        "steer_r" => Some("steering"),
-        _ => match layer_suffix(name) {
-            Some("W_qg" | "W_k" | "W_v" | "qn_w" | "kn_w") => Some("target-attn"),
-            Some("W_o") => Some("target-out-proj"),
-            Some("W_gate" | "W_up" | "W_down") => Some("target-mlp"),
-            Some("w_in" | "w_pa" | "w_post" | "w_pf" | "ls") => Some("target-norms"),
-            Some("W_pg" | "W_pp" | "w_pl") => Some("target-ple"),
-            Some(s) if crate::engine::fp8_graph::is_fp8_aux_suffix(s) => Some("target-scales"),
-            _ => None,
-        },
-    }
-}
-
-/// The part of a Gemma 4 global KV cache tensor, or `None` when unrecognized.
-pub fn gemma4_kv_part(name: &str) -> Option<&'static str> {
-    if crate::engine::gemma4::spec::is_spec_state(name) {
-        return Some("kv-drafter");
-    }
-    match layer_suffix(name) {
-        Some("kcache" | "vcache") => Some("kv-target"),
-        _ => None,
-    }
-}
-
-/// The part of a Gemma 4 sliding ring tensor, or `None` when unrecognized.
-pub fn gemma4_ring_part(name: &str) -> Option<&'static str> {
-    if crate::engine::gemma4::spec::is_spec_state(name) {
-        return Some("rings-drafter");
-    }
-    match layer_suffix(name) {
-        Some("kring" | "vring") => Some("rings"),
-        _ => None,
-    }
-}
-
-/// The part of a Gemma 4 step activation buffer (`step_acts`).
-pub fn gemma4_step_act_part(name: &str, has_spec: bool) -> &'static str {
-    if let Some(p) = tap_part(name) {
-        return p;
-    }
-    if !has_spec {
-        return "activations";
-    }
-    let drafter = name.starts_with("df_")
-        || name.starts_with("blk_")
-        || name.starts_with("ctx_")
-        || name.starts_with("b0_")
-        || name.starts_with("sp_")
-        || matches!(name, "g4_tok0" | "g4_h0" | "a_out" | "fix_out")
-        || strip_index(name, 2).is_some()
-            && (name.starts_with("gp")
-                || (name.starts_with('D')
-                    && name[1..].starts_with(|c: char| c.is_ascii_digit())));
-    if drafter {
-        "drafter"
-    } else {
-        "verify"
-    }
-}
-
-/// The part of an Inkling 2 weight or table tensor, or `None` when unrecognized.
-pub fn inkling2_weight_part(name: &str) -> Option<&'static str> {
-    match name {
-        "embed" | "w_embed" => Some("embedding"),
-        "W_head" => Some("lm-head"),
-        "w_final" | "q_fin" | "tau" | "ctl_fin" | "ctl_msg" | "ik_nvfp4_lut" => Some("tables"),
-        _ => {
-            if let Some(sfx) = app_suffix(name) {
-                return match sfx {
-                    "ctl" => Some("tables"),
-                    s if s.ends_with("_cs") || s.ends_with("_sa") => Some("target-scales"),
-                    _ => None,
-                };
-            }
-            match layer_suffix(name) {
-                Some(
-                    "W_qx" | "W_kx" | "W_vx" | "W_sink" | "qsc" | "rsc" | "PROJ" | "kcw" | "vcw"
-                    | "acw",
-                ) => Some("target-attn"),
-                Some("W_o") => Some("target-out-proj"),
-                Some(
-                    "W_router" | "rb" | "W_gate" | "W_up" | "W_down" | "W13_c" | "W13_s"
-                    | "W2_c" | "W2_s" | "mcw",
-                ) => Some("target-moe"),
-                Some("w_q" | "w_k" | "w_v" | "w_mlp" | "q_attn" | "q_mlp" | "q_msg") => {
-                    Some("target-norms")
-                }
-                Some(s) if s.starts_with("W_gd_") || s.starts_with("W_gf_") => {
-                    Some("target-gates")
-                }
-                Some(s)
-                    if crate::engine::fp8_graph::is_fp8_aux_suffix(s)
-                        || s.ends_with("_scale")
-                        || s.ends_with("_cs")
-                        || s.ends_with("_sa") =>
-                {
-                    Some("target-scales")
-                }
-                _ => None,
-            }
-        }
-    }
-}
-
-/// The part of an Inkling 2 global KV cache tensor, or `None` when unrecognized.
-pub fn inkling2_kv_part(name: &str) -> Option<&'static str> {
-    match app_suffix(name) {
-        Some("kcache" | "vcache") => Some("kv-target"),
-        _ => None,
-    }
-}
-
-/// The part of an Inkling 2 bounded ring tensor, or `None` when unrecognized.
-pub fn inkling2_ring_part(name: &str) -> Option<&'static str> {
-    match app_suffix(name) {
-        Some("kring" | "vring") => Some("rings"),
-        Some("kraw" | "vraw" | "araw" | "mraw") => Some("conv-rings"),
-        _ => None,
-    }
-}
-
 /// The part of a shared `VisionTower` weight tensor, or `None` when unrecognized.
 pub fn vision_tower_weight_part(name: &str) -> Option<&'static str> {
     if matches!(
@@ -835,17 +703,6 @@ pub fn qwen4_scratch_cat_part(name: &str, has_spec: bool) -> Option<(HbmCat, &'s
 /// `"W_up"` of `"L12_W_up"`: the per-layer weight name without its layer index.
 fn layer_suffix(name: &str) -> Option<&str> {
     let rest = name.strip_prefix('L')?;
-    let sep = rest.find('_')?;
-    let (idx, tail) = rest.split_at(sep);
-    if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some(&tail[1..])
-}
-
-/// `"kcache"` of `"A12_kcache"`: the per-application tensor name without its application index.
-fn app_suffix(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix('A')?;
     let sep = rest.find('_')?;
     let (idx, tail) = rest.split_at(sep);
     if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
@@ -1053,7 +910,7 @@ mod tests {
         specs.insert("embed_table".to_string(), 4096);
         specs.insert("mystery_tensor".to_string(), 1024);
         let mut r = MemReport::new();
-        r.add_classified_map(HbmCat::CatWeights, &specs, gemma4_weight_part);
+        r.add_classified_map(HbmCat::CatWeights, &specs, |name| (name == "embed_table").then_some("embedding"));
         assert_eq!(r.unclassified(), &["mystery_tensor".to_string()]);
         assert_eq!(r.part_bytes("embedding"), 4096);
         assert_eq!(r.part_bytes(UNCLASSIFIED_PART), 1024);

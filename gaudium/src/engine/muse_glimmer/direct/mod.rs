@@ -20,6 +20,10 @@ mod sample;
 mod spec;
 #[cfg(test)]
 pub(crate) use spec::draft_headers;
+#[cfg(test)]
+pub(crate) fn assistant_spec_info_for_test() -> Option<crate::engine::shared::spec::SpecInfo> {
+    fusion::Mode::Assistant.info(layout::Drafter::Bf16)
+}
 mod taps;
 mod verify;
 pub mod worker;

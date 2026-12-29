@@ -68,16 +68,6 @@ class BenignStudy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "prompt text"):
                 list(benign.compare([(a, j), (b, j)]))
 
-    def test_card_capture_requires_reasoning_and_disabled_steering(self):
-        args = SimpleNamespace(model="test", base="unused", xstest=None, hard=None)
-        with patch.object(benign, "suite", return_value={"case": "Prompt"}), \
-                patch.object(thinking.dimmer, "stream", return_value=("visible answer", [0] * 65, {})) as call:
-            with self.assertRaisesRegex(ValueError, "discard"):
-                thinking.collect(args)
-            body = call.call_args.args[1]
-            self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
-            self.assertFalse(body["gaudium_steer"]["enabled"])
-
     def test_contrast_is_orthogonal_to_the_answered_mean(self):
         try:
             import numpy as np

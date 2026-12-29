@@ -527,7 +527,11 @@ fn spare(shared: &[u64]) -> Vec<u64> {
 fn shared_rows(slots: u64) -> Vec<u64> {
     SHARED.into_iter().filter(|t| slots * t <= RING).collect()
 }
-pub(in crate::engine::qwen4::direct) const DRAFTS: [u64; 3] = [1, 3, 7];
+pub(in crate::engine::qwen4::direct) const DRAFTS: [u64; 3] = [
+    crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS[2],
+    crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS[1],
+    crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS[0],
+];
 
 /// Rows a lane wants of its next verify step. `drafts`: the drafter's, the last token first (empty: it
 /// has not run behind this row yet, and the step that lets it repeats the token); `best`: the rows it

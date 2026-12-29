@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 mod server_addr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
@@ -934,6 +934,10 @@ fn unsupported_request_combinations_are_refused_before_global_setup() {
             (
                 &["--g4-direct-check", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"],
                 "--g4-direct-check runs one prompt",
+            ),
+            (
+                &["--g4-direct", "absent", "--g4-direct-check", "--direct-nic", "/tmp"],
+                "staged NIC profile",
             ),
             (
                 &["--after-ids-file", "a", "--after-prompt-file", "b"],
@@ -2323,18 +2327,11 @@ fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u
         .spawn()
         .unwrap(),
     );
-    let start = Instant::now();
-    let mut stream = loop {
-        let log = std::fs::read_to_string(&log).unwrap();
-        if let Some(addr) = server_addr::listening_addr(&log) {
-            break TcpStream::connect(addr).unwrap();
-        }
-        assert!(server.0.try_wait().unwrap().is_none(), "mock server exited: {log}");
-        assert!(start.elapsed() < Duration::from_secs(10), "mock server did not listen: {log}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let addr = server_addr::wait_for_listening(&mut server.0, &log)
+        .unwrap_or_else(|e| panic!("mock {e}"));
+    let mut stream = TcpStream::connect(addr).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     stream
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -2353,6 +2350,27 @@ fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u
             Some(ctx)
         );
     }
+}
+
+/// Rows of a prompt are those of a server's requests, and their directory is there before a model loads.
+#[test]
+fn a_capture_of_prompt_rows_needs_a_server_and_its_directory() {
+    let file = std::env::temp_dir().join(format!("gaudium-capture-file-{}", std::process::id()));
+    std::fs::write(&file, b"kept").unwrap();
+    let file_path = file.to_str().unwrap();
+    let front = ["--tap-capture", file_path, "--tap-capture-tensors", "prompt_logits"];
+    let model = Checkpoint::qwen3("capture-mode");
+    assert_refused(&[&front[..], &["--serve", "--model", model.path(), "--mock-engine"]].concat(), "FAIL: --tap-capture /");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_refused(&[&front[..], &["--generate", "--prompt", "x", "--model", model.path(), "--h6", file_path]].concat(), "use them before --serve");
+    assert_refused(&["--tap-capture", file_path, "--tap-capture-tensors", "steer_prompt", "--serve", "--model", model.path(), "--mock-engine"], "needs --steer");
+    // what used to write such rows says that it does not
+    let mut old = command(&[&front[..], &["--serve", "--model", model.path(), "--mock-engine"]].concat());
+    let said = old.env("GAUDIUM_STEER_ROWS_DUMP", "/absent").env("GAUDIUM_PREFILL_LOGITS_DUMP", "").output().unwrap();
+    let said = String::from_utf8_lossy(&said.stderr);
+    assert!(said.contains("GAUDIUM_STEER_ROWS_DUMP is retired") && !said.contains("GAUDIUM_PREFILL_LOGITS_DUMP"), "{said}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[test]

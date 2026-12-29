@@ -1826,14 +1826,14 @@ fn the_8b_plans_with_and_without_prompt_reuse() -> Result<()> {
         let mut plan = |slots: u64| -> Result<Vec<(u64, u64)>> {
             cfg.prefix_slots = slots;
             let plans = runtime::plans(&cfg, &s, &source, false, Some(false))?;
-            Ok(plans.iter().map(|r| (r.total_bytes(), r.part_bytes("resident prefix"))).collect())
+            Ok(plans.iter().map(|r| (r.report.total_bytes(), r.report.part_bytes("resident prefix"))).collect())
         };
         let (without, with) = (plan(0)?, plan(1)?);
         assert!(!without.is_empty() && without.iter().all(|p| p.1 == 0) && with.iter().all(|p| p.1 > 0), "{}", source.name());
         assert!(without[0].0 < with[0].0);
         // a card with room for the load alone drops the kept position
         let total = |c: &EngineConfig| -> std::result::Result<u64, String> {
-            Ok(runtime::plans(c, &s, &source, false, Some(false)).map_err(|e| e.to_string())?.iter().map(|r| r.total_bytes()).max().unwrap())
+            Ok(runtime::plans(c, &s, &source, false, Some(false)).map_err(|e| e.to_string())?.iter().map(|r| r.report.total_bytes()).max().unwrap())
         };
         cfg.prefix_slots = 0;
         let room = total(&cfg)?;
@@ -1871,7 +1871,7 @@ fn the_8b_keeps_and_parks_prompts_at_its_largest_context() -> Result<()> {
         let park = runtime::park_plan(&cfg, &s, &source, false)?.ok_or("nothing parked")?;
         assert!(park.slots > 0);
         (cfg.park, cfg.park_told) = (None, Some((park.slots, park.slot_rows())));
-        let total = runtime::plans(&cfg, &s, &source, false, Some(false))?.iter().map(|r| r.total_bytes()).max().unwrap();
+        let total = runtime::plans(&cfg, &s, &source, false, Some(false))?.iter().map(|r| r.report.total_bytes()).max().unwrap();
         assert!(l.bytes + park.bytes() < total && total <= card, "{total}");
     }
     Ok(())
@@ -1892,7 +1892,7 @@ fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
     let plan = |c: &EngineConfig| {
         let told = EngineConfig { park: None, park_told: park(c)?.map(|p| (p.slots, p.slot_rows())), ..c.clone() };
         let plans = runtime::plans(&told, &s, &source, false, None).map_err(|e| e.to_string())?;
-        Ok(plans.iter().map(|r| r.total_bytes()).max().unwrap())
+        Ok(plans.iter().map(|r| r.report.total_bytes()).max().unwrap())
     };
     let card = crate::engine::direct_hbm::limit()?;
     assert!(plan(&EngineConfig { direct_tall: Some(false), park: None, ..cfg.clone() })? > card, "the position does not fit");
@@ -1921,7 +1921,7 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
             return Ok(n);
         }
         let plans = runtime::plans(c, &s, &source, false, None).map_err(|e| e.to_string())?;
-        let n = plans.iter().map(|r| r.total_bytes()).max().unwrap();
+        let n = plans.iter().map(|r| r.report.total_bytes()).max().unwrap();
         made.borrow_mut().insert(key, n);
         Ok(n)
     };
@@ -1970,7 +1970,7 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
             let park = runtime::park_plan(c, &s, &source, false).map_err(|e| e.to_string())?;
             let told = EngineConfig { park: None, park_told: park.map(|p| (p.slots, p.slot_rows())), ..c.clone() };
             let plans = runtime::plans(&told, &s, &source, false, None).map_err(|e| e.to_string())?;
-            let x = [plans.iter().map(|r| r.total_bytes()).max().unwrap(), park.map_or(0, |p| p.slots)];
+            let x = [plans.iter().map(|r| r.report.total_bytes()).max().unwrap(), park.map_or(0, |p| p.slots)];
             made.borrow_mut().insert(key, x);
             Ok(x)
         };

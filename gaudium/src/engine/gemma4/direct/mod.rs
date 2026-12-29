@@ -75,6 +75,6 @@ mod tests {
     pub(super) fn geo(kind: G4vKind, budget: u64) -> G4vGeo {
         let cfg = if kind == G4vKind::Unified { vision::tests::UNIFIED_12B } else { vision::tests::TOWER_31B };
         let spec = vision::vision_spec(cfg, None, None).unwrap();
-        G4vGeo { d: G4vDims::from_config_json(cfg).unwrap(), spec, max_n: budget, budget, max_tokens: budget, feat_cols: 0, pad_cols: 0 }
+        G4vGeo { d: G4vDims::from_config_json(cfg).unwrap(), spec, budget, max_tokens: budget }
     }
 }

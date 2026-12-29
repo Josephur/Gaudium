@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::IkDims;
-use crate::core::gemma4::{lane_in_block, natural_channel};
+use crate::core::gemma4::lane_in_block;
 use crate::engine::w4::{self, W4Format};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::{SafetensorsStore, TensorMeta};
@@ -461,9 +461,6 @@ impl ExpertRows for StExperts<'_> {
 pub struct StSource<'a> {
     store: &'a SafetensorsStore,
     prefix: &'static str,
-    /// The 4-bit experts' per-expert factor from scale terms rounded to BF16 first (what the
-    /// publisher's reference loader ends up computing), instead of the stored f32 values.
-    amax_bf16: bool,
 }
 
 impl<'a> StSource<'a> {
@@ -471,14 +468,7 @@ impl<'a> StSource<'a> {
         Self {
             store,
             prefix: crate::model_spec::INKLING2_PREFIX,
-            amax_bf16: false,
         }
-    }
-
-    /// Decode the 4-bit experts with their scale terms rounded to BF16 first (see the field).
-    pub fn with_amax_bf16(mut self, on: bool) -> Self {
-        self.amax_bf16 = on;
-        self
     }
 
     fn amax_per_expert(&self, suffix: &str, ne: u64) -> Result<Vec<f32>, String> {
@@ -580,14 +570,7 @@ impl IkSource for StSource<'_> {
                 }
                 let amax = self.amax_per_expert(&format!("{base}_amax"), ne)?;
                 let den = self.f32s(&format!("{base}_outer_scale_denominator"), 1)?[0];
-                let rf = |x: f32| {
-                    if self.amax_bf16 {
-                        bf16_to_f32(f32_to_bf16_rne(x))
-                    } else {
-                        x
-                    }
-                };
-                let f: Vec<f32> = amax.iter().map(|&a| rf(a) / rf(den)).collect();
+                let f: Vec<f32> = amax.iter().map(|&a| a / den).collect();
                 ("F8_E4M3", Some(f), rb, ik_nib_row_scales(cols))
             }
             "F8_E4M3" => {
@@ -689,14 +672,7 @@ impl IkSource for StSource<'_> {
                 }
                 let amax = self.amax_per_expert(&format!("{base}_amax"), ne)?;
                 let den = self.f32s(&format!("{base}_outer_scale_denominator"), 1)?[0];
-                let rf = |x: f32| {
-                    if self.amax_bf16 {
-                        bf16_to_f32(f32_to_bf16_rne(x))
-                    } else {
-                        x
-                    }
-                };
-                let factors: Vec<f32> = amax.iter().map(|&a| 0.5 * (rf(a) / rf(den))).collect();
+                let factors: Vec<f32> = amax.iter().map(|&a| 0.5 * (a / den)).collect();
                 let f8 = e4m3_table();
 
                 let ext = routed_layer_extents(IkExpertFmt::W4, in_cols, tiles, ne)?;
@@ -928,21 +904,6 @@ pub fn split_table_v(natural: &[f32], kv_fp8: bool) -> Vec<f32> {
     let mut out = vec![0f32; natural.len()];
     for (c, &v) in natural.iter().enumerate() {
         out[ikf_kv_vcw_lane(c as u64, kv_fp8) as usize] = v;
-    }
-    out
-}
-
-/// The same for a BF16 tensor whose rows are in lane order: after the converting load, lane
-/// `j` of vector `h` holds the channel at position `2 j + h` of the lane-ordered block.
-pub fn split_table_lane(natural: &[f32]) -> Vec<f32> {
-    assert_eq!(natural.len() % 128, 0, "a channel table is whole blocks of 128");
-    let mut out = vec![0f32; natural.len()];
-    for (b, blk) in natural.chunks(128).enumerate() {
-        for h in 0..2u64 {
-            for j in 0..64u64 {
-                out[128 * b + 64 * h as usize + j as usize] = blk[natural_channel(h, j) as usize];
-            }
-        }
     }
     out
 }
@@ -1366,6 +1327,22 @@ impl<'a> IkPacker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::gemma4::natural_channel;
+
+    /// [`split_table_v`] of a BF16 tensor whose rows are in lane order: after the converting load, lane
+    /// `j` of vector `h` holds the channel at position `2 j + h` of the lane-ordered block.
+    fn split_table_lane(natural: &[f32]) -> Vec<f32> {
+        assert_eq!(natural.len() % 128, 0, "a channel table is whole blocks of 128");
+        let mut out = vec![0f32; natural.len()];
+        for (b, blk) in natural.chunks(128).enumerate() {
+            for h in 0..2u64 {
+                for j in 0..64u64 {
+                    out[128 * b + 64 * h as usize + j as usize] = blk[natural_channel(h, j) as usize];
+                }
+            }
+        }
+        out
+    }
 
     #[test]
     fn e4m3_values() {
