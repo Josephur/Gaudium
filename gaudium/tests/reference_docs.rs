@@ -297,7 +297,7 @@ fn the_scan_finds_this_crates_own_flags_and_variables() {
     }
     for v in [
         "GAUDIUM_KERNELS",
-        "GAUDIUM_REQUEST_RESET",
+        "GAUDIUM_LOAD_THREADS",
         ELF_FAMILY,
         "GC_KERNEL_PATH",
     ] {

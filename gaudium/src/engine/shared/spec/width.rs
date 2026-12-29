@@ -106,8 +106,7 @@ impl WidthPolicy {
         cost
     }
 
-    /// [`Self::choose_with_pending`] on another acceptance record (`stats`, `age`: a signal
-    /// class's, [`SignalPolicy`]) and with the widths limited to those `ok` allows; the launch
+    /// [`Self::choose_with_pending`] on another acceptance record (`stats`, `age`) and with the widths limited to those `ok` allows; the launch
     /// times are this policy's. `lazy`: only the two narrowest widths are launched to be timed;
     /// a wider one is compared at the time the line through the timed ones gives it
     /// ([`Self::cost_extrapolated`]) until its own launches have timed it. Where a row is
@@ -224,13 +223,6 @@ impl WidthPolicy {
         let tested = shape.spine().min(accepted + 1);
         for (j, age) in age.iter_mut().enumerate().skip(1) {
             *age = if j <= tested { 0 } else { *age + 1 };
-        }
-    }
-
-    /// The acceptance side of [`Self::observe`] on another record (a signal class's).
-    pub(in crate::engine) fn observe_into(&self, stats: &mut TreeStats, age: &mut [usize], k: u64, accepted: usize) {
-        if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
-            Self::record(&self.shapes[i], stats, age, accepted);
         }
     }
 }

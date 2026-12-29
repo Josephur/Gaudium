@@ -473,11 +473,15 @@ pub(super) trait LaneEngine {
     }
     /// Evaluates the `Mode::Auto` prompt-boundary verdict on `lane` after either a prompt tile
     /// (`from_tile = Some((base, end))`) or a single-row decode step (`from_tile = None`) computed
-    /// `verdict_row` unsteered. If armed (`Ok(true)`), the engine has switched `lane` to its armed
-    /// dose and `fixed_dose_mark`, and the caller drops the probe state and restarts `lane` from
-    /// row 0. If unarmed (`Ok(false)`), `lane` stays at `0.0` and continues without re-prefilling.
-    fn resolve_auto_verdict(&mut self, _lane: usize, _from_tile: Option<(usize, usize)>) -> Result<bool> {
-        Ok(false)
+    /// `verdict_row` unsteered. Returns `Ok(Some(verdict))` when a probe was evaluated; when
+    /// `verdict.armed && verdict.dose != 0.0`, the engine has switched `lane` to its armed dose and
+    /// `fixed_dose_mark`, and the caller drops the probe state and restarts `lane` from row 0.
+    fn resolve_auto_verdict(
+        &mut self,
+        _lane: usize,
+        _from_tile: Option<(usize, usize)>,
+    ) -> Result<Option<crate::engine::direct_steer::AutoVerdict>> {
+        Ok(None)
     }
     /// The call is at its end: nothing the last step or tile left on the card is read any more.
     fn lanes_stepped(&mut self) {

@@ -638,10 +638,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // Optional eager warm-up in a background thread so HTTP/UI responds immediately!
     if let Some(first) = state.ask_first_load(first_load::restored(), cfg.lazy) {
         let st = Arc::clone(&state);
-        thread::Builder::new()
-            .name("gaudium-eager-load".into())
-            .spawn(move || st.load_first(first))
-            .ok();
+        crate::threads::spawn_os(
+            thread::Builder::new().name("gaudium-eager-load".into()),
+            move || st.load_first(first),
+        )
+        .ok();
     }
 
     // Card power, temperature and utilization for the readout (`--card-telemetry`), sampled
@@ -658,9 +659,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let st = Arc::clone(&state);
         // a member of the queue looks every second: its pauses are short
         let every = Duration::from_secs(if state.card.is_some() { 1 } else { 5 });
-        thread::Builder::new()
-            .name("gaudium-idle-park".into())
-            .spawn(move || loop {
+        crate::threads::spawn_os(
+            thread::Builder::new().name("gaudium-idle-park".into()),
+            move || loop {
                 if crate::signals::term_requested() {
                     break;
                 }
@@ -674,8 +675,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                     // undone
                     let _ = st.park_when(false, None, &verdict);
                 }
-            })
-            .ok();
+            },
+        )
+        .ok();
     }
 
     if let Some(line) = state.proxy.summary(cfg.api_key.is_some()) {

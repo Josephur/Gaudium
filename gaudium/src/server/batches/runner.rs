@@ -99,16 +99,17 @@ pub(in crate::server) fn defer() {
 
 /// Starts the runner thread.
 pub(in crate::server) fn spawn_runner(state: Arc<AppState>) {
-    let _ = thread::Builder::new()
-        .name("gaudium-batches".into())
-        .spawn(move || {
+    let _ = crate::threads::spawn_os(
+        thread::Builder::new().name("gaudium-batches".into()),
+        move || {
             let Some(store) = state.batches.clone() else { return };
             while !crate::signals::term_requested() {
                 if !step(&state, &store) {
                     store.wait(IDLE_POLL);
                 }
             }
-        });
+        },
+    );
 }
 
 /// One step of the runner: `false` when there was nothing to run.

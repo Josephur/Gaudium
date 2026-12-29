@@ -437,16 +437,17 @@ impl Inbox {
         // An idle server sends nothing for hours. The end of the coordinator closes the socket.
         sock.set_read_timeout(None).map_err(|e| format!("control socket timeout: {e}"))?;
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("card-inbox".into())
-            .spawn(move || loop {
+        crate::threads::spawn_os(
+            std::thread::Builder::new().name("card-inbox".into()),
+            move || loop {
                 let cmd = read_cmd(&mut sock);
                 let last = matches!(cmd, Err(_) | Ok(WorkerCmd::Close));
                 if tx.send(cmd).is_err() || last {
                     return;
                 }
-            })
-            .map_err(|e| format!("start card inbox: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("start card inbox: {e}"))?;
         Ok(Self {
             rx,
             spread,

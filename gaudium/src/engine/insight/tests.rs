@@ -315,18 +315,6 @@ fn a_batched_launch_binds_one_buffer_of_every_slots_tensor() {
 }
 
 #[test]
-fn a_batched_steps_tapped_tensors_are_its_shared_rows_and_each_slots_block() {
-    let mut acts = BTreeMap::new();
-    for n in ["L47_out", "s0_L35_qb", "s1_L35_qb", "s0_L47_out", "x0"] {
-        acts.insert(n.to_string(), 64u64);
-    }
-    let prefixes: Vec<String> = ["", "s0_", "s1_"].iter().map(|s| s.to_string()).collect();
-    let t = path_tensors(&["L47_out".to_string(), "L35_qb".to_string()], &prefixes, &acts);
-    // (a name the step has under a slot prefix is that slot's own; one it lacks is left out)
-    assert_eq!(t, vec!["L47_out", "s0_L47_out", "s0_L35_qb", "s1_L35_qb"]);
-}
-
-#[test]
 fn slots_lie_one_after_the_other_where_the_step_packs_them() {
     assert_eq!(slot_row0s([16, 16, 8, 1]), vec![0, 16, 32, 40]);
     assert_eq!(slot_row0s([1, 1, 1]), vec![0, 1, 2]);
@@ -366,38 +354,6 @@ fn the_radar_context_keeps_every_token_at_its_own_position() {
 }
 
 #[test]
-fn a_chain_step_gives_a_readout_only_for_the_tokens_handed_over() {
-    // a verify at position 10 read token 7 and emitted two drafts and the bonus (-1 ends them)
-    let em = [21, 22, 23, -1];
-    let all = chain_out(10, 7, &em, 4);
-    assert_eq!(all.rows, [0, 1, 2]);
-    assert_eq!(all.toks_in, [7, 21, 22]);
-    assert_eq!(all.toks_out, [21, 22, 23]);
-    assert_eq!((all.cursor, all.valid), (10, 13));
-    // the budget (or an end-of-text token at 22) ended the reply after two tokens: the third
-    // row gives no readout, and its keys are not counted
-    let cut = chain_out(10, 7, &em, 2);
-    assert_eq!(cut.rows, [0, 1]);
-    assert_eq!(cut.toks_in, [7, 21]);
-    assert_eq!(cut.toks_out, [21, 22]);
-    assert_eq!(cut.valid, 12);
-    // nothing handed over: no row
-    assert!(chain_out(10, 7, &em, 0).rows.is_empty());
-}
-
-#[test]
-fn a_lane_reports_what_it_handed_over_since_the_step() {
-    let h = Handing { cursor: 40, tok: 5, had: 12 };
-    // the lane took two of the step's three tokens (then its request ended)
-    let out = h.out(14, &[8, 9, 10]).expect("two tokens handed over");
-    assert_eq!(out.rows, [0, 1]);
-    assert_eq!(out.toks_in, [5, 8]);
-    assert_eq!(out.toks_out, [8, 9]);
-    // a lane that handed nothing over (its breaker stopped it, or it had ended) gives no report
-    assert_eq!(h.out(12, &[8, 9, 10]).map(|o| o.rows), None);
-}
-
-#[test]
 fn rebind_moves_only_the_recipes_own_tensors() {
     let names = vec!["L31_qb".to_string(), "L39_R_out".to_string()];
     let mut addr = BTreeMap::new();
@@ -422,20 +378,6 @@ fn first_media_is_the_first_image_or_video_token() {
     assert_eq!(first_media(&[1, 7, 9], 9, 7), 1);
     assert_eq!(first_media(&[1, 2], 9, 7), u64::MAX);
     assert_eq!(first_image(None, &[9]), u64::MAX);
-}
-
-// without taps a launch writes the tensors' own buffers, whatever its parity, in the first pair:
-// nothing indexes a tap launch that was never prepared
-#[test]
-fn an_untapped_launch_is_slot_zero() {
-    for parity in [0usize, 1] {
-        for ahead in [false, true] {
-            let l = launch_of(None, ahead, parity);
-            assert_eq!((l.n, l.slot, l.second, l.ahead), (0, 0, false, ahead));
-        }
-    }
-    let l = launch_turn_of(None, true);
-    assert_eq!((l.n, l.slot, l.second), (0, 0, false));
 }
 
 fn steering(hidden: usize, layers: &[u64]) -> Arc<Steering> {

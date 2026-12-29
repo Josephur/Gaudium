@@ -104,7 +104,7 @@ fn inkling2_direct_producers_lower_and_preserve_first_failure() {
 }
 
 #[test]
-fn qwen3_and_shared_drafter_producers_preserve_graphs_and_first_failure() {
+fn qwen3_producers_preserve_graphs_and_first_failure() {
     let spec = drafts::dspine::tests::target_8b();
     let mut ds_cfg = drafts::dspine::DSpineCfg::from_json(drafts::dspine::tests::CFG_8B).unwrap();
     ds_cfg.plan_context(4096, 16, true);
@@ -125,38 +125,6 @@ fn qwen3_and_shared_drafter_producers_preserve_graphs_and_first_failure() {
         "59087f4224de9b7516f5c55ea32460e510a031c078797dd709e78091ee2e49d5",
     );
     check_first_failure(&mut ds_step, "g_spec_ds_T8_C1: first fixture failure");
-
-    check_graph(
-        &drafts::dspine::build_ctx_graph_ir(&spec, &ds_cfg, 8, 4096, &[]),
-        "dspine context",
-        "d8e9c3af7d122dd9b275b024dbde5d7fbd6ce871fc2d5502580146ce14903a03",
-        "72e0df6487cb731bcb2501781cc79c3b544fe0b4792e16b02bd1ef7d3c641259",
-    );
-    check_graph(
-        &drafts::dspine::build_block0_graph_ir(&spec, &ds_cfg, 4096, &[], false),
-        "dspine block0",
-        "c241b7bd8538d2fadc5cb457d3033b4bdaaad9373571d53ab8bfb4d314ccec5f",
-        "93d4b0046579e2a96f9f33190c1a2af7695d3e3bb643fad17bc0d9ab140f0a85",
-    );
-
-    let target_27b = drafts::dspine::tests::target_27b();
-    let mut df_cfg =
-        drafts::dflash2::DFlash2Cfg::from_json(drafts::dflash2::tests::CFG_27B).unwrap();
-    df_cfg.plan_context(4096, 16, true);
-    df_cfg.check_target(&target_27b).unwrap();
-
-    check_graph(
-        &drafts::dflash2::build_ctx_graph_ir(&target_27b, &df_cfg, 8, 4096, &[]),
-        "dflash2 context",
-        "2ecbb6f3f32c0c49903467f592d059fc9d1d610905742a62365bd9ae77a59c45",
-        "eccdc5e9bd9480b5a4e7fe3afd38be657ee6529bdb05272109123c447a9eda58",
-    );
-    check_graph(
-        &drafts::dflash2::build_block0_graph_ir(&target_27b, &df_cfg, 4096, &[]),
-        "dflash2 block0",
-        "8f06cf8f7edda63601717cdc9f208eb46cb29308f5737f167029ab0e98e10b3b",
-        "844fdb826dbd22ac9f003ac458ec49d5eeaee94f54a0bc1336ecd73d80fd19d9",
-    );
 }
 
 #[test]

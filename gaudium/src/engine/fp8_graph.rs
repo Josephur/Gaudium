@@ -631,21 +631,6 @@ impl ActCalibrator {
         res
     }
 
-    /// Folds the last `tail` features of every row of the buffer [`Self::observe`] read last
-    /// (`{features, rows}`) into `site`: a sub-block of a wide activation as a site of its own.
-    pub fn observe_tail_of_last(&mut self, site: &str, features: u64, tail: u64) {
-        let host = std::mem::take(&mut self.host);
-        let (f, tl) = (features as usize * 2, tail as usize * 2);
-        if f > 0 && tl <= f {
-            let mut sub = Vec::with_capacity(host.len() / f * tl);
-            for row in host.chunks_exact(f) {
-                sub.extend_from_slice(&row[f - tl..]);
-            }
-            self.observe_bytes(site, &sub);
-        }
-        self.host = host;
-    }
-
     /// Counts the prompt rows a pass contributed (reported with the table).
     pub fn add_rows(&mut self, rows: u64) {
         self.rows_seen += rows;
@@ -727,34 +712,6 @@ pub(crate) fn site_widths(spec: &ModelSpec, l: usize) -> [(&'static str, u64); 4
         ("m", spec.intermediate)
     };
     [("h", spec.hidden), ("core", core), ("h2", spec.hidden), (down, m)]
-}
-
-/// Reads the four GEMM input sites of prefill layer `l` (`h`, `core`, `h2`, `m`: the first
-/// `rows` rows of the layer recipe's scratch buffers) into the calibrator. The caller has
-/// synchronised the compute stream after the layer's launch.
-pub(crate) fn calibrate_layer(
-    cal: &mut ActCalibrator,
-    dev: &HpuDevice,
-    spec: &ModelSpec,
-    scratch: &BTreeMap<String, u64>,
-    l: usize,
-    rows: u64,
-) -> Result<(), String> {
-    for (site, features) in site_widths(spec, l) {
-        let key = format!("L_{site}");
-        let &addr = scratch
-            .get(&key)
-            .ok_or_else(|| format!("calibration: prefill scratch has no buffer '{key}'"))?;
-        cal.observe(dev, &format!("L{l}_{site}"), addr, features, rows)?;
-        if site == "m" && spec.is_moe() {
-            // the shared expert's block of the wide product: the routed form's down-GEMM site
-            cal.observe_tail_of_last(&format!("L{l}_ms"), features, spec.shared_expert_intermediate);
-        }
-    }
-    if l == 0 {
-        cal.add_rows(rows);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

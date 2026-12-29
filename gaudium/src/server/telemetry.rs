@@ -328,16 +328,17 @@ pub(super) fn start(publish: impl Fn(String) + Send + 'static) {
 
 /// Starts the sampling thread: a reading every [`EVERY`], each handed to `publish` as an event.
 pub fn spawn(t: Arc<Telemetry>, mut reader: Box<dyn Reader>, publish: impl Fn(String) + Send + 'static) {
-    let _ = thread::Builder::new()
-        .name("gaudium-telemetry".into())
-        .spawn(move || loop {
+    let _ = crate::threads::spawn_os(
+        thread::Builder::new().name("gaudium-telemetry".into()),
+        move || loop {
             if crate::signals::term_requested() {
                 break;
             }
             t.take(reader.as_mut());
             publish(t.event());
             thread::sleep(EVERY);
-        });
+        },
+    );
 }
 
 #[cfg(test)]

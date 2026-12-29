@@ -87,7 +87,7 @@ pub fn mme_wave_sentinel_base(name: &str) -> Option<&str> {
     }
 }
 
-pub use crate::mme::layout::{is_mme_wave_only_hash_key, MME_WAVE_GC_SETTINGS};
+pub use crate::mme::layout::MME_WAVE_GC_SETTINGS;
 
 /// Verified Wave MME geometry `(c, req_slots, wave_slots, n_waves, total_slots)` for one batch width `t`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -21,9 +21,8 @@ pub struct WeightPacker<'a> {
     /// [moe/fp8 hook] Extension asked first for every device tensor: FP8 checkpoints, FP8 device
     /// weights and MoE wide MLPs (`engine/fp8_pack.rs`).
     pub ext: Option<&'a crate::engine::fp8_pack::ExtPacker<'a>>,
-    /// [kv8] The K/V scale-table source of a compressed K/V load (`fp8` or `k8v4`): the layers'
-    /// scale tables (`L<l>_kv8`) are built from it.
-    pub kv8: Option<&'a crate::engine::qwen3::kv8::Kv8Tables>,
+    /// [kv8] The load has FP8 keys and queries: the layers' scale tables (`L<l>_kv8`) are packed.
+    pub kv8: bool,
     /// What the load's positions multiply the rotated channels of q and k by
     /// (`rope::RopePlan::gain`): the scale tables leave that much more room.
     pub rope_gain: f32,
@@ -36,7 +35,7 @@ impl<'a> WeightPacker<'a> {
             spec,
             chunked_attn: true,
             ext: None,
-            kv8: None,
+            kv8: false,
             rope_gain: 1.0,
         }
     }
@@ -277,63 +276,12 @@ impl<'a> WeightPacker<'a> {
             match what {
                 // [kv8] the layer's FP8 scale table, from its norm weights as packed above
                 "kv8" => {
-                    let src = self.kv8.ok_or_else(|| {
-                        format!("'{name}': an FP8 K/V scale table without a K/V scale source")
-                    })?;
+                    if !self.kv8 {
+                        return Err(format!("'{name}': an FP8 K/V scale table for a load without FP8 K/V"));
+                    }
                     let qn = self.pack_weight(&format!("L{layer_idx}_qn_w"))?;
                     let kn = self.pack_weight(&format!("L{layer_idx}_kn_w"))?;
-                    match src {
-                        crate::engine::qwen3::kv8::Kv8Tables::Calibrated { cal, .. } => {
-                            return crate::engine::qwen3::kv8::table_bytes(
-                                m, cal, layer_idx, &qn, &kn, self.rope_gain,
-                            )
-                            .map(Cow::Owned);
-                        }
-                        crate::engine::qwen3::kv8::Kv8Tables::Analytical => {
-                            let (in_full, in_t) =
-                                self.tensor_ref(&format!("{lpfx}input_layernorm.weight"))?;
-                            let mut w_in = self.read_1d_as_f32(&in_full, in_t, hid)?;
-                            if m.norm_plus1 {
-                                for x in &mut w_in {
-                                    *x += 1.0;
-                                }
-                            }
-                            let (v_full, v_t) =
-                                self.tensor_ref(&format!("{lpfx}self_attn.v_proj.weight"))?;
-                            let v_bounds = if v_t.dtype == "BF16" {
-                                self.need_bf16(&v_full, v_t, kvd, Some(hid))?;
-                                let v_raw = self.raw_bytes(&v_full)?;
-                                crate::engine::qwen3::kv8::analytical_v_bounds_bf16(
-                                    &w_in,
-                                    &v_raw,
-                                    nkv,
-                                    dh,
-                                )?
-                            } else if v_t.dtype == "F8_E4M3" {
-                                crate::engine::fp8_pack::fp8_value_bounds(
-                                    self.store, &v_full, &w_in, nkv, dh,
-                                )?
-                            } else {
-                                return Err(format!(
-                                    "analytical V bound: unsupported dtype '{}' for '{v_full}'",
-                                    v_t.dtype
-                                ));
-                            };
-                            return crate::engine::qwen3::kv8::table_bytes_from_bounds(
-                                m, layer_idx, &qn, &kn, self.rope_gain, &v_bounds,
-                            )
-                            .map(Cow::Owned);
-                        }
-                        crate::engine::qwen3::kv8::Kv8Tables::QkOnly => {
-                            return crate::engine::qwen3::kv8::table_bytes_qk_only(
-                                m, layer_idx, &qn, &kn, self.rope_gain,
-                            )
-                            .map(Cow::Owned);
-                        }
-                        crate::engine::qwen3::kv8::Kv8Tables::Rows => {
-                            return crate::engine::qwen3::kv8::table_bytes_rows(m, layer_idx, &qn, &kn, self.rope_gain).map(Cow::Owned);
-                        }
-                    }
+                    return crate::engine::qwen3::kv8::table_bytes_rows(m, layer_idx, &qn, &kn, self.rope_gain).map(Cow::Owned);
                 }
                 "W_qg" => {
                     let (full, t) = self.tensor_ref(&format!("{lpfx}self_attn.q_proj.weight"))?;

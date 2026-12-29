@@ -1,5 +1,10 @@
 # Circuit breaker (`--circuit-breaker`)
 
+> **Not available now.** The breaker watched the decode loops of the graph engines, which are removed. No Direct
+> engine lets it watch a request yet, so a start with `--circuit-breaker` or one of its settings is refused by
+> name (issue #1120). The text below describes the detector as it was built. A server ends a reply that repeats
+> itself without it: `--loop-guard`, `server.md` 7.9.
+
 An opt-in watchdog, off by default. It ends a request whose model has gone wrong, with an error that says
 why (`circuit breaker: ...`), instead of letting it stream garbage until its token budget runs out:
 

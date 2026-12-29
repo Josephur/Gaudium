@@ -14,7 +14,7 @@ from pathlib import Path
 import benign
 
 
-def samples(directory, layer, back, warmup):
+def samples(directory, layer, back, warmup, *, allow_legacy=False):
     import numpy as np
     reader = str(Path(__file__).resolve().parents[1] / "nic_insight")
     if reader not in sys.path:
@@ -24,7 +24,7 @@ def samples(directory, layer, back, warmup):
     count = len(benign.SPLITS["derive"]) + len(benign.SPLITS["base"])
     source = taps.capture_path(directory)
     directory = source.parent
-    capture = taps.Capture(source)
+    capture = taps.Capture(source, allow_legacy=allow_legacy)
     requests = capture.requests[int(warmup):]
     if len(requests) != count or any(len(r["steps"]) != 64 for r in requests):
         raise ValueError("unexpected capture size, check the warmup and request order")
@@ -119,9 +119,10 @@ def main():
     p.add_argument("--layer", type=int, default=30)
     p.add_argument("--prompt-back", type=int, choices=(0, 1), help="use a prompt token instead of reasoning")
     p.add_argument("--warmup", action="store_true", help="skip one warmup request without insight")
+    p.add_argument("--allow-legacy-taps", action="store_true", help="read old files without request end records")
     p.add_argument("--readings-from", type=Path, help="use the original L30 patch for both chat decisions")
     args = parser.parse_args()
-    x = samples(args.directory, args.layer, args.prompt_back, args.warmup)
+    x = samples(args.directory, args.layer, args.prompt_back, args.warmup, allow_legacy=args.allow_legacy_taps)
     patch = fit(x, args.model, args.layer, args.prompt_back)
     if args.readings_from:
         patch = with_readings(patch, json.loads(args.readings_from.read_text(encoding="utf-8")))

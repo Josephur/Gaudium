@@ -95,11 +95,6 @@ fn reading<'a, E: SlicedLanes>(eng: &'a mut E, pre: &'a [Option<E::Pre>]) -> imp
     pre.iter().enumerate().filter_map(|(l, p)| p.as_ref().map(|p| (l, p))).filter(|&(l, _)| !eng.waits(l))
 }
 
-/// Is any lane prefilling?
-pub(crate) fn any_prefilling<P>(pre: &[Option<P>]) -> bool {
-    pre.iter().any(Option::is_some)
-}
-
 /// The slice schedule of one lane loop and the prefill tile it has in flight.
 pub(crate) struct SliceDriver {
     sched: LaneSched,

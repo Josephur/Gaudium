@@ -1026,9 +1026,9 @@ impl LiveScaleUpHub {
             Condvar::new(),
         ));
         let shared_thread = Arc::clone(&shared);
-        let handle = std::thread::Builder::new()
-            .name("g2cf-roce-owner".into())
-            .spawn(move || {
+        let handle = crate::threads::spawn_os(
+            std::thread::Builder::new().name("g2cf-roce-owner".into()),
+            move || {
                 run_live_owner_thread(
                     cfg,
                     uverbs_accessible,
@@ -1038,8 +1038,9 @@ impl LiveScaleUpHub {
                     cmd_rx,
                     shared_thread,
                 );
-            })
-            .map_err(|e| format!("spawn live RoCE owner thread: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("spawn live RoCE owner thread: {e}"))?;
         let memory = match init_rx.recv() {
             Ok(Ok(m)) => m,
             Ok(Err(e)) => {
@@ -1082,12 +1083,13 @@ impl LiveScaleUpHub {
             Condvar::new(),
         ));
         let shared_thread = Arc::clone(&shared);
-        let handle = std::thread::Builder::new()
-            .name("g2cf-roce-exec".into())
-            .spawn(move || {
+        let handle = crate::threads::spawn_os(
+            std::thread::Builder::new().name("g2cf-roce-exec".into()),
+            move || {
                 drive_owner_loop(driver, cmd_rx, shared_thread);
-            })
-            .map_err(|e| format!("spawn RoCE executor thread: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("spawn RoCE executor thread: {e}"))?;
         Ok(Arc::new(Self {
             world_size,
             memory,

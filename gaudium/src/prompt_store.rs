@@ -426,7 +426,7 @@ const ANSWERS: Duration = Duration::from_secs(30);
 fn within<T: Send + 'static>(most: Duration, ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // (nobody takes an answer that comes too late)
-    std::thread::Builder::new().name("prompt-dir".into()).spawn(move || drop(tx.send(ask()))).ok()?;
+    crate::threads::spawn_os(std::thread::Builder::new().name("prompt-dir".into()), move || drop(tx.send(ask()))).ok()?;
     rx.recv_timeout(most).ok()
 }
 
