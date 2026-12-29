@@ -16,9 +16,9 @@ q4-direct-t64-trim = []
 
 [dependencies]
 gaudium-base = { path = "../base" }
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
+g2cf-proto.workspace = true
+g2cf-mme-desc.workspace = true
+g2cf-exec.workspace = true
 
 [dev-dependencies]
 gaudium-base = { path = "../base", features = ["test-support"] }

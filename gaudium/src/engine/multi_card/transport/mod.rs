@@ -53,7 +53,7 @@ pub use roce::{
     verify_joined_scal_override, BorderTransfer, ExchangeSessionExecutor, LiveExchangeDriver,
     LiveExchangeTelemetry, LiveRoceConfig, LiveScaleUpHub, LiveScaleUpRdmaOps,
     LiveSdkExchangeExecutor, RoceBorderQualArgs, RoceQualCaseReport, RoceQualSummary,
-    DEFAULT_LIVE_STRIPE_CUTOFF_BYTES, FLASH_BORDER_PAYLOADS, LIVE_SDK_REV,
+    DEFAULT_LIVE_STRIPE_CUTOFF_BYTES, FLASH_BORDER_PAYLOADS,
     MAX_LIVE_EXCHANGE_BYTES, MAX_LIVE_RESIDENT_SLOTS, PINNED_NIC_PROG_CAP, PINNED_NIC_PROG_MAGIC,
     PINNED_NIC_PROG_SHA256, PINNED_NIC_WTD_CAP, PINNED_NIC_WTD_MAGIC, ROCE_BORDER_QUAL_FLAG,
 };
@@ -63,7 +63,7 @@ pub use roce::{
     build_striped_wqes, hls2_scale_up_ports, live_scale_up_roce_refusal,
     validate_scale_up_roce_admission, wire_tag_of, RoceDispatchPolicy, RocePreOpenReport,
     RoceWayStats, ScaleUpFirmwareAuth, ScaleUpRdmaOps, ScaleUpRoceTransport, StripedPortWqe,
-    HLS2_MAX_MODULES, HLS2_PORTS_PER_PAIR, HLS2_SCALE_OUT_PORTS, NIC_WTD_AUTH_MAGIC,
+    HLS2_MAX_MODULES, HLS2_PORTS_PER_PAIR, HLS2_SCALE_OUT_PORTS, LIVE_SDK_REV, NIC_WTD_AUTH_MAGIC,
     NIC_WTD_CAP_LINEAR_RDMA, NIC_WTD_CAP_STRIPED_3PORT, NIC_WTD_MIN_ABI_VERSION,
     NIC_WTD_REQUIRED_CAPS,
 };
