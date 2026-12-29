@@ -42,7 +42,8 @@ pub(crate) fn hand_to(cmd: &mut gaudium_base::process::Command) {
         Some(c) if c.steer => {
             cmd.env(DIR, &c.dir);
         }
-        _ if std::env::var_os(DIR).is_some() => {
+        // (a worker that would not get it anyway keeps its environment as it is)
+        _ if std::env::var_os(DIR).is_some() || cmd.get_envs().any(|(k, _)| k == DIR) => {
             cmd.env_remove(DIR);
         }
         _ => {}
@@ -202,5 +203,8 @@ mod tests {
         hand_to(&mut cmd);
         let given: Vec<_> = cmd.get_envs().filter(|(k, _)| *k == DIR).collect();
         assert!(matches!(given[..], [(_, None)]), "{given:?}");
+        let mut plain = gaudium_base::process::Command::new("true");
+        hand_to(&mut plain);
+        assert_eq!(plain.get_envs().count(), 0);
     }
 }
