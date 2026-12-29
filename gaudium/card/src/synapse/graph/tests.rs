@@ -109,7 +109,7 @@ fn prepared_recipe_reuses_the_foreground_graph_identity() {
     };
     let name = "identity_test";
     let cache_root = std::env::temp_dir().join(format!("gaudium-fp-reuse-{}", std::process::id()));
-    let prepare_cache = RecipeCache::at_dir(&cache_root).for_offcard_build(true);
+    let prepare_cache = RecipeCache::at_dir(&cache_root);
     let active_cache = RecipeCache::at_dir(&cache_root);
     let fp = graph(128).fingerprint("driver-a");
     let writer = prepare_cache.test_compile_lock(&fp);

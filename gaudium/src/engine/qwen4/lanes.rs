@@ -611,12 +611,8 @@ fn recipe_keys(
     keys
 }
 
-fn should_keep_recipe_resident(
-    compile_all: bool,
-    backed_by_cache: bool,
-    in_resident_set: bool,
-) -> bool {
-    (!compile_all && !backed_by_cache) || in_resident_set
+fn should_keep_recipe_resident(backed_by_cache: bool, in_resident_set: bool) -> bool {
+    !backed_by_cache || in_resident_set
 }
 
 impl Q4LanePlan {
@@ -636,7 +632,6 @@ impl Q4LanePlan {
         cache: &RecipeCache,
         driver_version: &str,
         verbose: bool,
-        compile_all: bool,
         fresh: bool,
         tap_tensors: &[String],
     ) -> Result<Self, String> {
@@ -679,10 +674,8 @@ impl Q4LanePlan {
         };
         let resident_keys = keys_for(false);
         // Inspect every cached `.recipe` when cache is enabled so `max_ws` covers non-resident
-        // buckets/mixed-width steps already on disk, while only compiling missing non-resident keys
-        // during `--build-cache` (`compile_all`) and leaving other uncached buckets lazy.
-        let scan_all = compile_all || eff_cache.is_enabled();
-        let all_keys = scan_all.then(|| keys_for(true));
+        // buckets/mixed-width steps already on disk, while leaving uncached buckets lazy.
+        let all_keys = eff_cache.is_enabled().then(|| keys_for(true));
         let keys = all_keys.as_deref().unwrap_or(&resident_keys);
 
         let t0 = Instant::now();
@@ -694,7 +687,7 @@ impl Q4LanePlan {
             eff_cache,
             driver_version,
             describe,
-            |i| !compile_all && resident_keys.contains(&keys[i]),
+            |i| resident_keys.contains(&keys[i]),
         );
         let (mut hits, mut built, mut max_ws) = (0u64, 0u64, 0u64);
         let mut eager = Vec::with_capacity(resident_keys.len());
@@ -706,12 +699,12 @@ impl Q4LanePlan {
                     hits += 1;
                     (r, true)
                 }
-                _ if compile_all || in_resident => {
+                _ if in_resident => {
                     let r = describe(i)
                         .compile(Arc::clone(api), eff_cache, driver_version)
                         .map_err(|e| format!("compile batched step {}: {e}", family.name(key)))?;
                     built += 1;
-                    if verbose || compile_all {
+                    if verbose {
                         eprintln!(
                             "[gaudium] recipe {} cache_hit=false ws={:.2} MiB ({:.1}s)",
                             r.name,
@@ -721,7 +714,7 @@ impl Q4LanePlan {
                     }
                     let backed = eff_cache.is_enabled()
                         && eff_cache.contains_verified(&r.name, &r.fingerprint);
-                    if backed && should_keep_recipe_resident(compile_all, backed, in_resident) {
+                    if backed && should_keep_recipe_resident(backed, in_resident) {
                         eff_cache.mark_in_use(&r.name, &r.fingerprint);
                     }
                     (r, backed)
@@ -729,7 +722,7 @@ impl Q4LanePlan {
                 _ => continue,
             };
             max_ws = max_ws.max(r.ws_size);
-            if should_keep_recipe_resident(compile_all, backed_by_cache, in_resident) {
+            if should_keep_recipe_resident(backed_by_cache, in_resident) {
                 eager.push((key.clone(), r));
             }
         }
@@ -738,7 +731,7 @@ impl Q4LanePlan {
             io_layout.fixed_io_bytes,
             io_layout.spec_step_io_bytes,
         )?;
-        if verbose || compile_all {
+        if verbose {
             eprintln!(
                 "[gaudium] qwen4 lanes: {n} lanes, batched step recipes {hits} cached, {built} compiled ({:.1}s); max ws {:.2} MiB; lane scratch {:.2} MiB",
                 t0.elapsed().as_secs_f64(),
@@ -5343,13 +5336,11 @@ mod tests {
         assert!(dev_carried);
 
         // P2: `--no-cache` or unverified cache entry retains nonresident recipe in `eager`,
-        // whereas verified cached entries and `--build-cache` scans defer nonresident buckets.
-        assert!(should_keep_recipe_resident(false, false, false));
-        assert!(should_keep_recipe_resident(false, false, true));
-        assert!(should_keep_recipe_resident(false, true, true));
-        assert!(!should_keep_recipe_resident(false, true, false));
-        assert!(!should_keep_recipe_resident(true, false, false));
-        assert!(should_keep_recipe_resident(true, false, true));
+        // whereas verified cached entries defer nonresident buckets.
+        assert!(should_keep_recipe_resident(false, false));
+        assert!(should_keep_recipe_resident(false, true));
+        assert!(should_keep_recipe_resident(true, true));
+        assert!(!should_keep_recipe_resident(true, false));
 
         // P2: `validate_pinned_k` delegates directly to `pin_k_admitted` over `slot_widths_for`.
         let fam_mid = Q4LaneFamily {
