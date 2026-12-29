@@ -870,6 +870,130 @@ fn serve_qwen4_cli_with_common_h6_and_direct_nic_binds_registry_qwen3() {
     assert!(pending.exists(), "early --direct-nic refusal without common H6 must not consume pending");
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
+    let c = Checkpoint::new("reg-q4-nic-owner");
+    let reg = c.0.join("registry");
+    let q4 = c.0.join("q4");
+    let nic = c.0.join("reports");
+    for dir in [&reg, &q4, &nic] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(reg.join("roots"), c.0.to_str().unwrap()).unwrap();
+    // Use a valid expert layout but keep four layers to stop before loading kernels.
+    let config = include_str!("data/qwen4-moe.json")
+        .replace(r#""num_experts": 16"#, r#""num_experts": 256"#)
+        .replace(r#""num_experts_per_tok": 4"#, r#""num_experts_per_tok": 8"#);
+    std::fs::write(q4.join("config.json"), config).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    std::fs::write(q4.join("tokenizer.json"), tok).unwrap();
+    std::fs::write(q4.join("model.safetensors"), b"").unwrap();
+    let cli = format!("stock={}", c.0.display());
+    let h6 = c.0.join("common.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+    let h6 = h6.to_str().unwrap();
+    let nic = nic.to_str().unwrap();
+    let pending = reg.join("pending");
+    let trial = reg.join("trial");
+    let active = reg.join("active");
+    std::fs::write(&active, "").unwrap();
+    let run = |args: &[&str]| c.reject(args, &[
+        ("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap()),
+    ]);
+    let line = format!(r#"{{"id":"saved","path":"{}","context":8192,"parallel":2}}"#, q4.display());
+    std::fs::write(&pending, &line).unwrap();
+    for bad in ["relative", h6] {
+        let msg = run(&["--serve", "--h6", h6, "--q4-direct-nic", bad]);
+        assert!(msg.contains("absolute directory"), "{msg}");
+        assert!(pending.exists() && !trial.exists());
+    }
+    let q4_cli = format!("original={}", q4.display());
+    let msg = run(&["--serve", "--model", &q4_cli, "--q4-direct", h6, "--parallel", "2",
+        "--q4-direct-nic", nic, "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]);
+    assert!(msg.contains("original") && msg.contains("Qwen4 Direct batch"), "{msg}");
+    assert!(pending.exists() && !trial.exists());
+    for args in [
+        &["--serve", "--q4-direct-nic", nic][..],
+        &["--serve", "--h6", h6, "--mock-engine", "--q4-direct-nic", nic],
+        &["--serve", "--h6", h6, "--q4-direct-nic", nic, "--q4-direct-plan", "windowed"],
+        &["--serve", "--model", &cli, "--q3-direct", h6, "--q4-direct-nic", nic],
+    ] {
+        let msg = run(args);
+        assert!(msg.contains("Qwen4 Direct model") || msg.contains("diagnostic"), "{msg}");
+        assert!(pending.exists() && !trial.exists(), "{args:?}");
+    }
+
+    // Overriding the saved lane count allows the pair. Observatory requires
+    // the restored profile. This tiny fixture stops at the geometry check.
+    for extra in [&[][..], &["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]] {
+        std::fs::write(&pending, &line).unwrap();
+        let mut args = vec!["--observatory", "--serve", "--max-ctx", "16384",
+            "--parallel", "saved=1", "--q4-direct-nic", nic];
+        args.extend_from_slice(extra);
+        let msg = c.reject(&args, &[
+            ("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap()),
+            ("GAUDIUM_H6", h6),
+        ]);
+        assert!(msg.contains("Direct alias saved requires Qwen4-35B-A3B"), "{msg}");
+        assert!(!pending.exists() && trial.exists());
+    }
+
+    // Weight edits and steering belong to a routed server too: the rules of a standalone model must
+    // not refuse them before the saved alias is checked. An option that no Direct model takes
+    // still ends the start first and leaves the registry alone.
+    let patch = c.0.join("edit.json");
+    std::fs::write(&patch, r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"zero"}]}"#).unwrap();
+    let steer = c.0.join("steer.json");
+    std::fs::write(&steer, r#"{"format":"gaudium-patch-1","name":"dimmer","title":"Refusal dimmer","model":"m","hidden":4,"x_base":128,"steer":{"layers":[{"layer":0,"direction":"AACAPwAAAAAAAAAAAAAAAA==","mean_base":2.0,"std_base":1.5,"mean_target":10.0}]}}"#).unwrap();
+    let named = format!("saved={}", patch.display());
+    let record = c.0.join("flight");
+    for (extra, taken) in [
+        (["--weight-patch", named.as_str()], true),
+        (["--steer", steer.to_str().unwrap()], true),
+        (["--flight-recorder", record.to_str().unwrap()], false),
+    ] {
+        std::fs::write(&pending, &line).unwrap();
+        let _ = std::fs::remove_file(&trial);
+        let rest = ["--serve", "--h6", h6, "--max-ctx", "16384", "--parallel", "saved=1", "--q4-direct-nic", nic];
+        let msg = run(&[&extra[..], &rest].concat());
+        assert_eq!(msg.contains("Direct alias saved requires Qwen4-35B-A3B"), taken, "{extra:?}: {msg}");
+        assert_eq!((pending.exists(), trial.exists()), (!taken, taken), "{extra:?}: {msg}");
+    }
+
+    // Both the empty CLI and a CLI with only stock owners must carry the
+    // explicit pair through restore. A batch cannot honor that pair.
+    for mixed in [false, true] {
+        std::fs::write(&pending, &line).unwrap();
+        let mut args = vec!["--observatory", "--serve", "--h6", h6, "--max-ctx", "16384",
+            "--q4-direct-nic", nic, "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"];
+        if mixed {
+            args.extend(["--model", &cli, "--direct-nic", c.0.to_str().unwrap()]);
+        }
+        let msg = run(&args);
+        assert!(msg.contains("saved") && msg.contains("Qwen4 Direct batch"), "{msg}");
+        assert!(!pending.exists() && trial.exists());
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "");
+    }
+
+    // The next start uses active. Neither an empty registry nor a surviving
+    // stock model can satisfy an explicit Qwen4 request.
+    for extra in [
+        &["--q4-direct-nic", nic][..],
+        &["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"],
+        &["--model", &cli, "--q4-direct-nic", nic],
+    ] {
+        let mut args = vec!["--serve", "--h6", h6];
+        args.extend_from_slice(extra);
+        let msg = run(&args);
+        assert!(msg.contains("require a Qwen4 Direct model"), "{msg}");
+    }
+    let msg = run(&["--serve", "--h6", h6, "--direct-nic", nic]);
+    assert!(msg.contains("--direct-nic requires"), "{msg}");
+    let msg = c.reject(&["--serve", "--h6", h6, "--q4-direct-nic", nic], &[]);
+    assert!(msg.contains("require a Qwen4 Direct model"), "{msg}");
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload() {
@@ -1181,7 +1305,7 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
         &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
     );
     assert!(
-        img_bad_q4.contains("require a Qwen4 Direct model"),
+        img_bad_q4.contains("GAUDIUM_MODEL_REGISTRY"),
         "{img_bad_q4}"
     );
     assert!(pending.exists(), "image-only CLI rejection must not consume pending");

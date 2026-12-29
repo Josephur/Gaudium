@@ -551,7 +551,7 @@ mod direct_binding {
         for formats in [None, Some(&formats)] {
             let result = crate::server::registry::register_with_capacity(
                 &cfg, &reg, &request, Some(&mut selection.clone()), formats, &[], &|| Ok(()),
-                &|_| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
+                &|_, _| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
             );
             let err = result.unwrap_err();
             assert!(err.contains("new: weight patch 'inherited': the checkpoint has no tensor 'missing.weight'"), "{err}");
@@ -2028,7 +2028,7 @@ mod direct_binding {
 
         let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
         let probes = AtomicUsize::new(0);
-        let err_cap = |_cfg: &ServerConfig| -> Result<Option<u64>, String> {
+        let err_cap = |_cfg: &ServerConfig, _id: &str| -> Result<Option<u64>, String> {
             probes.fetch_add(1, Ordering::Relaxed);
             Err(ambiguous.into())
         };
@@ -2098,6 +2098,20 @@ mod direct_binding {
         let err = restore_from_with_capacity(&mut base.clone(), &reg, Some(&mut valid_sel), &err_cap)
             .unwrap_err();
         assert!(err.contains(ambiguous), "{err}");
+
+        // 4b. An accepted entry is no worse for it: the start fails, and neither the alias nor its saved
+        // context is skipped. The next start with a readable card has both.
+        let saved_ctx = r#"{"context":8192,"id":"reg-q3"}"#;
+        for lines in [valid_line.clone(), format!("{valid_line}\n{saved_ctx}")] {
+            publish(&reg, "active", &format!("{lines}\n")).unwrap();
+            let mut kept = base.clone();
+            let mut kept_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+            let err = restore_from_with_capacity(&mut kept, &reg, Some(&mut kept_sel), &err_cap).unwrap_err();
+            assert!(err.contains("Direct alias reg-q3: ") && err.contains(ambiguous), "{err}");
+            assert!(kept.models.is_empty() && kept_sel.owner_for("reg-q3").is_none());
+            assert_eq!(restore_from_with(&mut kept, &reg, Some(&mut kept_sel)), Ok(false));
+            assert_eq!(ids_of(&kept), ["reg-q3"]);
+        }
 
         // 5. Live registration (`add_with_capacity`): wrong option first, valid plan still rejects.
         let emb_req = json::parse_json(&emb_line).unwrap();
@@ -2262,6 +2276,7 @@ mod direct_binding {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .env_remove("GAUDIUM_FP8_ACT")
             .env_remove("GAUDIUM_CARDS")
+            .env_remove(crate::engine::multi_card::seat::LAUNCH)
             .env_remove("IG_PCI")
             .envs(vars.iter().copied())
             .args(["--exact", std::thread::current().name().unwrap()])
@@ -2298,6 +2313,200 @@ mod direct_binding {
 
     fn q3_owner(ids: &[String], h6: PathBuf) -> [Option<DirectAliases<'_>>; 6] {
         [Some(DirectAliases { ids, h6, profile: None }), None, None, None, None, None]
+    }
+
+    /// The memory check behind the restore refuses single models. Where the trial changed such a model, the start
+    /// ends, and the next one has its accepted settings.
+    #[test]
+    fn a_trial_is_not_confirmed_when_its_own_model_is_refused() {
+        use crate::server::direct::{Comparison, Route};
+        use crate::server::registry::{commit, restore_with};
+        if alone_with(&[(ALONE_KEY, "refused-trial")]).is_some() {
+            return;
+        }
+        let (base, model, mut cfg) = setup("registry-refused-trial");
+        cfg.max_ctx = 8192;
+        cfg.models.push(ModelSpecEntry { id: "other".into(), dir: model.0.clone() });
+        std::env::set_var("GAUDIUM_MODEL_REGISTRY", &base.0);
+        let saved = "{\"context\":4096,\"id\":\"other\"}\n";
+        publish(&base.0, "active", saved).unwrap();
+        let card = 100 << 30;
+        let start = |pending: &str, too_large: &str| {
+            publish(&base.0, "pending", pending).unwrap();
+            let mut cfg = cfg.clone();
+            restore_with(&mut cfg, None).unwrap();
+            let route = |id: &str| Route::Glimmer { h6: "unused".into(), profile: None, bytes: if id == too_large { card } else { 1 }, beside: None };
+            let routes = Comparison::Aliases(["first", "other"].map(|id| (id.to_string(), route(id))).into());
+            let refused = launch_checks(&cfg, Some(card), Some(&routes))?;
+            commit().unwrap();
+            Ok::<_, String>(refused.into_keys().collect::<Vec<_>>())
+        };
+        let active = || fs::read_to_string(base.0.join("active")).unwrap();
+        let changed = format!("{saved}{{\"context\":8192,\"id\":\"first\"}}\n");
+        let err = start(&changed, "first").unwrap_err();
+        assert!(err.contains("model registry: first needs"), "{err}");
+        assert!(start("", "other").is_err(), "a removed entry is a change too");
+        assert_eq!(active(), saved);
+        assert_eq!(start(&changed, "other").unwrap(), ["other"], "a model the trial did not touch is only left out");
+        assert_eq!(active(), changed);
+    }
+
+    #[test]
+    fn only_the_entries_of_a_refused_model_hold_a_trial_back() {
+        use crate::server::registry::check_changes;
+        let refused = Refusals::from([("first".to_string(), "does not fit".to_string())]);
+        let holds = |old: &str, new: &str| check_changes(old, new, &refused).is_err_and(|e| e.contains("does not fit"));
+        let (small, large) = (r#"{"id":"first","context":4096}"#, r#"{"id":"first","context":8192}"#);
+        let (other, head) = (r#"{"id":"other","context":4096}"#, r#"{"head":"new.dfusion","id":"First"}"#);
+        for (old, new) in [("", small), (small, ""), ("", head), (head, "")] {
+            assert!(holds(old, new), "{old} -> {new}");
+        }
+        assert!(holds(&format!("{small}\n{large}"), &format!("{large}\n{small}")), "the last one counts");
+        assert!(!holds(&format!("not json\n{small}"), &format!("{other}\n{small}")));
+        assert!(!holds(&format!("{small}\n{other}"), small));
+    }
+
+    /// A machine without a card, or one whose card is resetting, takes no load that a check of its size could
+    /// have refused: neither at a start nor while the server runs.
+    #[test]
+    fn no_live_check_passes_without_a_readable_default_card() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, NO_CARD, TEST_CARD_BYTES};
+        use crate::server::{context, direct, formats, registry::register};
+        type Check<'a> = (&'a str, Box<dyn Fn() -> Result<(), String> + 'a>);
+
+        if alone_with(&[(ALONE_KEY, "no-default-card")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, _, h6, _, mut cfg) = direct_site("no-default-card");
+        cfg.kernels_dir = root.0.clone();
+        let cfg = cfg;
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, h6.clone()), DirectDefaults::default(), None, None);
+        let line = add_line("new", &q3_dir, 8192);
+        let request = json::parse_json(&line).unwrap();
+        let fp8 = json::parse_json(r#"{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"none","draft":null}"#).unwrap();
+        let state = build_embed_harness(&[("first", false, None)], 65_536, 64, 1, Vec::new(), None).h.state;
+        let absent = || TestFixture::from_cards(&[], Ok(None));
+        let readable = || TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        let scoped = |check: &dyn Fn() -> Result<(), String>| {
+            let selection = of();
+            let _scope = direct::scope_selection(&selection);
+            check()
+        };
+        let add = |formats| register(&cfg, &reg, &request, Some(&mut of()), formats, &[], &|| Ok(())).map(drop);
+        let checks: [Check; 6] = [
+            ("registration", Box::new(|| add(None))),
+            ("registration with formats", Box::new(|| add(Some(&fp8)))),
+            ("change of context", Box::new(|| scoped(&|| context::check(&context::with(&cfg, "first", 16_384)?.0, "first").map(drop)))),
+            ("change of formats", Box::new(|| scoped(&|| formats::record(&cfg, "first", &formats::asked(&cfg, "first", &fp8, &[])?).map(drop)))),
+            ("context screen", Box::new(|| scoped(&|| context::describe(&state, &cfg, "first").map(drop)))),
+            ("formats screen", Box::new(|| scoped(&|| formats::describe(&cfg, "first", &fp8, &[]).map(drop)))),
+        ];
+        for (what, check) in &checks {
+            // (it passes with a card, so nothing else refuses it without one)
+            with_test_probes(readable(), check).unwrap_or_else(|e| panic!("{what} with a card: {e}"));
+            let err = with_test_probes(absent(), check).expect_err(what);
+            assert!(err.contains(NO_CARD), "{what}: {err}");
+        }
+
+        // A restore fails as a whole and keeps the accepted entry for the next start.
+        publish(&reg, "active", &format!("{line}\n")).unwrap();
+        let (mut restored, mut selection) = (cfg.clone(), of());
+        let err = with_test_probes(absent(), || restore_from_with(&mut restored, &reg, Some(&mut selection))).unwrap_err();
+        assert!(err.contains("Direct alias new") && err.contains(NO_CARD), "{err}");
+        assert_eq!(ids_of(&restored), ["first"]);
+        assert!(selection.owner_for("new").is_none());
+        assert_eq!(with_test_probes(readable(), || restore_from_with(&mut restored, &reg, Some(&mut selection))), Ok(false));
+        assert_eq!(ids_of(&restored), ["first", "new"]);
+
+        // A standalone server reaches its listener with a card only.
+        let reservation = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut alone = cfg.clone();
+        alone.host = "127.0.0.1".into();
+        alone.port = reservation.local_addr().unwrap().port();
+        alone.lazy = true;
+        alone.per_model.clear();
+        alone.max_ctx = 4096;
+        alone.parallel = 1;
+        let mut q4 = alone.clone();
+        q4.models = vec![ModelSpecEntry { id: "q4".into(), dir: root.0.join("models/q4") }];
+        let starts: [Check; 2] = [
+            ("--q3-direct", Box::new(|| direct::run_dspine_server(alone.clone(), &["--q3-direct"], h6.clone(), None))),
+            ("--q4-direct", Box::new(|| direct::run_direct_server(q4.clone(), &["--q4-direct"], h6.clone(), None, None, None))),
+        ];
+        for (what, start) in &starts {
+            let err = with_test_probes(absent(), start).unwrap_err();
+            assert!(err.contains(NO_CARD), "{what}: {err}");
+            let err = with_test_probes(readable(), start).unwrap_err();
+            assert!(err.contains("bind 127.0.0.1:"), "{what} with a card: {err}");
+        }
+    }
+
+    #[test]
+    fn lazy_start_requires_readable_default_card() {
+        use crate::engine::direct_hbm::{TestFixture, with_test_probes};
+        use std::net::TcpListener;
+
+        let (root, _, _, _, h6, _, mut cfg) = direct_site("review-default-card");
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = reservation.local_addr().unwrap().port();
+        cfg.lazy = true;
+        cfg.kernels_dir = root.0.clone();
+        let ids = ["first".into()];
+        let err = with_test_probes(TestFixture::from_cards(&[], Ok(None)), || {
+            crate::server::run_routed_server(cfg.clone(), q3_owner(&ids, h6.clone()), None, None)
+        })
+        .unwrap_err();
+        assert!(err.contains("first") && err.contains("HBM size is unknown"), "{err}");
+
+        let readable = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        let err = with_test_probes(readable, || {
+            crate::server::run_routed_server(cfg, q3_owner(&ids, h6), None, None)
+        })
+        .unwrap_err();
+        assert!(err.contains(&format!("bind {}:", reservation.local_addr().unwrap())), "{err}");
+    }
+
+    #[test]
+    fn restored_stock_profile_authenticates_short_h6_with_readable_card() {
+        use crate::engine::direct_hbm::{TestFixture, with_test_probes};
+
+        let (root, reg, q3_dir, _, h6, _, mut cfg) = direct_site("short-h6");
+        publish(&reg, "active", &add_line("saved", &q3_dir, 4096)).unwrap();
+        cfg.models.clear();
+        cfg.per_model.clear();
+        cfg.lazy = true;
+        cfg.kernels_dir = root.0.clone();
+        let defaults = DirectDefaults {
+            h6: Some(h6),
+            stock_nic: Some(root.0.clone()),
+            ..Default::default()
+        };
+        let run = |card| with_test_probes(card, || {
+            let mut cfg = cfg.clone();
+            let mut selection = Selection::from_owners(&Default::default(), defaults.clone(), None, None);
+            restore_from_with(&mut cfg, &reg, Some(&mut selection))?;
+            crate::server::run_routed_server(cfg, selection.as_owners(), None, None)
+        });
+
+        let node = || Ok(Some("/dev/accel/accel_controlD0".into()));
+        let unreadable = TestFixture::from_cards(&[], node());
+        let err = run(unreadable).unwrap_err();
+        assert!(err.contains("saved") && err.contains("the driver did not answer"), "{err}");
+
+        let readable = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
+            node(),
+        );
+        let err = run(readable).unwrap_err();
+        assert!(err.contains("invalid Direct H6 extent"), "{err}");
     }
 
     /// A newly chosen DFusion file that its model cannot take ends the trial, also where the kept model has a saved
@@ -2404,6 +2613,7 @@ mod direct_binding {
         let two = crate::engine::nemochonk::cards::pci::parse_pci_list(TWO).unwrap();
         let route = crate::server::direct::Route::NemoChonk {
             alias: "nano".into(), h6: common_h6.clone(), profile: None, bytes: 1, per_card_bytes: vec![1, 1],
+            per_card_usable: vec![1, 1],
             formats: crate::engine::nemochonk::cards::stage_loader::StageFormats::BF16, cards: two,
             transport: crate::engine::nemochonk::cards::transport::TransportConfig::default().kind, options_off: Vec::new(),
         };
@@ -2419,6 +2629,146 @@ mod direct_binding {
             crate::engine::nemochonk::runtime::engine::open_live_for_alias(&engine, &common_h6, Some((queue.owner.as_str(), queue.dir.as_path())), None, "nano"),
             Err(e) if e == ONE_QUEUE
         ));
+    }
+
+    /// Environment-selected replicas (`GAUDIUM_CARDS`) on non-NemoChonk Direct aliases must be
+    /// enforced during early admission (`cards_of`, `check_model_cards`, `add_with_capacity`,
+    /// `restore_from_with_capacity`) — refusing multi-card queues, multi-card embeddings, and
+    /// missing launchers — while an explicit per-alias `--cards` overrides `GAUDIUM_CARDS`.
+    #[test]
+    fn env_selected_replicas_enforce_early_admission_and_respect_explicit_overrides() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::seat::LAUNCH;
+        use crate::server::{
+            card_queue::tests::test_config,
+            cards_of, check_model_cards,
+            direct::ONE_QUEUE,
+            registry::{add_with_capacity, restore_from_with_capacity},
+        };
+        const TWO: &str = "01:00.0,02:00.0";
+        const LAUNCHER: &str = "card-launch --only {pci} --";
+        if std::env::var_os(ALONE_KEY).is_none() {
+            assert!(alone_with(&[(ALONE_KEY, "env-replicas-launched"), ("GAUDIUM_CARDS", TWO), (LAUNCH, LAUNCHER)]).is_some());
+            assert!(alone_with(&[(ALONE_KEY, "env-replicas-nolaunch"), ("GAUDIUM_CARDS", TWO)]).is_some());
+            return;
+        }
+        let mode = std::env::var(ALONE_KEY).unwrap();
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site(&mode);
+        let gemma_dir = root.0.join("models/gemma-env");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let spec = crate::engine::model_spec(&gemma_dir).unwrap();
+        let queue = test_config(&root.0);
+        cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                direct_family: Some(ModelFamily::Gemma4),
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+
+        if mode == "env-replicas-nolaunch" {
+            let err = check_model_cards(&cfg, "gemma", &spec).unwrap_err();
+            assert!(err.contains(LAUNCH), "missing launcher for GAUDIUM_CARDS must fail early: {err}");
+            return;
+        }
+
+        // 1. With one-card queue and NO explicit `--cards` on Gemma, `GAUDIUM_CARDS=01:00.0,02:00.0`
+        //    is refused at early admission (cards_of, check_model_cards, add, restore).
+        let mut queued = cfg.clone();
+        queued.card_queue = Some(queue);
+        assert!(cards_of(&queued, "gemma").unwrap_err().contains(ONE_QUEUE));
+        assert!(check_model_cards(&queued, "gemma", &spec).unwrap_err().contains(ONE_QUEUE));
+
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+        let gemma_line = add_line("gemma", &gemma_dir, 8192);
+        let gemma_req = json::parse_json(&gemma_line).unwrap();
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        with_test_probes(fixture, || {
+            let mut reg_base = queued.clone();
+            reg_base.models.retain(|m| m.id != "gemma");
+            reg_base.per_model.retain(|(k, _)| k != "gemma");
+            let add_err = add_with_capacity(
+                &mut reg_base.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(add_err.contains(ONE_QUEUE), "add must reject env replicas under queue: {add_err}");
+
+            publish(&reg, "active", "").unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            let restore_err = restore_from_with_capacity(
+                &mut reg_base.clone(),
+                &reg,
+                Some(&mut of()),
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(restore_err.contains(ONE_QUEUE), "restore must reject env replicas under queue: {restore_err}");
+
+            // 2. Explicit single-card `--cards 01:00.0` overrides `GAUDIUM_CARDS=01:00.0,02:00.0`
+            //    and passes early admission even under the one-card queue.
+            let mut overridden = queued.clone();
+            overridden.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+                Some("01:00.0".into());
+            assert_eq!(cards_of(&overridden, "gemma"), Ok(1));
+            assert_eq!(check_model_cards(&overridden, "gemma", &spec).unwrap().3, 1);
+
+            let mut reg_override = reg_base.clone();
+            reg_override.per_model.push((
+                "gemma".into(),
+                ModelRunOptions { cards: Some("01:00.0".into()), ..Default::default() },
+            ));
+            add_with_capacity(
+                &mut reg_override.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            assert_eq!(
+                restore_from_with_capacity(
+                    &mut reg_override.clone(),
+                    &reg,
+                    Some(&mut of()),
+                    &crate::server::context::capacity_for,
+                ),
+                Ok(true)
+            );
+        });
+
+        // 3. Without a card queue, `cards_of` counts both env replicas, refuses multi-card
+        //    embedding aliases, allows explicit single-card override, and fails closed on empty `--cards`.
+        assert_eq!(cards_of(&cfg, "gemma"), Ok(2));
+        let mut emb_cfg = cfg.clone();
+        emb_cfg.embeddings = true;
+        let emb_err = check_model_cards(&emb_cfg, "gemma", &spec).unwrap_err();
+        assert!(emb_err.contains("an embedding model runs on one card"), "{emb_err}");
+        emb_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+            Some("01:00.0".into());
+        assert_eq!(check_model_cards(&emb_cfg, "gemma", &spec).unwrap().3, 1);
+
+        let mut empty_override = cfg.clone();
+        empty_override.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+            Some(String::new());
+        assert!(cards_of(&empty_override, "gemma").unwrap_err().contains("empty"));
     }
 
     /// Qwen3 with every dense matrix in FP8 and no table of scales, which a start measures first.
@@ -2470,12 +2820,12 @@ mod direct_binding {
         let request = json::parse_json(&line).unwrap();
         let small = before / 2;
         for (room, fits) in [(card, true), (small, false)] {
-            let got = add_with_capacity(&mut cfg.clone(), &reg, &request, Some(&mut of()), true, &|_| Ok(Some(room)));
+            let got = add_with_capacity(&mut cfg.clone(), &reg, &request, Some(&mut of()), true, &|_, _| Ok(Some(room)));
             assert_eq!(got.is_ok(), fits, "{got:?}");
             assert!(got.err().is_none_or(|e| e.contains("card memory") || e.contains("does not fit")));
         }
         publish(&reg, "pending", &kept("bf16")).unwrap();
-        assert!(restore_from_with_capacity(&mut cfg.clone(), &reg, Some(&mut of()), &|_| Ok(Some(small))).is_err());
+        assert!(restore_from_with_capacity(&mut cfg.clone(), &reg, Some(&mut of()), &|_, _| Ok(Some(small))).is_err());
 
         // a server that gets its card from a queue measures nothing, so there the table is missing
         let mut queued = cfg.clone();
@@ -2518,7 +2868,12 @@ mod direct_binding {
             steps.borrow_mut().clear();
             measured.set(0);
             measure_first(cfg, &owners, [None, None], &|| { steps.borrow_mut().push("firmware"); lanes.clone() },
-                &|_| { steps.borrow_mut().push("card"); room.clone() },
+                &|_, _| {
+                    if steps.borrow().last() != Some(&"card") {
+                        steps.borrow_mut().push("card");
+                    }
+                    room.clone()
+                },
                 &|_, _, shared| {
                     steps.borrow_mut().push("measure");
                     measured.set(measured.get() + 1);
@@ -2529,7 +2884,7 @@ mod direct_binding {
         assert_eq!(*steps.borrow(), ["card", "firmware", "measure"]);
         assert!(run(&cfg, Err("bad firmware".into()), Ok(Some(card))).unwrap_err().contains("bad firmware"));
         assert_eq!(measured.get(), 0);
-        assert_eq!(run(&cfg, Ok(()), Err("8 cards".into())).unwrap_err(), "8 cards");
+        assert!(run(&cfg, Ok(()), Err("8 cards".into())).unwrap_err().contains("8 cards"));
         assert_eq!(measured.get(), 0);
         // another alias with an option no start takes
         let mut wrong = cfg.clone();
@@ -2548,6 +2903,80 @@ mod direct_binding {
         queued.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
         assert!(run(&queued, Ok(()), Ok(Some(card))).unwrap_err().contains("by hand"));
         assert_eq!(*steps.borrow(), ["measure"]);
+    }
+
+    /// An FP8 alias without scales that names a missing PCI card is refused by per-alias capacity
+    /// resolution with zero calibration calls; a valid PCI card passes that alias's own `cards` to
+    /// the calibration callback.
+    #[test]
+    fn measure_first_refuses_missing_pci_card_before_measuring() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        use crate::server::direct::measure_first;
+        use std::cell::{Cell, RefCell};
+
+        if alone_with(&[(ALONE_KEY, "fp8-pci-start")]).is_some() {
+            return;
+        }
+        let (_root, _reg, q3_dir, _mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("measure-first-pci");
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+        first_fp8(&mut cfg, "fp8");
+        cfg.models.push(ModelSpecEntry { id: "fp8".into(), dir: q3_dir });
+        cfg.per_model[1].1.max_ctx = Some(8192);
+        cfg.per_model[1].1.cards = Some("09:00.0".into());
+
+        let q3 = ["first".to_string(), "fp8".to_string()];
+        let owners = q3_owner(&q3, q3_h6);
+        crate::server::direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(crate::engine::first_scales::needed(&engine_of(&cfg, "fp8")));
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        let measured = Cell::new(0usize);
+        let seen_cards = RefCell::new(Vec::<Option<String>>::new());
+        let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+
+        with_test_probes(fixture, || {
+            let err = measure_first(
+                &cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|c, _, _| {
+                    measured.set(measured.get() + 1);
+                    seen_cards.borrow_mut().push(c.cards.clone());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("fp8") && err.contains(&miss) && err.contains("not found"),
+                "expected alias + missing PCI error, got: {err}"
+            );
+            assert_eq!(measured.get(), 0, "calibration must never run on a missing PCI card");
+
+            // Switching fp8 to the present 96 GiB card runs calibration once with fp8's own cards.
+            cfg.per_model[1].1.cards = Some("01:00.0".into());
+            let left = measure_first(
+                &cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|c, _, _| {
+                    measured.set(measured.get() + 1);
+                    seen_cards.borrow_mut().push(c.cards.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(left.is_empty());
+            assert_eq!(measured.get(), 1);
+            assert_eq!(*seen_cards.borrow(), vec![Some("01:00.0".to_string())]);
+        });
     }
 
     /// The kept drafter of an entry counts only where the command line names no other and no own MTP head; a
@@ -2628,7 +3057,7 @@ mod direct_binding {
         // Ambiguous multi-card capacity reports format and preflight errors first, still fails
         // closed on valid formats, and never leaks `several_models` policy on speculative registration.
         let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
-        let err_cap = |_: &ServerConfig| -> Result<Option<u64>, String> { Err(ambiguous.into()) };
+        let err_cap = |_: &ServerConfig, _: &str| -> Result<Option<u64>, String> { Err(ambiguous.into()) };
         crate::nic::options::planned_apart(|| {
             crate::nic::options::set_several_models(false);
             let k8v4 = r#"{"weights":"fp8","keys":"fp8","values":"int4","drafter":"none","draft":null}"#;
@@ -2833,7 +3262,7 @@ mod direct_binding {
             fp8_req.get("formats"),
             &[],
             &|| Ok(()),
-            &|_| {
+            &|_, _| {
                 fp8_probes.set(fp8_probes.get() + 1);
                 Ok(Some(TEST_CARD_BYTES))
             },
@@ -2854,7 +3283,7 @@ mod direct_binding {
             bf16_req.get("formats"),
             &[],
             &|| Ok(()),
-            &|seen| {
+            &|seen, _| {
                 bf16_probes.set(bf16_probes.get() + 1);
                 let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16), "capacity spy must see effective BF16 weights");
@@ -2874,7 +3303,7 @@ mod direct_binding {
         let mut restored = cfg.clone();
         let mut sel = of();
         assert_eq!(
-            restore_from_with_capacity(&mut restored, &reg, Some(&mut sel), &|seen| {
+            restore_from_with_capacity(&mut restored, &reg, Some(&mut sel), &|seen, _| {
                 restore_probes.set(restore_probes.get() + 1);
                 let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16));
@@ -2917,7 +3346,12 @@ mod direct_binding {
         use crate::server::direct::measure_first;
         use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
         use std::cell::Cell;
-        if alone_with(&[(ALONE_KEY, "gemma-cal-plan")]).is_some() {
+        if alone_with(&[
+            (ALONE_KEY, "gemma-cal-plan"),
+            (crate::engine::multi_card::seat::LAUNCH, "card-launch --only {pci} --"),
+        ])
+        .is_some()
+        {
             return;
         }
         let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-cal-plan");
@@ -2975,7 +3409,7 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
-                &|_| Ok(Some(room)),
+                &|_, _| Ok(Some(room)),
                 &|_, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
@@ -2990,14 +3424,14 @@ mod direct_binding {
         // Live registration and pending restore at `mid_card` also reject before publishing/accepting.
         let gemma_line = add_line("gemma", &gemma_dir, 8192);
         let gemma_req = json::parse_json(&gemma_line).unwrap();
-        let add_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(mid_card))).unwrap_err();
+        let add_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).unwrap_err();
         assert!(add_err.contains("BF16") || add_err.contains("HBM"), "{add_err}");
 
         publish(&reg, "active", "").unwrap();
         publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
         let mut trial_cfg = cfg.clone();
         let mut trial_sel = of();
-        let restore_err = restore_from_with_capacity(&mut trial_cfg, &reg, Some(&mut trial_sel), &|_| Ok(Some(mid_card))).unwrap_err();
+        let restore_err = restore_from_with_capacity(&mut trial_cfg, &reg, Some(&mut trial_sel), &|_, _| Ok(Some(mid_card))).unwrap_err();
         assert!(restore_err.contains("BF16") || restore_err.contains("HBM"), "{restore_err}");
         assert_eq!(ids_of(&trial_cfg), ["first"], "failed trial must preserve prior config");
         assert!(trial_sel.owner_for("gemma").is_none());
@@ -3014,13 +3448,158 @@ mod direct_binding {
             &owners,
             [None, None],
             &|| Ok(()),
-            &|_| Ok(Some(TEST_CARD_BYTES)),
+            &|_, _| Ok(Some(TEST_CARD_BYTES)),
             &|engine, _, _| {
                 *seen_cards.borrow_mut() = engine.cards.clone();
                 Ok(())
             },
         ).unwrap().is_empty());
         assert_eq!(seen_cards.into_inner().as_deref(), Some("01:00.0"));
+
+        // Multi-replica placement with a full-size first card and `mid_card` second:
+        // both replicas fit FP8 serving (min = mid_card), and standalone BF16 calibration runs on
+        // the first card (`seat::program`), so admission and `measure_first` accept it; reversing
+        // the replica order puts `mid_card` first and refuses BF16 calibration before measuring.
+        {
+            use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+            use crate::engine::multi_card::pci::PciAddr;
+            let replica_fixture = TestFixture::from_cards(
+                &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(mid_card))],
+                Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+            );
+            with_test_probes(replica_fixture, || {
+                let with_cards = |base: &ServerConfig, gemma_cards: &str| {
+                    let mut c = base.clone();
+                    c.per_model.iter_mut().find(|(k, _)| k == "first").unwrap().1.cards =
+                        Some("01:00.0".into());
+                    c.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+                        Some(gemma_cards.into());
+                    c
+                };
+                // Full-size first (`01:00.0`), `mid_card` second (`02:00.0`): accepted.
+                let ok_startup = with_cards(&startup_cfg, "01:00.0,02:00.0");
+                assert_eq!(crate::server::context::capacity_for(&ok_startup, "gemma"), Ok(Some(mid_card)));
+                measured.set(0);
+                assert!(measure_first(
+                    &ok_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .is_empty());
+                assert_eq!(measured.get(), 1);
+
+                let ok_reg_cfg = with_cards(&cfg, "01:00.0,02:00.0");
+                add_with_capacity(
+                    &mut ok_reg_cfg.clone(),
+                    &reg,
+                    &gemma_req,
+                    Some(&mut of()),
+                    true,
+                    &crate::server::context::capacity_for,
+                )
+                .unwrap();
+                publish(&reg, "active", "").unwrap();
+                publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+                assert_eq!(
+                    restore_from_with_capacity(
+                        &mut ok_reg_cfg.clone(),
+                        &reg,
+                        Some(&mut of()),
+                        &crate::server::context::capacity_for,
+                    ),
+                    Ok(true)
+                );
+
+                // Reversed order (`mid_card` first, full-size second): calibration card cannot fit BF16.
+                let rev_startup = with_cards(&startup_cfg, "02:00.0,01:00.0");
+                measured.set(0);
+                let rev_err = measure_first(
+                    &rev_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0, "must not calibrate when first card cannot fit BF16");
+                assert!(rev_err.contains("gemma") && rev_err.contains("BF16"), "{rev_err}");
+
+                let rev_reg_cfg = with_cards(&cfg, "02:00.0,01:00.0");
+                let rev_add = add_with_capacity(
+                    &mut rev_reg_cfg.clone(),
+                    &reg,
+                    &gemma_req,
+                    Some(&mut of()),
+                    true,
+                    &crate::server::context::capacity_for,
+                )
+                .unwrap_err();
+                assert!(rev_add.contains("BF16") || rev_add.contains("HBM"), "{rev_add}");
+
+                // Missing first card fails closed without falling back to the second card.
+                let miss_startup = with_cards(&startup_cfg, "09:00.0,01:00.0");
+                let miss_pci = PciAddr::parse("09:00.0").unwrap().canonical();
+                measured.set(0);
+                let miss_err = measure_first(
+                    &miss_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0);
+                assert!(miss_err.contains("gemma") && miss_err.contains(&miss_pci), "{miss_err}");
+            });
+        }
+
+        // Cardless default host (`TestFixture::from_cards(&[], Ok(None))`, no named cards):
+        // live `measure_first` refuses before invoking calibration, while offline planning with
+        // optional `None` capacity still succeeds.
+        {
+            use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+            let cardless = TestFixture::from_cards(&[], Ok(None));
+            with_test_probes(cardless, || {
+                measured.set(0);
+                let err = measure_first(
+                    &startup_cfg,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0, "must never calibrate on a cardless default host");
+                assert!(
+                    err.contains("gemma") && err.contains("no card is on this machine"),
+                    "expected alias + cardless error, got: {err}"
+                );
+
+                // Offline planning still accepts optional `None` capacity on the same cardless host.
+                let sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+                let _scope = crate::server::direct::scope_selection(&sel);
+                assert!(crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().is_ok());
+            });
+        }
 
         // Once the scale table exists on disk, `mid_card` accepts the FP8 serving load directly.
         let table = table_to_make(&gemma_engine).unwrap();
@@ -3029,9 +3608,9 @@ mod direct_binding {
         fs::create_dir_all(table.parent().unwrap()).unwrap();
         fs::write(&table, sites).unwrap();
         assert!(!needed(&engine_of(&startup_cfg, "gemma")));
-        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(mid_card))).is_ok());
+        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).is_ok());
         publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
-        assert_eq!(restore_from_with_capacity(&mut cfg, &reg, Some(&mut of()), &|_| Ok(Some(mid_card))), Ok(true));
+        assert_eq!(restore_from_with_capacity(&mut cfg, &reg, Some(&mut of()), &|_, _| Ok(Some(mid_card))), Ok(true));
     }
 
     /// An explicit drafter format (`formats.draft`) must match the format the engine resolves;
@@ -3188,7 +3767,7 @@ mod direct_binding {
                 &startup_cfg,
                 &owners,
                 [None, None],
-                &|_| Ok(Some(room)),
+                &|_, _| Ok(Some(room)),
                 &|_, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
@@ -3201,20 +3780,20 @@ mod direct_binding {
         assert_eq!(measured.get(), 1);
         let gemma_line = add_line("gemma", &gemma_dir, 8192);
         let gemma_req = json::parse_json(&gemma_line).unwrap();
-        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(TEST_CARD_BYTES))).is_ok());
+        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(TEST_CARD_BYTES))).is_ok());
 
         // Mid card still fails specifically on BF16 calibration capacity (never on NIC profile).
         let mid_err = run_measure(mid_card).unwrap_err();
         assert_eq!(measured.get(), 0);
         assert!(mid_err.contains("BF16") && !mid_err.contains("staged NIC profile"), "{mid_err}");
-        let add_mid_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(mid_card))).unwrap_err();
+        let add_mid_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).unwrap_err();
         assert!((add_mid_err.contains("BF16") || add_mid_err.contains("HBM")) && !add_mid_err.contains("staged NIC profile"), "{add_mid_err}");
 
         publish(&reg, "active", "").unwrap();
         publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
         let mut ok_cfg = cfg.clone();
         let mut ok_sel = of();
-        assert_eq!(restore_from_with_capacity(&mut ok_cfg, &reg, Some(&mut ok_sel), &|_| Ok(Some(TEST_CARD_BYTES))), Ok(true));
+        assert_eq!(restore_from_with_capacity(&mut ok_cfg, &reg, Some(&mut ok_sel), &|_, _| Ok(Some(TEST_CARD_BYTES))), Ok(true));
         // Serving process observatory option must remain untouched after calibration preflight.
         assert!(crate::nic::options::get().observatory);
     }
@@ -3269,7 +3848,7 @@ mod direct_binding {
             req.get("formats"),
             &[root.0.join("models")],
             &|| Ok(()),
-            &|seen| {
+            &|seen, _| {
                 let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16));
                 assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
@@ -3345,7 +3924,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[root.0.join("models")],
                 &|| Ok(()),
-                &|seen| {
+                &|seen, _| {
                     let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                     assert_eq!(own.precision, Some(WeightPrecision::Bf16));
                     assert_eq!(own.draft_model.as_deref(), Some(link_assistant.as_path()));
@@ -3385,7 +3964,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[root.0.join("models")],
                 &|| Ok(()),
-                &|seen| {
+                &|seen, _| {
                     let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                     assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
                     Ok(Some(TEST_CARD_BYTES))
@@ -3415,7 +3994,7 @@ mod direct_binding {
                     outside_req.get("formats"),
                     &[root.0.join("models")],
                     &|| Ok(()),
-                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                    &|_, _| Ok(Some(TEST_CARD_BYTES)),
                 )
                 .unwrap_err()
                 .contains("not one of this model's")
@@ -3489,7 +4068,7 @@ mod direct_binding {
                     lane_checks.set(lane_checks.get() + 1);
                     Ok(())
                 },
-                &|_| {
+                &|_, _| {
                     card_probes.set(card_probes.get() + 1);
                     Ok(Some(TEST_CARD_BYTES))
                 },
@@ -3604,7 +4183,7 @@ mod direct_binding {
             req.get("formats"),
             &[models_dir.clone()],
             &|| Ok(()),
-            &|seen| {
+            &|seen, _| {
                 let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16));
                 assert_eq!(own.draft_model.as_deref(), Some(rel_assistant.as_path()));
@@ -3654,7 +4233,7 @@ mod direct_binding {
             fp8_req.get("formats"),
             &[models_dir.clone()],
             &|| Ok(()),
-            &|_| Ok(Some(TEST_CARD_BYTES)),
+            &|_, _| Ok(Some(TEST_CARD_BYTES)),
         )
         .unwrap();
         assert_eq!(fp8_lines.lines().count(), 2, "{fp8_lines}");
@@ -3689,7 +4268,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[models_dir.clone()],
                 &|| Ok(()),
-                &|_| Ok(Some(TEST_CARD_BYTES)),
+                &|_, _| Ok(Some(TEST_CARD_BYTES)),
             )
             .unwrap();
             assert_eq!(link_lines.lines().count(), 2, "{link_lines}");
@@ -3720,7 +4299,7 @@ mod direct_binding {
                     outside_req.get("formats"),
                     &[models_dir.clone()],
                     &|| Ok(()),
-                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                    &|_, _| Ok(Some(TEST_CARD_BYTES)),
                 )
                 .unwrap_err()
                 .contains("not one of this model's")
@@ -3743,7 +4322,7 @@ mod direct_binding {
                 other_req.get("formats"),
                 &[models_dir],
                 &|| Ok(()),
-                &|_| Ok(Some(TEST_CARD_BYTES)),
+                &|_, _| Ok(Some(TEST_CARD_BYTES)),
             )
             .unwrap();
             publish(&reg, "active", &format!("{other_lines}\n")).unwrap();
@@ -3754,6 +4333,134 @@ mod direct_binding {
             assert_eq!(own_other.draft_model.as_deref(), Some(other_assistant.as_path()));
             assert_eq!(own_other.draft_beside, None);
         }
+    }
+
+    /// When `GAUDIUM_CARD_LAUNCH` uses `{module}` and any selected PCI card (e.g. the second
+    /// replica) reports `module_id = None`, preflight must fail closed before any other alias
+    /// calibrates, before registry admission accepts, and before `seat::on_each` spawns any
+    /// replica loader thread.
+    #[test]
+    fn missing_launcher_module_id_is_rejected_during_preflight_before_calibration_or_replica_start() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::{pci::PciAddr, seat};
+        use crate::server::direct::measure_first;
+        use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
+
+        if alone_with(&[
+            (ALONE_KEY, "missing-module-preflight"),
+            (seat::LAUNCH, "launcher --module {module} --"),
+        ])
+        .is_some()
+        {
+            return;
+        }
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("missing-module");
+        let gemma_dir = root.0.join("models/gemma-mod");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+
+        // Alias `fp8` (first-load FP8 on valid card `01:00.0`) + alias `gemma` on `01:00.0,02:00.0`
+        // where `02:00.0` has readable HBM but `module_id = None`.
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+        first_fp8(&mut cfg, "fp8");
+        cfg.models.push(ModelSpecEntry { id: "fp8".into(), dir: q3_dir });
+        cfg.per_model[1].1.max_ctx = Some(8192);
+        cfg.per_model[1].1.cards = Some("01:00.0".into());
+
+        let mut startup_cfg = cfg.clone();
+        startup_cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        startup_cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                cards: Some("01:00.0,02:00.0".into()),
+                ..Default::default()
+            },
+        ));
+        let q3_ids = ["first".to_string(), "fp8".to_string()];
+        let g4_ids = ["gemma".to_string()];
+        let mut owners = q3_owner(&q3_ids, q3_h6.clone());
+        owners[3] = Some(DirectAliases { ids: &g4_ids, h6: common_h6.clone(), profile: None });
+        crate::server::direct::prepare(&mut startup_cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(crate::engine::first_scales::needed(&engine_of(&startup_cfg, "fp8")));
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        )
+        .with_module_id("02:00.0", None);
+        let card2 = PciAddr::parse("02:00.0").unwrap().canonical();
+
+        with_test_probes(fixture, || {
+            // 1. `measure_first` rejects `gemma`'s missing module_id BEFORE `fp8` calibrates.
+            let measured = Cell::new(0usize);
+            let err = measure_first(
+                &startup_cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|_, _, _| {
+                    measured.set(measured.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(measured.get(), 0, "another alias must not calibrate when a replica lacks module_id");
+            assert!(
+                err.contains("gemma") && err.contains(&card2) && err.contains("no module number"),
+                "expected alias + card + missing module error, got: {err}"
+            );
+
+            // 2. Registry preflight (`add_with_capacity` and `restore_from_with_capacity`)
+            //    rejects the alias before accepting or publishing.
+            let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+            let of = || Selection::from_owners(&q3_owner(&q3_ids, q3_h6.clone()), defaults.clone(), None, None);
+            let gemma_line = add_line("gemma", &gemma_dir, 8192);
+            let gemma_req = json::parse_json(&gemma_line).unwrap();
+            let mut reg_cfg = cfg.clone();
+            reg_cfg.per_model.push((
+                "gemma".into(),
+                ModelRunOptions { cards: Some("01:00.0,02:00.0".into()), ..Default::default() },
+            ));
+            let add_err = add_with_capacity(
+                &mut reg_cfg.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(add_err.contains(&card2) && add_err.contains("no module number"), "{add_err}");
+
+            publish(&reg, "active", "").unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            let restore_err = restore_from_with_capacity(
+                &mut reg_cfg.clone(),
+                &reg,
+                Some(&mut of()),
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(restore_err.contains(&card2) && restore_err.contains("no module number"), "{restore_err}");
+
+            // 3. `seat::on_each` rejects before spawning ANY replica loader thread.
+            let mut seat_cfg = crate::engine::EngineConfig::new(gemma_dir.clone(), PathBuf::new());
+            seat_cfg.cards = Some("01:00.0,02:00.0".into());
+            let spawned = std::sync::atomic::AtomicUsize::new(0);
+            let seat_err = seat::on_each(&seat_cfg, None, &|_| {
+                spawned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("should not run".into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(seat_err.contains(&card2) && seat_err.contains("no module number"), "{seat_err}");
+        });
     }
 
     /// Finding 1: a base registration line with 4096 context must not be rejected in Stage 1A
@@ -3927,11 +4634,11 @@ mod direct_binding {
                 re_line.as_deref().is_some_and(|l| l.contains(r#""drafter":"none""#)),
                 "re-saving none must keep the formats override instead of exposing stale draft A: {re_line:?}"
             );
-            let screen = formats::describe(
+            let screen = formats::describe_with_capacity(
                 &restored_none,
                 "q3-b",
                 &json::parse_json("{}").unwrap(),
-                Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+                &|_, _| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
                 &[models_dir.clone()],
             )
             .unwrap();
@@ -4055,11 +4762,11 @@ mod direct_binding {
                 // Pre-prepare BASE (used by the model screen) reports K=0 and returns to default on `Own`.
                 {
                     let _scope = crate::server::direct::scope_selection(&sel);
-                    let screen = formats::describe(
+                    let screen = formats::describe_with_capacity(
                         &restored,
                         "nano",
                         &json::parse_json("{}").unwrap(),
-                        Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+                        &|_, _| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
                         &[],
                     )
                     .unwrap();
@@ -4133,7 +4840,10 @@ mod direct_binding {
 
         let mut cfg = cli.clone();
         let restore = |cfg: &mut ServerConfig, sel: &mut Selection| {
-            restore_from_with_capacity(cfg, &reg, Some(sel), &|_| Ok(Some(card)))
+            // (the other alias has a roomy card of its own, which must not admit this one)
+            restore_from_with_capacity(cfg, &reg, Some(sel), &|_, id| {
+                Ok(Some(if id == "first" { card } else { crate::engine::direct_hbm::TEST_CARD_BYTES }))
+            })
         };
         let error = restore(&mut cfg, &mut sel).unwrap_err();
         assert!(error.contains("card memory") || error.contains("does not fit"), "{error}");

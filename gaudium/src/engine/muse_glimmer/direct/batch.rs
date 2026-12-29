@@ -3221,6 +3221,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     reject_lbf16_batch(batch.precision)?;
     let df_args = batch.dfusion.take().unwrap_or_default();
     let (mut cfg, h6_path) = batch.config()?;
+    crate::engine::direct_hbm::check_in_process_placement(&cfg)?;
     if let Some((dtype, values)) = kv {
         (cfg.kv_dtype, cfg.kv_fp8_values) = (dtype, values);
     }

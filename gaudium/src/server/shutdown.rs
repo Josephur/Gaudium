@@ -439,19 +439,24 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // A context no load can run is refused here, not on the first request for the model.
     let mut refused = Refusals::new();
     if cfg.mock_engine.is_none() {
-        let card_hbm = context::capacity(&cfg)?;
         let resident = match &comparison {
             Some(direct::Comparison::Direct(owner)) => Some(owner.resident_bytes),
             Some(direct::Comparison::DSpine {resident_bytes,..}) => Some(*resident_bytes),
             _ => None,
         };
         if let Some(planned) = resident {
+            if let Some(entry) = cfg.models.first() {
+                let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
+                let (qcfg, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
+                crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
+            }
+            let card_hbm = context::default_capacity(&cfg)?;
             if let Some(capacity) = card_hbm.map(crate::engine::direct_hbm::limit_of).filter(|&n| n < planned) {
                 return Err(format!("Direct-SCAL needs {planned} HBM bytes, and a load may use {capacity}"));
             }
             eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
         } else {
-            refused = launch_checks(&cfg, card_hbm, comparison.as_ref())?;
+            refused = launch_checks_with(&cfg, comparison.as_ref(), &context::capacity_for)?;
         }
     }
 
