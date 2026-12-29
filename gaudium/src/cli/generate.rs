@@ -739,28 +739,19 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             return Err("choose a text prompt or prompt token IDs".into());
         }
     }
-    let direct_front = turn.begin_with_flags(&generation_flags)?;
-
-    let prompt = prompt.map(Text::read).transpose()?;
-    let prompt_ids_raw = prompt_ids_raw.map(Text::read).transpose()?;
-    let extra_prompt_ids_raw = extra_prompt_ids_raw.into_iter().map(Text::read).collect::<Result<Vec<_>, _>>()?;
-    let extra_prompt_texts = extra_prompt_texts.into_iter().map(Text::read).collect::<Result<Vec<_>, _>>()?;
-    let after_prompt = after_prompt.map(Text::read).transpose()?;
-    let oracle_streams = oracle_streams
-        .into_iter()
-        .map(|(text, corrupt)| Ok((text.read()?, corrupt)))
-        .collect::<Result<Vec<_>, String>>()?;
-    let mut force_list = force_files.iter().map(|v| Forced::parse(v)).collect::<Result<Vec<_>, _>>()?;
-    if score_path.is_some() && force_list.is_empty() {
+    let legacy_front = (!turn.explicit_task())
+        .then(|| turn.begin_with_flags(&generation_flags))
+        .transpose()?;
+    if score_path.is_some() && force_files.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
-    let score_rows = score_path.map(|v| {
-        gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))
-    }).transpose()?;
-    if let [Forced::Ids(ids)] = &force_list[..] {
-        params.force_tokens = Some(ids.clone());
-        force_list.clear();
+    if after_ids_file.is_some() && after_prompt.is_some() {
+        return Err("give --after-ids-file or --after-prompt-file, not both".into());
     }
+    if !build_cache && !build_cache_chunks.is_empty() {
+        return Err("--build-cache-chunks needs --build-cache".into());
+    }
+
     let df_options = df_args.finish()?;
     if let Some(o) = &df_options {
         if o.model.is_some() || build_cache || embed_mode {
@@ -792,11 +783,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             mg_dflash2 = draft_model.clone();
         }
     }
-    let model_dir =
-        model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    let kernels_dir = kernels_dir
-        .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
-
     if save_readout.is_some()
         && (direct_h6.is_none() || direct_plan.as_deref() != Some("token")
             || params.temperature != 0.0 || !matches!(params.max_new, 1..=128)
@@ -811,11 +797,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     {
         return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires --q4-direct".into());
     }
-    // Check the parsed selector too. A prompt or system message can itself
-    // be spelled like a flag, so the pre-staging scan is insufficient here.
-    if direct_h6.is_some() && (!direct_front || !args.first().is_some_and(|s| s == "--generate")) {
-        return Err("--q4-direct requires --generate first without global runtime options except Direct NIC taps".into());
-    }
     if direct_h6.is_none() && direct_nic.is_some() {
         return Err("--q4-direct-nic requires --q4-direct".into());
     }
@@ -827,14 +808,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         || resume_prefill.is_some()
         || step_prefill;
     let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
-    gaudium::observatory::validate_targets(&[
-        (direct_h6.is_some(), direct_nic.is_some()),
-        (q3_h6.is_some(), q3_nic.is_some()),
-        (mg_h6.is_some(), mg_nic.is_some()),
-        (g4_h6.is_some(), g4_nic.is_some()),
-        (ik2_h6.is_some(), ik2_nic.is_some()),
-        (nc_h6.is_some(), nc_nic.is_some()),
-    ])?;
     if mg_dflash2.is_some() && mg_h6.is_none() {
         return Err("--mg-dflash2 requires --mg-direct".into());
     }
@@ -845,9 +818,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || g4_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
             return Err("--ik2-direct cannot be combined with another Direct backend".into());
         }
-        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--ik2-direct requires --generate first without global runtime options".into());
-        }
         if build_cache {
             return Err("Direct Inkling 2 builds no recipes".into());
         }
@@ -856,9 +826,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
             return Err("--g4-direct cannot be combined with another Direct backend".into());
         }
-        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--g4-direct requires --generate first without global runtime options".into());
-        }
         if build_cache {
             return Err("Direct Gemma 4 builds no recipes".into());
         }
@@ -866,9 +833,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     if mg_h6.is_some() {
         if direct_h6.is_some() || q3_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
             return Err("--mg-direct cannot be combined with another Direct backend".into());
-        }
-        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--mg-direct requires --generate first without global runtime options".into());
         }
         if spec_method.as_deref().is_some_and(|method|
             df_options.is_none() || !matches!(method, "dfusion" | "dflash2"))
@@ -879,13 +843,10 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
         }
     }
-    if q3_h6.is_some() {
-        if direct_comparison || !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--q3-direct requires --generate first, with only optional NIC taps and no other backend".into());
-        }
-        if build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0) {
-            return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
-        }
+    if q3_h6.is_some()
+        && (build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0))
+    {
+        return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
     }
     if direct_comparison {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -918,6 +879,56 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         save_readout.is_some() || save_prefill.is_some() || resume_prefill.is_some()
             || !profile_windows.is_empty() || direct_nic.is_some(),
     )?;
+
+    let direct_front = match legacy_front {
+        Some(allowed) => allowed,
+        None => turn.begin_with_flags(&generation_flags)?,
+    };
+    if direct_h6.is_some() && (!direct_front || !args.first().is_some_and(|s| s == "--generate")) {
+        return Err("--q4-direct requires --generate first without global runtime options except Direct NIC taps".into());
+    }
+    if ik2_h6.is_some() && (!direct_front || !args.first().is_some_and(|a| a == "--generate")) {
+        return Err("--ik2-direct requires --generate first without global runtime options".into());
+    }
+    if g4_h6.is_some() && (!direct_front || !args.first().is_some_and(|a| a == "--generate")) {
+        return Err("--g4-direct requires --generate first without global runtime options".into());
+    }
+    if mg_h6.is_some() && (!direct_front || !args.first().is_some_and(|a| a == "--generate")) {
+        return Err("--mg-direct requires --generate first without global runtime options".into());
+    }
+    if q3_h6.is_some() && (direct_comparison || !direct_front || !args.first().is_some_and(|a| a == "--generate")) {
+        return Err("--q3-direct requires --generate first, with only optional NIC taps and no other backend".into());
+    }
+    gaudium::observatory::validate_targets(&[
+        (direct_h6.is_some(), direct_nic.is_some()),
+        (q3_h6.is_some(), q3_nic.is_some()),
+        (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
+        (ik2_h6.is_some(), ik2_nic.is_some()),
+        (nc_h6.is_some(), nc_nic.is_some()),
+    ])?;
+
+    let prompt = prompt.map(Text::read).transpose()?;
+    let prompt_ids_raw = prompt_ids_raw.map(Text::read).transpose()?;
+    let extra_prompt_ids_raw = extra_prompt_ids_raw.into_iter().map(Text::read).collect::<Result<Vec<_>, _>>()?;
+    let extra_prompt_texts = extra_prompt_texts.into_iter().map(Text::read).collect::<Result<Vec<_>, _>>()?;
+    let after_prompt = after_prompt.map(Text::read).transpose()?;
+    let oracle_streams = oracle_streams
+        .into_iter()
+        .map(|(text, corrupt)| Ok((text.read()?, corrupt)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut force_list = force_files.iter().map(|v| Forced::parse(v)).collect::<Result<Vec<_>, _>>()?;
+    let score_rows = score_path.map(|v| {
+        gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))
+    }).transpose()?;
+    if let [Forced::Ids(ids)] = &force_list[..] {
+        params.force_tokens = Some(ids.clone());
+        force_list.clear();
+    }
+    let model_dir =
+        model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
+    let kernels_dir = kernels_dir
+        .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
 
     // the model's text resources: a checkpoint directory or a GGUF file
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
@@ -981,9 +992,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     // Image input: prepare on the host first, so the tower is planned for these image sizes.
     // `request_images[r]`: the images of request r (request 0, the further token-ID requests in
     // order, then the further text requests in order: the order of `all_prompts` below).
-    if after_ids_file.is_some() && after_prompt.is_some() {
-        return Err("give --after-ids-file or --after-prompt-file, not both".into());
-    }
     let n_ids = extra_prompt_ids_raw.len();
     let n_requests = 1 + n_ids + extra_prompt_texts.len();
     let mut request_images: Vec<Option<gaudium::vision::cli::CliImages>> = Vec::new();
@@ -1487,9 +1495,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             }))
             .collect();
         return gaudium::engine::build_cache(&cfg, &requests);
-    }
-    if !build_cache_chunks.is_empty() {
-        return Err("--build-cache-chunks needs --build-cache".into());
     }
 
     // `--mind-reader auto`: a one-shot run reads the probes the server made for this checkpoint

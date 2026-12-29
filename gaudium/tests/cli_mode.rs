@@ -519,6 +519,71 @@ fn explicit_tasks_refuse_malformed_options_before_model_access() {
     );
 }
 
+#[test]
+fn task_preflight_refuses_invalid_settings_before_global_setup() {
+    let placement =
+        std::env::temp_dir().join(format!("gaudium-cli-preflight-{}", std::process::id()));
+    assert!(!placement.exists());
+    let model = "--model=absent";
+    let kernels = "--kernels=absent";
+    for (args, error) in [
+        (&["embed", model][..], "provide at least one --prompt"),
+        (&["embed", "--prompt=text"], "missing --model"),
+        (&["embed", model, "--prompt=text"], "missing --kernels"),
+        (
+            &["embed", model, kernels, "--prompt=text", "--precision=fp8"],
+            "FP8 weights of an embedding model need --q3-direct",
+        ),
+        (&["serve", model], "missing --kernels"),
+        (
+            &["serve", model, kernels, "--mock-speed=20"],
+            "--mock-speed needs --mock-engine",
+        ),
+        (
+            &["serve", model, kernels, "--batch-max-requests=3"],
+            "need --batch-dir",
+        ),
+        (
+            &["serve", model, kernels, "--card-telemetry-device=0"],
+            "--card-telemetry-device needs --card-telemetry",
+        ),
+        (
+            &["run", model, kernels, "--score-rows=absent"],
+            "--score-rows needs --force-tokens-file",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--after-prompt-file=absent",
+                "--after-ids-file=absent",
+            ],
+            "give --after-ids-file or --after-prompt-file",
+        ),
+        (
+            &["run", model, kernels, "--build-cache-chunks=1"],
+            "--build-cache-chunks needs --build-cache",
+        ),
+        (
+            &["run", model, kernels, "--g4-direct-check"],
+            "--g4-direct-check requires --g4-direct",
+        ),
+        (
+            &["inspect", "absent", "extra"],
+            "inspect requires one checkpoint path",
+        ),
+    ] {
+        let args = [
+            &["--check-placement", placement.to_str().unwrap()][..],
+            args,
+        ]
+        .concat();
+        assert_refused(&args, error);
+        assert!(!placement.exists(), "{args:?} applied global setup");
+    }
+}
+
 struct Checkpoint(PathBuf);
 
 impl Checkpoint {

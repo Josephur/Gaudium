@@ -1000,10 +1000,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
-    let direct_front = turn.begin_with_flags(&serve_flags)?;
-    if let Some(limit) = stop_limit {
-        gaudium::engine::direct_left::set_stop_limit(limit);
-    }
+    let legacy_front = (!turn.explicit_task())
+        .then(|| turn.begin_with_flags(&serve_flags))
+        .transpose()?;
     // A routed server checks each selected Qwen4 alias itself.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if gaudium::engine::qwen4::direct::prefill_commit_asked()?
@@ -1117,11 +1116,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             .map_or(gaudium::server::file_store::DEFAULT_MIN_RATE_BYTES, |k| k << 10),
     };
 
-    if !profile.is_empty() {
-        // as for --generate: the template before the device opens (the batched lane recipes
-        // compile in the process, the others load from the recipe cache)
-        gaudium::synapse::profiler::setup_env();
-    }
     if card_queue_tool.is_some() && idle_park_given {
         return Err("--idle-park and --card-queue do not go together: with --card-queue the card is given back by --idle-yield and --idle-release".into());
     }
@@ -1139,6 +1133,29 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         (Some(tool), None) => Some(gaudium::server::CardQueueConfig::default_dir(tool)?),
         (_, dir) => dir,
     };
+    let dfusion = df_args.finish()?;
+    if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
+        return Err("DFusion needs a live generation engine".into());
+    }
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
+    let telemetry = match (card_telemetry, card_telemetry_device) {
+        (Some(v), dev) => Some(gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?),
+        (None, Some(_)) => return Err("--card-telemetry-device needs --card-telemetry".into()),
+        (None, None) => None,
+    };
+
+    let direct_front = match legacy_front {
+        Some(allowed) => allowed,
+        None => turn.begin_with_flags(&serve_flags)?,
+    };
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
+    if !profile.is_empty() {
+        // as for --generate: the template before the device opens (the batched lane recipes
+        // compile in the process, the others load from the recipe cache)
+        gaudium::synapse::profiler::setup_env();
+    }
     let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
         dir: card_queue_dir.clone().unwrap_or_default(),
         owner: card_owner
@@ -1160,10 +1177,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         recheck_s: 15,
         tool,
     });
-    let dfusion = df_args.finish()?;
-    if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
-        return Err("DFusion needs a live generation engine".into());
-    }
     let mut cfg = ServerConfig {
         dfusion,
         host,
@@ -1223,7 +1236,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         switch_hold_secs,
         exit_on_card_fault,
     };
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
     // The image pipeline samples host residuals. It sends no observer commands.
     if image_service {
         if gaudium::nic::options::get().any() || gaudium::prompt_store::config().is_some() {
@@ -1238,12 +1250,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             (ik2_h6.is_some(), ik2_nic.is_some()),
         ])?;
     }
-    match (card_telemetry, card_telemetry_device) {
-        (Some(v), dev) => gaudium::server::telemetry::configure(
-            gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?,
-        ),
-        (None, Some(_)) => return Err("--card-telemetry-device needs --card-telemetry".into()),
-        (None, None) => {}
+    if let Some(telemetry) = telemetry {
+        gaudium::server::telemetry::configure(telemetry);
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if image_service {

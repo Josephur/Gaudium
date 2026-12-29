@@ -934,7 +934,10 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         options.finish_option()?;
     }
-    turn.begin_with_flags(&embed_flags)?;
+    let task = turn.explicit_task();
+    if !task {
+        turn.begin_with_flags(&embed_flags)?;
+    }
 
     if !build_cache && texts.is_empty() {
         return Err("provide at least one --prompt <text> or --embed <text> input".into());
@@ -946,6 +949,19 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         None if mock_engine => PathBuf::new(),
         None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".into()),
     };
+
+    if q3_h6.is_some() && (build_cache || mock_engine) {
+        return Err("--q3-direct has no recipes to build and no mock engine".into());
+    }
+    if q3_h6.is_none() && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
+        return Err("FP8 weights of an embedding model need --q3-direct".into());
+    }
+    if precision == WeightPrecision::Lbf16 {
+        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
+    }
+    if task {
+        turn.begin_with_flags(&embed_flags)?;
+    }
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
@@ -959,20 +975,11 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = pooling;
 
-    if q3_h6.is_some() && (build_cache || mock_engine) {
-        return Err("--q3-direct has no recipes to build and no mock engine".into());
-    }
     if q3_h6.is_some() {
         gaudium::engine::option_support::check_direct_load(
             &cfg,
             gaudium::engine::option_support::DirectEngine::Qwen3Embed,
         )?;
-    }
-    if q3_h6.is_none() && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
-        return Err("FP8 weights of an embedding model need --q3-direct".into());
-    }
-    if precision == WeightPrecision::Lbf16 {
-        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
     }
     (cfg.precision, cfg.fp8_act, cfg.fp8_cache) = (precision, fp8_act, fp8_cache);
     if build_cache {
