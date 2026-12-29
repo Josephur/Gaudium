@@ -92,8 +92,6 @@ pub(super) fn gone(seen: &io::Result<Option<ExitStatus>>) -> bool {
 /// The one [`Child`] of a worker. Whoever has it alone may wait for the worker.
 struct Held {
     child: Child,
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
-    note: Option<crate::panic_guard::Note>,
     /// The error that every wait ends with, 0 for none.
     #[cfg(test)]
     refuses: std::sync::Arc<std::sync::atomic::AtomicI32>,
@@ -108,28 +106,18 @@ impl Held {
         }
         self.child.try_wait()
     }
-
-    fn unnote(&mut self) {
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
-        if let Some(note) = self.note.take() {
-            crate::panic_guard::worker_ended(note);
-        }
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.unnote();
-    }
 }
 
 /// A worker that this server started, for its owner. An owner that lets go of one that has not ended for certain
 /// leaves it to this module, which collects it once it has.
-// TODO(rusty-bends-overhaul): every worker is collected exactly once, by its owner or behind it.
+// TODO(rusty-bends-overhaul): every worker is collected exactly once, by its owner or behind it, and the
+// guard's duplicate connection descriptor is released before handoff to the collector.
 pub struct Launched {
     /// This start alone, unlike the number of the process, which is used again.
     id: u64,
     held: Option<Held>,
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    note: Option<crate::panic_guard::Note>,
 }
 
 impl Launched {
@@ -137,12 +125,15 @@ impl Launched {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let held = Held {
             child,
-            #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
-            note: None,
             #[cfg(test)]
             refuses: Default::default(),
         };
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), held: Some(held) }
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            held: Some(held),
+            #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+            note: None,
+        }
     }
 
     /// A process that no server of this test lists.
@@ -156,14 +147,20 @@ impl Launched {
         self.held.as_mut().expect("a worker belongs to its owner")
     }
 
+    fn unnote(&mut self) {
+        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        if let Some(note) = self.note.take() {
+            crate::panic_guard::worker_ended(note);
+        }
+    }
+
     /// Notes for the guard of a panic that the worker ends when `connection` does.
     fn note(&mut self, connection: BorrowedFd<'_>) {
         #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
         {
             let pid = self.id();
-            let held = self.held();
-            held.unnote();
-            held.note = crate::panic_guard::started_a_worker(pid, connection);
+            self.unnote();
+            self.note = crate::panic_guard::started_a_worker(pid, connection);
         }
         let _ = connection;
     }
@@ -184,6 +181,10 @@ impl DerefMut for Launched {
 
 impl Drop for Launched {
     fn drop(&mut self) {
+        // Release the guard's duplicate connection before checking or handing `held` to the
+        // collector: once the owner is gone, keeping that copy open would keep a socket or
+        // listener alive and prevent the worker from exiting.
+        self.unnote();
         let Some(mut held) = self.held.take() else { return };
         if gone(&held.try_wait()) {
             return unlist(self.id);
@@ -352,14 +353,26 @@ fn state(pid: u32) -> String {
 // TODO(rusty-bends-overhaul): only the clean exit of the worker itself gives the card to the next one, and
 // the server waits for that exit for a limited time.
 pub(super) fn wait(worker: &mut Launched, asked: Instant) -> Result<(), String> {
+    wait_with(worker, asked, closes, LEAVES)
+}
+
+fn wait_with(
+    worker: &mut Launched,
+    asked: Instant,
+    closes: impl Fn(Instant) -> Duration,
+    leaves: Duration,
+) -> Result<(), String> {
     let _closing = closes_now();
-    let left = wait_within(worker, asked, closes, LEAVES);
+    // The owner has already asked the worker to close (shut down or dropped its connection).
+    // Release the guard's duplicate before waiting so a dropped socket or listener does not
+    // stay open for the entire close timeout.
+    worker.unnote();
+    let left = wait_within(worker, asked, closes, leaves);
     let (id, held) = (worker.id, worker.held());
     if gone(&held.try_wait()) {
         // (its number may be another worker's by now)
         unlist(id);
     }
-    held.unnote();
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
     if left.is_err() {
         crate::panic_guard::close_failed();
@@ -586,6 +599,375 @@ mod tests {
         drop((old, again));
         assert_eq!((failed(ids.0), failed(ids.1), failed(new.id)), (None, None, Some(false)));
         assert!(here().contains(&number));
+    }
+
+    const PEER_WORKER: &str = "DIRECT_LEFT_PEER_WORKER";
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "gaudium-direct-left-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn peer_test_name() -> &'static str {
+        concat!(module_path!(), "::descriptor_worker_peer").strip_prefix("gaudium::").unwrap()
+    }
+
+    fn wait_for_file(path: &std::path::Path, child: &mut Child, bound: Duration) {
+        let start = Instant::now();
+        while !path.exists() {
+            assert!(
+                matches!(child.try_wait(), Ok(None)),
+                "peer worker exited before creating {}",
+                path.display()
+            );
+            assert!(
+                start.elapsed() < bound,
+                "timed out waiting for peer worker readiness at {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits up to `bound` for an abandoned worker to exit, be reaped by the collector, and leave
+    /// `WORKERS`. On timeout, kills and reaps the child so even a failing assertion leaks nothing.
+    fn wait_abandoned_reaped(id: u64, pid: u32, presence: &Presence, bound: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        while (presence.there() || uncollected(pid) || failed(id).is_some()) && start.elapsed() < bound {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = (presence.there(), uncollected(pid), failed(id));
+        if state == (false, false, None) {
+            return Ok(());
+        }
+        if let Some(w) = listed().iter_mut().find(|w| w.id == id) {
+            if let Some(held) = w.held.as_mut() {
+                let _ = held.child.kill();
+                let _ = held.child.wait();
+            }
+        }
+        let _ = is_here(id);
+        Err(format!(
+            "abandoned worker id={id} pid={pid} stayed alive after {:?} (present={}, uncollected={}, listed={:?})",
+            start.elapsed(),
+            state.0,
+            state.1,
+            state.2,
+        ))
+    }
+
+    fn spawn_stream_worker(
+        dir: &std::path::Path,
+        tag: &str,
+        drain_ms: u64,
+        drained: Option<&std::path::Path>,
+    ) -> (std::os::unix::net::UnixStream, Launched) {
+        let (line, far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let ready = dir.join(format!("{tag}.ready"));
+        let drained_arg = drained.map(|p| p.display().to_string()).unwrap_or_default();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", peer_test_name(), "--quiet"])
+            .env(PEER_WORKER, format!("stream|{}|{drain_ms}|{drained_arg}", ready.display()))
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(far)))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_file(&ready, &mut child, Duration::from_secs(10));
+        let worker = started(child, line.as_fd());
+        (line, worker)
+    }
+
+    fn spawn_listener_worker(
+        dir: &std::path::Path,
+        tag: &str,
+        drain_ms: u64,
+        drained: Option<&std::path::Path>,
+    ) -> (std::os::unix::net::UnixListener, Launched) {
+        let sock_path = dir.join(format!("{tag}.sock"));
+        let ready = dir.join(format!("{tag}.ready"));
+        let drained_arg = drained.map(|p| p.display().to_string()).unwrap_or_default();
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", peer_test_name(), "--quiet"])
+            .env(
+                PEER_WORKER,
+                format!("listener|{}|{}|{drain_ms}|{drained_arg}", sock_path.display(), ready.display()),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_file(&ready, &mut child, Duration::from_secs(10));
+        let worker = started(child, listener.as_fd());
+        (listener, worker)
+    }
+
+    fn spawn_delayed_listener_worker(
+        dir: &std::path::Path,
+        tag: &str,
+    ) -> (std::os::unix::net::UnixListener, PathBuf, Launched) {
+        let sock_path = dir.join(format!("{tag}.sock"));
+        let ready = dir.join(format!("{tag}.ready"));
+        let go = dir.join(format!("{tag}.go"));
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", peer_test_name(), "--quiet"])
+            .env(
+                PEER_WORKER,
+                format!("listener-delayed|{}|{}|{}", sock_path.display(), ready.display(), go.display()),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_file(&ready, &mut child, Duration::from_secs(10));
+        let worker = started(child, listener.as_fd());
+        (listener, go, worker)
+    }
+
+    /// Env-gated worker helper spawned by the descriptor-teardown regression tests.
+    #[test]
+    fn descriptor_worker_peer() {
+        let Ok(spec) = std::env::var(PEER_WORKER) else { return };
+        let parts: Vec<&str> = spec.split('|').collect();
+        match parts.as_slice() {
+            ["stream", ready, drain_ms, drained] => {
+                let drain_ms: u64 = drain_ms.parse().unwrap();
+                std::fs::write(ready, b"1").unwrap();
+                let mut buf = [0u8; 1];
+                let _ = std::io::Read::read(&mut std::io::stdin(), &mut buf);
+                if drain_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(drain_ms));
+                }
+                if !drained.is_empty() {
+                    let _ = std::fs::write(drained, b"1");
+                }
+                std::process::exit(0);
+            }
+            ["listener", sock_path, ready, drain_ms, drained] => {
+                let drain_ms: u64 = drain_ms.parse().unwrap();
+                let mut stream = std::os::unix::net::UnixStream::connect(sock_path).unwrap();
+                std::fs::write(ready, b"1").unwrap();
+                let mut buf = [0u8; 1];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                if drain_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(drain_ms));
+                }
+                if !drained.is_empty() {
+                    let _ = std::fs::write(drained, b"1");
+                }
+                std::process::exit(0);
+            }
+            ["listener-delayed", sock_path, ready, go_path] => {
+                std::fs::write(ready, b"1").unwrap();
+                let start = Instant::now();
+                while !std::path::Path::new(go_path).exists() && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock_path) {
+                    let mut buf = [0u8; 1];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                }
+                std::process::exit(0);
+            }
+            other => panic!("unexpected {PEER_WORKER}: {other:?}"),
+        }
+    }
+
+    /// Dropping a `Launched` socket worker without calling `wait` must release any panic-guard
+    /// duplicate descriptor before handing ownership to the collector, regardless of drop order.
+    #[test]
+    fn an_abandoned_socket_worker_sees_its_connection_end_and_is_reaped() {
+        let dir = TestDir::new("stream");
+        for drop_worker_first in [false, true] {
+            let tag = if drop_worker_first { "wf" } else { "lf" };
+            let drained = dir.path().join(format!("{tag}.drained"));
+            let (line, worker) = spawn_stream_worker(dir.path(), tag, 0, Some(&drained));
+            let (id, pid, presence) = (worker.id, worker.id(), Presence::of(&worker));
+            assert!(presence.there() && here().contains(&pid) && uncollected(pid));
+            if drop_worker_first {
+                drop(worker);
+                drop(line);
+            } else {
+                drop(line);
+                drop(worker);
+            }
+            wait_abandoned_reaped(id, pid, &presence, Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("drop_worker_first={drop_worker_first}: {e}"));
+            assert!(drained.exists(), "drop_worker_first={drop_worker_first}: worker did not drain on EOF");
+        }
+    }
+
+    /// Dropping a `Launched` listener worker without `accept`/`wait` must close the listening
+    /// socket (including any panic-guard duplicate), waking both backlog-connected and
+    /// not-yet-connected workers.
+    #[test]
+    fn an_abandoned_listener_worker_sees_its_listener_close_and_is_reaped() {
+        let dir = TestDir::new("listener");
+        for drop_worker_first in [false, true] {
+            let tag = if drop_worker_first { "wf" } else { "lf" };
+            let drained = dir.path().join(format!("{tag}.drained"));
+            let (listener, worker) = spawn_listener_worker(dir.path(), tag, 0, Some(&drained));
+            let (id, pid, presence) = (worker.id, worker.id(), Presence::of(&worker));
+            assert!(presence.there() && here().contains(&pid) && uncollected(pid));
+            if drop_worker_first {
+                drop(worker);
+                drop(listener);
+            } else {
+                drop(listener);
+                drop(worker);
+            }
+            wait_abandoned_reaped(id, pid, &presence, Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("backlog drop_worker_first={drop_worker_first}: {e}"));
+            assert!(drained.exists(), "backlog drop_worker_first={drop_worker_first}: worker did not see reset");
+        }
+        // Keep the socket file on disk while dropping listener + worker: if a duplicate fd stays
+        // open, the delayed `connect()` still queues into the backlog and hangs in `read()`.
+        let (listener, go, worker) = spawn_delayed_listener_worker(dir.path(), "delayed");
+        let (id, pid, presence) = (worker.id, worker.id(), Presence::of(&worker));
+        drop(worker);
+        drop(listener);
+        std::fs::write(&go, b"1").unwrap();
+        wait_abandoned_reaped(id, pid, &presence, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("delayed listener connect: {e}"));
+    }
+
+    /// Early failure mid-way through starting a multi-rank series drops both already-connected and
+    /// still-listening workers without `wait`. Every worker must see its descriptor end, stay
+    /// tracked while it drains, and be reaped by the collector.
+    #[test]
+    fn a_failed_multi_rank_start_releases_every_worker_and_keeps_tracking_until_reaped() {
+        let dir = TestDir::new("ranks");
+        let mut tracked = Vec::new();
+        let r0_drained = dir.path().join("r0.drained");
+        let r1_drained = dir.path().join("r1.drained");
+        let go_path = dir.path().join("r2.go");
+        let mut start_series = || -> Result<(), &'static str> {
+            let mut listeners = Vec::new();
+            let mut socks = Vec::new();
+            let mut children = Vec::new();
+
+            // Rank 0: started on listener, accepted and upgraded via `connected`, drains 250 ms on EOF.
+            let (l0, mut w0) = spawn_listener_worker(dir.path(), "r0", 250, Some(&r0_drained));
+            let (s0, _) = l0.accept().unwrap();
+            connected(&mut w0, s0.as_fd());
+            drop(l0);
+            // Upgrading the note to `s0` must have already closed the listener duplicate.
+            assert!(
+                std::os::unix::net::UnixStream::connect(dir.path().join("r0.sock")).is_err(),
+                "listener stayed reachable after `connected` upgraded the note"
+            );
+            tracked.push(("rank0-connected-drain", w0.id, w0.id(), Presence::of(&w0)));
+            socks.push(s0);
+            children.push(w0);
+
+            // Rank 1: started on listener, already connected in accept backlog, never accepted.
+            let (l1, w1) = spawn_listener_worker(dir.path(), "r1", 0, Some(&r1_drained));
+            tracked.push(("rank1-backlog", w1.id, w1.id(), Presence::of(&w1)));
+            listeners.push(l1);
+            children.push(w1);
+
+            // Rank 2: started on listener, attempts `connect()` only after construction fails.
+            let (l2, go2, w2) = spawn_delayed_listener_worker(dir.path(), "r2");
+            assert_eq!(go2, go_path);
+            tracked.push(("rank2-delayed", w2.id, w2.id(), Presence::of(&w2)));
+            listeners.push(l2);
+            children.push(w2);
+
+            // Rank 3 fails during construction: locals drop in reverse order (`children`, `socks`, `listeners`).
+            let _ = (&listeners, &socks, &children);
+            Err("simulated rank 3 launch failure")
+        };
+
+        assert_eq!(start_series(), Err("simulated rank 3 launch failure"));
+        // Rank 0 drains for 250 ms after EOF and must remain tracked (and unkilled) while draining.
+        let (_, r0_id, r0_pid, ref r0_presence) = tracked[0];
+        assert!(
+            r0_presence.there() && here().contains(&r0_pid) && failed(r0_id) == Some(false),
+            "draining rank 0 lost tracking prematurely"
+        );
+        std::fs::write(&go_path, b"1").unwrap();
+
+        let mut errs = Vec::new();
+        for (label, id, pid, presence) in &tracked {
+            if let Err(e) = wait_abandoned_reaped(*id, *pid, presence, Duration::from_secs(5)) {
+                errs.push(format!("{label}: {e}"));
+            }
+        }
+        assert!(errs.is_empty(), "multi-rank abandonment failures:\n{}", errs.join("\n"));
+        assert!(r0_drained.exists() && r1_drained.exists(), "workers did not finish clean drain");
+    }
+
+    /// Abandoning an old worker whose PID collides in `WORKERS` must release and reap only the old
+    /// worker while leaving a live worker with the same recorded PID listed and connected.
+    #[test]
+    fn abandoning_a_worker_preserves_pid_reuse_protection_and_other_notes() {
+        let dir = TestDir::new("pid-reuse");
+        let (old_line, old) = spawn_stream_worker(dir.path(), "old", 0, None);
+        let (live_line, live) = spawn_stream_worker(dir.path(), "live", 0, None);
+        let (old_id, old_pid, old_presence) = (old.id, old.id(), Presence::of(&old));
+        let (live_id, live_pid, live_presence) = (live.id, live.id(), Presence::of(&live));
+
+        // Simulate PID reuse in WORKERS while `live` is still owned.
+        listed().iter_mut().find(|w| w.id == old_id).unwrap().pid = live_pid;
+        drop(old_line);
+        drop(old);
+        let old_res = wait_abandoned_reaped(old_id, old_pid, &old_presence, Duration::from_secs(5));
+        let live_still_up = live_presence.there() && here().contains(&live_pid) && failed(live_id) == Some(false);
+        drop(live_line);
+        drop(live);
+        let live_res = wait_abandoned_reaped(live_id, live_pid, &live_presence, Duration::from_secs(5));
+
+        old_res.unwrap_or_else(|e| panic!("old worker: {e}"));
+        assert!(live_still_up, "live worker was unlisted or disrupted when old worker was abandoned");
+        live_res.unwrap_or_else(|e| panic!("live worker: {e}"));
+    }
+
+    /// Waiting on a worker whose socket or listener was dropped (without `shutdown`) must release
+    /// the guard note before entering `wait_within`, so the worker exits promptly instead of
+    /// hanging until the close timeout.
+    #[test]
+    fn waiting_after_dropping_descriptor_releases_the_note_before_waiting() {
+        let dir = TestDir::new("wait-drop");
+        let l_drained = dir.path().join("l.drained");
+        let (listener, mut lw) = spawn_listener_worker(dir.path(), "l", 0, Some(&l_drained));
+        let (l_id, l_pid) = (lw.id, lw.id());
+        drop(listener);
+        assert_eq!(wait_with(&mut lw, Instant::now(), |_| Duration::from_secs(5), LONG), Ok(()));
+        assert!(l_drained.exists() && !uncollected(l_pid) && failed(l_id).is_none());
+        drop(lw);
+
+        let s_drained = dir.path().join("s.drained");
+        let (line, mut sw) = spawn_stream_worker(dir.path(), "s", 0, Some(&s_drained));
+        let (s_id, s_pid) = (sw.id, sw.id());
+        drop(line);
+        assert_eq!(wait_with(&mut sw, Instant::now(), |_| Duration::from_secs(5), LONG), Ok(()));
+        assert!(s_drained.exists() && !uncollected(s_pid) && failed(s_id).is_none());
+        drop(sw);
     }
 
     /// Otherwise systemd kills a worker that is still closing the card.

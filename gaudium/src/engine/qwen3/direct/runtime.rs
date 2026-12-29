@@ -2635,25 +2635,17 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     *prefix = cache.stats();
                 }
             }
-            if let Some(observer) = runner.observer.as_deref_mut() {
-                observer.finish()?;
-            }
-            live.end_request_with(match &result {
-                Ok(Event::Done(r, ..)) if r.stopped_by_cancel => "cancelled",
-                Ok(Event::Done(..)) => "done",
-                _ => "error",
-            });
-            match result {
-                Ok(event) => {
-                    let _ = reply.send(Ok(event));
-                }
-                Err(e) => {
-                    let failed = Failed::from(e);
-                    let failed = runner.reading.map_or(failed.clone(), |rows| failed.reading(rows));
-                    let _ = reply.send(Err(failed.to_string()));
-                    left = failed.closed_as_usual()?;
-                    break;
-                }
+            let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
+            if let Some(end) = answered(
+                result,
+                finished,
+                runner.reading,
+                &load.teardown,
+                |status| live.end_request_with(status),
+                |told| { let _ = reply.send(told); },
+            )? {
+                left = end;
+                break;
             }
         }
         if runner.steer_verified_steps > 0 {
@@ -2682,6 +2674,118 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         crate::engine::rapid_family::drained(work.is_err(), retired.is_ok() && close.is_ok());
     }
     ended(source, retired, close, work, &load.teardown)
+}
+
+/// Ends a request behind the last readouts of its observer: `end` closes it on the dashboard and `send` answers
+/// its client, each once and ahead of every step of a close. `None`: the owner goes on with the next request.
+/// `rows`: how far a prompt was read that failed.
+// TODO(rusty-bends-overhaul): readouts that did not end stop the owner with an error, whatever the request came
+// to, and neither error hides the other. An error that keeps the card closed is noted before anybody is told.
+fn answered(
+    result: Result<Event>,
+    finished: std::result::Result<(), String>,
+    rows: Option<usize>,
+    teardown: &crate::engine::direct_close::Teardown,
+    end: impl FnOnce(&str),
+    send: impl FnOnce(std::result::Result<Event, String>),
+) -> Result<Option<Left>> {
+    end(match (&result, &finished) {
+        (Ok(Event::Done(r, ..)), Ok(())) if r.stopped_by_cancel => "cancelled",
+        (Ok(Event::Done(..)), Ok(())) => "done",
+        _ => "error",
+    });
+    let failed = match result {
+        Ok(event) if finished.is_ok() => {
+            send(Ok(event));
+            return Ok(None);
+        }
+        Ok(Event::Rejected(why)) => Some(Failed::from(why)),
+        Ok(_) => None,
+        Err(e) => {
+            let failed = Failed::from(e);
+            Some(rows.map_or(failed.clone(), |rows| failed.reading(rows)))
+        }
+    };
+    let (why, left) = match (failed, finished) {
+        (Some(failed), Ok(())) => (failed.to_string(), failed.closed_as_usual()),
+        (failed, finished) => {
+            let readouts = finished.err().unwrap_or_default();
+            let why = match failed.map(|f| f.to_string()) {
+                Some(first) if first.contains(&readouts) => first,
+                Some(first) => format!("{first}; then {readouts}"),
+                None => readouts,
+            };
+            (why.clone(), Err(Failed::from(why)))
+        }
+    };
+    if left.is_err() {
+        keep_closed(teardown, why.clone());
+    }
+    send(Err(why));
+    Ok(Some(left?))
+}
+
+/// A request and the end of its readouts, each well or failed: one end on the dashboard and one answer that tells
+/// every error, sent when the note that keeps the card closed is there.
+#[cfg(test)]
+#[test]
+fn a_failed_end_of_the_readouts_keeps_the_error_of_the_request() {
+    use std::cell::RefCell;
+    const READOUTS: &str = "observer worker stopped";
+    let done = |stopped_by_cancel| Ok(Event::Done(Box::new(GenReport { stopped_by_cancel, ..Default::default() }), None, None));
+    let refused = || Err(Failed::step_refused("routing mismatch").into());
+    let again = Failed::step_refused("routing mismatch").to_string();
+    let both = |first: &str| format!("{first}; then {READOUTS}");
+    // (the request, whether its readouts end, the dashboard's word, what the client is told, what keeps the card closed)
+    type Case = (Result<Event>, bool, &'static str, Option<String>, bool);
+    let cases: [Case; 11] = [
+        (done(false), true, "done", None, false),
+        (done(true), true, "cancelled", None, false),
+        (Ok(Event::Rejected("no candidate".into())), true, "error", None, false),
+        (refused(), true, "error", Some(again.clone()), false),
+        (Err("completion timeout".into()), true, "error", Some("completion timeout".into()), true),
+        (done(false), false, "error", Some(READOUTS.into()), true),
+        (done(true), false, "error", Some(READOUTS.into()), true),
+        (Ok(Event::Rejected("no candidate".into())), false, "error", Some(both("no candidate")), true),
+        (refused(), false, "error", Some(both(&again)), true),
+        (Err("completion timeout".into()), false, "error", Some(both("completion timeout")), true),
+        (Err(READOUTS.into()), false, "error", Some(READOUTS.into()), true),
+    ];
+    for (result, ends, status, told, closed) in cases {
+        let teardown = crate::engine::direct_close::Teardown::default();
+        let (ends_told, sent) = (RefCell::new(vec![]), RefCell::new(vec![]));
+        let next = answered(
+            result,
+            if ends { Ok(()) } else { Err(READOUTS.into()) },
+            None,
+            &teardown,
+            |s| ends_told.borrow_mut().push(s.to_owned()),
+            |r| sent.borrow_mut().push((r.err(), teardown.lock().unwrap().clone())),
+        );
+        assert_eq!(*ends_told.borrow(), [status]);
+        let note = told.clone().filter(|_| closed);
+        assert_eq!(*sent.borrow(), [(told.clone(), note.clone())]);
+        match next {
+            Ok(None) => assert!(told.is_none()),
+            Ok(Some(left)) => assert!(!closed && told.is_some() && left == Left::Whole),
+            // (the owner's own end leaves the note as it is, also behind a clean close)
+            Err(e) => {
+                assert!(closed);
+                let run = ended("Qwen3", Ok(()), Ok(()), Err(e), &teardown).unwrap_err();
+                assert_eq!((Some(run.to_string()), teardown.lock().unwrap().clone()), (told, note));
+            }
+        }
+    }
+    // The rows a failed read got to are told too, ahead of the readouts.
+    let teardown = crate::engine::direct_close::Teardown::default();
+    let read = answered(Err("completion timeout".into()), Err(READOUTS.into()), Some(4096), &teardown, |_| (), |_| ());
+    assert_eq!(read.unwrap_err().to_string(), both(&Failed::from("completion timeout").reading(4096).to_string()));
+    // A close that fails behind both keeps both in the note, in their order.
+    let why = teardown.lock().unwrap().clone().unwrap();
+    let run = ended("Qwen3", Ok(()), Err("D2H did not drain".into()), Err(why.clone().into()), &teardown);
+    let left = teardown.lock().unwrap().clone().unwrap();
+    assert_eq!(run.unwrap_err().to_string(), left);
+    assert!(left.starts_with(&why) && left.contains("D2H did not drain"), "{left}");
 }
 
 fn retire_readers(hooks: Result<()>, readers: Option<std::result::Result<(), String>>) -> Result<Option<()>> {
