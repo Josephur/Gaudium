@@ -2788,6 +2788,466 @@ class ProveWrapperTests(unittest.TestCase):
             finally:
                 dangling.unlink(missing_ok=True)
 
+    def test_bep_digest_length_binding_and_workspace_stability_reject_post_exit_drift(self) -> None:
+        def bep_file(path: Path, *, include_digest: bool = True) -> dict[str, str]:
+            entry: dict[str, str] = {"name": path.name, "uri": path.as_uri()}
+            if include_digest:
+                entry["digest"] = verify_mod.sha256_file(path)
+                entry["length"] = str(path.stat().st_size)
+            return entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "ws"
+            (ws / "src").mkdir(parents=True)
+            (ws / "BUILD.bazel").write_text("# fixture\n", encoding="utf-8")
+            (ws / "src" / "lib.rs").write_text("pub fn f() -> u32 { 1 }\n", encoding="utf-8")
+
+            # 1. Program mode: BEP carries digests + lengths for binary, verdict, theorem, logic.hashes.
+            prog_bin = t / "prog_out" / "bazel-out" / "k8-fastbuild" / "bin"
+            fx = self._write_proved_program_fixture(
+                prog_bin, target_name="direct_planner.program", crate="direct_planner", claims=17
+            )
+            target = "//:direct_planner.program"
+            prog_events = [
+                self._bep_cmdline_event(),
+                {
+                    "id": {"targetConfigured": {"label": target}},
+                    "configured": {"targetKind": "_binary rule"},
+                },
+                {
+                    "id": {"action": {}},
+                    "action": {
+                        "type": "RattleVerdict",
+                        "label": target,
+                        "success": True,
+                        "primaryOutput": bep_file(fx["verdict"]),
+                    },
+                },
+                {
+                    "id": {"action": {}},
+                    "action": {
+                        "type": "RattleTheorem",
+                        "label": target,
+                        "success": True,
+                        "primaryOutput": bep_file(fx["theorem"]),
+                    },
+                },
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            bep_file(fx["binary"]),
+                            bep_file(fx["logic_hashes"]),
+                        ]
+                    },
+                },
+                {
+                    "id": {"targetCompleted": {"label": target}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [bep_file(fx["binary"])],
+                        "outputGroup": [{"name": "default", "fileSets": [{"id": "0"}]}],
+                    },
+                },
+            ]
+            p_ok, r_ok = self._run_prove_with_bep(
+                t / "prog_ok",
+                prog_events,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": target,
+                    "RATTLE_PROVE_MODE": "program",
+                },
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            rep_ok = json.loads(r_ok.read_text(encoding="utf-8"))
+            self.assertTrue(rep_ok["workspace_sources_stable"])
+            self.assertEqual(rep_ok["workspace_sources_before_sha256"], rep_ok["workspace_sources_sha256"])
+            self.assertTrue(rep_ok["evidence_scope"]["all_checked_artifacts_bep_digest_bound"])
+            self.assertEqual(rep_ok["evidence_scope"]["artifacts_without_bep_digest"], [])
+            for key in ("binary", "verdict", "theorem", "logic_hashes"):
+                self.assertEqual(
+                    rep_ok["evidence_scope"]["bep_artifact_bindings"][key],
+                    {"bep_digest_verified": True, "bep_length_verified": True},
+                )
+
+            # Review repro: replace BOTH executable and `.verdict` with `/bin/true` (different
+            # length) after BEP was emitted, leaving `.theorem` and BEP intact -> MUST fail closed!
+            orig_bin_bytes = fx["binary"].read_bytes()
+            replacement_bytes = Path("/bin/true").read_bytes() if Path("/bin/true").is_file() else b"\x7fELF-replacement-binary" * 8
+            fx["binary"].write_bytes(replacement_bytes)
+            fx["verdict"].write_bytes(replacement_bytes)
+            p_sub_len, r_sub_len = self._run_prove_with_bep(
+                t / "prog_sub_len",
+                prog_events,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": target,
+                    "RATTLE_PROVE_MODE": "program",
+                },
+            )
+            self.assertNotEqual(p_sub_len.returncode, 0)
+            self.assertIn("does not match BEP length", p_sub_len.stderr)
+            rep_sub_len = json.loads(r_sub_len.read_text(encoding="utf-8"))
+            self.assertEqual(rep_sub_len["status"], "failed")
+            self.assertIsNone(rep_sub_len["binary_sha256"])
+            self.assertIsNone(rep_sub_len["verified_proof_kind"])
+            self.assertIsNone(rep_sub_len["evidence_scope"]["bep_artifact_bindings"])
+
+            # Same-length 1-byte substitution in BOTH executable and `.verdict` -> caught by digest!
+            same_len = bytearray(orig_bin_bytes)
+            same_len[-1] ^= 0xFF
+            fx["binary"].write_bytes(bytes(same_len))
+            fx["verdict"].write_bytes(bytes(same_len))
+            p_sub_sha, _ = self._run_prove_with_bep(
+                t / "prog_sub_sha",
+                prog_events,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": target,
+                    "RATTLE_PROVE_MODE": "program",
+                },
+            )
+            self.assertNotEqual(p_sub_sha.returncode, 0)
+            self.assertIn("does not match BEP digest", p_sub_sha.stderr)
+            fx["binary"].write_bytes(orig_bin_bytes)
+            fx["verdict"].write_bytes(orig_bin_bytes)
+
+            # Conflicting BEP digests for the same artifact fail closed.
+            conflict_events = [
+                *prog_events,
+                {
+                    "id": {"namedSet": {"id": "conflict"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            {
+                                "name": fx["binary"].name,
+                                "uri": fx["binary"].as_uri(),
+                                "digest": "0" * 64,
+                                "length": str(len(orig_bin_bytes)),
+                            }
+                        ]
+                    },
+                },
+            ]
+            p_conflict, _ = self._run_prove_with_bep(
+                t / "prog_conflict",
+                conflict_events,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": target,
+                    "RATTLE_PROVE_MODE": "program",
+                },
+            )
+            self.assertNotEqual(p_conflict.returncode, 0)
+            self.assertIn("conflicting BEP digests", p_conflict.stderr)
+
+            # Partial BEP digest coverage reports missing digests truthfully without overstating.
+            partial_events = [
+                prog_events[0],
+                prog_events[1],
+                prog_events[2],
+                prog_events[3],
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            bep_file(fx["binary"]),
+                            bep_file(fx["logic_hashes"], include_digest=False),
+                        ]
+                    },
+                },
+                prog_events[5],
+            ]
+            p_partial, r_partial = self._run_prove_with_bep(
+                t / "prog_partial",
+                partial_events,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": target,
+                    "RATTLE_PROVE_MODE": "program",
+                },
+            )
+            self.assertEqual(p_partial.returncode, 0, p_partial.stderr)
+            rep_partial = json.loads(r_partial.read_text(encoding="utf-8"))
+            self.assertFalse(rep_partial["evidence_scope"]["all_checked_artifacts_bep_digest_bound"])
+            self.assertEqual(rep_partial["evidence_scope"]["artifacts_without_bep_digest"], ["logic_hashes"])
+
+            # 2. Test mode: BEP binds script, test-list, harness, verdict, theorem, linked-theorem,
+            #    logic.hashes; testResult.testActionOutput omits digest (matching real Bazel 9.4.0).
+            test_target = "//:direct_planner_test"
+            t_paths, t_events, t_stdout = self._write_proved_test_fixture(
+                t / "tst_bind", target_name="direct_planner_test", crate="direct_planner"
+            )
+            t_events_bound = [
+                *t_events,
+                {
+                    "id": {"namedSet": {"id": "all_test_artifacts"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            bep_file(t_paths["script"]),
+                            bep_file(t_paths["test_list"]),
+                            bep_file(t_paths["harness"]),
+                            bep_file(t_paths["harness_verdict"]),
+                            bep_file(t_paths["harness_theorem"]),
+                            bep_file(t_paths["io_harness"]),
+                            bep_file(t_paths["linked_theorem"]),
+                            bep_file(t_paths["logic_hashes"]),
+                        ]
+                    },
+                },
+            ]
+            p_tok, r_tok = self._run_prove_with_bep(
+                t / "tst_bind_ok",
+                t_events_bound,
+                stdout_lines=t_stdout,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": test_target,
+                    "RATTLE_PROVE_MODE": "test",
+                },
+            )
+            self.assertEqual(p_tok.returncode, 0, p_tok.stderr)
+            rep_tok = json.loads(r_tok.read_text(encoding="utf-8"))
+            self.assertFalse(rep_tok["evidence_scope"]["all_checked_artifacts_bep_digest_bound"])
+            self.assertEqual(rep_tok["evidence_scope"]["artifacts_without_bep_digest"], ["test_log"])
+            self.assertTrue(rep_tok["evidence_scope"]["bep_artifact_bindings"]["harness"]["bep_digest_verified"])
+            self.assertTrue(rep_tok["evidence_scope"]["bep_artifact_bindings"]["test_script"]["bep_digest_verified"])
+
+            # Replacing runner script after BEP emission with a syntactically valid 2-line script
+            # fails closed via BEP digest/length binding.
+            orig_script = t_paths["script"].read_text(encoding="utf-8")
+            t_paths["script"].write_text(orig_script.replace("exec ", "exec  ", 1), encoding="utf-8")
+            p_tscript, _ = self._run_prove_with_bep(
+                t / "tst_bind_script_drift",
+                t_events_bound,
+                stdout_lines=t_stdout,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": test_target,
+                    "RATTLE_PROVE_MODE": "test",
+                },
+            )
+            self.assertNotEqual(p_tscript.returncode, 0)
+            self.assertIn("does not match BEP", p_tscript.stderr)
+            t_paths["script"].write_text(orig_script, encoding="utf-8")
+
+            # Replacing BOTH test harness and harness.verdict after BEP emission fails closed.
+            orig_harness = t_paths["harness"].read_bytes()
+            t_paths["harness"].write_bytes(orig_harness + b"X")
+            t_paths["harness_verdict"].write_bytes(orig_harness + b"X")
+            p_tharness, _ = self._run_prove_with_bep(
+                t / "tst_bind_harness_drift",
+                t_events_bound,
+                stdout_lines=t_stdout,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": test_target,
+                    "RATTLE_PROVE_MODE": "test",
+                },
+            )
+            self.assertNotEqual(p_tharness.returncode, 0)
+            self.assertIn("does not match BEP", p_tharness.stderr)
+            t_paths["harness"].write_bytes(orig_harness)
+            t_paths["harness_verdict"].write_bytes(orig_harness)
+
+            # 3. Concurrent workspace source edit during Bazel run fails closed in all 3 modes.
+            lib_bin = t / "lib_drift" / "bazel-out" / "k8-fastbuild" / "bin"
+            lib_bin.mkdir(parents=True)
+            lib_typ, _ = self._write_bound_pair(lib_bin, "gaudium_rt", 5)
+            lib_events = [
+                self._bep_cmdline_event(),
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [bep_file(lib_typ)]},
+                },
+            ]
+            for mode_name, mode_target, mode_events, mode_stdout in (
+                ("library", "//:gaudium_rt", lib_events, []),
+                ("program", target, prog_events, []),
+                ("test", test_target, t_events_bound, t_stdout),
+            ):
+                ws_mut = t / f"ws_mut_{mode_name}"
+                (ws_mut / "src").mkdir(parents=True)
+                src_file = ws_mut / "src" / "lib.rs"
+                src_file.write_text("pub fn f() -> u32 { 1 }\n", encoding="utf-8")
+                mutate_hook = (
+                    f"Path({str(src_file)!r}).write_text('pub fn f() -> u32 {{ 2 }}\\n', encoding='utf-8')\n"
+                )
+                p_mut, r_mut = self._run_prove_with_bep(
+                    t / f"run_mut_{mode_name}",
+                    mode_events,
+                    stdout_lines=mode_stdout,
+                    after_output=mutate_hook,
+                    extra_env={
+                        "RATTLE_PROVE_DIR": str(ws_mut),
+                        "RATTLE_PROVE_TARGET": mode_target,
+                        "RATTLE_PROVE_MODE": mode_name,
+                    },
+                )
+                self.assertNotEqual(p_mut.returncode, 0, mode_name)
+                self.assertIn("workspace sources changed during proof run", p_mut.stderr, mode_name)
+                rep_mut = json.loads(r_mut.read_text(encoding="utf-8"))
+                self.assertEqual(rep_mut["status"], "failed", mode_name)
+                self.assertFalse(rep_mut["workspace_sources_stable"], mode_name)
+                self.assertNotEqual(
+                    rep_mut["workspace_sources_before_sha256"],
+                    rep_mut["workspace_sources_sha256"],
+                    mode_name,
+                )
+                self.assertIsNone(rep_mut["verified_proof_kind"], mode_name)
+                self.assertIsNone(rep_mut["evidence_scope"]["bep_artifact_bindings"], mode_name)
+
+    def test_verify_and_prove_clear_stale_reports_on_bad_argv_and_closed_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            verify_bin = str(RATTLE_TOOLS / "verify")
+
+            # 1. Seeded --json-out is removed on malformed argv, unknown options, and missing required flags.
+            for label, argv_tail in (
+                ("bad_jobs_type", ["--json-out", "{out}", "--jobs", "oops"]),
+                ("unknown_opt_eq", ["--json-out={out}", "--no-such-flag"]),
+                ("missing_bazel_root", ["--json-out", "{out}"]),
+                ("abbrev_rejected", ["--json-out", "{out}", "--jobs", "2", "--bazel-ro", str(t)]),
+            ):
+                out_file = t / f"stale_{label}.json"
+                out_file.write_text('{"status": "passed", "stale": true}\n', encoding="utf-8")
+                argv = [verify_bin, *(tok.format(out=str(out_file)) for tok in argv_tail)]
+                proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 2, f"{label}: {proc.stderr}")
+                self.assertFalse(
+                    out_file.exists(),
+                    f"seeded --json-out survived malformed argv ({label})",
+                )
+
+            # `--help` exits 0 and does not delete an existing file named after `--json-out`.
+            help_keep = t / "keep_on_help.json"
+            help_keep.write_text('{"keep": true}\n', encoding="utf-8")
+            p_help = subprocess.run(
+                [verify_bin, "--help", "--json-out", str(help_keep)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_help.returncode, 0)
+            self.assertTrue(help_keep.is_file())
+
+            # 2. Closed stdout (`1>&-`) on `verify --inspect-binary` fails without publishing --json-out.
+            target_bin = "/bin/true" if Path("/bin/true").is_file() else sys.executable
+            if shutil.which("readelf"):
+                closed_out = t / "closed_stdout_verify.json"
+                closed_out.write_text('{"status": "passed", "stale": true}\n', encoding="utf-8")
+                p_closed = subprocess.run(
+                    [
+                        "sh",
+                        "-c",
+                        '"$1" --inspect-binary "$2" --json-out "$3" 1>&-',
+                        "sh",
+                        verify_bin,
+                        target_bin,
+                        str(closed_out),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p_closed.returncode, 0)
+                self.assertFalse(
+                    closed_out.exists(),
+                    "verify must not leave or publish --json-out when stdout fails",
+                )
+
+            # 3. Closed stdout (`1>&-`) on `prove` fails without publishing RATTLE_PROVE_REPORT or leaking tmp.
+            lib_bin = t / "closed_prove_out" / "bazel-out" / "k8-fastbuild" / "bin"
+            lib_bin.mkdir(parents=True)
+            typing_f, _ = self._write_bound_pair(lib_bin, "gaudium_rt", 3)
+            events = [
+                self._bep_cmdline_event(),
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [{"uri": typing_f.as_uri()}]},
+                },
+            ]
+            run_dir = t / "closed_prove_run"
+            run_dir.mkdir()
+            info = make_fake_checkout(run_dir / "tc", with_stdlib=False)
+            bep_src = run_dir / "bep_template.json"
+            write_bep(bep_src, events)
+            fake_bazel = run_dir / "fake_bazel.py"
+            fake_bazel.write_text(
+                "#!/usr/bin/env python3\n"
+                "import shutil, sys\n"
+                "for a in sys.argv[1:]:\n"
+                '    if a.startswith("--build_event_json_file="):\n'
+                f'        shutil.copyfile({str(bep_src)!r}, a.split("=", 1)[1])\n'
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_bazel.chmod(0o755)
+            prove_report = t / "closed_stdout_prove.json"
+            prove_report.write_text('{"status": "passed", "stale": true}\n', encoding="utf-8")
+            env = {
+                **os.environ,
+                "RATTLE_HOME": str(info["rattle_home"]),
+                "GAUDIUM_OPENRATTLE_COMMIT": str(info["commit"]),
+                "GAUDIUM_OPENRATTLE_COMPILER_SHA256": str(info["compiler_sha"]),
+                "RATTLE_PROOFS": str(run_dir / "proofs"),
+                "BAZEL": str(fake_bazel),
+                "RATTLE_PROVE_REPORT": str(prove_report),
+                "JOBS": "2",
+            }
+            p_prove_closed = subprocess.run(
+                ["sh", "-c", '"$1" 1>&-', "sh", str(RATTLE_TOOLS / "prove")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_prove_closed.returncode, 0)
+            self.assertFalse(
+                prove_report.exists(),
+                "prove must not leave or publish report when stdout fails",
+            )
+            self.assertEqual(list((run_dir / "proofs" / "tmp").glob("prove-*")), [])
+
+            # 4. Direct `verdict.py` invocation with closed stdout (`1>&-`) does not write report file.
+            bep_file = t / "direct.bep.json"
+            bep_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            log_file = t / "direct.log"
+            log_file.write_text("INFO: Build completed successfully\n", encoding="utf-8")
+            direct_rep = t / "direct_closed_report.json"
+            ws_dir = t / "direct_ws"
+            ws_dir.mkdir()
+            ws_sha = verify_mod.sha256_workspace_inputs(ws_dir)
+            p_verdict_closed = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    'python3 "$1" library "$2" "$3" 0 //:gaudium_rt "$4" "$5" "$6" "$7" '
+                    '"@rattle//:bootstrapped" "$8" "$9" "${10}" 1>&-',
+                    "sh",
+                    str(RATTLE_TOOLS / "verdict.py"),
+                    str(log_file),
+                    str(bep_file),
+                    str(ws_dir),
+                    str(REPO_ROOT),
+                    "a" * 40,
+                    "b" * 64,
+                    str(direct_rep),
+                    PROOF_STAMP,
+                    ws_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_verdict_closed.returncode, 0)
+            self.assertFalse(
+                direct_rep.exists(),
+                "verdict.py must not write staged report when stdout fails",
+            )
+
 
 class DisassemblyNegativeAndElfTests(unittest.TestCase):
     AVX2_BODY = textwrap.dedent(

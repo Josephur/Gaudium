@@ -152,6 +152,7 @@ if [ "$prove_mode" = "test" ]; then
 fi
 
 s=$(date +%s%N)
+sources_before=$(python3 "$here/verdict.py" --fingerprint-workspace "$prove_dir_abs") || die "cannot fingerprint workspace sources"
 nice -n 10 "$bazel_bin" \
   --bazelrc="$here/proof-cache.bazelrc" \
   --output_user_root="$RATTLE_PROOFS" \
@@ -165,7 +166,7 @@ echo "exit $r in ${elapsed_ms} ms, log $log"
 python3 "$here/verdict.py" \
   "$prove_mode" "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
   "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
-  "$staged_report" "$RATTLE_COMPILER_STAMP"
+  "$staged_report" "$RATTLE_COMPILER_STAMP" "$sources_before"
 result=$?
 
 publish_file() {
@@ -189,7 +190,7 @@ publish_file() {
 if [ -n "$log_dest" ]; then
   publish_file "$log" "$log_dest" "log"
 fi
-if [ -n "$prove_report" ] && [ -f "$staged_report" ]; then
+if [ -n "$prove_report" ] && [ -s "$staged_report" ]; then
   publish_file "$staged_report" "$prove_report" "report"
 fi
 exit "$result"
