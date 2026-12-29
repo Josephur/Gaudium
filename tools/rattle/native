@@ -3,7 +3,6 @@
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 import identity  # noqa: E402
+import native_sdk  # noqa: E402
 
 ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
 # Dependency order. The last crate is the entry point. Use the original Rust
@@ -20,44 +20,79 @@ ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
+TEXT = ("gaudium_text", "text/src/lib.rs")
+PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
+VIDEO = ("gaudium_video", "video/src/lib.rs")
+ENGINE_LIB = "gaudium"
+CLI = "gaudium_cli"
+ASSEMBLY = (
+    "card/src/synapse/xfer/stream_x86_64.s",
+    "src/prompt_store/crc_x86_64.S",
+    "src/engine/w4/pack/tile_x86_64.S",
+    "src/vision/cpu_x86_64.S",
+    "src/vision/resize_x86_64.S",
+    "src/vision/host_vit/microkernel_x86_64.S",
+)
+TABLE_BYTES = 16 << 20
 MEDIA = [
     SNAPSHOT,
     FILES,
     BOTH,
     ("gaudium_base", "base/src/openrattle_media.rs"),
-    ("gaudium_pictures", "pictures/src/lib.rs"),
+    PICTURES,
 ]
 DECODER_CHECK = "gaudium_decoder_check"
 PROGRAMS = {
+    "gaudium": [
+        SNAPSHOT, FILES, TEXT, BOTH,
+        ("gaudium_base", "base/src/lib.rs"),
+        PICTURES, VIDEO,
+        ("gaudium_card", "card/src/lib.rs"),
+        (ENGINE_LIB, "src/lib.rs"),
+        (CLI, "src/main.rs"),
+    ],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "checkpoint": [
         SNAPSHOT,
         FILES,
-        ("gaudium_text", "text/src/lib.rs"),
+        TEXT,
         ("gaudium_tokens", "src/cli/tokens.rs"),
         ("gaudium_checkpoint", "checkpoint/src/main.rt"),
     ],
     "host-check": [*MEDIA, ("gaudium_host_check", "pictures/tests/host_contract.rs")],
     "decoder-check": [
         *MEDIA,
-        ("gaudium_video", "video/src/lib.rs"),
+        VIDEO,
         (DECODER_CHECK, "video/tests/decoder_process.rs"),
     ],
 }
 
 
 def source_hash(crates):
-    digest = hashlib.sha256()
+    # Cover complete module trees, including data read by include_str! and
+    # assembly. Test and tool entry points share directories with other tools.
+    files = set()
     for name, entry in crates:
         root = ENGINE / entry
-        files = [root] if name == "gaudium_tokens" else sorted(
-            p for p in root.parent.rglob("*") if p.suffix in {".rs", ".rt"} and p.is_file()
-        )
+        if name == "gaudium_tokens" or root.parent.name == "tests":
+            files.add(root)
+        else:
+            files.update(p for p in root.parent.rglob("*") if p.is_file())
         if name == "gaudium_pictures":
-            files.append(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
-        for path in files:
-            digest.update(f"{identity.sha256_file(path)}  {path.relative_to(ENGINE.parent)}\n".encode())
-    return digest.hexdigest()
+            files.add(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
+        if name == ENGINE_LIB:
+            files.update(ENGINE / path for path in ASSEMBLY)
+            files.add(ENGINE / "Cargo.toml")
+            files.add(ENGINE.parent / "third_party/gguf-iq-grids/grids.rs")
+            files.add(ENGINE.parent / "ui/observatory/replay.json")
+    return identity.sha256_tree(ENGINE.parent, [p.relative_to(ENGINE.parent) for p in files])
+
+
+def driver_hash():
+    here = Path(__file__).resolve()
+    return identity.sha256_tree(here.parent, [
+        Path(here.name), Path("native_sdk.py"), Path("identity.py"), Path("openrattle.pin"),
+    ])
 
 
 def check_process_abi(cc):
@@ -68,26 +103,58 @@ def check_process_abi(cc):
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#include <stddef.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <signal.h>
+#include <errno.h>
 #if !defined(__linux__) || !defined(__x86_64__)
 #error The native process backend requires Linux x86-64
 #endif
+#if !defined(__GLIBC__) || !__GLIBC_PREREQ(2, 39)
+#error The native process backend requires pidfd_spawn of glibc 2.39
+#endif
+#include <sys/pidfd.h>
 #define FITS(T) _Static_assert(sizeof(T) <= 512 && _Alignof(T) <= 8, #T)
 FITS(posix_spawnattr_t);
 FITS(posix_spawn_file_actions_t);
 FITS(sigset_t);
+_Static_assert(F_DUPFD_CLOEXEC == 1030 && F_SETFD == 2 && FD_CLOEXEC == 1, "descriptor flags");
+_Static_assert(SYS_pidfd_send_signal == 424 && _IOWR(0xFF, 11, char[64]) == 0xC040FF0B, "process handles");
+#ifdef PIDFD_GET_INFO
+_Static_assert(_IOC_TYPE(PIDFD_GET_INFO) == 0xFF && _IOC_NR(PIDFD_GET_INFO) == 11, "handle information");
+_Static_assert(PIDFD_INFO_SIZE_VER0 == 64 && PIDFD_INFO_PID == 1, "handle information");
+_Static_assert(offsetof(struct pidfd_info, mask) == 0 && offsetof(struct pidfd_info, pid) == 16, "handle information");
+#endif
+static int (*const spawn_with_handle)(int *restrict, const char *restrict, const posix_spawn_file_actions_t *restrict,
+    const posix_spawnattr_t *restrict, char *const[restrict], char *const[restrict]) = pidfd_spawn;
+_Static_assert(sizeof(siginfo_t) == 128 && offsetof(siginfo_t, si_code) == 8, "wait information");
+_Static_assert(offsetof(siginfo_t, si_pid) == 16 && offsetof(siginfo_t, si_status) == 24, "wait information");
+_Static_assert(P_PIDFD == 3 && WNOHANG == 1 && WEXITED == 4 && sizeof(id_t) == 4, "wait by handle");
+_Static_assert(CLD_EXITED == 1 && CLD_KILLED == 2 && CLD_DUMPED == 3, "wait codes");
+_Static_assert(ESRCH == 3 && ECHILD == 10, "errors");
 _Static_assert(POSIX_SPAWN_SETSIGDEF == 4 && POSIX_SPAWN_SETSIGMASK == 8, "spawn flags");
 _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, "process ABI");
 _Static_assert(SIGPIPE == 13 && SIGTERM == 15 && SIGKILL == 9 && O_WRONLY == 1, "signals and IO");
 """)
 
 
-def compile_program(crates, tool, work, binary):
+def compile_program(crates, tool, work, binary, sdk=None):
     compiler = tool["RATTLE_COMPILER"]
     cc = os.environ.get("CC", "cc")
     if BOTH in crates:
         check_process_abi(cc)
     interfaces, objects, exports = [], [], []
+    host_objects = []
+    if sdk is not None:
+        host_objects = [sdk / native_sdk.ADAPTER, *[Path("gaudium") / path for path in ASSEMBLY]]
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            sys.exit("The native gaudium build needs Python 3.11 or later to read Cargo.toml")
+        with (ENGINE / "Cargo.toml").open("rb") as manifest:
+            version = tomllib.load(manifest)["package"]["version"]
 
     def include(path):
         interfaces.extend(["--interface", path.with_suffix(".rti"),
@@ -96,22 +163,30 @@ def compile_program(crates, tool, work, binary):
         exports.append(path.with_suffix(".rtg"))
 
     def run(*command):
-        subprocess.run(command, cwd=ENGINE, check=True)
+        subprocess.run(command, cwd=ENGINE.parent, check=True)
 
     for name in tool["RATTLE_STD_CRATES"].split():
         include(Path(tool["RATTLE_LIBRARY"]) / name / name)
     for name, entry in crates:
+        if sdk is not None and name == BOTH[0]:
+            for lib in native_sdk.CRATES:
+                include(sdk / lib)
         print(f"OpenRattle {name}", file=sys.stderr)
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
-        if name in {"gaudium_base", "gaudium_both"}:
+        # Keep the explicit ./ prefix. The frontend checks it against the
+        # source folder as written, and embeds input paths in the object.
+        args.extend(["--source-folder", f"{name}/."])
+        entry = f"./gaudium/{entry}"
+        if name in {"gaudium_base", "gaudium_both", "gaudium_card", ENGINE_LIB, CLI}:
             args.extend(["--feature", f"{name}/openrattle-native"])
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
             # Only the contract can spawn intentionally misbehaving decoders.
             args.extend(["--feature", f"{name}/test-support"])
-        if name == "gaudium_pictures":
-            # Core14 metrics are shared data under the repository root.
-            args.extend(["--source-folder", f"{name}/{ENGINE.parent}"])
-            entry = ENGINE / entry
+        if sdk is not None:
+            args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}",
+                         "--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
+        if name == CLI and os.environ.get("GAUDIUM_BUILD_COMMIT"):
+            args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
         base = work / name
         run(compiler, "interface", *args, "--codegen-output", base.with_suffix(".rtc"),
             "--output", base.with_suffix(".rti"), entry)
@@ -126,10 +201,10 @@ def compile_program(crates, tool, work, binary):
     name = crates[-1][0]
     imports, image = work / "imports.o", work / "host"
     run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
-    run(cc, "-fPIE", "-pie", imports, "-lm", "-ldl", "-pthread", "-o", image)
+    run(cc, "-fPIE", "-pie", imports, *host_objects, "-lm", "-ldl", "-pthread", "-o", image)
     # The default 256 MiB table counts against the decoder's data limit
     # before it can allocate its first frame. Keep the sandbox unchanged.
-    limits = ["--table-space", str(16 << 20)] if name == DECODER_CHECK else []
+    limits = ["--table-space", str(TABLE_BYTES)] if name in {DECODER_CHECK, CLI} else []
     run(compiler, "link", "--unproved", *limits, "--crate-name", name, "--image", image,
         "--output", binary, *objects)
 
@@ -137,26 +212,44 @@ def compile_program(crates, tool, work, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", choices=PROGRAMS)
+    parser.add_argument("--sdk", type=Path, help="directory produced by the G2CFirm OpenRattle SDK build")
     args = parser.parse_args()
+    if (args.program == "gaudium") != (args.sdk is not None):
+        parser.error("--sdk is required only for gaudium")
     report, tool = identity.inspect_toolchain(mode="build")
+    print("Native OpenRattle binaries require a Linux x86-64-v3 host", file=sys.stderr)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
     sources = source_hash(crates)
+    driver = driver_hash()
     with tempfile.TemporaryDirectory(dir=target) as tmp:
         work = Path(tmp)
-        binary = work / f"gaudium-{args.program}"
-        compile_program(crates, tool, work, binary)
-        if sources != source_hash(crates):
+        sdk = native_sdk.stage(args.sdk, tool, work) if args.sdk is not None else None
+        binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
+        compile_program(crates, tool, work, binary, sdk)
+        if sources != source_hash(crates) or driver != driver_hash():
             raise SystemExit("source changed during compilation, retry the build")
+        current, _ = identity.inspect_toolchain(mode="build")
+        if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")):
+            raise identity.IdentityError("OpenRattle inputs changed during compilation")
         info = {
             "program": args.program,
+            "processor": "x86-64-v3",
             "link": "openrattle-native-unproved",
             "source_sha256": sources,
             "binary_sha256": identity.sha256_file(binary),
             "driver_sha256": identity.sha256_file(Path(__file__)),
+            "recipe_sha256": driver,
             "toolchain": {key: report[key] for key in ("source", "compiler", "stdlib")},
         }
+        if sdk:
+            info["sdk"] = {"source_sha256": native_sdk.SOURCE,
+                           "artifacts_sha256": native_sdk.ARTIFACTS}
+            info["assembly"] = {path: identity.sha256_file(ENGINE / path) for path in ASSEMBLY}
+            info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
+        if crates[-1][0] in {CLI, DECODER_CHECK}:
+            info["table_bytes"] = TABLE_BYTES
         manifest = binary.with_suffix(".json")
         manifest.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n")
         # Concurrent builders may share a target. Serialize the two renames

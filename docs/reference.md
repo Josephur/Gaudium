@@ -18,6 +18,28 @@ To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
 commit both.
 
+## Native engine and CLI
+
+Build the three host libraries with the [G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK) and the same pinned OpenRattle checkout as the engine. Use Linux x86-64-v3, glibc 2.39 or newer, a C compiler and Python 3.11 or newer. The native compiler can emit AVX2 instructions even outside the assembly kernels. The host and operating system must support this instruction set.
+
+From the project root, set `RATTLE_HOME` to the pinned compiler checkout and `SDK_SOURCE` to the matching SDK checkout. The SDK output directory must be new.
+
+```sh
+work=$(mktemp -d)
+python3 -B "$SDK_SOURCE/scripts/openrattle_sdk.py" "$work/sdk"
+engine=$(tools/rattle/native gaudium --sdk "$work/sdk")
+"$engine" --help
+"$engine"
+checkpoint=$(tools/rattle/native checkpoint)
+tools/rattle/check-checkpoint "$checkpoint" "$engine"
+decoder=$(tools/rattle/native decoder-check)
+"$decoder" --engine "$engine"
+```
+
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget.
+
+The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
+
 ## Native checkpoint tool
 
 With `RATTLE_HOME` pointing to the pinned OpenRattle source checkout, run `tools/rattle/native checkpoint` at the repository root. The last line names the binary. The driver compiles the shared files, text, token-ID parsing and frozen decision sources directly with OpenRattle. It uses the system C linker for the host image and writes a JSON build record beside the executable. Cargo and a device installation are unnecessary for this tool.
