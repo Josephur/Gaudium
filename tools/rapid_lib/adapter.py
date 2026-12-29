@@ -231,6 +231,16 @@ def export(tree, rev, target):
     binary.write_text(MAIN)
 
 
+def check(tree, rev):
+    """Type-check the engine of one revision with the runner added. Nothing is kept."""
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp)
+        export(tree, rev, target)
+        done = subprocess.run(["cargo", "check", "--locked", "-p", "gaudium", "--bin", "rapid-stage"], cwd=target / "gaudium")
+        if done.returncode:
+            raise ValueError(f"{rev[:12]} does not compile with the runner added. Fit the adapter and the runner to this engine")
+
+
 def build(tree, rev, dest):
     """Cargo checks the exported engine and dependency identities on cache misses."""
     dest = Path(dest).resolve()

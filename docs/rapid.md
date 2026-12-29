@@ -95,7 +95,7 @@ tools/rapid doctor
 tools/rapid run both --model flash --prepare-only
 ```
 
-`plan` checks the list offline. `doctor` checks the selected engine's hooks. `--prepare-only` checks the actual model, kernels, token count and per-card memory on a configured site. It prints the formats the engine resolves for the load. Where the site has run this kind of round before, it also prints the card time the plan needs and the `--minutes` that covers it. None requests a card or measures speed.
+`plan` checks the list offline. `doctor` checks the selected engine's hooks. `doctor --compile` also type-checks that engine with the runner added. It takes some minutes and keeps nothing. `--prepare-only` checks the actual model, kernels, token count and per-card memory on a configured site. It prints the formats the engine resolves for the load. Where the site has run this kind of round before, it also prints the card time the plan needs and the `--minutes` that covers it. None requests a card or measures speed.
 
 **Formats.** `--kv` sets the K/V format. The engine chooses the weight formats for the load, and Rapid cannot change them. One-card Nano runs its experts in FP8 beside BF16 dense weights. The single-card models load BF16 weights. The report repeats the resolved formats in its `Engine settings` line. Name them with every number.
 
