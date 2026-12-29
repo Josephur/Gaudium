@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Reproduce a single benign contrast from a single-lane Gemma 4 card capture.
+"""Fit a single benign contrast from a single-lane decode capture.
 
-It fits a directory that an earlier release recorded: `taps.bin` with the step
-rows of the study's five prompts, and `rows-<n>.bf16` with their prompt rows. No
-present server records them. See docs/steering.md for the protocol.
+Use `taps.bin` with the step rows of the study's five prompts. Qwen3 and Gemma 4
+Direct can record these rows. The original Gemma 4 prompt fit also uses the
+archived `rows-<n>.bf16` prompt rows. See docs/steering.md for the protocol.
 """
 import argparse
 import base64
