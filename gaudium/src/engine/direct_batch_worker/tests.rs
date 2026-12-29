@@ -1727,6 +1727,103 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
 }
 
 #[test]
+fn batch_worker_process_receives_each_alias_load() {
+    use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+
+    const CASE: &str = "GAUDIUM_TEST_WORKER_ALIAS";
+    const TEST: &str = "engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load";
+    const PROFILE: WorkerProfile = WorkerProfile {
+        version: u64::from_le_bytes(*b"ALIASES1"),
+        worker_arg: "--test-alias-worker",
+        long_name: "Alias worker test",
+        short_name: "Alias worker",
+        environment: Environment::Inherited,
+        predicted_position: false,
+        dense_conversion: true,
+    };
+
+    let settings = |alias: &str| {
+        let mut cfg = EngineConfig::new("shared-checkpoint".into(), "kernels".into());
+        if alias == "compressed" {
+            (cfg.max_ctx, cfg.lanes, cfg.prefix_slots) = (16384, 4, 8);
+            cfg.precision = WeightPrecision::Fp8All;
+            cfg.fp8_act = Some("compressed.act".into());
+            cfg.fp8_cache = Some("compressed-weights".into());
+            cfg.kv_fp8_values = Some(true);
+        } else {
+            assert_eq!(alias, "plain");
+            (cfg.max_ctx, cfg.lanes, cfg.prefix_slots) = (8192, 2, 0);
+            cfg.precision = WeightPrecision::Bf16;
+            cfg.kv_fp8_values = Some(false);
+            cfg.no_cache = true;
+        }
+        cfg.cache_dir = Some(PathBuf::from(alias));
+        cfg
+    };
+    if let Ok(alias) = std::env::var(CASE) {
+        let expected = settings(&alias);
+        let card = crate::engine::direct_hbm::TestFixture::from_cards(
+            &[("02:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        crate::engine::direct_hbm::with_test_probes(card, || {
+            serve_worker_in(PROFILE, |opening, _| {
+                let cfg = opening.cfg;
+                assert_eq!(cfg.model_dir, expected.model_dir);
+                assert_eq!(cfg.max_ctx, expected.max_ctx);
+                assert_eq!(cfg.lanes, expected.lanes);
+                assert_eq!(cfg.prefix_slots, expected.prefix_slots);
+                assert_eq!(cfg.precision, expected.precision);
+                assert_eq!(cfg.kv_dtype, KvDtype::KvBf16);
+                assert_eq!(cfg.kv_fp8_values, expected.kv_fp8_values);
+                assert_eq!(cfg.fp8_act, expected.fp8_act);
+                assert_eq!(cfg.fp8_cache, expected.fp8_cache);
+                assert_eq!(cfg.cache_dir, expected.cache_dir);
+                assert_eq!(cfg.no_cache, expected.no_cache);
+                // The normal worker would acquire the device here.
+                Err("alias settings received".into())
+            })
+        }).unwrap();
+        return;
+    }
+
+    for alias in ["plain", "compressed"] {
+        let cfg = settings(alias);
+        let mut spec = crate::engine::qwen4::tests::spec_35b();
+        spec.fp8_weights = alias == "compressed";
+        spec.fp8_moe_experts = alias == "compressed";
+        spec.fp8_values = alias == "compressed";
+        spec.kv_dtype = KvDtype::KvBf16;
+        let (socket, worker) = UnixStream::pair().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        socket.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut link = Link::new(socket).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CASE, alias)
+            .stdin(std::process::Stdio::from(OwnedFd::from(worker)))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let reply = (|| -> io::Result<_> {
+            client::send_open_frame(&mut link, PROFILE, direct_owner::OPEN, &cfg, cfg.lanes, false, false, None, None, &spec)?;
+            Ok((link.code()?, link.recv_text()?))
+        })();
+        if reply.is_err() {
+            let _ = child.kill();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "worker failed for {alias}: {reply:?}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(reply.unwrap(), (ERROR, "alias settings received".into()), "{alias}");
+    }
+}
+
+#[test]
 fn batch_open_frame_carries_hbm_limit_and_clears_cards() {
     const PROFILE: WorkerProfile = WorkerProfile {
         version: u64::from_le_bytes(*b"HBMCAP01"),
