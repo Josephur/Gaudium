@@ -11,6 +11,7 @@ mod direct;
 mod generate;
 mod options;
 mod serve;
+mod tokens;
 mod turn;
 mod usage;
 mod usage_generate;

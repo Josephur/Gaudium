@@ -2,7 +2,7 @@
 //! of their slot writes them ([`RowsPlan::idle`]). They are zeros (`direct_rows_zero_gaudi2.c`), so no call
 //! reads what an earlier launch left, and the SDK takes a read only where the program wrote all of it.
 use super::*;
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 use g2cf_exec::{
     packets::PacketError,
     tpc::{

@@ -7,11 +7,7 @@ use crate::{
         },
         tests::spec_35b,
     },
-    synapse::{
-        ffi::SynDataType,
-        graph::{GraphBuilder, NodeIoView, TensorId},
-        ops::u32_params,
-    },
+    graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, NodeIoView, TensorId},
 };
 use g2cf_exec::{
     arena::{Arena, Span, SRAM_BYTES},

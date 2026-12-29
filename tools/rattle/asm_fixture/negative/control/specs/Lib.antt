@@ -1,0 +1,9 @@
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use imm, mov, rax, ret
+from std.List use [], ◌∷◌
+
+abbrev pub tag_body : Body
+tag_body = record {
+  code = mov rax (imm 0x1357_2468) ∷ ret ∷ [];
+  Claims = Unit;
+}

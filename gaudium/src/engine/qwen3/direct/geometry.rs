@@ -3,7 +3,7 @@
 //! all take them from here, so that no model's own numbers are written into them.
 use super::{layout, Result};
 pub(super) use crate::engine::direct_pages::joint::Heads;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Geometry {

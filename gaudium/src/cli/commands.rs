@@ -170,11 +170,7 @@ pub(super) fn inspect_model(dir: &Path) -> Result<(), String> {
 
 pub(super) fn run_tokenize(dir: &Path, text: &str) -> Result<(), String> {
     let tok = gaudium::model_text::ModelText::open(dir)?.tokenizer()?;
-    let ids = tok.encode(text, true);
-    let decoded = tok.decode(&ids, false);
-    println!("vocab={} tokens={}", tok.vocab_size(), ids.len());
-    println!("ids={ids:?}");
-    println!("decoded={decoded:?}");
+    super::tokens::print_tokenization(&tok, text);
     Ok(())
 }
 
