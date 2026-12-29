@@ -993,7 +993,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
-    if turn.explicit_task() {
+    // A managed server validates names once its saved aliases have been restored.
+    if turn.explicit_task() && !gaudium::server::registry_managed() {
         if models.is_empty() {
             return Err("missing --model <checkpoint> (or GAUDIUM_MODEL env var)".into());
         }
@@ -1002,9 +1003,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 .into_iter().flatten(),
         );
         for id in alias_ids {
-            if !models.iter().any(|model| model.id == *id) {
-                return Err(format!("unknown model alias '{id}'. Register it with --model {id}=<checkpoint>"));
-            }
+            gaudium::server::require_model_alias(&models, id)?;
         }
     }
     let legacy_front = (!turn.explicit_task())
