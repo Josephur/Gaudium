@@ -14,14 +14,13 @@
 use super::lower::{self, Lowered};
 use super::prompt::Slot;
 use crate::engine::inkling2::{
-    ik_graph, ik_linear,
+    ik_graph_ir, ik_linear,
     mtp::{self, MtpConfig, MtpGeom, MtpPacker, MtpTap, StMtp, MTP_FILE},
     IkDims,
 };
 use crate::engine::shared::spec::WidthPolicy;
+use crate::graph::{DataType as SynDataType, GraphBuilder};
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::GraphBuilder;
 use g2cf_exec::arena::Span;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,7 +29,7 @@ type Result<T> = std::result::Result<T, String>;
 
 /// The draft counts of a load that is asked for none: checks of 8, 4 and 2 rows. A check step reads up
 /// to eight experts a row, so one of fewer rows is much cheaper.
-pub(super) const COUNTS: [u64; 3] = [7, 3, 1];
+pub(super) const COUNTS: [u64; 3] = crate::engine::inkling2::DIRECT_MTP_WIDTHS;
 
 /// Chooses the drafts of a request's steps between `counts`, by the acceptance seen so far and
 /// what the load's steps took ([`super::pace::Pace::drafts`]). One count is a fixed one; between several, a plain step is a choice too.
@@ -92,12 +91,12 @@ pub(super) fn block(g: &MtpGeom, nch: u64, rows: u64, lanes: usize) -> Result<Lo
 
 /// The context of `rows` rows.
 pub(super) fn context(g: &MtpGeom, rows: u64) -> Result<Lowered> {
-    lowered(&mtp::build_ctx_graph(g, rows, &[]))
+    lowered(&mtp::build_ctx_graph_ir(g, rows, &[]))
 }
 
 /// The fold of `rows` rows of the unembedding with the recurrent head's output map.
 pub(super) fn fold(g: &MtpGeom, rows: u64) -> Result<Lowered> {
-    let mut gb = ik_graph(format!("g_ikd_fold_T{rows}"), &[]);
+    let mut gb = ik_graph_ir(format!("g_ikd_fold_T{rows}"), &[]);
     let u = gb.add_persistent_tensor("W_head", SynDataType::Bf16, &[g.c.hid, rows]);
     let _ = ik_linear(&mut gb, u, "mtw_howT", g.c.hid, g.c.rank, rows, "mtw_fold");
     lowered(&gb)
@@ -156,7 +155,7 @@ pub(super) fn step_names(g: &MtpGeom, d: &IkDims, l: &Lowered, bufs: &BTreeMap<S
 /// `unembed . hidden_out.b`, the part of every bias row that depends on no token: `head` is the
 /// unembedding (`[rows, hid]` BF16), `b` the bias. The host adds each row in one order, so every load
 /// makes the same bits.
-fn head_bias(head: &[u8], b: &[u8]) -> Vec<u8> {
+fn head_bias(head: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     let f = |v: &[u8]| -> Vec<f32> { v.as_chunks::<2>().0.iter().map(|&x| crate::fp8::bf16_to_f32(u16::from_le_bytes(x))).collect() };
     let b = f(b);
     let (row, threads) = (2 * b.len(), std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16));
@@ -170,9 +169,18 @@ fn head_bias(head: &[u8], b: &[u8]) -> Vec<u8> {
         }
         crate::fp8::f32_to_bf16_rne(sums.iter().sum()).to_le_bytes()
     };
-    std::thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         let parts: Vec<_> = head.chunks(part).map(|p| s.spawn(move || p.chunks_exact(row).flat_map(dot).collect::<Vec<u8>>())).collect();
-        parts.into_iter().flat_map(|p| p.join().expect("a sum of products does not panic")).collect()
+        let mut bytes = Vec::new();
+        for part in parts {
+            let part = crate::threads::wait(part);
+            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            let part = part.expect("a sum of products does not panic");
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            let part = part?;
+            bytes.extend(part);
+        }
+        Ok(bytes)
     })
 }
 
@@ -191,7 +199,7 @@ pub(super) fn weights(store: &SafetensorsStore, g: &MtpGeom, names: &[&str], hea
             Some(v) => put(name, v)?,
             None if name == "mtw_bf" => {
                 let b = packer.pack("mtw_hob")?.ok_or("a drafter without the bias of its output map")?;
-                put(name, head_bias(head, &b))?;
+                put(name, head_bias(head, &b)?)?;
             }
             None => (),
         }
@@ -360,7 +368,7 @@ pub(super) mod tests {
         let head: Vec<u8> = (0..5).flat_map(|r| (0..32).flat_map(move |c| bf((r + 1) as f32 * if c % 2 == 0 { 1.0 } else { -0.5 }))).collect();
         let b: Vec<u8> = (0..32).flat_map(|_| bf(2.0)).collect();
         let want: Vec<u8> = (0..5).flat_map(|r| bf((r + 1) as f32 * 16.0)).collect();
-        assert_eq!(head_bias(&head, &b), want);
+        assert_eq!(head_bias(&head, &b).unwrap(), want);
     }
 
     /// A drafter's window may ask for a ring longer than a page of the global caches: every head of that

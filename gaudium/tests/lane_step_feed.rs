@@ -161,10 +161,8 @@ fn every_engine_with_prefix_reuse_reports_prompt_cached() {
             }
         }
     }
-    // Direct single-stream engines (gemma4, muse_glimmer, qwen3, qwen4) and NemoChonk lanes;
-    // Direct multi-lane batch workers report cached rows via LaneOut::PromptRead in
-    // direct_batch_worker/client.rs.
+    // qwen3 + inkling2 (both single-stream and lanes)
     assert!(checked_single >= 2, "only {checked_single} single-stream prefix-reuse engines found");
-    assert!(checked_lanes >= 1, "only {checked_lanes} lane prefix-reuse engines found");
+    assert!(checked_lanes >= 2, "only {checked_lanes} lane prefix-reuse engines found");
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

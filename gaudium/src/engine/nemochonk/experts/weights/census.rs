@@ -23,6 +23,26 @@ pub(crate) struct Census {
     key: [u8; 32],
 }
 
+impl crate::model_spec::nemochonk::SpecAttachment for Census {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn eq_attachment(&self, other: &dyn crate::model_spec::nemochonk::SpecAttachment) -> bool {
+        other.as_any().downcast_ref::<Self>().is_some_and(|o| self == o)
+    }
+}
+
+impl NemoChonkSpec {
+    pub(crate) fn v2_census(&self) -> Option<&Census> {
+        self.v2_census_attachment::<Census>()
+    }
+
+    pub(crate) fn set_v2_census(&mut self, census: Option<Arc<Census>>) {
+        self.set_v2_census_attachment(census);
+    }
+}
+
 fn identity(
     spec: &NemoChonkSpec,
     dir: &Path,
@@ -159,7 +179,7 @@ fn generate(
     let workers = threads.min(4).min(plans.len()).max(1);
     let mut out = Vec::from(*VERSION);
     out.extend(key);
-    std::thread::scope(|s| -> Result<(), String> {
+    crate::threads::scope_result(|s| -> Result<(), String> {
         let mut jobs = Vec::new();
         for chunk in plans.chunks(plans.len().div_ceil(workers).max(1)) {
             let store = &store;
@@ -181,7 +201,7 @@ fn generate(
             }));
         }
         for job in jobs {
-            out.extend(job.join().map_err(|_| "V2 scan thread panicked")??);
+            out.extend(crate::threads::wait(job).map_err(|_| "V2 scan thread panicked")??);
         }
         Ok(())
     })?;
@@ -501,18 +521,18 @@ mod tests {
             };
             let mut missing = census.clone();
             missing.plans.remove(&plans[0].block_idx);
-            spec.v2_census = Some(missing.into());
+            spec.set_v2_census(Some(missing.into()));
             assert!(request(&spec, &formats).is_err());
-            spec.v2_census = Some(census.into());
+            spec.set_v2_census(Some(census.into()));
             assert!(request(&spec, &StageFormats::BF16).is_err());
-            let census = spec.v2_census.as_ref().unwrap();
+            let census = spec.v2_census().unwrap();
             let req = request(&spec, &formats).unwrap();
             let placement = plan_placement(&req).unwrap();
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
                 use crate::engine::nemochonk::cards::stage_loader::{compact, speed};
                 let work = speed::Work::new(&spec, &formats, true).unwrap();
-                let run = |r, policy| compact::place_compact(&spec, r, state, &formats, policy, None);
+                let run = |r, policy| compact::place_compact(&spec, r, state, &formats, policy, None, 0);
                 let capacity = run(&req, compact::Mode::Capacity).unwrap();
                 let speed = run(&req, compact::Mode::Speed).unwrap();
                 let peak =

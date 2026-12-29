@@ -6,9 +6,8 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 
-use super::recipe_prepare::RECIPE_IDLE_DWELL;
 use super::*;
-use crate::engine::{DecodeRecipe, GenParams, GenReport, PreparedDecodeRecipe};
+use crate::engine::{GenParams, GenReport};
 
 /// The plain text completion endpoints, on this file's harness.
 #[path = "../completion_http_tests.rs"]
@@ -16,7 +15,7 @@ mod completion_http_tests;
 
 /// The `/v1/embeddings` and `/embeddings` endpoints over real sockets.
 #[path = "../embed_http_tests.rs"]
-mod embed_http_tests;
+pub(super) mod embed_http_tests;
 #[path = "../formats_tests.rs"]
 mod formats_tests;
 #[path = "../holo4_tests.rs"]
@@ -57,13 +56,15 @@ mod tool_loop_tests;
 
 mod errors;
 mod harness;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod managed_nic_tests;
 mod media;
 mod models;
 mod nemochonk;
 mod nemochonk_insight_tests;
 mod nemochonk_media_tests;
 mod nemochonk_generation_tests;
-mod recipes;
+mod idle;
 mod routes;
 mod sampling;
 mod streaming;

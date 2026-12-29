@@ -923,7 +923,7 @@ impl StageBlockPlan {
                 DenseFfnWeightsPlan::from_block_with_precision(spec, blk, formats.dense)?,
             ),
             Some(FfnSpec::ShortcutMoe(_)) => {
-                let mp = match &spec.v2_census {
+                let mp = match spec.v2_census() {
                     Some(cache) => {
                         let packed = cache.plans.get(&blk.block_idx).ok_or("missing V2 block scan")?;
                         if !formats.v2_experts || packed.base.shared_precision != formats.dense
@@ -983,6 +983,8 @@ pub struct StageArenaPlan {
     pub state_bytes: u64,
     pub border_bytes: u64,
     pub scratch_bytes: u64,
+    /// End of the last aligned span, before rounding the whole arena to a page.
+    pub(in crate::engine::nemochonk) layout_hbm_bytes: u64,
     pub total_hbm_bytes: u64,
     /// The formats the weights above were planned in. The stage uploads and runs these.
     pub formats: StageFormats,
@@ -1093,7 +1095,7 @@ impl StageArenaPlan {
             // TODO(rusty-bends-overhaul): packed slices include metadata and growth exactly once.
             let ffn_slice = match &ffn {
                 FfnWeightsPlan::None => None,
-                FfnWeightsPlan::ShortcutMoe(mp) if spec.v2_census.is_none() => {
+                FfnWeightsPlan::ShortcutMoe(mp) if spec.v2_census().is_none() => {
                     Some(take(&mut cur, mp.total_bytes.saturating_add(v2_moe_meta_headroom(mp)))?)
                 }
                 _ => Some(take(&mut cur, ffn.total_bytes())?),
@@ -1124,7 +1126,7 @@ impl StageArenaPlan {
         };
 
         let weight_bytes = cur.total_bytes();
-        if spec.v2_census.is_some() && weight_bytes > stage.weights_bytes {
+        if spec.v2_census().is_some() && weight_bytes > stage.weights_bytes {
             return Err(format!("compact V2 arena {weight_bytes} exceeds admitted weights {}", stage.weights_bytes));
         }
 
@@ -1151,7 +1153,7 @@ impl StageArenaPlan {
             .map_err(|e| format!("LaneStatePlan stage {}: {e}", stage.rank))?;
         let state_arena = take(&mut cur, lane_state.total_lanes_bytes)?;
         let state_bytes = cur.total_bytes() - state_start;
-        if spec.v2_census.is_some() && state_bytes > stage.kv_cache_bytes.saturating_add(stage.state_bytes) {
+        if spec.v2_census().is_some() && state_bytes > stage.kv_cache_bytes.saturating_add(stage.state_bytes) {
             return Err("compact V2 lane layout exceeds admitted state".into());
         }
 
@@ -1222,7 +1224,8 @@ impl StageArenaPlan {
         };
         let step_bytes = cur.total_bytes() - step_start;
 
-        let total_hbm_bytes = cur.total_bytes().next_multiple_of(4096);
+        let layout_hbm_bytes = cur.total_bytes();
+        let total_hbm_bytes = layout_hbm_bytes.next_multiple_of(4096);
         if total_hbm_bytes > avail {
             return Err(format!(
                 "stage {} [{}] arena {:.2} GiB (weights {:.2} + state {:.2} + border {:.3} + scratch {:.2} + step work {:.2}) \
@@ -1268,6 +1271,7 @@ impl StageArenaPlan {
             state_bytes,
             border_bytes,
             scratch_bytes,
+            layout_hbm_bytes,
             total_hbm_bytes,
             formats: *formats,
             moe_sram: false,

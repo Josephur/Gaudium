@@ -65,7 +65,7 @@ pub fn started() -> Option<&'static Started> {
 /// Gives a child process the two variables [`prepare`] set back as they were before, so a
 /// child started without [`FLAG`] loads the stock NIC
 /// firmware. Does nothing when this process loads no firmware of its own.
-pub fn restore_for_child(cmd: &mut std::process::Command) {
+pub fn restore_for_child(cmd: &mut gaudium_base::process::Command) {
     let Some(s) = started() else {
         return;
     };
@@ -211,13 +211,8 @@ pub fn prepare(image: &Path) -> Result<&'static Started, String> {
     let patch = dir.join("scal_override.json");
     write_new(&patch, merged.as_bytes()).map_err(|e| format!("{FLAG}: write {}: {e}", patch.display()))?;
     let bins = bin_path(&dir, std::env::var(BIN_PATH_ENV).ok().as_deref());
-    let previous_env = [OVERRIDE_ENV, BIN_PATH_ENV].map(|k| (k, std::env::var_os(k)));
-    // SAFETY: called from `main` before any other thread exists and before the runtime library
-    // is loaded.
-    unsafe {
-        std::env::set_var(OVERRIDE_ENV, &patch);
-        std::env::set_var(BIN_PATH_ENV, bins);
-    }
+    // SAFETY: exclusive CLI startup before loading the runtime library.
+    let previous_env = unsafe { scal_fw::install(&patch, &bins)? };
     let sha256 = crate::synapse::recipe_cache::sha256_hex(&bytes);
     eprintln!(
         "[gaudium] NIC firmware ({FLAG}): {} (sha256 {}, interface version {}) for the {CLUSTER_NAME} cluster; {linked} stock images linked beside it",

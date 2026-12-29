@@ -4,36 +4,18 @@
 //! `live_profile::Traffic`. The reporter caches each result, so a model is built once per step
 //! recipe (chunk count) and once per prefill tile shape.
 
-#[cfg(test)]
 use crate::engine::qwen3::{
-    build_embed_graph, build_prefill_attn_layer_graph, build_prefill_linear_layer_graph,
-    is_generic_layer_weight, is_weight_or_table, spec,
+    build_decode_step_graph, build_embed_graph, build_prefill_attn_layer_graph,
+    build_prefill_linear_layer_graph, is_generic_layer_weight, is_weight_or_table, KV_CHUNK,
 };
-use crate::engine::qwen3::{build_decode_step_graph, KV_CHUNK};
-#[cfg(test)]
 use crate::live_profile::{Traffic, TrafficRules};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
-#[cfg(test)]
-use crate::synapse::graph::GraphBuilder;
 
-#[cfg(test)]
 fn is_weight(name: &str) -> bool {
     is_weight_or_table(name) || is_generic_layer_weight(name)
 }
 
-/// Weights and tables of the trunk and of every device drafter a step recipe may carry.
-#[cfg(test)]
-fn is_step_weight(name: &str) -> bool {
-    is_weight(name)
-        || spec::dspine::is_drafter_weight(name)
-        || spec::dflash2::is_drafter_weight(name)
-        || name == spec::dflash2::DV_HEAD
-        || name == spec::dflash2::DV_IDS
-        || spec::mtp::is_mtp_weight(name)
-}
-
-#[cfg(test)]
 fn rules(spec: &ModelSpec, rows: u64, nch: u64) -> TrafficRules {
     TrafficRules {
         rows,
@@ -44,26 +26,6 @@ fn rules(spec: &ModelSpec, rows: u64, nch: u64) -> TrafficRules {
             0
         },
     }
-}
-
-/// One launch of a speculative step recipe (`gb` = its graph description: `rows` verify rows
-/// over `nch` cache chunks, plus the drafter section when the recipe carries one), or of a
-/// drafter's own recipe (`rows` = its block).
-#[cfg(test)]
-pub(crate) fn spec_graph(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u64) -> Traffic {
-    Traffic::from_graph(gb, rules(spec, rows, nch), &is_step_weight)
-}
-
-/// One launch of a batched lane step (`gb`: its graph description, `K = 0` or speculative)
-/// whose slots run `slot_rows` rows each over `nch` cache chunks of their own lanes: the weights
-/// once for every slot, each slot's caches and states for its lane
-/// ([`Traffic::from_batched_graph`]).
-#[cfg(test)]
-pub(crate) fn lane_step(spec: &ModelSpec, gb: &GraphBuilder, slot_rows: &[u64], nch: u64) -> Traffic {
-    let r = rules(spec, 1, nch);
-    Traffic::from_batched_graph(gb, slot_rows, r.kv_positions, r.experts_per_row, &|name| {
-        crate::live_profile::kind_of(name, is_step_weight(name))
-    })
 }
 
 /// Device data types and sizes the decode step graph of a model declares, by role: what a
@@ -84,12 +46,13 @@ pub struct StepDtypes {
     pub mlp_bytes: u64,
 }
 
-/// See [`StepDtypes`]. `None` for a family whose step graph is not built here.
+/// See [`StepDtypes`]. Returns `None` when the checkpoint or run facts cannot describe a step.
 pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
     if !matches!(
         spec.family,
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
-    ) {
+    ) || !step_shape_is_describable(spec)
+    {
         return None;
     }
     let gb = build_decode_step_graph(spec, KV_CHUNK, 1, &[]);
@@ -105,13 +68,65 @@ pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
             .iter()
             .any(|s| n.ends_with(s))
     };
+    let mlp_bytes = specs
+        .iter()
+        .filter(|t| is_mlp(&t.0))
+        .try_fold(0u64, |total, t| total.checked_add(t.3))?;
     Some(StepDtypes {
         matrix: find(&|n| n == "L0_W_gate"),
         head: find(&|n| n == lm),
         kv: find(&|n| n.ends_with("_kcache")),
         state: find(&|n| n.ends_with("_S_in")),
-        mlp_bytes: specs.iter().filter(|t| is_mlp(&t.0)).map(|t| t.3).sum(),
+        mlp_bytes,
     })
+}
+
+// TODO(rusty-bends-overhaul): A described step has a final layer, valid attention
+// dimensions, and a slot plan that covers each routed layer's one-row pass.
+fn step_shape_is_describable(spec: &ModelSpec) -> bool {
+    if spec.n_layers == 0 || spec.validate().is_err() {
+        return false;
+    }
+    let layer_types = spec.layer_types.iter().take(spec.n_layers as usize);
+    if layer_types
+        .clone()
+        .any(|t| !matches!(t.as_str(), "full_attention" | "linear_attention"))
+    {
+        return false;
+    }
+    if layer_types.clone().any(|t| t == "linear_attention")
+        && (crate::core::shapes::validate_gdn(spec.gdn_k_heads, spec.gdn_v_heads, spec.gdn_conv_k)
+            .is_err()
+            || spec.gdn_k_dim != 128
+            || spec.gdn_v_dim != 128)
+    {
+        return false;
+    }
+    if !spec.is_moe() {
+        return spec.n_heads.checked_mul(spec.head_dim * 2).is_some();
+    }
+
+    let slots = spec.moe_slots;
+    crate::engine::moe::supported_shape(spec)
+        && crate::core::qwen4::moe_wide_inter_checked(
+            spec.n_experts,
+            spec.moe_intermediate,
+            spec.shared_expert_intermediate,
+        )
+        .is_some()
+        && (!spec.moe_routed
+            || (0..spec.n_layers).all(|layer| {
+                if let Some(ar) = &spec.autoround_plan {
+                    if ar.layer(layer as usize).is_some() {
+                        return ar.hot == 0 || crate::verified::ms_pass_ok(1, ar.hot_rows);
+                    }
+                }
+                (slots.layer_slots(layer, spec.n_layers, spec.n_experts) == spec.n_experts
+                    || crate::verified::ms_pass_ok(1, slots.rows))
+                    && (!crate::engine::moe_pack::is_packed(spec, layer)
+                        || slots.hot == 0
+                        || crate::verified::ms_pass_ok(1, slots.hot_rows))
+            }))
 }
 
 /// One launch of the monolithic decode step recipe reading `nch` cache chunks.
@@ -124,7 +139,7 @@ pub(crate) fn decode_step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
 /// All launches of one prefill tile of `t` rows: the embedding gather plus one single-layer
 /// launch per layer (full-attention layers read `nch` cache chunks). The final readout launch of
 /// a request is not included.
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prefill_tile(spec: &ModelSpec, lmax: u64, t: u64, nch: u64) -> Traffic {
     let n_lin = spec.n_linear_layers() as u64;
     let n_attn = spec.n_layers.saturating_sub(n_lin);
@@ -135,7 +150,6 @@ pub(crate) fn prefill_tile(spec: &ModelSpec, lmax: u64, t: u64, nch: u64) -> Tra
 
 /// `prefill_tile` for the tile graphs the engine actually launches (`engine/qwen3/prefill.rs`
 /// builds them in the form its levers select).
-#[cfg(test)]
 pub(crate) fn prefill_tile_of(
     spec: &ModelSpec,
     t: u64,
@@ -245,6 +259,37 @@ mod tests {
         assert!((tr2.by_kind(Kind::Kv as usize) - 36.0 * (4.0 * bucket + 4096.0)).abs() < 1.0);
         assert!((tr2.by_kind(Kind::Weight as usize) - w).abs() < 1.0);
         assert!(tr.total_flops() > 0.0);
+    }
+
+    #[test]
+    fn step_dtypes_decline_shapes_that_cannot_build_a_step() {
+        let mut spec = qwen3_8b_spec();
+        spec.n_layers = 0;
+        assert!(step_dtypes(&spec).is_none());
+
+        let mut spec = qwen3_8b_spec();
+        spec.n_kv_heads = 0;
+        assert!(step_dtypes(&spec).is_none());
+
+        let mut spec = qwen38_27b_spec();
+        spec.layer_types[0] = "unrecognized_attention".into();
+        assert!(step_dtypes(&spec).is_none());
+
+        let mut spec = qwen38_27b_spec();
+        spec.gdn_k_heads = 0;
+        assert!(step_dtypes(&spec).is_none());
+    }
+
+    #[test]
+    fn step_dtypes_decline_a_routed_slot_plan_that_cannot_hold_one_row() {
+        let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
+        spec.moe_routed = true;
+        spec.moe_slots.plan = crate::verified::MsPlan::MsSpill(16, 1);
+        assert!(step_dtypes(&spec).is_none());
+
+        spec.moe_slots.rows = 1;
+        spec.moe_slots.gate_ids = spec.experts_per_tok;
+        assert!(step_dtypes(&spec).is_some());
     }
 
     #[test]

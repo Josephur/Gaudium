@@ -1,18 +1,15 @@
 //! The Gemma 4 engine's side of the shared step taps (`engine/insight/`): the description of its
-//! step tensors, and the hooks its decode loops call. A child module of `engine::gemma4`.
+//! step tensors. A child module of `engine::gemma4`.
 //!
 //! The engine's taps are a layer's output rows (`L<l>_out`, BF16 `[hidden, rows]`) and a global
 //! layer's query block (`L<l>_qb`, `rd_q_row` order: row `hl T + t` of batch `ch NKV + g` holds
 //! query head `GQ g + hl`; the radar reads chunk 0's copy). Only the global layers attend over
 //! the whole context: a sliding layer's keys are a ring of its window, so the radar reads a global
 //! layer. A layer without keys of its own (`kv_source`) reads its source layer's cache, and so
-//! does the radar at such a layer. Every decode loop reports its collected steps: the plain loop,
-//! the enqueue-ahead loop, the chain verify of both drafters (greedy and sampled) and the batched
-//! steps of the lanes.
+//! does the radar at such a layer.
 
 use super::*;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
-pub(super) use crate::engine::insight::Want;
 use crate::core::kv_cache::KvDtype;
 use crate::verified as v;
 
@@ -56,7 +53,7 @@ mod tests {
     use super::*;
 
     fn dims(spec: &ModelSpec) -> G4Dims {
-        G4Dims::from_spec(spec, 64, G4NormMode::Row).expect("dims")
+        G4Dims::from_spec(spec, 64).expect("dims")
     }
 
     #[test]
@@ -129,20 +126,6 @@ mod tests {
             let u = m.attention_units[0];
             let (pu, kind) = parse_tensor(&format!("A{u}_qb")).expect("parses");
             assert_ne!(m.tensor_name(pu, kind), format!("A{u}_qb"));
-        }
-    }
-
-    #[test]
-    fn every_tapped_tensor_is_a_step_tensor() {
-        let d = dims(&super::super::tests::e2b());
-        let m = tap_model(&d);
-        let g = build_step_graph(&d, 8192, 2, &[]);
-        let names: Vec<String> = g.persistent_tensor_specs().into_iter().map(|s| s.0).collect();
-        for &u in &m.attention_units {
-            assert!(names.contains(&(m.query_name)(u)), "{}", (m.query_name)(u));
-        }
-        for u in 0..m.units {
-            assert!(names.contains(&(m.hidden_name)(u)), "{}", (m.hidden_name)(u));
         }
     }
 }

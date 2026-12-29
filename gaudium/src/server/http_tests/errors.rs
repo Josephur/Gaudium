@@ -278,7 +278,7 @@ mod cases {
 
         let err = h
             .state
-            .ensure_loaded_using(0, false, &|| false, &|| false, |_cfg| {
+            .ensure_loaded_using(0, false, &|| false, &|_| true, |_cfg| {
                 panic!("must not reopen card after failed teardown")
             })
             .unwrap_err();
@@ -515,7 +515,7 @@ mod cases {
         let mut h = if fault { faulty((kind == "exits").then_some(&dir)) } else { harness() };
         // (as every Direct server, whose failed close is an error of the server)
         Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::Aliases(Default::default()));
-        let mut worker = std::process::Command::new("bash")
+        let worker = std::process::Command::new("bash")
             .args(["-c", &format!("{}; while [ ! -e '{until}' ]; do sleep 0.05; done; :", if fault { "printf gaudium-fault > /proc/$$/comm" } else { ":" })])
             // (its own output: the test takes the end of the server's for the end of the server)
             .stderr(std::process::Stdio::null())
@@ -523,7 +523,7 @@ mod cases {
             .unwrap();
         let pid = worker.id();
         let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
-        crate::engine::direct_left::started(pid, std::os::fd::AsFd::as_fd(&line));
+        let mut worker = crate::engine::direct_left::started(worker, std::os::fd::AsFd::as_fd(&line));
         let state = Arc::clone(&h.state);
         let (ready, is) = std::sync::mpsc::channel();
         let hangs = move |with: fn(&mut crate::server::EngineSlot)| {
@@ -623,7 +623,7 @@ mod cases {
             assert!(get(port, "GET /health").unwrap().contains(before), "before the stop");
             let asked = Instant::now();
             for _ in 0..signals {
-                assert!(crate::signals::stop_child(&peer));
+                assert!(crate::signals::stop_child(&mut peer));
                 // it is there, and says why
                 let waits = loop {
                     let v = get(port, "GET /health").unwrap_or_default();
@@ -742,10 +742,10 @@ mod cases {
                 let (status, r) = thread::scope(|s| {
                     let run = s.spawn(|| h.chat(""));
                     h.held_request();
-                    await_recipe_case("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
+                    wait_until("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
                     stops_replies(&h, ago, || {
                         if ago > 0 {
-                            await_recipe_case(&what, || ended(&h));
+                            wait_until(&what, || h.state.cancels.lock().unwrap().values().any(|e| stop_finished(e)));
                         } else {
                             thread::sleep(Duration::from_millis(100));
                             assert!(!ended(&h), "{what}");
@@ -784,7 +784,7 @@ mod cases {
         };
         let entries = |h: &Harness| h.state.cancels.lock().unwrap().len();
         for lanes in [1, 2] {
-            await_recipe_case("the last request ended", || Arc::strong_count(&h.state) == 1);
+            wait_until("the last request ended", || Arc::strong_count(&h.state) == 1);
             Arc::get_mut(&mut h.state).unwrap().models[0].lanes = lanes;
             for (path, ask, cut) in [
                 ("/v1/chat/completions", turn, r#""finish_reason":"cancelled""#),
@@ -808,8 +808,8 @@ mod cases {
                         let what = format!("{what}, the card gets free {frees}");
                         let op = h.state.card_op.lock().unwrap();
                         let waits = send_raw(&h.state, path, &body);
-                        await_recipe_case(&what, || entries(&h) == 1 && (lanes == 1 || h.state.lanes.oldest(0).is_some()));
-                        stops_replies(&h, 0, || await_recipe_case(&what, || h.state.cancels.lock().unwrap().values().all(|e| e.ended_by_stop())));
+                        wait_until(&what, || entries(&h) == 1 && (lanes == 1 || h.state.lanes.oldest(0).is_some()));
+                        stops_replies(&h, 0, || wait_until(&what, || h.state.cancels.lock().unwrap().values().all(|e| stop_finished(e))));
                         let mut op = Some(op);
                         if frees {
                             op.take();
@@ -818,16 +818,16 @@ mod cases {
                         drop(op);
                         assert!(raw.contains("the server is stopping") && !raw.contains("cancelled"), "{what}: {raw}");
                         assert!(stream || raw.contains("HTTP/1.1 503") || raw.contains("HTTP/1.1 529"), "{what}: {raw}");
-                        await_recipe_case(&what, || entries(&h) == 0);
+                        wait_until(&what, || entries(&h) == 0);
                     }
                     // the same request runs
                     let runs = send_raw(&h.state, path, &body);
-                    await_recipe_case(&what, || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
+                    wait_until(&what, || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
                     thread::sleep(Duration::from_millis(150));
                     let raw = stops_replies(&h, 16, || said(runs));
                     let flat = raw.replace("\": ", "\":");
                     assert!(raw.contains("HTTP/1.1 200") && flat.contains(cut) && flat.contains(r#""cut":"stop""#) && !raw.contains("the server is stopping"), "{what}: {raw}");
-                    await_recipe_case(&what, || entries(&h) == 0);
+                    wait_until(&what, || entries(&h) == 0);
                 }
             }
         }
@@ -943,7 +943,7 @@ mod cases {
         }
         let err = h
             .state
-            .ensure_loaded_using(0, false, &|| false, &|| false, |cfg| {
+            .ensure_loaded_using(0, false, &|| false, &|_| true, |cfg| {
                 if let Some(slot) = &cfg.teardown_err {
                     *slot.lock().unwrap() = Some("injected load synDeviceRelease failure".into());
                 }
@@ -963,145 +963,11 @@ mod cases {
         // Even an explicit force_unpark attempt must be blocked without invoking loader.
         let err2 = h
             .state
-            .ensure_loaded_using(0, true, &|| false, &|| false, |_cfg| {
+            .ensure_loaded_using(0, true, &|| false, &|_| true, |_cfg| {
                 panic!("must not reopen card after failed-load teardown failure")
             })
             .unwrap_err();
         assert!(err2.contains("injected load synDeviceRelease failure"), "{err2}");
-    }
-
-    #[test]
-    fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
-        let base = harness();
-        let tier = Arc::new(Mutex::new(ScriptedTier {
-            recipe_jobs: vec![1],
-            recipe_results: VecDeque::from([Err("injected eager compile error".into())]),
-            drop_teardown_err: Some("injected eager synDestroy failure".into()),
-            ..Default::default()
-        }));
-        let mut cfg = base.state.cfg.clone();
-        cfg.recipe_preparation = RecipePreparation::Eager;
-        let m = &base.state.models[0];
-        let (chat, _) = ChatTemplate::from_parts(chat::TEST_TEMPLATE, None).unwrap();
-        let model = RegisteredModel {
-            id: m.id.clone(),
-            dir: m.dir.clone(),
-            spec: m.spec.clone(),
-            format: m.format.clone(),
-            chat: Some(chat),
-            qwen4_protocol: false,
-            tekken_meta: None,
-            tokenizer: Arc::clone(&m.tokenizer),
-            extra_eos_ids: m.extra_eos_ids.clone(),
-            max_ctx: m.max_ctx,
-            ctx_budget: crate::server::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
-            gemma_closes_thought: false,
-            suppressed: Vec::new(),
-            begin_id: None,
-            images_left_out: None,
-            gen_defaults: m.gen_defaults,
-            vision: None,
-            n_ctx_train: None,
-            n_ctx_max: None,
-            audio: None,
-            lanes: 1,
-            cards: 1,
-            text: ModelText::synthetic(PathBuf::from("/nonexistent")),
-            is_embedding: false,
-            embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
-            pooling: crate::model_spec::PoolingType::Last,
-            switch_hold: Duration::ZERO,
-        };
-        let state = Arc::new(AppState {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            images: None,
-            refused: Refusals::new(),
-            dfusion: None,
-            comparison: None,
-            card: None,
-            cfg,
-            models: vec![model],
-            slot: Mutex::new(EngineSlot {
-                weight_selection: Default::default(),
-                engine: None,
-                resident_idx: None,
-                lifecycle: Lifecycle::Parked,
-                detail: String::new(),
-                since: Instant::now(),
-                last_activity: Instant::now(),
-                admin_parked: false,
-                hold: false,
-                active_requests: 0,
-                waiting: vec![0],
-                switches: 0,
-                last_switch_s: None,
-                disabled_taps: Default::default(),
-                loaded_taps_off: 0,
-                loads: Default::default(),
-                switching_for: None,
-                last_warmup_s: None,
-                last_live_json: None,
-                last_request_json: None,
-                hbm_bytes: None,
-                facts: None,
-                prefix_monitor: None,
-                prefix: None,
-                host_tier: None,
-                idle_due: false,
-                decode_recipes: VecDeque::new(),
-                insight_off: vec![None],
-                teardown_failed: None,
-            }),
-            card_op: Mutex::new(()),
-            cancels: Mutex::new(HashMap::new()),
-            next_req_id: AtomicU64::new(1),
-            hub: EventHub::new(),
-            dtypes: Mutex::new(HashMap::new()),
-            turns: TurnQueue::default(),
-            proxy: proxy::McpProxy::disabled(),
-            tls: None,
-            host_cache: None,
-            lanes: lanes::LaneHub::new(1),
-            embeds: embeddings::EmbedHub::new(1),
-            recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-            insight_ctx: Mutex::new(insight::Contexts::default()),
-            responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
-            media: Mutex::new(
-                crate::media::MediaRuntime::for_tests(32),
-            ),
-            stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
-            turn: crate::server::turn_prefill::TurnPrefill::default(),
-            fault_exit: Default::default(),
-            refused_prompts: Default::default(),
-            files: None,
-            batches: None,
-        });
-        let tok = Arc::clone(&state.models[0].tokenizer);
-        let spec = state.models[0].spec.clone();
-        let tier_c = Arc::clone(&tier);
-        let err = state
-            .ensure_loaded_using_with_stop(0, false, &|| false, &|| false, &|| true, &|_| true, move |_| {
-                Ok(Box::new(ScriptedEngine {
-                    spec,
-                    tok,
-                    replies: Arc::new(Mutex::new(VecDeque::new())),
-                    prompts: Arc::new(Mutex::new(Vec::new())),
-                    pending_images: Vec::new(),
-                    images: Arc::new(Mutex::new(Vec::new())),
-                    held: Vec::new(),
-                    prefix: Default::default(),
-                    tier: tier_c,
-                }) as Box<dyn GenEngine>)
-            })
-            .unwrap_err();
-        assert!(err.contains("eager recipe preparation"), "{err}");
-        assert!(err.contains("injected eager synDestroy failure"), "{err}");
-        let err2 = state
-            .ensure_loaded_using(0, true, &|| false, &|| false, |_| {
-                panic!("must not reopen after eager-prepare teardown failure")
-            })
-            .unwrap_err();
-        assert!(err2.contains("injected eager synDestroy failure"), "{err2}");
     }
 
     #[test]
@@ -1189,7 +1055,6 @@ mod cases {
                 prefix: None,
                 host_tier: None,
                 idle_due: false,
-                decode_recipes: VecDeque::new(),
                 insight_off: vec![None],
                 teardown_failed: None,
             }),
@@ -1225,7 +1090,7 @@ mod cases {
         let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
         assert!(!calls.contains("unlock"), "queue must not unlock: {calls}");
         let reopen_err = state
-            .ensure_loaded_using(0, true, &|| false, &|| false, |_| {
+            .ensure_loaded_using(0, true, &|| false, &|_| true, |_| {
                 panic!("must not reopen while teardown_failed is latched")
             })
             .unwrap_err();
@@ -1305,13 +1170,63 @@ mod cases {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The start and the model screen take a Qwen4 alias by the plan of its Direct owner. Neither
+    /// needs a kernel, a weight or the recipe cache, and one alias that is too large leaves the other.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_qwen4_start_is_admitted_by_its_direct_plan_without_a_recipe_cache() {
+        use crate::engine::direct_hbm::{SCAL_OVERHEAD, TEST_CARD_BYTES};
+        use direct::{Comparison, DirectAliases, DirectDefaults, Route, Selection};
+        let dir = std::env::temp_dir().join(format!("gaudium-q4-start-{}", std::process::id()));
+        let request = crate::engine::qwen4::direct::fp8_request(&dir);
+        let h6 = dir.join("h6");
+        fs::write(&h6, b"h6").unwrap();
+        let recipes = dir.join("recipes");
+        let ids = ["fits", "large"].map(String::from);
+        let mut cfg = harness().state.cfg.clone();
+        (cfg.mock_engine, cfg.vision, cfg.prefix_slots) = (None, false, 0);
+        (cfg.no_cache, cfg.cache_dir, cfg.kernels_dir) = (false, Some(recipes.clone()), dir.join("no-kernels"));
+        cfg.models = ids.iter().map(|id| ModelSpecEntry { id: id.clone(), dir: dir.clone() }).collect();
+        let own = |lanes: u64, ctx: u64| ModelRunOptions { parallel: Some(lanes), max_ctx: Some(lanes * ctx), precision: Some(request.precision), fp8_act: request.fp8_act.clone(), ..Default::default() };
+        cfg.per_model = vec![(ids[0].clone(), own(2, 4096)), (ids[1].clone(), own(2, 65_536))];
+        let owners = || [None, Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None];
+
+        let mut started = cfg.clone();
+        direct::prepare(&mut started, owners().each_ref().map(Option::as_ref)).unwrap();
+        let routes = direct::planned_routes(&mut started, owners(), [None, None], None, Some(TEST_CARD_BYTES)).unwrap();
+        let bytes = |id| if let Route::Q4Batch { bytes, .. } = routes[id] { bytes } else { panic!("another owner") };
+        let [small, large] = ids.each_ref().map(|id| bytes(id.as_str()));
+        assert!(small < large);
+        // to the byte the plan of the Direct owner, and what a load leaves to SCAL
+        let routes = Comparison::Aliases(routes);
+        let of = |card| launch_checks(&started, Some(card), Some(&routes));
+        for card in [TEST_CARD_BYTES, large + SCAL_OVERHEAD] {
+            assert!(of(card).unwrap().is_empty());
+        }
+        let refused = of(small + SCAL_OVERHEAD).unwrap();
+        assert_eq!(refused.keys().collect::<Vec<_>>(), ["large"]);
+        assert!(refused["large"].starts_with("large needs"), "{refused:?}");
+        let e = of(small + SCAL_OVERHEAD - 1).unwrap_err();
+        assert!(e.contains("fits needs") && e.lines().count() == 2, "{e}");
+
+        // the model screen asks the same owner
+        let selection = Selection::from_owners(&owners(), DirectDefaults::default(), None, None);
+        let scope = direct::scope_selection(&selection);
+        let screen = |id| context::check_with(&cfg, id, Ok(Some(small + SCAL_OVERHEAD)));
+        assert_eq!(screen("fits"), Ok(None));
+        assert_eq!(screen("large").unwrap_err(), refused["large"]);
+        drop(scope);
+        assert!(!recipes.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Images that are only the server's default give way to the context, the lanes and the drafter: a command
     /// line that loaded before its model read images still loads, and tells the firmware check of its lanes.
     /// Those the model asks for itself do not.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn images_by_default_give_way_and_images_asked_for_are_refused_with_the_numbers() {
-        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::engine::direct_hbm::SCAL_OVERHEAD;
         use crate::verified::VisDevice::VisCard;
         use direct::{DirectAliases, Route};
         let dir = std::env::temp_dir().join(format!("gaudium-left-out-{}", std::process::id()));
@@ -1351,7 +1266,7 @@ mod cases {
         assert_eq!((told, own(&all), seen(&all)), (Ok(()), (None, Some(VisCard), Some(4), Some(4 * 4096), None), true));
         let (off, least, told) = start(small(Some(0)), None);
         assert!(told.is_ok() && own(&off).4.is_none() && least < most);
-        let [room, text, neither] = [most, least, least - 1].map(|bytes| Some(bytes + SCAL_POOLS));
+        let [room, text, neither] = [most, least, least - 1].map(|bytes| Some(bytes + SCAL_OVERHEAD));
         assert!(own(&start(small(None), room).0).4.is_none());
         checks.set(0);
         let (left, bytes, told) = start(small(None), text);

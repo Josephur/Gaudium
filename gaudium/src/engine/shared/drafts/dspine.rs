@@ -27,61 +27,25 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::engine::packer::WeightPacker;
 use crate::engine::shared::wave_graph::{add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::ffi::{SynDataType, SynapseApi};
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
-use crate::synapse::recipe_cache::RecipeCache;
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::synapse::recipe_cache::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::verified::{
-    ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_lookup_cut, ds_lookup_extends,
-    ds_lookup_used, ds_lookup_valid, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, ds_walk_whole,
-    lane256, LookupMode,
+    ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, lane256, LookupMode,
 };
 
 #[path = "packer_dspine.rs"]
 mod packer_dspine;
 pub use packer_dspine::build_serial_tables;
-
-/// Kernel ELFs of the drafter passes.
-pub const DSPINE_ELFS: &[&str] = &[
-    "GAUDIUM_DFAPREP_ELF",
-    "GAUDIUM_DFCTX_ELF",
-    "GAUDIUM_DSSOFT_ELF",
-    "GAUDIUM_DFPOST_ELF",
-    "GAUDIUM_DFTOPK1_ELF",
-    "GAUDIUM_DFTOPK2_ELF",
-    "GAUDIUM_DFWALK_ELF",
-    "GAUDIUM_DFIDS_ELF",
-    "GAUDIUM_DFNEXT_ELF",
-    "GAUDIUM_DSREAD_ELF",
-    "GAUDIUM_DSCODES_ELF",
-    "GAUDIUM_DSMSG_ELF",
-    "GAUDIUM_DSFINISH_ELF",
-    "GAUDIUM_DSBASE_ELF",
-    "GAUDIUM_DSSCORE_ELF",
-];
-
-/// Kernel ELFs of the ring form of the context caches ([`DSpineCfg::ring`]), served by the step
-/// glue library.
-pub const DSPINE_RING_ELFS: &[&str] = &["GAUDIUM_DSCTXR_ELF", "GAUDIUM_DSSOFTR_ELF"];
-
-/// Kernel ELFs of the prompt-lookup rows ([`DSpineCfg::lookup`]) without the gate.
-pub const DSPINE_LOOKUP_ELFS: &[&str] = &["GAUDIUM_PLDSCAN_ELF", "GAUDIUM_PLDTAIL_ELF"];
-/// Kernel ELFs of the lookup rows with a longer match or a branch ([`DSpineCfg::lookup_x`]),
-/// served by the step glue library, and of their gated tail.
-pub const DSPINE_LOOKUPX_ELFS: &[&str] = &["GAUDIUM_PLDSCANX_ELF", "GAUDIUM_PLDTAILX_ELF"];
-pub const DSPINE_LOOKUPX_GATE_ELF: &str = "GAUDIUM_PLDTAILXG_ELF";
 
 pub use crate::engine::shared::spec::lookup::{LOOKUP_MATCH_CLASSIC, LOOKUP_MATCH_MAX, LOOKUP_NMIN, LOOKUP_NMIN_GATED};
 /// Default of [`DSpineCfg::lookup_branch_min`]: measured on the card at 131K, a branch for a
@@ -142,117 +106,8 @@ pub const GATE_CFG: &str = "ds_gate_cfg";
 /// lookup rows the step more often where the block's own drafts are poor (long contexts).
 pub const GATE_CUT: f32 = 0.5;
 
-/// Kernel ELFs of the gated steps ([`DSpineCfg::gate`]), served by the step glue library.
-pub const DSPINE_GATE_ELFS: &[&str] = &["GAUDIUM_DSGWALK_ELF", "GAUDIUM_ACCEPTTN_ELF"];
-
-/// What the `x` lookup kernels lay out for the next step ([`lookup_twin`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LookupTwin {
-    /// The next step's ids, `w` of them.
-    pub ids: Vec<i32>,
-    /// Its valid rows (what a gated tail writes; without the gate every row runs).
-    pub valid: u64,
-    /// Tokens of the match (0 = none) and where it ended (-1 = none).
-    pub n: u64,
-    pub p: i64,
-    /// The lookup rows were laid out.
-    pub used: bool,
-}
-
-/// Host twin of `gaudium_pld_scanx` + `gaudium_pld_tailx`: the next step's ids and valid rows.
-/// `seq` = the request's tokens up to and including the next step's root (image positions of the
-/// prompt as -1), `chain` = the root and the block's drafts, `vw` = the valid rows the walk gave
-/// its chain and `cf` = the rows it trusts (without the gate: the whole block for both), `w` =
-/// ids of a step. Every decision is the verified core's; this function only walks the tokens.
-#[allow(clippy::too_many_arguments)]
-pub fn lookup_twin(
-    seq: &[i32],
-    chain: &[i32],
-    vw: u64,
-    cf: u64,
-    w: usize,
-    mode: LookupMode,
-    ncap: u64,
-    nmin_t: u64,
-    nmin_b: u64,
-    lcap: u64,
-) -> LookupTwin {
-    let k = chain.len() as u64 - 1;
-    let c = ds_lookup_cut(mode, k, cf) as usize;
-    let whole = ds_walk_whole(cf, k);
-    let s: Vec<i32> = seq.iter().chain(&chain[1..=c]).copied().collect();
-    let e = s.len() - 1;
-    // the longest suffix of `s` (at most `ncap` tokens) that also ends earlier, most recent first
-    let (mut n, mut p) = (0u64, -1i64);
-    // (a key whose last token is an image position matches nothing: the rule of every other
-    // token of the key, asked for the first)
-    if ds_lookup_extends(s[e] < 0, true) {
-        for q in (1..e).rev() {
-            if s[q] != s[e] {
-                continue;
-            }
-            let mut m = 1usize;
-            while (m as u64) < ncap && q >= m && ds_lookup_extends(s[e - m] < 0, s[q - m] == s[e - m]) {
-                m += 1;
-            }
-            if m as u64 > n {
-                n = m as u64;
-                p = q as i64;
-                if n >= ncap {
-                    break;
-                }
-            }
-        }
-    }
-    // token `i` after the match (periodic beyond the end: a repeat continues itself)
-    let cont = |i: usize| -> i32 {
-        let pu = p as usize;
-        let mut q = pu + 1 + i;
-        while q > e {
-            q -= e - pu;
-        }
-        s[q]
-    };
-    let rows = w - 1 - c;
-    let r = if !whole && lcap > 0 { rows.min(lcap as usize) } else { rows };
-    let first_ok = p >= 0 && r > 0 && cont(0) >= 0;
-    let used = ds_lookup_used(mode, whole, n, nmin_t, nmin_b, first_ok);
-    let mut ids: Vec<i32>;
-    let mut g = 0u64;
-    if used {
-        ids = chain[..=c].to_vec();
-        let mut last = chain[c];
-        let mut cut = false;
-        for i in 0..rows {
-            if !cut && i < r {
-                let v = cont(i);
-                if v < 0 {
-                    cut = true;
-                } else {
-                    last = v;
-                    g = i as u64 + 1;
-                }
-            }
-            ids.push(last);
-        }
-    } else {
-        ids = chain.to_vec();
-        ids.resize(w, chain[k as usize]);
-    }
-    LookupTwin {
-        ids,
-        valid: ds_lookup_valid(used, c as u64, g, vw, k, w as u64),
-        n,
-        p,
-        used,
-    }
-}
-
 /// The accept's own output in a gated step (the walk hands it on as entry 0 of `a_out`).
 pub const GATE_ACCEPTED: &str = "acc_a";
-
-/// Valid rows the host writes for a request's first step: more than any step has.
-pub const GATE_ALL_ROWS: i32 = 64;
 
 /// Slots a context ring keeps beyond a window and the rows of one context pass: the softmax
 /// kernel sweeps 128-aligned slot ranges, and the two ranges of a wrapped window must not meet.
@@ -267,6 +122,7 @@ pub fn ring_rows(window: u64, pass_rows: u64) -> u64 {
 
 /// The card's word for a context floor (`lim[0]`): 0 and "no bound" are the same to the ring
 /// softmax, so a cold request keeps the load-time value.
+#[cfg(test)]
 pub fn floor_word(floor: u64) -> Result<i32, String> {
     let v = i32::try_from(floor).map_err(|_| format!("draft context floor {floor}"))?;
     Ok(if v == 0 { -1 } else { v })
@@ -282,7 +138,7 @@ const TOPK: u64 = 16;
 const TOPK_CH: u64 = 32;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
 pub use super::draft_context::ROPE_PAD;
-use super::draft_context::{rope_tables, write_slots, context_inputs};
+use super::draft_context::{rope_tables, write_slots};
 
 /// The checkpoint contract read from `<draft dir>/config.json`.
 #[derive(Debug, Clone, PartialEq)]
@@ -328,8 +184,7 @@ pub struct DSpineCfg {
     /// learns from; they are never fewer rows computed.
     pub gate_cut: f32,
     /// Run option (experiment): with `gate` and several verify widths, the width policy keeps
-    /// its acceptance per kind of report the walk and the lookup tail last gave
-    /// (`spec::SignalPolicy`).
+    /// its acceptance per kind of report the walk and the lookup tail last gave.
     pub gate_width: bool,
     /// Run option (experiment): prompt-lookup rows a step appends to the next block's ids
     /// (`next_ids` = the block's `block` ids, then `lookup` tokens that followed the most recent
@@ -754,6 +609,7 @@ pub(crate) fn write_test_headers(dir: &Path, skip: Option<&str>, zero_bytes: Opt
     super::dflash2::write_sparse_bf16_headers(dir, &tensors, skip, zero_bytes);
 }
 
+#[cfg(test)]
 pub fn is_drafter_kv(name: &str) -> bool {
     drafter_layer_suffix(name).is_some_and(|s| s == "kcache" || s == "vcache")
 }
@@ -1023,7 +879,7 @@ pub fn fp8_site(l: usize, what: &str) -> String {
 /// in a batched step).
 #[allow(clippy::too_many_arguments)]
 fn d_gemm_p(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     x: TensorId,
@@ -1039,7 +895,7 @@ fn d_gemm_p(
 
 #[allow(clippy::too_many_arguments)]
 fn d_gemm_p_interm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     x: TensorId,
@@ -1055,7 +911,7 @@ fn d_gemm_p_interm(
 
 #[allow(clippy::too_many_arguments)]
 fn d_gemm_p_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     x: TensorId,
@@ -1082,7 +938,7 @@ fn d_gemm_p_as(
 /// every product that reads the site shares.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_fp8_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     x: TensorId,
     w_name: &str,
@@ -1143,7 +999,7 @@ pub(super) fn append_fp8_linear(
 // ============================================================================
 
 fn d_rmsnorm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     y_name: &str,
@@ -1154,7 +1010,7 @@ fn d_rmsnorm(
 }
 
 fn d_rmsnorm_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     y_name: &str,
@@ -1176,7 +1032,7 @@ fn d_rmsnorm_as(
 /// Context K/V of every drafter layer for `t` target rows (`hs[i]` = output residual of tap `i`).
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     dc: &DSpineCfg,
     hs: &[TensorId],
     t: u64,
@@ -1194,7 +1050,7 @@ pub fn append_ctx_pass(
 /// (one lane's in a batched step); the weights keep their names.
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass_p(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     dc: &DSpineCfg,
     hs: &[TensorId],
@@ -1230,7 +1086,7 @@ pub struct CtxSlot {
 /// `x {d, sum widths}` as one tensor per slot of `widths[j]` columns (intermediates named by
 /// `name(j)`); a single slot is `x` itself.
 pub fn split_slot_cols(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     dt: SynDataType,
     d: u64,
@@ -1247,7 +1103,7 @@ pub fn split_slot_cols(
 /// `x {d, sum widths}` as one intermediate `{d, widths[j]}` per group (named by `name(j)`), always
 /// through a split node, even for one group.
 fn split_cols_by(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     dt: SynDataType,
     d: u64,
@@ -1264,12 +1120,6 @@ fn split_cols_by(
     parts
 }
 
-/// The groups of `x {d, sum ts}` as intermediates `{d, ts[j]}` named `<name>_g<j>`, split by the
-/// node `<name>_split` (also for one group): the lane graphs of every family.
-pub fn split_groups(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, d: u64, ts: &[u64], name: &str) -> Vec<TensorId> {
-    split_cols_by(gb, x, dt, d, ts, &format!("{name}_split"), |j| format!("{name}_g{j}"))
-}
-
 /// The rows of several slots side by side, slot by slot (`ln_pack_end`): what a packed tensor has.
 pub fn packed_rows(widths: &[u64]) -> u64 {
     widths
@@ -1280,7 +1130,7 @@ pub fn packed_rows(widths: &[u64]) -> u64 {
 /// The slots' tensors `{d, w_j}` side by side as one `{d, sum w_j}` (an intermediate `name`);
 /// a single slot's is its own tensor.
 pub fn cat_slot_cols(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     parts: &[TensorId],
     dt: SynDataType,
     dims: &[u64],
@@ -1302,7 +1152,7 @@ pub fn cat_slot_cols(
 /// whose prefix it is, this is the single-stream pass.
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     dc: &DSpineCfg,
     hs: &[TensorId],
@@ -1392,7 +1242,7 @@ pub struct BlkSlot {
 /// layer.
 #[allow(clippy::too_many_arguments)]
 fn append_spine_layer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     slots: &[BlkSlot],
     dc: &DSpineCfg,
@@ -1714,64 +1564,6 @@ fn append_spine_layer(
 /// offline study of this drafter family.
 pub const CWALK_ALPHA: f32 = 1.0;
 
-/// The block `[anchor, mask x (block - 1)]` at positions `cur_blk + t` -> `block - 1` drafts.
-///
-/// `coupled` (the recipes of sampled requests): the serial walk is `gaudium_ds_cwalk`, which
-/// draws every draft as the verify row that will check it draws its token: the argmax over the
-/// row's 16 candidates of the calibrated score over the temperature plus the sampler's noise
-/// `g(seed, n, candidate)`, `n = cur_blk + row` = the draft's sequence index, with the request's
-/// support rules applied to the 16 values. A request with coupling off walks greedily in the
-/// same kernel (a flag of `samp_i`). The drafts stay proposals either way.
-#[allow(clippy::too_many_arguments)]
-pub fn append_block_pass(
-    gb: &mut GraphBuilder,
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    ids_blk: TensorId,
-    cur_blk: TensorId,
-    fix: TensorId,
-    rope_c: TensorId,
-    rope_s: TensorId,
-    lmax: u64,
-    coupled: bool,
-) -> BlockOut {
-    use crate::engine::sampler::{SAMP_F, SAMP_I};
-    append_block_pass_p(
-        gb, "", spec, dc, ids_blk, cur_blk, fix, rope_c, rope_s, lmax, coupled, (SAMP_F, SAMP_I),
-    )
-}
-
-/// [`append_block_pass`] with the pass's own tensors named after `pfx` and the coupled walk
-/// reading the request parameters `samp` (`(samp_f, samp_i)` names): one lane's block in a
-/// batched step.
-#[allow(clippy::too_many_arguments)]
-pub fn append_block_pass_p(
-    gb: &mut GraphBuilder,
-    pfx: &str,
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    ids_blk: TensorId,
-    cur_blk: TensorId,
-    fix: TensorId,
-    rope_c: TensorId,
-    rope_s: TensorId,
-    lmax: u64,
-    coupled: bool,
-    samp: (&str, &str),
-) -> BlockOut {
-    let slot = BlkSlot {
-        pfx: pfx.to_string(),
-        ids_blk,
-        cur_blk,
-        fix,
-        samp: (samp.0.to_string(), samp.1.to_string()),
-        gate: None,
-    };
-    append_block_pass_slots(gb, pfx, spec, dc, &[slot], rope_c, rope_s, lmax, coupled)
-        .pop()
-        .expect("one slot")
-}
-
 /// The draft blocks of several slots in one launch: the embedding, every layer's projections,
 /// MLP and bridge GEMMs, the final norm and the readout run once over every slot's block rows
 /// (each weight read once); each slot's attention, candidates' base and score, and walk run on
@@ -1780,7 +1572,7 @@ pub fn append_block_pass_p(
 /// each slot's drafts.
 #[allow(clippy::too_many_arguments)]
 pub fn append_block_pass_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     spec: &ModelSpec,
     dc: &DSpineCfg,
@@ -1946,7 +1738,7 @@ pub fn append_block_pass_slots(
 /// Draft-vocabulary row indices `li` (`dims`) -> token ids through the table `table` `{1, nvd}`,
 /// as the persistent tensor `name`.
 pub(super) fn append_dv_map(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     li: TensorId,
     dims: &[u64],
     name: &str,
@@ -1974,7 +1766,7 @@ pub(super) fn append_dv_map(
 /// rows, the next block anchored on the bonus token at `cursor_out`, and the next step's ids.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DSpineCfg,
     taps: &[TensorId],
@@ -1998,7 +1790,7 @@ pub fn append_step_drafter(
 /// context bound and next ids named after `pfx`, its sampler parameters `samp`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter_p(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     pfx: &str,
     spec: &ModelSpec,
     dc: &DSpineCfg,
@@ -2047,7 +1839,7 @@ pub struct StepSlot {
 /// drafter section.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     bpfx: &str,
     spec: &ModelSpec,
     dc: &DSpineCfg,
@@ -2126,7 +1918,7 @@ pub const LOOKUP_HIST_OUT: &str = "pl_hist_out";
 /// the chain's valid rows in [`GATE_WALK`], and the tail writes the step's `a_out` = the accepted
 /// row and the valid rows with the lookup rows counted when the chain is whole and a match exists.
 pub fn append_lookup_tail(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lt: &crate::engine::shared::spec::lookup::LookupTail,
     ids: TensorId,
     cursor: TensorId,
@@ -2210,54 +2002,11 @@ pub fn append_lookup_tail(
     );
 }
 
-/// Drafter context for a prefill tile of `t` rows (`df_tap{i}` = the tile's tap outputs).
-pub fn build_ctx_graph(
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    t: u64,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-) -> GraphBuilder {
-    context_inputs(
-        format!("g_spec_dsctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
-        |gb, hs, cursor, depth, nofix, rc, rs| {
-            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
-        },
-    )
-}
-
-/// The first draft block after the prefill (anchor = the prefill's token at position `P`).
-/// `coupled`: the first block of a sampled request (`g_spec_dsblk0s`, the coupled walk).
-pub fn build_block0_graph(
-    spec: &ModelSpec,
-    dc: &DSpineCfg,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-    coupled: bool,
-) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(if coupled {
-        "g_spec_dsblk0s"
-    } else {
-        "g_spec_dsblk0"
-    });
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let ids_blk = gb.add_persistent_tensor("df_ids_pre", SynDataType::Int32, &[dc.block]);
-    let cur_blk = gb.add_persistent_tensor("df_cur_pre", SynDataType::Int32, &[1]);
-    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
-    let (rc, rs) = rope_tables(&mut gb, lmax);
-    let _ = append_block_pass(
-        &mut gb, spec, dc, ids_blk, cur_blk, nofix, rc, rs, lmax, coupled,
-    );
-    gb
-}
-
 // ============================================================================
 // Loaded drafter
 // ============================================================================
 
-/// A DSpine checkpoint opened for one target model: config and mapped weights.
+/// A DSpine checkpoint opened for one target model: config, mapped weights, and its own recipes.
 pub struct DSpine {
     pub cfg: DSpineCfg,
     store: Option<SafetensorsStore>,
@@ -2265,6 +2014,8 @@ pub struct DSpine {
     act: BTreeMap<String, crate::fp8::ActScale>,
     /// FP8 layers: directory caching the quantised matrices (None: quantise at every load).
     f8_dir: Option<std::path::PathBuf>,
+    /// Calibration run: where the table goes, and the running maxima of the GEMM input sites.
+    calib: Option<(std::path::PathBuf, crate::engine::fp8_graph::ActCalibrator)>,
 }
 
 /// Default location of a drafter's FP8 files (activation-scale table, quantised matrices).
@@ -2325,6 +2076,9 @@ impl DSpine {
             self.act = act;
             self.f8_dir = table.parent().map(Path::to_path_buf);
             self.cfg.fp8 = true;
+        }
+        if let Some(out) = &opts.draft_fp8_calibrate {
+            self.calib = Some((out.clone(), crate::engine::fp8_graph::ActCalibrator::new()));
         }
         // Experiment: the walk gates the next step's rows.
         self.cfg.gate = opts
@@ -2493,6 +2247,7 @@ impl DSpine {
             store: Some(store),
             act: BTreeMap::new(),
             f8_dir: None,
+            calib: None,
         }
     }
 
@@ -2602,7 +2357,7 @@ impl DSpine {
             }
             "rope128_c" | "rope128_s" => {
                 let (rc, rs) =
-                    packer_dspine::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize);
+                    packer_dspine::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize)?;
                 let t = if name == "rope128_c" { rc } else { rs };
                 return Ok(Cow::Owned(t.iter().flat_map(|x| x.to_le_bytes()).collect()));
             }
@@ -2691,54 +2446,6 @@ impl DSpine {
                 .map(Cow::Owned),
             _ => Err(format!("dspine: no packing rule for '{name}'")),
         }
-    }
-
-    /// Compiles the recipes whose workspace must be known before the allocation seal.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile_eager(
-        &mut self,
-        spec: &ModelSpec,
-        lmax: u64,
-        prefill_tile: u64,
-        elf_hashes: &[(String, String)],
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        verbose: bool,
-        coupled_elf_hashes: Option<&[(String, String)]>,
-    ) -> Result<u64, String> {
-        let mut ws_s = 0u64;
-        if let Some(hashes) = coupled_elf_hashes {
-            let r = build_block0_graph(spec, &self.cfg, lmax, hashes, true)
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile dspine block0 (sampled): {e}"))?;
-            if verbose {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    r.ws_size as f64 / (1024.0 * 1024.0)
-                );
-            }
-            ws_s = r.ws_size;
-        }
-        let blk0 = build_block0_graph(spec, &self.cfg, lmax, elf_hashes, false)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile dspine block0: {e}"))?;
-        let ctx = build_ctx_graph(spec, &self.cfg, prefill_tile, lmax, elf_hashes)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile dspine ctx T={prefill_tile}: {e}"))?;
-        if verbose {
-            for r in [&blk0, &ctx] {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    r.ws_size as f64 / (1024.0 * 1024.0)
-                );
-            }
-        }
-        Ok(blk0.ws_size.max(ctx.ws_size).max(ws_s))
     }
 
     /// Stream each packed tensor while its store and serial tables are alive.
@@ -2975,7 +2682,7 @@ impl DSpine {
             hid as usize,
             r as usize,
             cs as usize,
-        );
+        )?;
         if let Some(p) = &path {
             // write-then-rename: a concurrent or interrupted process never leaves a short file
             let tmp = p.with_extension(format!("tmp{}", std::process::id()));
@@ -3136,7 +2843,7 @@ pub(crate) mod tests {
     /// #180: every cache a node of `gb` writes in part (K/V caches, the drafter's context caches,
     /// its block caches) is a kept tensor, and the graph compiles with the compiler's
     /// persistent-output reuse off. Returns how many such outputs it found.
-    pub(crate) fn assert_partial_caches_kept(gb: &GraphBuilder) -> usize {
+    pub(crate) fn assert_partial_caches_kept(gb: &NeutralGraph) -> usize {
         let kept = gb.kept_names();
         let mut n = 0;
         for node in gb.node_io_views() {

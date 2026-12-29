@@ -1,19 +1,12 @@
-//! The Qwen4-MoE engine's side of the shared step taps (`engine/insight/`): the description of its
-//! step tensors, and the hooks its decode loops call.
+//! The description of the Qwen4-MoE step tensors the shared step taps read (`engine/insight/`).
 //!
-//! The engine's taps are a layer's output rows (`L<l>_R_out`, BF16 `[hc * hidden, rows]`: the
-//! residual of all four hyper-connection streams, 8,192 values a row on the 35B-A3B, which is the
-//! firmware's hidden limit) and a full-attention layer's query block (`L<l>_qb`, `rd_q_row`
-//! order). The decode step graphs hold both as compiler intermediates: a load that taps them
-//! makes the tapped ones persistent (`GraphBuilder::expose`), and only then (see [`exposed`]).
+//! They are a layer's output rows (`L<l>_R_out`, BF16 `[hc * hidden, rows]`: the residual of all four
+//! hyper-connection streams, 8,192 values a row on the 35B-A3B, which is the firmware's hidden limit)
+//! and a full-attention layer's query block (`L<l>_qb`, `rd_q_row` order).
 //!
 //! The mind reader's row is the full residual width, not one stream or the stream mean: a linear
 //! probe over the four streams can weigh them as it likes (one stream and the mean are two of its
 //! choices), so it separates at least as well as either, at the cost of a row 8,192 values long.
-//!
-//! Every decode loop reports its collected steps: the single stream's K=0 loop and its verify
-//! loop (DFlash2, DFlash2 with the MTP gate, native MTP), and the batched launches of the lanes
-//! (K=0 and speculative, with or without a launch queued ahead).
 
 use crate::engine::insight::{self as tapl, TapModel, Unit};
 use crate::model_spec::ModelSpec;
@@ -47,12 +40,6 @@ pub fn tap_model(spec: &ModelSpec) -> TapModel {
         kcache_name: |l| format!("L{l}_kcache"),
         kstep_name: None,
     }
-}
-
-/// The names a load with taps `w` makes persistent in its step graphs: none without taps; the
-/// tapped tensors, and each with the name prefix of a batched step's slot (`slot_prefixes`).
-pub fn exposed(w: Option<&tapl::Want>, slot_prefixes: &[String]) -> Vec<String> {
-    w.map_or_else(Vec::new, |w| tapl::exposed_names(&w.tensors, slot_prefixes))
 }
 
 #[cfg(test)]
@@ -102,104 +89,5 @@ mod tests {
         assert_eq!((m.hidden_name)(39), "L39_R_out");
         assert_eq!((m.query_name)(31), "L31_qb");
         assert_eq!((m.kcache_name)(31), "L31_kcache");
-    }
-
-    fn hidden_and_query_want() -> tapl::Want {
-        tapl::Want {
-            tensors: vec!["L31_qb".into(), "L39_R_out".into()],
-            radar: None,
-            probes: None,
-            calibrate: None,
-            steer: None,
-            watchdog: Some(39),
-            capture: None,
-            lanes: 1,
-        }
-    }
-
-    fn persistent(g: &crate::synapse::graph::GraphBuilder) -> Vec<String> {
-        g.persistent_tensor_specs().into_iter().map(|s| s.0).collect()
-    }
-
-    /// With taps, the decode step holds the tapped tensors as persistent buffers the plan sizes
-    /// (and only the step: no prefill graph changes); without, the step is main's.
-    #[test]
-    fn a_tapped_load_exposes_the_step_tensors_and_plans_their_buffers() {
-        use super::super::{validated_ple_layers, Q4LoadGraphs, Q4LoadMode};
-        let spec = super::super::tests::spec_35b();
-        let ple_layers = validated_ple_layers(&spec).unwrap();
-        let m = tap_model(&spec);
-        let want = hidden_and_query_want();
-        let kv = crate::engine::shared::kv::KV_CHUNK;
-        let build = |tapped: &[String]| {
-            Q4LoadGraphs::build(
-                &spec,
-                &ple_layers,
-                Some((&ple_layers[..], 2048)),
-                64,
-                kv,
-                1,
-                true,
-                false,
-                false,
-                false,
-                false,
-                Q4LoadMode::Plain,
-                &[],
-                tapped,
-            )
-            .unwrap()
-        };
-        let plain = build(&[]);
-        let tapped = build(&exposed(Some(&want), &[]));
-        assert_ne!(plain.step_g.fingerprint("d"), tapped.step_g.fingerprint("d"));
-        for t in &want.tensors {
-            assert!(!persistent(&plain.step_g).contains(t), "{t} persistent without taps");
-            assert!(persistent(&tapped.step_g).contains(t), "{t} not exposed");
-            assert!(!plain.plan.scratch.contains_key(t));
-        }
-        for (a, b) in plain.tile_g.graphs().zip(tapped.tile_g.graphs()) {
-            assert_eq!(a.fingerprint("d"), b.fingerprint("d"), "a prefill graph changed with taps");
-        }
-        assert_eq!(plain.head_g.fingerprint("d"), tapped.head_g.fingerprint("d"));
-        let mut plan = tapped.plan;
-        let lens = tapl::plan(&want, &m, &mut plan.scratch, true).unwrap();
-        // one row of the full residual: 8,192 BF16 values
-        assert_eq!(lens["L39_R_out"], 2 * 8192);
-        // the query block of one row: 8 query heads of 256 values per kv head, 2 kv heads
-        assert_eq!(lens["L31_qb"], 2 * 256 * 8 * 2);
-        for t in &want.tensors {
-            for slot in 1..tapl::tap_slots() {
-                assert!(plan.scratch.contains_key(&tapl::alt_name(t, slot)));
-            }
-        }
-        // the plan refuses a scratch name the step does not have
-        let mut no = plain.plan.scratch.clone();
-        assert!(tapl::plan(&want, &m, &mut no, true).is_err());
-    }
-
-    /// The batched steps of the lanes expose every slot's query block and the shared hidden rows.
-    #[test]
-    fn a_tapped_batched_step_exposes_every_slots_tensors() {
-        use super::super::lanes::{tap_prefixes, Q4LaneFamily, Q4StepKind};
-        let spec = super::super::tests::spec_35b();
-        let want = hidden_and_query_want();
-        let mut fam = Q4LaneFamily { fp8: false, fp8_moe: false, lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16, gdn_fast: true, replay: false, mme_wave: false, ks: Vec::new(), draft: None, tapped: Vec::new() };
-        let key = (Q4StepKind::K0 { b: 2, sampled: false }, 1);
-        let kv = crate::engine::shared::kv::KV_CHUNK;
-        let plain = fam.graph(&spec, kv, &key, &[]);
-        fam.tapped = exposed(Some(&want), &tap_prefixes(2));
-        let tapped = fam.graph(&spec, kv, &key, &[]);
-        assert_ne!(plain.fingerprint("d"), tapped.fingerprint("d"));
-        let names = persistent(&tapped);
-        for t in ["s0_L31_qb", "s1_L31_qb", "L39_R_out"] {
-            assert!(names.contains(&t.to_string()), "{t} not exposed");
-            assert!(!persistent(&plain).contains(&t.to_string()));
-        }
-    }
-
-    #[test]
-    fn nothing_is_exposed_without_taps() {
-        assert!(exposed(None, &["s0_".into()]).is_empty());
     }
 }

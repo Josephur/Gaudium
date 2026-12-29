@@ -1,15 +1,14 @@
-//! The Qwen3 step-tap description (`engine/insight/`).
+//! The step tensors of a Qwen3-family model as the shared step taps (`engine/insight/`) describe them: a
+//! layer's output rows (`L<l>_out`, BF16 `[hidden, rows]`) and a full-attention layer's query block
+//! (`L<l>_qb`, `rd_q_row` order).
 
 use super::*;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
-pub(super) use crate::engine::insight::{CoreRead, Want};
 use crate::verified as v;
 
 /// The description of this engine's step tensors for a model.
 pub(super) fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDtype) -> TapModel {
-    let attention: Vec<u64> = (0..spec.n_layers)
-        .filter(|&l| spec.is_full_attention_layer(l as usize))
-        .collect();
+    let attention: Vec<u64> = (0..spec.n_layers).filter(|&l| spec.is_full_attention_layer(l as usize)).collect();
     TapModel {
         family: "Qwen3",
         unit: Unit::Layer,

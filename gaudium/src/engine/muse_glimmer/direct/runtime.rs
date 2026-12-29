@@ -26,7 +26,8 @@ use crate::engine::direct_pages::{
     grid::PageGrid,
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
-use crate::engine::direct_prefix::{each, short_of_pages};
+use crate::engine::direct_close::release_and_close;
+use crate::engine::direct_prefix::{each, preparation_context, short_of_pages};
 use crate::engine::direct_refusal::{Ended, Held};
 use crate::engine::direct_row_list;
 use crate::engine::direct_select::SelectTexts;
@@ -891,7 +892,7 @@ fn preflight_lbf16_weights(
     let next_job = std::sync::atomic::AtomicUsize::new(0);
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let stop_flag = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for _ in 0..threads.min(jobs.len()) {
             sc.spawn(|| loop {
                 if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -913,7 +914,7 @@ fn preflight_lbf16_weights(
                 }
             });
         }
-    });
+    })?;
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e.into());
     }
@@ -1072,7 +1073,7 @@ fn upload_lbf16_weights(
                 done_cv.notify_all();
             };
 
-            let upload_res: Result<()> = std::thread::scope(|sc| {
+            let upload_res: Result<()> = crate::threads::scope_result(|sc| {
                 // Dispatcher acquires permits strictly in consumer order 0..total_jobs.
                 sc.spawn(|| {
                     for idx in 0..total_jobs {
@@ -1109,7 +1110,10 @@ fn upload_lbf16_weights(
                                 if w.1 {
                                     break None;
                                 }
-                                w = work_cv.wait(w).unwrap();
+                                let Some(state) = crate::threads::wait_for_signal(&work_cv, w) else {
+                                    break None;
+                                };
+                                w = state;
                             }
                         };
                         let Some((idx, l, spec, mut permit)) = item else {
@@ -1179,7 +1183,10 @@ fn upload_lbf16_weights(
                                 if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                                     break None;
                                 }
-                                slots = done_cv.wait(slots).unwrap();
+                                let Some(state) = crate::threads::wait_for_signal(&done_cv, slots) else {
+                                    break None;
+                                };
+                                slots = state;
                             }
                         };
                         let Some((res, permit)) = ready else {
@@ -1382,35 +1389,15 @@ impl DecodePlan {
         });
     }
 
-    pub(super) fn release(self, session: &mut DagSession) {
-        let _ = session.release(self.embed);
-        let _ = session.release(self.tail_no_readout);
-        let _ = session.release(self.tail_readout);
-        for grp in self.groups {
-            for d in grp {
-                let _ = session.release(d);
-            }
-        }
-        for arr in self.chunk0 {
-            for d in arr {
-                let _ = session.release(d);
-            }
-        }
-        for layer_quads in self.quad_chunks {
-            for d in layer_quads {
-                let _ = session.release(d);
-            }
-        }
-        for layer_singles in self.single_chunks {
-            for d in layer_singles.into_values() {
-                let _ = session.release(d);
-            }
-        }
-        if let Some(arr) = self.staged_pages {
-            for d in arr {
-                let _ = session.release(d);
-            }
-        }
+    /// Every program, to be released.
+    pub(super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let Self { embed, tail_no_readout, tail_readout, groups, chunk0, quad_chunks, single_chunks, staged_pages } = self;
+        let layers = groups.into_iter().flatten().chain(chunk0.into_iter().flatten()).chain(quad_chunks.into_iter().flatten());
+        [embed, tail_no_readout, tail_readout]
+            .into_iter()
+            .chain(layers)
+            .chain(single_chunks.into_iter().flat_map(BTreeMap::into_values))
+            .chain(staged_pages.into_iter().flatten())
     }
 }
 
@@ -1429,18 +1416,15 @@ pub(super) struct CalibDags {
 }
 
 impl CalibDags {
-    pub(super) fn release(self, session: &mut DagSession) {
-        for l in self.layers {
-            match l {
-                CalibLayer::Swa(d) => {
-                    let _ = session.release(d);
-                }
-                CalibLayer::Full { pre, post, .. } => {
-                    let _ = session.release(pre);
-                    let _ = session.release(post);
-                }
-            }
-        }
+    /// Every program, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        self.layers.into_iter().flat_map(|l| {
+            let (first, second) = match l {
+                CalibLayer::Swa(d) => (d, None),
+                CalibLayer::Full { pre, post, .. } => (pre, Some(post)),
+            };
+            std::iter::once(first).chain(second)
+        })
     }
 }
 
@@ -2305,7 +2289,7 @@ pub(super) fn prepare_decode_chunk_dag(
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let nodes = decode_chunk_nodes(b, rk, views, src, pages, first)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// What every operation of a window layer, of a full-attention layer with one page of keys, and of the readout takes by itself, in
@@ -2473,7 +2457,7 @@ fn prepare_decode_quad_dag(
         pipe.finish(&mut nodes);
         emit_combine(&mut nodes, &mut prev_combine, DECODE_QUAD_CHUNKS - 1)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// Group `g` of four layers: the end of the full-attention layer below it, its window layers, and its full-attention layer up to the
@@ -2523,7 +2507,7 @@ pub(super) fn prepare_decode_group(
             nodes[start].after.push(t);
         }
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &marks, &what)?, skip))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// The end of the last layer of a drafted step, and the readout of its rows with the kernels `wide`.
@@ -2545,7 +2529,7 @@ pub(super) fn prepare_decode_end(
         append_part(&mut nodes, build_block_readout_nodes(b, bound, wide, texts, layout, v.t)?);
         nodes[first].after.push(first - 1);
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2647,7 +2631,7 @@ fn prepare_decode_plan_with(
                 let mut nodes = Vec::with_capacity(112);
                 append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, l, (!is_full).then_some(0), Some(l + 1), lbf16_arg)?;
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-            }).map_err(|e| format!("{what} prep: {e}"))?
+            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
         }
         Part::Pre(l) => {
             let is_full = is_full_layer(l);
@@ -2659,7 +2643,7 @@ fn prepare_decode_plan_with(
                     append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
                 }
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-            }).map_err(|e| format!("{what} prep: {e}"))?
+            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
         }
         Part::Tail => session.prepare_tiled_windows_reusing(&reuse, |b| {
             let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 112 } else { 24 });
@@ -2807,15 +2791,10 @@ pub(super) struct PrefillPairDags {
 }
 
 impl PrefillPairDags {
-    pub(super) fn release(self, session: &mut DagSession) {
-        let _ = session.release(self.embed_pair);
-        let _ = session.release(self.lead_a);
-        let _ = session.release(self.tail_b);
-        for grp in self.groups {
-            for d in grp {
-                let _ = session.release(d);
-            }
-        }
+    /// Every program, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let Self { embed_pair, lead_a, tail_b, groups } = self;
+        [embed_pair, lead_a, tail_b].into_iter().chain(groups.into_iter().flatten())
     }
 }
 
@@ -2914,29 +2893,15 @@ pub(super) struct PrefillDags {
 }
 
 impl PrefillDags {
-    pub(super) fn release(self, session: &mut DagSession) {
-        let _ = session.release(self.embed_dag);
-        for grp in self.pf_group_pre {
-            for d in grp {
-                let _ = session.release(d);
-            }
-        }
-        for d in self.pf_post {
-            let _ = session.release(d);
-        }
-        for arr in self.pf_chunk0 {
-            for d in arr {
-                let _ = session.release(d);
-            }
-        }
-        for v in self.pf_full_chunk.into_iter().chain(self.pf_edma_stage) {
-            for d in v {
-                let _ = session.release(d);
-            }
-        }
-        for d in self.pf_pages_staged {
-            let _ = session.release(d);
-        }
+    /// Every program, to be released.
+    pub(super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let Self { embed_dag, pf_group_pre, pf_post, pf_chunk0, pf_full_chunk, pf_edma_stage, pf_pages_staged } = self;
+        std::iter::once(embed_dag)
+            .chain(pf_group_pre.into_iter().flatten())
+            .chain(pf_post)
+            .chain(pf_chunk0.into_iter().flatten())
+            .chain(pf_full_chunk.into_iter().chain(pf_edma_stage).flatten())
+            .chain(pf_pages_staged)
     }
 }
 
@@ -3336,7 +3301,7 @@ fn prepare_pf_pages_dag(
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let nodes = pf_page_nodes(b, rk, layout, src, pages, first)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
 /// The operations of [`prepare_pf_pages_dag`].
@@ -3432,7 +3397,7 @@ fn prepare_pf_edma_stage_dags(session: &mut DagSession, layout: &ModelLayout) ->
                     pg.stage_cursor,
                 )?;
                 Ok(ops.into_iter().map(|op| Node { op, after: vec![] }).collect())
-            }).map_err(|e| format!("pf_edma_stage[{l},{c}] prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("pf_edma_stage[{l},{c}] prep: {e}")))?);
         }
         all.push(stages);
     }
@@ -3698,7 +3663,7 @@ pub(super) fn prepare_prefill_dags_with(
                     )?;
                     append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, &tv, l)?;
                     Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_pre)?, skip))
-                }).map_err(|e| format!("{what_pre} prep: {e}"))?);
+                }).map_err(|e| preparation_context(e, |e| format!("{what_pre} prep: {e}")))?);
                 let what_post = format!("pf_lbf16_swa_post[{l}]");
                 grp_dags.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
                     let mut nodes = Vec::with_capacity(112);
@@ -3706,7 +3671,7 @@ pub(super) fn prepare_prefill_dags_with(
                         &mut nodes, b, bound, slots, texts, layout, steer, l, tv.ao_in(), &[], Some(l + 1), ctx, banks, *tile_outs,
                     )?;
                     Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_post)?, skip))
-                }).map_err(|e| format!("{what_post} prep: {e}"))?);
+                }).map_err(|e| preparation_context(e, |e| format!("{what_post} prep: {e}")))?);
             }
             let what_fp = format!("pf_lbf16_full_pre[{full_l}]");
             grp_dags.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
@@ -3717,7 +3682,7 @@ pub(super) fn prepare_prefill_dags_with(
                     ctx, banks, *tile_outs,
                 )?;
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_fp)?, skip))
-            }).map_err(|e| format!("{what_fp} prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("{what_fp} prep: {e}")))?);
             pf_group_pre.push(grp_dags);
 
             let what_post = format!("pf_lbf16_post[{g}]");
@@ -3729,7 +3694,7 @@ pub(super) fn prepare_prefill_dags_with(
                     &mut nodes, b, bound, slots, texts, layout, steer, full_l, tv.ao_in(), &[ao_id], None, ctx, banks, *tile_outs,
                 )?;
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_post)?, skip))
-            }).map_err(|e| format!("{what_post} prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("{what_post} prep: {e}")))?);
         } else {
             let dag = session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
                 let (mut nodes, mut est) = (Vec::with_capacity(256), Vec::with_capacity(256));
@@ -3752,7 +3717,7 @@ pub(super) fn prepare_prefill_dags_with(
                     copied = append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, l, Some(l + 1))?;
                 }
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_group_pre[{g}]"))?, skip))
-            }).map_err(|e| format!("pf_group_pre[{g}] prep: {e}"))?;
+            }).map_err(|e| preparation_context(e, |e| format!("pf_group_pre[{g}] prep: {e}")))?;
             pf_group_pre.push(vec![dag]);
 
             pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
@@ -3762,7 +3727,7 @@ pub(super) fn prepare_prefill_dags_with(
                 append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, full_l, None)?;
                 let marks = vec![(0, "the end of the attention".to_string()), (1, "the output and MLP".to_string())];
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
-            }).map_err(|e| format!("pf_post[{g}] prep: {e}"))?);
+            }).map_err(|e| preparation_context(e, |e| format!("pf_post[{g}] prep: {e}")))?);
         }
 
         let mut c0_vec = Vec::with_capacity(PF_PAGES);
@@ -4004,7 +3969,7 @@ fn prepare_prefill_pair_dags(
                 let merged = mg_merge_pair(b, [build(0)?, build(1)?], &reuse, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             });
-            programs.push(dag.map_err(|e| format!("pf_pair s{i}[{g}] prep: {e}"))?);
+            programs.push(dag.map_err(|e| preparation_context(e, |e| format!("pf_pair s{i}[{g}] prep: {e}")))?);
         }
         groups.push(programs.try_into().map_err(|_| "a group of a prompt pair has seven programs")?);
     }
@@ -5164,11 +5129,10 @@ impl ResidentModel {
         let Some(read) = reader else {
             return self.prefill_pair_tiles(tokens_a, tokens_b, base, None);
         };
-        std::thread::scope(|scope| {
+        crate::threads::scope_result(|scope| {
             let read = scope.spawn(read);
             let ran = self.prefill_pair_tiles(tokens_a, tokens_b, base, None);
-            let read = read
-                .join()
+            let read = crate::threads::wait(read)
                 .unwrap_or_else(|_| Err("the tap key reader panicked".into()));
             ran.and_then(|()| Ok(read?))
         })
@@ -5252,11 +5216,10 @@ impl ResidentModel {
         let Some(read) = reader else {
             return self.prefill_tile(tokens, base, embeds);
         };
-        std::thread::scope(|scope| {
+        crate::threads::scope_result(|scope| {
             let read = scope.spawn(read);
             let ran = self.prefill_tile(tokens, base, embeds);
-            let read = read
-                .join()
+            let read = crate::threads::wait(read)
                 .unwrap_or_else(|_| Err("the tap key reader panicked".into()));
             ran.and_then(|()| Ok(read?))
         })
@@ -5510,29 +5473,27 @@ impl ResidentModel {
         Ok(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect())
     }
 
-    pub(super) fn close(mut self) -> Result<()> {
+    /// Releases every program and drains and closes the session, also behind a step that failed.
+    pub(super) fn close(self) -> Result<()> {
+        self.close_with([])
+    }
+
+    /// [`Self::close`], which also releases the programs `beside` those of this model.
+    pub(super) fn close_with(self, beside: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
         // Every reader settles before a program or the session is released.
-        let taps = self.taps.take().map(|t| t.close(None));
-        self.t1_plan.release(&mut self.session);
-        let _ = self.session.release(self.readout_dag);
-        if let Some(bp) = self.block_plan.take() {
-            bp.release(&mut self.session);
-        }
-        if let Some(cd) = self.calib_dags.take() {
-            cd.release(&mut self.session);
-        }
-        self.prefill_dags.release(&mut self.session);
-        if let Some(pp) = self.prefill_pair_dags.take() {
-            pp.release(&mut self.session);
-        }
-        if let Some(dd) = self.draft_dags.take() {
-            let _ = self.session.release(dd.ctx_whole);
-            let _ = self.session.release(dd.pf_ctx_whole);
-            let _ = self.session.release(dd.pf_ctx_whole_b);
-            let _ = self.session.release(dd.draft_whole);
-        }
-        self.session.close()?;
-        Ok(taps.transpose()?.map_or((), |_| ()))
+        let taps = self.taps.map_or(Ok(()), |t| t.close(None));
+        let drafts = self.draft_dags.into_iter().flat_map(|d| [d.ctx_whole, d.pf_ctx_whole, d.pf_ctx_whole_b, d.draft_whole]);
+        let programs = self
+            .t1_plan
+            .all()
+            .chain([self.readout_dag])
+            .chain(self.block_plan.into_iter().flat_map(DecodePlan::all))
+            .chain(self.calib_dags.into_iter().flat_map(CalibDags::all))
+            .chain(self.prefill_dags.all())
+            .chain(self.prefill_pair_dags.into_iter().flat_map(PrefillPairDags::all))
+            .chain(drafts)
+            .chain(beside);
+        release_and_close([taps], self.session, programs, DagSession::release, DagSession::close)
     }
 }
 

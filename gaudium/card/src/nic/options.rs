@@ -12,7 +12,7 @@
 //! | `--steer <patch file>` | a NIC core reads how far every generated token's hidden rows point along the file's directions and runs its dose rule, for every model the file fits |
 //! | `--steer <model id>=<patch file>` | the patch of one model (repeatable; before or beside the file for every model) |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
-//! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block; `A<a>_out` / `A<a>_qb`: the same of application `a` of a looped trunk) |
+//! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block; `A<a>_out` / `A<a>_qb`: the same of application `a` of a looped trunk). `steer_prompt` and `prompt_logits` name rows of the prompt instead ([`PromptCapture`]) |
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,10 @@ pub fn probes_auto(path: &std::path::Path) -> bool {
 }
 pub const CAPTURE_FLAG: &str = "--tap-capture";
 pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
+/// The tensors of `--tap-capture-tensors` that belong to a prompt and not to a decode step: the hidden
+/// row steering mode auto reads of it, and the logits row of the reply's first token.
+pub const STEER_PROMPT: &str = "steer_prompt";
+pub const PROMPT_LOGITS: &str = "prompt_logits";
 pub const RECORDER_FLAG: &str = "--flight-recorder-nic";
 pub const STEER_FLAG: &str = "--steer";
 
@@ -46,6 +50,17 @@ pub fn capture_file_name(load: u64) -> String {
         0 => "taps.bin".to_string(),
         n => format!("taps-{}.bin", n + 1),
     }
+}
+
+/// The rows of each prompt a server writes into the directory of `--tap-capture`. The host has them
+/// anyway, so no engine taps a step for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptCapture {
+    pub dir: PathBuf,
+    /// [`STEER_PROMPT`]
+    pub steer: bool,
+    /// [`PROMPT_LOGITS`]
+    pub logits: bool,
 }
 
 /// What the options asked for.
@@ -66,6 +81,8 @@ pub struct Options {
     pub steer_by_model: Vec<(String, PathBuf)>,
     pub capture_dir: Option<PathBuf>,
     pub capture_tensors: Vec<String>,
+    /// The prompt rows of the capture. `capture_dir` is unset where no step tensor is asked for.
+    pub prompt_capture: Option<PromptCapture>,
     /// The circuit breaker's scan on a NIC core (`--circuit-breaker-nic`; set by `main` from the
     /// breaker's options).
     pub watchdog: bool,
@@ -117,34 +134,64 @@ fn own_probes() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Str
     OWN_PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-thread_local! {
-    /// What [`set_own_probes`] said inside [`planned_apart`] on this thread.
-    static APART: std::cell::RefCell<Option<std::collections::BTreeMap<String, bool>>> = const { std::cell::RefCell::new(None) };
+#[derive(Default)]
+struct ApartState {
+    probes: std::collections::BTreeMap<String, bool>,
+    several_models: Option<bool>,
+    notes: Vec<Unavailable>,
 }
 
-/// `plan` with what it says about probes kept to itself: a plan that nobody loads, for the model
-/// screen, leaves the models of the running server as they are.
-// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had before.
+thread_local! {
+    /// Per-thread planning state inside [`planned_apart`]: keeps speculative probe,
+    /// several-model, and availability-note decisions off the running server's globals.
+    static APART: std::cell::RefCell<Option<ApartState>> = const { std::cell::RefCell::new(None) };
+    /// When set on the current thread by [`without_options`], [`get`] returns [`Options::default`],
+    /// matching a standalone child process (such as `gaudium --fp8-calibrate`).
+    static CLEAR_OPTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on this thread with all NIC front options cleared (`Options::default()`), matching
+/// a standalone child process (such as `gaudium --fp8-calibrate`) that inherits none of the
+/// serving process's `--observatory`, `--context-radar`, `--mind-reader`, `--steer`, or capture
+/// options.
+// TODO(rusty-bends-overhaul): scoped child planning sees default NIC options without mutating
+// process-wide `OPTIONS` or `DISABLED`, and always restores prior state on return or unwind.
+pub fn without_options<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CLEAR_OPTIONS.set(self.0);
+        }
+    }
+    let _back = Back(CLEAR_OPTIONS.replace(true));
+    f()
+}
+
+/// `plan` with what it says about probes, model count, and availability notes kept to itself: a
+/// speculative plan that nobody loads, for the model screen or registration preflight, leaves the
+/// running server's globals untouched.
+// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had
+// before, `several_models()` equals its prior value, and global `LOAD_NOTES` is never mutated.
 pub fn planned_apart<T>(plan: impl FnOnce() -> T) -> T {
-    struct Back(Option<std::collections::BTreeMap<String, bool>>);
+    struct Back(Option<ApartState>);
     impl Drop for Back {
         fn drop(&mut self) {
             APART.set(self.0.take());
         }
     }
-    let _back = Back(APART.replace(Some(Default::default())));
+    let _back = Back(APART.replace(Some(ApartState::default())));
     plan()
 }
 
 fn makes_own_probes(id: &str) -> bool {
-    APART.with_borrow(|a| a.as_ref().and_then(|a| a.get(id).copied())).unwrap_or_else(|| own_probes().contains(id))
+    APART.with_borrow(|a| a.as_ref().and_then(|a| a.probes.get(id).copied())).unwrap_or_else(|| own_probes().contains(id))
 }
 
 /// Says whether model `id` makes its own probes where one file is named for every model: the
 /// server decides it from the checkpoint before it plans the model's memory. Returns whether
 /// this changed for the server.
 pub fn set_own_probes(id: &str, own: bool) -> bool {
-    if APART.with_borrow_mut(|a| a.as_mut().map(|a| a.insert(id.to_string(), own)).is_some()) {
+    if APART.with_borrow_mut(|a| a.as_mut().map(|a| a.probes.insert(id.to_string(), own)).is_some()) {
         return false;
     }
     let mut ids = own_probes();
@@ -187,12 +234,30 @@ pub struct FrontOptions {
     o: Options,
     layer_given: bool,
     tensors_given: bool,
+    steer_prompt: bool,
+    prompt_logits: bool,
 }
 
 impl FrontOptions {
+    /// Whether the capture taken so far is of prompt rows alone, which asks nothing of an engine.
+    // TODO(rusty-bends-overhaul): false as soon as one step tensor is named.
+    pub fn captures_prompts_only(&self) -> bool {
+        (self.steer_prompt || self.prompt_logits) && self.o.capture_tensors.is_empty()
+    }
+
     /// Takes one option (and its value) from `args[1..]`, and returns whether it took one.
     /// Later arguments are never looked at.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
+        self.take_one_before(args, |_| false)
+    }
+
+    /// The caller owns command words. An optional probes file may not
+    /// consume one. Required option values have no such ambiguity.
+    pub fn take_one_before(
+        &mut self,
+        args: &mut Vec<String>,
+        starts_command: impl Fn(&str) -> bool,
+    ) -> Result<bool, String> {
         let Some(name) = args.get(1).cloned() else {
             return Ok(false);
         };
@@ -218,7 +283,8 @@ impl FrontOptions {
             return Ok(false);
         }
         let value = match args.get(2) {
-            Some(v) if !v.is_empty() && !v.starts_with("--") => v.clone(),
+            Some(v) if !v.is_empty() && !v.starts_with("--")
+                && !(name == PROBES_FLAG && starts_command(v)) => v.clone(),
             // the mind reader alone: every model's probes are its own calibration
             _ if name == PROBES_FLAG => {
                 if self.o.probes_file.is_some() {
@@ -273,8 +339,16 @@ impl FrontOptions {
             CAPTURE_FLAG => self.o.capture_dir = Some(PathBuf::from(value)),
             _ => {
                 for t in value.split(',') {
+                    match t {
+                        STEER_PROMPT => self.steer_prompt = true,
+                        PROMPT_LOGITS => self.prompt_logits = true,
+                        _ => {}
+                    }
+                    if matches!(t, STEER_PROMPT | PROMPT_LOGITS) {
+                        continue;
+                    }
                     if parse_tensor(t).is_none() {
-                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out, L<layer>_R_out, L<layer>_qb, A<application>_out or A<application>_qb"));
+                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out, L<layer>_R_out, L<layer>_qb, A<application>_out, A<application>_qb, {STEER_PROMPT} or {PROMPT_LOGITS}"));
                     }
                     if !self.o.capture_tensors.iter().any(|x| x == t) {
                         self.o.capture_tensors.push(t.to_string());
@@ -288,12 +362,22 @@ impl FrontOptions {
     }
 
     /// The options, or why they do not go together.
-    pub fn finish(self) -> Result<Options, String> {
+    // TODO(rusty-bends-overhaul): a capture directory is left to the step taps exactly when a step
+    // tensor is named, and to the prompt rows exactly when one of theirs is.
+    pub fn finish(mut self) -> Result<Options, String> {
         if self.layer_given && !self.o.radar {
             return Err(format!("{RADAR_LAYER_FLAG} needs {RADAR_FLAG}"));
         }
         if self.tensors_given != self.o.capture_dir.is_some() {
             return Err(format!("{CAPTURE_FLAG} <dir> and {CAPTURE_TENSORS_FLAG} <list> go together"));
+        }
+        if self.steer_prompt && !self.o.asks_steer() {
+            return Err(format!("{CAPTURE_TENSORS_FLAG} {STEER_PROMPT} needs {STEER_FLAG}"));
+        }
+        if self.steer_prompt || self.prompt_logits {
+            let only = self.captures_prompts_only();
+            let dir = if only { self.o.capture_dir.take() } else { self.o.capture_dir.clone() };
+            self.o.prompt_capture = dir.map(|dir| PromptCapture { dir, steer: self.steer_prompt, logits: self.prompt_logits });
         }
         Ok(self.o)
     }
@@ -328,6 +412,10 @@ fn subset(mut o: Options, bits: u8) -> Options {
 }
 
 pub fn get() -> &'static Options {
+    static EMPTY: OnceLock<Options> = OnceLock::new();
+    if CLEAR_OPTIONS.get() {
+        return EMPTY.get_or_init(Options::default);
+    }
     static SETS: [OnceLock<Options>; 8] = [const { OnceLock::new() }; 8];
     let bits = DISABLED.load(Ordering::Acquire);
     if bits == 0 { return configured(); }
@@ -350,14 +438,25 @@ fn setup_only_removes_granted_taps() {
 static SEVERAL_MODELS: AtomicBool = AtomicBool::new(false);
 
 /// Says that this process serves several models (a server with more than one). Called once by
-/// the server before it loads any; a process that never calls it serves one model.
+/// the server before it loads any; a process that never calls it serves one model. Inside
+/// [`planned_apart`], updates only the thread-local speculative state.
 pub fn set_several_models(several: bool) {
-    SEVERAL_MODELS.store(several, Ordering::Relaxed);
+    let scoped = APART.with_borrow_mut(|a| {
+        let Some(state) = a.as_mut() else { return false };
+        state.several_models = Some(several);
+        true
+    });
+    if !scoped {
+        SEVERAL_MODELS.store(several, Ordering::Relaxed);
+    }
 }
 
-/// Whether this process serves several models (set by [`set_several_models`]).
+/// Whether this process serves several models (set by [`set_several_models`], or its scoped
+/// value inside [`planned_apart`]).
 pub fn several_models() -> bool {
-    SEVERAL_MODELS.load(Ordering::Relaxed)
+    APART
+        .with_borrow(|a| a.as_ref().and_then(|state| state.several_models))
+        .unwrap_or_else(|| SEVERAL_MODELS.load(Ordering::Relaxed))
 }
 
 /// Records that the load running now serves its model without `flag`, which was asked for
@@ -371,15 +470,26 @@ pub fn note_off(flag: &'static str, why: String) {
 /// serves this model alone ends the load with it.
 pub fn leave_off(model: &str, flags: &[&'static str], why: &str) -> Result<(), String> {
     let off = left_off(several_models(), flags, why)?;
-    let mut notes = LOAD_NOTES.lock().unwrap();
-    let before = notes.len();
-    for u in off {
-        if !notes.iter().any(|n| n.flag == u.flag) {
-            notes.push(u);
+    let scoped = APART.with_borrow_mut(|a| {
+        let Some(state) = a.as_mut() else { return false };
+        for u in &off {
+            if !state.notes.iter().any(|n| n.flag == u.flag) {
+                state.notes.push(u.clone());
+            }
         }
-    }
-    if notes.len() > before {
-        eprintln!("[nic] {model} is served without what was asked for: {why}");
+        true
+    });
+    if !scoped {
+        let mut notes = LOAD_NOTES.lock().unwrap();
+        let before = notes.len();
+        for u in off {
+            if !notes.iter().any(|n| n.flag == u.flag) {
+                notes.push(u);
+            }
+        }
+        if notes.len() > before {
+            eprintln!("[nic] {model} is served without what was asked for: {why}");
+        }
     }
     Ok(())
 }
@@ -417,14 +527,14 @@ pub fn load_notes() -> Vec<Unavailable> {
 /// load. `fit`: the answer of `nc_feature`; `shape_ok`: the model fits the feature; `why`: the
 /// reason it cannot run, used when it does not.
 pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<bool, String> {
-    note(decide_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, fit, shape_ok, why))
+    note(decide_with(several_models(), flag, fit, shape_ok, why))
 }
 
 /// The load's decision for one feature an engine with step taps was asked for
 /// (`verified::it_use`): it runs where its core answers and the model's shape fits; otherwise
 /// [`decide`]'s rule. `cores`: the feature's core answers; `shape_ok`: the model fits it.
 pub fn decide_tapped(flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<bool, String> {
-    note(decide_tapped_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, cores, shape_ok, why))
+    note(decide_tapped_with(several_models(), flag, cores, shape_ok, why))
 }
 
 fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<Option<Unavailable>, String> {
@@ -434,11 +544,20 @@ fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: 
 fn note(d: Result<Option<Unavailable>, String>) -> Result<bool, String> {
     match d {
         Ok(Some(u)) => {
-            // (a load may plan more than once; the first reason stands)
-            let mut notes = LOAD_NOTES.lock().unwrap();
-            if !notes.iter().any(|n| n.flag == u.flag) {
-                eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
-                notes.push(u);
+            let scoped = APART.with_borrow_mut(|a| {
+                let Some(state) = a.as_mut() else { return false };
+                if !state.notes.iter().any(|n| n.flag == u.flag) {
+                    state.notes.push(u.clone());
+                }
+                true
+            });
+            if !scoped {
+                // (a load may plan more than once; the first reason stands)
+                let mut notes = LOAD_NOTES.lock().unwrap();
+                if !notes.iter().any(|n| n.flag == u.flag) {
+                    eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
+                    notes.push(u);
+                }
             }
             Ok(false)
         }
@@ -614,6 +733,25 @@ mod tests {
         assert!(take_all(v(&["gaudium", RADAR_LAYER_FLAG, "3"])).is_err());
         assert!(take_all(v(&["gaudium", RADAR_FLAG, RADAR_LAYER_FLAG, "x"])).is_err());
         assert!(take_all(v(&["gaudium", RADAR_LAYER_FLAG])).is_err());
+    }
+
+    #[test]
+    fn a_capture_of_prompt_rows_asks_no_engine_for_step_taps() {
+        let both = format!("{STEER_PROMPT},{PROMPT_LOGITS}");
+        let (o, rest) = take_all(v(&["gaudium", STEER_FLAG, "/p", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, &both, "--serve"])).unwrap();
+        assert_eq!(o.prompt_capture, Some(PromptCapture { dir: "/x".into(), steer: true, logits: true }));
+        assert_eq!((o.capture_dir, o.capture_tensors, rest.len()), (None, vec![], 2));
+        let (o, _) = take_all(v(&["gaudium", CAPTURE_TENSORS_FLAG, PROMPT_LOGITS, CAPTURE_FLAG, "/x"])).unwrap();
+        assert!(!o.any() && o.prompt_capture.is_some_and(|c| c.logits && !c.steer));
+        // beside a step tensor both parts have the directory
+        let (o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, "prompt_logits,L4_out"])).unwrap();
+        assert_eq!((o.capture_dir, o.capture_tensors), (Some("/x".into()), v(&["L4_out"])));
+        assert!(o.prompt_capture.is_some());
+        let (o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, "L4_out"])).unwrap();
+        assert_eq!(o.prompt_capture, None);
+        // the row of a steering reading needs a patch, and either name a directory
+        assert!(take_all(v(&["gaudium", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, STEER_PROMPT])).unwrap_err().contains(STEER_FLAG));
+        assert!(take_all(v(&["gaudium", CAPTURE_TENSORS_FLAG, PROMPT_LOGITS])).is_err());
     }
 
     #[test]
@@ -796,6 +934,51 @@ mod tests {
         let (cap_o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/tmp/out", CAPTURE_TENSORS_FLAG, "L0_out"])).unwrap();
         let cap = untapped_reason_with(&cap_o, "embedding", "no decode steps", |_flag, _why| Ok(true));
         assert!(cap.is_err());
+    }
+
+    #[test]
+    fn planned_apart_scopes_several_models_and_load_notes_across_return_and_panic() {
+        let before = load_notes();
+        planned_apart(|| {
+            set_several_models(false);
+            assert!(!several_models());
+            planned_apart(|| {
+                set_several_models(true);
+                assert!(several_models());
+                note_off("--speculative-flag", "speculative reason".into());
+                leave_off("spec-model", &["--speculative-leave"], "speculative leave").unwrap();
+            });
+            assert!(!several_models());
+            let panicked = std::panic::catch_unwind(|| {
+                planned_apart(|| {
+                    set_several_models(true);
+                    note_off("--panic-flag", "panic reason".into());
+                    assert!(several_models());
+                    panic!("simulated speculative planner failure");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(!several_models());
+        });
+        assert_eq!(load_notes(), before);
+    }
+
+    #[test]
+    fn without_options_scopes_get_to_default_across_return_and_panic() {
+        assert!(!CLEAR_OPTIONS.get());
+        without_options(|| {
+            assert!(CLEAR_OPTIONS.get());
+            assert_eq!(get(), &Options::default());
+            let panicked = std::panic::catch_unwind(|| {
+                without_options(|| {
+                    assert_eq!(get(), &Options::default());
+                    panic!("simulated calibration preflight panic");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(CLEAR_OPTIONS.get());
+        });
+        assert!(!CLEAR_OPTIONS.get());
     }
 }
 

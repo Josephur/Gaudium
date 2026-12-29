@@ -43,6 +43,28 @@ impl Drop for EnvGuard {
     }
 }
 
+/// The control node of the card these tests plan for where a load asks for its size: the caller's if that one
+/// answers, else the first that does. `None`: no card of this machine answers, or it has none. Only sizes are
+/// read here, no card is opened.
+// (a machine with several cards refuses a load that names none of them)
+fn card_control() -> Option<&'static str> {
+    static NODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let find = || {
+        let named = std::env::var("GAUDIUM_CARD_CONTROL").ok().map(PathBuf::from);
+        let answers = |p: &PathBuf| gaudium::media::probe::probe_hw_media_at(p).is_some_and(|c| c.dram_size_bytes > 0);
+        named.into_iter().chain(card_nodes()).find(answers).map(|p| p.to_str().unwrap().to_owned())
+    };
+    NODE.get_or_init(find).as_deref()
+}
+
+/// The control nodes of this machine's cards, in order.
+fn card_nodes() -> Vec<PathBuf> {
+    let is_node = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("accel_controlD"));
+    let mut nodes: Vec<_> = fs::read_dir("/dev/accel").into_iter().flatten().flatten().map(|e| e.path()).filter(is_node).collect();
+    nodes.sort();
+    nodes
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -146,6 +168,21 @@ impl Children {
             log,
             env_log,
         }
+    }
+
+    /// Whether an admitted load that ended with `why` started its calibration, which it does on a machine
+    /// whose card tells its size ([`card_control`]). On any other it is refused for the card, and nothing is
+    /// started.
+    fn calibrated(&self, what: &str, why: &str) -> bool {
+        let n = self.started().len();
+        if card_control().is_none() {
+            assert!(why.contains("HBM size") || why.contains("GAUDIUM_CARD_CONTROL"), "{what}: {why}");
+            assert_eq!(n, 0, "{what}: {why}");
+            return false;
+        }
+        assert!(why.contains("calibration") && why.contains("did not finish"), "{what}: {why}");
+        assert_eq!(n, 1, "{what}: {:?}", self.started());
+        true
     }
 
     /// The command lines it was started with since [`Self::named`], the contract left out.
@@ -476,6 +513,8 @@ fn load_engine_and_cli_match_on_missing_h6_for_every_direct_owner() {
     let _children = Children::named();
     let _env = EnvGuard::set(&[
         ("GAUDIUM_H6", None),
+        ("GAUDIUM_CARDS", None),
+        ("IG_PCI", None),
         ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
     ]);
     let s = Scratch::new("matched-owners");
@@ -539,6 +578,8 @@ fn load_engine_matches_cli_on_embeddings_mtp_and_collectors() {
     let h6 = s.h6();
     let _env = EnvGuard::set(&[
         ("GAUDIUM_H6", Some(h6.to_str().unwrap())),
+        ("GAUDIUM_CARDS", None),
+        ("IG_PCI", None),
         ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
     ]);
 
@@ -599,8 +640,16 @@ fn load_engine_matches_cli_on_embeddings_mtp_and_collectors() {
 /// environment, and returns what it printed.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn client(dir: &Path, h6: &Path, env: &[(&str, &Path)]) -> String {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let mut client = Command::new(std::env::current_exe().unwrap());
+    match card_control() {
+        Some(node) => client.env("GAUDIUM_CARD_CONTROL", node),
+        None => client.env_remove("GAUDIUM_CARD_CONTROL"),
+    };
+    let out = client
         .args(["--exact", "an_embedder", "--nocapture", "--test-threads=1"])
+        .env_remove("GAUDI_CARD_ACCEL_INDEX")
+        .env_remove("GAUDIUM_CARDS")
+        .env_remove("IG_PCI")
         .env_remove("GAUDIUM_CHILD_PROGRAM")
         .env_remove("EMBEDDER_API_PROGRAM")
         .env_remove("EMBEDDER_MODE")
@@ -779,7 +828,13 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(spawned, vec!["--q3-direct-batch-worker"], "{said}");
+    // (cards of which none tells its size refuse the load before its worker)
+    if card_control().is_none() && !card_nodes().is_empty() {
+        assert!(said.contains("HBM size") || said.contains("GAUDIUM_CARD_CONTROL"), "{said}");
+        assert_eq!(spawned, Vec::<String>::new(), "{said}");
+    } else {
+        assert_eq!(spawned, vec!["--q3-direct-batch-worker"], "{said}");
+    }
 
     // Explicit card preflight requires GAUDIUM_CARD_LAUNCH and admits when present.
     let said = client(
@@ -798,7 +853,12 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
     // `GAUDIUM_CARD_LAUNCH`, verifying the launcher receives the PCI address, module id (if
     // reported), named child program, and `--q3-direct-batch-worker`.
     if let Ok(cards) = gaudium::engine::multi_card::pci::discover_accel_cards() {
-        if let Some((pci, info)) = cards.iter().next() {
+        // the first card that tells its size, else the first of all: that one is refused before its launcher runs
+        let answers = |info: &gaudium::engine::multi_card::pci::CardDeviceInfo| {
+            info.probe_hw().is_some_and(|c| c.dram_size_bytes > 0)
+        };
+        let answering = cards.iter().find(|(_, info)| answers(info));
+        if let Some((pci, info)) = answering.or_else(|| cards.iter().next()) {
             let launch_log = s.0.join("card-launch.log");
             let launcher = s.0.join("card-launcher");
             fs::write(
@@ -825,6 +885,11 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
             assert!(said.contains("OPEN_ERR"), "{said}");
             assert_eq!(runs(), 1);
             let logged = fs::read_to_string(&launch_log).unwrap_or_default();
+            if answering.is_none() {
+                assert!(said.contains("HBM size unknown"), "{said}");
+                assert_eq!(logged, "", "{said}");
+                return;
+            }
             let expected = match info.module_id {
                 Some(m) => format!("{pci_str} {m} -- {} --q3-direct-batch-worker", wrapper.display()),
                 None => format!("{pci_str} -- {} --q3-direct-batch-worker", wrapper.display()),
@@ -1108,6 +1173,9 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
     let _env = EnvGuard::set(&[
         ("GAUDIUM_FP8_ACT", None),
         ("GAUDIUM_CARDS", None),
+        ("IG_PCI", None),
+        ("GAUDIUM_CARD_CONTROL", card_control()),
+        ("GAUDI_CARD_ACCEL_INDEX", None),
         ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
     ]);
     let children = Children::named();
@@ -1202,9 +1270,10 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
             }
         }
         let e = DirectLoad::with_h6(&h6).open(&cfg).err().expect("the named program measures nothing");
-        assert!(e.contains("calibration") && e.contains("did not finish"), "{name}: {e}");
+        if !children.calibrated(name, &e) {
+            continue;
+        }
         let started = children.started();
-        assert_eq!(started.len(), 1, "{name}: {started:?}");
         assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains(calibrates), "{started:?}");
         assert!(started[0].contains(dir.to_str().unwrap()), "{started:?}");
         fs::remove_file(&children.log).unwrap();
@@ -1290,12 +1359,12 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         .open(&valid_q38)
         .err()
         .expect("recording child does not produce a scale table");
-    assert!(e.contains("calibration") && e.contains("did not finish"), "q38 valid: {e}");
-    let started = children.started();
-    assert_eq!(started.len(), 1, "q38 valid: {started:?}");
-    assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
-    fs::remove_file(&children.log).unwrap();
-    let _ = fs::remove_file(&children.env_log);
+    if children.calibrated("q38 valid", &e) {
+        let started = children.started();
+        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
+        fs::remove_file(&children.log).unwrap();
+        let _ = fs::remove_file(&children.env_log);
+    }
 
     // Qwen3.8-27B FP8 DSpine must refuse `--draft-fp8-calibrate`, missing `--draft-fp8-act`, and
     // incomplete `--draft-fp8-act` before starting target calibration, while a valid table passes
@@ -1394,12 +1463,12 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         .open(&valid_q38_ds)
         .err()
         .expect("recording child does not produce a scale table");
-    assert!(e.contains("calibration") && e.contains("did not finish"), "q38 dspine valid: {e}");
-    let started = children.started();
-    assert_eq!(started.len(), 1, "q38 dspine valid: {started:?}");
-    assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
-    fs::remove_file(&children.log).unwrap();
-    let _ = fs::remove_file(&children.env_log);
+    if children.calibrated("q38 dspine valid", &e) {
+        let started = children.started();
+        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
+        fs::remove_file(&children.log).unwrap();
+        let _ = fs::remove_file(&children.env_log);
+    }
 
     // Gemma 4 and Muse Glimmer K=0 FP8 loads with unused `draft_fp8 = Some(...)`, multi-lane
     // Qwen4 FP8All with `--profile-steps`, and default 1-lane Qwen3 with `gdn_verify = Mme`
@@ -1510,6 +1579,9 @@ fn first_load_calibration_child_does_not_inherit_parent_drafter_env() {
     let _env = EnvGuard::set(&[
         ("GAUDIUM_FP8_ACT", None),
         ("GAUDIUM_CARDS", None),
+        ("IG_PCI", None),
+        ("GAUDIUM_CARD_CONTROL", card_control()),
+        ("GAUDI_CARD_ACCEL_INDEX", None),
         ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
         ("GAUDIUM_DRAFT_FP8", Some("0")),
         ("GAUDIUM_DRAFT_HEAD_FP8", Some("bf16")),
@@ -1535,9 +1607,10 @@ fn first_load_calibration_child_does_not_inherit_parent_drafter_env() {
             .open(&cfg)
             .err()
             .expect("recording child does not produce a scale table");
-        assert!(e.contains("calibration") && e.contains("did not finish"), "lanes={lanes}: {e}");
+        if !children.calibrated(&format!("lanes={lanes}"), &e) {
+            continue;
+        }
         let started = children.started();
-        assert_eq!(started.len(), 1, "lanes={lanes}: {started:?}");
         assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q4-direct"), "{started:?}");
         let envs = children.started_env();
         assert_eq!(
@@ -1607,6 +1680,9 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
     let _env = EnvGuard::set(&[
         ("GAUDIUM_FP8_ACT", None),
         ("GAUDIUM_CARDS", None),
+        ("IG_PCI", None),
+        ("GAUDIUM_CARD_CONTROL", card_control()),
+        ("GAUDI_CARD_ACCEL_INDEX", None),
         ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
     ]);
     let _children = Children::named();

@@ -32,7 +32,7 @@ use crate::engine::direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLa
 use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_lane_drafts::{line, round_reply, round_words, Drafting};
-use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way};
+use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified, Way};
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_state::PromptState;
 use crate::engine::direct_spare::{ByWidth, LeftOut};
@@ -45,7 +45,7 @@ use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The copies between the staging, the caches of `layout`, and the lanes. `within`: the buffers of both.
 pub(super) fn prepare_stage(session: &mut DagSession, layout: &Layout, l: &LaneLayout, within: [Span; 2]) -> Result<LaneStage> {
@@ -827,20 +827,11 @@ impl LaneEngine for Engine {
         }
     }
 
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.owner.admit(lane, prompt_len);
-    }
-
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.owner.drafted(drafts);
-    }
-
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        self.owner.advanced(lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        self.owner.progress()
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.owner.retire(lane);
         if let Some(st) = &mut self.steer {
             let resident = &mut self.resident;
             st.retire_lane(lane, || resident.steer_set_lane(lane, 0.0).map(|_| ()));
@@ -871,10 +862,6 @@ impl LaneEngine for Engine {
         } else {
             Ok(false)
         }
-    }
-
-    fn lanes_stepped(&mut self) {
-        self.owner.completed();
     }
 
     fn lanes_cleared(&mut self) {
@@ -1032,7 +1019,7 @@ impl BatchLaneServer for Server {
             Ok(both) => both,
             Err(e) => {
                 let Engine { mut resident, owner, stage, .. } = engine;
-                stage.into_iter().for_each(|s| s.release(&mut resident.session));
+                resident.stage = stage;
                 let why = direct_owner::load_failed(crate::engine::direct_refusal::settled(format!("Gemma 4 Direct lanes: {e}"), &mut resident.session), resident.close());
                 owner.live.set_phase("idle", "Gemma 4 Direct load failed");
                 return Err(why);
@@ -1052,9 +1039,7 @@ impl BatchLaneServer for Server {
                 resident.lanes.as_ref().map_or(0, |l| l.1.seats.len()),
             );
         }
-        if let Some(s) = stage {
-            s.release(&mut resident.session);
-        }
+        resident.stage = stage;
         let closed = resident.close().map_err(|e| format!("close Gemma 4 Direct: {e}"));
         owner.live.set_phase("idle", "closed");
         closed
@@ -1159,6 +1144,75 @@ mod tests {
                 assert!(p.pages().unwrap() > 0);
             }
         }
+    }
+
+    /// What the lanes keep, as the load laid it out before its sizes had one owner (befd9c99a): the rings of
+    /// every kept position, lane after lane and then the shelves', and each shelf's caches, by offset and
+    /// size from the lanes' base on, and the bytes by category. Any other order, padding or size fails.
+    #[test]
+    fn the_kept_places_of_the_lanes_are_those_of_the_recorded_layouts() {
+        use crate::engine::direct_lanes::retention_mark;
+        let keep = |slots, shelves, rows| LaneKeep { slots, shelves, rows };
+        let cases = [
+            ("E2B", e2b(), false, false, 2, keep(2, 1, 8192)),
+            ("E2B kv8", e2b(), true, false, 3, keep(1, 2, 4097)),
+            ("E4B", e4b(), false, false, 2, keep(3, 2, 8192)),
+            ("E4B kv8 drafting", e4b(), true, true, 4, keep(2, 3, 4096)),
+            ("12B", b12(), false, false, 3, keep(2, 1, 4095)),
+            ("12B drafting", b12(), false, true, 2, keep(1, 1, 12_288)),
+            ("31B kv8", b31(), true, false, 2, keep(3, 2, 8192)),
+            ("31B no shelves", b31(), false, false, 2, keep(2, 0, 0)),
+            ("31B nothing kept", b31(), false, false, 2, keep(0, 0, 0)),
+        ];
+        let mut found = vec![];
+        for (name, spec, kv8, drafting, lanes, kept) in cases {
+            let d = G4Dims { kv8, ..dims(&spec).unwrap() };
+            let draft = drafting.then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+            let one = Layout::plan(&d, 12_288, &Extra { draft, ..Extra::default() }).unwrap();
+            let base = one.end.next_multiple_of(4096);
+            let l = LaneLayout::build(&one, lanes, kept, base, u64::MAX).unwrap();
+            let places = l.kept.iter().chain(l.shelves.iter().flatten()).map(|s| (s.address() - base, s.bytes()));
+            found.push((name, l.kept.len(), l.shelves.iter().map(Vec::len).sum::<usize>(), l.bytes.kept, l.bytes.park, l.bytes.total(), retention_mark(places)));
+            // the plan has the same bytes, and a page less than them is refused by the allocator
+            assert_eq!(LaneLayout::plan(&one, lanes, kept).unwrap().bytes, l.bytes, "{name}");
+            let short = LaneLayout::build(&one, lanes, kept, base, l.bytes.total() - 4096).unwrap_err();
+            assert!(short.starts_with("Gemma 4 Direct"), "{name}: {short}");
+        }
+        let recorded: Vec<(&str, usize, usize, u64, u64, u64, u64)> = vec![
+            ("E2B", 5, 6, 50_331_648, 62_914_560, 304_500_736, 12_663_465_301_107_275_753),
+            ("E2B kv8", 5, 12, 37_748_736, 75_497_472, 286_793_728, 11_446_042_369_750_403_249),
+            ("E4B", 8, 16, 251_658_240, 352_321_536, 1_108_705_280, 1_602_830_766_325_000_301),
+            ("E4B kv8 drafting", 11, 24, 335_544_320, 226_492_416, 1_351_135_232, 5_524_078_938_743_308_858),
+            ("12B", 7, 16, 4_026_531_840, 738_197_504, 7_443_279_872, 13_418_650_841_542_922_645),
+            ("12B drafting", 3, 16, 1_342_177_280, 872_415_232, 4_207_431_680, 9_741_414_007_048_068_621),
+            ("31B kv8", 8, 40, 10_066_329_600, 4_026_531_840, 18_544_209_920, 5_677_627_263_287_654_415),
+            ("31B no shelves", 4, 0, 6_710_886_400, 0, 12_169_195_520, 18_212_536_076_081_002_261),
+            ("31B nothing kept", 0, 0, 0, 0, 5_458_309_120, 14_695_981_039_346_656_037),
+        ];
+        assert_eq!(found, recorded);
+    }
+
+    /// What is refused, and by whom first: the sizes before the allocator, the allocator where it has no room.
+    #[test]
+    fn the_refusals_of_kept_places_are_the_recorded_ones() {
+        let one = Layout::plan(&dims(&e4b()).unwrap(), 12_288, &Extra::default()).unwrap();
+        let base = one.end.next_multiple_of(4096);
+        let refused = |kept, room| LaneLayout::build(&one, 2, kept, base, room).unwrap_err();
+        const SIZES: &str = "Direct lane prefix retention exceeds the addressable size";
+        // positions, their rings together, and the chunks of a shelf's cache
+        assert_eq!(refused(LaneKeep { slots: u64::MAX, shelves: 0, rows: 0 }, u64::MAX), SIZES);
+        assert_eq!(refused(LaneKeep { slots: u64::MAX / 2, shelves: 2, rows: 4096 }, u64::MAX), SIZES);
+        assert_eq!(refused(LaneKeep { slots: 1 << 50, shelves: 0, rows: 0 }, u64::MAX), SIZES);
+        assert_eq!(refused(LaneKeep { slots: 1, shelves: 1, rows: u64::MAX }, u64::MAX), SIZES);
+        // a load that is sized finds no room: the allocator refuses, at the first span past its end
+        let kept = LaneKeep { slots: 2, shelves: 1, rows: 8192 };
+        let l = LaneLayout::build(&one, 2, kept, base, u64::MAX).unwrap();
+        let first_shelf_cache = l.shelves[0][0].address() - base;
+        const NO_ROOM: &str = "Gemma 4 Direct layout: allocation exceeds the available span (the load does not fit the card's memory)";
+        assert_eq!(refused(kept, first_shelf_cache), NO_ROOM);
+        assert_eq!(refused(kept, l.kept[0].address() - base), NO_ROOM);
+        // the lanes themselves come first
+        assert_eq!(LaneLayout::build(&one, 0, LaneKeep { slots: u64::MAX, shelves: 0, rows: 0 }, base, u64::MAX).unwrap_err(), "Gemma 4 Direct runs up to 64 lanes, not 0");
     }
 
     /// Shelves lie beside everything a lane or a step has, take whole chunks of every global cache and

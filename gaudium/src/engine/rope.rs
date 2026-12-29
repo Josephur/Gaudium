@@ -10,8 +10,6 @@
 //! request that fits the model's own context keeps the model's own positions, also on a load with
 //! a longer context: the model cards advise against YaRN where it is not needed.
 
-#[cfg(test)]
-use crate::core::budget::SequenceBudget;
 use crate::engine::qwen3::prefix_cache::ImageId;
 use std::borrow::Cow;
 
@@ -135,11 +133,11 @@ impl Rope {
         hi: usize,
         section: impl Fn(usize) -> usize + Sync,
         pos: impl Fn(usize, usize) -> i64 + Sync,
-    ) -> (Vec<f32>, Vec<f32>) {
+    ) -> Result<(Vec<f32>, Vec<f32>), crate::threads::Parked> {
         let n = hi.saturating_sub(lo);
         let (mut c, mut s) = (vec![0.0f32; n * LANES], vec![0.0f32; n * LANES]);
-        self.fill_threaded(lo, &mut c, &mut s, section, pos);
-        (c, s)
+        self.fill_threaded(lo, &mut c, &mut s, section, pos)?;
+        Ok((c, s))
     }
 
     fn fill_threaded(
@@ -149,19 +147,20 @@ impl Rope {
         s: &mut [f32],
         section: impl Fn(usize) -> usize + Sync,
         pos: impl Fn(usize, usize) -> i64 + Sync,
-    ) {
+    ) -> Result<(), crate::threads::Parked> {
         let rows = c.len() / LANES;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 32);
         let per = rows.div_ceil(threads).max(1024);
         let (section, pos) = (&section, &pos);
         if rows <= per {
-            return self.fill(lo, c, s, section, pos);
+            self.fill(lo, c, s, section, pos);
+            return Ok(());
         }
-        std::thread::scope(|scope| {
+        crate::threads::scope(|scope| {
             for (i, (c, s)) in c.chunks_mut(per * LANES).zip(s.chunks_mut(per * LANES)).enumerate() {
                 scope.spawn(move || self.fill(lo + i * per, c, s, section, pos));
             }
-        });
+        })
     }
 }
 
@@ -307,11 +306,6 @@ impl RopePlan {
         }
     }
 
-    /// The model's own positions only.
-    pub fn plain(theta: f64, dim: usize) -> Self {
-        Self { native: Rope::native(theta, dim), long: None, limit: None }
-    }
-
     /// Refuses a load of `max_ctx` positions (whole chunks of `chunk`) past what its positions reach.
     pub fn check_ctx(&self, max_ctx: u64, chunk: u64) -> Result<(), String> {
         match self.limit {
@@ -442,14 +436,8 @@ impl RopeRows {
         runs
     }
 
-    /// Makes rows `[0, need)` hold a request's positions of `form`, its pictures' from slot
-    /// `first_picture` on: `write(lo..hi)` writes those rows of both tables (whole blocks, at
-    /// most [`RUN`] at a time, the last one cut at the table's end), and only the blocks that
-    /// hold something else are written. A block is recorded as holding the form only once its
-    /// write returned; a failed write leaves it to be written again. Returns the rows written.
-    // TODO(rusty-bends-overhaul): after `update(form, pic, need)` returns Ok, every row below
-    // `need` holds `form`'s position of its slot (or the request's picture positions from
-    // `pic` on), whatever earlier requests, forms, pictures and failed writes left there.
+    /// [`Self::update_of`] for rows `[0, need)` of a request without a number.
+    #[cfg(test)]
     pub fn update(
         &mut self,
         form: Positions,
@@ -460,7 +448,10 @@ impl RopeRows {
         self.update_of(0, form, first_picture, 0..need, write)
     }
 
-    /// [`Self::update`] for launches that read `rows` alone. Pictures of a `request` with a number
+    /// Makes `rows` hold a request's positions of `form`, its pictures' from slot `first_picture` on: `write(lo..hi)`
+    /// writes those rows of both tables (whole blocks, at most [`RUN`] at a time, the last one cut at the table's end),
+    /// and only the blocks that hold something else are written. A block is recorded as holding the form only once its
+    /// write returned; a failed write leaves it to be written again. Returns the rows written. Pictures of a `request` with a number
     /// (not 0) are written once: the blocks that hold them stay as they are until another request
     /// takes them.
     // TODO(rusty-bends-overhaul): two requests with pictures never have the same number.
@@ -502,6 +493,7 @@ pub fn row_bytes(v: &[f32]) -> Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::budget::SequenceBudget;
 
     /// A worker takes the setting its parent sends, and no other word for one.
     #[test]
@@ -521,7 +513,7 @@ mod tests {
         let facts = RopeFacts { theta: 1e7, dim: 16, own_yarn: None, card: Some(Yarn::new(4.0, 8192)), stated: Some(8192) };
         let plan = RopePlan::new(&facts, RopeScaling::Auto).unwrap();
         let rows = 8 * BLOCK + 1000;
-        let (mut c, mut s) = plan.rope(Positions::Native).rows(0, rows, |_| 0, |slot, _| slot as i64);
+        let (mut c, mut s) = plan.rope(Positions::Native).rows(0, rows, |_| 0, |slot, _| slot as i64).unwrap();
         let mut held = RopeRows::loaded(rows as u64);
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = |n: u64| {
@@ -543,7 +535,7 @@ mod tests {
             let cut = next(4) == 0;
             let rope = plan.rope(form);
             let res = held.update(form, pic, need, |r| {
-                let (rc, rs) = rope.rows(r.start, r.end, |_| 0, pos);
+                let (rc, rs) = rope.rows(r.start, r.end, |_| 0, pos).unwrap();
                 // a write cut short leaves part of its rows written
                 let n = if cut { rc.len() / 2 } else { rc.len() };
                 c[r.start * LANES..r.start * LANES + n].copy_from_slice(&rc[..n]);
@@ -554,7 +546,7 @@ mod tests {
                 Ok(n) => written += n,
                 Err(_) => continue,
             }
-            let (wc, ws) = rope.rows(0, need, |_| 0, pos);
+            let (wc, ws) = rope.rows(0, need, |_| 0, pos).unwrap();
             assert!(c[..need * LANES] == wc[..] && s[..need * LANES] == ws[..], "{form:?} {need} {pic:?}");
             checked += 1;
         }
@@ -747,7 +739,7 @@ mod tests {
     fn long_tables_are_the_same_whatever_the_threads() {
         let r = Rope::yarn(1e7, 64, &Yarn::new(4.0, 262_144));
         let (lo, n) = (1_000_000 - 20_000, 20_000);
-        let (c, s) = r.rows(lo, lo + n, |_| 0, |slot, _| slot as i64);
+        let (c, s) = r.rows(lo, lo + n, |_| 0, |slot, _| slot as i64).unwrap();
         let (mut c1, mut s1) = (vec![0.0; n * LANES], vec![0.0; n * LANES]);
         r.fill(lo, &mut c1, &mut s1, |_| 0, |slot, _| slot as i64);
         assert!(c == c1 && s == s1);

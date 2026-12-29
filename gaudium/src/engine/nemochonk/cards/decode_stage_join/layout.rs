@@ -1,6 +1,7 @@
 use crate::engine::direct_experts::routes::Routes;
 use crate::engine::direct_f32_rows::Readout;
 use crate::engine::direct_row_list;
+use crate::engine::direct_prefix::release;
 use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, StageDecodeUnit};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
 use crate::engine::nemochonk::cards::stage_loader::{StageArenaPlan, KEPT_SCORE_ROWS};
@@ -451,9 +452,7 @@ pub(crate) struct CachedUnifiedWritingProgram {
 }
 
 impl CachedUnifiedWritingProgram {
-    pub(crate) fn release(self, session: &mut DagSession) {
-        for dag in self.dags {
-            let _ = session.release(dag);
-        }
+    pub(crate) fn release(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
+        release(session, self.dags)
     }
 }

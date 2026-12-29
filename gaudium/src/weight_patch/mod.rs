@@ -16,6 +16,8 @@ pub mod view;
 
 #[derive(Default)]
 pub struct Options {
+    /// What the command line names and [`Options::install`] reads: the flag, the model id and the file.
+    named: Vec<(&'static str, Option<String>, String)>,
     live: BTreeMap<Option<String>, Vec<Arc<Patch>>>,
     files: BTreeMap<Option<String>, Arc<Patch>>,
 }
@@ -31,6 +33,8 @@ pub fn options() -> &'static Options {
 }
 
 impl Options {
+    /// Takes one option from the front of `args`. Its file is read by [`Options::install`],
+    /// so a command line that asks for help reads none.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
         let Some(flag @ (FLAG | LIVE)) = args.get(1).map(String::as_str) else {
             return Ok(false);
@@ -44,23 +48,32 @@ impl Options {
             Some((id, f)) => (Some(id.to_owned()), f),
             None => (None, arg.as_str()),
         };
-        let patch = Patch::read(Path::new(file)).map_err(|e| format!("{flag} {file}: {e}"))?;
-        if flag == LIVE {
-            let list = self.live.entry(id).or_default();
-            if list.iter().any(|p| p.name == patch.name) {
-                return Err(format!("{LIVE}: duplicate patch name '{}'", patch.name));
-            }
-            list.push(Arc::new(patch));
-        } else if self.files.insert(id, Arc::new(patch)).is_some() {
-            return Err(format!(
-                "{flag}: give at most one file per model and one default"
-            ));
-        }
+        self.named.push((if flag == LIVE { LIVE } else { FLAG }, id, file.to_owned()));
         args.drain(1..=2);
         Ok(true)
     }
 
-    pub fn install(self, mode: Option<&str>) -> Result<(), String> {
+    /// Reads the named files in the order of the command line.
+    fn read(&mut self) -> Result<(), String> {
+        for (flag, id, file) in std::mem::take(&mut self.named) {
+            let patch = Patch::read(Path::new(&file)).map_err(|e| format!("{flag} {file}: {e}"))?;
+            if flag == LIVE {
+                let list = self.live.entry(id).or_default();
+                if list.iter().any(|p| p.name == patch.name) {
+                    return Err(format!("{LIVE}: duplicate patch name '{}'", patch.name));
+                }
+                list.push(Arc::new(patch));
+            } else if self.files.insert(id, Arc::new(patch)).is_some() {
+                return Err(format!(
+                    "{flag}: give at most one file per model and one default"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn install(mut self, mode: Option<&str>) -> Result<(), String> {
+        self.read()?;
         if self.files.is_empty() && self.live.is_empty() {
             return Ok(());
         }
@@ -95,6 +108,25 @@ impl Options {
             .unwrap_or_default()
     }
 
+    /// Only the five Direct owners that load a patched view can edit checkpoint tensors.
+    pub fn validate_aliases(
+        &self,
+        cfg: &crate::server::ServerConfig,
+        owners: [&[String]; crate::engine::direct_target::FAMILIES.len()],
+    ) -> Result<(), String> {
+        self.validate_restored_aliases(cfg, owners, |_| false)
+    }
+
+    pub(crate) fn validate_restored_aliases(
+        &self,
+        cfg: &crate::server::ServerConfig,
+        [q3, q4, mg, g4, ik2, _nc]: [&[String]; crate::engine::direct_target::FAMILIES.len()],
+        skipped: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let direct = [q3, q4, mg, g4, ik2].concat();
+        self.validate_restored(&cfg.models, &direct, cfg.mock_engine.is_some(), false, skipped)
+    }
+
     pub fn validate_server(
         &self,
         models: &[crate::server::ModelSpecEntry],
@@ -102,25 +134,56 @@ impl Options {
         mock: bool,
         build_only: bool,
     ) -> Result<(), String> {
+        self.validate_restored(models, direct, mock, build_only, |_| false)
+    }
+
+    fn validate_restored(
+        &self,
+        models: &[crate::server::ModelSpecEntry],
+        direct: &[String],
+        mock: bool,
+        build_only: bool,
+        skipped: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
         if self.files.is_empty() && self.live.is_empty() {
             return Ok(());
         }
         if mock || build_only {
             return Err("weight patches require a real weight load".into());
         }
-        for id in self.files.keys().chain(self.live.keys()).flatten() {
-            if !models.iter().any(|m| m.id == *id) {
+        let initial = self.files.iter().filter_map(|(id, patch)| {
+            Some((id.as_deref()?, FLAG, patch))
+        });
+        let live = self.live.iter().filter_map(|(id, patches)| {
+            Some((id.as_deref()?, patches))
+        }).flat_map(|(id, patches)| patches.iter().map(move |patch| (id, LIVE, patch)));
+        for (id, flag, patch) in initial.chain(live) {
+            if models.iter().any(|m| m.id == id) {
+                continue;
+            }
+            if !skipped(id) {
                 return Err(format!("weight patches: unknown model '{id}'"));
             }
+            eprintln!(
+                "[server] WARNING: {flag} '{}' unused for model '{id}' because its registry entry was skipped",
+                patch.name
+            );
         }
         for m in models {
-            if direct.contains(&m.id) {
-                for patch in self.for_model(Some(&m.id)).iter().chain(&self.live_for(&m.id)) {
-                    view::check(&m.dir, patch).map_err(|e| format!("{}: {e}", m.id))?;
-                }
-            } else if self.for_model(Some(&m.id)).is_some() || !self.live_for(&m.id).is_empty() {
-                validate_model(&m.dir, &crate::engine::model_spec(&m.dir)?)?;
+            self.validate_alias(&m.id, &m.dir, direct.contains(&m.id))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_alias(&self, id: &str, dir: &Path, patched_view: bool) -> Result<(), String> {
+        let initial = self.for_model(Some(id));
+        let live = self.live_for(id);
+        if patched_view {
+            for patch in initial.iter().chain(&live) {
+                view::check(dir, patch).map_err(|e| format!("{id}: {e}"))?;
             }
+        } else if initial.is_some() || !live.is_empty() {
+            validate_model(dir, &crate::engine::model_spec(dir)?)?;
         }
         Ok(())
     }

@@ -65,6 +65,9 @@ use crate::vision::VisionSpec;
 mod a2ui;
 mod callback_clock;
 mod card_queue;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use direct::check_q4_choice;
+pub use direct::check_routed_options;
 pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
 mod anthropic;
 pub mod batches;
@@ -102,20 +105,19 @@ mod typed_markers;
 mod penalty_fields;
 mod sampling_fields;
 mod proxy;
-mod recipe_prepare;
 mod fusion;
 mod direct;
 mod context;
 mod setup;
 mod formats;
 mod registry;
-pub use direct::{complete_direct_selection, run_alias_server, run_direct_server, run_dspine_server, run_routed_server, DirectAliases};
-mod media_lease;
-pub use recipe_prepare::RecipePreparation;
-use recipe_prepare::{
-    reclaim_recipe_staging, server_recipe_cache, spawn_idle_recipe_worker,
-    validate_recipe_preparation, PendingDecodeRecipe,
+pub use direct::{
+    complete_direct_selection, run_alias_server, run_direct_server, run_dspine_server,
+    run_managed_server_with_defaults, run_routed_server, run_routed_server_with_defaults,
+    DirectAliases, DirectDefaults,
 };
+pub use registry::{managed as registry_managed, require_model_alias};
+mod media_lease;
 mod readout;
 mod requests;
 mod routes;
@@ -155,8 +157,9 @@ use stream_out::{ChunkForm, LpEntry, SseSink, StreamOut};
 
 pub use state::{DEFAULT_HSTS_MAX_AGE, hsts_max_age_for, DEFAULT_VISION_MAX_PATCHES, DEFAULT_VISION_MAX_TOKENS, DEFAULT_AUDIO_MAX_TOKENS, ModelSpecEntry, ServerConfig, MAX_SWITCH_HOLD_SECS, ModelRunOptions};
 use state::{MAX_REQUEST_BODY_BYTES, CANCEL_REPLY_WAIT, OWN_MTP_DRAFT_VOCAB, RegisteredModel, sampler_defaults_for_model, Lifecycle, EngineSlot, EventHub, AppState};
-pub use admission::build_cache;
-use admission::{host_cache_of, planned_drafter_of, check_draft_k_target, check_second_drafter, check_draft_format, check_draft_format_of, cards_of, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks, Refusals, serves_several_models, check_bucket_targets};
+use admission::{host_cache_of, planned_drafter_of, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models, check_bucket_targets};
+#[cfg(test)]
+use admission::{check_draft_format, check_second_drafter, launch_checks};
 pub use shutdown::run_server;
 use shutdown::run_server_with;
 use http_io::{HttpRequest, read_http_request, write_response_with_body, write_response, write_json, health, write_error, write_param_error, write_sse_headers, write_sse_chunk, write_sse_end, Credential, credential, check_auth, handle_connection, write_https_redirect, drain_refused};
@@ -185,6 +188,14 @@ use shutdown::{accept_requests, shut_down, start_tls};
 use state::sampler_defaults_from_generation_config;
 #[cfg(test)]
 use turn_queue::{next_turn, next_turn_with_hold, TurnWaiter};
+
+/// Says in the server's log which build runs, before anything is checked or loaded, so that a start
+/// that fails names its executable too. Every way into a server calls it, and the first call speaks.
+/// The page shows the same text in the engine dialog.
+fn say_build() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("[server] gaudium {}", crate::version()));
+}
 
 fn observation_page(state: Option<&AppState>, req: &HttpRequest, stream: &mut Conn) {
     let param = |key: &str| req.query.get(key).map(String::as_str);

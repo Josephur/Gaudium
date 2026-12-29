@@ -8,6 +8,7 @@ use super::draft;
 use super::runtime::{check_host, describe, experts, weights, Engine, Options};
 use crate::engine::direct_close::Left;
 use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
+use crate::engine::direct_owner::finish_command;
 use crate::engine::shared::spec::{SpecConfig, SpecMethod};
 use crate::engine::GenReport;
 use crate::engine::shared::sampling::dev_params;
@@ -67,16 +68,17 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let max_ctx = batch.max_ctx;
     let (cfg, h6) = batch.config()?;
+    let cap = hbm_gib
+        .map(|n| n.checked_mul(1 << 30).ok_or("--hbm-gib overflows"))
+        .transpose()?;
+    let hbm_budget = resolve_diagnostic_hbm(&cfg, cap, plan_only)?;
     let o = Options {
         model_dir: cfg.model_dir,
         kernels_dir: cfg.kernels_dir,
         h6: h6.into(),
         precision: batch.precision,
         max_ctx,
-        hbm_budget: match hbm_gib {
-            Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
-            None => crate::engine::direct_hbm::limit().map_err(|e| format!("{e}; --hbm-gib <n> plans without it"))?,
-        },
+        hbm_budget,
         draft: drafting,
         lanes: 1,
         keep: Default::default(),
@@ -148,181 +150,325 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     check_host(&m, o.images.as_ref(), [])?;
     let mut e = Engine::open(&o, m, &Default::default())?;
-    let mut replies = Replies::new(1, None, batch.out.as_deref())?;
-    // Every request with the way it is written: with `--draft-check` both.
-    let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
-    let (mut undrafted, mut differ): (Vec<i32>, Vec<String>) = (Vec::new(), Vec::new());
-    let runs = reqs.into_iter().zip(forced).flat_map(|((id, ids, n), forced)| {
-        ways.iter().map(move |&drafted| {
-            let id = if draft_check && drafted { format!("{id}+draft") } else { id.clone() };
-            (id, ids.clone(), n, forced.clone(), drafted)
-        })
-    });
-    let mut end = 0;
-    let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
-    let greedy = dev_params(&crate::engine::GenParams::default(), e.model.spec.vocab);
-    for (id, ids, n, forced, drafted) in runs {
-        if crate::signals::term_requested() {
-            return Err("stop requested during the Direct Inkling 2 batch".into());
-        }
-        replies.assign(0, id.clone(), &ids)?;
-        e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
-        e.follow = drafted;
-        let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
-        let mut policy = drafted.then(|| draft::policy(&counts)).flatten();
-        // The steps of this request and their time, by draft count.
-        let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
-        let mut cycles = 0usize;
-        let prep = e.programs.spent;
-        let t = Instant::now();
-        let mut next = 0;
-        if step_prompt {
-            for (pos, &tok) in ids.iter().enumerate() {
-                next = e.step(tok, pos as u64)?;
-                e.owner.live.prefill_progress(pos as u64 + 1);
+    let run = |e: &mut Engine, differ: &mut Vec<String>| {
+        let mut replies = Replies::new(1, None, batch.out.as_deref())?;
+        // Every request with the way it is written: with `--draft-check` both.
+        let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
+        let mut undrafted = Vec::new();
+        let runs = reqs.into_iter().zip(forced).flat_map(|((id, ids, n), forced)| {
+            ways.iter().map(move |&drafted| {
+                let id = if draft_check && drafted { format!("{id}+draft") } else { id.clone() };
+                (id, ids.clone(), n, forced.clone(), drafted)
+            })
+        });
+        let mut end = 0;
+        let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
+        let greedy = dev_params(&crate::engine::GenParams::default(), e.model.spec.vocab);
+        for (id, ids, n, forced, drafted) in runs {
+            if crate::signals::term_requested() {
+                return Err("stop requested during the Direct Inkling 2 batch".into());
             }
-        } else {
-            next = e.prefill(&ids)?;
+            replies.assign(0, id.clone(), &ids)?;
+            e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
+            e.follow = drafted;
+            let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
+            let mut policy = drafted.then(|| draft::policy(&counts)).flatten();
+            // The steps of this request and their time, by draft count.
+            let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
+            let mut cycles = 0usize;
+            let prep = e.programs.spent;
+            let t = Instant::now();
+            let mut next = 0;
+            if step_prompt {
+                for (pos, &tok) in ids.iter().enumerate() {
+                    next = e.step(tok, pos as u64)?;
+                    e.owner.live.prefill_progress(pos as u64 + 1);
+                }
+            } else {
+                next = e.prefill(&ids)?;
+                if verbose {
+                    for line in e.prompt_stats()? {
+                        eprintln!("[ik2-direct] {id} {line}");
+                    }
+                }
+            }
+            let first = t.elapsed().as_secs_f64();
+            let prompt_prep = (e.programs.spent - prep).as_secs_f64();
             if verbose {
-                for line in e.prompt_stats()? {
-                    eprintln!("[ik2-direct] {id} {line}");
+                let top = row_logprobs_u16(&e.logits_row()?, &greedy, next, 5).top;
+                let top: Vec<String> = top.iter().map(|(t, lp)| format!("{t} {lp:.3}")).collect();
+                eprintln!("[ik2-direct] {id} first token, best five log-probabilities: {}", top.join(", "));
+            }
+            e.owner.live.first_token(Some(first * 1e3), 1);
+            if let Some(dir) = &dump {
+                e.dump(&dir.join(&id))?;
+            }
+            let mut report = GenReport { prompt_tokens: ids.len(), ..GenReport::default() };
+            let prep = e.programs.spent;
+            let t = Instant::now();
+            let mut pos = ids.len() as u64;
+            let (mut nll, mut agree) = (0f64, 0usize);
+            loop {
+                if let Some(&f) = forced.get(report.generated_tokens.len()) {
+                    nll -= row_logprobs_u16(&e.logits_row()?, &greedy, f, 0).logprob;
+                    agree += usize::from(next == f);
+                    next = f;
                 }
-            }
-        }
-        let first = t.elapsed().as_secs_f64();
-        let prompt_prep = (e.programs.spent - prep).as_secs_f64();
-        if verbose {
-            let top = row_logprobs_u16(&e.logits_row()?, &greedy, next, 5).top;
-            let top: Vec<String> = top.iter().map(|(t, lp)| format!("{t} {lp:.3}")).collect();
-            eprintln!("[ik2-direct] {id} first token, best five log-probabilities: {}", top.join(", "));
-        }
-        e.owner.live.first_token(Some(first * 1e3), 1);
-        if let Some(dir) = &dump {
-            e.dump(&dir.join(&id))?;
-        }
-        let mut report = GenReport { prompt_tokens: ids.len(), ..GenReport::default() };
-        let prep = e.programs.spent;
-        let t = Instant::now();
-        let mut pos = ids.len() as u64;
-        let (mut nll, mut agree) = (0f64, 0usize);
-        loop {
-            if let Some(&f) = forced.get(report.generated_tokens.len()) {
-                nll -= row_logprobs_u16(&e.logits_row()?, &greedy, f, 0).logprob;
-                agree += usize::from(next == f);
-                next = f;
-            }
-            report.generated_tokens.push(next);
-            if forced.is_empty() && e.model.eos.contains(&next) {
-                report.stopped_by_eos = true;
-                break;
-            }
-            if report.generated_tokens.len() as u64 >= n {
-                break;
-            }
-            cycles += 1;
-            let room = if drafted && forced.is_empty() { e.drafts_at(pos) } else { 0 };
-            let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
-            if room == 0 {
-                next = during(Phase::Verify, || e.step(next, pos))?;
+                report.generated_tokens.push(next);
+                if forced.is_empty() && e.model.eos.contains(&next) {
+                    report.stopped_by_eos = true;
+                    break;
+                }
+                if report.generated_tokens.len() as u64 >= n {
+                    break;
+                }
+                cycles += 1;
+                let room = if drafted && forced.is_empty() { e.drafts_at(pos) } else { 0 };
+                let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
+                if room == 0 {
+                    next = during(Phase::Verify, || e.step(next, pos))?;
+                    if let Some(p) = &mut policy {
+                        p.observe_acceptance(0, 0);
+                        let of = ran.entry(0).or_default();
+                        *of = (of.0 + 1, of.1 + e.step_ms);
+                    }
+                    e.owner.live.step(1, 0, 0);
+                    pos += 1;
+                    continue;
+                }
+                let (tried, picks) = during(Phase::Verify, || e.draft_step(next, pos, room as u64))?;
+                // The rows whose draft was the pick before it; the last pick opens the next round.
+                let mut row = 0;
+                while row < room && tried[row] == picks[row] && !e.model.eos.contains(&picks[row]) && report.generated_tokens.len() as u64 + 1 < n {
+                    report.generated_tokens.push(picks[row]);
+                    row += 1;
+                }
+                next = picks[row];
+                e.kept(row + 1);
+                drafts.step(room, row);
                 if let Some(p) = &mut policy {
-                    p.observe_acceptance(0, 0);
-                    let of = ran.entry(0).or_default();
-                    *of = (of.0 + 1, of.1 + e.step_ms);
+                    p.observe_acceptance(room as u64, row);
                 }
-                e.owner.live.step(1, 0, 0);
-                pos += 1;
-                continue;
+                let of = ran.entry(room as u64).or_default();
+                *of = (of.0 + 1, of.1 + e.step_ms);
+                e.owner.live.step(row as u64 + 1, room as u64, row as u64);
+                pos += row as u64 + 1;
             }
-            let (tried, picks) = during(Phase::Verify, || e.draft_step(next, pos, room as u64))?;
-            // The rows whose draft was the pick before it; the last pick opens the next round.
-            let mut row = 0;
-            while row < room && tried[row] == picks[row] && !e.model.eos.contains(&picks[row]) && report.generated_tokens.len() as u64 + 1 < n {
-                report.generated_tokens.push(picks[row]);
-                row += 1;
-            }
-            next = picks[row];
-            e.kept(row + 1);
-            drafts.step(room, row);
-            if let Some(p) = &mut policy {
-                p.observe_acceptance(room as u64, row);
-            }
-            let of = ran.entry(room as u64).or_default();
-            *of = (of.0 + 1, of.1 + e.step_ms);
-            e.owner.live.step(row as u64 + 1, room as u64, row as u64);
-            pos += row as u64 + 1;
-        }
-        end = pos;
-        let decode = t.elapsed().as_secs_f64();
-        e.owner.live.end_request();
-        let steps = cycles.max(1);
-        let made = report.generated_tokens.len().saturating_sub(1).max(1);
-        // Rates count the work of the request; first-use preparation is printed beside them.
-        let step_prep = (e.programs.spent - prep).as_secs_f64();
-        let (prompt_run, step_run) = ((first - prompt_prep).max(1e-9), (decode - step_prep).max(1e-9));
-        eprintln!(
-            "[ik2-direct] {id}: prompt {} tok in {:.1} ms + {:.1} ms preparation ({:.1} tok/s {}), {} new in {:.1} ms + {:.1} ms preparation ({:.2} ms/step, {:.1} tok/s){}",
-            ids.len(),
-            prompt_run * 1e3,
-            prompt_prep * 1e3,
-            ids.len() as f64 / prompt_run,
-            if step_prompt { "through the step" } else { "in prompt tiles" },
-            report.generated_tokens.len(),
-            step_run * 1e3,
-            step_prep * 1e3,
-            step_run * 1e3 / steps as f64,
-            made as f64 / step_run,
-            if report.stopped_by_eos { ", stopped at EOS" } else { "" }
-        );
-        if drafted && forced.is_empty() {
-            let kept: Vec<String> = drafts.rates().iter().map(|r| format!("{:.0}%", 100.0 * r)).collect();
-            eprintln!("[ik2-direct] {id}: {:.2} tokens a step, drafts kept by place: {}", made as f64 / steps as f64, kept.join(" "));
-            let ran: Vec<String> = ran.iter().map(|(k, (n, ms))| format!("{n} of {k} at {:.2} ms", ms / *n as f64)).collect();
-            eprintln!("[ik2-direct] {id}: steps by draft count: {}", ran.join(", "));
-        }
-        if draft_check && drafted && report.generated_tokens != undrafted {
-            let at = report.generated_tokens.iter().zip(&undrafted).take_while(|(a, b)| a == b).count();
-            eprintln!("[ik2-direct] {id}: DIFFERS from the undrafted reply at token {at}");
-            differ.push(id.clone());
-        } else if draft_check && drafted {
-            eprintln!("[ik2-direct] {id}: same {} tokens as undrafted", undrafted.len());
-        }
-        undrafted.clone_from(&report.generated_tokens);
-        if !forced.is_empty() {
-            let mean = nll / forced.len() as f64;
+            end = pos;
+            let decode = t.elapsed().as_secs_f64();
+            e.owner.live.end_request();
+            let steps = cycles.max(1);
+            let made = report.generated_tokens.len().saturating_sub(1).max(1);
+            // Rates count the work of the request; first-use preparation is printed beside them.
+            let step_prep = (e.programs.spent - prep).as_secs_f64();
+            let (prompt_run, step_run) = ((first - prompt_prep).max(1e-9), (decode - step_prep).max(1e-9));
             eprintln!(
-                "[ik2-direct] {id}: teacher-forced NLL {mean:.6} | PPL {:.6} ({} tokens, top-1 agree {:.2}%)",
-                mean.exp(),
-                forced.len(),
-                100.0 * agree as f64 / forced.len() as f64
+                "[ik2-direct] {id}: prompt {} tok in {:.1} ms + {:.1} ms preparation ({:.1} tok/s {}), {} new in {:.1} ms + {:.1} ms preparation ({:.2} ms/step, {:.1} tok/s){}",
+                ids.len(),
+                prompt_run * 1e3,
+                prompt_prep * 1e3,
+                ids.len() as f64 / prompt_run,
+                if step_prompt { "through the step" } else { "in prompt tiles" },
+                report.generated_tokens.len(),
+                step_run * 1e3,
+                step_prep * 1e3,
+                step_run * 1e3 / steps as f64,
+                made as f64 / step_run,
+                if report.stopped_by_eos { ", stopped at EOS" } else { "" }
             );
+            if drafted && forced.is_empty() {
+                let kept: Vec<String> = drafts.rates().iter().map(|r| format!("{:.0}%", 100.0 * r)).collect();
+                eprintln!("[ik2-direct] {id}: {:.2} tokens a step, drafts kept by place: {}", made as f64 / steps as f64, kept.join(" "));
+                let ran: Vec<String> = ran.iter().map(|(k, (n, ms))| format!("{n} of {k} at {:.2} ms", ms / *n as f64)).collect();
+                eprintln!("[ik2-direct] {id}: steps by draft count: {}", ran.join(", "));
+            }
+            if draft_check && drafted && report.generated_tokens != undrafted {
+                let at = report.generated_tokens.iter().zip(&undrafted).take_while(|(a, b)| a == b).count();
+                eprintln!("[ik2-direct] {id}: DIFFERS from the undrafted reply at token {at}");
+                differ.push(id.clone());
+            } else if draft_check && drafted {
+                eprintln!("[ik2-direct] {id}: same {} tokens as undrafted", undrafted.len());
+            }
+            undrafted.clone_from(&report.generated_tokens);
+            if !forced.is_empty() {
+                let mean = nll / forced.len() as f64;
+                eprintln!(
+                    "[ik2-direct] {id}: teacher-forced NLL {mean:.6} | PPL {:.6} ({} tokens, top-1 agree {:.2}%)",
+                    mean.exp(),
+                    forced.len(),
+                    100.0 * agree as f64 / forced.len() as f64
+                );
+            }
+            if verbose {
+                // The ids in the forms a reference run takes and prints, for token-for-token checks.
+                let list: Vec<String> = ids.iter().map(i32::to_string).collect();
+                eprintln!("[ik2-direct] {id} prompt ids: {}", list.join(","));
+                eprintln!("[ik2-direct] {id} TOKENS: {:?}", report.generated_tokens);
+                if let Some(tk) = &tokenizer {
+                    eprintln!("[ik2-direct] {id}: {:?}", tk.decode(&report.generated_tokens, false));
+                }
+            }
+            prompt_total += ids.len() as u64;
+            gen_total += report.generated_tokens.len() as u64;
+            prompt_s += first;
+            gen_s += decode;
+            replies.complete(0, &report)?;
         }
-        if verbose {
-            // The ids in the forms a reference run takes and prints, for token-for-token checks.
-            let list: Vec<String> = ids.iter().map(i32::to_string).collect();
-            eprintln!("[ik2-direct] {id} prompt ids: {}", list.join(","));
-            eprintln!("[ik2-direct] {id} TOKENS: {:?}", report.generated_tokens);
-            if let Some(tk) = &tokenizer {
-                eprintln!("[ik2-direct] {id}: {:?}", tk.decode(&report.generated_tokens, false));
+        eprintln!(
+            "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
+            prompt_s, gen_s
+        );
+        if let Some(dir) = &profile {
+            // The results stand without it: a program the tracer refuses is reported only.
+            let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
+            eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
+            if let Err(why) = e.profile(pos, dir) {
+                eprintln!("[ik2-direct] profile: {why}");
             }
         }
-        prompt_total += ids.len() as u64;
-        gen_total += report.generated_tokens.len() as u64;
-        prompt_s += first;
-        gen_s += decode;
-        replies.complete(0, &report)?;
+        Ok(())
+    };
+    run_and_close(&mut e, run, |e| e.close(Left::Whole))
+}
+
+fn run_and_close<E>(
+    engine: &mut E,
+    run: impl FnOnce(&mut E, &mut Vec<String>) -> Result<(), String>,
+    close: impl FnOnce(&mut E) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut differ = Vec::new();
+    let run = run(engine, &mut differ);
+    let run = if differ.is_empty() {
+        run
+    } else {
+        let mismatch = format!("drafted replies differ from the undrafted ones: {}", differ.join(", "));
+        Err(match run {
+            Ok(()) => mismatch,
+            Err(why) => format!("{mismatch} (Direct batch: {why})"),
+        })
+    };
+    finish_command(run, close(engine))
+}
+
+/// Resolves the HBM budget for diagnostic Inkling 2 Direct runs.
+///
+/// Live diagnostic runs (`!plan_only`) open this process's default card in-process, so they
+/// refuse PCI placement (`cfg.cards`) before planning and require a physical card probe
+/// (tightened by `--hbm-gib` if provided). Offline `--plan-only` runs preserve `--hbm-gib <n>`
+/// without a card and continue to resolve `cfg.cards` when named.
+// TODO(rusty-bends-overhaul): a live diagnostic Inkling 2 run never plans against `cfg.cards`
+// while opening the process's default card, and `--plan-only --hbm-gib <n>` works without a card.
+fn resolve_diagnostic_hbm(
+    cfg: &crate::engine::EngineConfig,
+    cap: Option<u64>,
+    plan_only: bool,
+) -> Result<u64, String> {
+    if !plan_only {
+        crate::engine::direct_hbm::check_in_process_placement(cfg)?;
     }
-    eprintln!(
-        "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
-        prompt_s, gen_s
-    );
-    if let Some(dir) = &profile {
-        // The results stand without it: a program the tracer refuses is reported only.
-        let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
-        eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
-        if let Err(why) = e.profile(pos, dir) {
-            eprintln!("[ik2-direct] profile: {why}");
+    if plan_only && cap.is_some() && cfg.cards.is_none() {
+        return Ok(cap.expect("checked Some"));
+    }
+    let mut sized = cfg.clone();
+    sized.hbm_limit_bytes = cap;
+    crate::engine::direct_hbm::limit_for(&sized).map_err(|e| {
+        if cap.is_none() {
+            format!("{e}; --hbm-gib <n> plans without it")
+        } else {
+            e
         }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{
+        direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES},
+        EngineConfig,
+    };
+    use std::io::{ErrorKind, Write};
+    use std::path::Path;
+
+    #[test]
+    fn draft_mismatch_survives_a_failed_reply_write_and_close() {
+        let full = Path::new("/dev/full");
+        let write_error = std::fs::File::create(full).unwrap().write_all(b"reply").unwrap_err();
+        assert_eq!(write_error.kind(), ErrorKind::StorageFull);
+        let mut replies = Replies::new(1, None, Some(full)).unwrap();
+        let id = "req_3+draft";
+        replies.assign(0, id.to_owned(), &[1]).unwrap();
+        let report = GenReport { generated_tokens: vec![2], prompt_tokens: 1, ..GenReport::default() };
+
+        let mut closes = 0;
+        let result = run_and_close(
+            &mut closes,
+            |_, differ| {
+                differ.push(id.to_owned());
+                replies.complete(0, &report)?;
+                Ok(())
+            },
+            |closes| {
+                *closes += 1;
+                Err("teardown".to_owned())
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err(format!(
+                "drafted replies differ from the undrafted ones: {id} (Direct batch: {write_error}) (close Direct batch: teardown)"
+            ))
+        );
+        assert_eq!(closes, 1);
     }
-    e.close(Left::Whole)?;
-    if differ.is_empty() { Ok(()) } else { Err(format!("drafted replies differ from the undrafted ones: {}", differ.join(", "))) }
+
+    #[test]
+    fn diagnostic_hbm_refuses_live_pci_and_preserves_offline_plan_only() {
+        const G: u64 = 1 << 30;
+        let unequal = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(48 * G))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(unequal, || {
+            let mut pci = EngineConfig::new("model".into(), "kernels".into());
+            pci.cards = Some("02:00.0".into());
+
+            // Live diagnostic load opens in-process and must refuse PCI placement before planning.
+            let err = resolve_diagnostic_hbm(&pci, None, false).unwrap_err();
+            assert!(err.contains("GAUDIUM_CARDS") && err.contains("02:00.0"), "{err}");
+
+            // Offline `--plan-only` still resolves named PCI placement.
+            assert_eq!(resolve_diagnostic_hbm(&pci, None, true), Ok(limit_of(48 * G)));
+
+            // Live diagnostic load without PCI resolves the default card and honors `--hbm-gib`.
+            let mut default_cfg = EngineConfig::new("model".into(), "kernels".into());
+            default_cfg.cards = None;
+            assert_eq!(resolve_diagnostic_hbm(&default_cfg, None, false), Ok(limit_of(TEST_CARD_BYTES)));
+            assert_eq!(resolve_diagnostic_hbm(&default_cfg, Some(40 * G), false), Ok(40 * G));
+        });
+
+        let cardless = TestFixture::from_cards(&[], Ok(None));
+        with_test_probes(cardless, || {
+            let mut default_cfg = EngineConfig::new("model".into(), "kernels".into());
+            default_cfg.cards = None;
+
+            // Live diagnostic load requires a physical card even when `--hbm-gib` is given.
+            let live_err = resolve_diagnostic_hbm(&default_cfg, Some(48 * G), false).unwrap_err();
+            assert!(live_err.contains("no card is on this machine"), "{live_err}");
+
+            // Offline `--plan-only --hbm-gib <n>` works without a card.
+            assert_eq!(resolve_diagnostic_hbm(&default_cfg, Some(48 * G), true), Ok(48 * G));
+
+            // Offline `--plan-only` without `--hbm-gib` tells how to plan without a card.
+            let hint_err = resolve_diagnostic_hbm(&default_cfg, None, true).unwrap_err();
+            assert!(hint_err.contains("--hbm-gib <n> plans without it"), "{hint_err}");
+
+            // `--hbm-gib` never masks a missing named PCI card even in `--plan-only`.
+            let mut missing_pci = default_cfg.clone();
+            missing_pci.cards = Some("09:00.0".into());
+            let miss_err = resolve_diagnostic_hbm(&missing_pci, Some(48 * G), true).unwrap_err();
+            assert!(miss_err.contains("not found"), "{miss_err}");
+        });
+    }
 }

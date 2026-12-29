@@ -8,7 +8,7 @@ mod dag;
 pub(in crate::engine) mod decode;
 #[cfg(feature = "rapid-family")]
 pub(crate) use decode::rapid;
-pub(crate) mod device;
+mod device;
 mod experts;
 mod fp8;
 pub(crate) mod group;
@@ -32,10 +32,11 @@ pub(crate) use crate::engine::direct_worker as worker;
 
 pub(super) use crate::engine::direct_abi::Pinned as Program;
 use crate::engine::direct_experts::rows;
+use crate::engine::shared::weight_pack::transpose_bf16;
 pub use replay::{prefill_commit_asked, prefill_commit_env};
 pub(crate) use replay::PREFILL_COMMIT_ENV;
 pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};
-pub(crate) use decode::{admit_load, admit_worker, resolve_formats, serving_bytes};
+pub(crate) use decode::{admit_load, load_calibrator, resolve_formats, serving_bytes};
 #[cfg(test)]
 pub(crate) use decode::{add_tower, fp8_request};
 #[cfg(test)]
@@ -155,19 +156,7 @@ fn tensors(data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 // Preserve every BF16 bit. Wave stores B as N contiguous rows of K, the
 // pinned direct descriptor consumes K contiguous rows of N.
 fn transpose(source: &[u8]) -> Vec<u8> {
-    transpose_bf16(source, ROW, OUT)
-}
-
-fn transpose_bf16(source: &[u8], row: usize, out_row: usize) -> Vec<u8> {
-    debug_assert_eq!(source.len(), row * out_row / 2);
-    let mut out = vec![0; source.len()];
-    for (n, row) in source.chunks_exact(row).enumerate() {
-        for (k, pair) in row.chunks_exact(2).enumerate() {
-            let dst = k * out_row + 2 * n;
-            out[dst..dst + 2].copy_from_slice(pair);
-        }
-    }
-    out
+    transpose_bf16(source, N as usize, K as usize)
 }
 
 /// The only accepted data placements are the two full banks we allocated.

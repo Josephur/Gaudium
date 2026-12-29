@@ -26,22 +26,7 @@
 //! setting compiles anything. Greedy-only batches keep the vendor argmax recipes. In a
 //! mixed batch the greedy slots use `F_GREEDY` to get the same picks without noise.
 
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
-
-/// Kernel ELFs of the sampler nodes.
-pub const SAMPLER_ELFS: &[&str] = &[
-    "GAUDIUM_SBMAX_ELF",
-    "GAUDIUM_SINIT_ELF",
-    "GAUDIUM_SPART_ELF",
-    "GAUDIUM_SRED_ELF",
-    "GAUDIUM_SGUMBEL_ELF",
-    "GAUDIUM_SFINAL_ELF",
-];
-
-/// Kernel ELF of the coupled DSpine walk (shares the sampler's noise code).
-pub const CWALK_ELF: &str = "GAUDIUM_DSCWALK_ELF";
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, TensorId};
 
 /// Request sampler parameters, float half: `[1/T, 20.5 T, top_p, T ln(min_p), ..]`.
 pub const SAMP_F: &str = "samp_f";
@@ -56,21 +41,6 @@ pub const SAMP_POS0: &str = "samp_pos0";
 pub const SAMP_BLOCK: u64 = 1024;
 /// Search rounds per recipe (4 for top-k, 4 for top-p).
 const SEARCH_ROUNDS: u32 = 8;
-
-/// Device tensors of the sampler that the engine owns and writes per request.
-pub fn is_sampler_param(name: &str) -> bool {
-    matches!(name, SAMP_F | SAMP_I | SAMP_RSEL | SAMP_POS0)
-}
-
-/// Bytes of each engine-owned sampler tensor.
-pub fn sampler_param_specs() -> [(&'static str, u64); 4] {
-    [(SAMP_F, 32), (SAMP_I, 32), (SAMP_RSEL, 4), (SAMP_POS0, 4)]
-}
-
-/// The sampler kernels walk the vocabulary in 128-lane vectors.
-pub fn vocab_supported(vocab: u64) -> bool {
-    vocab > 0 && vocab.is_multiple_of(128)
-}
 
 /// Where the rows of a sampled readout sit in the sequence.
 #[derive(Debug, Clone, Copy)]
@@ -216,7 +186,5 @@ mod tests {
             .unwrap();
         assert_eq!(gum.outputs[0].dims, &[64, 2, 243, 16]);
         assert_eq!(gum.inputs.len(), 7);
-        assert!(vocab_supported(v) && vocab_supported(151_936) && !vocab_supported(100_000));
-        assert!(is_sampler_param("samp_f") && !is_sampler_param("tokens"));
     }
 }

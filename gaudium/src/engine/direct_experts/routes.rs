@@ -5,7 +5,8 @@
 use super::Result;
 use crate::engine::{
     insight::direct::VerifiedArcs,
-    qwen4::direct::{device::Lease, nic_profile},
+    qwen4::direct::nic_profile,
+    shared::lease::Lease,
 };
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -18,10 +19,6 @@ pub(crate) const ROUTE_ARENA: u64 = 1 << 20;
 
 /// How the refusal of a program reads for which no words are left.
 pub(crate) const NO_WORDS: &str = "route words for the experts' programs";
-
-/// What a session that routes experts takes beside a plain one: another setup page, and the room
-/// of its run tables and route words, twice, so that one of them lies within an ARC window.
-pub(crate) const SETUP: u64 = 4096 + 2 * ((512 << 10) + ROUTE_ARENA);
 
 /// `s`, just opened, as every session that routes experts starts. Each of them passes here.
 ///

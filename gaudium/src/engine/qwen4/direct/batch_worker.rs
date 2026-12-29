@@ -9,7 +9,6 @@ use crate::engine::{
     EngineConfig,
     GenEngine,
 };
-use crate::engine::first_scales::Scales;
 use crate::engine::shared::spec::SpecInfo;
 use std::path::Path;
 
@@ -76,12 +75,12 @@ fn fixed_widths(cfg: &EngineConfig) -> Reply<()> {
 
 /// What a load of several lanes decides before its worker is started, in the process that starts it: the
 /// lanes and their options, the per-layer table, the weight formats of the routed experts, the readers
-/// and the steering. `scales`: whether the table of an all-FP8 load is read, or measured before the load.
-fn admitted(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<Option<crate::engine::insight::direct::DirectPlan>> {
+/// and the steering.
+fn admitted(cfg: &EngineConfig, profile: bool) -> Reply<Option<crate::engine::insight::direct::DirectPlan>> {
     shape(cfg.lanes, cfg.max_ctx, false)?;
     options(cfg)?;
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
-    lanes::formats(cfg, scales)?;
+    lanes::formats(cfg)?;
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
     if let Some(dir) = cfg
         .spec
@@ -98,15 +97,9 @@ fn admitted(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<Option<c
 
 /// What a standalone start of several lanes is refused for before its worker, or the calibration ahead of
 /// it, is started: what the load decides itself ([`admitted`]), and draft widths it would not run.
-pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
+pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     fixed_widths(cfg)?;
-    admitted(cfg, profile, scales).map(drop)
-}
-
-/// [`admit_load`] for lanes of a server, whose draft widths are those of its other models:
-/// [`start_with_grant`] replaces them.
-pub(crate) fn admit_served(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
-    admitted(cfg, profile, scales).map(drop)
+    admitted(cfg, profile).map(drop)
 }
 
 /// The HBM a load of several lanes of `cfg` reserves: the total of the plan its worker allocates
@@ -116,21 +109,33 @@ pub(crate) fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     Ok(lanes::report(cfg, profile)?.2)
 }
 
+pub(crate) fn drafter_spec_info(spec: &mut crate::engine::shared::spec::SpecConfig) -> SpecInfo {
+    spec.draft_k = lanes::DRAFTS.to_vec();
+    SpecInfo {
+        method: "dflash2",
+        draft_k: spec.draft_k.clone(),
+        samples: crate::engine::qwen4::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: Some(crate::graph::DataType::Bf16),
+    }
+}
+
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
     h6: &Path,
     profile: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    let taps = admitted(cfg, profile.is_some(), Scales::Read)?;
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
+    let taps = admitted(cfg, profile.is_some())?;
     let mut cfg = cfg.clone();
-    let drafter = cfg.spec.as_mut().map(|spec| {
-        spec.draft_k = lanes::DRAFTS.to_vec();
-        SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::synapse::ffi::SynDataType::Bf16) }
-    });
+    let drafter = cfg.spec.as_mut().map(drafter_spec_info);
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
-    // (the worker has the shelves it is told)
-    let cfg = lanes::told(&cfg, profile.is_some())?;
+    // (the worker has the shelves it is told, and the resolved HBM cap when placed by PCI)
+    let mut cfg = lanes::told(&cfg, profile.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = Some(crate::engine::direct_hbm::limit_for(&cfg)?);
+    }
     let features = Features { staged: profile, taps, lanes_taps: true, drafter, lanes_draft: true, vision: lanes::image_input(&cfg)?, lanes_media: true, ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |cfg, lanes| {
         let report = lanes::report(&EngineConfig { lanes, ..cfg.clone() }, profile.is_some())?;

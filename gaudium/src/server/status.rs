@@ -274,33 +274,35 @@ impl AppState {
             fp8_values,
             indexer_kv_dtype: idx_asked.or(m.spec.indexer_kv_dtype),
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
-                let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
-                let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
-                let direct = self.is_direct(idx);
-                if is_q4_dflash && direct {
-                    ks = vec![7, 3, 1];
-                } else if is_q4_dflash {
-                    ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
-                    crate::engine::qwen4::fit_wave_defaults(
+                let beside = self
+                    .cfg
+                    .per_model
+                    .iter()
+                    .find(|(id, _)| *id == m.id)
+                    .and_then(|(_, o)| o.draft_beside.as_deref());
+                let samples = if self.is_direct(idx) {
+                    crate::engine::direct_target::DirectTarget::planned_drafting(
+                        m.spec.family,
+                        kind,
+                        m.card_lanes(),
+                        beside,
                         &mut ks,
-                        m.lanes,
-                        fp8_moe_experts,
-                        crate::mme::start::started().is_some_and(|s| s.buckets_requested),
-                    );
-                } else if is_q4_mtp {
-                    ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
-                } else if direct && m.card_lanes() > 1 && m.spec.family == ModelFamily::Qwen35Dense {
-                    direct::lanes_widths(&mut ks);
-                }
+                    )
+                } else {
+                    let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
+                    let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
+                    if is_q4_dflash {
+                        ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
+                    } else if is_q4_mtp {
+                        ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
+                    }
+                    !(is_q4_dflash || is_q4_mtp || kind == "dfusion")
+                };
                 ks.sort_unstable_by(|a, b| b.cmp(a));
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
-                    samples: if direct {
-                        matches!(m.spec.family, ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk)
-                    } else {
-                        !(is_q4_dflash || is_q4_mtp || kind == "dfusion")
-                    },
+                    samples,
                     tree: None,
                     matrix: formats::served(&m.id).and_then(|(c, _)| c.draft_fp8).map(|fp8| {
                         use crate::synapse::ffi::SynDataType::{Bf16, Fp8_143};
@@ -335,12 +337,7 @@ impl AppState {
             return v.clone();
         }
         let spec = readout::run_spec(&self.models[idx].spec, facts);
-        // a graph description only; a shape the builders refuse yields no data types
-        let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::engine::qwen3_traffic::step_dtypes(&spec)
-        }))
-        .ok()
-        .flatten();
+        let v = crate::engine::qwen3_traffic::step_dtypes(&spec);
         self.dtypes.lock().unwrap().insert(key, v.clone());
         v
     }

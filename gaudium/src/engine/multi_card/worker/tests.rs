@@ -14,6 +14,90 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+fn limit_mock_send_buffer(socket: &UnixStream) {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, opt: i32, value: *const std::ffi::c_void, len: u32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_SNDBUF: i32 = 7;
+    // Room for the 4,134-byte frame, but not a socket allocation per token,
+    // even on hosts with a large default send buffer.
+    let bytes = 16 * 1024_i32;
+    // SAFETY: the socket and the integer of the specified size outlive setsockopt.
+    let rc = unsafe {
+        setsockopt(socket.as_raw_fd(), SOL_SOCKET, SO_SNDBUF, (&raw const bytes).cast(), size_of::<i32>() as u32)
+    };
+    assert_eq!(rc, 0, "set mock SO_SNDBUF: {}", std::io::Error::last_os_error());
+}
+
+#[test]
+fn mock_pump_can_send_a_full_prompt_tile_before_the_worker_reads() {
+    use std::sync::mpsc;
+
+    let (parent, mut worker) = UnixStream::pair().unwrap();
+    #[cfg(target_os = "linux")]
+    limit_mock_send_buffer(&parent);
+    let limit = Duration::from_secs(10);
+    for socket in [&parent, &worker] {
+        socket.set_read_timeout(Some(limit)).unwrap();
+        socket.set_write_timeout(Some(limit)).unwrap();
+    }
+    // A single-stage tile also carries the next token for online draft priming.
+    let tile = WorkerCmd::RunTile {
+        step_seq: 1,
+        input_tokens: (0..=1024).collect(),
+        tile: TileArgs { lane: 0, start_pos: 0, active_rows: 1024, tile_rows: 1024 },
+        want_logits: false,
+    };
+    let (tx, rx) = mpsc::channel();
+    tx.send(tile.clone()).unwrap();
+    tx.send(WorkerCmd::Close).unwrap();
+    let (sent, ready) = mpsc::channel();
+    let (tile_done, allow_close) = mpsc::channel();
+    let (closed, finish) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        // The pump takes Close only after write_cmd returns for the tile.
+        ready.recv_timeout(limit).expect("tile send depended on a concurrent reader");
+        assert_eq!(read_cmd(&mut worker).unwrap(), tile);
+        write_reply(&mut worker, &WorkerReply::TileDone {
+            step_seq: 1, output_token: None, logits_f32: Vec::new(), compute_us: 0.,
+            rx_hop: None, tx_hop: None, counts: None,
+        }).unwrap();
+        assert_eq!(read_cmd(&mut worker).unwrap(), WorkerCmd::Close);
+        write_reply(&mut worker, &WorkerReply::Closed).unwrap();
+        // Dropping the sender would let the writer exit and flush on drop.
+        finish.recv_timeout(limit).expect("pump did not deliver Closed");
+        drop(tx);
+    });
+    let live = super::super::telemetry::cluster_reporter(1);
+    pump_card(
+        &parent, (&live, 0), rx,
+        move |cmd| {
+            if *cmd == WorkerCmd::Close {
+                sent.send(()).unwrap();
+                // The tile must reach the peer without another command to flush it.
+                allow_close.recv_timeout(limit).expect("pump did not deliver TileDone");
+            }
+            cmd.clone()
+        },
+        |reply, cmd| {
+            match (reply, cmd) {
+                (WorkerReply::TileDone { step_seq: 1, .. }, WorkerCmd::RunTile { step_seq: 1, .. }) => {
+                    tile_done.send(()).unwrap();
+                }
+                (WorkerReply::Closed, WorkerCmd::Close) => closed.send(()).unwrap(),
+                (reply, cmd) => panic!("unexpected {reply:?} for {cmd:?}"),
+            }
+            true
+        },
+        |err| panic!("{err}"),
+    );
+    peer.join().unwrap();
+}
+
 #[test]
 fn a_tile_never_overtakes_an_earlier_command_on_its_lane() {
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -78,6 +162,7 @@ struct TestBackend {
     row_bytes: usize,
     fail_on_step: Option<u64>,
     closed_counter: Arc<AtomicUsize>,
+    close_error: Option<&'static str>,
     drained: bool,
     rx_buf: Arc<std::sync::Mutex<Vec<u8>>>,
     tx_buf: Arc<std::sync::Mutex<Vec<u8>>>,
@@ -195,7 +280,34 @@ impl CardStageBackend for TestBackend {
             self.drained = true;
             self.closed_counter.fetch_add(1, Ordering::AcqRel);
         }
-        Ok(())
+        self.close_error.map_or(Ok(()), |e| Err(e.into()))
+    }
+}
+
+/// A worker that cannot tell its parent that it is ready closes its card once, and tells a close that failed too.
+#[test]
+fn a_worker_that_cannot_start_tells_how_its_card_closed() {
+    for close_error in [None, Some("DagSession close: D2H did not drain")] {
+        let (parent, mut child) = UnixStream::pair().unwrap();
+        drop(parent);
+        let pci = parse_pci_list("43:00.0").unwrap().remove(0);
+        let open = test_spec(0, 1, pci, 4096, 4096);
+        let closed_counter = Arc::new(AtomicUsize::new(0));
+        let backend = TestBackend {
+            rank: 0,
+            world_size: 1,
+            row_bytes: 4096,
+            fail_on_step: None,
+            closed_counter: Arc::clone(&closed_counter),
+            close_error,
+            drained: false,
+            rx_buf: Default::default(),
+            tx_buf: Default::default(),
+        };
+        let told = serve_card_worker(&mut child, &open, "test", backend, SingleCardTransport::new()).unwrap_err();
+        assert!(told.contains("send Ready failed"), "{told}");
+        assert_eq!(close_error.is_some_and(|e| told.ends_with(&format!("(close: {e})"))), close_error.is_some(), "{told}");
+        assert_eq!(closed_counter.load(Ordering::Acquire), 1);
     }
 }
 
@@ -252,6 +364,7 @@ fn answers_of_a_last_card_whose_step_waits(spread: LaneSpread, draft_lane: usize
                 row_bytes,
                 fail_on_step: None,
                 closed_counter: Arc::new(AtomicUsize::new(0)),
+                close_error: None,
                 drained: false,
                 rx_buf,
                 tx_buf,
@@ -341,6 +454,35 @@ fn drafts_of_another_lane_run_while_a_step_waits_for_the_card_before_only_with_t
     assert_eq!(answers_of_a_last_card_whose_step_waits(On, 1, true), ["|", "step", "rollback", "drafts"]);
 }
 
+#[test]
+fn a_service_stop_flag_does_not_abort_card_workers_before_close() {
+    // Runs in a subprocess so setting the process-global stop flag cannot disturb
+    // parallel tests in the same test binary.
+    const PEER: &str = "WORKER_STOP_FLAG_TEST";
+    if std::env::var_os(PEER).is_none() {
+        let name = "engine::multi_card::worker::tests::a_service_stop_flag_does_not_abort_card_workers_before_close";
+        let peer = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(PEER, "1")
+            .output()
+            .unwrap();
+        assert!(
+            peer.status.success() && String::from_utf8_lossy(&peer.stdout).contains("1 passed"),
+            "{peer:?}"
+        );
+        return;
+    }
+    crate::signals::term_flag().store(true, Ordering::SeqCst);
+    assert_eq!(
+        answers_of_a_last_card_whose_step_waits(LaneSpread::On, 0, false),
+        ["drafts", "|", "step"]
+    );
+    assert_eq!(
+        answers_of_a_last_card_whose_step_waits(LaneSpread::Off, 0, true),
+        ["|", "step", "rollback", "drafts"]
+    );
+}
+
 fn spawn_test_cluster(
     pcis: &str,
     fail_rank_step: Option<(usize, u64)>,
@@ -376,6 +518,7 @@ fn spawn_test_cluster(
                 row_bytes,
                 fail_on_step: fail_step,
                 closed_counter: cc,
+                close_error: None,
                 drained: false,
                 rx_buf,
                 tx_buf,
@@ -1489,7 +1632,8 @@ fn four_stage_async_roce_bitflip_fails_closed_and_drains_all_four_workers() {
 }
 
 /// A send that needs a few looks before it is done, beside a tile whose input is still on the card
-/// before: the reply of the sent tile goes out before the wait is used to prepare the next one.
+/// before: the reply of the sent tile goes out before the wait is used to prepare the next one. A preparation that left something on the
+/// card ends the worker: the tile never runs, and the card closes once.
 #[test]
 fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
     use super::super::transport::{
@@ -1500,7 +1644,8 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
     type Log = Arc<Mutex<Vec<String>>>;
     const SENT_AFTER_LOOKS: usize = 3;
 
-    struct Backend(Log);
+    const LEFT: &str = "program 3 busy";
+    struct Backend(Log, bool);
     impl CardStageBackend for Backend {
         fn hbm_used_bytes(&self) -> u64 {
             0
@@ -1523,8 +1668,9 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
             std::thread::sleep(Duration::from_millis(50));
             Ok(None)
         }
-        fn prepare_ahead(&mut self, cmd: &WorkerCmd) {
+        fn prepare_ahead(&mut self, cmd: &WorkerCmd) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("prepare {}", cmd.step_seq().unwrap()));
+            if self.1 { Err(LEFT.into()) } else { Ok(()) }
         }
         fn reset_lane(&mut self, _: usize) -> Result<(), String> {
             Ok(())
@@ -1533,6 +1679,7 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
             Ok(())
         }
         fn drain_and_close(&mut self) -> Result<(), String> {
+            self.0.lock().unwrap().push("close".into());
             Ok(())
         }
     }
@@ -1624,29 +1771,46 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
         model_dir: PathBuf::from("/model"),
         kernels_dir: PathBuf::from("/kernels"),
     };
-    let (mut parent, mut child) = UnixStream::pair().unwrap();
-    parent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    for seq in [1u64, 2] {
-        let tile = TileArgs { lane: 0, start_pos: (seq - 1) * 4, active_rows: 4, tile_rows: 4 };
-        write_cmd(&mut parent, &WorkerCmd::RunTile { step_seq: seq, input_tokens: Vec::new(), tile, want_logits: false }).unwrap();
-    }
-    write_cmd(&mut parent, &WorkerCmd::Close).unwrap();
-    let log = Log::default();
-    let (backend, hops) = (Backend(Arc::clone(&log)), SlowSend { log: Arc::clone(&log), looks: 0 });
-    let worker = std::thread::spawn(move || serve_card_worker(&mut child, &spec, "pending-send", backend, hops));
-    let mut done = Vec::new();
-    loop {
-        match read_reply(&mut parent).unwrap() {
-            WorkerReply::TileDone { step_seq, .. } => done.push(step_seq),
-            WorkerReply::Closed => break,
-            WorkerReply::Error(e) => panic!("{e}"),
-            _ => {}
+    for fails in [false, true] {
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        parent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        for seq in [1u64, 2] {
+            let tile = TileArgs { lane: 0, start_pos: (seq - 1) * 4, active_rows: 4, tile_rows: 4 };
+            write_cmd(&mut parent, &WorkerCmd::RunTile { step_seq: seq, input_tokens: Vec::new(), tile, want_logits: false }).unwrap();
+        }
+        if !fails {
+            write_cmd(&mut parent, &WorkerCmd::Close).unwrap();
+        }
+        let log = Log::default();
+        let (backend, hops) = (Backend(Arc::clone(&log), fails), SlowSend { log: Arc::clone(&log), looks: 0 });
+        let spec = spec.clone();
+        let worker = std::thread::spawn(move || serve_card_worker(&mut child, &spec, "pending-send", backend, hops));
+        let (mut done, mut told) = (Vec::new(), None);
+        loop {
+            match read_reply(&mut parent).unwrap() {
+                WorkerReply::TileDone { step_seq, .. } => done.push(step_seq),
+                WorkerReply::Closed => break,
+                WorkerReply::Error(e) => {
+                    told = Some(e);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let ended = worker.join().unwrap();
+        let log = log.lock().unwrap();
+        if fails {
+            // (its card closed whole, so the worker itself ends well; the coordinator has the error)
+            assert!(told.unwrap().contains(LEFT));
+            assert_eq!(ended, Ok(()));
+            assert_eq!(done, [1]);
+            assert_eq!(log[..], ["run 0", "sent 1", "prepare 2", "close"], "{log:?}");
+        } else {
+            assert_eq!((told, ended), (None, Ok(())));
+            assert_eq!(done, [1, 2]);
+            assert_eq!(log[..4], ["run 0", "sent 1", "prepare 2", "run 4"], "{log:?}");
         }
     }
-    worker.join().unwrap().unwrap();
-    assert_eq!(done, [1, 2]);
-    let log = log.lock().unwrap();
-    assert_eq!(log[..4], ["run 0", "sent 1", "prepare 2", "run 4"], "{log:?}");
 }
 
 #[test]

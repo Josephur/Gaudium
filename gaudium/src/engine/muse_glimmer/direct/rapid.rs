@@ -9,13 +9,13 @@ use super::{
 };
 use crate::engine::{
     direct_load::{host, packing::load_threads},
-    direct_owner::{acquire, STOCK_RESERVE},
+    direct_owner::acquire,
     direct_refusal::Ended,
     direct_state::{
         replay::{rows_end, Mark},
         PromptState,
     },
-    shared::lease::Lease,
+    shared::{lease::Lease, session_size::STOCK_RESERVE},
     rapid_family::{self, Budget, Config, Resident},
     GenParams,
 };
@@ -354,11 +354,12 @@ impl<F: FnMut(&mut ResidentModel, bool) -> CardResult<()>> Resident for Adapter<
     fn control_pages(&self) -> Option<usize> {
         Some(self.model.session.free_command_pages() + self.mark.pages())
     }
-    fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), String> {
+    fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), rapid_family::RebindError> {
         // A timed decode round follows a prefix: a replay names the decode step by its one row.
         let decode = prefix != 0 || (rapid_family::replaying() && rows == 1);
-        (self.rebuild)(&mut self.model, decode).map_err(|e| e.to_string())?;
-        self.mark.ready(&mut self.model.session, &self.state).map_err(|e| format!("Muse marked position: {e}"))
+        (self.rebuild)(&mut self.model, decode).map_err(rapid_family::prepare_error)?;
+        self.mark.ready(&mut self.model.session, &self.state)
+            .map_err(|e| rapid_family::prepare_error(crate::engine::direct_prefix::preparation_context(e, |e| format!("Muse marked position: {e}"))))
     }
 
     fn reset(&mut self, prefix: &[i32]) -> Result<(), String> {

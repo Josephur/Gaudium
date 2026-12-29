@@ -36,17 +36,10 @@ use super::*;
 
 /// Kernels of the MME verify rows (all served by the base glue library).
 pub const VREC_ELF: &str = "GAUDIUM_VREC_ELF";
-pub const VCOMMIT_ELF: &str = "GAUDIUM_VCOMMIT_ELF";
-pub const RELAY_ELF: &str = "GAUDIUM_RELAY_ELF";
 
 /// Is the step family with these kernels built with the MME verify rows?
 pub fn enabled(elf_hashes: &[(String, String)]) -> bool {
     elf_hashes.iter().any(|(k, _)| k == VREC_ELF)
-}
-
-/// Step tensors of this form bound by step parity (never by their own name).
-pub fn is_parity_name(name: &str) -> bool {
-    name.ends_with("_mS_in") || name.ends_with("_mS_out")
 }
 
 /// What a layer's commit needs from its verify rows.
@@ -62,7 +55,7 @@ pub(super) struct VmLayer {
 /// the conv-state ring. Pushes the layer's commit operands to `vls`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_linear_layer_vmme(
-    gb: &mut GraphBuilder,
+    gb: &mut crate::graph::GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -184,7 +177,7 @@ pub(super) fn append_linear_layer_vmme(
 /// The step's one state update per DeltaNet layer, after the accept wrote `a_out` (the last
 /// accepted row): `S' = E_a S0 + [k ; q]^T . dlc` -> `L<l>_mS_out`.
 pub(super) fn append_commits(
-    gb: &mut GraphBuilder,
+    gb: &mut crate::graph::GraphBuilder,
     spec: &ModelSpec,
     vls: &[VmLayer],
     a_out: TensorId,
@@ -213,36 +206,6 @@ pub(super) fn append_commits(
             crate::synapse::ops::as_param_bytes(&p),
         );
     }
-}
-
-/// The prefill's state blobs -> the matrix states the first step reads (`g_spec_vmconv`).
-pub fn build_conv_graph(spec: &ModelSpec, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = GraphBuilder::new("g_spec_vmconv");
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let (hv, dl_dim) = (spec.gdn_v_heads, spec.gdn_v_dim);
-    for l in 0..spec.n_layers as usize {
-        if spec.is_full_attention_layer(l) {
-            continue;
-        }
-        let blob =
-            gb.add_persistent_tensor(format!("L{l}_S_in"), SynDataType::Float, &[64, 256, hv]);
-        let m = gb.add_persistent_tensor(
-            format!("L{l}_mS_out"),
-            SynDataType::Float,
-            &[dl_dim, dl_dim, hv, 1],
-        );
-        gb.add_node(
-            "gaudium_gdn_relayout",
-            format!("L{l}_vmc_relay"),
-            &[blob],
-            &[m],
-            // mode 0: blob -> matrix
-            &u32_params(&[0u32]),
-        );
-    }
-    gb
 }
 
 #[cfg(test)]
@@ -318,18 +281,5 @@ mod tests {
         // the commit reads the accept's row
         let vc = nodes.iter().find(|n| n.name == "L0_gdn_vcommit").unwrap();
         assert_eq!(vc.inputs[2].name, "a_out");
-        assert!(is_parity_name("L7_mS_in") && is_parity_name("L7_mS_out"));
-        assert!(!is_parity_name("L7_mSd") && !is_parity_name("L7_S_in"));
-    }
-
-    #[test]
-    fn conversion_graph_relays_every_linear_layer() {
-        let spec = hybrid_spec();
-        let g = build_conv_graph(&spec, &[]);
-        let nodes = g.node_io_views();
-        assert_eq!(nodes.len(), 48);
-        assert!(nodes.iter().all(|n| n.guid == "gaudium_gdn_relayout"));
-        assert_eq!(nodes[0].inputs[0].dims, &[64, 256, 48]);
-        assert_eq!(nodes[0].outputs[0].dims, &[128, 128, 48, 1]);
     }
 }

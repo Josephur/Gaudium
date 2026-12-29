@@ -1,9 +1,8 @@
 //! Host tests of the Inkling 2 image input: the processor, the position-table taps and the
 //! rotary tables against the reference values of `tests/data/vision/inkling2/fixture.json`
-//! (written by `make_fixture.py` next to it), the folded weights, the bucket ladder and the plan.
+//! (written by `make_fixture.py` next to it).
 
 use super::*;
-use crate::model_spec::ModelSpec;
 
 /// `config.json` of the checkpoint reduced to what the vision code reads (and the text model's
 /// geometry for the plan).
@@ -251,6 +250,43 @@ fn pixels_taps_and_rope_match_the_reference() {
     }
 }
 
+/// Resampled position rows (BF16, `hid` per patch) from the BF16 table `[side^2][hid]`: the
+/// weighted sum of the four rows in f32, rounded once.
+fn pos_rows(table: &[u16], hid: usize, taps: &[([usize; 4], [f32; 4])]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(taps.len() * hid);
+    for (idx, w) in taps {
+        for j in 0..hid {
+            let mut acc = 0f32;
+            for t in 0..4 {
+                acc += bf16_to_f32(table[idx[t] * hid + j]) * w[t];
+            }
+            out.push(f32_to_bf16_rne(acc));
+        }
+    }
+    out
+}
+
+/// The learned position table `[grid^2][hid]` and the class row `class + class position`
+/// (BF16, rounded once from the f32 sum).
+fn host_tables(src: &dyn TowerSource, d: &IkvDims) -> Result<(Vec<u16>, Vec<u16>), String> {
+    let table = bf16s(&src.bf16(
+        "backbone.embeddings.position_embedding",
+        &[d.grid * d.grid, d.hid],
+    )?);
+    let ce = bf16s(&src.bf16("backbone.embeddings.class_embedding", &[d.hid])?);
+    let cp = bf16s(&src.bf16("backbone.embeddings.cls_position_embedding", &[d.hid])?);
+    let cls = ce
+        .iter()
+        .zip(&cp)
+        .map(|(&a, &b)| f32_to_bf16_rne(bf16_to_f32(a) + bf16_to_f32(b)))
+        .collect();
+    Ok((table, cls))
+}
+
+fn u16_bytes(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
 /// Needs the checkpoint (`GAUDIUM_INKLING2_DIR`): the resampled position rows and the class
 /// row bit for bit.
 #[test]
@@ -277,126 +313,6 @@ fn pos_rows_match_the_reference() {
         );
         assert_eq!(fnv(&u16_bytes(&cls)), u64_of(rec, "cls_fnv"), "class row");
     }
-}
-
-#[test]
-fn folded_rotation_and_scale_are_exact() {
-    // rows [out][in] = [[1, 2], [3, 4], [5, 6], [7, 8]] in BF16
-    let v: Vec<u16> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
-        .iter()
-        .map(|&x| f32_to_bf16_rne(x))
-        .collect();
-    let r: Vec<f32> = rotate_pairs(&v, 2)
-        .iter()
-        .map(|&x| bf16_to_f32(x))
-        .collect();
-    assert_eq!(r, vec![-3.0, -4.0, 1.0, 2.0, -7.0, -8.0, 5.0, 6.0]);
-    let s: Vec<f32> = scale_pow2(&v, 0.125)
-        .iter()
-        .map(|&x| bf16_to_f32(x))
-        .collect();
-    assert_eq!(s, vec![0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0]);
-}
-
-#[test]
-fn bucket_ladder_of_today() {
-    // the rungs (a tuning choice, pinned here, bounded by the verified laws)
-    let rungs: Vec<u64> = [1, 15, 16, 17, 24, 25, 144, 193, 576, 1000, 1024, 1025]
-        .iter()
-        .map(|&n| ikv_round(n).unwrap())
-        .collect();
-    assert_eq!(
-        rungs,
-        vec![16, 16, 16, 24, 24, 32, 192, 256, 768, 1024, 1024, 1536]
-    );
-    assert_eq!(ikv_bucket(1000, ikv_round(1000).unwrap(), 1024), 1024);
-    assert_eq!(ikv_bucket(900, ikv_round(900).unwrap(), 960), 960);
-    assert_eq!(ikv_seq_rows(16, 4), Some(65));
-    // a need near the top of u64 (an operator flag) is refused, not doubled past it
-    assert_eq!(ikv_round(u64::MAX), None);
-    assert_eq!(ikv_seq_rows(u64::MAX, 4), None);
-    assert!(ikv_key_live(64, 15, 4) == false && ikv_key_live(60, 15, 4));
-}
-
-#[test]
-fn a_tower_too_wide_to_size_is_refused_not_planned() {
-    // the tower's width comes from the checkpoint's config: one whose sequence buffer's bytes
-    // overflow u64 is an error, not a wrapped (or panicking) size
-    let spec_text = ModelSpec::from_config_json(CONFIG).unwrap();
-    let text = IkDims::from_spec(&spec_text, crate::engine::inkling2::IK_MAX_PREFILL_TILE).unwrap();
-    let d = IkvDims::from_config_json(CONFIG).unwrap();
-    let wide = IkvDims {
-        hid: u64::MAX / 4,
-        ..d
-    };
-    let tile = crate::engine::inkling2::IK_MAX_PREFILL_TILE;
-    let e = match IkvPlan::new(wide, &text, 4096, 16_384, tile) {
-        Ok(_) => panic!("a tower of {} columns was planned", u64::MAX / 4),
-        Err(e) => e,
-    };
-    assert!(e.contains("overflows"), "{e}");
-    // the same image limits plan with the checkpoint's own width
-    assert!(IkvPlan::new(d, &text, 4096, 16_384, tile).is_ok());
-}
-
-#[test]
-fn plan_of_the_largest_image() {
-    let spec_text = ModelSpec::from_config_json(CONFIG).unwrap();
-    let text = IkDims::from_spec(&spec_text, crate::engine::inkling2::IK_MAX_PREFILL_TILE).unwrap();
-    let d = IkvDims::from_config_json(CONFIG).unwrap();
-    let p = IkvPlan::new(
-        d,
-        &text,
-        4096,
-        16_384,
-        crate::engine::inkling2::IK_MAX_PREFILL_TILE,
-    )
-    .unwrap();
-    assert_eq!(
-        (p.cap, p.max_rows, p.feat_cols),
-        (1024, 4097, 1 + 16_384 + 1024)
-    );
-    // every layer's weights, once each
-    assert_eq!(p.weights.len(), 1 + 2 + 2 + 23 * LAYER_WEIGHTS.len());
-    let layer: u64 = LAYER_WEIGHTS
-        .iter()
-        .map(|k| p.weights[&format!("VL0_{k}")])
-        .sum();
-    // q, qr, k, kr, v, o (1024^2) + fc1, fc2 (1024 x 4096) in BF16, plus norms / biases / scales
-    assert!(layer > (6 * 1024 * 1024 + 2 * 4096 * 1024) * 2);
-    // the f32 scores of all heads dominate the activations
-    assert_eq!(p.acts["vb_scores"], 4097 * 4097 * 16 * 4);
-    assert!(p.act_bytes() < 5 << 30, "{} bytes", p.act_bytes());
-    eprintln!(
-        "tower plan at 4096 patches / 16384 tokens: weights {} bytes, activations {} bytes",
-        p.weights_bytes(),
-        p.act_bytes()
-    );
-    assert!(IkvPlan::new(d, &text, 3, 16, 256).is_err());
-}
-
-#[test]
-fn text_embed_variant_binds_the_feature_buffer() {
-    let spec_text = ModelSpec::from_config_json(CONFIG).unwrap();
-    let text = IkDims::from_spec(&spec_text, 256).unwrap();
-    let gb = build_text_embed_graph(&text, 1000, 64, &[]);
-    let names: Vec<String> = gb
-        .persistent_tensor_specs()
-        .into_iter()
-        .map(|(n, ..)| n)
-        .collect();
-    for want in [
-        "ids", "embed", "w_embed", "x0g", "x0", "vis_feat", "vis_fidx", "vis_keep", "vis_xn",
-        "vis_fg", "vis_xk",
-    ] {
-        assert!(names.iter().any(|n| n == want), "missing {want}");
-    }
-    let feat = gb
-        .persistent_tensor_specs()
-        .into_iter()
-        .find(|(n, ..)| n == "vis_feat")
-        .unwrap();
-    assert_eq!(feat.2, vec![2304, 1000]);
 }
 
 fn data_url(bytes: &[u8]) -> String {
@@ -456,31 +372,4 @@ fn server_media_path_expands_one_placeholder_per_tile() {
         .unwrap();
     assert!(text.starts_with("<|message_user|><|content_text|>[Image 1 is not shown: "), "{text}");
     assert!(text.ends_with("]<|end_message|>"), "{text}");
-}
-
-#[test]
-fn feature_columns_of_today() {
-    // today's layout (a choice, pinned here; the laws only keep merger writes off the text
-    // rows' column and inside the buffer): text rows read column 0, image tokens follow from 1
-    assert_eq!(ikv_feat_row(false, 7), 0);
-    assert_eq!(ikv_feat_start(), 1);
-    // two images of 5 and 7 tokens: the second starts where the first one's tokens end, and the
-    // prompt's 6th placeholder (rank 5, the second image's first token) reads that column
-    let second = ikv_feat_next(ikv_feat_start(), 5);
-    assert_eq!(second, 6);
-    assert_eq!(ikv_feat_row(true, 5), second);
-    assert_eq!(ikv_feat_row(true, 11), ikv_feat_next(second, 7) - 1);
-    // the write check: inside the buffer and never over column 0
-    assert!(ikv_feat_write_safe(1, 16, 17) && !ikv_feat_write_safe(2, 16, 17));
-    assert!(!ikv_feat_write_safe(0, 4, 17));
-    assert!(!ikv_feat_write_safe(u64::MAX, u64::MAX, 17));
-    // the sizing of today: the planned buffer takes the merger of every admitted request (an
-    // image starting inside the request's columns, a bucket of at most the per-image cap)
-    for (mt, cap) in [(16u64, 4u64), (16384, 2048), (1, 1)] {
-        let cols = ikv_feat_cols(mt, cap).unwrap();
-        for off in [1, mt / 2 + 1, mt + 1] {
-            assert!(ikv_feat_write_safe(off, cap, cols), "{off} {cap} {cols}");
-        }
-        assert!(!ikv_feat_write_safe(mt + 2, cap, cols));
-    }
 }

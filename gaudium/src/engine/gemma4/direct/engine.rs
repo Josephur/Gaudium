@@ -11,11 +11,11 @@ use super::taps;
 use crate::engine::direct_audio::AudioInput;
 use crate::engine::direct_lanes::{lanes_config, LaneKeep};
 use crate::engine::direct_load::{packing::load_threads, WeightFiles};
-use crate::engine::direct_owner::{holds_more_commands, more_commands, note_common_commands, with_more_commands};
+use crate::engine::direct_owner::{holds_more_commands, more_commands, note_common_commands};
+use crate::engine::shared::session_size::with_more_commands;
 use crate::engine::direct_plans::Plans;
 use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
-use crate::engine::first_scales::Scales;
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4::audio::G4aKind;
 use crate::engine::gemma4::{spec::G4SpecCfg, vision::run::G4vGeo, G4Dims};
@@ -37,6 +37,7 @@ pub(crate) struct Admitted {
     pub(crate) kept: Kept,
     /// The step taps the load runs, and the HBM of their readers.
     pub(crate) taps: Option<DirectPlan>,
+    pub(super) capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
     pub(crate) tap_bytes: u64,
     /// The image input, and the embedder's sizes in the layout.
     pub(crate) images: Option<(G4vGeo, Soft)>,
@@ -70,22 +71,16 @@ impl Admitted {
     }
 }
 
+/// What [`admit`] refuses, for the check before a load and before the calibration ahead of it.
+pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
+    admit(cfg, crate::engine::direct_hbm::limit_if_told(cfg), profile).map(drop)
+}
+
 // TODO(rusty-bends-overhaul): an admitted load is one or several lanes of BF16 or FP8 K/V and readout and BF16 or FP8 matrices, no
 // block drafter behind several, K/V calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
-    admit_as(cfg, card, profile, Scales::Read)
-}
-
-/// What [`admit`] refuses, for the check before a load and before the calibration ahead of it
-/// ([`Scales::Pending`]: the table of activation scales is measured first, and the load reads it then).
-// TODO(rusty-bends-overhaul): a load refused with its table is refused without it, for the same reason.
-pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
-    admit_as(cfg, card_bytes(), profile, scales).map(drop)
-}
-
-fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales) -> Reply<Admitted> {
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     if !matches!(spec.family, ModelFamily::Gemma4) {
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
@@ -105,8 +100,7 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
     crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Gemma 4 Direct")?;
     crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Gemma 4 Direct")?;
     spec.kv_dtype = cfg.kv_dtype;
-    let table = if scales == Scales::Read { Fp8Files::of_kept(cfg, &spec, CALIBRATE)? } else { None };
-    let fp8 = match table {
+    let fp8 = match Fp8Files::of_kept(cfg, &spec, CALIBRATE)? {
         Some((files, kept)) => {
             spec.bf16_sites = kept;
             Some(files)
@@ -192,6 +186,7 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
         cfg.fp8_calibrate,
     )?;
     let taps = taps::plan(&d, ctx, cfg.lanes.max(1), rows, cfg.probes_file.as_deref(), profile)?;
+    let capture = taps::capture_plan(&d, cfg.lanes.max(1))?;
     let watched = taps.as_ref().is_some_and(DirectPlan::observes_lanes);
     let (own, block) = Drafter::parts(draft.iter().map(|x| x.1.clone()));
     let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: own, block, suppress: suppress.clone(), steer: steer.clone(), watched };
@@ -231,7 +226,7 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, layout, more, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, capture, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, layout, more, report, total })
 }
 
 /// `runtime::short_of_commands`, counted once for the same load. `encoders`: whether it has a vision
@@ -313,14 +308,14 @@ fn plan_fits(base: u64, taps: u64, encoders: EncoderBytes, card: u64) -> Reply<(
     crate::core::hbm::check_hbm_fit(need, card).map(drop).map_err(short)
 }
 
-/// The card-memory size of this host's card, when it reports one.
-pub(super) fn card_bytes() -> Option<u64> {
-    crate::engine::direct_hbm::limit().ok()
+/// The card-memory size of `cfg`'s selected card(s), when known.
+pub(super) fn card_bytes(cfg: &EngineConfig) -> Reply<Option<u64>> {
+    crate::engine::direct_hbm::limit_opt_for(cfg)
 }
 
 /// [`serving_bytes`] of several lanes, and what they have beside their context.
 pub(crate) fn serving_lanes(cfg: &EngineConfig, profile: bool) -> Reply<(u64, crate::engine::direct_beside::Beside)> {
-    let load = admit(cfg, card_bytes(), profile)?;
+    let load = admit(cfg, card_bytes(cfg)?, profile)?;
     let got = EngineConfig { prefix_slots: load.kept.slots, ..cfg.clone() };
     Ok((load.total, crate::engine::direct_beside::Beside::of(cfg, &got, false, &[], &load.report)))
 }
@@ -332,7 +327,7 @@ pub(crate) fn admitted_spec(cfg: &EngineConfig) -> Reply<ModelSpec> {
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.
 pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
-    Ok(admit(cfg, card_bytes(), profile)?.total)
+    Ok(admit(cfg, card_bytes(cfg)?, profile)?.total)
 }
 
 #[cfg(test)]
@@ -431,5 +426,45 @@ mod tests {
         assert!(beside(least + 15 * MIB) == 4 && beside(least + 15 * MIB - 4096) < 4);
         let told = EngineConfig { park: None, park_told: Some(all.parked()), prefix_slots: all.slots, ..cfg.clone() };
         assert_eq!(of(&told, 97_536 * MIB).lanes, all.lanes);
+    }
+
+    #[test]
+    fn gemma4_card_bytes_resolves_per_placement_and_caps() {
+        use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let cfg_of = |cards: Option<&str>, cap: Option<u64>| {
+            let mut c = EngineConfig::new("m".into(), "k".into());
+            c.cards = cards.map(str::to_owned);
+            c.hbm_limit_bytes = cap;
+            c
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            assert!(card_bytes(&cfg_of(None, None)).unwrap_err().contains(ambiguous));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0"), None)), Ok(Some(limit_of(card96))));
+            assert_eq!(card_bytes(&cfg_of(Some("02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0,02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0"), Some(40 * G))), Ok(Some(40 * G)));
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = card_bytes(&cfg_of(Some("09:00.0"), None)).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+        });
+
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96))],
+            Ok(Some(std::path::PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            assert_eq!(card_bytes(&cfg_of(None, None)), Ok(Some(limit_of(card96))));
+            assert_eq!(card_bytes(&cfg_of(None, Some(40 * G))), Ok(Some(40 * G)));
+        });
     }
 }

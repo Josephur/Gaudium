@@ -1,6 +1,5 @@
 //! Host checks of the Gemma 4 image path (no card).
 
-use super::graphs::{build_block_graph, build_embed_vis_graph, build_pool_graph, build_unified_graph};
 use super::*;
 use crate::vision::preprocess::RgbImage;
 
@@ -203,68 +202,26 @@ fn the_rotary_tables_follow_the_reference_axial_layout() {
     // (its column) and its axis-1 position (its row), concatenated [a0, a0, a1, a1] over the head
     let d = G4vDims::from_config_json(TOWER_31B).unwrap();
     let (gh, gw) = (6, 9);
-    let (cs, sn) = tower_rope(&d, gh, gw);
-    let (dh, nh) = (d.dh as usize, d.nh as usize);
-    let spatial = dh / 2;
+    let [cs, sn] = tower_pairs(&d, gh, gw);
+    let (dh, bf) = (d.dh as usize, crate::fp8::bf16_to_f32);
+    let (spatial, quart) = (dh / 2, dh / 4);
     let inv: Vec<f32> = (0..spatial)
         .step_by(2)
         .map(|i| 1.0f32 / (d.theta as f32).powf(i as f32 / spatial as f32))
         .collect();
     let order = pooling_order(gh, gw, d.pool as usize);
-    assert_eq!(cs.len(), order.len() * nh * dh);
+    assert_eq!(cs.len(), order.len() * spatial);
     for (p, &(y, x)) in order.iter().enumerate() {
         let a0: Vec<f32> = inv.iter().map(|f| x as f32 * f).collect();
         let a1: Vec<f32> = inv.iter().map(|f| y as f32 * f).collect();
         let ang: Vec<f32> = [&a0, &a0, &a1, &a1].into_iter().flatten().copied().collect();
         assert_eq!(ang.len(), dh);
-        for h in 0..nh {
-            for (k, a) in ang.iter().enumerate() {
-                let at = (p * nh + h) * dh + k;
-                assert_eq!(cs[at], crate::fp8::f32_to_bf16_rne(a.cos()), "patch {p} head {h} channel {k}");
-                assert_eq!(sn[at], crate::fp8::f32_to_bf16_rne(a.sin()), "patch {p} head {h} channel {k}");
-            }
-        }
-    }
-}
-
-#[test]
-fn the_rotate_half_weight_is_the_reference_rotate_half_of_each_half() {
-    // the reference: split the head into its two axis halves, rotate each as cat(-x2, x1);
-    // applied to every basis vector, so each column of the weight is checked and the whole
-    // matrix is the reference's operation
-    let bf = crate::fp8::bf16_to_f32;
-    let rotate_half = |v: &[f32]| -> Vec<f32> {
-        let mut out = Vec::with_capacity(v.len());
-        for part in v.chunks(v.len() / 2) {
-            let (x1, x2) = part.split_at(part.len() / 2);
-            out.extend(x2.iter().map(|a| -a));
-            out.extend_from_slice(x1);
-        }
-        out
-    };
-    for dh in [4usize, 8, 64, 72] {
-        let w: Vec<f32> = super::run::rot_weight(dh as u64).into_iter().map(bf).collect();
-        for i in 0..dh {
-            let e: Vec<f32> = (0..dh).map(|k| f32::from(u8::from(k == i))).collect();
-            let col: Vec<f32> = (0..dh).map(|o| w[o * dh + i]).collect();
-            assert_eq!(col, rotate_half(&e), "dh {dh} column {i}");
-        }
-    }
-}
-
-#[test]
-fn the_pooling_weight_sums_each_channel_of_a_token_s_patches() {
-    // entry (o, j h + c) is one exactly when c == o: output channel o sums channel o of each of
-    // the token's patches j, nothing else
-    for (h, p2) in [(1u64, 1u64), (4, 9), (7, 4), (128, 9)] {
-        let w = super::run::pool_weight(h, p2, 1);
-        assert_eq!(w.len() as u64, h * h * p2);
-        for o in 0..h {
-            for j in 0..p2 {
-                for c in 0..h {
-                    assert_eq!(w[(o * h * p2 + j * h + c) as usize], u16::from(c == o), "h {h} p2 {p2} o {o} j {j} c {c}");
-                }
-            }
+        // channels k and k + dh / 4 of either half of the head are one pair
+        for (i, k) in (0..quart).chain(spatial..spatial + quart).enumerate() {
+            assert_eq!(ang[k], ang[k + quart]);
+            let at = p * spatial + i;
+            assert_eq!(cs[at], bf(crate::fp8::f32_to_bf16_rne(ang[k].cos())), "patch {p} pair {i}");
+            assert_eq!(sn[at], bf(crate::fp8::f32_to_bf16_rne(ang[k].sin())), "patch {p} pair {i}");
         }
     }
 }
@@ -302,39 +259,6 @@ fn prepared_rows_hold_one_token_per_square() {
     let pu = prepare_image(&img, &u).unwrap();
     assert_eq!(pu.row_len, 6912);
     assert_eq!(pu.pixels.len(), pu.n_tokens() * 6912);
-}
-
-#[test]
-fn graphs_have_the_planned_shapes() {
-    let d = G4vDims::from_config_json(TOWER_E2B).unwrap();
-    let n = 2520;
-    let blk = build_block_graph(&d, n, &[]);
-    let specs = blk.persistent_tensor_specs();
-    let size = |name: &str| specs.iter().find(|s| s.0 == name).map(|s| s.3);
-    // f32 scores of every head at the largest image
-    assert_eq!(size("vb_scores"), Some(n * n * 12 * 4));
-    // a clamped size binds four bounds per projection
-    assert_eq!(size("vb_q_imin"), Some(256));
-    assert_eq!(size("vb_down_omax"), Some(256));
-    let pool = build_pool_graph(&d, n, &[]);
-    let ps = pool.persistent_tensor_specs();
-    assert_eq!(ps.iter().find(|s| s.0 == "v_feat").map(|s| s.3), Some(1536 * 280 * 2));
-    let u = G4vDims::from_config_json(UNIFIED_12B).unwrap();
-    let ug = build_unified_graph(&u, 280, &[]);
-    let us = ug.persistent_tensor_specs();
-    assert_eq!(us.iter().find(|s| s.0 == "u_px").map(|s| s.3), Some(6912 * 280 * 2));
-}
-
-#[test]
-fn the_embedding_stage_reads_the_feature_buffer() {
-    let spec = crate::engine::gemma4::tests::e2b();
-    let d = crate::engine::gemma4::G4Dims::from_spec(&spec, 64, crate::engine::gemma4::G4NormMode::Tile).unwrap();
-    let gb = build_embed_vis_graph(&d, 1 + 560, 64, &[]);
-    let specs = gb.persistent_tensor_specs();
-    let size = |name: &str| specs.iter().find(|s| s.0 == name).map(|s| s.3);
-    assert_eq!(size("vis_feat"), Some(d.hid * 561 * 2));
-    assert_eq!(size("vis_fidx"), Some(64 * 4));
-    assert!(size("ple_out").is_some());
 }
 
 /// Checks the host processor against reference dumps (`make_gemma4_refs.py`): set

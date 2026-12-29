@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "The readers and decoders of video files, on the card and on the host"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+
 [features]
 default = []
 # the helpers of this crate's tests, for the tests of the crates above
@@ -17,3 +20,9 @@ gaudium-both = { path = "../both" }
 gaudium-base = { path = "../base" }
 gaudium-pictures = { path = "../pictures" }
 gaudium-rattle = { path = "../rattle", optional = true }
+
+# The decoder processes of this test are the test program itself, so it has a `main` of its own.
+[[test]]
+name = "decoder_process"
+harness = false
+required-features = ["test-support"]

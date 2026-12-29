@@ -211,6 +211,15 @@ pub(crate) fn check_worker_reports(root: &Path) -> Result<()> {
     Profile::from_dir(root)?.check_reports(root)
 }
 
+/// Everything [`open`] asks of the profile at `root` before it takes the card, for a worker that reads
+/// the reports and inherits this process's environment. No card is opened.
+// TODO(rusty-bends-overhaul): a profile that passes here passes every check of [`open`] ahead of the card.
+pub(crate) fn preflight_worker(root: &Path) -> Result<()> {
+    let profile = Profile::from_dir(root)?;
+    check_reader(Reader::G2r1Reports, profile.mme)?;
+    profile.active(root).map(drop)
+}
+
 /// Whether the profile at `root` is a [`Wide`] copy.
 pub(crate) fn is_wide(root: &Path) -> Result<bool> {
     Ok(Profile::from_dir(root)?.plan.wide_shared())
@@ -533,7 +542,9 @@ pub(in crate::engine) fn open(
 ) -> Result<DagSession> {
     let profile = Profile::from_dir(root)?;
     check_reader(reader, profile.mme)?;
-    crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
+    let pool = super::session_size::profile(true, profile.plan.wide_shared());
+    let reservation = super::session_size::reserved(config, pool)?;
+    crate::engine::direct_hbm::check_free(&reservation, pool)?;
     profile.open(root, config, None, lease, verified)
 }
 

@@ -6,6 +6,7 @@
 //! independent private row copies while the model computes the next step.
 //! The observer samples retained HBM asynchronously and drains at request end.
 pub(crate) mod capture;
+pub(crate) mod decode_capture;
 pub(crate) mod stock;
 pub(crate) mod lanes;
 pub(crate) mod link;
@@ -19,6 +20,7 @@ use super::{
     fw, kv_cache, options, probes as probe_files, selftest, v, Cores, ProbeAsk, ProbeSet,
     ProbeSetup, RadarGeometry, RadarPick, RadarSetup, SteerAsk, TapModel,
 };
+use crate::engine::direct_close::both;
 use crate::nic::{
     cores::DirectLink,
     insight::{InsightTap, Item, ProbeFrame, RadarFrame},
@@ -1195,19 +1197,17 @@ impl DirectTaps {
     pub(crate) fn close(mut self) -> Result<(), String> {
         // A held step of a request that never ended has no reader left.
         self.held = None;
-        let observer = self
-            .observer
-            .as_mut()
-            .map(observer::Observer::close)
-            .transpose();
-        let radar = self.radar.as_mut().map(|v| v.0.close()).transpose();
-        let probes = self.probes.as_mut().map(|v| v.0.close()).transpose();
-        observer?;
-        radar?;
-        probes?;
+        let observer = self.observer.as_mut().map_or(Ok(()), observer::Observer::close);
+        let radar = self.radar.as_mut().map_or(Ok(()), |v| v.0.close());
+        let probes = self.probes.as_mut().map_or(Ok(()), |v| v.0.close());
+        mailboxes_closed(observer, radar, probes)?;
         eprintln!("[gaudium] Direct-SCAL NIC taps stopped");
         Ok(())
     }
+}
+
+fn mailboxes_closed(observer: Result<(), String>, radar: Result<(), String>, probes: Result<(), String>) -> Result<(), String> {
+    both(both(observer, radar), probes).map_err(|e| e.to_string())
 }
 
 fn products(set: &ProbeSet, raw: Vec<Vec<i32>>, rows: usize) -> Result<Vec<Vec<f32>>, String> {

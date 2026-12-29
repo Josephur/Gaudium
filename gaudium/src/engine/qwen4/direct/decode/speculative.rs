@@ -35,9 +35,9 @@ impl Config {
         };
         Some(crate::engine::shared::spec::SpecInfo {
             method,
-            draft_k: self.pinned.map_or_else(|| vec![7, 3, 1], |k| vec![k as u64]),
-            samples: true, tree: None,
-            drafter_matrix: self.root().map(|_| crate::synapse::ffi::SynDataType::Bf16),
+            draft_k: self.pinned.map_or_else(|| crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS.to_vec(), |k| vec![k as u64]),
+            samples: crate::engine::qwen4::DIRECT_DRAFTING.samples, tree: None,
+            drafter_matrix: self.root().map(|_| crate::graph::DataType::Bf16),
         })
     }
     pub(super) fn root(&self) -> Option<&Path> {
@@ -182,7 +182,7 @@ impl<'a> Planner<'a> {
     /// What a load of `cfg`, which parks nothing, gets of `--prefix-park-gb` beside its plan:
     /// `(parking slots, rows a slot holds)`, `(0, 0)` for none.
     pub(super) fn park(&self, cfg: &EngineConfig, ask: &crate::prefix_park::Config) -> Reply<(u64, u64)> {
-        let usable = crate::engine::direct_hbm::limit().ok();
+        let usable = crate::engine::direct_hbm::limit_opt_for(cfg)?;
         let p = self.read(cfg, |_, setup| setup.park(ask, usable).map_err(|e| format!("Qwen4 Direct prefix park: {e}").into()))?;
         Ok((p.slots, p.rows))
     }
@@ -210,9 +210,10 @@ fn verifier_setup(
 ) -> Reply<(Option<PathBuf>, Setup)> {
     let plan = verifier_config(options, cfg, serving)?;
     let steer = validate_steer(cfg, spec, false)?;
+    let limit = super::super::multi::hbm_limit_for(cfg)?;
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg, spec)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked, steer.as_ref(), None).map_err(|e| e.to_string())?;
+        Setup::build_within(limit, spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg, spec)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked, steer.as_ref(), None).map_err(|e| e.to_string())?;
     Ok((plan.root().map(Path::to_owned), setup))
 }
 
@@ -275,6 +276,20 @@ pub(super) fn admit_for(
     Ok((width, budget))
 }
 
+fn finish_readouts(
+    done: Result<GenReport>,
+    finish_vision: impl FnOnce() -> Result<Option<VisionReport>>,
+    finish_taps: impl FnOnce() -> Result<()>,
+) -> Result<(Result<GenReport>, Option<VisionReport>)> {
+    // A session that lost a step may take no more programs.
+    let vision = if done.as_ref().is_err_and(|e| !ends_alone(&**e)) { Ok(None) } else { finish_vision() };
+    let finished = vision.and_then(|vision| {
+        finish_taps()?;
+        Ok(vision)
+    });
+    after_readouts(done, finished)
+}
+
 pub(super) fn run(
     spec: ModelSpec,
     load: Load,
@@ -285,7 +300,11 @@ pub(super) fn run(
 ) -> Result<()> {
     let root = &load.model;
     let group = group_of(&cfg, load.taps.is_some(), load.steer.is_some())?;
-    let mut setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
+    let limit = match load.hbm_limit {
+        Some(limit) => limit,
+        None => crate::engine::direct_hbm::limit()?,
+    };
+    let mut setup = Setup::build_within(limit, &spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
     let files = setup.files(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -343,6 +362,11 @@ pub(super) fn run(
     // Retire observers before closing the SDK on all return and unwind paths.
     let mut taps = None;
     let mut serving = false;
+    let mut last = OwnerEnd::new(&load.teardown);
+    #[cfg(feature = "rapid-family")]
+    if rapid.is_some() {
+        last.tell_stops();
+    }
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
@@ -390,14 +414,22 @@ pub(super) fn run(
         }
         let mut left = Left::Whole;
         while let Some(request) = crate::engine::direct_host::next_request(&requests, |stop| owner.idle(stop))? {
-            let (k, budget) = admit_for(
+            let (k, budget) = match admit_for(
                 &request.prompt,
                 &request.params,
                 cfg.max_k(),
                 remote.is_some(),
                 cfg.max_ctx,
-            )?;
-            owner.before_request(&mut on)?;
+            ).map_err(Into::into).and_then(|plan| {
+                owner.before_request(&mut on)?;
+                Ok(plan)
+            }) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    left = last.fail_request(request.reply, e)?;
+                    break;
+                }
+            };
             let ple_before = ple.direct_stats();
             let done = match &load.calib {
                 // (a calibration load reads its prompts and generates nothing)
@@ -422,37 +454,20 @@ pub(super) fn run(
             if let Some(stats) = owner.prefix_stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
             }
-            // (the model closes behind a failed step, and a session that lost one may take no program)
-            let vision = if done.as_ref().is_err_and(|e| !ends_alone(&**e)) { None } else { owner.finish_vision()? };
-            if let Some(t) = taps.as_mut() {
-                t.finish()?;
+            let mut readouts = finish_readouts(
+                done,
+                || owner.finish_vision(),
+                || taps.as_mut().map_or(Ok(()), Taps::finish),
+            );
+            if let Ok((Ok(report), _)) = &mut readouts {
+                report.park = owner.park_last();
             }
-            live.end_request_with(match &done {
-                Ok(r) if r.stopped_by_cancel => "cancelled",
-                Ok(_) => "done",
-                Err(_) => "error",
-            });
-            match done {
-                Ok(mut report) => {
-                    report.park = owner.park_last();
-                    if let Some(v) = vision {
-                        let _ = request.reply.send(Ok(Event::Vision(v)));
-                    }
-                    let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
-                }
-                Err(e) => {
-                    if ends_alone(&*e) {
-                        // A rejected host pick follows a complete drain. The
-                        // next request starts with fresh state, even after EOS.
-                        owner.verify()?;
-                        let _ = request.reply.send(Ok(Event::Rejected(e.to_string())));
-                        continue;
-                    }
-                    let failed = Failed::from(e);
-                    let _ = request.reply.send(Err(failed.to_string()));
-                    left = failed.closed_as_usual()?;
-                    break;
-                }
+            if let Some(end) = last.finish_request(
+                request.reply, readouts, |status| live.end_request_with(status),
+                || owner.verify(),
+            )? {
+                left = end;
+                break;
             }
         }
         left.verified(|| owner.verify())
@@ -463,30 +478,226 @@ pub(super) fn run(
     }
     ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
-    let looked = reports::last_look(&mut session);
-    let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
-    let retired = taps.map(Taps::close).transpose();
-    #[cfg(feature = "rapid-family")]
-    let drained_error = rapid.is_some() && outcome.is_err() && retired.is_ok();
-    let outcome = match retired {
-        Ok(_) => outcome,
-        Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
-    };
-    if let Err(e) = reports::end(session, looked) {
-        let message = match outcome {
-            Ok(()) => format!("Direct-SCAL close: {e}"),
-            Err(err) => format!("{err}, Direct-SCAL close: {e}"),
-        };
-        return Err(direct_close::keep_closed(&load.teardown, message).into());
-    }
-    #[cfg(feature = "rapid-family")]
-    crate::engine::rapid_family::drained(drained_error, true);
-    outcome
+    last.close(
+        serving,
+        outcome,
+        session,
+        || taps.map_or(Ok(()), Taps::close),
+        |outcome_err, retired_ok, closed_ok| {
+            #[cfg(feature = "rapid-family")]
+            crate::engine::rapid_family::drained(rapid.is_some() && outcome_err && retired_ok, closed_ok);
+            #[cfg(not(feature = "rapid-family"))]
+            let _ = (outcome_err, retired_ok, closed_ok);
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_request_readouts_preserve_results_and_report_fatal_failures() {
+        use std::cell::RefCell;
+
+        const WORK: &str = "host pick rejected";
+        const VISION: &str = "vision report failed";
+        const TAPS: &str = "observer worker stopped";
+        let success = || Ok(GenReport { generated_tokens: vec![9], ..GenReport::default() });
+        let reject = |why: &str| Err(PickRejected(why.into()).into());
+        for (work, vision, taps, expected_order, expected) in [
+            (success(), None, None, &["vision", "taps"][..], None),
+            (reject(WORK), None, None, &["vision", "taps"], None),
+            (success(), None, Some(TAPS), &["vision", "taps"], Some(TAPS)),
+            (reject(WORK), None, Some(TAPS), &["vision", "taps"], Some("host pick rejected; then observer worker stopped")),
+            (reject(TAPS), None, Some(TAPS), &["vision", "taps"], Some(TAPS)),
+            (success(), Some(VISION), None, &["vision"], Some(VISION)),
+            (reject(WORK), Some(VISION), Some(TAPS), &["vision"], Some("host pick rejected; then vision report failed")),
+            (Err(Failed::from("device failed").into()), None, Some(TAPS), &["taps"], Some("device failed; then observer worker stopped")),
+        ] {
+            let order = RefCell::new(Vec::new());
+            let work_succeeded = work.is_ok();
+            let outcome = finish_readouts(work, || {
+                order.borrow_mut().push("vision");
+                vision.map_or_else(
+                    || Ok(Some(VisionReport { images: 2, ..VisionReport::default() })),
+                    |why| Err(std::io::Error::other(why).into()),
+                )
+            }, || {
+                order.borrow_mut().push("taps");
+                taps.map_or(Ok(()), |why| Err(std::io::Error::other(why).into()))
+            });
+            assert_eq!(order.into_inner(), expected_order);
+            if let Some(expected) = expected {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert_eq!(error.is::<std::io::Error>(), work_succeeded);
+            } else {
+                let (done, vision) = outcome.unwrap();
+                assert_eq!(vision.unwrap().images, 2);
+                if work_succeeded {
+                    assert_eq!(done.unwrap().generated_tokens, [9]);
+                } else {
+                    assert_eq!(done.unwrap_err().downcast::<PickRejected>().unwrap().0, WORK);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verifier_owner_delivers_errors_before_blocked_or_panicking_close() {
+        // Nonfatal NotFinite + VisionReport keeps the owner reusable for the next request.
+        {
+            let (commands, rx) = mpsc::sync_channel::<Request>(0);
+            let teardown = Teardown::default();
+            let note = teardown.clone();
+            let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+            let profile = live.profile_handle();
+            let worker = thread::spawn(move || {
+                let mut last = OwnerEnd::new(&note);
+                let outcome = (|| -> Result<()> {
+                    let first = rx.recv().unwrap();
+                    live.begin_request(1, "K=0", "");
+                    let r1 = finish_readouts(
+                        Err(NotFinite.into()),
+                        || Ok(Some(VisionReport { images: 1, ..Default::default() })),
+                        || Ok(()),
+                    );
+                    assert!(last.finish_request(first.reply, r1, |s| live.end_request_with(s), || Ok(()))?.is_none());
+                    let second = rx.recv().unwrap();
+                    live.begin_request(1, "K=0", "");
+                    let r2 = finish_readouts(
+                        Ok(GenReport { generated_tokens: vec![5], ..Default::default() }),
+                        || Ok(Some(VisionReport { images: 2, ..Default::default() })),
+                        || Ok(()),
+                    );
+                    assert!(last.finish_request(second.reply, r2, |s| live.end_request_with(s), || Ok(()))?.is_none());
+                    assert!(rx.recv().is_err());
+                    Ok(())
+                })();
+                last.close(
+                    true,
+                    outcome,
+                    HookSession { look: Some(|| {}), end: || Ok(()) },
+                    || Ok::<_, &'static str>(()),
+                    |_, _, _| {},
+                )
+                .map_err(|e| e.to_string())
+            });
+            let mut engine = test_verifier_engine(commands, worker, profile, teardown.clone());
+            let rej = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap_err();
+            assert_eq!(rej, crate::engine::direct_batch_pick::NOT_FINITE);
+            assert!(!engine.is_poisoned());
+            let ok = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap();
+            assert_eq!(ok.generated_tokens, [5]);
+            assert_eq!(engine.last_vision_report().unwrap().images, 2);
+            drop(engine);
+            assert_eq!(*teardown.lock().unwrap(), None);
+        }
+
+        // NotFinite + vision finalization failure delivers both causes before a blocked close and
+        // preserves the fuller close chain (and after_session flags) once close completes.
+        {
+            let (commands, rx) = mpsc::sync_channel::<Request>(0);
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let flags = Arc::new(Mutex::new(None));
+            let flags_w = flags.clone();
+            let teardown = Teardown::default();
+            let note = teardown.clone();
+            let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+            let profile = live.profile_handle();
+            let worker = thread::spawn(move || {
+                let mut last = OwnerEnd::new(&note);
+                let outcome = (|| -> Result<()> {
+                    let request = rx.recv().unwrap();
+                    live.begin_request(1, "K=0", "");
+                    let readouts = finish_readouts(
+                        Err(NotFinite.into()),
+                        || Err("vision report failed".into()),
+                        || Ok(()),
+                    );
+                    let _ = last.finish_request(request.reply, readouts, |s| live.end_request_with(s), || Ok(()))?;
+                    Ok(())
+                })();
+                last.close(
+                    true,
+                    outcome,
+                    HookSession {
+                        look: Some(|| {}),
+                        end: move || {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            Err("session".into())
+                        },
+                    },
+                    || Ok::<_, &'static str>(()),
+                    move |outcome_err, retired_ok, closed_ok| {
+                        *flags_w.lock().unwrap() = Some((outcome_err, retired_ok, closed_ok));
+                    },
+                )
+                .map_err(|e| e.to_string())
+            });
+            let mut engine = test_verifier_engine(commands, worker, profile, teardown.clone());
+            let expected_early = format!("{}; then vision report failed", crate::engine::direct_batch_pick::NOT_FINITE);
+            let told = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap_err();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(told, expected_early);
+            assert!(engine.is_poisoned());
+            assert_eq!(teardown.lock().unwrap().as_deref(), Some(expected_early.as_str()));
+            release_tx.send(()).unwrap();
+            drop(engine);
+            let full = teardown.lock().unwrap().clone().unwrap();
+            assert_eq!(full, format!("{expected_early}; then Direct-SCAL close: session"));
+            assert!(full.contains(&told));
+            assert_eq!(*flags.lock().unwrap(), Some((true, true, false)));
+        }
+
+        // Pre-request admission/before_request error delivers before a panicking close.
+        {
+            let (commands, rx) = mpsc::sync_channel::<Request>(0);
+            let teardown = Teardown::default();
+            let note = teardown.clone();
+            let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+            let profile = live.profile_handle();
+            let worker = thread::spawn(move || {
+                let mut last = OwnerEnd::new(&note);
+                let outcome = (|| -> Result<()> {
+                    let request = rx.recv().unwrap();
+                    let _ = last.fail_request(request.reply, "before_request failed".into())?;
+                    Ok(())
+                })();
+                last.close(
+                    true,
+                    outcome,
+                    HookSession {
+                        look: Some(|| {}),
+                        end: || panic!("verifier session close panic"),
+                    },
+                    || Ok::<_, &'static str>(()),
+                    |_, _, _| {},
+                )
+                .map_err(|e| e.to_string())
+            });
+            let mut engine = test_verifier_engine(commands, worker, profile, teardown.clone());
+            let told = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap_err();
+            assert_eq!(told, "before_request failed");
+            assert!(engine.is_poisoned());
+            drop(engine);
+            let full = teardown.lock().unwrap().clone().unwrap();
+            assert_eq!(full, "before_request failed; then Direct-SCAL owner panicked");
+            assert!(full.contains(&told));
+        }
+    }
+
     #[test]
     fn worker_accepts_only_loaded_widths_and_exclusive_fallback() {
         let mut p = GenParams::default();

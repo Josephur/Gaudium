@@ -3,8 +3,7 @@
 //!
 //! Written once for every engine that resumes prefills from kept positions: an engine describes
 //! what its lanes hold ([`LaneLayout`]) and gets a share of the tier per lane from [`build`]. It
-//! is a child module of `engine::qwen3` (declared there with `#[path]`), whose own glue is at
-//! the end of the file; the Qwen4 engine's is `engine/qwen4/host.rs`.
+//! is a child module of `engine::qwen3` (declared there with `#[path]`).
 //!
 //! The device tier (`prefix_cache.rs`) resumes a prefill from state the card still holds. This
 //! tier keeps a copy of that state in host memory and puts it back when the card has lost it:
@@ -43,8 +42,6 @@ use std::sync::Arc;
 
 use super::prefix_cache::{ImageId, PrefixCache};
 use super::*;
-#[cfg(test)]
-use std::path::PathBuf;
 use save_behind::Behind;
 pub(crate) use save_behind::{Goal, Share};
 use crate::cache_ram::{digest128, EngineId, HostCache, SharedCache};
@@ -91,9 +88,11 @@ const CALIBRATE_BYTES: u64 = 128 * 1024 * 1024;
 pub fn first_copies_bytes() -> u64 {
     crate::hostmem::AnonMap::mapped_len(CALIBRATE_BYTES)
 }
+
 /// Rows of a BF16 K/V block: the engine writes cache rows in blocks of this many, so a tile
 /// whose rows are to be one range per head is a whole number of them. A cache of another dtype
 /// has its own block (`kv_vperm_rows`, [`RowLayout::with_block`]).
+#[cfg(test)]
 const KV_BLOCK_ROWS: u64 = 128;
 
 /// How long the card is left idle after a response before the save starts: a request that
@@ -245,6 +244,7 @@ pub struct RowLayout {
 
 impl RowLayout {
     /// The layout of BF16 caches of `cache_bytes` each ([`Self::with_block`] with the BF16 block).
+    #[cfg(test)]
     pub fn new(
         caches: Vec<u64>,
         cache_bytes: u64,
@@ -823,6 +823,7 @@ impl HostTier {
     }
 
     /// What the tier did for the last request.
+    #[cfg(test)]
     pub fn last(&self) -> TierReport {
         self.last
     }
@@ -893,6 +894,7 @@ impl HostTier {
 
     /// The position a saved prompt lets a request resume at (0: none does), whatever the copy
     /// costs. Changes nothing.
+    #[cfg(test)]
     pub fn offer(&self, prompt: &[i32], images: &[ImageId], wanted: bool) -> u64 {
         let store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
         store
@@ -1908,9 +1910,6 @@ pub(crate) fn idle_long_enough(stop: &mut dyn FnMut() -> bool) -> bool {
     }
     true
 }
-
-/// Builds the tier of a loaded engine and its transfer ring, when the configuration has a
-/// store, the engine reuses prefixes and its buffers can be copied tile by tile.
 
 #[cfg(test)]
 mod tests {
@@ -4117,84 +4116,6 @@ mod tests {
         assert_eq!((r3.dev.down, r3.dev.up), (0, 0));
         // what a server plans for these copies beside its store
         assert_eq!(first_copies_bytes(), 128 * MIB);
-    }
-
-    #[test]
-    fn the_identity_follows_the_fp8_table_a_load_reads_wherever_it_is_found() {
-        use crate::engine::fp8_pack::{
-            act_path_with, act_table_id, default_fp8_dir, ACT_TABLE_FILE,
-        };
-        let root = std::env::temp_dir().join(format!("gaudium-fp8-id-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let model = root.join("models").join("M");
-        let default_place = default_fp8_dir(&model).join(ACT_TABLE_FILE);
-        let by_env = root.join("from-env").join("scales.txt");
-        let by_setting = root.join("from-setting").join("scales.txt");
-        let write = |path: &std::path::Path, k: i32| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(
-                path,
-                format!("L0_h {k} 12.5 1.25\nL0_core 2 7 0.5\nL0_h2 3 12 1\nL0_m 1 3 0.25\n"),
-            )
-            .unwrap();
-        };
-        for p in [&default_place, &by_env, &by_setting] {
-            write(p, 3);
-        }
-        // the identity of the engine a load gives, from the table that load reads: resolved as
-        // the load resolves it, parsed as the load parses it
-        let id = |cfg: &Qwen3Config, env: &dyn Fn(&str) -> Option<PathBuf>| {
-            let path = act_path_with(cfg, env);
-            let act = crate::fp8::load_act_scales(&path).unwrap();
-            (
-                path,
-                identity_of(
-                    &format!("the engine|fp8=table={}", act_table_id(&act)),
-                    "the layout",
-                ),
-            )
-        };
-        let no_env = |_: &str| -> Option<PathBuf> { None };
-        let env = {
-            let by_env = by_env.clone();
-            move |name: &str| (name == "GAUDIUM_FP8_ACT").then(|| by_env.clone())
-        };
-        let plain = Qwen3Config::new(model.clone(), root.join("kernels"));
-        let mut set = plain.clone();
-        set.fp8_act = Some(by_setting.clone());
-        // (configuration, environment, the file that load reads, the two it does not)
-        type Env<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
-        type Case<'a> = (&'a Qwen3Config, Env<'a>, &'a PathBuf, [&'a PathBuf; 2]);
-        let cases: [Case; 3] = [
-            (&set, &env, &by_setting, [&by_env, &default_place]),
-            (&plain, &env, &by_env, [&by_setting, &default_place]),
-            (&plain, &no_env, &default_place, [&by_setting, &by_env]),
-        ];
-        for (cfg, env, read, others) in cases {
-            for p in [&default_place, &by_env, &by_setting] {
-                write(p, 3);
-            }
-            let (path, before) = id(cfg, env);
-            assert_eq!(&path, read);
-            // a table that the load does not read changes nothing
-            for other in others {
-                write(other, 5);
-            }
-            assert_eq!(id(cfg, env).1, before, "{}", read.display());
-            // the one it reads, with another scale: another engine
-            write(read, 4);
-            assert_ne!(id(cfg, env).1, before, "{}", read.display());
-            // the same scales again: the same engine, whenever the file was written
-            write(read, 3);
-            assert_eq!(id(cfg, env).1, before, "{}", read.display());
-        }
-        // the same scales give one identity wherever the table lies; a BF16 load names none
-        for p in [&default_place, &by_env, &by_setting] {
-            write(p, 3);
-        }
-        assert_eq!(id(&set, &env).1, id(&plain, &no_env).1);
-        assert_eq!(act_table_id(&std::collections::BTreeMap::new()), "none");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

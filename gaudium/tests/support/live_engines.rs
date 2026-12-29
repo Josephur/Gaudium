@@ -67,7 +67,12 @@ pub fn over_cards(engine_dir: &Path, module: &str) -> bool {
     for own in ["LaneOut::Token(", "LiveReporter", "direct_owner"] {
         assert!(!users.contains(own), "{module} has `{own}` of its own");
     }
-    assert!(seat.contains("move || load(&own)") && seat.contains("UsersOverCards::new(engines)"));
+    let seat = seat.split("#[cfg(test)]\nmod tests").next().unwrap();
+    assert!(
+        seat.contains("scope.spawn(move ||")
+            && seat.contains("load(&own)")
+            && seat.contains("UsersOverCards::new(engines)")
+    );
     true
 }
 

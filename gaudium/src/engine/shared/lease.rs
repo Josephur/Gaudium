@@ -1,7 +1,10 @@
 //! The grant a process holds while it has a card open: taken before the open, checked between programs, and the
 //! one place that closes the trial parts.
 
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -77,12 +80,35 @@ fn expiry(record: &str) -> Option<u64> {
 // Reading the file costs about 5 us, against programs of 0.2 to 2 ms.
 const REREAD: Duration = Duration::from_millis(5);
 
+const SLOW_READ: Duration = Duration::from_millis(20);
+const O_NOATIME: i32 = 0o1000000;
+const EPERM: i32 = 1;
+
+fn open_holder(path: &Path) -> io::Result<File> {
+    open_holder_with(|flags| OpenOptions::new().read(true).custom_flags(flags).open(path))
+}
+
+fn open_holder_with(mut open: impl FnMut(i32) -> io::Result<File>) -> io::Result<File> {
+    match open(O_NOATIME) {
+        // Linux requires ownership or CAP_FOWNER. Other open errors are reported as before.
+        Err(err) if err.raw_os_error() == Some(EPERM) => open(0),
+        result => result,
+    }
+}
+
+#[derive(Default)]
+struct Reads {
+    // When the last granted record was read, and its expiry.
+    last: Option<(Instant, u64)>,
+    slow: u64,
+    longest: Duration,
+}
+
 pub(crate) struct Lease {
     parent: Option<u32>,
     owner: String,
     holder: PathBuf,
-    // When the last granted record was read, and its expiry.
-    last: std::sync::Mutex<Option<(Instant, u64)>>,
+    reads: std::sync::Mutex<Reads>,
 }
 
 impl Lease {
@@ -113,7 +139,7 @@ impl Lease {
             parent,
             owner,
             holder: dir.join("holder"),
-            last: std::sync::Mutex::new(None),
+            reads: std::sync::Mutex::new(Reads::default()),
         };
         lease.verify()?;
         gaudium_base::before_a_card()?;
@@ -131,29 +157,154 @@ impl Lease {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        let mut last = self.last.lock().map_err(error)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(error)?
-            .as_secs();
-        if let Some((at, until)) = *last {
-            if until >= now && at.elapsed() < REREAD {
+        let mut reads = self.reads.lock().map_err(error)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(error)?;
+        let started = Instant::now();
+        if let Some((at, until)) = reads.last {
+            if until >= now.as_secs() && started.duration_since(at) < REREAD {
                 return Ok(());
             }
         }
-        *last = None;
-        let record = std::fs::read_to_string(&self.holder).map_err(error)?;
-        if !granted(&record, &self.owner, now) || !same_ticket(&record,self.parent) {
+        reads.last = None;
+        let mut record = String::new();
+        let result = open_holder(&self.holder).and_then(|mut f| f.read_to_string(&mut record));
+        let finished = Instant::now();
+        let elapsed = finished.duration_since(started);
+        reads.longest = reads.longest.max(elapsed);
+        if elapsed > SLOW_READ {
+            reads.slow = reads.slow.saturating_add(1);
+        }
+        result.map_err(error)?;
+        // A read that stalled cannot extend a grant that expired while it was in progress.
+        if !granted(&record, &self.owner, now.saturating_add(elapsed).as_secs())
+            || !same_ticket(&record, self.parent)
+        {
             return Err("Direct SCAL requires an active gaudi-card grant".into());
         }
-        *last = expiry(&record).map(|until| (Instant::now(), until));
+        reads.last = expiry(&record).map(|until| (finished, until));
         Ok(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Ok(reads) = self.reads.get_mut() else { return };
+        if reads.slow == 0 {
+            return;
+        }
+        let (slow, longest) = (reads.slow, reads.longest);
+        let builder = std::thread::Builder::new().name("gaudium-grant-log".into());
+        let Ok(log) = crate::threads::spawn_on(builder, move || {
+            eprintln!(
+                "[gaudium] Direct grant: {slow} holder reads over {} ms, longest {:.1} ms",
+                SLOW_READ.as_millis(), longest.as_secs_f64() * 1e3,
+            );
+        }) else { return };
+        let deadline = Instant::now() + Duration::from_millis(25);
+        while !log.is_finished() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(1)));
+        }
+        let _ = crate::threads::wait(log);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grant_for_test(dir: &Path) -> Lease {
+        Lease {
+            parent: Some(12),
+            owner: "owner".into(),
+            holder: dir.join("holder"),
+            reads: std::sync::Mutex::new(Reads::default()),
+        }
+    }
+
+    const GRANT: &str = "owner=owner\npid=12\nlease_until=99999999999\n";
+
+    #[test]
+    fn holder_noatime_falls_back_only_on_eperm() {
+        let dir = crate::engine::test_dir::TestDir::new("holder-flags");
+        let holder = dir.join("holder");
+        std::fs::write(&holder, GRANT).unwrap();
+
+        let mut flags = Vec::new();
+        open_holder_with(|flag| {
+            flags.push(flag);
+            if flag == O_NOATIME {
+                Err(io::Error::from_raw_os_error(EPERM))
+            } else {
+                File::open(&holder)
+            }
+        }).unwrap();
+        assert_eq!(flags, [O_NOATIME, 0]);
+
+        flags.clear();
+        let err = open_holder_with(|flag| {
+            flags.push(flag);
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(flags, [O_NOATIME]);
+    }
+
+    #[test]
+    fn the_next_holder_read_refuses_a_changed_missing_expired_or_stuck_grant() {
+        let dir = crate::engine::test_dir::TestDir::new("holder-refusals");
+        let lease = grant_for_test(&dir);
+        for next in [
+            Some(GRANT.replace("owner=owner", "owner=other")),
+            Some(GRANT.replace("pid=12", "pid=13")),
+            Some(GRANT.replace("99999999999", "1")),
+            Some(format!("{GRANT}stuck=1\n")),
+            None,
+        ] {
+            std::fs::write(&lease.holder, GRANT).unwrap();
+            lease.verify().unwrap();
+            if let Some(next) = next {
+                std::fs::write(&lease.holder, next).unwrap();
+            } else {
+                std::fs::remove_file(&lease.holder).unwrap();
+            }
+            // Make the cached read due without relying on a scheduler delay.
+            lease.reads.lock().unwrap().last.as_mut().unwrap().0 -= REREAD;
+            assert!(lease.verify().is_err());
+            assert!(lease.reads.lock().unwrap().last.is_none());
+        }
+    }
+
+    #[test]
+    fn a_blocked_holder_is_counted_and_does_not_pass_a_launch_check() {
+        use std::io::Write;
+        use std::sync::mpsc;
+
+        let dir = crate::engine::test_dir::TestDir::new("holder-delay");
+        let lease = grant_for_test(&dir);
+        let holder = lease.holder.clone();
+        assert!(std::process::Command::new("mkfifo").arg(&holder).status().unwrap().success());
+        let (started, starting) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let check = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let allowed = lease.before_program();
+            let reads = lease.reads.lock().unwrap();
+            done.send((allowed, reads.slow, reads.longest)).unwrap();
+        });
+        starting.recv().unwrap();
+        assert!(result.recv_timeout(SLOW_READ * 3).is_err());
+        File::options().write(true).open(&holder).unwrap()
+            .write_all(format!("{GRANT}stuck=1\n").as_bytes()).unwrap();
+        let (allowed, slow, longest) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(allowed.is_err());
+        assert_eq!(slow, 1);
+        assert!(longest > SLOW_READ);
+        check.join().unwrap();
+    }
 
     /// The grant itself closes the Rattle parts: with it in hand, a text that panics there is read by Rust. In a
     /// process of its own with a made-up holder record; nothing here opens a card.
@@ -228,7 +379,7 @@ mod tests {
             parent: Some(13),
             owner: "one".into(),
             holder: holder.clone(),
-            last: std::sync::Mutex::new(None),
+            reads: std::sync::Mutex::new(Reads::default()),
         };
         std::fs::write(&holder, format!("owner=one\npid=13\nlease_until={}\n", now + 600)).unwrap();
         lease.verify().unwrap();
@@ -237,11 +388,11 @@ mod tests {
             .unwrap();
         std::thread::sleep(REREAD);
         assert!(lease.verify().is_err());
-        assert!(lease.last.lock().unwrap().is_none());
-        // A grant that has expired is refused without reading the file.
+        assert!(lease.reads.lock().unwrap().last.is_none());
+        // Expiry invalidates the cached grant before the next read.
         std::fs::write(&holder, format!("owner=one\npid=13\nlease_until={}\n", now + 600)).unwrap();
         lease.verify().unwrap();
-        *lease.last.lock().unwrap() = Some((Instant::now(), now - 1));
+        lease.reads.lock().unwrap().last = Some((Instant::now(), now - 1));
         std::fs::remove_file(&holder).unwrap();
         assert!(lease.verify().is_err());
         std::fs::remove_dir(&dir).unwrap();

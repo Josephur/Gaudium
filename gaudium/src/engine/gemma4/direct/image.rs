@@ -22,7 +22,7 @@ use crate::engine::direct_lanes::Refused;
 use crate::engine::direct_vit::rows::{par_rows, wide};
 use crate::engine::direct_vit::{Bounds, DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
 use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_bound, layer_tensor, G4vGeo};
-use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, tower_table_holds, G4vDims, G4vKind};
+use crate::engine::gemma4::vision::{merged_positions, tower_pairs, tower_positions, tower_table_holds, G4vDims, G4vKind, LN_EPS};
 use crate::engine::shared::lease::Lease;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::Stage;
@@ -212,7 +212,10 @@ impl Encoder {
         }
         let input = match &self.share {
             Share::Unified { norms, bias } => {
-                let normed: Vec<u16> = images.iter().flat_map(|im| layer_norm(&norms[0], &im.pixels)).collect();
+                let mut normed = Vec::new();
+                for im in images {
+                    normed.extend(layer_norm(&norms[0], &im.pixels)?);
+                }
                 let mut dense = Vec::with_capacity(normed.len() / row * hid);
                 for part in normed.chunks(e.size.rows() as usize * row) {
                     let sum = r.soft_dense(part, lease)?;
@@ -223,15 +226,15 @@ impl Encoder {
                 for im in images {
                     at.extend(merged_positions(&self.positions, self.d.npos as usize, hid, im.grid_h / pool, im.grid_w / pool)?);
                 }
-                let placed: Vec<u16> = layer_norm(&norms[1], &dense).iter().zip(&at).map(|(&x, &p)| f32_to_bf16_rne(bf16_to_f32(x) + bf16_to_f32(p))).collect();
-                layer_norm(&norms[2], &placed)
+                let placed: Vec<u16> = layer_norm(&norms[1], &dense)?.iter().zip(&at).map(|(&x, &p)| f32_to_bf16_rne(bf16_to_f32(x) + bf16_to_f32(p))).collect();
+                layer_norm(&norms[2], &placed)?
             }
             Share::Tower { .. } => {
                 let Resident { session, vit, .. } = &mut *r;
                 self.tower_rows(session, vit.as_ref().ok_or("this load has no vision tower")?, images, &|| Ok(lease.before_program()?))?.concat()
             }
         };
-        let normed = rms_norm(&input, hid, self.d.eps, e.proj.k as usize);
+        let normed = rms_norm(&input, hid, self.d.eps, e.proj.k as usize)?;
         let out = finite(in_parts(&normed, e.proj, e.size.rows(), |x| r.soft_project(x, lease))?)?;
         let mut rest = &out[..];
         Ok(images.iter().map(|im| rest.split_off(..im.n_tokens() * e.proj.n as usize).map(<[u16]>::to_vec)).collect::<Option<_>>().ok_or("fewer soft tokens than the images have")?)
@@ -250,7 +253,7 @@ impl Encoder {
             Ok(()) => false,
             Err(e) => refused.replace(Some(e)).is_none(),
         };
-        let done = vit.run_merged(session, &sizes, |i| self.patches(patch, images[i]).unwrap_or_else(|e| unreachable!("a checked grid: {e}")), pool, &stop)?;
+        let done = vit.run_merged(session, &sizes, |i| Ok(self.patches(patch, images[i])?), |i, rows| Ok(pool(i, rows)?), &stop)?;
         match refused.take() {
             Some(e) => Err(e),
             None => Ok(done.ok_or("the vision tower returned no rows")?),
@@ -261,27 +264,27 @@ impl Encoder {
     fn patches(&self, patch: &PackedLinear, im: &PreparedImage) -> Reply<Patches> {
         let (n, d) = (im.n_patches(), &self.d);
         let at = tower_positions(&self.positions, d.npos as usize, d.hid as usize, im.grid_h, im.grid_w, d.pool as usize)?;
-        let pixels = wide(&im.pixels, d.row_len() as usize);
-        let mut rows = wide(&at, d.hid as usize);
-        gemm_bf16_linear(&pixels, patch, &mut rows, n, true, host_vision_threads().min(16), &|| false);
+        let pixels = wide(&im.pixels, d.row_len() as usize)?;
+        let mut rows = wide(&at, d.hid as usize)?;
+        gemm_bf16_linear(&pixels, patch, &mut rows, n, true, host_vision_threads().min(16), &|| false)?;
         let [cos, sin] = tower_pairs(d, im.grid_h, im.grid_w);
         Ok(Patches { rows, cos, sin, windows: vec![n] })
     }
 }
 
 /// `bf16(LayerNorm(x))` of whole rows.
-fn layer_norm(ln: &LayerNormWeights, x: &[u16]) -> Vec<u16> {
+fn layer_norm(ln: &LayerNormWeights, x: &[u16]) -> Reply<Vec<u16>> {
     let dim = ln.w.len();
     let wide: Vec<f32> = x.iter().map(|&v| bf16_to_f32(v)).collect();
     let mut out = vec![0f32; wide.len()];
-    layer_norm_rows(&wide, &mut out, ln, x.len() / dim, dim, host_vision_threads().min(16), &|| false);
-    out.into_iter().map(f32_to_bf16_rne).collect()
+    layer_norm_rows(&wide, &mut out, ln, x.len() / dim, dim, host_vision_threads().min(16), &|| false)?;
+    Ok(out.into_iter().map(f32_to_bf16_rne).collect())
 }
 
 /// The mean of every `ppt` consecutive rows of `hid` values, times `sqrt(hid)`, then
 /// `(x - bias) scale` where the tower standardises its rows; BF16 where the reference rounds.
 // TODO(rusty-bends-overhaul): row i of the result is a function of rows i ppt .. (i + 1) ppt.
-fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>) -> Vec<u16> {
+fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>) -> Reply<Vec<u16>> {
     let root = (hid as f32).sqrt();
     let mut out = vec![0u16; rows.len() / (hid * ppt) * hid];
     par_rows(&mut out, hid, |i, to| {
@@ -293,8 +296,8 @@ fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>
             let x = bf16_to_f32(f32_to_bf16_rne(sum / ppt as f32)) * root;
             *to = f32_to_bf16_rne(standard.map_or(x, |[bias, scale]| (x - bias[c]) * scale[c]));
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// The soft tokens of `clip`, as [`Encoder::encode`] gives an image's; `eps` is the norm's.
@@ -304,7 +307,7 @@ pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip,
     if clip.tokens == 0 || clip.values.len() != clip.tokens * width {
         return Err(Refused(format!("a clip of {} soft tokens and {} values for frames of {width}", clip.tokens, clip.values.len())).into());
     }
-    let normed = rms_norm(&clip.values, width, eps, k);
+    let normed = rms_norm(&clip.values, width, eps, k)?;
     finite(in_parts(&normed, w, e.size.rows(), |x| r.clip_project(x, lease))?)
 }
 
@@ -336,7 +339,7 @@ pub(super) fn finite(rows: Vec<u16>) -> Result<Vec<u16>> {
 }
 
 /// `bf16(x rsqrt(mean(x^2) + eps))` of each row of `width`, at a pitch of `pitch`, zero between.
-fn rms_norm(x: &[u16], width: usize, eps: f32, pitch: usize) -> Vec<u16> {
+fn rms_norm(x: &[u16], width: usize, eps: f32, pitch: usize) -> Reply<Vec<u16>> {
     let mut out = vec![0u16; x.len() / width * pitch];
     par_rows(&mut out, pitch, |i, dst| {
         let row = &x[i * width..][..width];
@@ -345,8 +348,8 @@ fn rms_norm(x: &[u16], width: usize, eps: f32, pitch: usize) -> Vec<u16> {
         for (y, &v) in dst.iter_mut().zip(row) {
             *y = f32_to_bf16_rne((f64::from(bf16_to_f32(v)) * r) as f32);
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// The images and clips of a request: the rows `(first, count)` each takes in the prompt, in order,
@@ -553,7 +556,7 @@ mod tests {
     #[test]
     fn a_weightless_norm_leaves_unit_mean_square_and_zero_padding() {
         let x: Vec<u16> = [3.0f32, 4.0, 0.0, 0.0].iter().map(|&v| f32_to_bf16_rne(v)).collect();
-        let y: Vec<f32> = rms_norm(&x, 4, 0.0, 6).into_iter().map(bf16_to_f32).collect();
+        let y: Vec<f32> = rms_norm(&x, 4, 0.0, 6).unwrap().into_iter().map(bf16_to_f32).collect();
         assert!((y[0] - 1.2).abs() < 0.01 && (y[1] - 1.6).abs() < 0.01);
         assert_eq!(y[2..], [0.0; 4]);
     }
@@ -573,7 +576,7 @@ mod tests {
         let w: Vec<f64> = bf16_vals(&bf16_of(&store, "model.embed_audio.embedding_projection.weight", d.spt * d.dec_hid).unwrap()).map(|v| f64::from(bf16_to_f32(v))).collect();
         let want: Vec<u16> = std::fs::read(path("GAUDIUM_G4A_ROWS")).unwrap().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
         assert_eq!(want.len(), clip.tokens * n);
-        let normed: Vec<f64> = rms_norm(&clip.values, k, d.eps, k).into_iter().map(|v| f64::from(bf16_to_f32(v))).collect();
+        let normed: Vec<f64> = rms_norm(&clip.values, k, d.eps, k).unwrap().into_iter().map(|v| f64::from(bf16_to_f32(v))).collect();
         let mut differ = 0;
         for (x, want) in normed.chunks_exact(k).zip(want.chunks_exact(n)) {
             let got = w.chunks_exact(k).map(|w| f32_to_bf16_rne(x.iter().zip(w).map(|(x, w)| x * w).sum::<f64>() as f32));
@@ -588,9 +591,9 @@ mod tests {
         // two soft tokens of three rows of four values: means 2 and 20, times sqrt(4)
         let rows: Vec<u16> = [1.0f32, 2.0, 3.0, 10.0, 20.0, 30.0].iter().flat_map(|&v| [f32_to_bf16_rne(v); 4]).collect();
         let f = |v: Vec<u16>| v.into_iter().map(bf16_to_f32).collect::<Vec<_>>();
-        assert_eq!(f(pooled(&rows, 4, 3, None)), [[4.0; 4], [40.0; 4]].concat());
+        assert_eq!(f(pooled(&rows, 4, 3, None).unwrap()), [[4.0; 4], [40.0; 4]].concat());
         let standard = [vec![0.0, 1.0, 2.0, 3.0], vec![1.0, 2.0, 0.5, 4.0]];
-        assert_eq!(f(pooled(&rows, 4, 3, Some(&standard))), [4.0, 6.0, 1.0, 4.0, 40.0, 78.0, 19.0, 148.0]);
+        assert_eq!(f(pooled(&rows, 4, 3, Some(&standard)).unwrap()), [4.0, 6.0, 1.0, 4.0, 40.0, 78.0, 19.0, 148.0]);
     }
 
     /// The tower on the card and the host's share against the rows of
@@ -635,9 +638,9 @@ mod tests {
                 });
                 let (first, again) = (runs.next().unwrap(), runs.next().unwrap());
                 assert!(first == again, "two runs of one image differ");
-                let normed: Vec<f32> = rms_norm(&first, k, d.eps, k).into_iter().map(bf16_to_f32).collect();
+                let normed: Vec<f32> = rms_norm(&first, k, d.eps, k).unwrap().into_iter().map(bf16_to_f32).collect();
                 let mut out = vec![0f32; im.n_tokens() * n];
-                gemm_bf16_linear(&normed, &project, &mut out, im.n_tokens(), true, host_vision_threads().min(16), &|| false);
+                gemm_bf16_linear(&normed, &project, &mut out, im.n_tokens(), true, host_vision_threads().min(16), &|| false).unwrap();
                 let got: Vec<u16> = out.into_iter().map(f32_to_bf16_rne).collect();
                 let want: Vec<u16> = std::fs::read(file.with_extension("soft.bf16")).unwrap().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
                 let c = cosines(&got, &want, n);
@@ -655,7 +658,7 @@ mod tests {
                 eprintln!("{} images together in {:.1} ms", of.len(), t0.elapsed().as_secs_f64() * 1e3);
                 assert!(rows.iter().zip(alone.iter().flat_map(|(_, rows)| [rows; 3])).all(|(got, want)| got == want), "an image's rows depend on what shares its run");
             }
-            vit.release(session);
+            vit.release(session).unwrap();
         });
         assert!(worst > 0.99, "{worst}");
     }

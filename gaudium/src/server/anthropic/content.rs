@@ -231,7 +231,7 @@ fn tool_result_content(b: &JsonValue, path: &str, all_tools: &[JsonValue]) -> R<
 /// a history sent back (`mcp_tool_result` blocks) both use it, so the model sees the same result
 /// either way.
 pub(in super::super) fn mcp_result_text<T: AsRef<str>>(is_error: bool, texts: &[T]) -> String {
-    let text = texts.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("\n");
+    let text = texts.iter().map(|s| s.as_ref()).collect::<Vec<&str>>().join("\n");
     if is_error {
         format!("Error: {text}")
     } else {

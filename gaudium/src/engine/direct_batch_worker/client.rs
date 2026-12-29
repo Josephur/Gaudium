@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct Proxy {
     pub(super) profile: WorkerProfile,
     pub(super) link: Link,
-    pub(super) child: Child,
+    pub(super) child: crate::engine::direct_left::Launched,
     pub(super) spec: ModelSpec,
     pub(super) max_ctx: u64,
     pub(super) lanes: usize,
@@ -104,6 +104,75 @@ pub(crate) fn lanes_options(cfg: &EngineConfig, ple: bool, steer: bool) -> Reply
 }
 
 /// Starts a worker with `features`.
+/// Writes the parent-to-child open frame for a Direct batch worker.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn send_open_frame(
+    link: &mut Link,
+    profile: WorkerProfile,
+    open: u8,
+    cfg: &EngineConfig,
+    lanes: u64,
+    images: bool,
+    audio: bool,
+    ask: Option<&taps::Ask>,
+    checkpoint: Option<&(&Path, Vec<u64>)>,
+    spec: &ModelSpec,
+) -> io::Result<()> {
+    link.tag(open)?;
+    link.send_u64(profile.version)?;
+    link.send_path(&cfg.model_dir)?;
+    link.send_path(&cfg.kernels_dir)?;
+    link.send_u64(cfg.max_ctx)?;
+    for word in cfg.rope_scaling.words() {
+        link.send_u64(word)?;
+    }
+    link.send_u64(lanes)?;
+    // The kept and the parked prompt positions the plan holds: a family that keeps none
+    // plans none and ignores them.
+    link.send_u64(cfg.prefix_slots)?;
+    let (park, park_rows) = cfg.park_told.unwrap_or((0, 0));
+    link.send_u64(park)?;
+    link.send_u64(park_rows)?;
+    let (dir, save, limit, bits) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
+    link.send_path(&dir)?;
+    for word in [save, limit, bits.into()] {
+        link.send_u64(word)?;
+    }
+    link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
+    link.send_u64(cfg.vision_max_tokens)?;
+    link.tag((cfg.vision_device == VisDevice::VisHost).into())?;
+    link.send_u64(cfg.vision_host_budget_bytes)?;
+    link.send_u64(if audio { cfg.audio_max_tokens } else { 0 })?;
+    match ask {
+        Some(a) => a.write(&mut link.write)?,
+        None => taps::Ask::default().write(&mut link.write)?,
+    }
+    link.send_drafter(
+        checkpoint.map(|(dir, ks)| (cfg.spec.as_ref().map_or("", |s| s.method_name()), *dir, ks.as_slice())),
+        cfg.step.draft_fp8,
+        cfg.step.draft_fp8_act.as_deref(),
+    )?;
+    link.send_path(cfg.draft_beside.as_deref().unwrap_or(Path::new("")))?;
+    if profile.dense_conversion {
+        direct_owner::send_weight_files(
+            link,
+            cfg,
+            super::super::fp8_graph::WeightPrecision::resolved(spec),
+            super::super::kv_word(spec),
+        )?;
+    }
+    super::super::qwen4_ple_tier::PleTier::write_worker_cfg(
+        link,
+        cfg.ple_tier,
+        cfg.ple_prefix_reserve,
+        |l, b| l.tag(b),
+        |l, n| l.send_u64(n),
+    )?;
+    super::super::direct_steer::write_worker_source(link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
+    link.send_u64(cfg.hbm_limit_bytes.unwrap_or(0))?;
+    link.flush()
+}
+
 pub(crate) fn start_featured<F>(
     profile: WorkerProfile,
     cfg: &EngineConfig,
@@ -115,6 +184,7 @@ pub(crate) fn start_featured<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let Features { staged, more_commands, taps: ask, vision, audio, drafter, lanes_taps, lanes_draft, lanes_media } = features;
     if !profile.dense_conversion {
         super::super::fp8_graph::require_bf16(cfg, profile.long_name)?;
@@ -180,7 +250,7 @@ where
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn {} worker: {e}", profile.long_name))?;
-    super::super::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    let child = super::super::direct_left::started(child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let mut proxy = Proxy {
@@ -194,7 +264,7 @@ where
         prefix: None,
         homes: LaneHomes::new(lanes as usize),
         ahead: None,
-        tapped: ask.is_some(),
+        tapped: ask.as_ref().is_some_and(|ask| ask.capture.is_none() || ask.has_readers()),
         steer,
         drafter,
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
@@ -207,47 +277,18 @@ where
         _copy: copy,
     };
     let init = (|| -> io::Result<Reply<()>> {
-        proxy.link.tag(open)?;
-        proxy.link.send_u64(profile.version)?;
-        proxy.link.send_path(&cfg.model_dir)?;
-        proxy.link.send_path(&cfg.kernels_dir)?;
-        proxy.link.send_u64(cfg.max_ctx)?;
-        for word in cfg.rope_scaling.words() {
-            proxy.link.send_u64(word)?;
-        }
-        proxy.link.send_u64(lanes)?;
-        // The kept and the parked prompt positions the plan holds: a family that keeps none
-        // plans none and ignores them.
-        proxy.link.send_u64(cfg.prefix_slots)?;
-        let (park, park_rows) = cfg.park_told.unwrap_or((0, 0));
-        proxy.link.send_u64(park)?;
-        proxy.link.send_u64(park_rows)?;
-        let (dir, save, limit, bits) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
-        proxy.link.send_path(&dir)?;
-        for word in [save, limit, bits.into()] {
-            proxy.link.send_u64(word)?;
-        }
-        let images = proxy.images.spec.is_some();
-        proxy.link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
-        proxy.link.send_u64(cfg.vision_max_tokens)?;
-        proxy.link.tag((cfg.vision_device == VisDevice::VisHost).into())?;
-        proxy.link.send_u64(cfg.vision_host_budget_bytes)?;
-        proxy.link.send_u64(if proxy.audio.is_some() { cfg.audio_max_tokens } else { 0 })?;
-        ask.unwrap_or_default().write(&mut proxy.link.write)?;
-        proxy.link.send_drafter(checkpoint.as_ref().map(|(dir, ks)| (cfg.spec.as_ref().map_or("", |s| s.method_name()), *dir, ks.as_slice())), cfg.step.draft_fp8, cfg.step.draft_fp8_act.as_deref())?;
-        proxy.link.send_path(cfg.draft_beside.as_deref().unwrap_or(Path::new("")))?;
-        if profile.dense_conversion {
-            direct_owner::send_weight_files(&mut proxy.link, cfg, super::super::fp8_graph::WeightPrecision::resolved(&proxy.spec), super::super::kv_word(&proxy.spec))?;
-        }
-        super::super::qwen4_ple_tier::PleTier::write_worker_cfg(
+        send_open_frame(
             &mut proxy.link,
-            cfg.ple_tier,
-            cfg.ple_prefix_reserve,
-            |l, b| l.tag(b),
-            |l, n| l.send_u64(n),
+            profile,
+            open,
+            cfg,
+            lanes,
+            proxy.images.spec.is_some(),
+            proxy.audio.is_some(),
+            ask.as_ref(),
+            checkpoint.as_ref(),
+            &proxy.spec,
         )?;
-        super::super::direct_steer::write_worker_source(&mut proxy.link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
-        proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
             READY => {

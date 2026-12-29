@@ -92,7 +92,7 @@ pub fn serve_ref_worker(args: &[String]) -> Result<(), String> {
             budgets,
             &formats,
         )?;
-        let placement: PlacementPlan = compact::place(&spec, &req, state_opts, &formats, None)?;
+        let placement: PlacementPlan = compact::place(&spec, &req, state_opts, &formats, None, 0)?;
         let stage = &placement.stages[rank];
         let arena = StageArenaPlan::plan(
             &spec,

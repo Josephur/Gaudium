@@ -26,10 +26,8 @@
 //! tiles a copy may skip, which entry a request is restored from, and the life of an entry.
 //!
 //! The tier is written once for every engine: an engine gives it a [`ParkSite`], its table and
-//! the copies between its device state and a slot, and the tier decides everything else. The
-//! graph-path engine's copies go through [`HpuDevice::hbm_copy`]: ordinary device-to-device
-//! copies, or the idle network DMA engines when `--prefix-park-copy edma` is given and they may
-//! be used. The Direct engines copy with eDMA programs prepared at load
+//! the copies between its device state and a slot, and the tier decides everything else.
+//! The Direct engines copy with eDMA programs prepared at load
 //! (`engine/direct_prefix.rs`).
 
 use super::prefix_cache::{shared_rows, ImageId, PrefixCache};
@@ -41,7 +39,7 @@ use crate::verified::{
     pk_is_free, pk_may_plan_layout, pk_may_read, pk_must_park,
     pk_park_pick, pk_piece_off, pk_piece_ok,
     pk_restore_from,
-    pk_restore_pick, pk_ring_off, pk_ring_use, pk_save_first, pk_slot_better, pk_slot_bytes,
+    pk_restore_pick, pk_ring_use, pk_save_first, pk_slot_better, pk_slot_bytes,
     pk_slot_may_take,
     pk_slot_count, pk_slot_off, pk_state_off, pk_step, PkEv, PkLife,
 };
@@ -225,8 +223,9 @@ impl SlotLayout {
     }
 
     /// Offset in a slot of the drafter's rings.
+    #[cfg(test)]
     pub fn ring_off(&self) -> u64 {
-        pk_ring_off(self.plan.runs, self.plan.cap_tiles, self.plan.piece, self.plan.state_bytes)
+        crate::verified::pk_ring_off(self.plan.runs, self.plan.cap_tiles, self.plan.piece, self.plan.state_bytes)
     }
 }
 
@@ -266,26 +265,12 @@ pub struct ParkTier {
     verbose: bool,
 }
 
-/// Ranges that follow each other in both places go as one copy.
-#[cfg(test)]
-fn merge(mut pieces: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
-    pieces.sort_unstable();
-    let mut merged: Vec<(u64, u64, u64)> = Vec::with_capacity(pieces.len());
-    for p in pieces {
-        match merged.last_mut() {
-            Some(l) if l.0 + l.2 == p.0 && l.1 + l.2 == p.1 => l.2 += p.2,
-            _ => merged.push(p),
-        }
-    }
-    merged
-}
-
 pub(crate) fn images_upto(images: &[ImageId], rows: u64) -> Vec<ImageId> {
     images.iter().copied().filter(|im| im.start < rows).collect()
 }
 
 impl ParkTier {
-    pub fn new(base: u64, plan: ParkPlan, _edma: bool, ctx_rows: u64, verbose: bool) -> Self {
+    pub fn new(base: u64, plan: ParkPlan, ctx_rows: u64, verbose: bool) -> Self {
         Self {
             layout: SlotLayout { base, plan },
             entries: (0..plan.slots).map(|_| Entry::free()).collect(),
@@ -310,6 +295,7 @@ impl ParkTier {
         self.layout
     }
 
+    #[cfg(test)]
     pub fn stats(&self) -> ParkStats {
         let mut s = self.stats;
         s.entries = self.entries.iter().filter(|e| pk_may_read(e.life)).count() as u64;
@@ -617,7 +603,6 @@ impl ParkTier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prefix_park::CopyPath;
     use crate::verified::pk_may_plan;
 
     fn geometry() -> ParkGeometry {
@@ -637,7 +622,7 @@ mod tests {
         Config {
             bytes: (gb * (1u64 << 30) as f64) as u64,
             rows,
-            copy: CopyPath::D2d,
+            copy: Default::default(),
         }
     }
 
@@ -674,7 +659,7 @@ mod tests {
     fn slots_and_their_parts_lie_inside_the_arena_and_apart() {
         let g = geometry();
         let p = plan(&cfg(4.0, 2048), &g, 1, 8, 0, None).unwrap();
-        let tier = ParkTier::new(0x1000_0000_0000, p, false, 0, false).layout();
+        let tier = ParkTier::new(0x1000_0000_0000, p, 0, false).layout();
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for i in 0..p.slots as usize {
             let a = tier.slot_addr(i).unwrap();
@@ -698,20 +683,6 @@ mod tests {
         // a tile or a run past the slot has no place
         assert!(!pk_piece_ok(p.runs, 0, p.runs, p.cap_tiles));
         assert!(!pk_piece_ok(0, p.cap_tiles, p.runs, p.cap_tiles));
-    }
-
-    #[test]
-    fn tiles_of_one_run_go_as_one_copy() {
-        let g = geometry();
-        let p = plan(&cfg(4.0, 2048), &g, 1, 8, 0, None).unwrap();
-        // device rows of one head in one chunk follow each other; so do the slot's
-        let dev0 = 0x2000_0000u64;
-        let pieces: Vec<(u64, u64, u64)> = (0..p.cap_tiles)
-            .map(|t| (dev0 + t * p.piece, 0x9000_0000 + pk_piece_off(3, t, p.cap_tiles, p.piece), p.piece))
-            .collect();
-        let m = merge(pieces);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].2, p.cap_tiles * p.piece);
     }
 
     #[test]

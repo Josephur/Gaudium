@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         listed_pick::{self, Gate},
-        qwen3::{samp_rt, ForkRecord},
+        {qwen3::ForkRecord, shared::sampling},
         GenParams, GenReport,
     },
     grammar::constraint::Constraint,
@@ -27,7 +27,7 @@ impl<'a> Readout<'a> {
     pub fn new(params: &'a GenParams, prompt_len: usize, vocab: u64) -> Self {
         Self {
             params,
-            device: samp_rt::dev_params(params, vocab),
+            device: sampling::dev_params(params, vocab),
             history: params.pen_begin(prompt_len),
             grammar: params.grammar.clone().map(Constraint::begin),
         }

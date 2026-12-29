@@ -5,6 +5,7 @@
 //! of `engine::direct_pages::row_pipe` (the single-lane form, see [`lane_context`]).
 //! Greedy + temperature/top-k/top-p sampling and continuous batching (interleaved per-lane
 //! prompt + decode rows) for high-throughput DSpine trajectory generation.
+use crate::engine::direct_abi::leak_slice;
 use crate::engine::direct_windows::Stager;
 use super::super::vision::card::CardVision;
 use super::{
@@ -32,7 +33,7 @@ use super::{
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     dfusion::BatchTeacher,
-    engine::{direct_batch_pick::Lane, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
+    engine::{direct_batch_pick::Lane, direct_close::release_and_close, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     tokenizer::Tokenizer,
@@ -352,13 +353,13 @@ pub(super) fn dyn_prog(
         3 => validate_batch_tpc_outputs::<3>,
         _ => panic!("unsupported batch TPC output count {n_out}"),
     };
-    let ops: &'static [g2cf_exec::tpc::Operand] = Box::leak(entries.iter().map(|(op, _)| *op).collect::<Vec<_>>().into_boxed_slice());
+    let ops: &'static [g2cf_exec::tpc::Operand] = leak_slice(entries.iter().map(|(op, _)| *op).collect::<Vec<_>>());
     let dims_vec: Vec<&'static [u32]> = entries
         .into_iter()
-        .map(|(_, d)| &*Box::leak(d.into_boxed_slice()))
+        .map(|(_, d)| leak_slice(d))
         .collect();
-    let dims: &'static [&'static [u32]] = Box::leak(dims_vec.into_boxed_slice());
-    let sc: &'static [u32] = Box::leak(scalars.into_boxed_slice());
+    let dims: &'static [&'static [u32]] = leak_slice(dims_vec);
+    let sc: &'static [u32] = leak_slice(scalars);
     let sig: &'static Sig = Box::leak(Box::new(Sig { ops, dims, space: sp, scalars: sc }));
     Program {
         file,
@@ -777,13 +778,28 @@ impl BatchLayout {
     // each holds a lane's ring block or whole chunks of its paged caches.
     fn keeping(mut self, keep: LaneKeep) -> Result<Self> {
         let Some(m) = self.model.as_ref().filter(|_| keep.slots > 0) else { return Ok(self) };
-        let plan = keep.retention(self.lanes.into(), slot_bytes(&m.rings), KV_CHUNK.into())?;
-        let mut sizes = Vec::new();
-        for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
+        // One chunk of K and of V of every full layer, in the order of the shelves. A chunk that cannot be
+        // read ends the list, and is the refusal once the sizes before it have had theirs.
+        let (mut chunk_bytes, mut unread) = (Vec::new(), None);
+        'layers: for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
             let layer = &m.layers[l];
-            sizes.push((plan.cache_bytes(layer.k_chunk(0)?.bytes())?, plan.cache_bytes(layer.v_chunk(0)?.bytes())?));
+            for chunk in [layer.k_chunk(0), layer.v_chunk(0)] {
+                match chunk {
+                    Ok(chunk) => chunk_bytes.push(chunk.bytes()),
+                    Err(e) => {
+                        unread = Some(e);
+                        break 'layers;
+                    }
+                }
+            }
         }
-        let bytes = plan.packed_bytes(sizes.iter().flat_map(|&(k, v)| [k, v]))?;
+        let plan = keep.retention(self.lanes.into(), slot_bytes(&m.rings), KV_CHUNK.into(), &chunk_bytes)?;
+        let held = (0..chunk_bytes.len()).map(|cache| plan.cache_bytes(cache)).collect::<std::result::Result<Vec<u64>, _>>()?;
+        if let Some(e) = unread {
+            return Err(e);
+        }
+        let sizes: Vec<(u64, u64)> = held.chunks_exact(2).map(|kv| (kv[0], kv[1])).collect();
+        let bytes = plan.packed_bytes()?;
         let all = Arena::hbm(self.base + self.total_bytes, bytes)?.backing();
         let mut at = 0;
         let mut take = |bytes: u64| -> Result<Span> {
@@ -1412,6 +1428,18 @@ enum LayerDags {
     /// A sliding-window layer of a paged layout: its lane groups' ring programs, run in order.
     Ring(Vec<PreparedDag>),
     Paged { pre: PreparedDag, chunks: Vec<Vec<PreparedDag>>, post: PreparedDag },
+}
+
+impl LayerDags {
+    /// Every program, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let (one, ring, chunks, post) = match self {
+            Self::Whole(d) => (Some(d), vec![], vec![], None),
+            Self::Ring(ring) => (None, ring, vec![], None),
+            Self::Paged { pre, chunks, post } => (Some(pre), vec![], chunks, Some(post)),
+        };
+        one.into_iter().chain(ring).chain(chunks.into_iter().flatten()).chain(post)
+    }
 }
 
 /// A paged engine's prompt reading: the one-lane 512-row prompt programs on the staging caches,
@@ -2377,37 +2405,15 @@ impl BatchEngine {
             );
         }
         let read = self.taps.take().map_or(Ok(()), LaneTaps::close);
-        let _ = self.session.release(self.embed_dag);
-        for d in self.layer_dags.drain(..) {
-            match d {
-                LayerDags::Whole(d) => {
-                    let _ = self.session.release(d);
-                }
-                LayerDags::Ring(programs) => {
-                    for d in programs {
-                        let _ = self.session.release(d);
-                    }
-                }
-                LayerDags::Paged { pre, chunks, post } => {
-                    for d in std::iter::once(pre).chain(chunks.into_iter().flatten()).chain([post]) {
-                        let _ = self.session.release(d);
-                    }
-                }
-            }
-        }
-        let _ = self.session.release(self.readout_dag);
-        if let Some(p) = self.prompts.take() {
-            p.dags.release(&mut self.session);
-            p.stage.release(&mut self.session);
-        }
-        if let Some(d) = self.drafts.take() {
-            d.release(&mut self.session);
-        }
-        if let Some(card) = self.pictures.take().and_then(|p| p.card) {
-            card.release(&mut self.session);
-        }
-        self.session.close()?;
-        Ok(read?)
+        let prompts = self.prompts.into_iter().flat_map(|p| p.dags.all().chain(p.stage.all()));
+        let vision = self.pictures.and_then(|p| p.card).into_iter().flat_map(CardVision::all);
+        let programs = std::iter::once(self.embed_dag)
+            .chain(self.layer_dags.into_iter().flat_map(LayerDags::all))
+            .chain([self.readout_dag])
+            .chain(prompts)
+            .chain(self.drafts.into_iter().flat_map(Drafts::all))
+            .chain(vision);
+        release_and_close([read], self.session, programs, DagSession::release, DagSession::close)
     }
 
     /// One 512-row tile of lane `lane`'s prompt at row `base`: `rows` are its prompt rows from
@@ -2655,7 +2661,7 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     if let Some(split) = encoder {
         add_vision(&mut mem_report, split);
     }
-    crate::engine::direct_owner::stock_report(mem_report, layout.total_bytes + encoder.iter().flatten().sum::<u64>() + readers)
+    crate::engine::shared::session_size::stock_report(mem_report, layout.total_bytes + encoder.iter().flatten().sum::<u64>() + readers)
 }
 
 impl BatchEngine {
@@ -2872,17 +2878,10 @@ impl LaneEngine for BatchEngine {
             taps.told(&mut self.session, event, of);
         }
     }
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.owner.admit(lane, prompt_len);
-    }
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.owner.drafted(drafts);
-    }
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: std::time::Duration) {
-        self.owner.advanced(lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        self.owner.progress()
     }
     fn lane_retired(&mut self, lane: usize) {
-        self.owner.retire(lane);
         if let Some(d) = &mut self.drafts {
             d.retired(lane);
         }
@@ -2937,9 +2936,6 @@ impl LaneEngine for BatchEngine {
         } else {
             Ok(false)
         }
-    }
-    fn lanes_stepped(&mut self) {
-        self.owner.completed();
     }
     fn lanes_cleared(&mut self) {
         self.owner.clear();
@@ -3225,6 +3221,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     reject_lbf16_batch(batch.precision)?;
     let df_args = batch.dfusion.take().unwrap_or_default();
     let (mut cfg, h6_path) = batch.config()?;
+    crate::engine::direct_hbm::check_in_process_placement(&cfg)?;
     if let Some((dtype, values)) = kv {
         (cfg.kv_dtype, cfg.kv_fp8_values) = (dtype, values);
     }
@@ -3481,7 +3478,7 @@ mod tests {
             let (report_bf16, total_bf16) = plan_report_batch(lanes, ctx).unwrap();
             assert_eq!(total_bf16, serving_bytes_batch(lanes, ctx).unwrap());
             assert!(report_bf16.matches_plan(total_bf16));
-            assert_eq!(total_bf16, req_bf16 + crate::engine::direct_owner::STOCK_RESERVE);
+            assert_eq!(total_bf16, req_bf16 + crate::engine::shared::session_size::STOCK_RESERVE);
             assert!(report_bf16.totals()[3] > 0);
             assert!(
                 req_bf16 < 70 * (1u64 << 30),
@@ -3493,7 +3490,7 @@ mod tests {
             let (report_fp8, total_fp8) = plan_report_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap();
             assert_eq!(total_fp8, serving_bytes_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap());
             assert!(report_fp8.matches_plan(total_fp8));
-            assert_eq!(total_fp8, req_fp8 + crate::engine::direct_owner::STOCK_RESERVE);
+            assert_eq!(total_fp8, req_fp8 + crate::engine::shared::session_size::STOCK_RESERVE);
             assert!(report_fp8.totals()[3] > 0);
             // FP8 dense projections halve the 52-layer weights (~23+ GiB saved).
             assert!(
@@ -4066,6 +4063,71 @@ mod tests {
         let bytes = single.total_bytes;
         let single = single.keeping(LaneKeep { slots: 4, ..LaneKeep::default() }).unwrap();
         assert_eq!((single.total_bytes, single.kept.len()), (bytes, 0));
+    }
+
+    /// What the lanes keep, as the load laid it out before its sizes had one owner (befd9c99a): the rings of
+    /// every kept position, lane after lane and then the shelves', and behind them each shelf's K and V
+    /// chunks, layer after layer, by offset and size from the end of the lanes' own layout on. Any other
+    /// order, gap or size fails.
+    #[test]
+    fn the_kept_places_of_the_lanes_are_those_of_the_recorded_layouts() {
+        use crate::engine::direct_lanes::retention_mark;
+        let keep = |slots, shelves, rows| LaneKeep { slots, shelves, rows };
+        let chunk = u64::from(KV_CHUNK);
+        let cases = [
+            ("BF16", 3u32, 40_960u32, false, Drafter::Absent, keep(4, 0, 0)),
+            ("BF16 shelves", 3, 40_960, false, Drafter::Absent, keep(4, 2, 2 * chunk)),
+            ("FP8 values", 3, 40_960, true, Drafter::Absent, keep(4, 2, 2 * chunk)),
+            ("FP8 one row more", 2, 32_768, true, Drafter::Absent, keep(1, 3, chunk + 1)),
+            ("BF16 one row less", 2, 32_768, false, Drafter::Absent, keep(2, 1, chunk - 1)),
+            ("FP8 drafting", 2, 32_768, true, Drafter::Fp8, keep(2, 1, chunk)),
+            ("BF16 drafting", 4, 65_536, false, Drafter::Bf16, keep(1, 2, 3 * chunk)),
+        ];
+        let mut found = vec![];
+        for (name, lanes, ctx, fp8, drafter, kept) in cases {
+            let load = |kept| LaneLoad { drafter, ..LaneLoad::text(lanes, ctx, fp8, kept) }.planned().unwrap();
+            let (bare, l) = (load(LaneKeep::default()), load(kept));
+            let first = bare.base + bare.total_bytes;
+            let places: Vec<(u64, u64)> = l.kept.iter().chain(l.shelves.iter().flatten().flat_map(|(k, v)| [k, v])).map(|s| (s.address() - first, s.bytes())).collect();
+            // without gaps, in this order
+            let mut at = 0;
+            for &(offset, bytes) in &places {
+                assert_eq!(offset, at, "{name}");
+                at += bytes;
+            }
+            assert_eq!(l.total_bytes, (bare.total_bytes + at).next_multiple_of(4096), "{name}");
+            found.push((name, l.kept.len(), l.shelves.iter().map(Vec::len).sum::<usize>(), at, l.shelf_bytes(), retention_mark(places)));
+        }
+        let recorded: Vec<(&str, usize, usize, u64, u64, u64)> = vec![
+            ("BF16", 12, 0, 1_226_833_920, 0, 1_249_127_090_513_632_842),
+            ("BF16 shelves", 14, 26, 2_303_721_472, 1_076_887_552, 2_941_343_801_960_006_804),
+            ("FP8 values", 14, 26, 1_727_791_104, 807_665_664, 1_209_385_474_598_663_634),
+            ("FP8 one row more", 5, 39, 1_364_852_736, 1_211_498_496, 18_354_571_483_595_143_243),
+            ("BF16 one row less", 5, 13, 729_284_608, 320_339_968, 6_553_820_156_506_314_651),
+            ("FP8 drafting", 5, 13, 809_107_456, 292_683_776, 722_698_750_924_094_403),
+            ("BF16 drafting", 6, 26, 2_236_612_608, 1_617_952_768, 3_311_250_150_157_293_209),
+        ];
+        assert_eq!(found, recorded);
+    }
+
+    /// Lanes that keep no position keep nothing, whatever else is asked, and neither does a single-shot layout;
+    /// sizes that do not fit are refused before any place is taken.
+    #[test]
+    fn nothing_is_kept_without_positions_and_sizes_that_do_not_fit_are_refused() {
+        let planned = |kept| LaneLoad::text(3, 40_960, true, kept).planned();
+        let bare = planned(LaneKeep::default()).unwrap();
+        let off = planned(LaneKeep { slots: 0, shelves: 2, rows: 8192 }).unwrap();
+        assert_eq!((off.total_bytes, off.kept.len(), off.shelves.len()), (bare.total_bytes, 0, 0));
+        let single = || BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None, Drafter::Absent).unwrap();
+        let kept = single().keeping(LaneKeep { slots: u64::MAX, shelves: 2, rows: u64::MAX }).unwrap();
+        assert_eq!((kept.total_bytes, kept.kept.len(), kept.shelves.len()), (single().total_bytes, 0, 0));
+        const SIZES: &str = "Direct lane prefix retention exceeds the addressable size";
+        for kept in [LaneKeep { slots: u64::MAX, shelves: 0, rows: 0 }, LaneKeep { slots: u64::MAX / 3, shelves: 1, rows: 4096 }, LaneKeep { slots: 1 << 50, shelves: 0, rows: 0 }, LaneKeep { slots: 1, shelves: 1, rows: u64::MAX }, LaneKeep { slots: 1, shelves: 1 << 40, rows: 1 << 40 }] {
+            assert_eq!(planned(kept).err().map(|e| e.to_string()).as_deref(), Some(SIZES), "{kept:?}");
+        }
+        // a load that is sized and has no room in the card's memory is the allocator's to refuse
+        let far = planned(LaneKeep { slots: 1 << 28, shelves: 0, rows: 0 }).err().map(|e| e.to_string());
+        assert_eq!(far.as_deref(), Some("unrecognized SRAM size or invalid HBM allocation"));
     }
 
     /// The rows of a drafted step of several lanes: behind every other span, each lane's a part of its own

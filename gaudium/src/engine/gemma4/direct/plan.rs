@@ -8,7 +8,7 @@
 use super::block::{self, Block, BlockDraft};
 use crate::core::kv_cache::KV8_TABLE_LEN;
 use crate::engine::{direct_lanes::LaneKeep, direct_row_list::LIST_BYTES};
-use crate::engine::gemma4::{G4Dims, G4NormMode, G4_CHUNK};
+use crate::engine::gemma4::{G4Dims, G4_CHUNK};
 use crate::engine::insight::direct::Blocks;
 use crate::model_spec::ModelSpec;
 use g2cf_exec::arena::{Arena, Span};
@@ -514,7 +514,7 @@ pub(crate) fn prompt_layers(d: &G4Dims) -> usize {
 /// Derives the family's dims for a Direct load (row norm everywhere, rings that hold a window
 /// and a prompt tile).
 pub(crate) fn dims(spec: &ModelSpec) -> Result<G4Dims, String> {
-    G4Dims::from_spec(spec, u64::from(TILE), G4NormMode::Row)
+    G4Dims::from_spec(spec, u64::from(TILE))
 }
 
 /// A context a load may request: a positive multiple of [`CHUNK`] up to the model's limit.
@@ -1142,9 +1142,11 @@ impl LaneLayout {
         bytes.kv_ring = own.iter().map(|c| c.rings.bytes()).sum();
         bytes.kv_global = own.iter().map(|c| c.global).sum();
         let of = super::reuse::rows(one);
-        let plan = kept.retention(n, one.rings.bytes(), of.chunk_rows)?;
-        let mut cache = |c: &Span| a.take(plan.cache_bytes(c.bytes() / of.chunks)?);
-        let shelves = (0..kept.shelves).map(|_| of.caches.iter().map(&mut cache).collect()).collect::<Result<Vec<Vec<_>>, _>>()?;
+        // (one chunk of every global cache, which only a load with shelves has to have)
+        let chunk_bytes: Vec<u64> = if kept.shelves > 0 { of.caches.iter().map(|c| c.bytes() / of.chunks).collect() } else { Vec::new() };
+        let plan = kept.retention(n, one.rings.bytes(), of.chunk_rows, &chunk_bytes)?;
+        let mut cache = |c: usize| a.take(plan.cache_bytes(c)?);
+        let shelves = (0..kept.shelves).map(|_| (0..chunk_bytes.len()).map(&mut cache).collect()).collect::<Result<Vec<Vec<_>>, _>>()?;
         let kept = plan.states(|bytes| a.take(bytes))?;
         let (positions, parked) = kept.split_at(plan.lane_places);
         bytes.kept = positions.iter().map(|s| s.bytes()).sum();
@@ -1384,7 +1386,7 @@ fn lane_acts(d: &G4Dims, w: &LayerWeights, l: usize, a: &Acts, [lane, lanes, row
 
 /// The load's whole HBM need: the layout and the session's own reserve.
 pub(crate) fn session_bytes(layout_bytes: u64) -> u64 {
-    layout_bytes.next_multiple_of(4096) + crate::engine::direct_owner::STOCK_RESERVE
+    layout_bytes.next_multiple_of(4096) + crate::engine::shared::session_size::STOCK_RESERVE
 }
 
 /// Refuses a plan that does not fit `usable` bytes, with the numbers.

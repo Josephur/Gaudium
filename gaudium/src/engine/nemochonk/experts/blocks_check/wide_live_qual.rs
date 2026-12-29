@@ -36,7 +36,7 @@ pub fn run_wide_live_qual(
     let texts = TableTexts::load(&DEFS, kernels_dir).map_err(|e| e.to_string())?;
 
     let arena_bytes: u64 = 7800 << 20;
-    let config = direct_owner::routed_config(arena_bytes + routes::SETUP, 0)?;
+    let config = direct_owner::routed_config(arena_bytes, 0)?;
     let mut session = routes::opened(DagSession::open_compact_mme_reports(config).map_err(|e| format!("open compact reports session: {e}"))?)
         .map_err(|e| format!("routes::opened(reports): {e}"))?;
 

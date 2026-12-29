@@ -3,7 +3,7 @@
 //! The graphs' numerics are the shared FP8 GEMM form of `engine/fp8_graph.rs`: one power-of-two
 //! scale per output channel of a weight matrix, one static power-of-two cast scale per GEMM input
 //! site. This packer sits in front of the BF16 [`Gemma4Packer`] and produces the device tensors
-//! an FP8 graph adds:
+//! an FP8 load adds:
 //!
 //! | device tensor | content |
 //! |---|---|
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::engine::fp8_graph::{site_of_cast_scale, split_layer_name, FP8_MATRIX_SUFFIXES};
-use crate::engine::gemma4::{G4Dims, G4NormMode};
+use crate::engine::gemma4::G4Dims;
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::fp8::{cache_load_fp8, cache_store_fp8, quantize_rows_bf16, ActScale};
 use crate::model_spec::{ModelFamily, ModelSpec};
@@ -74,7 +74,7 @@ pub fn prepack_fp8_cache(model_dir: &Path, cache_dir: &Path) -> Result<G4Fp8Stat
         ));
     }
     spec.fp8_weights = true;
-    let dims = G4Dims::from_spec(&spec, 1, G4NormMode::Row)?;
+    let dims = G4Dims::from_spec(&spec, 1)?;
     let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))?;
     let base = Gemma4Packer::new(&store, &spec, &dims);
     let packer = G4Fp8Packer::new(&base, &dims, BTreeMap::new(), Some(cache_dir.to_path_buf()));
@@ -140,10 +140,7 @@ impl<'a, 'p> G4Fp8Packer<'a, 'p> {
             .ok_or_else(|| format!("'{name}' is not an FP8 matrix of this model"))?;
         let (n, k) = (n as usize, k as usize);
         let t0 = Instant::now();
-        // The disk cache belongs to the unedited checkpoint. Neither read its old codes
-        // nor publish a patched matrix or its scales there.
-        let cache = self.cache_dir.as_ref().filter(|_| !self.base.edited(name));
-        if let Some(dir) = cache {
+        if let Some(dir) = &self.cache_dir {
             if let Some(hit) = cache_load_fp8(dir, name, n, k)
                 .map_err(|e| format!("read FP8 cache {}: {e}", dir.display()))?
             {
@@ -171,7 +168,7 @@ impl<'a, 'p> G4Fp8Packer<'a, 'p> {
         drop(bf);
         let (w8, scale, _) = quantize_rows_bf16(&vals, n, k, self.threads)
             .map_err(|e| format!("weight '{name}': {e}"))?;
-        if let Some(dir) = cache {
+        if let Some(dir) = &self.cache_dir {
             cache_store_fp8(dir, name, &w8, &scale)
                 .map_err(|e| format!("write FP8 cache {}: {e}", dir.display()))?;
         }

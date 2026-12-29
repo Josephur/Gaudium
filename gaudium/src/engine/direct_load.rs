@@ -18,7 +18,7 @@ pub(crate) mod host;
 mod kn;
 pub mod packing;
 mod weight_files;
-pub(crate) use kn::Bank;
+pub(crate) use super::shared::weight_pack::Bank;
 pub(crate) use packing::{Card, Link, Pool, Source};
 #[cfg(test)]
 pub(crate) use weight_files::up_to_the_grant;
@@ -61,11 +61,11 @@ pub(crate) fn in_order<T: Sync, R: Send, E: From<String> + Send>(
     let (place, places) = mpsc::channel();
     (0..AHEAD).try_for_each(|_| place.send(())).map_err(|e| e.to_string())?;
     let next = Mutex::new((places, items.iter().zip(made)));
-    std::thread::scope(|scope| {
+    crate::threads::scope(|scope| {
         for _ in 0..AHEAD.min(items.len()) {
             scope.spawn(|| loop {
                 let Ok(mut n) = next.lock() else { return };
-                let (Ok(()), Some((item, made))) = (n.0.recv(), n.1.next()) else { return };
+                let (Ok(()), Some((item, made))) = (crate::threads::recv(&n.0), n.1.next()) else { return };
                 drop(n);
                 // (nobody waits for it after an error)
                 let _ = made.send(make(item));
@@ -74,12 +74,12 @@ pub(crate) fn in_order<T: Sync, R: Send, E: From<String> + Send>(
         // (moved in, so that an error ends the threads that wait for a place)
         let place = place;
         for (item, result) in items.iter().zip(results) {
-            let result = result.recv().map_err(|_| E::from("a thread that makes weights ended".into()))??;
+            let result = crate::threads::recv(&result).map_err(|_| E::from("a thread that makes weights ended".into()))??;
             take(item, result)?;
             let _ = place.send(());
         }
         Ok(())
-    })
+    }).map_err(|e| e.to_string())?
 }
 
 /// `bytes` in order, in pieces of at most [`UPLOAD_CHUNK`], each with its offset. `check` is asked
@@ -108,6 +108,14 @@ pub(crate) fn load_h6(path: &Path) -> Result<Vec<u8>> {
     let _ = Coefficients::verify(H6_VERSION, &bytes)
         .map_err(|e| format!("verify H6 {}: {e}", path.display()))?;
     Ok(bytes)
+}
+
+/// Refuses a file whose bytes are not the tables [`load_h6`] takes. Reads no more than their size.
+/// The caller made sure that `path` is a file: opening a pipe would wait for its writer.
+pub fn check_h6(path: &Path) -> std::result::Result<(), String> {
+    super::direct_worker::coefficients(path)
+        .map(drop)
+        .map_err(|e| format!("not the coefficient table this build runs ({e})"))
 }
 
 /// SRAM bytes [`zero_spans`] uses for its zero tile.

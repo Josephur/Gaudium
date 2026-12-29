@@ -144,6 +144,15 @@ impl DirectLoad {
         self.preflight_inner(cfg, true)
     }
 
+    /// Rejects an invalid prompt count for `--g4-direct-check` before [`Self::prepare`]
+    /// creates an edited weight view or calibrates activation scales.
+    pub fn check_prompt_count(&self, prompt_count: usize) -> Result<(), String> {
+        if self.specializations.gemma4_check && prompt_count != 1 {
+            return Err("--g4-direct-check runs one prompt".into());
+        }
+        Ok(())
+    }
+
     /// Runs preflight, resolves cached automatic mind-reader probes, ensures first-load FP8
     /// activation scales when configured, and materializes any edited-weight view.
     pub fn prepare(&self, cfg: &EngineConfig) -> Result<PreparedDirect, String> {
@@ -190,15 +199,6 @@ impl DirectLoad {
         if h6.as_os_str().is_empty() {
             return Err(missing_h6_message(detected));
         }
-        super::direct_target::check_h6_file(&h6)?;
-        if let Some(nic) = &self.nic {
-            if !nic.is_absolute() || !nic.is_dir() {
-                return Err(format!(
-                    "Direct NIC profile must be an existing absolute directory: {}",
-                    nic.display()
-                ));
-            }
-        }
         if cfg.lanes == 0 {
             return Err("Direct requires at least one lane".into());
         }
@@ -237,6 +237,7 @@ impl DirectLoad {
             );
         }
         check_options(cfg, &spec, engine)?;
+        super::option_support::check_direct_nic(engine, self.nic.is_some())?;
         self.check_specializations(cfg, engine)?;
         if let Some(patch) = &cfg.weight_patch {
             if cfg.fp8_calibrate {
@@ -274,6 +275,7 @@ impl DirectLoad {
             calibrating: false,
         };
         plan.admit()?;
+        plan.check_paths()?;
         Ok(plan)
     }
 
@@ -318,7 +320,9 @@ impl DirectLoad {
                     .into(),
             );
         }
-        check_options(cfg, &spec, detected.engine)?;
+        let mut cal_check = cfg.clone();
+        cal_check.fp8_calibrate = true;
+        check_options(&cal_check, &spec, detected.engine)?;
         let mut cal_cfg = self.resolved(cfg, detected.engine)?;
         cal_cfg.precision = WeightPrecision::Bf16;
         cal_cfg.fp8_calibrate = true;
@@ -334,6 +338,7 @@ impl DirectLoad {
             calibrating: true,
         };
         plan.admit_calibrator()?;
+        plan.check_paths()?;
         Ok(plan)
     }
 
@@ -523,18 +528,35 @@ fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> 
 }
 
 impl DirectPlan {
+    /// What the load reads and keeps on disk is there. Asked last, so that a wrong option is told
+    /// before a file that is missing.
+    fn check_paths(&self) -> Result<(), String> {
+        if let Some(store) = &self.cfg.prompt_store {
+            crate::prompt_store::Store::check_dir(store)?;
+        }
+        if let Some(nic) = self.nic.as_ref().filter(|nic| !nic.is_absolute() || !nic.is_dir()) {
+            return Err(format!(
+                "Direct NIC profile must be an existing absolute directory: {}",
+                nic.display()
+            ));
+        }
+        super::direct_target::check_h6_file(&self.h6)
+    }
+
     /// Effective Qwen4 Direct options for this plan (explicit override or default schedule).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn resolved_qwen4_options(&self) -> Result<super::qwen4::direct::Options, String> {
+        use super::qwen4::direct::Options;
         if let Some(options) = self.specializations.qwen4_options {
             return Ok(options);
         }
-        let diagnostic = self.specializations.qwen4_save_readout.is_some()
-            || self.cfg.q4_save_prefill.is_some()
-            || self.cfg.q4_resume_prefill.is_some()
-            || !self.cfg.step.profile.is_empty()
-            || self.nic.is_some();
-        super::qwen4::direct::Options::choose(None, None, diagnostic)
+        let diagnostic = Options::TOKEN.diagnostic(
+            &self.cfg,
+            self.specializations.qwen4_save_readout.is_some(),
+            self.cfg.q4_resume_prefill.is_some(),
+            self.nic.is_some(),
+        );
+        Options::choose(None, None, diagnostic.is_some())
     }
 
     /// Computes the offline HBM reservation (bytes) for this Direct plan without opening any card.
@@ -542,9 +564,8 @@ impl DirectPlan {
         self.serving_bytes_inner(None)
     }
 
-    /// Like [`Self::serving_bytes`], sizing multi-card NemoChonk stages against an explicit
-    /// per-card HBM capacity (`card_dram_bytes`, e.g. `96 << 30` for HL-225) instead of probing
-    /// host sysfs PCI topology.
+    /// Like [`Self::serving_bytes`], sizing Inkling 2 and multi-card NemoChonk stages against
+    /// an explicit per-card DRAM capacity instead of probing the local card.
     pub fn serving_bytes_for_dram(&self, card_dram_bytes: u64) -> Result<u64, String> {
         self.serving_bytes_inner(Some(card_dram_bytes))
     }
@@ -641,33 +662,21 @@ impl DirectPlan {
 
     /// Refuses cards this load would not open. NemoChonk places itself on the cards it is given
     /// (`nemochonk::runtime::engine::place_load`). Every other model runs whole on one card: a
-    /// worker is shown the one card named (`multi_card::seat::program`), a load in this process
-    /// takes the first card the process sees, and a standalone load has no copy per card.
-    /// `in_worker`: whether the load runs in a worker of its own.
+    /// worker is shown the one card named (`multi_card::seat::program`), and a load in this process
+    /// opens the process's own card. `in_worker`: whether the load runs in a worker of its own.
     // TODO(rusty-bends-overhaul): a card named for a load is the card it opens, or the load is refused.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn check_cards(&self, in_worker: bool) -> Result<(), String> {
-        let Some(list) = self.cfg.cards.as_deref() else {
+    pub(super) fn check_cards(&self, in_worker: bool) -> Result<(), String> {
+        use super::direct_hbm::{check_in_process_placement, check_single_worker_placement};
+        if self.engine == DirectEngine::NemoChonk || self.cfg.cards.is_none() {
             return Ok(());
-        };
-        if self.engine == DirectEngine::NemoChonk {
-            return Ok(());
-        }
-        let named = super::multi_card::pci::parse_pci_list(list)?.len();
-        if named > 1 {
-            return Err(format!(
-                "--cards names {named} cards and {} runs whole on one: a standalone load opens one card (`gaudium --serve` runs a copy on each)",
-                self.engine.label()
-            ));
         }
         if !in_worker {
-            return Err(format!(
-                "--cards {list}: this load of {} opens its card in this process, which takes the first card it sees and not the one named. Start it where that card alone is visible, or leave --cards out",
-                self.engine.label()
-            ));
+            return check_in_process_placement(&self.cfg);
         }
+        check_single_worker_placement(&self.cfg)?;
         // (the worker is shown its card by the launcher of this process)
-        super::multi_card::seat::served(Some(list)).map(drop)
+        super::multi_card::seat::served(self.cfg.cards.as_deref()).map(drop)
     }
 
     /// Runs the admission of the owner that would load this plan: the function that owner runs
@@ -679,14 +688,14 @@ impl DirectPlan {
     pub(crate) fn admit(&self) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            use super::first_scales::Scales;
             self.check_cards(self.in_worker())?;
-            let scales = Scales::of(
-                &self.cfg,
-                self.ensure_first_scales && self.target.measures_scales(),
-            );
-            self.admit_owner(scales)?;
-            if scales == Scales::Pending || self.in_worker() {
+            // TODO(rusty-bends-overhaul): a load is admitted without its table only if `prepare` makes that table first.
+            let to_make = (self.ensure_first_scales && self.target.measures_scales())
+                .then(|| super::first_scales::table_to_make(&self.cfg))
+                .flatten();
+            let measures = to_make.is_some();
+            super::fp8_pack::with_tables_to_come(to_make, || self.admit_owner())?;
+            if measures || self.in_worker() {
                 crate::child_program::check()?;
             }
         }
@@ -699,20 +708,18 @@ impl DirectPlan {
     fn admit_calibrator(&self) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            use super::first_scales::Scales::Read;
             self.check_cards(false)?;
             let cfg = &self.cfg;
             match self.engine {
-                DirectEngine::Qwen3 => super::qwen3::direct::admit_load(cfg, false, Read)?,
+                DirectEngine::Qwen3 => super::qwen3::direct::admit_load(cfg, false)?,
                 DirectEngine::Qwen4 => super::qwen4::direct::admit_load(
                     cfg,
                     self.calibrator_qwen4_options(),
                     None,
                     false,
-                    Read,
                 )?,
                 DirectEngine::MuseGlimmer => {
-                    super::muse_glimmer::direct::admit_load(cfg, false, Read)?
+                    super::muse_glimmer::direct::admit_load(cfg, false)?
                 }
                 DirectEngine::Gemma4 => super::gemma4::direct::admit_calibration(cfg)?,
                 _ => return Err(NO_CALIBRATOR.into()),
@@ -730,31 +737,30 @@ impl DirectPlan {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn admit_owner(&self, scales: super::first_scales::Scales) -> Result<(), String> {
+    fn admit_owner(&self) -> Result<(), String> {
         let nic = self.nic.is_some();
         let cfg = &self.owner_config();
         match self.engine {
             DirectEngine::Qwen3 if cfg.lanes > 1 => {
-                super::qwen3::direct::batch_worker::admit_load(cfg, nic, scales)
+                super::qwen3::direct::batch_worker::admit_load(cfg, nic)
             }
             DirectEngine::Qwen3 | DirectEngine::Qwen3Embed => {
-                super::qwen3::direct::admit_load(cfg, nic, scales)
+                super::qwen3::direct::admit_load(cfg, nic)
             }
             DirectEngine::Qwen4 if cfg.lanes > 1 => {
-                super::qwen4::direct::batch_worker::admit_load(cfg, nic, scales)
+                super::qwen4::direct::batch_worker::admit_load(cfg, nic)
             }
             DirectEngine::Qwen4 => super::qwen4::direct::admit_load(
                 cfg,
                 self.resolved_qwen4_options()?,
                 self.specializations.qwen4_save_readout.as_deref(),
                 nic,
-                scales,
             ),
             DirectEngine::MuseGlimmer => {
-                super::muse_glimmer::direct::admit_load(cfg, nic, scales)
+                super::muse_glimmer::direct::admit_load(cfg, nic)
             }
-            DirectEngine::Gemma4 => super::gemma4::direct::admit_load(cfg, nic, scales),
-            DirectEngine::Gemma4Check => super::gemma4::direct::admit_load(cfg, false, scales),
+            DirectEngine::Gemma4 => super::gemma4::direct::admit_load(cfg, nic),
+            DirectEngine::Gemma4Check => super::gemma4::direct::admit_load(cfg, false),
             DirectEngine::Inkling2 => {
                 use super::inkling2::direct::worker;
                 worker::admit_load(cfg, worker::own_profile(self.nic.as_deref()).is_some())
@@ -791,7 +797,8 @@ impl DirectPlan {
         {
             // Minutes of card time follow; re-check owner admission before calibration starts.
             self.admit()?;
-            super::first_scales::ensure(&cfg, &self.h6, false)?;
+            self.check_room_to_measure()?;
+            super::first_scales::ensure(&cfg, &self.h6, self.nic.as_deref(), false)?;
         }
         let (cfg, view) = if self.engine != DirectEngine::NemoChonk {
             crate::weight_patch::view::direct(&cfg, &Default::default(), None)?
@@ -805,6 +812,22 @@ impl DirectPlan {
         })
     }
 
+    /// Refuses a load that is larger than its card, or whose scales cannot be measured there, by the
+    /// checks a server start makes. The kept prompt positions of the plan have given way by then.
+    // TODO(rusty-bends-overhaul): no scale is measured for a load that the card does not hold.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_room_to_measure(&self) -> Result<(), String> {
+        use super::{direct_hbm, first_scales, fp8_pack};
+        let cfg = &self.cfg;
+        let (what, usable) = (cfg.model_dir.display().to_string(), direct_hbm::limit_for(cfg)?);
+        let tables = first_scales::table_to_make(cfg);
+        // (the load itself says how many prompt positions it keeps)
+        let bytes = super::quietly(|| fp8_pack::with_tables_to_come(tables, || self.serving_bytes()))?;
+        direct_hbm::check_plan(&what, bytes, Some(usable))?;
+        let card = direct_hbm::card_dram_for(direct_hbm::placement_of(cfg))?;
+        first_scales::check_calibration_plan(cfg, &what, card).map_err(direct_hbm::Refusal::text)
+    }
+
     fn open_calibrator(self) -> Result<Box<dyn MeasuresScales>, String> {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -813,19 +836,24 @@ impl DirectPlan {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let h6 = self.h6.as_path();
+            // (a start hands its worker's profile to the process that measures, as its environment)
+            let nic = super::first_scales::own_nic_profile();
             match self.engine {
-                DirectEngine::MuseGlimmer => {
-                    Ok(Box::new(super::muse_glimmer::direct::load(&self.cfg, h6, None)?))
-                }
-                DirectEngine::Gemma4 => super::gemma4::direct::calibrate(&self.cfg, h6),
+                DirectEngine::MuseGlimmer => Ok(Box::new(super::muse_glimmer::direct::load(
+                    &self.cfg,
+                    h6,
+                    nic.as_deref(),
+                )?)),
+                DirectEngine::Gemma4 => super::gemma4::direct::calibrate(&self.cfg, h6, nic.as_deref()),
                 DirectEngine::Qwen4 => {
                     let options = self.calibrator_qwen4_options();
-                    Ok(Box::new(super::qwen4::direct::load_with_options(
-                        &self.cfg, h6, None, options,
-                    )?))
+                    Ok(Box::new(super::qwen4::direct::load_calibrator(&self.cfg, h6, options, nic)?))
                 }
                 DirectEngine::Qwen3 => Ok(Box::new(super::qwen3::direct::load(
-                    &self.cfg, h6, None, false,
+                    &self.cfg,
+                    h6,
+                    nic.as_deref(),
+                    false,
                 )?)),
                 _ => Err(NO_CALIBRATOR.into()),
             }
@@ -1013,6 +1041,16 @@ impl GenEngine for EditedEngine {
         self.engine
             .generate_cancellable(prompt_ids, params, cancel, on_token)
     }
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &GenParams,
+        cancel: super::GenerationCancel<'_>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        self.engine
+            .generate_with_cancel(prompt_ids, params, cancel, on_token)
+    }
     fn read_ahead(
         &mut self,
         last: &[i32],
@@ -1101,15 +1139,6 @@ impl GenEngine for EditedEngine {
     }
     fn steer_patch(&self) -> Option<Arc<crate::steer::Steering>> {
         self.engine.steer_patch()
-    }
-    fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        self.engine.decode_recipes()
-    }
-    fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        self.engine.prepare_decode_recipe(job)
     }
     fn idle_work(&mut self, waiting: &dyn Fn() -> u64) {
         self.engine.idle_work(waiting)

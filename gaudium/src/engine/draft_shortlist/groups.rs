@@ -161,7 +161,7 @@ fn normalize(row: &mut [f32]) {
 }
 
 /// The `N` nearest centres (by angle) of every row of `rows`, the nearest first; the lower number wins a tie.
-fn nearest<const N: usize>(rows: &[f32], centres: &[f32], threads: usize) -> Vec<[u32; N]> {
+fn nearest<const N: usize>(rows: &[f32], centres: &[f32], threads: usize) -> Result<Vec<[u32; N]>, String> {
     let blocks: Vec<Vec<[f32; LANES]>> = centres
         .chunks(SKETCH * LANES)
         .map(|part| (0..SKETCH).map(|p| std::array::from_fn(|lane| part.get(lane * SKETCH + p).copied().unwrap_or(0.0))).collect())
@@ -188,8 +188,8 @@ fn nearest<const N: usize>(rows: &[f32], centres: &[f32], threads: usize) -> Vec
         for (dst, scores) in to.iter_mut().zip(best) {
             *dst = scores.map(|b| b.1);
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 wide! {
@@ -224,7 +224,7 @@ fn bf16_row(raw: &[u8], dim: usize, row: usize) -> impl Iterator<Item = f32> + '
 }
 
 /// The mean of the rows of a BF16 matrix, the same for any number of threads.
-fn mean_row(raw: &[u8], dim: usize, threads: usize) -> Vec<f32> {
+fn mean_row(raw: &[u8], dim: usize, threads: usize) -> Result<Vec<f32>, String> {
     let vocab = raw.len() / (dim * 2);
     let part = 1024;
     let mut sums = vec![0.0f64; vocab.div_ceil(part) * dim];
@@ -232,14 +232,15 @@ fn mean_row(raw: &[u8], dim: usize, threads: usize) -> Vec<f32> {
         for row in i * part..vocab.min((i + 1) * part) {
             bf16_row(raw, dim, row).zip(to.iter_mut()).for_each(|(x, to)| *to += f64::from(x));
         }
-    });
-    (0..dim).map(|c| (sums.iter().skip(c).step_by(dim).sum::<f64>() / vocab as f64) as f32).collect()
+    })?;
+    Ok((0..dim).map(|c| (sums.iter().skip(c).step_by(dim).sum::<f64>() / vocab as f64) as f32).collect())
 }
 
 /// Sorts the rows of a BF16 matrix into `groups` groups of similar direction (away from the mean row). The same matrix gives
 /// the same groups on every host.
 // TODO(rusty-bends-overhaul): every row gets one group below `groups`; the result depends on `raw` and `groups` alone.
-pub fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Vec<u32> {
+#[cfg(test)]
+fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Result<Vec<u32>, String> {
     group_rows_with_threads(raw, dim, mean, groups, host_vision_threads().min(16))
 }
 
@@ -251,12 +252,12 @@ pub fn group_rows_with_threads(
     mean: &[f32],
     groups: usize,
     threads: usize,
-) -> Vec<u32> {
+) -> Result<Vec<u32>, String> {
     let vocab = raw.len() / (dim * 2);
     let sign: Vec<f32> = (0..dim as u32).map(|c| if crate::sampler::row_key(0x6772, 0x6f75, c) & 1 == 0 { 1.0 } else { -1.0 }).collect();
     let whole = |row: usize| -> Vec<f32> { bf16_row(raw, dim, row).zip(mean).map(|(x, mean)| x - mean).collect() };
     let mut rows = vec![0.0f32; vocab * SKETCH];
-    par_rows_with_threads(&mut rows, SKETCH, threads, |row, to| sketch(&whole(row), &sign, to));
+    par_rows_with_threads(&mut rows, SKETCH, threads, |row, to| sketch(&whole(row), &sign, to))?;
     let learn: Vec<f32> = if vocab / LEARN_FROM >= 8 * groups {
         rows.chunks(SKETCH).step_by(LEARN_FROM).flatten().copied().collect()
     } else {
@@ -265,7 +266,7 @@ pub fn group_rows_with_threads(
     let count = learn.len() / SKETCH;
     let mut centres: Vec<f32> = (0..groups).flat_map(|g| learn[g * count / groups * SKETCH..][..SKETCH].iter().copied()).collect();
     for _ in 0..ROUNDS {
-        let of = members(nearest::<1>(&learn, &centres, threads).as_flattened(), groups);
+        let of = members(nearest::<1>(&learn, &centres, threads)?.as_flattened(), groups);
         par_rows_with_threads(&mut centres, SKETCH, threads, |g, to| {
             if !of[g].is_empty() {
                 to.fill(0.0);
@@ -274,9 +275,9 @@ pub fn group_rows_with_threads(
                 }
                 normalize(to);
             }
-        });
+        })?;
     }
-    let mut of = nearest::<1>(&rows, &centres, threads).into_flattened();
+    let mut of = nearest::<1>(&rows, &centres, threads)?.into_flattened();
     let mut real = vec![0.0f32; groups * dim];
     let mut near = Vec::new();
     for _ in 0..EXACT_ROUNDS {
@@ -290,10 +291,10 @@ pub fn group_rows_with_threads(
                 }
                 normalize(to);
             }
-        });
+        })?;
         if near.is_empty() {
-            par_rows_with_threads(&mut centres, SKETCH, threads, |g, to| sketch(&real[g * dim..][..dim], &sign, to));
-            near = nearest::<NEAR>(&rows, &centres, threads);
+            par_rows_with_threads(&mut centres, SKETCH, threads, |g, to| sketch(&real[g * dim..][..dim], &sign, to))?;
+            near = nearest::<NEAR>(&rows, &centres, threads)?;
         }
         par_rows_with_threads(&mut of, 1, threads, |row, to| {
             let x = whole(row);
@@ -304,9 +305,9 @@ pub fn group_rows_with_threads(
                     (best, to[0]) = (s, g);
                 }
             }
-        });
+        })?;
     }
-    of
+    Ok(of)
 }
 
 /// The head's tables as the card reads them.
@@ -447,8 +448,8 @@ fn pack_measured(
     if raw.len() != vocab * dim * 2 || shape.max_tiles(vocab)? != plan.tiles as usize {
         return Err(format!("grouped draft head: {} bytes for {vocab} rows of {dim}", raw.len()));
     }
-    let mean = mean_row(raw, dim, threads);
-    let of = group_rows_with_threads(raw, dim, &mean, shape.groups, threads);
+    let mean = mean_row(raw, dim, threads)?;
+    let of = group_rows_with_threads(raw, dim, &mean, shape.groups, threads)?;
     grouped();
     let mut groups = vec![Vec::new(); shape.groups];
     order[shape.fixed..].iter().for_each(|&id| groups[of[id as usize] as usize].push(id));
@@ -476,13 +477,13 @@ fn pack_measured(
 
     // (the scales come first: a row over a power of two is a BF16 value again, so its codes come from a table)
     let table_of = code_table();
-    let coded = |rows: usize, row_of: &(dyn Fn(usize, &mut [f32]) + Sync), exact: bool| -> (Vec<u8>, Vec<f32>) {
+    let coded = |rows: usize, row_of: &(dyn Fn(usize, &mut [f32]) + Sync), exact: bool| -> Result<(Vec<u8>, Vec<f32>), String> {
         let mut scale = vec![0.0f32; rows];
         par_rows_with_threads(&mut scale, 1, threads, |i, to| {
             let mut row = vec![0.0f32; dim];
             row_of(i, &mut row);
             to[0] = row_scale(&row);
-        });
+        })?;
         let mut out = vec![0u8; rows * dim];
         par_rows_with_threads(&mut out, dim, threads, |i, to| {
             let mut row = vec![0.0f32; dim];
@@ -491,8 +492,8 @@ fn pack_measured(
             for (x, to) in row.iter().zip(to) {
                 *to = if exact { table_of[((x * share).to_bits() >> 16) as usize] } else { f32_to_e4m3(x * share) };
             }
-        });
-        (out, scale)
+        })?;
+        Ok((out, scale))
     };
     let (centres, centre_scale) = coded(shape.groups, &|g, to| {
         for &id in &groups[g] {
@@ -500,13 +501,13 @@ fn pack_measured(
         }
         let share = 1.0 / groups[g].len().max(1) as f32;
         to.iter_mut().for_each(|x| *x *= share);
-    }, false);
+    }, false)?;
 
     let (rows, scale) = coded(ids.len(), &|i, to| {
         if ids[i] >= 0 {
             bf16_row(raw, dim, ids[i] as usize).zip(to).for_each(|(x, to)| *to = x);
         }
-    }, true);
+    }, true)?;
     let mut meta = vec![0u8; used_tiles * 512];
     par_rows_with_threads(&mut meta, 512, threads, |t, to| {
         for row in 0..TILE {
@@ -515,7 +516,7 @@ fn pack_measured(
                 to[256 + 4 * at..][..4].copy_from_slice(&scale[t * TILE + row].to_le_bytes());
             }
         }
-    });
+    })?;
     Ok(PackedGroups {
         parts: [centres, centre_scale.iter().flat_map(|&s| f32_to_bf16_rne(s).to_le_bytes()).collect(), counts, table, rows, meta],
         tile_of,
@@ -739,7 +740,7 @@ mod tests {
         }
         assert_eq!(next, packed.used_tiles);
         // tokens of one direction share groups: far fewer groups per direction than with random groups
-        let of = group_rows(&raw, dim, &mean_row(&raw, dim, host_vision_threads().min(16)), shape.groups);
+        let of = group_rows(&raw, dim, &mean_row(&raw, dim, host_vision_threads().min(16)).unwrap(), shape.groups).unwrap();
         let mut pairs: Vec<_> = of.iter().enumerate().map(|(r, &g)| (r % 97, g)).collect();
         pairs.sort_unstable();
         pairs.dedup();
@@ -764,9 +765,9 @@ mod tests {
         let raw: Vec<u8> = (0..vocab * dim).flat_map(|i| f32_to_bf16_rne(((i as u32).wrapping_mul(2_654_435_761) >> 20) as f32 / 4096.0 - 0.5).to_le_bytes()).collect();
         let plan = GroupsPlan::new(GroupShape::DEFAULT, dim as u64, vocab).unwrap();
         let start = std::time::Instant::now();
-        let mean = mean_row(&raw, dim, host_vision_threads().min(16));
+        let mean = mean_row(&raw, dim, host_vision_threads().min(16)).unwrap();
         eprintln!("mean {:.2} s", start.elapsed().as_secs_f32());
-        group_rows(&raw, dim, &mean, plan.shape.groups);
+        group_rows(&raw, dim, &mean, plan.shape.groups).unwrap();
         eprintln!("mean and groups {:.2} s", start.elapsed().as_secs_f32());
         pack(&raw, &plan, &(0..vocab as i32).collect::<Vec<_>>()).unwrap();
         eprintln!("and a whole pack {:.2} s", start.elapsed().as_secs_f32());
@@ -825,8 +826,8 @@ mod tests {
             scores.sort_by(|a,b| b.0.partial_cmp(&a.0).unwrap());
             expected.push(std::array::from_fn(|i| scores[i].1));
         }
-        assert_eq!(nearest::<NEAR>(&rows, &centres, 3), expected);
-        assert_eq!(nearest::<1>(&rows, &centres, 1), expected.iter().map(|r| [r[0]]).collect::<Vec<_>>());
+        assert_eq!(nearest::<NEAR>(&rows, &centres, 3).unwrap(), expected);
+        assert_eq!(nearest::<1>(&rows, &centres, 1).unwrap(), expected.iter().map(|r| [r[0]]).collect::<Vec<_>>());
     }
 
     #[test]

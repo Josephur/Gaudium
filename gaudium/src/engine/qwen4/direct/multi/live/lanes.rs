@@ -27,7 +27,7 @@ use crate::engine::{
     direct_host::{self, Copies, HostSide, LaneRows},
     direct_batch_worker::{request_widths, BatchLaneAdmit, LaneServer, Reply as Answered, Serve, Stepped},
     direct_beside::Beside,
-    direct_lanes::{self, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified},
+    direct_lanes::{self, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified},
     direct_image::ImageLimits,
     direct_owner::{self, LaneViews},
     direct_row_list::{Lister, LIST_BYTES},
@@ -408,6 +408,7 @@ fn keeps(cfg: &EngineConfig) -> LaneKeep {
 /// at all. `drafter`: the bytes of one ([`speculate::Plans::memory`]), with which the lanes decode
 /// apart. `taps`: the readers of the lanes ([`readers`]); `site`: where their images are encoded.
 /// `steer`: whether activation steering (`--steer`) is configured on this load.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, keep: LaneKeep, drafter: Option<[u64; 3]>, taps: Option<&DirectPlan>, site: Option<&Site>, steer: bool) -> Result<(Vec<RowsPlan>, LanePlan, Memory)> {
     plans_within(hbm_limit()?, spec, lanes, ctx, wide, keep, drafter, taps, site, steer)
@@ -422,7 +423,7 @@ fn plans_within(limit: u64, spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, 
     }
     let mut widths = Widths::new(spec, ctx)?;
     let (own, tiles): (&[u64], &[u64]) = (if drafter.is_some() { &VERIFY } else { &[] }, if wide { &[32, 512] } else { &[32] });
-    widths.ahead(&[RING].iter().chain(own).chain(tiles).map(|&t| (t, false)).collect::<Vec<_>>());
+    widths.ahead(&[RING].iter().chain(own).chain(tiles).map(|&t| (t, false)).collect::<Vec<_>>())?;
     let mut plans = vec![widths.plan((RING, false))?];
     let mut plan = match drafter {
         None => LanePlan::new(RowsPlan::build_batched_ctx(spec, width, ctx)?, &plans[0].layout, lanes as usize, keep)?,
@@ -495,20 +496,15 @@ pub(crate) fn image_input(cfg: &EngineConfig) -> Answered<Option<VisionSpec>> {
 
 /// The checkpoint in the weight formats of `cfg`, and what converts them.
 fn model_spec(cfg: &EngineConfig) -> Answered<(ModelSpec, packed::Fp8Source)> {
-    model_spec_as(cfg, crate::engine::first_scales::Scales::Read)
-}
-
-fn model_spec_as(cfg: &EngineConfig, scales: crate::engine::first_scales::Scales) -> Answered<(ModelSpec, packed::Fp8Source)> {
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
-    let fp8 = super::super::super::decode::direct_precision_as(cfg, &mut spec, None, scales).map_err(|e| e.to_string())?;
+    let fp8 = super::super::super::decode::direct_precision(cfg, &mut spec, None).map_err(|e| e.to_string())?;
     Ok((spec, fp8))
 }
 
 /// Refuses the weight formats the lanes of `cfg` do not run, as their load does ([`model_spec`]).
-/// `scales`: whether the table of an all-FP8 load is read, or measured before the load.
-pub(crate) fn formats(cfg: &EngineConfig, scales: crate::engine::first_scales::Scales) -> Answered<()> {
-    model_spec_as(cfg, scales).map(drop)
+pub(crate) fn formats(cfg: &EngineConfig) -> Answered<()> {
+    model_spec(cfg).map(drop)
 }
 
 /// Rows of the steps of a lane that drafts, and the drafts they verify.
@@ -531,7 +527,11 @@ fn spare(shared: &[u64]) -> Vec<u64> {
 fn shared_rows(slots: u64) -> Vec<u64> {
     SHARED.into_iter().filter(|t| slots * t <= RING).collect()
 }
-pub(in crate::engine::qwen4::direct) const DRAFTS: [u64; 3] = [1, 3, 7];
+pub(in crate::engine::qwen4::direct) const DRAFTS: [u64; 3] = [
+    crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS[2],
+    crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS[1],
+    crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS[0],
+];
 
 /// Rows a lane wants of its next verify step. `drafts`: the drafter's, the last token first (empty: it
 /// has not run behind this row yet, and the step that lets it repeats the token); `best`: the rows it
@@ -677,7 +677,7 @@ fn drafter_bytes(cfg: &EngineConfig, spec: &ModelSpec) -> Result<Option<[u64; 3]
     let Some(dir) = drafter_dir(cfg) else { return Ok(None) };
     let widths = [RING, 2, 4, 8].map(|t| (t, false));
     let mut own = Widths::new(spec, cfg.max_ctx)?;
-    own.ahead(&widths);
+    own.ahead(&widths)?;
     let targets = widths.into_iter().map(|w| own.plan(w)).collect::<std::result::Result<Vec<_>, _>>()?;
     let width = super::super::batch::step_width_for_lanes(u32::try_from(cfg.lanes)?)?;
     Ok(Some(speculate::Plans::create(dir, &cfg.kernels_dir, spec, &targets)?.memory_of_lanes(cfg.lanes, &shared_rows(width))))
@@ -696,12 +696,13 @@ fn planned(cfg: &EngineConfig, spec: &ModelSpec, profile: bool) -> Answered<(Eng
     let taps = readers(cfg, spec, profile)?;
     let site = vision_site(cfg, spec)?.map(|(_, site)| site);
     let steer = super::super::super::decode::validate_steer(cfg, spec, false)?.is_some();
+    let limit = hbm_limit_for(cfg)?;
     let of = |c: &EngineConfig| {
-        plans(spec, c.lanes, c.max_ctx, c.direct_tall == Some(true), keeps(c), drafter, taps.as_ref(), site.as_ref(), steer).map_err(|e| e.to_string())
+        plans_within(limit, spec, c.lanes, c.max_ctx, c.direct_tall == Some(true), keeps(c), drafter, taps.as_ref(), site.as_ref(), steer).map_err(|e| e.to_string())
     };
     let kept = super::super::super::decode::prefix_slots(cfg);
     let wide = super::super::super::wide_prompt::reads_wide(spec);
-    let got = direct_lanes::lanes_config(cfg, hbm_limit()?, kept, wide, |c| Ok(of(c)?.2.planned()))?;
+    let got = direct_lanes::lanes_config(cfg, limit, kept, wide, |c| Ok(of(c)?.2.planned()))?;
     let (plans, _, memory) = of(&got)?;
     let tiles: Vec<u64> = plans.iter().filter(|p| p.prompt_only).map(|p| p.rows).collect();
     let asked = EngineConfig { prefix_slots: kept, ..cfg.clone() };
@@ -738,8 +739,9 @@ impl Setup {
         site: Option<&Site>,
         steer: Option<&crate::engine::direct_steer::SteerPlan>,
     ) -> Result<Self> {
+        let limit = hbm_limit_for(cfg)?;
         let (mut plans, mut plan, Memory { scratch, config, report, .. }) =
-            plans(spec, cfg.lanes, cfg.max_ctx, cfg.direct_tall == Some(true), keeps(cfg), drafter_bytes(cfg, spec)?, taps, site, steer.is_some())?;
+            plans_within(limit, spec, cfg.lanes, cfg.max_ctx, cfg.direct_tall == Some(true), keeps(cfg), drafter_bytes(cfg, spec)?, taps, site, steer.is_some())?;
         let width = super::super::batch::step_width_for_lanes(u32::try_from(cfg.lanes)?)? as u32;
         let steer_layer = steer.map(|s| s.layer);
         let (in_place, libraries) = kernels(&mut plans, Some(&mut plan), pins, true, scratch, steer_layer)?;
@@ -1889,20 +1891,11 @@ impl LaneEngine for Lanes<'_, '_> {
         }
     }
 
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.views.admit(self.model.session.live, lane, prompt_len);
-    }
-
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.views.drafted(drafts);
-    }
-
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        self.views.advanced(self.model.session.live, lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.views, self.model.session.live)
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.views.retire(self.model.session.live, lane);
         if let Some(p) = &mut self.pictures {
             p.ended(lane);
         }
@@ -1920,10 +1913,9 @@ impl LaneEngine for Lanes<'_, '_> {
 
     // TODO(rusty-bends-overhaul): the loop reads all it takes from a step or a tile before it says so here,
     // and no lane's drafts or rows for its drafter wait behind the step.
-    fn lanes_stepped(&mut self) {
+    fn release_step(&mut self) {
         let drafting = matches!(&self.decoder, Decoder::Apart(turns, _) if turns.iter().any(|t| t.behind.is_some() || t.row.is_some()));
         self.running.take_if(|_| !drafting);
-        self.views.completed(self.model.session.live);
     }
 
     fn lanes_cleared(&mut self) {
@@ -2219,8 +2211,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
         let served = serve(&mut server);
         // (their cores let go of the card's memory before it goes)
         let readers = server.engine.readers.take().map_or(Ok(()), LaneTaps::close);
-        let left = served?;
-        readers?;
+        let left = both(served, readers)?;
         left.verified(|| server.engine.model.session.verify())
     })();
     ple.log_direct_stats("total");
@@ -3563,5 +3554,74 @@ mod tests {
                 assert_eq!(clears, 1);
             }
         }
+    }
+
+    #[test]
+    fn pci_selected_qwen4_lanes_resolve_card_capacity_without_global_control() {
+        use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let base_cfg = |cards: Option<&str>, cap: Option<u64>| {
+            let mut cfg = EngineConfig::new("missing".into(), "missing".into());
+            cfg.lanes = 2;
+            cfg.max_ctx = KV_CHUNK;
+            cfg.prefix_slots = 4;
+            cfg.cards = cards.map(str::to_owned);
+            cfg.hbm_limit_bytes = cap;
+            cfg
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[
+                ("01:00.0", 0, Some(card96)),
+                ("02:00.0", 1, Some(card48)),
+                ("03:00.0", 2, None),
+            ],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            // Without --cards on a multi-card host, planning fails closed on ambiguous control.
+            let err = serving_lanes(&base_cfg(None, None), &spec, false).unwrap_err();
+            assert!(err.contains(ambiguous), "{err}");
+
+            // PCI-selected 96 GiB card succeeds without touching the global control node.
+            let (bytes96, _) = serving_lanes(&base_cfg(Some("01:00.0"), None), &spec, false).unwrap();
+            assert!(bytes96 > 0 && bytes96 <= limit_of(card96), "bytes96={bytes96}");
+
+            // Spanning unequal cards (96 GiB + 48 GiB) plans against the 48 GiB minimum,
+            // refusing a 35B BF16 load that cannot fit the smaller card.
+            let span_err = serving_lanes(&base_cfg(Some("01:00.0,02:00.0"), None), &spec, false)
+                .expect_err("unequal 96+48 GiB span must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&span_err), "{span_err}");
+            let small_err = serving_lanes(&base_cfg(Some("02:00.0"), None), &spec, false)
+                .expect_err("48 GiB card must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&small_err), "{small_err}");
+
+            // A tighter user cap on the 96 GiB card must be enforced (an ignored cap would fit).
+            let cap40_err = serving_lanes(&base_cfg(Some("01:00.0"), Some(40 * G)), &spec, false)
+                .expect_err("40 GiB user cap must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&cap40_err), "{cap40_err}");
+            let tight_cap = bytes96 - 1;
+            match serving_lanes(&base_cfg(Some("01:00.0"), Some(tight_cap)), &spec, false) {
+                Ok((bytes_capped, _)) => {
+                    assert!(
+                        bytes_capped <= tight_cap,
+                        "tight cap must bound planned bytes: {bytes_capped} > {tight_cap}"
+                    );
+                }
+                Err(e) => assert!(crate::engine::direct_hbm::is_no_room(&e), "{e}"),
+            }
+
+            // Missing PCI card and unreadable control node fail closed before device open.
+            let p_miss = crate::engine::multi_card::pci::PciAddr::parse("09:00.0").unwrap().canonical();
+            let p_dead = crate::engine::multi_card::pci::PciAddr::parse("03:00.0").unwrap().canonical();
+            let miss = serving_lanes(&base_cfg(Some("09:00.0"), None), &spec, false).unwrap_err();
+            assert!(miss.contains(&p_miss) && miss.contains("not found"), "{miss}");
+            let dead = serving_lanes(&base_cfg(Some("03:00.0"), None), &spec, false).unwrap_err();
+            assert!(dead.contains(&p_dead) && dead.contains("HBM size unknown"), "{dead}");
+        });
     }
 }

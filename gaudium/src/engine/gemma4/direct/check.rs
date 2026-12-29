@@ -9,6 +9,7 @@ use super::plan::{prompt_layers, Layout, CHUNK, TILE};
 use super::{kernels::Bind, program::Emit};
 use super::program::{groups, units, Prog, Unit};
 use super::runtime::{Beside, Builder, Probe, Resident};
+use crate::engine::direct_close::{all, both};
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
 use crate::engine::shared::lease::Lease;
@@ -68,8 +69,7 @@ fn matmul(x: &[Vec<f32>], w: &[u8], n: usize, k: usize) -> Reply<Vec<Vec<f32>>> 
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
     let per = n.div_ceil(threads);
-    let mut cols: Vec<Vec<Vec<f32>>> = Vec::new();
-    std::thread::scope(|s| {
+    let cols: Vec<Vec<Vec<f32>>> = crate::threads::scope_result(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
                 let (j0, j1) = (t * per, ((t + 1) * per).min(n));
@@ -88,8 +88,15 @@ fn matmul(x: &[Vec<f32>], w: &[u8], n: usize, k: usize) -> Reply<Vec<Vec<f32>>> 
                 })
             })
             .collect();
-        cols = hs.into_iter().map(|h| h.join().unwrap_or_default()).collect();
-    });
+        hs.into_iter().map(|h| {
+            let cols = crate::threads::wait(h);
+            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            let cols = cols.unwrap_or_default();
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            let cols = cols?;
+            Ok::<_, String>(cols)
+        }).collect()
+    })?;
     Ok((0..x.len()).map(|t| cols.iter().flat_map(|c| c[t].iter().copied()).collect()).collect())
 }
 
@@ -266,8 +273,9 @@ fn rows_of(res: &mut Resident, x: Span, n: usize) -> Reply<Vec<Vec<f32>>> {
 
 /// Runs the check and then a greedy generation of `max_new` tokens; prints one line per result.
 pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Reply<()> {
-    let card = crate::engine::direct_hbm::limit().ok();
-    let adm = admit(cfg, card, false)?;
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
+    let card = crate::engine::direct_hbm::limit_for(cfg)?;
+    let adm = admit(cfg, Some(card), false)?;
     adm.report.log_plan();
     if prompt.is_empty() {
         return Err("the check needs a prompt".into());
@@ -286,9 +294,22 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.beside_bytes(), fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
     let ran = run(&mut res, &owner, (cfg, &files.model), &adm.spec, &d, &ids, rows, &layers, prompt, max_new, &adm.eos);
-    let closed = res.close().map_err(|e| format!("close: {e}"));
+    let closed = res.close();
     owner.live.set_phase("idle", "closed");
-    ran.and(closed)
+    finish_check(ran, closed)
+}
+
+fn finish_check(ran: Reply<()>, closed: super::runtime::Result<()>) -> Reply<()> {
+    both(ran, closed.map_err(|e| format!("close: {e}"))).map_err(|e| e.to_string())
+}
+
+/// Releases every temporary probe after the run or a partial preparation.
+pub(super) fn finish_probes<T, P>(
+    ran: super::runtime::Result<T>,
+    probes: Vec<(P, Vec<String>)>,
+    mut release: impl FnMut(P) -> super::runtime::Result<()>,
+) -> super::runtime::Result<T> {
+    both(ran, all(probes.into_iter().map(|(probe, _)| release(probe))))
 }
 
 /// The layers the check runs alone: a sliding and a global one with keys of their own, and on a model
@@ -402,10 +423,7 @@ fn check_tail(res: &mut Resident, cfg: &EngineConfig, d: &G4Dims, prompt: &[u32]
     };
     let ran = run();
     res.short_tiles = true;
-    for (p, _) in progs {
-        let _ = res.release(p);
-    }
-    ran.map(|()| failed)
+    finish_probes(ran.map(|()| failed).map_err(Into::into), progs, |p| res.release(p)).map_err(e)
 }
 
 /// The logits behind a prompt whose rest runs on a tile of fewer rows, and those of the step after it,
@@ -536,10 +554,7 @@ fn run(res: &mut Resident, owner: &Owner, (cfg, store): (&EngineConfig, &Safeten
     if measured.is_ok() {
         trace(res, lease, &progs);
     }
-    for (p, _) in progs {
-        let _ = res.release(p);
-    }
-    let measured = measured?;
+    let measured = finish_probes(measured.map_err(Into::into), progs, |p| res.release(p)).map_err(|e| e.to_string())?;
     let w = Weights { store, prefix: &spec.text_prefix };
     let x = embed(&w, d, ids)?;
     let mut failed = Vec::new();
@@ -622,6 +637,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_errors_from_temporary_gemma_probes() {
+        let finish = |ran, fail_release| {
+            let mut released = Vec::new();
+            let programs = (0..3).map(|id| (id, Vec::new())).collect();
+            let result = finish_probes(ran, programs, |id| {
+                released.push(id);
+                match (fail_release, id) {
+                    (true, 0) => Err("release first probe".into()),
+                    (true, 2) => Err("release last probe".into()),
+                    _ => Ok(()),
+                }
+            });
+            assert_eq!(released, [0, 1, 2]);
+            result.map_err(|e| e.to_string())
+        };
+        assert_eq!(finish(Ok(42), false), Ok(42));
+        assert_eq!(finish(Err("run probe".into()), false), Err("run probe".into()));
+        assert_eq!(finish(Ok(42), true), Err("release first probe; then release last probe".into()));
+        assert_eq!(
+            finish(Err("prepare next probe".into()), true),
+            Err("prepare next probe; then release first probe; then release last probe".into())
+        );
+    }
+
+    #[test]
+    fn cleanup_errors_from_running_and_closing_the_gemma_check() {
+        assert_eq!(finish_check(Ok(()), Ok(())), Ok(()));
+        assert_eq!(finish_check(Err("layer mismatch".into()), Ok(())), Err("layer mismatch".into()));
+        assert_eq!(finish_check(Ok(()), Err("DMA did not drain".into())), Err("close: DMA did not drain".into()));
+        assert_eq!(
+            finish_check(Err("layer mismatch".into()), Err("DMA did not drain".into())),
+            Err("layer mismatch; then close: DMA did not drain".into())
+        );
+    }
+
+    #[test]
     fn rope_turns_only_the_leading_pairs() {
         let mut x: Vec<f32> = (0..8).map(|i| i as f32 + 1.0).collect();
         let before = x.clone();
@@ -681,5 +732,37 @@ mod tests {
         assert!((y[0] - 3.0 / rms).abs() < 1e-6);
         let (rel, max) = compare(&[vec![1.0, 2.0]], &[vec![1.0, 2.0]]);
         assert_eq!((rel, max), (0.0, 0.0));
+    }
+
+    #[test]
+    fn check_refuses_pci_placement_and_requires_physical_card() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+
+        const G: u64 = 1 << 30;
+        let unequal = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(48 * G))],
+            Ok(Some(std::path::PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(unequal, || {
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.cards = Some("02:00.0".into());
+            let err = check(&cfg, Path::new("h6"), &[1, 2], 4).unwrap_err();
+            assert!(
+                err.contains("GAUDIUM_CARDS") && err.contains("02:00.0"),
+                "in-process Gemma check must refuse PCI placement before planning: {err}"
+            );
+        });
+
+        let cardless = TestFixture::from_cards(&[], Ok(None));
+        with_test_probes(cardless, || {
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.cards = None;
+            cfg.hbm_limit_bytes = Some(48 * G);
+            let err = check(&cfg, Path::new("h6"), &[1, 2], 4).unwrap_err();
+            assert!(
+                err.contains("no card is on this machine"),
+                "live Gemma check must require a physical card: {err}"
+            );
+        });
     }
 }

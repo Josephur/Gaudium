@@ -45,10 +45,10 @@ pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
 
 /// What a start of several lanes is refused for before its worker is started: the options its worker is
 /// not told ([`options`]) and what the owner admits ([`engine::admit_load`]). `nic`: whether it is given a
-/// staged NIC profile. `scales`: whether the table of an FP8 load is read, or measured before the load.
-pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool, scales: crate::engine::first_scales::Scales) -> Reply<()> {
+/// staged NIC profile.
+pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool) -> Reply<()> {
     options(cfg)?;
-    engine::admit_load(cfg, nic, scales)
+    engine::admit_load(cfg, nic)
 }
 
 /// Starts the worker of several lanes, on the staged NIC profile `nic` if one is given.
@@ -58,11 +58,16 @@ pub(crate) fn start_with_grant(
     nic: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     options(cfg)?;
     let vision = engine::vision(cfg)?;
     let images = vision.is_some();
-    // (the worker keeps the positions and has the shelves it is told)
-    let cfg = &engine::kept_config(cfg, nic.is_some())?;
+    // (the worker keeps the positions and has the shelves it is told, and the resolved HBM cap when placed by PCI)
+    let mut cfg = engine::kept_config(cfg, nic.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+    }
+    let cfg = &cfg;
     let taps = engine::taps_of(cfg, nic.is_some())?;
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     let moe = crate::engine::model_spec(&cfg.model_dir)?.is_moe();

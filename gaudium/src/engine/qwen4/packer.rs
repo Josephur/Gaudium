@@ -394,7 +394,7 @@ impl<'a> Qwen4Packer<'a> {
     }
 
     /// The `{128, lmax}` F32 RoPE tables of the shared packer.
-    pub fn build_rope_tables(&self, lmax: usize) -> (Vec<u8>, Vec<u8>) {
+    pub fn build_rope_tables(&self, lmax: usize) -> std::result::Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
         self.base.build_rope_tables(lmax)
     }
 }
@@ -419,6 +419,38 @@ mod tests {
             .iter()
             .map(|&c| f32::from_le_bytes(c))
             .collect()
+    }
+
+    #[test]
+    fn checkpoint_fixtures_qwen4_reads_two_projections_and_a_four_stream_hidden_norm() {
+        use crate::engine::checkpoint_fixtures::bf16s;
+        use crate::engine::test_dir::{write_st, TestDir};
+
+        let dir = TestDir::new("q4head");
+        let mut spec = ModelSpec::from_config_json(&Dims::tiny().config_json(false)).unwrap();
+        spec.text_prefix = "mtp.".into();
+        spec.hidden = 2;
+        write_st(
+            &dir.join("model.safetensors"),
+            &[
+                ("mtp.fc_embedding.weight".into(), "BF16", vec![2, 2], bf16s(&[1, 2, 3, 4])),
+                ("mtp.fc_hidden.weight".into(), "F32", vec![2, 2], f32_bytes(&[5., 6., 7., 8.])),
+                ("mtp.pre_fc_norm_hidden.weight".into(), "BF16", vec![8], bf16s(&[1, 2, 3, 4, 5, 6, 7, 8])),
+                ("mtp.pre_fc_norm_embedding.weight".into(), "BF16", vec![8], bf16s(&[1; 8])),
+            ],
+        );
+        let store = SafetensorsStore::open(&*dir).unwrap();
+        // Use the same host tensor reader as the Direct trunk. No MTP graph or
+        // device naming convention is needed to check the checkpoint layout.
+        let reader = Qwen4Packer::new(&store, &spec);
+        let (h, streams, width) = reader.hc_dims().unwrap();
+        assert_eq!((h, streams, width), (2, 4, 8));
+        assert_eq!(&*reader.bf16("fc_embedding.weight", &[h, h]).unwrap(), bf16s(&[1, 2, 3, 4]));
+        assert_eq!(&*reader.bf16("fc_hidden.weight", &[h, h]).unwrap(), bf16s(&[5, 6, 7, 8]));
+        let hidden = reader.bf16("pre_fc_norm_hidden.weight", &[width]).unwrap();
+        assert_eq!(&*hidden, bf16s(&[1, 2, 3, 4, 5, 6, 7, 8]));
+        let err = reader.bf16("pre_fc_norm_embedding.weight", &[h]).unwrap_err();
+        assert!(err.contains("mtp.pre_fc_norm_embedding") && err.contains("expected [2]"), "{err}");
     }
 
     #[test]
@@ -667,9 +699,9 @@ mod tests {
         assert!(p.pack_weight("L0_bogus").is_err());
         assert!(p.pack_weight("bogus").is_err());
         // RoPE tables are the shared packer's
-        let (c, sn) = p.build_rope_tables(4);
+        let (c, sn) = p.build_rope_tables(4).unwrap();
         assert_eq!((c.len(), sn.len()), (128 * 4 * 4, 128 * 4 * 4));
-        assert_eq!((c.clone(), sn.clone()), p.base.build_rope_tables(4));
+        assert_eq!((c.clone(), sn.clone()), p.base.build_rope_tables(4).unwrap());
         syn.cleanup();
     }
 

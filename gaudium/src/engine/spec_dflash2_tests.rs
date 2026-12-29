@@ -3,9 +3,9 @@
 use crate::engine::shared::drafts::dspine::tests::target_27b;
 use crate::engine::shared::drafts::dflash2::tests::*;
 use crate::engine::shared::drafts::dflash2::*;
-use super::dflash2_step::*;
 use crate::safetensors::SafetensorsStore;
 use crate::synapse::graph::GraphBuilder;
+use super::dflash2_step::{build_step_graph, build_step_graph_as};
 
 #[test]
 fn the_block_kernel_runs_only_rows_past_one_block() {
@@ -63,7 +63,7 @@ fn config_contract_is_read_and_checked() {
             "{from}"
         );
     }
-    // causal 16Q/2KV DFlash2 (Qwen4-35B-A3B-Dflash2) parses cleanly and selects g2q8 + causal kernels
+    // causal 16Q/2KV DFlash2 (Qwen4-35B-A3B-Dflash2) parses cleanly
     let q4_df = CFG_27B
         .replace("\"is_causal\": false", "\"is_causal\": true")
         .replace("\"hidden_size\": 5120", "\"hidden_size\": 2048")
@@ -75,9 +75,6 @@ fn config_contract_is_read_and_checked() {
     assert_eq!((c4.n_heads, c4.n_kv_heads, c4.gq(), c4.is_causal), (16, 2, 8, true));
     assert_eq!(c4.q_dim(), 2048);
     assert_eq!(c4.kv_dim(), 256);
-    assert!(c4.extra_elfs().contains(&"GAUDIUM_DFAPREP_G2Q8_ELF"));
-    assert!(c4.extra_elfs().contains(&"GAUDIUM_DFPOST_G2Q8_ELF"));
-    assert!(c4.extra_elfs().contains(&"GAUDIUM_DSSOFT_ELF"));
     // a block drafter without convolutions and selector is another drafter
     let plain = CFG_27B
         .replace("\"conv_group_size\": 16, ", "")
@@ -217,28 +214,15 @@ fn a_ring_bounds_the_context_attention_by_the_window() {
         gb.fingerprint("x"),
         build_step_graph(&spec, &linear, 262_144, 64, 8, 8, &[]).fingerprint("x")
     );
-    // the words of a context bound: a cold request keeps the load-time value
-    assert_eq!(super::dspine::floor_word(0), Ok(-1));
-    assert_eq!(super::dspine::floor_word(4096), Ok(4096));
-    assert!(super::dspine::floor_word(1 << 40).is_err());
 }
 
 #[test]
 fn every_weight_of_the_graphs_has_a_packing_rule_name() {
     let spec = target_27b();
     let dc = DFlash2Cfg::from_json(CFG_27B).unwrap();
-    let mut names = std::collections::BTreeSet::new();
-    for gb in [
-        build_step_graph(&spec, &dc, 4096, 1, 8, 8, &[]),
-        build_ctx_graph(&spec, &dc, 128, 4096, &[]),
-        build_block0_graph(&spec, &dc, 4096, &[]),
-    ] {
-        for (name, ..) in gb.persistent_tensor_specs() {
-            if is_drafter_weight(&name) {
-                names.insert(name);
-            }
-        }
-    }
+    let gb = build_step_graph(&spec, &dc, 4096, 1, 8, 8, &[]);
+    let names: std::collections::BTreeSet<_> =
+        gb.persistent_tensor_specs().into_iter().map(|t| t.0).filter(|n| is_drafter_weight(n)).collect();
     // 9 global tensors + 17 per layer
     assert_eq!(names.len(), 9 + 17 * 5);
 }

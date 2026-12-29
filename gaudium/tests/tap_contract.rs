@@ -9,7 +9,7 @@
 //! 2. A described family's `TapModel` is refused by `TapModel::check` (tensor names, head shape,
 //!    hidden rows), or a family is both described and listed as pending.
 //! 3. A live engine (`impl GenEngine for ...` under `src/engine/`, excluding `mock.rs` and test
-//!    modules) neither runs Direct step taps (`insight::direct::DirectTaps`) nor is listed as pending, or a
+//!    modules) neither runs the shared taps (`insight::Taps` or `insight::direct::DirectTaps`) nor is listed as pending, or a
 //!    pending engine does not refuse a feature through `options::untapped_engine`.
 
 use std::collections::BTreeSet;
@@ -251,7 +251,7 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
                 assert_models("Gemma4", family, &s, &[gemma4::tap_model(&s).expect("Gemma 4 dims")]);
             }
             ModelFamily::Gemma4Assistant => {
-                // Drafter-only checkpoint, loaded inside `Gemma4Engine`: it serves no request of
+                // Drafter-only checkpoint, loaded beside a Gemma 4 model: it serves no request of
                 // its own, so it has no step taps.
                 assert!(insight::pending(family).is_none());
             }
@@ -279,6 +279,10 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
 
 #[path = "support/live_engines.rs"]
 mod engines;
+#[path = "support/ownership_tokens.rs"]
+mod ownership_tokens;
+#[path = "support/production_code.rs"]
+mod production_code;
 
 /// The engine modules a pending family's models load into.
 fn pending_module(family: ModelFamily) -> &'static str {
@@ -330,9 +334,66 @@ fn assert_on_lane_taps(family: &str, binding: &str, owners: &[&str]) {
         owner.contains("fn tell(&mut self, event: LaneEvent<'_>)") && owner.contains(".told("),
         "the lanes of `{family}` never hand the shared readers what the lane loop tells"
     );
-    assert!(owner.contains("LaneTaps::close") || owner.contains("readers.map(|r| Ok(r.close()?))"), "the lanes of `{family}` never close their readers");
+    assert!(owners.iter().any(|src| closes_lane_taps(src)), "the lanes of `{family}` never close their readers");
     for own in ["begin_with_keys(", "completed_keys(", "DirectStep {", "nic::radar::", "nic::probes::Probes"] {
         assert!(!binding.contains(own) && !owner.contains(own), "the lanes of `{family}` reach past the shared tap interface (`{own}`)");
+    }
+}
+
+/// Whether code that is not only for tests calls the shared close.
+fn closes_lane_taps(src: &str) -> bool {
+    let owner = production_code::production(src);
+    ["LaneTaps::close(", ".map(LaneTaps::close", ".map_or(Ok(()), LaneTaps::close"].iter().any(|call| {
+        let call: Vec<_> = ownership_tokens::tokens(call).into_iter().map(|(token, _)| token).collect();
+        owner.windows(call.len()).any(|at| at == call)
+    })
+}
+
+#[test]
+fn lane_tap_close_guard_requires_a_production_call() {
+    let missing = r#"
+        fn retire(readers: Option<LaneTaps>) {
+            drop(readers);
+            // readers.map(LaneTaps::close);
+            let _ = "readers.map(LaneTaps::close)";
+        }
+        #[cfg(test)]
+        mod tests { fn retire(readers: Option<LaneTaps>) { readers.map(LaneTaps::close); } }
+        #[cfg(test)]
+        #[test]
+        fn close() { LaneTaps::close(readers); }
+    "#;
+    assert!(!closes_lane_taps(missing));
+    assert!(closes_lane_taps(&format!("{missing}\nfn retire_readers() {{ readers.map(LaneTaps::close); }}")));
+    assert!(closes_lane_taps("fn retire_readers() { readers.map_or(Ok(()), LaneTaps::close); }"));
+}
+
+/// Whatever a test-only attribute stands on is skipped whole, whatever commas and braces its signature has, and
+/// nothing behind it is.
+#[test]
+fn lane_tap_close_guard_skips_whole_test_only_items() {
+    const CALL: &str = "readers.map(LaneTaps::close)";
+    let decoys = [
+        format!("#[cfg(test)] fn close(readers: R) -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(test)] fn close<A, B>(readers: R) {{ {CALL}; }}"),
+        format!("#[cfg(test)] pub(crate) const fn close<A, B>() -> Result<(A, B), String> where A: Into<B>, B: Of<A, {{ N }}> {{ {CALL} }}"),
+        format!("#[cfg(test)] #[allow(dead_code, unused)] pub async unsafe fn close() -> Map<A, B> {{ {CALL} }}"),
+        format!("#[test] fn close() -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(all(feature = \"x\", test))] fn close() -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(test)] impl Of<A, B> for Map<A, B> {{ fn close() {{ {CALL}; }} }}"),
+        format!("#[cfg(test)] const CLOSE: Of<A, B> = Of {{ a, b: |readers| {CALL} }};"),
+        format!("#[cfg(test)] use a::{{b, c}}; #[cfg(test)] type Of = fn(A, B) -> Result<(), String>; #[cfg(test)] static X: F = |r: Of<A, B>| {CALL};"),
+        format!("fn f() {{ #[cfg(test)] let closed: Result<(), String> = if x {{ {CALL} }} else {{ {CALL} }}; }}"),
+        format!("fn f() {{ #[cfg(test)] if x {{ a }} else {{ {CALL}; }} }}"),
+        format!("fn f() {{ match x {{ #[cfg(test)] A(b, c) => of::<A, B>({CALL}), _ => () }} }}"),
+        format!("struct S {{ #[cfg(test)] f: Map<A, B> }} #[cfg(test)] macro_rules! close {{ () => {{ {CALL} }}; }}"),
+    ];
+    for decoy in &decoys {
+        assert!(!closes_lane_taps(decoy), "{decoy}");
+        assert!(closes_lane_taps(&format!("{decoy} fn retire() -> Result<(), String> {{ {CALL} }}")), "{decoy}");
+    }
+    for real in ["#[cfg(any(test, x))] fn close() { CALL; }", "#[cfg(not(test))] fn close() { CALL; }", "struct S { #[cfg(test)] a: Map<A, B>, b: u8 } fn f(#[cfg(test)] a: A, b: B) { CALL; }", "fn f() { #[cfg(test)] assert!(a, b); CALL; }"] {
+        assert!(closes_lane_taps(&real.replace("CALL", CALL)), "{real}");
     }
 }
 
@@ -376,9 +437,10 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert_eq!(owner.matches("t.begin(0, p.insight.clone(), self.in_place(report.reused_tokens))").count(), 2);
             assert!(owner.contains("tap.previous(self.s, 0, pos as u64)?") && owner.contains("overlap_radar(previous_keys.take()"));
             assert!(owner.contains("delivery.finish()") && owner.contains("host.while_delivering("));
-            assert!(nic.contains("DirectPlan::for_lanes("));
+            assert!(nic.contains("DirectPlan::select(") && nic.contains("capture_plan(model, lanes)?"));
             assert_on_shared_taps(module, &nic, &[&owner]);
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
+            assert!(owner.contains("nic::bind_capture(") && link.contains("Ask::with_decode_capture"));
             continue;
         }
         if module == "direct_worker" {
@@ -487,13 +549,13 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             }
             continue;
         }
-        let tapped = src.contains("insight::direct::");
+        let tapped = src.contains("insight::Taps");
         if pending.contains(module.as_str()) {
-            assert!(!tapped, "live engine `{module}` runs Direct taps: take it off engine::insight::PENDING");
+            assert!(!tapped, "live engine `{module}` runs the shared taps: take it off engine::insight::PENDING");
         } else {
             assert!(
                 tapped,
-                "live engine `{module}` ({}) neither runs Direct step taps (engine::insight::direct) nor is \
+                "live engine `{module}` ({}) neither runs the shared step taps (engine::insight::Taps) nor is \
                  listed in engine::insight::PENDING",
                 src_path.display()
             );

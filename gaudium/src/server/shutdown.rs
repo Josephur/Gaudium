@@ -74,21 +74,27 @@ pub(super) const ACCEPT_WAIT_MS: i32 = 200;
 /// Serve real text models on Direct using the same automatic selection as
 /// the CLI. Call run_routed_server for per-family H6 files and NIC profiles.
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
-    if cfg.mock_engine.is_none() && !cfg.models.is_empty() {
-        // The registry can supply a drafter of its own. With fixed settings
-        // reject orphaned widths before opening checkpoint metadata.
-        if !registry::managed() {
-            check_draft_k_target(&cfg)?;
+    if cfg.mock_engine.is_none() {
+        let managed = registry::managed();
+        if !cfg.models.is_empty() {
+            // The registry can supply a drafter of its own. With fixed settings
+            // reject orphaned widths before opening checkpoint metadata.
+            if !managed {
+                check_draft_k_target(&cfg)?;
+            }
+            let mut ids = Default::default();
+            complete_direct_selection(&cfg.models, &mut ids)?;
+            if ids.iter().any(|group| !group.is_empty()) {
+                let h6 = crate::engine::direct_target::default_h6()
+                    .ok_or("Direct needs an H6 file. Set GAUDIUM_H6")?;
+                let owners = ids.each_ref().map(|group| (!group.is_empty()).then(|| DirectAliases {
+                    ids: group, h6: h6.clone(), profile: None,
+                }));
+                return run_routed_server(cfg, owners, None, None);
+            }
         }
-        let mut ids = Default::default();
-        complete_direct_selection(&cfg.models, &mut ids)?;
-        if ids.iter().any(|group| !group.is_empty()) {
-            let h6 = std::env::var_os("GAUDIUM_H6").filter(|p| !p.is_empty())
-                .ok_or("Direct needs an H6 file. Set GAUDIUM_H6")?;
-            let owners = ids.each_ref().map(|group| (!group.is_empty()).then(|| DirectAliases {
-                ids: group, h6: PathBuf::from(&h6), profile: None,
-            }));
-            return run_routed_server(cfg, owners, None, None);
+        if managed {
+            return direct::run_managed_server(cfg);
         }
     }
     let mut cfg = cfg;
@@ -132,6 +138,15 @@ pub(super) fn accept_connections<S: Send + Sync + 'static>(state: &Arc<S>, liste
 }
 
 pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
+    run_server_with_selection(cfg, comparison, None)
+}
+
+pub(super) fn run_server_with_selection(
+    cfg: ServerConfig,
+    comparison: Option<direct::Comparison>,
+    selection: Option<direct::Selection>,
+) -> Result<(), String> {
+    super::say_build();
     struct WatchCleanup;
     impl Drop for WatchCleanup {
         fn drop(&mut self) {
@@ -144,23 +159,11 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (cfg, images) = images::split(cfg)?;
-    check_draft_k_target(&cfg)?;
-    check_draft_format(&cfg)?;
-    check_second_drafter(&cfg)?;
+    check_startup_drafters(&cfg)?;
     check_bucket_targets(&cfg)?;
     fault_exit::check(&cfg)?;
     if let Some(dir) = &cfg.exit_on_card_fault {
         crate::engine::direct_restarts::keep_in(dir, cfg.port);
-    }
-    let cache = server_recipe_cache(&cfg);
-    validate_recipe_preparation(
-        cfg.recipe_preparation,
-        cfg.mock_engine.is_some(),
-        cache.is_enabled(),
-        crate::synapse::placement::dir().is_some(),
-    )?;
-    if cfg.mock_engine.is_none() {
-        reclaim_recipe_staging(&cache);
     }
     // Settings that can refuse the start are checked before anything is loaded.
     let mut proxy = proxy::McpProxy::new(&cfg.mcp_proxy, cfg.api_key.is_some())?;
@@ -304,13 +307,13 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
         // `--max-ctx` (or the model's own `--model-ctx`), the total of its parallel slots: each
         // slot's share, clamped to the model's own limit.
         let budget = ctx_budget::CtxBudget::of(&cfg, &entry.id);
+        let max_ctx = admission::served_max_ctx_over(&cfg, &entry.id, &entry.dir, budget);
         if !embed_settings_of(&cfg, &entry.id, &spec).is_ok_and(|(emb, _, _)| emb) {
             budget.per_slot().map_err(|e| format!("model '{}': {e}", entry.id))?;
-            if let Some(line) = budget.log_line(&entry.id) {
+            if let Some(line) = budget.log_line(&entry.id, max_ctx) {
                 eprintln!("{line}");
             }
         }
-        let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
         let mut vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
         // the graph engine of Gemma 4 reads images only
@@ -363,16 +366,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 a.budget.request_tokens,
             );
         }
-        let (is_embedding, embed_batch, pooling) = embed_settings_of(&cfg, &entry.id, &spec)?;
+        let (is_embedding, embed_batch, pooling, cards) = check_model_cards(&cfg, &entry.id, &spec)?;
         // (a Direct owner states the formats it embeds in itself)
         if is_embedding && cfg.per_model.iter().all(|(id, own)| *id != entry.id || own.direct_family.is_none()) {
             let (plan, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
             crate::engine::fp8_graph::require_bf16(&plan, "embedding")
                 .map_err(|e| format!("model '{}': {e}", entry.id))?;
-        }
-        let cards = cards_of(&cfg, &entry.id).map_err(|e| format!("model '{}': {e}", entry.id))?;
-        if cards > 1 && is_embedding {
-            return Err(format!("model '{}': an embedding model runs on one card, not on the {cards} of --cards", entry.id));
         }
         // (every card runs the lanes asked for)
         let lanes = lanes_of(&cfg, &entry.id, &spec) * cards;
@@ -441,19 +440,24 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // A context no load can run is refused here, not on the first request for the model.
     let mut refused = Refusals::new();
     if cfg.mock_engine.is_none() {
-        let card_hbm = context::capacity(&cfg)?;
         let resident = match &comparison {
             Some(direct::Comparison::Direct(owner)) => Some(owner.resident_bytes),
             Some(direct::Comparison::DSpine {resident_bytes,..}) => Some(*resident_bytes),
             _ => None,
         };
         if let Some(planned) = resident {
+            if let Some(entry) = cfg.models.first() {
+                let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
+                let (qcfg, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
+                crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
+            }
+            let card_hbm = context::default_capacity(&cfg)?;
             if let Some(capacity) = card_hbm.map(crate::engine::direct_hbm::limit_of).filter(|&n| n < planned) {
                 return Err(format!("Direct-SCAL needs {planned} HBM bytes, and a load may use {capacity}"));
             }
             eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
         } else {
-            refused = launch_checks(&cfg, card_hbm, comparison.as_ref())?;
+            refused = launch_checks_with(&cfg, comparison.as_ref(), &context::capacity_for)?;
         }
     }
 
@@ -500,6 +504,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    let addr = if cfg.port == 0 {
+        listener.local_addr().map_err(|e| format!("bound address: {e}"))?.to_string()
+    } else {
+        addr
+    };
     let _ = listener.set_nonblocking(true);
 
     let n_models = models.len();
@@ -508,6 +517,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let dfusion = fusion::open(&cfg, &models, comparison.as_ref(), &refused)?;
     registry::commit()?;
+    // TODO(rusty-bends-overhaul): only publish the routed owner and formats after the listener
+    // has been reserved and the configuration has passed startup checks.
+    if let Some(selection) = selection {
+        formats::note_served(&cfg);
+        direct::install_selection(selection);
+    }
     let state = Arc::new(AppState {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         images,
@@ -547,7 +562,6 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             prefix: None,
             host_tier: None,
             idle_due: false,
-            decode_recipes: VecDeque::new(),
             insight_off: vec![None; n_models],
             teardown_failed: None,
         }),
@@ -619,33 +633,15 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         turn_prefill::spawn(Arc::clone(&state), crate::signals::term_requested).map_err(|e| format!("start the turn prefill: {e}"))?;
     }
 
-    let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle || state.dfusion.is_some() {
-        Some(spawn_idle_recipe_worker(Arc::clone(&state), crate::signals::term_requested)?)
-    } else {
-        None
-    };
-
-    // The recipe-cache trim starts once the first load has taken (and marked) its recipes, so it
-    // never races that load for an entry; with --lazy it starts now.
-    let (trim_start, trim_wait) = std::sync::mpsc::channel::<()>();
-    if let Some(trim) = cfg.cache_trim.clone() {
-        if let Err(e) = crate::synapse::recipe_trim::spawn_server_trim(trim, trim_wait) {
-            eprintln!("[server] recipe cache trim not started: {e}");
-        }
-    }
+    let fusion_worker = fusion::spawn_idle_worker(&state, crate::signals::term_requested)?;
 
     // Optional eager warm-up in a background thread so HTTP/UI responds immediately!
     if let Some(first) = state.ask_first_load(first_load::restored(), cfg.lazy) {
         let st = Arc::clone(&state);
         thread::Builder::new()
             .name("gaudium-eager-load".into())
-            .spawn(move || {
-                st.load_first(first);
-                let _ = trim_start.send(());
-            })
+            .spawn(move || st.load_first(first))
             .ok();
-    } else {
-        drop(trim_start);
     }
 
     // Card power, temperature and utilization for the readout (`--card-telemetry`), sampled
@@ -737,16 +733,16 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     );
 
     accept_requests(&state, &listener);
-    shut_down(&state, &listener, recipe_worker)
+    shut_down(&state, &listener, fusion_worker)
 }
 
 /// The end of a server that was asked to stop, or leaves. It says how it is until then, and ends by its
 /// limit whatever hangs.
-pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     let stopped = state.fault_exit.stop();
     let deadline = fault_exit::Deadline::new(state, stopped);
     let ends = AtomicBool::new(false);
-    thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         s.spawn(|| accept_while(state, listener, || !ends.load(Ordering::Acquire)));
         s.spawn(|| fault_exit::end_replies(state, stopped, &ends));
         // (also behind a panic, which would else wait for that thread for good)
@@ -757,7 +753,7 @@ pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, recipe_wo
             }
         }
         let _ends = Ends(&ends);
-        let released = close_all(state, recipe_worker);
+        let released = close_all(state, fusion_worker);
         // (before the server leaves the queue of the card: its worker may still hold it)
         crate::engine::direct_left::outlive();
         deadline.waited();
@@ -779,10 +775,10 @@ pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, recipe_wo
 
 /// Closes the engine and whatever else the server runs. A panic in it, or a request that a panic ended,
 /// leaves no engine open: its worker would never be asked to close the card.
-pub(super) fn close_all(state: &Arc<AppState>, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let failed = |_| Err("the shutdown failed with a panic".to_string());
-    let released = catch_unwind(AssertUnwindSafe(|| close_in_order(state, recipe_worker))).unwrap_or_else(failed);
+    let released = catch_unwind(AssertUnwindSafe(|| close_in_order(state, fusion_worker))).unwrap_or_else(failed);
     if released.is_err() {
         let last = catch_unwind(AssertUnwindSafe(|| {
             let _stop = state.held(&state.turn.load_stop).claim();
@@ -802,19 +798,18 @@ pub(super) fn close_all(state: &Arc<AppState>, recipe_worker: Option<thread::Joi
     released
 }
 
-pub(super) fn close_in_order(state: &Arc<AppState>, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     state.fault_exit.begin();
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
-    // A recipe worker may be running turn prefill. Signal its cancellation before joining
-    // the worker, which still finishes any recipe compile already in progress.
+    // Interrupt any lesson or turn prefill before joining the DFusion worker.
     let _shutdown_claim = state.cancel_turn_prefill();
     state.hub.close();
     if let Some(cq) = &state.card {
         // no load starts from here on (the park below waits for one that runs)
         cq.stop();
     }
-    if let Some(worker) = recipe_worker {
-        let _ = worker.join();
+    if let Some(worker) = fusion_worker {
+        let _ = crate::threads::wait(worker);
     }
     let released = state.park(false, "server shutdown");
     if let Some((_, runtime)) = &state.dfusion {

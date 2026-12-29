@@ -24,15 +24,16 @@
 //! BF16 / f32.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
-
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 use crate::engine::{GenEngine, GenParams, GenReport};
 use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
+use crate::graph::{
+    ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params},
+    DataType as SynDataType, GraphBuilder, TensorId,
+};
+use crate::synapse::device::HpuDevice;
 
 /// `CAST_ROUND_HALF_NE` of `ns_ConvertToFp8::Params::round_mode`.
 const CAST_ROUND_HALF_NE: u32 = 0;
@@ -540,6 +541,8 @@ pub trait MeasuresScales {
     fn measure(&mut self, prompt: &[i32], cancel: &AtomicBool) -> Result<GenReport, String>;
     /// What was measured so far (`None`: this load measures nothing).
     fn measured(&self) -> Option<ActCalibrator>;
+    /// Where the drop of this load says that it did not close cleanly, as [`GenEngine::teardown_status`].
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>>;
 }
 
 impl MeasuresScales for Box<dyn GenEngine> {
@@ -551,16 +554,22 @@ impl MeasuresScales for Box<dyn GenEngine> {
     fn measured(&self) -> Option<ActCalibrator> {
         self.fp8_calibration()
     }
+
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+        (**self).teardown_status()
+    }
 }
 
 /// Running maxima of the GEMM input sites of a calibration pass (BF16 graphs, prefill only).
 ///
-/// Each site's scale is `k = floor(log2(240 / (amax * ACT_MARGIN)))`.
+/// After each prefill layer launch the engine hands the layer's site buffers to
+/// [`ActCalibrator::observe`]; a site's scale is `k = floor(log2(240 / (amax * ACT_MARGIN)))`.
 #[derive(Clone, Debug, Default)]
 pub struct ActCalibrator {
     sites: BTreeMap<String, ActScale>,
     sizes: BTreeMap<String, Sizes>,
     rows_seen: u64,
+    host: Vec<u8>,
     non_finite: Option<String>,
     keeps_mlp: bool,
 }
@@ -597,6 +606,29 @@ impl ActCalibrator {
         e.amax = e.amax.max(amax);
         e.rms = e.rms.max(rms);
         e.k = ActScale::compute_k(e.amax, ACT_MARGIN);
+    }
+
+    /// Reads the bf16 buffer `{features, rows}` at `hbm_addr` back from the card and folds it into
+    /// `site`. The caller has synchronised the compute stream.
+    pub fn observe(
+        &mut self,
+        dev: &HpuDevice,
+        site: &str,
+        hbm_addr: u64,
+        features: u64,
+        rows: u64,
+    ) -> Result<(), String> {
+        let bytes = (features * rows * 2) as usize;
+        let mut host = std::mem::take(&mut self.host);
+        host.resize(bytes, 0);
+        let res = dev
+            .copy_d2h_sync(hbm_addr, &mut host[..bytes])
+            .map_err(|e| format!("calibration read of site {site}: {e}"));
+        if res.is_ok() {
+            self.observe_bytes(site, &host[..bytes]);
+        }
+        self.host = host;
+        res
     }
 
     /// Counts the prompt rows a pass contributed (reported with the table).

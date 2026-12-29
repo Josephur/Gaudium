@@ -1,0 +1,29 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# `src/` holds links to the engine's planner (gaudium/src/engine), this program's own words, and
+# `bounds.rt`, the only file with contracts. The edition is the engine's.
+#
+# Both targets are one crate of the same files. `tools/rattle/prove` reads a library's theorem, so
+# `direct_planner` is what it checks. `direct_planner.program` is the proved executable: its build
+# ends with the verdict of the whole program.
+rattle_library(
+    name = "direct_planner",
+    crate_edition = "2021",
+    crate_features = ["proved-bounds"],
+    root = "src/main.rs",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "direct_planner.program",
+    crate_edition = "2021",
+    crate_features = ["proved-bounds"],
+    root = "src/main.rs",
+    deps = ["@rattle//library/std"],
+)
+
+# The `#[test]` functions of the engine's three files, run as OpenRattle compiles them.
+rattle_test(
+    name = "direct_planner_test",
+    crate = ":direct_planner",
+)

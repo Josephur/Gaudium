@@ -10,8 +10,7 @@
 //!
 //! - **One matrix per load.** Which one is the verified `lm_head_plan` (the request, tied
 //!   embeddings, the engine family, the trunk's precision); every recipe of the load reads it
-//!   through [`add_lm_head`], and the load is refused by the verified `lm_head_set_ok` when its
-//!   recipes disagree. The K=0 readout, the verify steps and a drafter that shares the full
+//!   through [`add_lm_head`]. The K=0 readout, the verify steps and a drafter that shares the full
 //!   readout then read the same bytes, so the FP8 head's K=0 stream is the reference of its
 //!   speculation (a precision of its own: not the BF16 head's stream).
 //! - **Weights.** One scale per vocabulary row: a power of two (`fp8`, an exact dequantising
@@ -27,9 +26,8 @@
 
 use crate::fp8::{ActScale, FP8_MAX};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::verified::{lm_head_is_fp8, lm_head_plan, lm_head_refused, lm_head_set_ok, LmHeadPlan};
+use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
+use crate::verified::{lm_head_is_fp8, lm_head_plan, lm_head_refused, LmHeadPlan};
 
 /// The BF16 readout matrix `{H, V}` of an untied model.
 pub const BF16_NAME: &str = "W_lm";
@@ -162,6 +160,7 @@ pub fn weight_name(spec: &ModelSpec) -> &'static str {
 }
 
 /// Every device tensor the readout GEMM binds besides its input and output.
+#[cfg(test)]
 pub fn device_tensors(spec: &ModelSpec) -> &'static [&'static str] {
     if spec.tie_word_embeddings {
         &["embed_table"]
@@ -220,56 +219,6 @@ pub(crate) fn add_lm_head(
     )
 }
 
-/// Which readout matrices the recipes of a load bind as device tensors: gathered while the
-/// recipes are built, checked once before the memory plan is made ([`Self::check`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BoundHead {
-    /// A recipe binds the BF16 readout matrix [`BF16_NAME`].
-    pub bf16: bool,
-    /// A recipe binds the FP8 codes [`FP8_NAME`].
-    pub codes: bool,
-}
-
-impl BoundHead {
-    /// Notes one persistent tensor name of a recipe.
-    pub fn note(&mut self, name: &str) {
-        self.bf16 |= name == BF16_NAME;
-        self.codes |= name == FP8_NAME;
-    }
-
-    /// Notes every persistent tensor of a graph.
-    pub fn note_graph(&mut self, gb: &GraphBuilder) {
-        for (name, ..) in gb.persistent_tensor_specs() {
-            self.note(&name);
-        }
-    }
-
-    pub fn merge(&mut self, other: BoundHead) {
-        self.bf16 |= other.bf16;
-        self.codes |= other.codes;
-    }
-
-    /// Refuses a load whose recipes do not agree on the readout matrix (the verified
-    /// `lm_head_set_ok`): the K=0 readout, the verify steps and the drafters that share the
-    /// readout must read the one matrix the load runs.
-    pub fn check(&self, spec: &ModelSpec) -> Result<(), String> {
-        if lm_head_set_ok(spec.lm_head.is_fp8(), self.bf16, self.codes) {
-            return Ok(());
-        }
-        let bound = match (self.bf16, self.codes) {
-            (true, true) => "both W_lm and W_lm8",
-            (true, false) => "W_lm",
-            (false, true) => "W_lm8",
-            (false, false) => "no readout matrix",
-        };
-        Err(format!(
-            "readout matrix: the load runs the {} head, but its recipes bind {bound}: every \
-             recipe must read the one matrix",
-            spec.lm_head.name()
-        ))
-    }
-}
-
 /// The gain the final norm multiplies its normalised rows by: `w`, or `1 + w` for the
 /// zero-centred norm.
 fn gain(w: f32, norm_plus1: bool) -> f32 {
@@ -286,6 +235,7 @@ fn gain(w: f32, norm_plus1: bool) -> f32 {
 /// (one element holding all of the row's energy), so the norm's output is bounded by
 /// `sqrt(H) * max_i |g_i|`. The scale is the largest `2^k` that keeps this bound on the FP8
 /// grid; the entry's `amax` is the bound.
+#[cfg(test)]
 pub fn cast_scale(w_final: &[f32], norm_plus1: bool) -> Result<ActScale, String> {
     cast_scale_for_hidden(w_final, w_final.len(), norm_plus1)
 }
@@ -451,10 +401,6 @@ mod tests {
         let guid = |g: &str| views.iter().filter(|n| n.guid == g).count();
         assert_eq!(guid("convert_to_fp8_bf16"), 1);
         assert_eq!(guid("fp8_gemm_bf16"), 2);
-        let mut b = BoundHead::default();
-        b.note_graph(&gb);
-        assert_eq!(b, BoundHead { bf16: false, codes: true });
-        b.check(&s).unwrap();
 
         // the BF16 twin: one plain GEMM over W_lm, none of the FP8 tensors
         s.lm_head = LmHeadPrecision::Bf16;
@@ -464,25 +410,16 @@ mod tests {
         let p = gb.persistent_tensor_specs();
         assert_eq!(find(&p, BF16_NAME), Some((SynDataType::Bf16, vec![hid, vocab], hid * vocab * 2)));
         assert!(p.iter().all(|s| !is_fp8_tensor(&s.0)));
-        let mut b = BoundHead::default();
-        b.note_graph(&gb);
-        assert_eq!(b, BoundHead { bf16: true, codes: false });
-        b.check(&s).unwrap();
     }
 
-    /// Every recipe family of the Qwen3-family engine reads the load's one matrix: under the FP8
+    /// Every step graph of the Qwen3 family reads the load's one matrix: under the FP8
     /// head none binds `W_lm` and each readout binds the codes, row scales and cast scales; under
     /// the default head none binds an FP8 readout tensor. A DSpine drafter's serial tail reads
     /// BF16 rows on the device, so it binds its own copy (`ds_W_lm`) beside the codes.
     #[test]
-    fn every_recipe_family_reads_the_loads_one_matrix() {
-        use crate::engine::qwen3::lanes_rt::build_batched_step_graph;
-        use crate::engine::qwen3::spec::lanes::{build_batched_spec_step_graph, LaneDraft};
+    fn every_step_graph_reads_the_loads_one_matrix() {
         use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dflash2_step, dspine, mtp, tree_step};
-        use crate::engine::qwen3::{
-            build_decode_step_graph, build_head_t1_graph, build_sampled_decode_step_graph,
-            build_sampled_head_t1_graph,
-        };
+        use crate::engine::qwen3::build_decode_step_graph;
 
         let dsc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();
         let mut dfc = dflash2::DFlash2Cfg::from_json(dflash2::tests::CFG_27B).unwrap();
@@ -492,12 +429,9 @@ mod tests {
         let shape = crate::tree::parse_tree_spec("4:1-2@2").unwrap();
 
         // (label, graph, reads the full readout through the target's matrix)
-        let graphs = |s: &ModelSpec| -> Vec<(&'static str, GraphBuilder)> {
+        let graphs = |s: &ModelSpec| -> Vec<(&'static str, crate::synapse::graph::GraphBuilder)> {
             vec![
-                ("head", build_head_t1_graph(s)),
-                ("sampled head", build_sampled_head_t1_graph(s, &[])),
                 ("step", build_decode_step_graph(s, 16384, 1, &[])),
-                ("sampled step", build_sampled_decode_step_graph(s, 16384, 1, &[])),
                 ("verify", build_spec_step_graph(s, 16384, 1, 8, 16, None, &[])),
                 ("dspine", build_spec_step_graph(s, 16384, 1, 8, 16, Some(&dsc), &[])),
                 ("dflash2", dflash2_step::build_step_graph(s, &dfc, 16384, 1, 8, 8, &[])),
@@ -507,25 +441,6 @@ mod tests {
                 ("mtp first", mtp::build_first_graph(s, 16384, 1, 3, 0, None, &[])),
                 ("tree", tree_step::build_step_graph(s, 16384, 1, &shape, 7, None, &[])),
                 ("tree mtp", tree_step::build_step_graph(s, 16384, 1, &shape, 7, Some(0), &[])),
-                ("lanes", build_batched_step_graph(s, 16384, 1, 3, &[], false)),
-                (
-                    "lanes dspine",
-                    build_batched_spec_step_graph(
-                        s, 16384, 1, &[8, 8], 16, &LaneDraft::DSpine(dsc.clone()), &[], false,
-                    ),
-                ),
-                (
-                    "lanes dflash2",
-                    build_batched_spec_step_graph(
-                        s, 16384, 1, &[8, 8], 8, &LaneDraft::DFlash2(dfc.clone()), &[], false,
-                    ),
-                ),
-                (
-                    "lanes mtp",
-                    build_batched_spec_step_graph(
-                        s, 16384, 1, &[4, 4], 7, &LaneDraft::Mtp { kd: 3, nvd: 0 }, &[], false,
-                    ),
-                ),
             ]
         };
         let names = |gb: &GraphBuilder| -> Vec<String> {
@@ -535,7 +450,6 @@ mod tests {
 
         let mut fp8 = spec_of(ModelFamily::Qwen35Dense, false, true);
         resolve(LmHeadPrecision::Fp8, &mut fp8, false).unwrap();
-        let mut all = BoundHead::default();
         for (label, gb) in graphs(&fp8) {
             let n = names(&gb);
             assert!(!has(&n, BF16_NAME), "{label}: binds the BF16 matrix");
@@ -546,17 +460,11 @@ mod tests {
             let views = gb.node_io_views();
             let casts = views.iter().filter(|v| v.name.ends_with("_lmcast")).count();
             assert!(casts >= 1, "{label}: no readout cast");
-            let mut b = BoundHead::default();
-            b.note_graph(&gb);
-            b.check(&fp8).unwrap_or_else(|e| panic!("{label}: {e}"));
-            all.merge(b);
         }
-        all.check(&fp8).unwrap();
 
         // the default head: the same builders bind W_lm and none of the FP8 readout's tensors
         let mut bf16 = spec_of(ModelFamily::Qwen35Dense, false, true);
         resolve(LmHeadPrecision::Bf16, &mut bf16, false).unwrap();
-        let mut all = BoundHead::default();
         for (label, gb) in graphs(&bf16) {
             let n = names(&gb);
             assert!(has(&n, BF16_NAME), "{label}: W_lm not bound");
@@ -565,12 +473,7 @@ mod tests {
                 gb.node_io_views().iter().all(|v| !v.name.ends_with("_lmcast")),
                 "{label}"
             );
-            all.note_graph(&gb);
         }
-        all.check(&bf16).unwrap();
-        // one recipe of a BF16 load built for the FP8 head: the load is refused
-        all.note_graph(&build_head_t1_graph(&fp8));
-        assert!(all.check(&bf16).is_err() && all.check(&fp8).is_err());
     }
 
     /// The mixture-of-experts model takes the same readout (`Qwen35Moe`, a block-FP8 checkpoint).
@@ -590,9 +493,6 @@ mod tests {
             assert_eq!(dims(FP8_NAME), Some((SynDataType::Fp8_143, vec![hid, vocab])));
             assert_eq!(dims(FP8_SCALE), Some((SynDataType::Float, vec![vocab])));
             assert_eq!(dims(BF16_NAME), None);
-            let mut b = BoundHead::default();
-            b.note_graph(&gb);
-            b.check(&s).unwrap();
         }
         // the traffic model reads the head's dtype from the matrix the step binds
         let d = crate::engine::qwen3_traffic::step_dtypes(&s).unwrap();
@@ -600,37 +500,6 @@ mod tests {
         s.lm_head = LmHeadPrecision::Bf16;
         let d = crate::engine::qwen3_traffic::step_dtypes(&s).unwrap();
         assert_eq!(d.head, Some(SynDataType::Bf16));
-    }
-
-    fn bound_of(names: &[&str]) -> BoundHead {
-        let mut b = BoundHead::default();
-        for n in names {
-            b.note(n);
-        }
-        b
-    }
-
-    #[test]
-    fn a_load_whose_recipes_disagree_on_the_matrix_is_refused() {
-        let mut s = spec_of(ModelFamily::Qwen35Dense, false, true);
-        s.lm_head = LmHeadPrecision::Fp8;
-        let e = bound_of(&[FP8_NAME, BF16_NAME, "w_final"]).check(&s).unwrap_err();
-        assert!(e.contains("the fp8 head") && e.contains("both W_lm and W_lm8"), "{e}");
-        let e = bound_of(&["w_final"]).check(&s).unwrap_err();
-        assert!(e.contains("no readout matrix"), "{e}");
-        let e = bound_of(&[BF16_NAME]).check(&s).unwrap_err();
-        assert!(e.contains("bind W_lm:"), "{e}");
-        bound_of(&[FP8_NAME, FP8_SCALE]).check(&s).unwrap();
-        s.lm_head = LmHeadPrecision::Bf16;
-        let e = bound_of(&[BF16_NAME, FP8_NAME]).check(&s).unwrap_err();
-        assert!(e.contains("the bf16 head"), "{e}");
-        assert!(bound_of(&[FP8_NAME]).check(&s).is_err());
-        bound_of(&[BF16_NAME]).check(&s).unwrap();
-        bound_of(&["embed_table"]).check(&s).unwrap();
-        // what one recipe binds adds to what the others bind
-        let mut all = bound_of(&[FP8_NAME]);
-        all.merge(bound_of(&[BF16_NAME]));
-        assert_eq!(all, BoundHead { bf16: true, codes: true });
     }
 
     #[test]

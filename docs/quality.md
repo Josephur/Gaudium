@@ -34,7 +34,13 @@ stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir>
 --mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`. When FP8 weights are asked for and
 that table does not exist, `--serve` and `--generate` on any Direct engine make it at their first start
 from built-in texts. This holds for published FP8 files too, which bring no scales of this kind: the table
-is measured from the file itself, so the BF16 model is not needed. A server that gets its card from a
+is measured from the file itself, so the BF16 model is not needed. A load that the card does not hold,
+or whose BF16 measurement it does not hold, is refused with the sizes before anything is measured. The
+measurement runs on the firmware images of the model's own worker (`--direct-nic`, `--q4-direct-nic`, else
+those of the program). They are checked first, and a start without the right ones says which option to add.
+The table gets its
+name only after the measuring process ended well and the table passed the check of the load, and it never
+replaces one that another start made meanwhile. A server that gets its card from a
 queue (`--card-queue`) does not measure; it prints the command to run once.
 
 Qwen4-35B-A3B runs on its Direct-SCAL block verifier: pass
@@ -250,14 +256,16 @@ and 90 % is asked of the framed texts instead. The reference fails only on a mis
 ## Running it
 
 ```bash
-# compile the recipes first, without the card
-tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
-    --gaudium <gaudium binary> --build-cache [--full]
-# the card run (nothing else may hold the card)
-tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+# print the exact Direct commands first, without opening the card
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
+    --gaudium <gaudium binary> --dry-run [--full]
+# the card run (nothing else may hold the card; GAUDIUM_H6 may replace --h6)
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
     --gaudium <gaudium binary> [--full] [--variants bf16,fp8] [--out <dir>]
 ```
 
+Direct engines compile no Synapse recipes, so `--build-cache` is retired and refused with an error;
+use `gaudium --fp8-pack` offline when pre-packing FP8 matrices.
 The needle prompts and token files are made first with the model's own tokenizer
 (`gaudium --tokenize`, no card). It prints a Markdown table, writes `score.json` and every
 process's log under `--out` (default `quality-out/<UTC time>/`), and exits 1 when a variant is

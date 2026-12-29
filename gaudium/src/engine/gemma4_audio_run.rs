@@ -1,109 +1,22 @@
-//! The Gemma 4 audio encoder on the card: its share of the engine's up-front plan, its weights,
-//! and the per-clip launch chain into the request's feature buffer.
-//!
-//! Every buffer is sized from the largest clip the plan takes (`AudioBudget::max_rows`) and joins
-//! the engine's sealed plan: the encoder's weights, its activations at the largest recipe, two
-//! chain buffers. The soft tokens land in the decoder's feature buffer (`vis_feat`) at the clip's
-//! own columns, behind the soft tokens of the prompt's earlier images and clips.
+//! The weights of the Gemma 4 audio encoder in the form the card reads them.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use super::graphs::{graphs, is_weight, CHAIN_TENSORS};
-#[cfg(test)]
-use super::graphs::{BOUNDS, CLAMPED, LAYER_WEIGHTS};
-use super::{audio_model, AudioBudget, G4aDims, G4aKind, RAW_ROWS};
+use super::G4aDims;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::ffi::SynapseApi;
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
-use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{g4_lane, g4a_s1_row, g4v_add_part};
+use crate::verified::{g4_lane, g4a_s1_row};
 
-/// Sizes the encoder is planned for.
-#[derive(Debug, Clone)]
-pub struct G4aGeo {
-    pub d: G4aDims,
-    pub budget: AudioBudget,
+/// The key scale of the attention: ln(1 + e) / ln 2 (the reference's `k_scale`).
+pub fn key_scale() -> f32 {
+    ((1.0f64 + std::f64::consts::E).ln() / std::f64::consts::LN_2) as f32
 }
 
-impl G4aGeo {
-    /// The encoder of the model at `cfg.model_dir` when the engine is loaded with audio input
-    /// (`cfg.audio_max_tokens > 0` and a checkpoint with the encoder), else `None`.
-    pub fn plan(cfg: &crate::engine::EngineConfig) -> Result<Option<Self>, String> {
-        Ok(audio_model(&cfg.model_dir, cfg.audio_max_tokens)?.map(|(d, budget)| Self { d, budget }))
-    }
-
-    /// The encoder's recipes for clips of `rows` soft tokens.
-    pub fn graphs(&self, rows: u64, elf: &[(String, String)]) -> Vec<GraphBuilder> {
-        graphs(&self.d, rows, elf)
-    }
-
-    /// Rows of the recipes the plan is sized for (the longest clip's; the raw form's one recipe).
-    pub fn planned_rows(&self) -> u64 {
-        match self.d.kind {
-            G4aKind::Encoder => self.budget.max_rows,
-            G4aKind::Raw => RAW_ROWS,
-        }
-    }
-
-    /// Exact device bytes of the encoder, from its largest recipes.
-    pub fn plan_bytes(&self) -> G4aPlan {
-        let mut p = G4aPlan::default();
-        for gb in self.graphs(self.planned_rows(), &[]) {
-            for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
-                if CHAIN_TENSORS.contains(&name.as_str()) {
-                    continue;
-                }
-                if is_weight(&name) {
-                    if let Some(kind) = name.strip_prefix("ab_") {
-                        for l in 0..self.d.layers {
-                            p.weights.insert(format!("A{l}_{kind}"), bytes);
-                        }
-                    } else {
-                        p.weights.insert(name, bytes);
-                    }
-                } else {
-                    let e = p.acts.entry(name).or_insert(0);
-                    *e = (*e).max(bytes);
-                }
-            }
-        }
-        p.x_bytes = match self.d.kind {
-            G4aKind::Encoder => self.d.hid * self.budget.max_rows * 2,
-            G4aKind::Raw => 0,
-        };
-        p
-    }
-}
-
-/// Device bytes of the encoder (its soft tokens land in the decoder's feature buffer).
-#[derive(Debug, Clone, Default)]
-pub struct G4aPlan {
-    pub weights: BTreeMap<String, u64>,
-    pub acts: BTreeMap<String, u64>,
-    /// Each of the two chain buffers of the encoder's layers.
-    pub x_bytes: u64,
-}
-
-impl G4aPlan {
-    /// Arena bytes of the weights: every buffer as its sub-allocation takes it (`g4v_add_part`).
-    pub fn weights_bytes(&self) -> u64 {
-        self.weights.values().fold(0, |t, &b| g4v_add_part(t, b))
-    }
-
-    /// Arena bytes of the activations and the two chain buffers (the raw form's are empty and
-    /// take one arena step each: the plan and the load take them the same way, with no choice
-    /// between them).
-    pub fn act_bytes(&self) -> u64 {
-        let acts = self.acts.values().fold(0, |t, &b| g4v_add_part(t, b));
-        g4v_add_part(g4v_add_part(acts, self.x_bytes), self.x_bytes)
-    }
-}
-
-// ============================================================================
-// Weights
-// ============================================================================
+/// Weight kinds of one encoder layer: `ab_<kind>` in the generic recipe, `A<l>_<kind>` on the
+/// card. Norm weights are BF16 (`f1_post_w` / `f2_post_w` carry the residual weight), the
+/// distance table `rel` and the query scale `qs` f32 in the kernel's lane order.
+pub const LAYER_WEIGHTS: &[&str] = &[
+    "f1_pre_w", "f1a_W", "f1b_W", "f1_post_w", "npre_w", "q_W", "k_W", "v_W", "rel", "qs", "post_W", "npost_w",
+    "lpre_w", "ls_W", "dw_W", "cn_w", "le_W", "f2_pre_w", "f2a_W", "f2b_W", "f2_post_w", "nout_w",
+];
 
 fn bf16_of<'a>(store: &'a SafetensorsStore, name: &str, count: u64) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     let meta = store
@@ -318,51 +231,6 @@ pub fn pack_weight(store: &SafetensorsStore, d: &G4aDims, name: &str) -> Result<
     })
 }
 
-/// Every per-layer weight name the encoder binds.
-#[cfg(test)]
-pub fn layer_kinds(d: &G4aDims) -> Vec<String> {
-    let mut v: Vec<String> = LAYER_WEIGHTS.iter().map(|s| s.to_string()).collect();
-    if d.clipped {
-        for p in CLAMPED {
-            for b in BOUNDS {
-                v.push(format!("{p}_{b}"));
-            }
-        }
-    }
-    v
-}
-
-/// Audio recipe planner kept for the `#895` offline cache builder (`gemma4::build_cache`).
-pub struct G4Audio {
-    pub geo: G4aGeo,
-    elf: Vec<(String, String)>,
-}
-
-impl G4Audio {
-    pub fn new(geo: G4aGeo, elf: Vec<(String, String)>) -> Self {
-        Self { geo, elf }
-    }
-
-    fn compile_rows(&self, rows: u64, api: &Arc<SynapseApi>, cache: &RecipeCache, driver: &str) -> Result<Vec<CompiledRecipe>, String> {
-        self.geo
-            .graphs(rows, &self.elf)
-            .into_iter()
-            .map(|gb| {
-                gb.compile(Arc::clone(api), cache, driver)
-                    .map_err(|e| format!("compile audio recipe for {rows} rows: {e}"))
-            })
-            .collect()
-    }
-
-    /// Compiles the recipes of the largest planned clip before the workspace is sized (returns
-    /// their largest workspace).
-    pub fn compile_planned(&mut self, api: &Arc<SynapseApi>, cache: &RecipeCache, driver: &str) -> Result<u64, String> {
-        let rows = self.geo.planned_rows();
-        let v = self.compile_rows(rows, api, cache, driver)?;
-        Ok(v.iter().map(|r| r.ws_size).max().unwrap_or(0))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,57 +244,5 @@ mod tests {
         // distance 1, timescale 1: sin(1), cos(1)
         assert_eq!(e[1024], f32_to_bf16_rne(1f32.sin()));
         assert_eq!(e[1024 + 512], f32_to_bf16_rne(1f32.cos()));
-    }
-
-    #[test]
-    fn the_plan_holds_every_weight_and_buffer_of_the_largest_clip() {
-        let cfg = r#"{"model_type":"gemma4","text_config":{"hidden_size":2560},
-            "audio_config":{"model_type":"gemma4_audio","hidden_size":1024,"num_attention_heads":8,
-            "num_hidden_layers":12,"attention_context_left":13,"attention_context_right":0,
-            "conv_kernel_size":5,"output_proj_dims":1536,"subsampling_conv_channels":[128,32],
-            "use_clipped_linears":true}}"#;
-        let d = G4aDims::from_config_json(cfg, 128).unwrap();
-        let geo = G4aGeo {
-            d,
-            budget: AudioBudget::new(750, 750).unwrap(),
-        };
-        let p = geo.plan_bytes();
-        // 22 weight kinds and 40 bounds per layer, 9 global weights
-        assert_eq!(p.weights.len(), 12 * (22 + 40) + 9);
-        for k in layer_kinds(&d) {
-            assert!(p.weights.contains_key(&format!("A11_{k}")), "{k}");
-        }
-        assert_eq!(p.x_bytes, 1024 * 752 * 2);
-        // a smaller clip's recipes never need a larger activation than the plan holds
-        for rows in [8u64, 88, 280, 752] {
-            for gb in geo.graphs(rows, &[]) {
-                for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
-                    if CHAIN_TENSORS.contains(&name.as_str()) || is_weight(&name) {
-                        continue;
-                    }
-                    assert!(bytes <= p.acts[&name], "{name} at {rows} rows");
-                }
-            }
-        }
-        // the weights: about 0.59 GB for the E sizes
-        let gb = p.weights_bytes() as f64 / 1e9;
-        assert!(gb > 0.5 && gb < 0.8, "{gb} GB");
-    }
-
-    #[test]
-    fn the_raw_form_plans_one_recipe_and_no_chain() {
-        let cfg = r#"{"text_config":{"hidden_size":3840},"audio_config":{"model_type":"gemma4_unified_audio","audio_embed_dim":640,"audio_samples_per_token":640,"output_proj_dims":640}}"#;
-        let geo = G4aGeo {
-            d: G4aDims::raw_from_config_json(cfg, None).unwrap(),
-            budget: AudioBudget::new_raw(750).unwrap(),
-        };
-        let p = geo.plan_bytes();
-        assert_eq!(p.x_bytes, 0);
-        assert_eq!(p.weights.keys().cloned().collect::<Vec<_>>(), vec!["A_raw_one".to_string(), "A_rawproj_W".to_string()]);
-        assert_eq!(p.acts["a_raw"], 640 * RAW_ROWS * 2);
-        // the plan's activation bytes are the buffers the load takes: the activations and two
-        // empty chain buffers of one arena step each
-        let acts = p.acts.values().fold(0, |t, &b| g4v_add_part(t, b));
-        assert_eq!(p.act_bytes(), g4v_add_part(g4v_add_part(acts, 0), 0));
     }
 }

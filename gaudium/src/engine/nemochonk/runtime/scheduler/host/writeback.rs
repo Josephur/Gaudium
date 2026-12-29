@@ -5,7 +5,7 @@ use crate::prompt_store::{Card, Fault};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Mutex};
-use std::thread::JoinHandle;
+use crate::threads::{self, JoinHandle};
 
 // One active and one waiting, with two windows per streamed save.
 const CAPACITY: usize = 2;
@@ -111,61 +111,79 @@ pub(super) struct Writer {
     stats: Arc<Mutex<PersistenceStats>>,
     saves: Arc<Mutex<Saves>>,
     leases: Mutex<Vec<std::sync::Weak<Lease>>>,
+    #[cfg(test)]
+    completed: Arc<std::sync::Condvar>,
+    #[cfg(test)]
+    write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Writer {
     pub(super) fn new(disk: Arc<Store>, stats: Arc<Mutex<PersistenceStats>>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Source>(CAPACITY);
         let counts = stats.clone();
-        let worker = std::thread::Builder::new()
+        #[cfg(test)]
+        let completed = Arc::new(std::sync::Condvar::new());
+        #[cfg(test)]
+        let notify = completed.clone();
+        #[cfg(test)]
+        let write_error = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let observed_error = write_error.clone();
+        let builder = std::thread::Builder::new()
             .name("prompt-writer".into())
-            .stack_size(256 << 10)
-            .spawn(move || {
-                for mut source in rx {
-                    let start = Instant::now();
-                    let result = source.flush(&disk).map(|path| {
-                        let written = path.is_some();
-                        let slot = &source.reservation;
-                        slot.saves.lock().unwrap_or_else(|e| e.into_inner())
-                            .persisted.insert(slot.key, path);
-                        written
-                    });
-                    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-                    let bytes = source.total;
-                    let saves = source.reservation.saves.clone();
-                    drop(source);
-                    let files = disk.list();
-                    let usage = monitor::disk_usage(&files);
-                    // A flush can evict older files. Listings only prune known keys.
-                    let paths: HashSet<_> = files.iter().map(|(_, p)| p).collect();
-                    let names: HashSet<_> = files.iter().map(|(name, _)| name).collect();
-                    saves.lock().unwrap_or_else(|e| e.into_inner()).persisted.retain(|key, path| {
-                        if let Some(path) = path.as_ref() {
-                            return paths.contains(path);
-                        }
-                        let digest = u64::from_be_bytes(key.1[..8].try_into().unwrap());
-                        names.contains(&(key.0 as u64, format!("{digest:016x}")))
-                    });
-                    let mut s = counts.lock().unwrap_or_else(|e| e.into_inner());
-                    (s.disk_entries, s.disk_bytes) = usage;
-                    s.queue_depth -= 1;
-                    s.flush_ms += elapsed;
-                    match &result {
-                        Ok(true) => {
-                            s.files.saved += 1;
-                            s.files.saved_bytes += bytes;
-                        }
-                        Ok(false) => (),
-                        Err(_) => { s.files.skipped += 1; s.rollbacks += 1; },
-                    }
-                    let snapshot = *s;
-                    drop(s);
-                    eprintln!(
-                        "[gaudium] NemoChonk writeback {result:?}, queue_depth={} dropped_writes={} coalesced_writes={} flush_ms={elapsed:.2}",
-                        snapshot.queue_depth, snapshot.dropped_writes, snapshot.coalesced_writes
-                    );
+            .stack_size(256 << 10);
+        let worker = threads::spawn_on(builder, move || {
+            for mut source in rx {
+                let start = Instant::now();
+                let result = source.flush(&disk).map(|path| {
+                    let written = path.is_some();
+                    let slot = &source.reservation;
+                    slot.saves.lock().unwrap_or_else(|e| e.into_inner())
+                        .persisted.insert(slot.key, path);
+                    written
+                });
+                #[cfg(test)]
+                if let Err(why) = &result {
+                    *observed_error.lock().unwrap() = Some(format!("{why:?}"));
                 }
-            })
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                let bytes = source.total;
+                let saves = source.reservation.saves.clone();
+                drop(source);
+                let files = disk.list();
+                let usage = monitor::disk_usage(&files);
+                // A flush can evict older files. Listings only prune known keys.
+                let paths: HashSet<_> = files.iter().map(|(_, p)| p).collect();
+                let names: HashSet<_> = files.iter().map(|(name, _)| name).collect();
+                saves.lock().unwrap_or_else(|e| e.into_inner()).persisted.retain(|key, path| {
+                    if let Some(path) = path.as_ref() {
+                        return paths.contains(path);
+                    }
+                    let digest = u64::from_be_bytes(key.1[..8].try_into().unwrap());
+                    names.contains(&(key.0 as u64, format!("{digest:016x}")))
+                });
+                let mut s = counts.lock().unwrap_or_else(|e| e.into_inner());
+                (s.disk_entries, s.disk_bytes) = usage;
+                s.queue_depth -= 1;
+                s.flush_ms += elapsed;
+                match &result {
+                    Ok(true) => {
+                        s.files.saved += 1;
+                        s.files.saved_bytes += bytes;
+                    }
+                    Ok(false) => (),
+                    Err(_) => { s.files.skipped += 1; s.rollbacks += 1; },
+                }
+                let snapshot = *s;
+                drop(s);
+                eprintln!(
+                    "[gaudium] NemoChonk writeback {result:?}, queue_depth={} dropped_writes={} coalesced_writes={} flush_ms={elapsed:.2}",
+                    snapshot.queue_depth, snapshot.dropped_writes, snapshot.coalesced_writes
+                );
+                #[cfg(test)]
+                notify.notify_all();
+            }
+        })
             .map_err(|e| eprintln!("[gaudium] cannot start prompt writer: {e}"))
             .ok();
         Self {
@@ -174,6 +192,10 @@ impl Writer {
             stats,
             leases: Mutex::default(),
             saves: Arc::default(),
+            #[cfg(test)]
+            completed,
+            #[cfg(test)]
+            write_error,
         }
     }
 
@@ -248,7 +270,7 @@ impl Drop for Writer {
         // TODO(rusty-bends-overhaul): no writer survives the last owner, and no cache lock is held during join.
         drop(self.tx.take());
         if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
+            if threads::wait(worker).is_err() {
                 eprintln!("[gaudium] prompt writer failed during shutdown");
             }
         }
@@ -256,6 +278,39 @@ impl Drop for Writer {
 }
 
 impl Host {
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn wait_for_test_writes(&self) -> PersistenceStats {
+        let writer = self.writer.as_ref().expect("test requires a prompt writer");
+        let backstop = std::time::Duration::from_secs(120);
+        let (stats, _) = writer
+            .completed
+            .wait_timeout_while(writer.stats.lock().unwrap(), backstop, |s| {
+                s.queue_depth != 0
+            })
+            .unwrap();
+        let finished = *stats;
+        drop(stats);
+        assert_eq!(
+            finished.queue_depth, 0,
+            "prompt writes did not finish within {backstop:?}: {finished:?}"
+        );
+        finished
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn assert_test_write_saved(&self, rows: usize) {
+        let stats = self.wait_for_test_writes();
+        let writer = self.writer.as_ref().unwrap();
+        let error = writer.write_error.lock().unwrap();
+        assert_eq!(
+            stats.files.saved, 1,
+            "the {rows}-token prompt was not saved: {}; {stats:?}",
+            error.as_deref().unwrap_or("writer returned no error"),
+        );
+    }
+
     pub(crate) fn persistence_stats(&self) -> PersistenceStats {
         *self.persistence.lock().unwrap_or_else(|e| e.into_inner())
     }

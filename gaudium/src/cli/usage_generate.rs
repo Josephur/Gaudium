@@ -37,9 +37,12 @@ pub(super) fn print_tail() {
          \x20                       It names the card as well where GAUDIUM_CARD_CONTROL does not\n\
          \n\
          Engine environment variables:\n\
+         \x20 GAUDIUM_SPEC_DEFER, GAUDIUM_REQUEST_RESET  Retired: a start that has one says so and\n\
+         \x20                       goes on. A Direct engine orders its steps and clears the state\n\
+         \x20                       of a request by itself\n\
          \x20 GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:\n\
          \x20                       weight bytes that are not in the page cache are read directly)\n\
-         \x20 GAUDIUM_LOAD_THREADS  The same as --load-threads\n\
+         \x20 GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent\n\
          \x20 GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the\n\
          \x20                       language of the parts that exist in two. rattle (default), rust,\n\
          \x20                       or both = run each call in both, compare the answers, use Rust's\n\
@@ -53,6 +56,8 @@ pub(super) fn print_tail() {
          \x20                       every request (0 = the first) where --circuit-breaker reads it\n\
          \x20                       (the host-read logits row; with --circuit-breaker-nic the row\n\
          \x20                       the NIC core scans, which nothing reads after its step)\n\
+         \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
+         \x20                       --tap-capture <dir> --tap-capture-tensors prompt_logits\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
          \x20                       request (default: a summary)\n\
          \x20 GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for\n\
@@ -73,6 +78,10 @@ pub(super) fn print_tail() {
          \x20                       request, and GAUDI_CARD_STAGE_RANK (0 writes the reply) and\n\
          \x20                       GAUDI_CARD_WORLD_SIZE. Without pictures, kept prompts,\n\
          \x20                       readouts and steering (default: one card)\n\
+         \x20 GAUDIUM_STEER_PROMPT_DIR  Not a setting: a server with --tap-capture-tensors\n\
+         \x20                       steer_prompt gives its Direct workers the directory with it\n\
+         \x20 GAUDIUM_STEER_ROWS_DUMP  Retired: a start that has it says so and goes on. Use\n\
+         \x20                       --tap-capture <dir> --tap-capture-tensors steer_prompt\n\
          \x20 GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and\n\
          \x20                       steered residual rows at the steering layer after each decode\n\
          \x20                       step and verify every BF16 element against host arithmetic\n\
@@ -85,7 +94,7 @@ pub(super) fn print_tail() {
          \x20                       the NIC image (a --q4-direct-nic profile), for the server\n\
          \x20                       workers of Direct models that route experts. Unset:\n\
          \x20                       they inherit SCAL_CFG_OVERRIDE_PATH and\n\
-         \x20                       HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.\n\
+         \x20                       HABANA_SCAL_BIN_PATH.\n\
          \x20                       An --ik2-direct model or Qwen3.6-35B-A3B on several\n\
          \x20                       lanes has 224 MiB for commands instead of 128: the\n\
          \x20                       server makes it a private\n\
@@ -187,7 +196,8 @@ pub(super) fn print_tail() {
          \x20                       prints the tensor shapes of a node it refuses\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
-         \x20                       version (release builds set it; unset = the version alone)\n\
+         \x20                       version (release builds set it; unset = the version alone).\n\
+         \x20                       A native OpenRattle build also names OpenRattle there\n\
          SDK environment variables the engine reads and completes:\n\
          \x20 GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries\n\
          \x20                       already there and adds the SDK's TPC kernel library\n\
@@ -203,9 +213,9 @@ pub(super) fn print_tail() {
          \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
          \x20 INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the\n\
          \x20                       device acquire\n\
-         SDK environment variable the engine sets only with --check-placement:\n\
-         \x20 DUMP_POST_GRAPHS      Set to the flag's directory: the graph compiler writes its\n\
-         \x20                       record of each compiled graph there\n\
+         Retired SDK environment variable (formerly set by --check-placement, which is retired):\n\
+         \x20 DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse\n\
+         \x20                       graph recipes\n\
          Measurement switches of the graph compiler (not for serving; each is part of the recipe\n\
          fingerprints it touches):\n\
          \x20 GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to\n\
@@ -213,16 +223,10 @@ pub(super) fn print_tail() {
          \x20                       restored); GAUDIUM_GC_ONLY limits them to recipes whose name\n\
          \x20                       starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE\n\
          \x20                       prints each setting's previous value\n\
-         \x20 GAUDIUM_HALFPROBE_GC  Sets of such settings (sets separated by `;`) that --prefill\n\
-         \x20                       halfprobe=N times on the tile layers, each against the default\n\
-         \x20 GAUDIUM_HALFPROBE_SEQS_LIN / GAUDIUM_HALFPROBE_SEQS_ATTN\n\
-         \x20                       `name=order[;name=order..]`: node orders of the two-body\n\
-         \x20                       (DeltaNet / attention first half + second half) recipes for\n\
-         \x20                       halfprobe to time. An order is `B:node` runs (body F or G up to\n\
-         \x20                       and including the node, `*` = the rest) and `B=node` single\n\
-         \x20                       nodes, `,`-separated; a leading `~` orders only the named nodes\n\
-         \x20 GAUDIUM_HALFPROBE_NCH KV chunks the probe's attention recipes read (default 1; the\n\
-         \x20                       prompt must have filled them)\n\
+         \x20 GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,\n\
+         \x20 GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has\n\
+         \x20                       one says so and goes on. tools/rapid times the parts of a\n\
+         \x20                       Direct prompt tile\n\
          Qwen prefill environment variables:\n\
          \x20 GAUDIUM_PREFILL       Prefill levers `k=v,..` when --prefill is not given (see --prefill\n\
          \x20                       under Generate options). Changes the compiled tile recipes; with\n\
@@ -318,15 +322,15 @@ pub(super) fn print_tail() {
          \x20                       weights using one final row (default 1, 0 disables).\n\
          \x20                       Keep narrow tiles for cache stops, images and steering.\n\
          \n\
-         Gemma 4 environment variables:\n\
-         \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
-         \x20                       --parallel > 1 require row). Changes compiled graphs; streams may\n\
-         \x20                       differ between settings at exact BF16 logit ties.\n\
-         \n\
          Inkling 2 environment variables (debugging; none changes a served stream unless noted):\n\
          \x20 GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)\n\
+         \x20 GAUDIUM_IK_STEP_PREFILL  1: prefill the prompt one row at a time with the decode step\n\
          \x20 GAUDIUM_IK_DUMP       Directory: after the prompt, every tensor of the one-row decode step and\n\
          \x20                       the head of every K / V state is written there as <name>.bin\n\
+         \x20 GAUDIUM_IK_VERIFY_CHECK  N (2..64): after a greedy request its tokens are run again in passes\n\
+         \x20                       of N rows and every row's logits are compared with the one-row step's\n\
+         \x20 GAUDIUM_IK_MTP_DUMP   Directory: after the first block of the drafter (--spec mtp), every\n\
+         \x20                       drafter activation and the head of its context state as <name>.bin\n\
          \n\
          Generate options:\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,\n\
@@ -1073,9 +1077,7 @@ pub(super) fn print_tail() {
          \x20                       Repeatable. Recipes compile fresh (recipe cache off); a profiled\n\
          \x20                       run is not a timing result. Inkling 2 traces its single-lane\n\
          \x20                       prefill launches only (pA-B; one launch per application)\n\
-         \x20 --prefill-warm <N>    Load the prefill recipes of prompt-tail lengths 1..N with the\n\
-         \x20                       engine (compiling them on a recipe-cache miss) instead of inside\n\
-         \x20                       the first request of each prompt length (default: 0 = first use)\n\
+         \x20 --prefill-warm <N>    Retired. A Direct engine compiles no prefill recipes\n\
          \x20 --no-eos              Do not stop early on EOS token\n\
          \x20 --image <file>        Image input: JPEG, PNG, GIF (first frame), WebP, BMP or binary\n\
          \x20                       PPM, decoded as the server decodes a request's image;\n\
@@ -1108,7 +1110,9 @@ pub(super) fn print_tail() {
          \x20 --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,\n\
          \x20                       once per input before repeats and sampler sweeps. The final\n\
          \x20                       text-only follow-up has its own AFTER_PROMPT_IDS line.\n\
-         \x20 --repeat <N>          Run the same request N times in one process (warm timings)\n\
+         \x20 --repeat <N>          Run the first prompt and sampler N times in one process.\n\
+         \x20                       Qwen4 accepts repeats for ordinary Direct generation, without\n\
+         \x20                       a draft, diagnostics, forced tokens, scores or sample checks.\n\
          \x20 --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once\n\
          \x20                       per sampler setting (checks that an image request leaves no\n\
          \x20                       state behind: its AFTER TOKENS lines must equal the tokens of\n\
@@ -1128,8 +1132,6 @@ pub(super) fn print_tail() {
          \x20                         For media requests, only verified replies can train.\n\
          \x20                         Use one file per target, precision and draft backend.\n\
          \x20                         A single served model needs only its Direct H6 flag.\n\
-         \x20                         --build-cache --spec dfusion prepares a dense Qwen3\n\
-         \x20                         recipe verifier offline without a checkpoint.\n\
          \x20 --dfusion-model <id>     Select the served model (required for multiple models).\n\
          \x20 --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to\n\
          \x20                         infer only or disabled to bypass. Default idle.\n\
@@ -1352,26 +1354,11 @@ pub(super) fn print_tail() {
          \x20 --oracle-corrupt <csv> Generated-token indices whose oracle draft is made wrong\n\
          \x20                       (applies to the --oracle-file options that follow it; with\n\
          \x20                       --tree the leaf of that depth carries the true token)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
-         \x20 --build-cache         Compile every recipe an engine load with these options uses\n\
-         \x20                       into the recipe cache, print the exact HBM plan and exit,\n\
-         \x20                       WITHOUT opening the card (runs beside a process that owns it).\n\
-         \x20                       A prompt's last prefill tile is padded to a ladder width (8,\n\
-         \x20                       16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's\n\
-         \x20                       end it splits into such pieces), and the build compiles every\n\
-         \x20                       width at every chunk count, so a text prompt of any length\n\
-         \x20                       compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8\n\
-         \x20                       hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;\n\
-         \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
-         \x20                       steps of every context bucket and what the given images launch\n\
-         \x20                       (image tiles and image sizes); it plans the widest prefill tile\n\
-         \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
-         \x20                       --generate load with --spec: compile the speculative step\n\
-         \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\
-         \x20                       4096)) instead of all of them (use --serve --build-cache to\n\
-         \x20                       precompile --parallel lane recipes); routed-form steps take\n\
-         \x20                       tens of seconds each\n\
+         \x20 --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;\n\
+         \x20                       Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --build-cache         Retired. Direct engines compile no Synapse recipes.\n\
+         \x20 --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.\n\
          \x20 --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,\n\
          \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised\n\
@@ -1458,7 +1445,8 @@ pub(super) fn print_tail() {
          \x20                       into HBM slots when a step routes to them; auto (default) =\n\
          \x20                       the first of hot, packed-slots and slots that the cap and\n\
          \x20                       the checkpoint allow\n\
-         \x20 --request-reset <m>   Retired. Direct manages per-request state resets automatically.\n\
+         \x20 --request-reset <m>   Retired. A Direct engine clears the state a request starts from\n\
+         \x20                       by itself\n\
          \x20 --prefix-cache <N>    Prefix reuse between the requests of one run (default: 0 = off,\n\
          \x20                       every request prefills its whole prompt): keep the recurrent\n\
          \x20                       state at N positions of the previous prompt (see --prefix-cache\n\
@@ -1476,14 +1464,19 @@ pub(super) fn print_tail() {
          \x20                       profile = print the tile loop's host split / per-recipe times,\n\
          \x20                       halfprobe=N = measurement: after the last request, time whole\n\
          \x20                       tile layers, their halves and two halves in one recipe over N\n\
-         \x20                       launches each (with --build-cache: compile them without the\n\
-         \x20                       card and the recipe cache, for the compiler's own dumps)\n\
+         \x20                       launches each\n\
          \x20 --dump-tokens         Print generated token IDs to stderr\n\
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
          \x20                       It belongs to the first prompt and runs past EOS; the prompts\n\
-         \x20                       after it generate freely.\n\
+         \x20                       after it, its repeats (--repeat) and the text requests of\n\
+         \x20                       --after-ids-file and --after-prompt-file generate freely on\n\
+         \x20                       backends that support those controls (Qwen4 Direct refuses\n\
+         \x20                       --repeat with --force-tokens-file or --score-rows, and does\n\
+         \x20                       not support --after-ids-file or --after-prompt-file).\n\
+         \x20                       --max-new counts its tokens: a larger one generates on freely\n\
+         \x20                       past its end, a smaller one cuts it short.\n\
          \x20                       Given several times: the n-th belongs to the n-th request, which\n\
          \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
          \x20                       reply request n (from 0) got earlier in the run. Requests count\n\
@@ -1491,7 +1484,10 @@ pub(super) fn print_tail() {
          \x20 --score-rows <file>   Write the full logits row of every position a --force-tokens-file\n\
          \x20                       forces to a new file, one after another as little-endian BF16:\n\
          \x20                       tools/quality/rows.py compares two such files (KL divergence,\n\
-         \x20                       top token, margins). About 0.5 MB a position at 248,320 tokens\n\
+         \x20                       top token, margins). About 0.5 MB a position at 248,320 tokens.\n\
+         \x20                       Tokens generated past the reference have no row. A --max-new that\n\
+         \x20                       ends inside a single reference is refused before the model loads.\n\
+         \x20                       A run that ends inside one later, or fails, writes no file\n\
          \x20 --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability\n\
          \x20                       and the <n> likeliest tokens of its row (0 to 20) to stderr, to\n\
          \x20                       compare two runs along one stream row by row. Requests that\n\
@@ -1511,8 +1507,8 @@ pub(super) fn print_tail() {
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
+         \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16\n\
          \x20                       16-row passes, every layer's operands read back (no recipes)\n\
          \x20 --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine\n\
@@ -1544,19 +1540,9 @@ pub(super) fn print_tail() {
          \x20                       (default), bf16, fp8 or fp8-all (every matrix of Qwen4)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table of an fp8 load\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
+         \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --verbose             Print HBM, recipe compile, and per-layer diagnostics\n\
-         \n\
-         Cache trim options (--trim-cache; an entry is a <name>-<hash>.recipe file and its .sha256\n\
-         sidecar, removed together; every other file in the directory is left alone and not counted;\n\
-         each cache hit sets the sidecar's modification time, so recency needs no access times):\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --cache-max-gb <N>    Budget: GiB of cache entries left afterwards (decimals allowed;\n\
-         \x20                       0 = every entry outside the keep window)\n\
-         \x20 --cache-keep-days <D> Entries used within D days stay even over the budget (default: 1;\n\
-         \x20                       an entry dated ahead of the clock counts as just used)\n\
-         \x20 --dry-run             Print what would be freed, remove nothing\n\
          \n\
          Certificate options (--make-cert <dir>: writes ca.crt and ca.key, the authority, when the\n\
          directory has neither of them, and server.crt (the chain) and server.key, signed by it; the\n\
@@ -1582,12 +1568,12 @@ pub(super) fn print_tail() {
          request after the images giving the fresh engine's tokens; exit status 0 = all passed):\n\
          \x20 --models <dir>        Directory of the suite's relative model names and of {{models}}\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
+         \x20 --h6 <file>           Direct H6 coefficient file forwarded to each row (or GAUDIUM_H6)\n\
+         \x20 --cache-dir <dir>     Optional scratch directory for Direct edited weight views\n\
          \x20 --out <dir>           Prompts, each row's command line and logs, report.json\n\
          \x20                       (default: a new directory under the system temp directory)\n\
          \x20 --only <row>          Run only this model, or model/method (repeatable)\n\
-         \x20 --build-cache         Compile every selected row's recipes into the recipe cache\n\
-         \x20                       without the card (--build-cache rows) instead of running them\n\
+         \x20 --build-cache         Retired. Direct vision runs compile no Synapse recipes.\n\
          \x20 -- <options>          Further --generate options for every row\n\
          \n\
          Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout):\n\
@@ -1608,9 +1594,9 @@ pub(super) fn print_tail() {
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
          \x20 --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
-         \x20 --build-cache         Compile embedding recipes into cache without opening the card\n\
+         \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --build-cache         Retired. Direct embeddings compile no Synapse recipes.\n\
          \x20 --mock-engine         Run without Gaudi 2 hardware (host test engine)\n\
          \x20 --verbose             Print HBM, recipe compile, and batch timing diagnostics"
     );

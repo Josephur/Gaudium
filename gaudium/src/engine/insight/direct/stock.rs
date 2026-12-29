@@ -5,7 +5,7 @@ use super::{
     DirectPlan,
 };
 use crate::{
-    engine::{qwen4::direct::device::Lease, shared::nic_profile::Wide},
+    engine::shared::{lease::Lease, nic_profile::Wide, session_size},
     nic::{layout as fw, options, start::check_image},
     synapse::scal_fw::STOCK_DIR,
 };
@@ -13,7 +13,7 @@ use g2cf_exec::{
     firmware::{Plan, Role},
     runtime::{
         custom,
-        dag::{CommandFootprint, DagSession, StockCommandPlan, MAX_STOCK_SHARED_BYTES, MAX_STOCK_WIDE_SHARED_BYTES},
+        dag::{CommandFootprint, DagSession, StockCommandPlan},
     },
 };
 use g2cf_proto::crypto::sha256;
@@ -82,9 +82,10 @@ pub(crate) fn is_wide(root: &Path) -> Result<bool> {
 // TODO(rusty-bends-overhaul): the plan's arena equals the untapped session's, and the wide one is
 // offered only for a session whose patch gives it.
 pub(crate) fn whole_arena(wide: bool) -> Result<StockCommandPlan> {
-    let (most, new): (_, fn(_, _) -> _) = if wide { (MAX_STOCK_WIDE_SHARED_BYTES, StockCommandPlan::new_wide) } else { (MAX_STOCK_SHARED_BYTES, StockCommandPlan::new) };
-    let plan = new(CommandFootprint { command_pages: (most / 4096) as usize, kernel_windows: 0 }, most + 2 * 4096)?;
-    if plan.shared_bytes() != most {
+    let new = if wide { StockCommandPlan::new_wide } else { StockCommandPlan::new };
+    let pool = session_size::profile(false, wide).limits();
+    let plan = new(CommandFootprint { command_pages: (pool.commands / 4096) as usize, kernel_windows: 0 }, pool.hbm_shared)?;
+    if plan.shared_bytes() != pool.commands {
         return Err("stock command arena size changed".into());
     }
     Ok(plan)
@@ -205,8 +206,8 @@ mod tests {
     #[test]
     fn the_whole_arena_offer_is_the_untapped_sessions_arena() {
         let [plan, wide] = [false, true].map(|wide| whole_arena(wide).unwrap());
-        assert_eq!((plan.shared_bytes(), plan.allocation_bytes()), (MAX_STOCK_SHARED_BYTES, 128 << 20));
-        assert_eq!((wide.shared_bytes(), wide.allocation_bytes()), (MAX_STOCK_WIDE_SHARED_BYTES, 224 << 20));
+        assert_eq!((plan.shared_bytes(), plan.allocation_bytes()), ((128 << 20) - 2 * 4096, 128 << 20));
+        assert_eq!((wide.shared_bytes(), wide.allocation_bytes()), ((224 << 20) - 2 * 4096, 224 << 20));
         assert_eq!(wide.shared_bytes() - plan.shared_bytes(), crate::engine::direct_owner::CommandArea::WIDE);
     }
 }

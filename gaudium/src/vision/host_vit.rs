@@ -26,6 +26,9 @@ use crate::vision::packer::{merge_order, pos_embed, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
 use crate::vision::VisionSpec;
 
+mod microkernel;
+use microkernel::{microkernel_6x16_bf16, microkernel_6x16_f32, pack_a_panel, MR, NR};
+
 /// Outcome of one host-CPU vision encode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostEncodeOutcome {
@@ -40,10 +43,6 @@ pub(crate) const LAYER_NORM_EPS: f32 = 1e-6;
 
 /// Safety reserve kept free on the host/cgroup so an image encode never triggers OOM (1 GiB).
 pub const HOST_VISION_RESERVE_BYTES: u64 = 1 << 30;
-
-/// Register tile dimensions for the AVX2+FMA / scalar microkernel.
-const MR: usize = 6;
-const NR: usize = 16;
 
 /// Cache blocking for linear GEMMs.
 const MC_TILE: usize = 48; // multiple of MR (6)
@@ -391,18 +390,18 @@ impl HostFront {
         strip: &mut [f32],
         threads: usize,
         is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
+    ) -> Result<bool, crate::threads::Parked> {
         let (n, h, patch_row) = (img.n_patches(), self.vs.hidden as usize, self.vs.patch_row() as usize);
         // In strips, so input pixels convert BF16->F32 inside `strip`.
         let mut p0 = 0usize;
         while p0 < n {
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             let m = STRIP_PATCHES.min(n - p0);
             let pix_f32 = &mut strip[..m * patch_row];
             let pix_src = &img.pixels[p0 * patch_row..(p0 + m) * patch_row];
-            par_rows(pix_f32, patch_row, |i, to| to.iter_mut().zip(&pix_src[i * patch_row..]).for_each(|(to, &v)| *to = bf16_to_f32(v)));
+            par_rows(pix_f32, patch_row, |i, to| to.iter_mut().zip(&pix_src[i * patch_row..]).for_each(|(to, &v)| *to = bf16_to_f32(v)))?;
             gemm_bf16_linear(
                 pix_f32,
                 &self.patch,
@@ -411,17 +410,17 @@ impl HostFront {
                 false,
                 threads,
                 is_cancelled,
-            );
+            )?;
             p0 += m;
         }
         if is_cancelled() {
-            return false;
+            return Ok(false);
         }
-        let pos = pos_embed(&self.vs, &self.pos_table, img.grid_h, img.grid_w);
+        let pos = pos_embed(&self.vs, &self.pos_table, img.grid_h, img.grid_w)?;
         for (xv, &pv) in x.iter_mut().zip(&pos) {
             *xv += bf16_to_f32(pv);
         }
-        true
+        Ok(true)
     }
 
     /// The rows entering the first block and the compact rotary tables `[n, head_dim / 2]`.
@@ -430,15 +429,15 @@ impl HostFront {
         &self,
         img: &PreparedImage,
         is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> [Vec<f32>; 3] {
+    ) -> Result<[Vec<f32>; 3], crate::threads::Parked> {
         let n = img.n_patches();
         let half = self.vs.head_dim() as usize / 2;
         let mut x = vec![0f32; n * self.vs.hidden as usize];
         let mut strip = vec![0f32; STRIP_PATCHES.min(n) * self.vs.patch_row() as usize];
-        self.embed(img, &mut x, &mut strip, host_vision_threads(), is_cancelled);
+        self.embed(img, &mut x, &mut strip, host_vision_threads(), is_cancelled)?;
         let (mut cos, mut sin) = (vec![0f32; n * half], vec![0f32; n * half]);
         build_compact_rope(&self.vs, img.grid_h, img.grid_w, &mut cos, &mut sin);
-        [x, cos, sin]
+        Ok([x, cos, sin])
     }
 }
 
@@ -475,35 +474,35 @@ impl Merger {
         (out, row, part): (&mut [u16], usize, usize),
         threads: usize,
         is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
+    ) -> Result<bool, crate::threads::Parked> {
         let (tokens, width) = (out.len() / row, self.norm.w.len());
         let (mw, out_h) = (x.len() / tokens, merge_out.len() / MERGE_STRIP_TOKENS.min(tokens));
-        layer_norm_rows(x, norm_x, &self.norm, x.len() / width, width, threads, is_cancelled);
+        layer_norm_rows(x, norm_x, &self.norm, x.len() / width, width, threads, is_cancelled)?;
         for (s, to) in out.chunks_mut(MERGE_STRIP_TOKENS * row).enumerate() {
             let (t0, m) = (s * MERGE_STRIP_TOKENS, to.len() / row);
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             let m_buf = &mut strip[..m * mw];
-            gemm_bf16_linear(&norm_x[t0 * mw..(t0 + m) * mw], &self.fc1, m_buf, m, false, threads, is_cancelled);
+            gemm_bf16_linear(&norm_x[t0 * mw..(t0 + m) * mw], &self.fc1, m_buf, m, false, threads, is_cancelled)?;
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             // Merger ALWAYS uses exact GELU (matching `vit.rs`).
-            apply_gelu_inplace(m_buf, false, threads, is_cancelled);
+            apply_gelu_inplace(m_buf, false, threads, is_cancelled)?;
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             let rows = &mut merge_out[..m * out_h];
-            gemm_bf16_linear(m_buf, &self.fc2, rows, m, false, threads, is_cancelled);
+            gemm_bf16_linear(m_buf, &self.fc2, rows, m, false, threads, is_cancelled)?;
             if is_cancelled() {
-                return false;
+                return Ok(false);
             }
             for (to, from) in to.chunks_exact_mut(row).zip(rows.chunks_exact(out_h)) {
                 to[part * out_h..][..out_h].iter_mut().zip(from).for_each(|(o, &v)| *o = f32_to_bf16_rne(v));
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -945,7 +944,7 @@ impl HostVision {
         let threads = host_vision_threads();
 
         // 1. Patch and position embedding
-        if !self.front.embed(img, x, strip, threads, is_cancelled) {
+        if !self.front.embed(img, x, strip, threads, is_cancelled)? {
             return Ok(HostEncodeOutcome::Cancelled);
         }
 
@@ -960,7 +959,7 @@ impl HostVision {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
             // 3a. LayerNorm 1
-            layer_norm_rows(x, norm_x, &blk.n1, n, h, threads, is_cancelled);
+            layer_norm_rows(x, norm_x, &blk.n1, n, h, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
@@ -981,7 +980,7 @@ impl HostVision {
                     false,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 if is_cancelled() {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
@@ -1000,7 +999,7 @@ impl HostVision {
                     qscale,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 p0 += m;
             }
             if is_cancelled() {
@@ -1008,19 +1007,19 @@ impl HostVision {
             }
 
             // 3c. Tiled bidirectional online-softmax attention: [nh, N, dh] -> unheaded `norm_x [N, H]`
-            tiled_attention(q_h, k_h, v_h, norm_x, n, nh, dh, threads, is_cancelled);
+            tiled_attention(q_h, k_h, v_h, norm_x, n, nh, dh, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
 
             // 3d. Attention output projection + residual directly into `x`
-            gemm_bf16_linear(norm_x, &blk.o, x, n, true, threads, is_cancelled);
+            gemm_bf16_linear(norm_x, &blk.o, x, n, true, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
 
             // 3e. LayerNorm 2
-            layer_norm_rows(x, norm_x, &blk.n2, n, h, threads, is_cancelled);
+            layer_norm_rows(x, norm_x, &blk.n2, n, h, threads, is_cancelled)?;
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
@@ -1041,11 +1040,11 @@ impl HostVision {
                     false,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 if is_cancelled() {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
-                apply_gelu_inplace(mlp_buf, vs.gelu_tanh, threads, is_cancelled);
+                apply_gelu_inplace(mlp_buf, vs.gelu_tanh, threads, is_cancelled)?;
                 if is_cancelled() {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
@@ -1057,12 +1056,12 @@ impl HostVision {
                     true,
                     threads,
                     is_cancelled,
-                );
+                )?;
                 p0 += m;
             }
             if let Some(k) = vs.deepstack.iter().position(|&b| b == l as u64) {
                 let scratch = [&mut *norm_x, &mut *strip, &mut *merge_out];
-                if !self.deep[k].project(x, scratch, (&mut *out_bf16, token_row, 1 + k), threads, is_cancelled) {
+                if !self.deep[k].project(x, scratch, (&mut *out_bf16, token_row, 1 + k), threads, is_cancelled)? {
                     return Ok(HostEncodeOutcome::Cancelled);
                 }
             }
@@ -1072,7 +1071,7 @@ impl HostVision {
         }
 
         // 4. Merger: LayerNorm -> zero-copy 2x2 merge view [M, 4H] -> fc1 -> exact GELU -> fc2 -> BF16
-        if !self.merger.project(x, [norm_x, strip, merge_out], (out_bf16, token_row, 0), threads, is_cancelled) {
+        if !self.merger.project(x, [norm_x, strip, merge_out], (out_bf16, token_row, 0), threads, is_cancelled)? {
             return Ok(HostEncodeOutcome::Cancelled);
         }
 
@@ -1125,12 +1124,12 @@ pub(crate) fn layer_norm_rows(
     dim: usize,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let chunk_rows = rows.div_ceil(threads).max(16);
     let w = &ln.w;
     let b = &ln.b;
     let inv_dim = 1.0f32 / dim as f32;
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for (ci, out_chunk) in out.chunks_mut(chunk_rows * dim).enumerate() {
             let r0 = ci * chunk_rows;
             let nr = out_chunk.len() / dim;
@@ -1159,7 +1158,7 @@ pub(crate) fn layer_norm_rows(
                 }
             });
         }
-    });
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1193,14 +1192,14 @@ fn scatter_qkv_rope(
     qscale: f32,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let h = nh * dh;
     let half = dh / 2;
     let q_ptr = SendMutPtr(q_h.as_mut_ptr());
     let k_ptr = SendMutPtr(k_h.as_mut_ptr());
     let v_ptr = SendMutPtr(v_h.as_mut_ptr());
     let rows_per = m.div_ceil(threads).max(16);
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         let mut r_start = 0usize;
         while r_start < m {
             let r_end = (r_start + rows_per).min(m);
@@ -1243,7 +1242,7 @@ fn scatter_qkv_rope(
             });
             r_start = r_end;
         }
-    });
+    })
 }
 
 /// High-precision pure-Rust `erf(x)` (Abramowitz & Stegun 7.1.26 in `f64`, max error < 1.5e-7).
@@ -1273,9 +1272,9 @@ pub(crate) fn apply_gelu_inplace(
     tanh_approx: bool,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let chunk = buf.len().div_ceil(threads).max(4096);
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for part in buf.chunks_mut(chunk) {
             sc.spawn(move || {
                 for sub in part.chunks_mut(4096) {
@@ -1288,246 +1287,12 @@ pub(crate) fn apply_gelu_inplace(
                 }
             });
         }
-    });
+    })
 }
 
 // ============================================================================
 // High-throughput AVX2+FMA 6x16 blocked SGEMM (BF16 packed weights & F32 attention)
 // ============================================================================
-
-/// Packs `mr <= MR` rows of `a[M, K]` starting at `(m0, k0)` for `kc` columns into `MR`-strided
-/// `k`-major panel `dst[kc * MR]`.
-#[inline]
-fn pack_a_panel(a: &[f32], k_stride: usize, m0: usize, mr: usize, k0: usize, kc: usize, dst: &mut [f32]) {
-    if mr == MR {
-        for k in 0..kc {
-            let kk = k0 + k;
-            let o = k * MR;
-            unsafe {
-                let ap = a.as_ptr();
-                *dst.get_unchecked_mut(o) = *ap.add(m0 * k_stride + kk);
-                *dst.get_unchecked_mut(o + 1) = *ap.add((m0 + 1) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 2) = *ap.add((m0 + 2) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 3) = *ap.add((m0 + 3) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 4) = *ap.add((m0 + 4) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 5) = *ap.add((m0 + 5) * k_stride + kk);
-            }
-        }
-    } else {
-        for k in 0..kc {
-            let kk = k0 + k;
-            let o = k * MR;
-            for i in 0..mr {
-                dst[o + i] = a[(m0 + i) * k_stride + kk];
-            }
-            for i in mr..MR {
-                dst[o + i] = 0.0;
-            }
-        }
-    }
-}
-
-/// 6x16 AVX2+FMA microkernel: `c[6, 16] += a_pack[kc, 6] @ bf16_to_f32(b_pack[kc, 16])`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn microkernel_6x16_bf16_avx2(
-    kc: usize,
-    a_pack: *const f32,
-    b_pack_bf16: *const u16,
-    c: &mut [f32; MR * NR],
-) {
-    use std::arch::x86_64::*;
-
-    let cp = c.as_mut_ptr();
-    let mut c00 = _mm256_loadu_ps(cp);
-    let mut c01 = _mm256_loadu_ps(cp.add(8));
-    let mut c10 = _mm256_loadu_ps(cp.add(16));
-    let mut c11 = _mm256_loadu_ps(cp.add(24));
-    let mut c20 = _mm256_loadu_ps(cp.add(32));
-    let mut c21 = _mm256_loadu_ps(cp.add(40));
-    let mut c30 = _mm256_loadu_ps(cp.add(48));
-    let mut c31 = _mm256_loadu_ps(cp.add(56));
-    let mut c40 = _mm256_loadu_ps(cp.add(64));
-    let mut c41 = _mm256_loadu_ps(cp.add(72));
-    let mut c50 = _mm256_loadu_ps(cp.add(80));
-    let mut c51 = _mm256_loadu_ps(cp.add(88));
-
-    let mut ap = a_pack;
-    let mut bp = b_pack_bf16;
-    for _ in 0..kc {
-        let w0 = _mm_loadu_si128(bp as *const __m128i);
-        let w1 = _mm_loadu_si128(bp.add(8) as *const __m128i);
-        let b0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w0), 16));
-        let b1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w1), 16));
-
-        let a0 = _mm256_broadcast_ss(&*ap);
-        c00 = _mm256_fmadd_ps(a0, b0, c00);
-        c01 = _mm256_fmadd_ps(a0, b1, c01);
-
-        let a1 = _mm256_broadcast_ss(&*ap.add(1));
-        c10 = _mm256_fmadd_ps(a1, b0, c10);
-        c11 = _mm256_fmadd_ps(a1, b1, c11);
-
-        let a2 = _mm256_broadcast_ss(&*ap.add(2));
-        c20 = _mm256_fmadd_ps(a2, b0, c20);
-        c21 = _mm256_fmadd_ps(a2, b1, c21);
-
-        let a3 = _mm256_broadcast_ss(&*ap.add(3));
-        c30 = _mm256_fmadd_ps(a3, b0, c30);
-        c31 = _mm256_fmadd_ps(a3, b1, c31);
-
-        let a4 = _mm256_broadcast_ss(&*ap.add(4));
-        c40 = _mm256_fmadd_ps(a4, b0, c40);
-        c41 = _mm256_fmadd_ps(a4, b1, c41);
-
-        let a5 = _mm256_broadcast_ss(&*ap.add(5));
-        c50 = _mm256_fmadd_ps(a5, b0, c50);
-        c51 = _mm256_fmadd_ps(a5, b1, c51);
-
-        ap = ap.add(MR);
-        bp = bp.add(NR);
-    }
-
-    _mm256_storeu_ps(cp, c00);
-    _mm256_storeu_ps(cp.add(8), c01);
-    _mm256_storeu_ps(cp.add(16), c10);
-    _mm256_storeu_ps(cp.add(24), c11);
-    _mm256_storeu_ps(cp.add(32), c20);
-    _mm256_storeu_ps(cp.add(40), c21);
-    _mm256_storeu_ps(cp.add(48), c30);
-    _mm256_storeu_ps(cp.add(56), c31);
-    _mm256_storeu_ps(cp.add(64), c40);
-    _mm256_storeu_ps(cp.add(72), c41);
-    _mm256_storeu_ps(cp.add(80), c50);
-    _mm256_storeu_ps(cp.add(88), c51);
-}
-
-/// Portable scalar 6x16 BF16 microkernel fallback.
-fn microkernel_6x16_bf16_scalar(
-    kc: usize,
-    a_pack: &[f32],
-    b_pack_bf16: &[u16],
-    c: &mut [f32; MR * NR],
-) {
-    for k in 0..kc {
-        let ar = &a_pack[k * MR..(k + 1) * MR];
-        let br = &b_pack_bf16[k * NR..(k + 1) * NR];
-        let mut bf = [0.0f32; NR];
-        for j in 0..NR {
-            bf[j] = bf16_to_f32(br[j]);
-        }
-        for i in 0..MR {
-            let ai = ar[i];
-            let cr = &mut c[i * NR..(i + 1) * NR];
-            for j in 0..NR {
-                cr[j] += ai * bf[j];
-            }
-        }
-    }
-}
-
-/// 6x16 AVX2+FMA microkernel for F32 operands: `c[6, 16] += a_pack[kc, 6] @ b_pack[kc, 16]`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn microkernel_6x16_f32_avx2(
-    kc: usize,
-    a_pack: *const f32,
-    b_pack: *const f32,
-    c: &mut [f32; MR * NR],
-) {
-    use std::arch::x86_64::*;
-
-    let cp = c.as_mut_ptr();
-    let mut c00 = _mm256_loadu_ps(cp);
-    let mut c01 = _mm256_loadu_ps(cp.add(8));
-    let mut c10 = _mm256_loadu_ps(cp.add(16));
-    let mut c11 = _mm256_loadu_ps(cp.add(24));
-    let mut c20 = _mm256_loadu_ps(cp.add(32));
-    let mut c21 = _mm256_loadu_ps(cp.add(40));
-    let mut c30 = _mm256_loadu_ps(cp.add(48));
-    let mut c31 = _mm256_loadu_ps(cp.add(56));
-    let mut c40 = _mm256_loadu_ps(cp.add(64));
-    let mut c41 = _mm256_loadu_ps(cp.add(72));
-    let mut c50 = _mm256_loadu_ps(cp.add(80));
-    let mut c51 = _mm256_loadu_ps(cp.add(88));
-
-    let mut ap = a_pack;
-    let mut bp = b_pack;
-    for _ in 0..kc {
-        let b0 = _mm256_loadu_ps(bp);
-        let b1 = _mm256_loadu_ps(bp.add(8));
-
-        let a0 = _mm256_broadcast_ss(&*ap);
-        c00 = _mm256_fmadd_ps(a0, b0, c00);
-        c01 = _mm256_fmadd_ps(a0, b1, c01);
-
-        let a1 = _mm256_broadcast_ss(&*ap.add(1));
-        c10 = _mm256_fmadd_ps(a1, b0, c10);
-        c11 = _mm256_fmadd_ps(a1, b1, c11);
-
-        let a2 = _mm256_broadcast_ss(&*ap.add(2));
-        c20 = _mm256_fmadd_ps(a2, b0, c20);
-        c21 = _mm256_fmadd_ps(a2, b1, c21);
-
-        let a3 = _mm256_broadcast_ss(&*ap.add(3));
-        c30 = _mm256_fmadd_ps(a3, b0, c30);
-        c31 = _mm256_fmadd_ps(a3, b1, c31);
-
-        let a4 = _mm256_broadcast_ss(&*ap.add(4));
-        c40 = _mm256_fmadd_ps(a4, b0, c40);
-        c41 = _mm256_fmadd_ps(a4, b1, c41);
-
-        let a5 = _mm256_broadcast_ss(&*ap.add(5));
-        c50 = _mm256_fmadd_ps(a5, b0, c50);
-        c51 = _mm256_fmadd_ps(a5, b1, c51);
-
-        ap = ap.add(MR);
-        bp = bp.add(NR);
-    }
-
-    _mm256_storeu_ps(cp, c00);
-    _mm256_storeu_ps(cp.add(8), c01);
-    _mm256_storeu_ps(cp.add(16), c10);
-    _mm256_storeu_ps(cp.add(24), c11);
-    _mm256_storeu_ps(cp.add(32), c20);
-    _mm256_storeu_ps(cp.add(40), c21);
-    _mm256_storeu_ps(cp.add(48), c30);
-    _mm256_storeu_ps(cp.add(56), c31);
-    _mm256_storeu_ps(cp.add(64), c40);
-    _mm256_storeu_ps(cp.add(72), c41);
-    _mm256_storeu_ps(cp.add(80), c50);
-    _mm256_storeu_ps(cp.add(88), c51);
-}
-
-fn microkernel_6x16_f32_scalar(
-    kc: usize,
-    a_pack: &[f32],
-    b_pack: &[f32],
-    c: &mut [f32; MR * NR],
-) {
-    for k in 0..kc {
-        let ar = &a_pack[k * MR..(k + 1) * MR];
-        let br = &b_pack[k * NR..(k + 1) * NR];
-        for i in 0..MR {
-            let ai = ar[i];
-            let cr = &mut c[i * NR..(i + 1) * NR];
-            for j in 0..NR {
-                cr[j] += ai * br[j];
-            }
-        }
-    }
-}
-
-fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
 
 /// Computes `y[m, n] = (add_to_y ? y[m, n] : 0) + a[m, k] @ w^T + bias[n]` across `threads`
 /// workers using dynamic `(m_tile, n_tile)` work stealing.
@@ -1539,17 +1304,17 @@ pub(crate) fn gemm_bf16_linear(
     add_to_y: bool,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     let k_dim = w.in_dim;
     let n_dim = w.out_dim;
     let n_panels = w.n_panels;
     debug_assert_eq!(a.len(), m_rows * k_dim);
     debug_assert_eq!(y.len(), m_rows * n_dim);
     if m_rows == 0 || n_dim == 0 || is_cancelled() {
-        return;
+        return Ok(());
     }
 
-    let use_avx2 = has_avx2_fma();
+    let use_avx2 = super::cpu::has_avx2_fma();
     let m_tiles = m_rows.div_ceil(MC_TILE);
     let panels_per_ntile = (NC_TILE / NR).max(1);
     let n_tiles = n_panels.div_ceil(panels_per_ntile);
@@ -1558,7 +1323,7 @@ pub(crate) fn gemm_bf16_linear(
     let next_tile = AtomicUsize::new(0);
     let y_ptr = SendMutPtr(y.as_mut_ptr());
 
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for _ in 0..workers {
             let next_tile = &next_tile;
             sc.spawn(move || {
@@ -1632,26 +1397,9 @@ pub(crate) fn gemm_bf16_linear(
                                     c_reg[i * NR..(i + 1) * NR]
                                         .copy_from_slice(&tile_acc[row_off..row_off + NR]);
                                 }
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    if use_avx2 {
-                                        // SAFETY: AVX2+FMA verified; slices have exact kc*MR / kc*NR length.
-                                        unsafe {
-                                            microkernel_6x16_bf16_avx2(
-                                                kc,
-                                                a_slice.as_ptr(),
-                                                b_slice.as_ptr(),
-                                                &mut c_reg,
-                                            );
-                                        }
-                                    } else {
-                                        microkernel_6x16_bf16_scalar(kc, a_slice, b_slice, &mut c_reg);
-                                    }
-                                }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                {
-                                    let _ = use_avx2;
-                                    microkernel_6x16_bf16_scalar(kc, a_slice, b_slice, &mut c_reg);
+                                // SAFETY: `use_avx2` comes from `super::cpu::has_avx2_fma()`.
+                                unsafe {
+                                    microkernel_6x16_bf16(use_avx2, kc, a_slice, b_slice, &mut c_reg);
                                 }
                                 for i in 0..mr {
                                     let row_off = (mb * MR + i) * nc_padded + pi * NR;
@@ -1677,7 +1425,7 @@ pub(crate) fn gemm_bf16_linear(
                 }
             });
         }
-    });
+    })
 }
 
 // ============================================================================
@@ -1698,7 +1446,7 @@ pub(crate) fn tiled_attention(
     dh: usize,
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     attention_rows(q_h, k_h, v_h, out, n, nh, dh, nh, n, None, threads, is_cancelled)
 }
 
@@ -1710,7 +1458,7 @@ pub(crate) fn attention_rows(
     q_h: &[f32], k_h: &[f32], v_h: &[f32], out: &mut [f32], n: usize, nh: usize, dh: usize,
     kv_heads: usize, keys: usize, visible: Option<&[usize]>, threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) {
+) -> Result<(), crate::threads::Parked> {
     assert!(kv_heads > 0 && nh.is_multiple_of(kv_heads));
     assert_eq!(q_h.len(), n * nh * dh);
     assert_eq!(out.len(), q_h.len());
@@ -1718,10 +1466,10 @@ pub(crate) fn attention_rows(
     assert_eq!(v_h.len(), k_h.len());
     assert!(visible.is_none_or(|v| v.len() == n && v.iter().all(|i| (1..=keys).contains(i))));
     if is_cancelled() {
-        return;
+        return Ok(());
     }
     let h = nh * dh;
-    let use_avx2 = has_avx2_fma();
+    let use_avx2 = super::cpu::has_avx2_fma();
     let q_tiles = n.div_ceil(ATTN_BQ);
     let total_jobs = nh * q_tiles;
     let workers = threads.min(total_jobs).max(1);
@@ -1733,7 +1481,7 @@ pub(crate) fn attention_rows(
     let bk_panels = ATTN_BK.div_ceil(NR);
     let bq_blocks = ATTN_BQ.div_ceil(MR);
 
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for _ in 0..workers {
             let next_job = &next_job;
             sc.spawn(move || {
@@ -1815,25 +1563,9 @@ pub(crate) fn attention_rows(
                                 let mr = MR.min(bq - mb * MR);
                                 let a_slice = &q_pack[mb * dh * MR..(mb + 1) * dh * MR];
                                 let mut c_reg = [0.0f32; MR * NR];
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    if use_avx2 {
-                                        unsafe {
-                                            microkernel_6x16_f32_avx2(
-                                                dh,
-                                                a_slice.as_ptr(),
-                                                b_slice.as_ptr(),
-                                                &mut c_reg,
-                                            );
-                                        }
-                                    } else {
-                                        microkernel_6x16_f32_scalar(dh, a_slice, b_slice, &mut c_reg);
-                                    }
-                                }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                {
-                                    let _ = use_avx2;
-                                    microkernel_6x16_f32_scalar(dh, a_slice, b_slice, &mut c_reg);
+                                // SAFETY: `use_avx2` comes from `super::cpu::has_avx2_fma()`.
+                                unsafe {
+                                    microkernel_6x16_f32(use_avx2, dh, a_slice, b_slice, &mut c_reg);
                                 }
                                 for i in 0..mr {
                                     let dst = &mut scores[(mb * MR + i) * bk_pad + kp * NR
@@ -1914,25 +1646,9 @@ pub(crate) fn attention_rows(
                                     c_reg[i * NR..(i + 1) * NR]
                                         .copy_from_slice(&acc[off..off + NR]);
                                 }
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    if use_avx2 {
-                                        unsafe {
-                                            microkernel_6x16_f32_avx2(
-                                                bk,
-                                                a_slice.as_ptr(),
-                                                b_slice.as_ptr(),
-                                                &mut c_reg,
-                                            );
-                                        }
-                                    } else {
-                                        microkernel_6x16_f32_scalar(bk, a_slice, b_slice, &mut c_reg);
-                                    }
-                                }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                {
-                                    let _ = use_avx2;
-                                    microkernel_6x16_f32_scalar(bk, a_slice, b_slice, &mut c_reg);
+                                // SAFETY: `use_avx2` comes from `super::cpu::has_avx2_fma()`.
+                                unsafe {
+                                    microkernel_6x16_f32(use_avx2, bk, a_slice, b_slice, &mut c_reg);
                                 }
                                 for i in 0..mr {
                                     let off = (mb * MR + i) * dh_pad + dp * NR;
@@ -1960,7 +1676,7 @@ pub(crate) fn attention_rows(
                 }
             });
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -2018,7 +1734,7 @@ mod tests {
 
             let mut y_got = det_f32(4, m * n, 0.3);
             let mut y_ref = y_got.clone();
-            gemm_bf16_linear(&a, &packed, &mut y_got, m, add, 4, &|| false);
+            gemm_bf16_linear(&a, &packed, &mut y_got, m, add, 4, &|| false).unwrap();
 
             for i in 0..m {
                 for j in 0..n {
@@ -2054,7 +1770,7 @@ mod tests {
         let v = det_f32(12, nh * n * dh, 0.5);
 
         let mut got = vec![0.0f32; n * nh * dh];
-        tiled_attention(&q, &k, &v, &mut got, n, nh, dh, 4, &|| false);
+        tiled_attention(&q, &k, &v, &mut got, n, nh, dh, 4, &|| false).unwrap();
 
         let mut want = vec![0.0f32; n * nh * dh];
         for head in 0..nh {
@@ -2245,7 +1961,7 @@ mod tests {
 
         let pix_f32: Vec<f32> = pixels.iter().map(|&v| bf16_to_f32(v)).collect();
         let mut x = lin_ref(&pix_f32, n, &hv.front.patch);
-        let pos = pos_embed(&vs, &pos_table, gh, gw);
+        let pos = pos_embed(&vs, &pos_table, gh, gw).unwrap();
         for (xv, &pv) in x.iter_mut().zip(&pos) {
             *xv += bf16_to_f32(pv);
         }
@@ -2468,6 +2184,54 @@ mod tests {
                     plan.mapped_bytes()
                 );
             }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a_pack too short")]
+    fn bf16_microkernel_rejects_short_a_pack() {
+        let a = [0.0f32; MR - 1];
+        let b = [0u16; NR];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_bf16(false, 1, &a, &b, &mut c);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "b_pack too short")]
+    fn bf16_microkernel_rejects_short_b_pack() {
+        let a = [0.0f32; MR];
+        let b = [0u16; NR - 1];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_bf16(false, 1, &a, &b, &mut c);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a_pack too short")]
+    fn f32_microkernel_rejects_short_a_pack() {
+        let a = [0.0f32; MR - 1];
+        let b = [0.0f32; NR];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_f32(false, 1, &a, &b, &mut c);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "b_pack too short")]
+    fn f32_microkernel_rejects_short_b_pack() {
+        let a = [0.0f32; MR];
+        let b = [0.0f32; NR - 1];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_f32(false, 1, &a, &b, &mut c);
         }
     }
 }

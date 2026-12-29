@@ -1,11 +1,10 @@
 //! Shared context cache writes and graph inputs for block drafters.
 //! Projection storage and the order of the projection nodes stay with each drafter.
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
+use crate::graph::{DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
 use super::dspine::CtxSlot;
 
 pub const ROPE_PAD: u64 = 256;
-pub(super) fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
+pub(super) fn rope_tables(gb: &mut NeutralGraph, lmax: u64) -> (TensorId, TensorId) {
     let n = lmax + ROPE_PAD;
     (
         gb.get_or_add_persistent_tensor("rope128_c", SynDataType::Float, &[128, n]),
@@ -15,7 +14,7 @@ pub(super) fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, Tensor
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     slots: &[CtxSlot],
     lp: &str,
     kcs: &[TensorId],
@@ -56,36 +55,4 @@ pub(super) fn write_slots(
             &[],
         );
     }
-}
-
-pub(super) fn context_inputs(
-    name: String,
-    hidden: u64,
-    taps: usize,
-    t: u64,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-    append: impl FnOnce(
-        &mut GraphBuilder,
-        &[TensorId],
-        TensorId,
-        TensorId,
-        TensorId,
-        TensorId,
-        TensorId,
-    ),
-) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(name);
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let hs: Vec<TensorId> = (0..taps)
-        .map(|i| gb.add_persistent_tensor(format!("df_tap{i}"), SynDataType::Bf16, &[hidden, t]))
-        .collect();
-    let cursor = gb.add_persistent_tensor("ctx_cursor", SynDataType::Int32, &[1]);
-    let depth = gb.get_or_add_persistent_tensor("sp_depth", SynDataType::Int32, &[t]);
-    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
-    let (rc, rs) = rope_tables(&mut gb, lmax);
-    append(&mut gb, &hs, cursor, depth, nofix, rc, rs);
-    gb
 }

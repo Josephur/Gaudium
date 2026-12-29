@@ -4,7 +4,8 @@
 //! command `GAUDIUM_CARD_LAUNCH` names, which shows it that card alone. It knows no model.
 use super::{pci, rotation::{Door, MAX_CARDS}, users::UsersOverCards, Seat};
 use crate::engine::{host_table::Owner, qwen3::Qwen3Config as EngineConfig, GenEngine};
-use std::{path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicU64, Ordering}};
+use gaudium_base::process::Command;
+use std::{path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 /// The command that shows a worker one card: `{pci}` and `{module}` stand for its address and number.
 pub const LAUNCH: &str = "GAUDIUM_CARD_LAUNCH";
@@ -29,6 +30,17 @@ pub fn served(list: Option<&str>) -> Result<usize, String> {
     count(list, std::env::var(LAUNCH).ok().as_deref())
 }
 
+/// [`served`] for a model with the `--cards` list `own`, or none, before its load resolves the same.
+pub fn copies(own: Option<&str>) -> Result<usize, String> {
+    served(pci::named_cards(own).as_deref()).map_err(|e| match own {
+        Some(_) => e,
+        None => format!(
+            "{e}. The cards are those of {}, which every Direct model without a list of its own takes. To place one model alone, name its cards with --cards <id>=<pci> instead",
+            pci::CARDS_ENV
+        ),
+    })
+}
+
 /// `launch` for a card, its words split at blanks.
 fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, String> {
     if launch.contains("{module}") && module.is_none() {
@@ -38,42 +50,84 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
     Ok(launch.split_whitespace().map(|w| w.replace("{pci}", pci).replace("{module}", &module)).collect())
 }
 
+/// Validates that `launch` (when configured) can be instantiated for every resolved card in
+/// `resolved` (in particular, if `launch` uses `{module}`, every selected card must report a
+/// module ID). Reuses [`words`] so preflight and worker startup enforce identical rules.
+// TODO(rusty-bends-overhaul): every card in `resolved` yields a non-empty launcher command
+// before any calibration or replica start.
+pub fn check_launch_for(
+    launch: Option<&str>,
+    resolved: &[pci::CardDeviceInfo],
+) -> Result<(), String> {
+    let Some(launch) = launch.map(str::trim).filter(|l| !l.is_empty()) else {
+        return Ok(());
+    };
+    for info in resolved {
+        let w = words(launch, &info.pci.canonical(), info.module_id)?;
+        if w.is_empty() {
+            return Err(format!("{LAUNCH} is empty"));
+        }
+    }
+    Ok(())
+}
+
+/// Removes parent card-selection environment variables from a PCI-selected worker or calibration
+/// command so the child uses only the card `GAUDIUM_CARD_LAUNCH` exposes, never the parent's
+/// default card (`GAUDIUM_CARD_CONTROL` / `GAUDI_CARD_ACCEL_INDEX`) or multi-card `GAUDIUM_CARDS`.
+// TODO(rusty-bends-overhaul): a PCI-selected child never inherits the parent's default card node
+// or multi-card list.
+pub fn clear_parent_card_env(cmd: &mut Command) {
+    cmd.env_remove("GAUDIUM_CARDS")
+        .env_remove(crate::media::probe::CARD_CONTROL_ENV)
+        .env_remove(crate::media::probe::ACCEL_INDEX_ENV);
+}
+
+/// `own` started through `launch`, which shows it the card `pci` alone.
+pub(crate) fn launcher_command(launch: &str, pci: &str, module: Option<u8>, own: &Path) -> Result<Command, String> {
+    let words = words(launch, pci, module)?;
+    let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
+    let mut cmd = Command::new(first);
+    clear_parent_card_env(&mut cmd);
+    cmd.args(rest).arg(own);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cmd.envs(crate::engine::direct_load::packing::child_env());
+    Ok(cmd)
+}
+
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
+    if cfg.cards.is_none() {
+        let mut cmd = crate::child_program::command()?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        cmd.envs(crate::engine::direct_load::packing::child_env());
+        return Ok(cmd);
+    }
     program_with(
         cfg,
         std::env::var(LAUNCH).ok().as_deref(),
-        |card| {
-            let known = pci::resolve_pci_cards(std::slice::from_ref(card))?;
-            Ok(known.first().and_then(|c| c.module_id))
-        },
-        crate::child_program::command,
         crate::child_program::path,
+        &pci::resolve_pci_cards,
     )
 }
 
-fn program_with(
+/// The program `own` started through `launch`, which shows it the card that `cfg` names for its seat.
+pub(crate) fn program_with(
     cfg: &EngineConfig,
     launch: Option<&str>,
-    resolve_module: impl FnOnce(&pci::PciAddr) -> Result<Option<u8>, String>,
-    own_command: impl FnOnce() -> Result<Command, String>,
-    own_path: impl FnOnce() -> Result<PathBuf, String>,
+    own: impl FnOnce() -> Result<PathBuf, String>,
+    resolve: &dyn Fn(&[pci::PciAddr]) -> Result<Vec<pci::CardDeviceInfo>, String>,
 ) -> Result<Command, String> {
-    let Some(list) = cfg.cards.as_deref() else { return own_command() };
+    let list = cfg.cards.as_deref().ok_or("a card launcher needs a load that names its card")?;
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let of = count(Some(list), launch)?;
     let cards = pci::parse_pci_list(list)?;
-    let card = cards
-        .get(cfg.card_at.as_ref().map_or(0, |s| s.at))
-        .ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
-    let module_id = resolve_module(card)?;
+    let idx = cfg.card_at.as_ref().map_or(0, |s| s.at);
+    let card = cards.get(idx).ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
+    let known = resolve(std::slice::from_ref(card))?;
     let launch = launch.ok_or_else(|| format!("{LAUNCH} is not set"))?;
-    let words = words(launch, &card.canonical(), module_id)?;
-    let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
     // (the launcher is a program of its own: /proc/self would be it)
-    let own = own_path().map_err(|e| format!("{e} (several cards need the program's file)"))?;
-    let mut cmd = Command::new(first);
-    cmd.args(rest).arg(own);
-    Ok(cmd)
+    let own = own().map_err(|e| format!("{e} (a named card needs the program's file)"))?;
+    launcher_command(launch, &card.canonical(), known.first().and_then(|c| c.module_id), &own)
 }
 
 /// The file in host memory that the cards of a group share. Each card's process gets the same one, with its
@@ -114,18 +168,38 @@ pub fn several(cfg: &EngineConfig) -> Result<bool, String> {
 /// `load` on every card `cfg` names, all at once, as one engine. Fails with the first card that fails,
 /// after the others have ended. `host`: what they share in host memory; it goes with their engine.
 pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn Fn(&EngineConfig) -> Result<Box<dyn GenEngine>, String> + Sync)) -> Result<Box<dyn GenEngine>, String> {
-    let cards = pci::parse_pci_list(cfg.cards.as_deref().unwrap_or(""))?;
+    let list = cfg.cards.as_deref().unwrap_or("");
+    let cards = pci::parse_pci_list(list)?;
+    // Validate every selected card's launcher substitutions (e.g. `{module}`) before spawning any
+    // replica loader thread, and resolve one shared per-card HBM cap across all selected cards.
+    let (resolved, _) = crate::engine::direct_hbm::pci_placement_for(list)?;
+    check_launch_for(std::env::var(LAUNCH).ok().as_deref(), &resolved)?;
+    let shared_limit = crate::engine::direct_hbm::limit_opt_for(cfg)?;
     let board = BoardFile::new();
     let share = host.as_ref().map_or_else(Default::default, |h| h.share());
-    let engines: Vec<Result<Box<dyn GenEngine>, String>> = std::thread::scope(|scope| {
+    #[cfg(test)]
+    let test_probes = crate::engine::direct_hbm::snapshot_test_probes();
+    let engines: Vec<Result<Box<dyn GenEngine>, String>> = crate::threads::scope(|scope| {
         let each: Vec<_> = (0..cards.len())
             .map(|at| {
-                let own = EngineConfig { card_at: Some(Seat { at, board: board.0.clone(), host: share.clone() }), ..cfg.clone() };
-                scope.spawn(move || load(&own))
+                let own = EngineConfig {
+                    card_at: Some(Seat { at, board: board.0.clone(), host: share.clone() }),
+                    hbm_limit_bytes: shared_limit,
+                    ..cfg.clone()
+                };
+                #[cfg(test)]
+                let probes = test_probes.clone();
+                scope.spawn(move || {
+                    #[cfg(test)]
+                    if let Some(fixture) = probes {
+                        return crate::engine::direct_hbm::with_test_probes(fixture, || load(&own));
+                    }
+                    load(&own)
+                })
             })
             .collect();
-        each.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("its load panicked".into()))).collect()
-    });
+        each.into_iter().map(|t| crate::threads::wait(t).unwrap_or_else(|_| Err("its load panicked".into()))).collect()
+    })?;
     let engines = engines.into_iter().zip(&cards).map(|(e, card)| e.map_err(|e| format!("card {card}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let mut all = UsersOverCards::new(engines)?;
     if let Some(mut host) = host.take() {
@@ -222,12 +296,18 @@ mod tests {
         let mut cmd = program_with(
             &cfg,
             Some(&template),
-            |card| {
-                assert_eq!(card.canonical(), expected_pci);
-                Ok(Some(5))
-            },
-            || unreachable!("explicit card uses launcher"),
             || Ok(worker.clone()),
+            &|cards| {
+                let [card] = cards else { panic!("one card is asked for, not {cards:?}") };
+                assert_eq!(card.canonical(), expected_pci);
+                Ok(vec![pci::CardDeviceInfo {
+                    pci: card.clone(),
+                    accel_index: 0,
+                    module_id: Some(5),
+                    compute_node: PathBuf::from("/dev/accel/accel0"),
+                    control_node: PathBuf::from("/dev/accel/accel_controlD0"),
+                }])
+            },
         )
         .unwrap();
         let status = cmd.arg("--q3-direct-batch-worker").status().unwrap();
@@ -238,5 +318,89 @@ mod tests {
             format!("--pci {expected_pci} --mod 5 -- {} --q3-direct-batch-worker", worker.display())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_each_propagates_test_probes_and_shared_min_limit_to_worker_threads() {
+        use crate::engine::direct_hbm::{limit_for, limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        with_test_probes(fixture, || {
+            let cfg = EngineConfig {
+                cards: Some("01:00.0,02:00.0".into()),
+                ..EngineConfig::new(Default::default(), Default::default())
+            };
+            let seen_limits = std::sync::Mutex::new(Vec::new());
+            let engine = on_each(&cfg, None, &|own| {
+                // Both `own.hbm_limit_bytes` and `direct_hbm::limit_for(own)` inside the spawned
+                // loader thread must see the fixture and agree on the 48 GiB minimum.
+                let probed = limit_for(own)?;
+                seen_limits.lock().unwrap().push((own.hbm_limit_bytes, probed));
+                Ok(super::super::users::tests::echo())
+            })
+            .unwrap();
+            assert_eq!(engine.lanes(), 2);
+            let got = seen_limits.into_inner().unwrap();
+            assert_eq!(got, vec![(Some(limit_of(card48)), limit_of(card48)); 2]);
+
+            // Missing PCI card refuses before any loader thread runs.
+            let missing = EngineConfig {
+                cards: Some("01:00.0,09:00.0".into()),
+                ..EngineConfig::new(Default::default(), Default::default())
+            };
+            let miss_pci = pci::PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = on_each(&missing, None, &|_| panic!("loader must not run on missing card"))
+                .err()
+                .unwrap();
+            assert!(err.contains(&miss_pci) && err.contains("not found"), "{err}");
+        });
+    }
+
+    #[test]
+    fn program_refuses_multi_card_without_replica_seat() {
+        let card_a = pci::PciAddr::parse("01:00.0").unwrap();
+        let card_b = pci::PciAddr::parse("02:00.0").unwrap();
+        let launch = Some("launcher --only {pci} --");
+        let own = || std::env::current_exe().map_err(|e| e.to_string());
+        let resolve = |requested: &[pci::PciAddr]| -> Result<Vec<pci::CardDeviceInfo>, String> {
+            Ok(requested
+                .iter()
+                .enumerate()
+                .map(|(i, p)| pci::CardDeviceInfo {
+                    pci: p.clone(),
+                    accel_index: i as u32,
+                    module_id: Some(i as u8),
+                    compute_node: PathBuf::from(format!("/dev/accel/accel{i}")),
+                    control_node: PathBuf::from(format!("/dev/accel/accel_controlD{i}")),
+                })
+                .collect())
+        };
+
+        // Multi-card list without a replica seat must refuse rather than silently picking cards[0].
+        let mut unseated = EngineConfig::new("m".into(), "k".into());
+        unseated.cards = Some("01:00.0,02:00.0".into());
+        let err = program_with(&unseated, launch, own, &resolve).unwrap_err();
+        assert!(err.contains("single-worker") && err.contains("2 cards"), "{err}");
+
+        // Single-card list without a replica seat succeeds and targets that card.
+        let mut one = EngineConfig::new("m".into(), "k".into());
+        one.cards = Some("01:00.0".into());
+        let cmd_one = program_with(&one, launch, own, &resolve).unwrap();
+        let args_one: Vec<String> = cmd_one.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args_one.iter().any(|a| a == &card_a.canonical()), "{args_one:?}");
+
+        // Multi-card list WITH an assigned replica seat succeeds and targets its own replica card.
+        for (at, want) in [(0usize, card_a.canonical()), (1usize, card_b.canonical())] {
+            let mut seated = unseated.clone();
+            seated.card_at = Some(Seat { at, board: PathBuf::new(), host: Default::default() });
+            let cmd = program_with(&seated, launch, own, &resolve).unwrap();
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.iter().any(|a| a == &want), "replica {at}: expected {want} in {args:?}");
+        }
     }
 }

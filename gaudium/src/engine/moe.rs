@@ -43,30 +43,12 @@
 //!   that maps the router's ids to slots (and waits for the host when an expert has none), and the
 //!   prefill reads the slots and a staging tensor of the experts in no slot.
 
+
 use crate::engine::fp8_graph::is_fp8_aux_suffix;
 use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
-
-/// Kernel ELFs of the Qwen3.5 MoE shape (`DH=256, NKV=2, GQ=8, HK=16, HV=32`) plus the router and
-/// the routed activation.
-pub(crate) const QWEN35_MOE_ELFS: &[&str] = &[
-    "GAUDIUM_APREP_G2Q8_ELF",
-    "GAUDIUM_APOSTF_G2Q8_ELF",
-    "GAUDIUM_ACOMB_ELF",
-    "GAUDIUM_ASOFTC_ELF",
-    "GAUDIUM_ANORM_ELF",
-    "GAUDIUM_PREPS_K16R2_ELF",
-    "GAUDIUM_PREPSD_K16R2_ELF",
-    "GAUDIUM_GATE_ELF",
-    "GAUDIUM_GDNS_ELF",
-    "GAUDIUM_POST_K16R2_ELF",
-    "GAUDIUM_POSTD_K16R2_ELF",
-    "GAUDIUM_MOEROUTESG_ELF",
-    "GAUDIUM_MOEACT_ELF",
-];
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
+use crate::synapse::graph::GraphBuilder;
 
 /// The MoE shape the built kernels cover: the hybrid attention shape above, at most 512 experts
 /// (the router kernel reads a row's logits as up to 8 vectors of 64), at most 12 experts per row,
@@ -173,7 +155,7 @@ pub const Q4_MOE_MAX_CHUNKS_PER_EXPERT: u64 = 32;
 /// graph compiler resolves to views of the stacked tensor: a launch binds one tensor per layer
 /// and kind, not one per expert). The views are created once per graph and stacked tensor.
 fn stacked_views(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lpfx: &str,
     key: &str,
     d0: u64,
@@ -185,7 +167,7 @@ fn stacked_views(
 
 /// Typed version of [`stacked_views`] for persistent 3-D stacked expert tensors `{d0, d1, ne}`.
 fn stacked_views_typed(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lpfx: &str,
     key: &str,
     dt: SynDataType,
@@ -212,7 +194,7 @@ fn stacked_views_typed(
 
 /// Per-expert 1-D views `{d0}` of a persistent 2-D stacked scale tensor `{d0, ne}`.
 fn stacked_views_1d_typed(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lpfx: &str,
     key: &str,
     dt: SynDataType,
@@ -250,12 +232,12 @@ fn stacked_views_1d_typed(
 
 /// The `ne` matrices `{d0, d1}` of the stacked tensor `st {d0, d1, ne}`, as views (names start
 /// with `<lpfx><key>`).
-fn views_of(gb: &mut GraphBuilder, st: TensorId, lpfx: &str, key: &str, d0: u64, d1: u64, ne: u64) -> Vec<TensorId> {
+fn views_of(gb: &mut NeutralGraph, st: TensorId, lpfx: &str, key: &str, d0: u64, d1: u64, ne: u64) -> Vec<TensorId> {
     views_of_typed(gb, st, lpfx, key, SynDataType::Bf16, d0, d1, ne)
 }
 
 fn views_of_typed(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     st: TensorId,
     lpfx: &str,
     key: &str,
@@ -304,7 +286,7 @@ pub fn trunk_layer(wpfx: &str) -> Option<usize> {
 /// expert ids `rid` in, the slot of every assignment out (and the layer's gate block `<wpfx>EGATE`
 /// written for the host). The layer's table `<wpfx>ESLOT` names each expert's slot.
 fn append_slot_gate(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     rid: TensorId,
     wpfx: &str,
@@ -349,7 +331,7 @@ fn append_slot_gate(
 /// scales into BF16 scratch matrices. Returns the rows' entry numbers and the scratch matrices
 /// (all `EW12` entries, then all `EW3` entries).
 fn append_expand(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     (rid, cid): (TensorId, TensorId),
     wpfx: &str,
@@ -383,7 +365,7 @@ fn append_expand(
 /// router's ids `rid {K, t}` become slots of the layer's `hot` BF16 experts, and the experts of
 /// the pass in no slot are expanded into slots it gives up. Returns the slot of every assignment
 /// and the slots as matrices (all `EW12` entries, then all `EW3` entries).
-fn append_hot(gb: &mut GraphBuilder, spec: &ModelSpec, rid: TensorId, wpfx: &str, apfx: &str, t: u64) -> (TensorId, Vec<TensorId>) {
+fn append_hot(gb: &mut NeutralGraph, spec: &ModelSpec, rid: TensorId, wpfx: &str, apfx: &str, t: u64) -> (TensorId, Vec<TensorId>) {
     use crate::engine::moe_pack::{HOT_STATE_ELEMS, MAX_PASS_IDS, PACKED_KEYS};
     let (hid, ef, ek, s) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok, spec.moe_slots.hot);
     // the slots hold the experts of one pass (`mp_hot_holds_pass`) and the kernel's table its
@@ -425,7 +407,7 @@ fn append_hot(gb: &mut GraphBuilder, spec: &ModelSpec, rid: TensorId, wpfx: &str
 /// The persistent codes (`{d0, d1, slots}`) and scales (every expert's) of one packed stacked
 /// matrix.
 #[allow(clippy::too_many_arguments)]
-fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str, scales: &str, d0: u64, d1: u64, slots: u64) -> (TensorId, TensorId) {
+fn packed_pair(gb: &mut NeutralGraph, spec: &ModelSpec, wpfx: &str, codes: &str, scales: &str, d0: u64, d1: u64, slots: u64) -> (TensorId, TensorId) {
     use crate::verified::mp_blocks;
     let ne = spec.n_experts;
     let c = gb.get_or_add_persistent_tensor(format!("{wpfx}{codes}"), SynDataType::Uint8, &[d0, d1, slots]);
@@ -441,7 +423,7 @@ fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str,
 /// AutoRound stacked expert matrix (`engine/moe_autoround.rs`).
 #[allow(clippy::too_many_arguments)]
 fn ar_packed_triplet(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     wpfx: &str,
     codes: &str,
@@ -479,7 +461,7 @@ fn ar_packed_triplet(
 /// matrices via `gaudium_moe_ar_expand`.
 #[allow(clippy::too_many_arguments)]
 fn append_ar_expand(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     (rid, cid): (TensorId, TensorId),
     wpfx: &str,
@@ -523,7 +505,7 @@ fn append_ar_expand(
 /// (`gaudium_moe_hot` -> `gaudium_moe_ar_expandd`).
 #[allow(clippy::too_many_arguments)]
 fn append_ar_hot(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     rid: TensorId,
     wpfx: &str,
@@ -664,7 +646,7 @@ pub fn build_expand_all_graph(spec: &ModelSpec, slots: Option<(u64, u64)>, elf_h
 /// the host wrote into `rid` (`engine/moe_slots.rs`).
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -719,7 +701,7 @@ fn append_routed_experts(
         experts.extend(stacked_views(gb, STAGE_PFX, "EW3", ef, hid, staged));
     }
     // one expert-select node over `rows` rows
-    let node = |gb: &mut GraphBuilder, pfx: &str, (h, ids, who, w, out): (TensorId, TensorId, TensorId, TensorId, TensorId), rows: u64| {
+    let node = |gb: &mut NeutralGraph, pfx: &str, (h, ids, who, w, out): (TensorId, TensorId, TensorId, TensorId, TensorId), rows: u64| {
         let (ids, own) = if per_group_expand {
             if let Some(mats) = ar_mats {
                 append_ar_expand(gb, spec, (who, ids), wpfx, pfx, rows, mats)
@@ -760,7 +742,7 @@ fn append_routed_experts(
     }
     let ng = t.div_ceil(group_rows);
     let rows_of = |g: u64| group_rows.min(t - g * group_rows);
-    let part = |gb: &mut GraphBuilder, what: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
+    let part = |gb: &mut NeutralGraph, what: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
         (0..ng)
             .map(|g| gb.add_intermediate(format!("{apfx}mg{g}_{what}"), dt, &[d0, rows_of(g)]))
             .collect()
@@ -797,16 +779,6 @@ pub fn routed_prefill_rows(tile_len: u64, prefill_tile: u64) -> u64 {
     t.min(prefill_tile.max(tile_len))
 }
 
-/// Generic names (`L_<suffix>`) of the per-layer prefill tensors the routed-experts recipe reads
-/// from the layer recipe that ran before it, with the names it binds them under.
-pub(crate) const ROUTED_PREFILL_INPUTS: [(&str, &str); 5] = [
-    ("rx_h2", "L_h2"),
-    ("rx_rid", "L_rid"),
-    ("rx_rwb", "L_rwb"),
-    ("rx_x2", "L_x2"),
-    ("rx_mo", "L_mo"),
-];
-
 /// Builds the routed-experts prefill recipe `g_moe_rx_T{t}` of one layer and tile: the routed
 /// experts of `t` rows (one node: prefill rows are the same rows in every run of a request) and
 /// the layer tail `L_out = x2 + (mo + r)`. Inputs are the layer recipe's post-attention residual
@@ -835,84 +807,12 @@ pub fn build_prefill_routed_graph(spec: &ModelSpec, t: u64, stage: bool) -> Grap
     gb
 }
 
-/// Name of the routed-experts recipe of a spilled layer's super-tile prefill (see
-/// [`build_prefill_routed_all_graph`]).
-pub fn prefill_routed_all_name(spec: &ModelSpec, t: u64) -> Option<String> {
-    spec.moe_slots
-        .spill(spec.n_experts)
-        .map(|(s, x)| format!("g_moe_rxa_T{t}_S{s}_X{x}"))
-}
-
-/// The routed experts and layer tail of one tile of a spilled layer when every expert in no slot
-/// is staged (`engine/moe_rt.rs`, super-tile prefill): the tile's expert ids are turned into slot
-/// or staging indices on the card through the layer's prefill table `rx_ptab` (i32 `{E}`, every
-/// expert named: its slot, or `S + j` for the `j`-th staged expert) by the slot gate kernel with
-/// `S + X` views, so no routing is read back to the host. The table names every expert, so the
-/// gate never waits; its block `rx_pblk` is written and never read.
-pub fn build_prefill_routed_all_graph(spec: &ModelSpec, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let name = prefill_routed_all_name(spec, t).expect("a super-tile prefill recipe for a model whose experts all fit");
-    let (s, x) = spec.moe_slots.spill(spec.n_experts).expect("checked above");
-    let mut gb = GraphBuilder::new(name);
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let hid = spec.hidden;
-    let ek = spec.experts_per_tok;
-    let ef = spec.moe_intermediate;
-    let h2 = gb.add_persistent_tensor("rx_h2", SynDataType::Bf16, &[hid, t]);
-    let rid = gb.add_persistent_tensor("rx_rid", SynDataType::Int32, &[ek, t]);
-    let rwb = gb.add_persistent_tensor("rx_rwb", SynDataType::Bf16, &[ek, t]);
-    let x2 = gb.add_persistent_tensor("rx_x2", SynDataType::Bf16, &[hid, t]);
-    let mo = gb.add_persistent_tensor("rx_mo", SynDataType::Bf16, &[hid, t]);
-    let table = gb.add_persistent_tensor("rx_ptab", SynDataType::Int32, &[spec.n_experts]);
-    let ctl = gb.get_or_add_persistent_tensor(GATE_CTL, SynDataType::Int32, &[GATE_FLAG_LANES]);
-    let blk = gb.add_persistent_tensor("rx_pblk", SynDataType::Int32, &[prefill_table_block_elems(spec, t)]);
-    let sid = gb.add_intermediate("rx_sid", SynDataType::Int32, &[ek, t]);
-    gb.add_node(
-        "gaudium_moe_slot_gate",
-        "rx_ptrans",
-        &[rid, table, ctl],
-        &[sid, blk],
-        &u32_params(&[(s + x) as u32]),
-    );
-    let mut experts = stacked_views(&mut gb, "L_", "EW12", hid, 2 * ef, s);
-    experts.extend(stacked_views(&mut gb, STAGE_PFX, "EW12", hid, 2 * ef, x));
-    experts.extend(stacked_views(&mut gb, "L_", "EW3", ef, hid, s));
-    experts.extend(stacked_views(&mut gb, STAGE_PFX, "EW3", ef, hid, x));
-    let mp = MoeParamsV4 {
-        activation: MOE_ACTIVATION_MODE_SILU,
-        experts_min: 0,
-        experts_max: (s + x) as u32 - 1,
-        flags: MOE_FLAGS_FUSED_GEMM | MOE_FLAGS_PERMUTED_WEIGHTS,
-        ..MoeParamsV4::default()
-    };
-    let r = gb.add_intermediate("rx_r", SynDataType::Bf16, &[hid, t]);
-    let mut inputs = vec![h2, sid, rwb];
-    inputs.extend_from_slice(&experts);
-    gb.add_node("moe_bf16", "rx_moe", &inputs, &[r], crate::synapse::ops::as_param_bytes(&mp));
-    let sr = gb.add_intermediate("rx_sr", SynDataType::Bf16, &[hid, t]);
-    gb.op_add_bf16("rx_sr_add", mo, r, sr);
-    let out = gb.add_persistent_tensor("L_out", SynDataType::Bf16, &[hid, t]);
-    gb.op_add_bf16("rx_out_add", x2, sr, out);
-    gb
-}
-
-/// i32 elements of the translation block of a super-tile prefill tile of `t` rows: the flag
-/// vector and room for the tile's ids, in whole 64-lane vectors (what the slot gate writes).
-/// (`ms_gate_ids` of the tile's assignments: `ms_gate_ids_covers`, `ms_gate_ids_whole`).
-pub fn prefill_table_block_elems(spec: &ModelSpec, t: u64) -> u64 {
-    let ids = crate::verified::ms_need(spec.experts_per_tok, t)
-        .and_then(crate::verified::ms_gate_ids)
-        .expect("a prefill tile's expert ids overflow");
-    GATE_FLAG_LANES + ids
-}
-
 /// Appends the MoE MLP of one layer after the post-attention norm (`x2` = the residual, `h2` =
 /// its normed rows) and the layer tail: the residual add, fused with the next layer's input norm
 /// when the caller asks for it. Returns `(layer output, next layer's normed input)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_mlp(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,
@@ -946,7 +846,7 @@ pub(crate) fn append_moe_mlp(
 /// Gaudi 2 SynapseAI 1.24).
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts_fp8(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -985,7 +885,7 @@ fn append_routed_experts_fp8(
     let (xs, rids, rwbs, outs) = if n_groups == 1 {
         (vec![h2_xq], vec![rid], vec![rwb], vec![r_out])
     } else {
-        let mk = |gb: &mut GraphBuilder, tag: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
+        let mk = |gb: &mut NeutralGraph, tag: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
             sizes
                 .iter()
                 .enumerate()
@@ -1054,7 +954,7 @@ fn append_routed_experts_fp8(
 /// intermediate activation absolute maxima `max(|silu(W1 x) * W2 x|)`.
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts_amax(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -1103,7 +1003,7 @@ pub const Q4_TPC_MOE_MAX_K: u64 = 12;
 /// tensors in place and fusing the shared-expert residual add `mo + r -> sr`.
 #[allow(clippy::too_many_arguments)]
 fn append_tpc_indexed_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -1193,7 +1093,7 @@ fn append_tpc_indexed_experts(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1225,7 +1125,7 @@ pub(crate) fn append_moe_sublayer(
 /// MME ordering barriers when `gb.mme_wave()` is active).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_with(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1260,7 +1160,7 @@ pub(crate) fn append_moe_sublayer_with(
 /// (`WAVE_BF16_MAX_T = 64`) stays as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_direct_grouped(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1289,7 +1189,7 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
 
 #[allow(clippy::too_many_arguments)]
 fn append_moe_sublayer_inner(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1310,14 +1210,14 @@ fn append_moe_sublayer_inner(
     let routed = spec.moe_routed;
     let inter = device_inter(spec);
     let use_interm = intermediates && include_routed;
-    let lin = |gb: &mut GraphBuilder, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
+    let lin = |gb: &mut NeutralGraph, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
         if use_interm {
             add_linear_bf16_interm(gb, x, w, k, n, t, name)
         } else {
             add_linear_bf16(gb, x, w, k, n, t, name)
         }
     };
-    let buf = |gb: &mut GraphBuilder, name: String, dt: SynDataType, dims: &[u64]| {
+    let buf = |gb: &mut NeutralGraph, name: String, dt: SynDataType, dims: &[u64]| {
         if use_interm {
             gb.add_intermediate(name, dt, dims)
         } else {
@@ -1504,7 +1404,7 @@ fn append_moe_sublayer_inner(
                 .map(|start| gb.mme_nodes_since(start))
                 .unwrap_or_default();
             let emit_w_down =
-                |gb: &mut GraphBuilder, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
+                |gb: &mut NeutralGraph, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
                     let wd_start = gb.node_count();
                     let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
                     let wd_mme = gb.mme_nodes_since(wd_start);
@@ -1621,7 +1521,7 @@ fn append_moe_sublayer_inner(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_mlp_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,
@@ -1790,12 +1690,6 @@ pub(crate) mod tests {
         assert!(get("L_m").is_none());
         // the layer recipe stops after the gated shared expert: no experts, no layer output
         assert!(get("L_EW12").is_none() && get("L_out").is_none() && get("L_mlp_r").is_none());
-        for (_, src) in ROUTED_PREFILL_INPUTS {
-            assert!(
-                get(src).is_some(),
-                "layer recipe must leave {src} for the experts recipe"
-            );
-        }
         // Dead single-consumer activations and FP8 casts are compiler-placed intermediates.
         assert!(lin.declared_intermediate_bytes() > 0);
         let att = build_prefill_attn_layer_graph(&spec, 4, 8192, 2, &elfs);
@@ -1927,7 +1821,7 @@ pub(crate) mod tests {
         // dense-masked form, FP8 trunk: the head's wide MLP stays BF16
         let mut spec = qwen36_moe_spec();
         spec.fp8_weights = true;
-        assert!(mtp::Mtp::new(&spec, 4, 0, None).is_ok());
+        assert!(mtp::check_target(&spec, 4, 0).is_ok());
         assert_eq!(mtp::mtp_elfs(&spec)[0], "GAUDIUM_APREPF_G2Q8_ELF");
         let g = mtp::build_chain_step_graph(&spec, 4096, 1, 5, 5, 0, &[]);
         assert_eq!(
@@ -2067,28 +1961,6 @@ pub(crate) mod tests {
         let rv = rx.node_io_views();
         let n = rv.iter().find(|n| n.guid == "moe_bf16").unwrap();
         assert_eq!(n.inputs.len(), 3 + 2 * 256);
-        // super-tile prefill of a spilled layer: the tile's ids turned into slot or staging
-        // indices on the card through the layer's prefill table, then the slots and the staging
-        let ra = build_prefill_routed_all_graph(&spec, 256, &[]);
-        // the gate kernel's hash is in its recipe key
-        let elf = [("GAUDIUM_MOESGATE_ELF".to_string(), "00ff".to_string())];
-        assert_ne!(
-            ra.fingerprint("drv"),
-            build_prefill_routed_all_graph(&spec, 256, &elf).fingerprint("drv")
-        );
-        assert_eq!(ra.recipe_name(), "g_moe_rxa_T256_S239_X17");
-        let ras = ra.persistent_tensor_specs();
-        let aget = |n: &str| ras.iter().find(|s| s.0 == n).cloned();
-        assert_eq!(aget("rx_ptab").unwrap().2, vec![256]);
-        assert_eq!(aget("rx_pblk").unwrap().2, vec![64 + 8 * 256]);
-        assert_eq!(aget("L_EW12").unwrap().2, vec![2048, 1024, 239]);
-        assert_eq!(aget("MS_EW3").unwrap().2, vec![512, 2048, 17]);
-        let rav = ra.node_io_views();
-        let tr = rav.iter().find(|n| n.guid == "gaudium_moe_slot_gate").unwrap();
-        let mo = rav.iter().find(|n| n.guid == "moe_bf16").unwrap();
-        assert_eq!(mo.inputs.len(), 3 + 2 * 256);
-        assert_eq!(mo.inputs[1].id, tr.outputs[0].id);
-        assert_eq!(prefill_table_block_elems(&spec, 5), 64 + 64);
         // a cap that holds every expert spills nothing
         let all = crate::engine::moe_slots::SlotPlan::new(&spec, 40 * per_layer, 0, 5).unwrap();
         assert_eq!(all.plan, crate::verified::MsPlan::MsAll);

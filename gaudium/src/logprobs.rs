@@ -19,6 +19,8 @@
 //! `1 / T`) and nothing more.
 
 use std::collections::{BinaryHeap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
@@ -55,9 +57,12 @@ pub struct LogprobTap {
     pub queue: Arc<Mutex<VecDeque<TokenLogprob>>>,
     /// Where the raw rows go beside their readout (`--score-rows`).
     pub rows: Option<RowFile>,
+    /// Where the row of the request's first token goes (`--tap-capture-tensors prompt_logits`).
+    pub first: Option<crate::prompt_capture::FirstRow>,
 }
 
-/// The raw logits rows of scored positions, one after another, little-endian BF16.
+/// The raw logits rows of forced positions, one after another, little-endian BF16. The rows a request
+/// reads past its reference, where it generates freely, are counted and not written.
 #[derive(Clone)]
 pub struct RowFile(Arc<Mutex<Rows>>);
 
@@ -65,24 +70,53 @@ struct Rows {
     file: std::io::BufWriter<std::fs::File>,
     /// Whole rows written, or the first write that failed.
     done: std::io::Result<u64>,
+    /// How many positions the current request forces, and how many rows it has read.
+    forced: u64,
+    read: u64,
 }
 
 impl RowFile {
     /// A new file: an existing one is refused, never overwritten.
     pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
         let file = std::fs::File::create_new(path)?;
-        Ok(Self(Arc::new(Mutex::new(Rows { file: std::io::BufWriter::with_capacity(1 << 20, file), done: Ok(0) }))))
+        let file = std::io::BufWriter::with_capacity(1 << 20, file);
+        Ok(Self(Arc::new(Mutex::new(Rows { file, done: Ok(0), forced: 0, read: 0 }))))
     }
 
-    // TODO(rusty-bends-overhaul): the count is the number of whole rows handed to the file; no row
-    // follows one that failed.
-    fn write(&self, row: &[u16]) {
-        use std::io::Write;
-        let bytes: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+    /// Starts a request that forces its first `forced` tokens: the rows of those are written.
+    pub fn begin(&self, forced: u64) {
         let mut f = self.0.lock().unwrap();
+        (f.forced, f.read) = (forced, 0);
+    }
+
+    // TODO(rusty-bends-overhaul): of a request only the first `forced` rows are handed to the file, in
+    // order; the count is the number of whole rows handed over; no row follows one that failed.
+    fn write(&self, row: impl Iterator<Item = u16>) {
+        use std::io::Write;
+        let mut f = self.0.lock().unwrap();
+        f.read += 1;
+        if f.read > f.forced {
+            return;
+        }
         if let Ok(n) = f.done {
+            let bytes: Vec<u8> = row.flat_map(u16::to_le_bytes).collect();
             f.done = f.file.write_all(&bytes).map(|()| n + 1);
         }
+    }
+
+    /// Ends a request that emitted `emitted` tokens, at least its forced ones. A row read twice or not at
+    /// all would shift the ones behind it, so there has to be one for every token. The number of rows
+    /// written since the file was made.
+    // TODO(rusty-bends-overhaul): Ok only if the request wrote exactly one row for each forced position.
+    pub fn finish(&self, emitted: u64) -> Result<u64, String> {
+        let (forced, read) = {
+            let f = self.0.lock().unwrap();
+            (f.forced, f.read)
+        };
+        if read != emitted || emitted < forced {
+            return Err(format!("this engine read {read} rows for {emitted} generated tokens, {forced} of them forced"));
+        }
+        self.flush()
     }
 
     /// Writes out what is still buffered. The number of rows written since the file was made.
@@ -91,6 +125,75 @@ impl RowFile {
         let mut f = self.0.lock().unwrap();
         f.file.flush().map_err(|e| e.to_string())?;
         f.done.as_ref().copied().map_err(|e| e.to_string())
+    }
+}
+
+/// A stream of scored rows awaiting publication under the requested name.
+pub struct StagedRows {
+    path: PathBuf,
+    pub rows: RowFile,
+}
+
+impl StagedRows {
+    pub fn beside(destination: &Path) -> std::io::Result<Self> {
+        Self::beside_with(destination, |from, to| std::fs::hard_link(from, to))
+    }
+
+    // TODO(rusty-bends-overhaul): staging refuses folders without hard links before any card run
+    // and removes its temporary file if the link check fails.
+    fn beside_with(
+        destination: &Path,
+        mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let staged = loop {
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".gaudium-score-{}-{index}.tmp", std::process::id());
+            if destination.file_name().is_some_and(|file| file == name.as_str()) {
+                continue;
+            }
+            let path = destination.with_file_name(name);
+            match RowFile::create(&path) {
+                Ok(rows) => break Self { path, rows },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        // Publication uses hard_link after the engine closes; verify hard links before card time.
+        // Dropping `staged` on error removes the temporary file.
+        loop {
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+            let probe_name = format!(".gaudium-score-{}-{index}.link", std::process::id());
+            if destination
+                .file_name()
+                .is_some_and(|file| file == probe_name.as_str())
+            {
+                continue;
+            }
+            let probe = destination.with_file_name(probe_name);
+            match crate::own_files::check_hard_links_with(&staged.path, &probe, |from, to| {
+                link(from, to)
+            }) {
+                Ok(()) => return Ok(staged),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Publish a complete, flushed stream. A concurrent writer keeps its file.
+    // TODO(rusty-bends-overhaul): Publication leaves an existing destination intact and makes only flushed rows visible.
+    pub fn publish(self, destination: &Path) -> Result<(), String> {
+        if self.rows.flush()? == 0 {
+            return Err("no rows were scored".into());
+        }
+        std::fs::hard_link(&self.path, destination).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for StagedRows {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -108,24 +211,30 @@ impl LogprobTap {
             top,
             queue: Arc::new(Mutex::new(VecDeque::new())),
             rows: None,
+            first: None,
         }
     }
 
-    /// The readout of `token` from its full logits row. The row itself goes to the row file of a
-    /// scoring run.
+    /// The readout of `token` from its full logits row. The row of a forced position also goes to the
+    /// row file of a scoring run.
     pub fn read_row(&self, row: &[u16], dev: &DevSampleParams, token: i32) -> TokenLogprob {
         if let Some(f) = &self.rows {
-            f.write(row);
+            f.write(row.iter().copied());
+        }
+        if let Some(first) = &self.first {
+            first.write(row.iter().copied());
         }
         row_logprobs_u16(row, dev, token, self.top)
     }
 
     /// The readout of `token` from its full FP32 logits row. If a BF16 row file (`--score-rows`)
-    /// is attached, the rounded BF16 row is still written to it.
+    /// is attached, the rounded BF16 row of a forced position is still written to it.
     pub fn read_row_f32(&self, row: &[f32], dev: &DevSampleParams, token: i32) -> TokenLogprob {
         if let Some(f) = &self.rows {
-            let bf16: Vec<u16> = row.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-            f.write(&bf16);
+            f.write(row.iter().map(|&v| f32_to_bf16_rne(v)));
+        }
+        if let Some(first) = &self.first {
+            first.write(row.iter().map(|&v| f32_to_bf16_rne(v)));
         }
         row_logprobs_f32(row, dev, token, self.top)
     }
@@ -181,7 +290,7 @@ fn values(each: impl FnOnce(&mut Counts)) -> Vec<(u16, u32)> {
 
 /// The log-probability readout of one row of BF16 logits (`row`: the row's raw little-endian
 /// bytes, `2 * vocab` of them) for the emitted `token`, under the request's device sampler
-/// parameters `dev` (`samp_rt::dev_params`), with `top` alternatives asked for.
+/// parameters `dev` (`shared::sampling::dev_params`), with `top` alternatives asked for.
 pub fn row_logprobs(row: &[u8], dev: &DevSampleParams, token: i32, top: u64) -> TokenLogprob {
     let n = row.len() / 2;
     let mut words = Vec::with_capacity(n);
@@ -715,12 +824,23 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let tap = LogprobTap { rows: Some(RowFile::create(&path).unwrap()), ..LogprobTap::new(0) };
         assert!(RowFile::create(&path).is_err(), "an existing file is never overwritten");
-        let dev = crate::engine::qwen3::samp_rt::dev_params(&Default::default(), 2);
+        let dev = crate::engine::shared::sampling::dev_params(&Default::default(), 2);
         let rows = [[0x3f80u16, 0], [0, 0x4000]];
-        for row in &rows {
-            assert_eq!(tap.read_row(row, &dev, 1), row_logprobs_u16(row, &dev, 1, 0));
+        let file = tap.rows.as_ref().unwrap();
+        let read = |row: &[u16]| assert_eq!(tap.read_row(row, &dev, 1), row_logprobs_u16(row, &dev, 1, 0));
+        // two requests force one token each, and both generate on past it: BF16 rows, then FP32 ones
+        for (n, row) in rows.iter().enumerate() {
+            file.begin(1);
+            read(row);
+            assert!(file.finish(2).unwrap_err().contains("read 1 rows for 2 generated tokens"));
+            read(&[0x4040, 0x4040]);
+            tap.read_row_f32(&[5.0, 6.0], &dev, 1);
+            assert_eq!(file.finish(3), Ok(n as u64 + 1));
         }
-        assert_eq!(tap.rows.as_ref().unwrap().flush(), Ok(2));
+        // a request that ends inside its reference is not complete
+        file.begin(2);
+        assert!(file.finish(0).unwrap_err().contains("2 of them forced"));
+        assert_eq!(file.flush(), Ok(2));
         assert_eq!(std::fs::read(&path).unwrap(), rows.concat().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
         std::fs::remove_file(&path).unwrap();
     }
@@ -759,11 +879,52 @@ mod tests {
         let path = std::env::temp_dir().join(format!("gaudium-rows-f32-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let tap = LogprobTap { rows: Some(RowFile::create(&path).unwrap()), ..LogprobTap::new(2) };
+        tap.rows.as_ref().unwrap().begin(1);
         let got = tap.read_row_f32(&row[..5], &SampleParams::default().to_dev(5), 2);
         assert_eq!(got, row_logprobs_f32(&row[..5], &SampleParams::default().to_dev(5), 2, 2));
         assert_eq!(tap.rows.as_ref().unwrap().flush(), Ok(1));
         let want_bytes: Vec<u8> = row[..5].iter().flat_map(|&v| f32_to_bf16_rne(v).to_le_bytes()).collect();
         assert_eq!(std::fs::read(&path).unwrap(), want_bytes);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn staged_rows_refuses_folder_without_hard_links_and_cleans_temp_file() {
+        let dir = std::env::temp_dir().join(format!("gaudium-staged-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("scores.bin");
+
+        let err = match StagedRows::beside_with(&dest, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        }) {
+            Ok(_) => panic!("expected hard-link probe failure"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains(&dir.display().to_string()), "{err}");
+        assert!(err.to_string().contains("hard links"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "failed staging must remove temporary file"
+        );
+        assert!(!dest.exists());
+
+        // Normal staging probes hard links cleanly and publishes only the destination file.
+        let staged = StagedRows::beside(&dest).unwrap();
+        staged.rows.begin(1);
+        staged.rows.write([0x3f80u16, 0x4000u16].into_iter());
+        assert_eq!(staged.rows.finish(1), Ok(1));
+        staged.publish(&dest).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["scores.bin".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

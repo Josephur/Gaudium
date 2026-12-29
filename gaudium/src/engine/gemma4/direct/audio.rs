@@ -21,8 +21,7 @@ use crate::engine::direct_dense;
 use crate::engine::direct_graph::{copies, exact, prepare, rows_of, rows_space, space, Bind, Graph, Result, Take, CORES};
 use crate::engine::direct_load::{self, check_stop};
 use crate::engine::direct_trace::run_marked;
-use crate::engine::gemma4::audio::graphs::{key_scale, LAYER_WEIGHTS};
-use crate::engine::gemma4::audio::run::pack_weight;
+use crate::engine::gemma4::audio::run::{key_scale, pack_weight, LAYER_WEIGHTS};
 use crate::engine::gemma4::audio::{G4aDims, G4aKind};
 use crate::fp8::bf16_to_f32;
 use crate::safetensors::SafetensorsStore;
@@ -693,11 +692,9 @@ impl DirectAudio {
         Ok(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect())
     }
 
-    /// Releases the programs, before the session closes.
-    pub(super) fn release(self, session: &mut DagSession) {
-        for program in self.sizes.into_iter().flat_map(|s| s.programs).chain(self.fetch) {
-            let _ = session.release(program);
-        }
+    /// Every program, to be released.
+    pub(super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        self.sizes.into_iter().flat_map(|s| s.programs).chain(self.fetch)
     }
 }
 
@@ -914,7 +911,7 @@ mod tests {
                 }
                 lowest = lowest.min(c[0]);
             }
-            encoder.release(session);
+            crate::engine::direct_prefix::release(session, encoder.all()).unwrap();
         });
         assert!(lowest > 0.99, "{lowest}");
     }

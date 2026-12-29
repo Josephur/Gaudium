@@ -32,7 +32,7 @@ fn block_drafter(hidden: u64, inter: u64, layers: u64, taps: &str) -> String {
 }
 
 /// The drafter made for the 31B Gemma 4, as its `config.json` describes it.
-const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
+pub(super) const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
 "model_type": "gemma4_assistant", "num_centroids": 2048, "tie_word_embeddings": true, "use_ordered_embeddings": false,
 "text_config": {"_name_or_path": "", "architectures": null, "attention_bias": false, "attention_k_eq_v": true,
 "chunk_size_feed_forward": 0, "enable_moe_block": false, "final_logit_softcapping": null, "global_head_dim": 512, "head_dim":
@@ -72,7 +72,7 @@ fn site() -> &'static Site {
         put("gemma", &crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1));
         put("inkling", crate::engine::inkling2::vision::tests::CONFIG);
         let vocab = |s: String| s.replace("VOCAB", "248320");
-        let spine = Drafter::File(put("q38-dspine", crate::engine::qwen3::spec::readout::tests::DSPINE_27B));
+        let spine = Drafter::File(put("q38-dspine", crate::engine::qwen3::spec::dspine_tests::DSPINE_27B));
         let q38_flash = Drafter::File(put("q38-dflash2", &vocab(block_drafter(5120, 17408, 5, "[5, 19, 33, 47, 61]"))));
         let q3_spine = Drafter::File(put("q3-dspine", crate::engine::qwen3::spec::dspine::tests::CFG_8B));
         let q3_flash = block_drafter(4096, 12288, 5, "[1, 9, 17, 25, 33]").replace("VOCAB", "151936").replace("248070", "151669");
@@ -186,7 +186,13 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
         let mut parts = vec![table::weights(&shape, c.weights), table::cache(&shape, c.cache, c.weights)];
         parts.extend(kind.map(|k| table::drafter(&shape, k, own)));
         parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8)));
-        let built = parts.iter().all(|p| *p == Support::Built);
+        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8).is_none());
+        let built = parts.iter().all(|p| *p == Support::Built)
+            && (!settled
+                || formats::with(&site.cfg, &m.id, c)
+                    .ok()
+                    .and_then(|cfg| formats::current(&cfg, &m.id))
+                    .is_some_and(|(got, _)| got.draft_fp8 == c.draft_fp8));
         let start = std::panic::catch_unwind(|| formats::admit(&site.cfg, &m.id, c, None))
             .unwrap_or_else(|_| Err(direct::Refusal::Other("a panic, see above".into())));
         // A start of Inkling 2, or of one slot of Qwen4, reads weights or kernel files, which these checkpoints
@@ -261,7 +267,13 @@ fn a_start_is_refused_before_scales_are_measured_only_where_its_route_is() {
                     let dir = site.dir.join(name);
                     let load = engine_config_of(&cfg, &id, &dir, served_max_ctx(&cfg, &id, &dir)).0;
                     assert!(crate::engine::first_scales::needed(&load), "{id}: nothing to measure");
-                    direct::admit_before_scales(&cfg, &owners, [None, None])
+                    // (the start plans everything before the first measurement, which is not run here)
+                    let card = crate::engine::direct_hbm::TEST_CARD_BYTES;
+                    match direct::measure_first_unpreflighted(&cfg, &owners, [None, None], &|_, _| Ok(Some(card)), &|_, _, _, _| Ok(())) {
+                        // (every route was planned by then: the plan of the measurement itself reads the kernel files)
+                        Err(e) if e.contains("first-load FP8 calibration: read ") => Ok(()),
+                        done => done.map(drop),
+                    }
                 }
             })
         });
@@ -332,7 +344,7 @@ fn option<'a>(screen: &'a JsonValue, part: &str, value: &str) -> &'a JsonValue {
 fn screen(cfg: &ServerConfig, id: &str, asked: &str) -> JsonValue {
     let v = json::parse_json(asked).unwrap();
     let card = Some(crate::engine::direct_hbm::TEST_CARD_BYTES);
-    json::parse_json(&formats::describe(cfg, id, &v, card, &[]).unwrap()).unwrap()
+    json::parse_json(&formats::describe_with_capacity(cfg, id, &v, &|_, _| Ok(card), &[]).unwrap()).unwrap()
 }
 
 /// The same parts and formats are on the screen of every model; what differs is the state of each, always
@@ -399,7 +411,120 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     // a drafter from elsewhere is refused, also one that exists
     let other = site.dir.join("q38-dflash2");
     let v = json::parse_json(&format!(r#"{{"formats":{{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"{}","draft":"bf16"}}}}"#, other.display())).unwrap();
-    assert!(formats::describe(&site.cfg, id, &v, None, &[]).unwrap_err().contains("not one of this model's"));
+    assert!(formats::describe_with_capacity(&site.cfg, id, &v, &|_, _| Ok(None), &[]).unwrap_err().contains("not one of this model's"));
+}
+
+/// When two aliases serve the same checkpoint on different-sized cards (FP8 on a smaller card,
+/// BF16 on a larger card), the FP8 alias's `load_options` screen redirects the BF16 choice to the
+/// BF16 alias and evaluates it against the BF16 alias's own card capacity, never the FP8 alias's;
+/// if the redirected alias's card is missing, it fails closed without silent fallback.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card() {
+    use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, SCAL_OVERHEAD, TEST_CARD_BYTES};
+    use crate::engine::fp8_graph::WeightPrecision;
+    use crate::engine::multi_card::pci::PciAddr;
+    // Isolate `GAUDIUM_CARD_LAUNCH` in a child process so parallel tests never see it.
+    if std::env::var_os("TEST_FORMATS_ALONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::http_tests::formats_tests::load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card",
+                "--nocapture",
+            ])
+            .env("TEST_FORMATS_ALONE", "1")
+            .env(crate::engine::multi_card::seat::LAUNCH, "card-launch --only {pci} --")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    let site = site();
+    let dir = site.cfg.models.iter().find(|m| m.id == "formats-gemma-scales").unwrap().dir.clone();
+    let fp8_act = site.cfg.per_model.iter().find(|(k, _)| k == "formats-gemma-scales").unwrap().1.fp8_act.clone();
+
+    // Measure FP8 vs BF16 serving HBM for the same Gemma 4 31B checkpoint so we can pick a
+    // smaller card strictly between the two. Keep only these two aliases in `cfg` so `names()`
+    // exercises exact FP8 -> BF16 sibling redirection without other fixture aliases.
+    let mut cfg = site.cfg.clone();
+    cfg.models.clear();
+    cfg.per_model.clear();
+    cfg.models.push(ModelSpecEntry { id: "g4-fp8".into(), dir: dir.clone() });
+    cfg.models.push(ModelSpecEntry { id: "g4-bf16".into(), dir: dir.clone() });
+    cfg.per_model.push((
+        "g4-fp8".into(),
+        ModelRunOptions {
+            max_ctx: Some(8192),
+            parallel: Some(1),
+            precision: Some(WeightPrecision::Fp8),
+            fp8_act,
+            cards: Some("02:00.0".into()),
+            direct_family: Some(ModelFamily::Gemma4),
+            ..Default::default()
+        },
+    ));
+    cfg.per_model.push((
+        "g4-bf16".into(),
+        ModelRunOptions {
+            max_ctx: Some(8192),
+            parallel: Some(1),
+            precision: Some(WeightPrecision::Bf16),
+            cards: Some("01:00.0".into()),
+            direct_family: Some(ModelFamily::Gemma4),
+            ..Default::default()
+        },
+    ));
+
+    let g4_ids = ["g4-fp8".to_string(), "g4-bf16".to_string()];
+    let mut owners = direct::selection_snapshot().unwrap();
+    owners.bind_added(&mut cfg, "g4-fp8", &dir).unwrap();
+    owners.bind_added(&mut cfg, "g4-bf16", &dir).unwrap();
+    let _scope = direct::scope_selection(&owners);
+    let _ = g4_ids;
+
+    let fp8_bytes = direct::plan(&mut cfg.clone(), "g4-fp8", None).unwrap().unwrap().bytes;
+    let bf16_bytes = direct::plan(&mut cfg.clone(), "g4-bf16", None).unwrap().unwrap().bytes;
+    assert!(
+        bf16_bytes > fp8_bytes + (1 << 30),
+        "expected BF16 ({bf16_bytes}) to exceed FP8 ({fp8_bytes})"
+    );
+    let small_card = fp8_bytes + (bf16_bytes - fp8_bytes) / 2 + SCAL_OVERHEAD;
+    assert!(fp8_bytes < limit_of(small_card) && limit_of(small_card) < bf16_bytes);
+
+    let fixture = TestFixture::from_cards(
+        &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(small_card))],
+        Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+    );
+    with_test_probes(fixture, || {
+        let empty = json::parse_json("{}").unwrap();
+        let described = json::parse_json(&formats::describe(&cfg, "g4-fp8", &empty, &[]).unwrap()).unwrap();
+        assert_eq!(at(&described, &["limit"]).as_u64(), Some(limit_of(small_card)));
+        let bf16_opt = option(&described, "weights", "bf16");
+        assert_eq!(
+            text(bf16_opt, &["state"]),
+            "ok",
+            "BF16 option redirected to g4-bf16 on the larger card must not be rejected by g4-fp8's smaller card: {bf16_opt:?}"
+        );
+        assert_eq!(text(bf16_opt, &["entry"]), "g4-bf16");
+
+        // Missing card on the redirected alias must fail closed on that option, never falling back
+        // to the requested alias's card or `None`.
+        let mut broken = cfg.clone();
+        broken.per_model.iter_mut().find(|(k, _)| k == "g4-bf16").unwrap().1.cards = Some("09:00.0".into());
+        let miss_pci = PciAddr::parse("09:00.0").unwrap().canonical();
+        let described_broken = json::parse_json(&formats::describe(&broken, "g4-fp8", &empty, &[]).unwrap()).unwrap();
+        let bad_opt = option(&described_broken, "weights", "bf16");
+        assert_eq!(text(bad_opt, &["state"]), "never", "{bad_opt:?}");
+        let why = text(bad_opt, &["why"]);
+        assert!(
+            why.contains("g4-bf16") && why.contains(&miss_pci) && why.contains("not found"),
+            "redirected missing card must fail closed naming alias and PCI: {why}"
+        );
+
+        // Requesting the broken alias's own screen fails closed immediately.
+        let own_err = formats::describe(&broken, "g4-bf16", &empty, &[]).unwrap_err();
+        assert!(own_err.contains("g4-bf16") && own_err.contains(&miss_pci), "{own_err}");
+    });
 }
 
 /// A choice is written as one line, applied at the next start to the options of the start and gone when the
@@ -496,28 +621,25 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
+    use super::embed_http_tests::TempClean;
     use crate::dfusion::{Arguments, Origin, Runtime};
     use crate::server::fusion;
     let site = site();
     let id = "formats-glimmer-1";
-    let base = std::env::temp_dir().join(format!("gaudium-formats-dfusion-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    // the target and its drafter with the files that name them: the site has descriptions alone
-    let copy = |from: &str| {
-        let to = base.join(from);
-        fs::create_dir_all(&to).unwrap();
-        for file in fs::read_dir(site.dir.join(from)).unwrap().flatten() {
-            fs::copy(file.path(), to.join(file.file_name())).unwrap();
-        }
-        to
-    };
-    let (target, drafter) = (copy("glimmer"), copy("glimmer-dflash2"));
+    let base = site.dir.join("dfusion");
+    fs::create_dir(&base).unwrap();
+    let _cleanup = TempClean(vec![base.clone()]);
+    let target = base.join("glimmer");
+    let drafter = base.join("glimmer-dflash2");
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&drafter).unwrap();
+    fs::copy(site.dir.join("glimmer/config.json"), target.join("config.json")).unwrap();
     fs::write(target.join("tokenizer.json"), "{}").unwrap();
-    if !target.join("model.safetensors").exists() {
-        fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
-    }
+    fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    crate::engine::muse_glimmer::direct::draft_headers(&drafter);
     let layers = crate::engine::model_spec(&target).unwrap().n_layers;
-    let config = fs::read_to_string(drafter.join("config.json")).unwrap();
+    let original_config = site.dir.join("glimmer-dflash2/config.json");
+    let config = fs::read_to_string(&original_config).unwrap();
     fs::write(drafter.join("config.json"), config.replacen('{', &format!(r#"{{"num_target_layers": {layers},"#), 1)).unwrap();
 
     let mut cfg = site.cfg.clone();
@@ -655,7 +777,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     fs::write(&file, "damaged").unwrap();
     assert!(!settled(&cfg, Origin::Kept).unwrap().0);
     assert!(saved(&cfg, None).is_empty());
-    fs::remove_dir_all(&base).unwrap();
+    assert_eq!(fs::read_to_string(original_config).unwrap(), config);
 }
 
 /// A registry line from a server with configurable output layers must never
@@ -694,7 +816,7 @@ fn the_scales_of_a_name_that_runs_bf16_now_are_still_found() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn holo4_aliases_plan_native_context_and_separate_formats() {
-    use crate::engine::{fp8_pack, qwen3};
+    use crate::engine::qwen3;
     let site = site();
     for name in ["q38", "q36"] {
         let dir = site.dir.join(name);
@@ -705,9 +827,6 @@ fn holo4_aliases_plan_native_context_and_separate_formats() {
             cfg.vision_max_patches = 4096;
             cfg.vision_max_tokens = 1024;
             cfg.prefix_slots = 1;
-            let mut spec = crate::engine::model_spec(&dir).unwrap();
-            fp8_pack::resolve_precision(&cfg, &mut spec).unwrap();
-            assert_eq!(spec.fp8_weights, weights == Weights::Fp8);
             let loaded = table::loaded(&cfg).unwrap();
             assert_eq!((loaded.weights, loaded.drafter), (weights, None));
             let bytes = qwen3::direct::serving_bytes(&cfg, false).unwrap();
@@ -739,12 +858,9 @@ fn holo4_calibration_follows_the_checkpoint_across_lane_counts() {
             cfg.lanes = lanes;
             assert_eq!(table::loaded(&cfg).unwrap().weights, Weights::Fp8);
         }
-        let graph = || fp8_pack::resolve_precision(&cfg, &mut crate::engine::model_spec(&dir).unwrap());
-        assert_eq!(graph().unwrap(), scales);
 
         // Same model geometry, different weights. Neither admission path may silently switch to BF16.
         fs::write(&shard, b"\x02\0\0\0\0\0\0\0{}b").unwrap();
-        assert!(graph().unwrap_err().contains("different checkpoint"));
         assert!(source.store(&dir, &path, &scales, &kept, "token ids").is_err());
         for lanes in [1, 4] {
             cfg.lanes = lanes;

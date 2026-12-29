@@ -754,7 +754,7 @@ pub(super) fn run_prompt(
             }
             // (while it waited, the same request may have been refused)
             not_again()?;
-            state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled).map_err(busy)?;
+            state.ensure_loaded_with(idx, false, &gave_up).map_err(busy)?;
             if device_media && !request_cancelled() {
                 let sized = media.as_ref().ok_or_else(|| busy("missing media sizes at admission".into()))?;
                 let pixels = state.decode_on_resident(idx, &prompt, &prompt_ids, sized, &gave_up)?;
@@ -845,7 +845,10 @@ pub(super) fn run_prompt(
     // emits, so a tap follows one stream of tokens): the choices that read generation `r` take
     // their entries from `taps[r]` (both single-stream and in lanes).
     let taps: Vec<Option<crate::logprobs::LogprobTap>> = (0..runs)
-        .map(|_| lp_top.map(crate::logprobs::LogprobTap::new))
+        .map(|_| lp_top.map(|top| crate::logprobs::LogprobTap {
+            first: crate::prompt_capture::FirstRow::asked(),
+            ..crate::logprobs::LogprobTap::new(top)
+        }))
         .collect();
 
     // generation `r` runs with the seed of choice `r` (a greedy request's one generation with the
@@ -1495,9 +1498,9 @@ pub(super) fn run_prompt(
                         None => params,
                     };
                     let rep = images_set.and_then(|()| {
-                        crate::dfusion::generate_request(
-                            dfusion, engine.as_mut(), prompt, params,
-                            fusion_request, Some(&flag), &mut |t| on_token(r, t),
+                        crate::dfusion::generate_request_with_cancel(
+                            dfusion, engine.as_mut(), prompt, params, fusion_request,
+                            crate::engine::GenerationCancel::Shared(&flag), &mut |t| on_token(r, t),
                         )
                     });
                     engine.release_vision_embeddings();

@@ -7,7 +7,7 @@ use crate::live_report::LiveReporter;
 use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,7 +19,7 @@ use std::time::Instant;
 /// Handle to one live worker managed by [`CardCluster`].
 pub enum WorkerHandle {
     /// OS child process monitored via `direct_left`.
-    Process(Child),
+    Process(crate::engine::direct_left::Launched),
     /// In-process thread handle used for deterministic host tests without a card.
     Thread(Option<std::thread::JoinHandle<Result<(), String>>>),
 }
@@ -28,8 +28,8 @@ impl WorkerHandle {
     pub(super) fn wait_clean(&mut self, sock: &UnixStream, teardown: &Teardown) -> Result<(), String> {
         let _ = sock.shutdown(std::net::Shutdown::Both);
         match self {
-            Self::Process(child) => {
-                match crate::engine::direct_left::wait(child, Instant::now()) {
+            Self::Process(worker) => {
+                match crate::engine::direct_left::wait(worker, Instant::now()) {
                     Ok(()) => Ok(()),
                     Err(why) => {
                         let msg = format!("multi-card worker teardown unconfirmed ({why})");
@@ -80,6 +80,8 @@ pub fn configure_worker_command_with_flag(
         .env("GAUDI_CARD_WORLD_SIZE", spec.world_size.to_string())
         .env("GAUDI_LIVE_TAG", spec.live_tag(base_live_tag))
         .stdin(Stdio::null());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cmd.envs(crate::engine::direct_load::packing::child_env());
     if let Some(dir) = cardlock_dir {
         cmd.env("GAUDI_CARDLOCK_DIR", dir);
     }
@@ -104,11 +106,18 @@ pub fn pump_card<I: Send>(
     let (sent_tx, sent_rx) = std::sync::mpsc::channel::<(Option<u64>, I)>();
     let stop = AtomicBool::new(false);
     let write_err = std::sync::Mutex::new(None::<String>);
-    std::thread::scope(|scope| {
+    let mut reported = false;
+    let ran = crate::threads::scope(|scope| {
         let (stop, write_err) = (&stop, &write_err);
         scope.spawn(move || {
+            // The mock's reply timeout starts before the write. A 1,024-row tile
+            // sent one token per syscall fills the socket before the inbox runs.
+            // write_cmd flushes each command, including the last one in a burst.
+            #[cfg(test)]
+            let mut out = std::io::BufWriter::new(sock);
+            #[cfg(not(test))]
             let mut out = sock;
-            for item in rx {
+            while let Ok(item) = crate::threads::recv(&rx) {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
@@ -126,14 +135,15 @@ pub fn pump_card<I: Send>(
         });
         let mut open: VecDeque<(Option<u64>, I)> = VecDeque::new();
         let mut input = sock;
-        let failed = |e: String| {
+        let mut failed = |e: String| {
+            reported = true;
             stop.store(true, Ordering::Release);
             let first = write_err.lock().unwrap_or_else(|p| p.into_inner()).take();
             fail(first.unwrap_or(e));
         };
         loop {
             if open.is_empty() {
-                match sent_rx.recv() {
+                match crate::threads::recv(&sent_rx) {
                     Ok(sent) => open.push_back(sent),
                     Err(_) => return,
                 }
@@ -156,6 +166,11 @@ pub fn pump_card<I: Send>(
             }
         }
     });
+    if let Err(e) = ran {
+        if !reported {
+            fail(e.to_string());
+        }
+    }
 }
 
 /// Builds a map of directed `tx` and `rx` shared-memory rings for a linear chain `0 -> 1 -> ... -> N-1`.

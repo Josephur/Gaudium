@@ -297,14 +297,9 @@ impl DirectStageBackend {
                         match res {
                             Ok(dag) => prepared.push(dag),
                             Err(e) => {
-                                for prev in prepared {
-                                    let _ = live.session.release(prev);
-                                }
-                                return Err(Admission::Single.refused(
-                                    bound,
-                                    e,
-                                    &format!("prepare head chunk {chunk_idx}"),
-                                ));
+                                return Err(Admission::Single
+                                    .refused(bound, e, &format!("prepare head chunk {chunk_idx}"))
+                                    .rolled_back(release(&mut live.session, prepared)));
                             }
                         }
                         chunk_idx += 1;
@@ -325,11 +320,9 @@ impl DirectStageBackend {
                 .run_sequence(&refs)
                 .map_err(|e| format!("run head sequence ({} chunks): {e}", refs.len()));
             let tp2 = Instant::now();
-            for d in prepared {
-                let _ = live.session.release(d);
-            }
+            let released = release(&mut live.session, prepared);
             let tp3 = Instant::now();
-            run_res?;
+            both(run_res, released).map_err(|e| e.to_string())?;
             (
                 (tp1 - tp0).as_secs_f64() * 1e6,
                 (tp2 - tp1).as_secs_f64() * 1e6,
@@ -536,14 +529,9 @@ impl DirectStageBackend {
                         match res {
                             Ok(dag) => prepared.push(dag),
                             Err(e) => {
-                                for prev in prepared {
-                                    let _ = live.session.release(prev);
-                                }
-                                return Err(Admission::Single.refused(
-                                    bound,
-                                    e,
-                                    &format!("prepare MTP head chunk {ci}"),
-                                ));
+                                return Err(Admission::Single
+                                    .refused(bound, e, &format!("prepare MTP head chunk {ci}"))
+                                    .rolled_back(release(&mut live.session, prepared)));
                             }
                         }
                     }
@@ -557,10 +545,8 @@ impl DirectStageBackend {
                 .session
                 .run_sequence(&refs)
                 .map_err(|e| format!("run MTP head: {e}"));
-            for d in prepared {
-                let _ = live.session.release(d);
-            }
-            run_res?;
+            let released = release(&mut live.session, prepared);
+            both(run_res, released).map_err(|e| e.to_string())?;
         }
         }
 

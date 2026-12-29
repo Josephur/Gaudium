@@ -8,6 +8,7 @@
 //! verify the drafts of all of them, and [`drafts`] runs the load's drafter for each.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use crate::engine::direct_abi::leak_slice;
 use super::abi::{space, Program, Sig, Texts};
 use super::product::keeps_rows;
 use super::catalog::{
@@ -20,16 +21,18 @@ use crate::engine::direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane},
     direct_batch_worker::{request_widths, BatchLaneAdmit, LaneServer, Reply, Stepped},
+    direct_close::all,
     direct_files::{Contents, Files},
     direct_lane_drafts::{self, LINE},
     direct_row_list::{self, Lister},
     direct_host::{self, Copies, HostSide, LaneRows, SavedRows},
     direct_image::ImageLimits,
     direct_dense,
-    direct_lanes::{copy_pages, LaneEngine, LaneKeep, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way, Ask},
+    direct_lanes::{copy_pages, LaneEngine, LaneKeep, LaneLoop, LanePace, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified, Way, Ask},
     direct_fp8::{self, CastShape},
     direct_load,
     direct_owner::LaneViews,
+    direct_prefix::release,
     direct_pages::joint::{self, Attend, Slots as Places, Step},
     direct_trace::{run_drafter, run_one, run_reported},
     direct_vit::qwen_vl::QwenVision,
@@ -40,7 +43,7 @@ use crate::engine::{
     EngineConfig, GenParams,
 };
 use crate::model_spec::ModelSpec;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 mod drafts;
 mod experts;
@@ -776,10 +779,6 @@ fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>>
         (Input(F32), &[GDN_DL, g.heads, joint]), (Input(Bf16), &[g.qkvz, joint]), (Input(F32), &[GDN_DL]), (Input(F32), &[1]), (Output(Fp8_143), &[g.out, joint]),
     ])).transpose()?);
     Ok(out)
-}
-
-fn leak_slice<T>(v: Vec<T>) -> &'static [T] {
-    Box::leak(v.into_boxed_slice())
 }
 
 /// The kernels of a step in `slots` order, each at the sizes of a step of `each` rows a lane. The recurrence has none
@@ -2521,9 +2520,7 @@ impl Steps {
             for p in step_calls(layout, kernels, parity, slots, pages)? {
                 direct_load::check_stop()?;
                 let Some(made) = p.spare(session, ready)? else {
-                    for c in self.parts.drain(from..) {
-                        session.release(c.program)?;
-                    }
+                    release(session, self.parts.drain(from..).map(|c| c.program))?;
                     return Ok(false);
                 };
                 step.push(self.parts.len());
@@ -2543,10 +2540,7 @@ impl Steps {
         if self.steps.iter().flat_map(|(_, both)| both).flatten().any(|&part| part >= from) {
             return Err("a step in use was given back".into());
         }
-        for c in self.parts.drain(from..) {
-            session.release(c.program)?;
-        }
-        Ok(())
+        release(session, self.parts.drain(from..).map(|c| c.program))
     }
 
     /// Runs the step for lanes whose last rows are at `last` (lanes without output may be left out: what
@@ -2681,7 +2675,7 @@ impl Lanes {
                 made = lane + 1;
             }
             if made < alone.len() || session.free_command_pages() < SPARE_PAGES {
-                alone[..made].iter_mut().try_for_each(|steps| steps.give_back(session, pages))?;
+                all(alone[..made].iter_mut().map(|steps| steps.give_back(session, pages)))?;
                 if session.free_command_pages() != from {
                     return Err("a step without room kept command pages".into());
                 }
@@ -3809,20 +3803,11 @@ impl LaneEngine for Engine<'_, '_> {
         self.download(self.lanes.layout.logits_out)
     }
 
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.views.admit(self.runner.live, lane, prompt_len);
-    }
-
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.views.drafted(drafts);
-    }
-
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        self.views.advanced(self.runner.live, lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.views, self.runner.live)
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.views.retire(self.runner.live, lane);
         if let Some((rt, st)) = &mut self.steer {
             let s = &mut *self.runner.s;
             st.retire_lane(lane, || rt.retire_lane(s, lane));
@@ -3856,10 +3841,6 @@ impl LaneEngine for Engine<'_, '_> {
         } else {
             Ok(false)
         }
-    }
-
-    fn lanes_stepped(&mut self) {
-        self.views.completed(self.runner.live);
     }
 
     fn lanes_cleared(&mut self) {
@@ -5595,7 +5576,7 @@ mod tests {
             let report = runtime::plans(&cfg, spec, &Proposals::Plain, false, Some(false)).unwrap();
             assert_eq!(report.len(), 1);
             let alone = runtime::plans(&config(1, ctx), spec, &Proposals::Plain, false, Some(false)).unwrap();
-            let (with, without) = (report[0].totals(), alone.last().unwrap().totals());
+            let (with, without) = (report[0].report.totals(), alone.last().unwrap().report.totals());
             assert_eq!([0, 1, 2].map(|i| with[i] - without[i]), [0, p.bytes[0], p.bytes[1]]);
             // Shelves are billed on top, in memory and in command pages, and change nothing else.
             let told = |rows| EngineConfig { park_told: Some((2, rows)), prefix_slots: 1, ..cfg.clone() };
@@ -5606,12 +5587,12 @@ mod tests {
             let pages = shelved.commands.command_pages - bare.commands.command_pages;
             assert!((1..=64).contains(&pages), "{lanes} x {ctx}: two shelves of {} rows take {pages} pages", shelved.keep.rows);
             let parked = runtime::plans(&told(1000), spec, &Proposals::Plain, false, Some(false)).unwrap();
-            assert_eq!(parked[0].part_bytes("kv-park"), shelved.bytes[3]);
+            assert_eq!(parked[0].report.part_bytes("kv-park"), shelved.bytes[3]);
             // So are the lanes' readers, with the rows kept for them (a plan ends on a whole page).
             let taps = readers(spec, lanes, ctx);
             // (the programs that write the radar's rows can take a larger command memory)
             let [with, without] = [Some(&taps), None].map(|t| {
-                let r = runtime::lanes_plan(&cfg, spec, &one, &[], None, t).unwrap();
+                let r = runtime::lanes_plan(&cfg, spec, &one, &[], None, t).unwrap().report;
                 r.total_bytes() - r.part_bytes("SCAL command memory")
             });
             let tapped = &Plan::of(&cfg, spec, &one, &[], Tapped::of(Some(&taps))).unwrap()[0];
@@ -5760,7 +5741,7 @@ mod tests {
         for (lanes, ctx) in [(4, 16_384), (2, 131_072)] {
             let (one, _) = shared(&spec, ctx);
             let images = EngineConfig { vision_max_patches: 4096, ..config(lanes, ctx) };
-            let plan = |cfg: &EngineConfig, vs| runtime::lanes_plan(cfg, &spec, &one, &[], vs, None).unwrap();
+            let plan = |cfg: &EngineConfig, vs| runtime::lanes_plan(cfg, &spec, &one, &[], vs, None).unwrap().report;
             let text = plan(&config(lanes, ctx), None);
             assert_eq!(plan(&images, None).totals(), text.totals(), "a load that takes text alone");
             let card = plan(&images, Some(&vs));

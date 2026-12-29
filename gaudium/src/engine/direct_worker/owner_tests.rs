@@ -225,7 +225,7 @@ fn test_worker(mode: &str) -> Worker {
     Worker {
         // (a load without a drafter)
         ds: dspine::Client::qwen4(&EngineConfig::new("model".into(), "kernels".into()), &crate::engine::qwen4::tests::spec_35b(), None, false).unwrap(),
-        child,
+        child: direct_left::Launched::for_test(child),
         link,
         spec: spec_35b(),
         state: State::Idle,
@@ -441,11 +441,12 @@ fn reporter_peer() {
     let file = Path::new(&dir)
         .join("live")
         .join(format!("worker.{}.json", std::process::id()));
+    live.flush_for_test();
     assert!(std::fs::read_to_string(&file)
         .unwrap()
         .contains("direct-test"));
     drop(live);
-    assert!(!file.exists());
+    LiveReporter::wait_for_removal_for_test(&file);
 }
 
 #[test]
@@ -578,7 +579,7 @@ fn ready_digest_mismatch_closes_child_cleanly() {
     let teardown = Teardown::default();
     let mut worker = Worker {
         ds: dspine::Client::qwen4(&EngineConfig::new("model".into(), "kernels".into()), &crate::engine::qwen4::tests::spec_35b(), None, false).unwrap(),
-        child,
+        child: direct_left::Launched::for_test(child),
         link: Link::new(parent).unwrap(),
         spec: spec_35b(),
         state: State::Busy,
@@ -600,4 +601,135 @@ fn ready_digest_mismatch_closes_child_cleanly() {
         None,
         "child must receive CLOSE, reply CLOSED, and exit cleanly without holding the card"
     );
+}
+
+/// Over the real worker socket, a blocked or panicking Qwen4 close must still deliver `ERROR`
+/// immediately so the parent leaves `exchange()` into `State::Closing` (where `Worker::drop`
+/// starts its `CLOSES` deadline) and the child's teardown retains the fuller diagnostic.
+#[test]
+fn qwen4_worker_delivers_error_before_blocked_or_panicking_close() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // 1. Blocked close with work + readout flush failure.
+    {
+        let (parent_sock, child_sock) = UnixStream::pair().unwrap();
+        parent_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut parent_link = Link::new(parent_sock).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (dropping_tx, dropping_rx) = mpsc::channel::<bool>();
+        let teardown = Teardown::default();
+        let child_td = teardown.clone();
+        let child = std::thread::spawn(move || {
+            let remote = Arc::new(Remote {
+                wire: Mutex::new(Link::new(child_sock).unwrap()),
+                rows: AtomicBool::new(false),
+                shortlist: AtomicBool::new(false),
+                previews: AtomicBool::new(false),
+                steer_dose: std::sync::atomic::AtomicU32::new(0),
+                steer_live_override: AtomicBool::new(false),
+                steer_auto: Mutex::new(None),
+                queue_member: None,
+            });
+            let mut engine = decode::test_owner_engine(
+                child_td,
+                || Err("device".into()),
+                || Err("flush".into()),
+                || Ok(()),
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Err("session".into())
+                },
+            );
+            let res = remote.serve_blocks(engine.as_mut(), dspine::Kind::DFlash2);
+            dropping_tx.send(res.is_ok()).unwrap();
+            drop(engine);
+        });
+        assert_eq!(parent_link.code().unwrap(), READY);
+        let _ledger = std::array::from_fn::<_, 5, _>(|_| parent_link.recv().unwrap());
+        assert_eq!(parent_link.recv().unwrap(), VERSION);
+        assert_eq!(parent_link.code().unwrap(), 0);
+        let mut ds = dspine::Client::qwen4(
+            &EngineConfig::new("model".into(), "kernels".into()),
+            &spec_35b(),
+            None,
+            false,
+        )
+        .unwrap();
+        let mut state = State::Idle;
+        let live = LiveReporter::in_memory("test", "test", "test");
+        let err = ds
+            .generate(&mut state, &mut parent_link, &live, &[1], &GenParams::default(), None, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err, "device; then flush");
+        assert!(state == State::Closing, "parent must leave exchange into Closing for Worker::drop CLOSES");
+        assert!(dropping_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(teardown.lock().unwrap().as_deref(), Some("device; then flush"));
+        release_tx.send(()).unwrap();
+        child.join().unwrap();
+        assert_eq!(
+            teardown.lock().unwrap().as_deref(),
+            Some("device; then flush; then Direct-SCAL close: session")
+        );
+    }
+
+    // 2. Panicking close behind a recoverable refusal (with and without an earlier NIC failure).
+    for nic_err in [false, true] {
+        let (parent_sock, child_sock) = UnixStream::pair().unwrap();
+        parent_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut parent_link = Link::new(parent_sock).unwrap();
+        let teardown = Teardown::default();
+        let child_td = teardown.clone();
+        let refused = crate::engine::direct_close::Failed::step_refused("routing mismatch");
+        let expected_early = refused.to_string();
+        let child = std::thread::spawn(move || {
+            let remote = Arc::new(Remote {
+                wire: Mutex::new(Link::new(child_sock).unwrap()),
+                rows: AtomicBool::new(false),
+                shortlist: AtomicBool::new(false),
+                previews: AtomicBool::new(false),
+                steer_dose: std::sync::atomic::AtomicU32::new(0),
+                steer_live_override: AtomicBool::new(false),
+                steer_auto: Mutex::new(None),
+                queue_member: None,
+            });
+            let mut engine = decode::test_owner_engine(
+                child_td,
+                move || Err(refused.into()),
+                || Ok(None),
+                move || if nic_err { Err("mailbox".into()) } else { Ok(()) },
+                || panic!("session close panic"),
+            );
+            remote.serve_blocks(engine.as_mut(), dspine::Kind::DFlash2).unwrap();
+            drop(engine);
+        });
+        assert_eq!(parent_link.code().unwrap(), READY);
+        let _ledger = std::array::from_fn::<_, 5, _>(|_| parent_link.recv().unwrap());
+        assert_eq!(parent_link.recv().unwrap(), VERSION);
+        assert_eq!(parent_link.code().unwrap(), 0);
+        let mut ds = dspine::Client::qwen4(
+            &EngineConfig::new("model".into(), "kernels".into()),
+            &spec_35b(),
+            None,
+            false,
+        )
+        .unwrap();
+        let mut state = State::Idle;
+        let live = LiveReporter::in_memory("test", "test", "test");
+        let err = ds
+            .generate(&mut state, &mut parent_link, &live, &[1], &GenParams::default(), None, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err, expected_early);
+        assert!(state == State::Closing);
+        child.join().unwrap();
+        let expected_note = if nic_err {
+            format!("{expected_early}; then Direct NIC close: mailbox; then Direct-SCAL owner panicked")
+        } else {
+            format!("{expected_early}; then Direct-SCAL owner panicked")
+        };
+        assert_eq!(teardown.lock().unwrap().as_deref(), Some(expected_note.as_str()));
+    }
 }

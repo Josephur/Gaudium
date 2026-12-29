@@ -106,8 +106,7 @@ impl WidthPolicy {
         cost
     }
 
-    /// [`Self::choose_with_pending`] on another acceptance record (`stats`, `age`: a signal
-    /// class's, [`SignalPolicy`]) and with the widths limited to those `ok` allows; the launch
+    /// [`Self::choose_with_pending`] on another acceptance record (`stats`, `age`) and with the widths limited to those `ok` allows; the launch
     /// times are this policy's. `lazy`: only the two narrowest widths are launched to be timed;
     /// a wider one is compared at the time the line through the timed ones gives it
     /// ([`Self::cost_extrapolated`]) until its own launches have timed it. Where a row is
@@ -226,13 +225,6 @@ impl WidthPolicy {
             *age = if j <= tested { 0 } else { *age + 1 };
         }
     }
-
-    /// The acceptance side of [`Self::observe`] on another record (a signal class's).
-    pub(in crate::engine) fn observe_into(&self, stats: &mut TreeStats, age: &mut [usize], k: u64, accepted: usize) {
-        if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
-            Self::record(&self.shapes[i], stats, age, accepted);
-        }
-    }
 }
 
 /// A chain with no pending launches or room filter. The caller can shorten the
@@ -349,5 +341,43 @@ mod tests {
             }
             assert_eq!(p.choose(), 6);
         }
+    }
+
+    #[test]
+    fn width_policy_tries_every_width_then_follows_acceptance() {
+        let mut p = DraftWidths::new(&[6, 2]);
+        assert_eq!(p.choose(), 6);
+        for _ in 0..DraftWidths::MIN_TIMED {
+            p.observe(6, 0, Some(40.0));
+        }
+        assert_eq!(p.choose(), 2);
+        // an off-width step informs the acceptance only
+        p.observe(2, 0, None);
+        assert_eq!(p.choose(), 2);
+        for _ in 0..DraftWidths::MIN_TIMED {
+            p.observe(2, 0, Some(32.0));
+        }
+        // nothing is accepted: the cheaper step wins
+        for _ in 0..40 {
+            p.observe(
+                p.choose(),
+                0,
+                Some(if p.choose() == 6 { 40.0 } else { 32.0 }),
+            );
+        }
+        assert_eq!(p.choose(), 2);
+        // every draft accepted at either width: six drafts at 40 ms beat two at 32 ms
+        let mut p = DraftWidths::new(&[6, 2]);
+        for _ in 0..60 {
+            p.observe(6, 6, Some(40.0));
+            p.observe(2, 2, Some(32.0));
+        }
+        assert_eq!(p.choose(), 6);
+        // the next request knows the times, not the text
+        assert_eq!(p.again().choose(), 6);
+        p.observe(6, 0, None);
+        assert_eq!((p.again().timed(1), p.anew().timed(1)), (60, 0));
+        // one width: no policy
+        assert_eq!(DraftWidths::new(&[4]).choose(), 4);
     }
 }

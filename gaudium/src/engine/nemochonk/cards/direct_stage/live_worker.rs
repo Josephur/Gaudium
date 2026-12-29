@@ -28,6 +28,8 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     };
     let mut sock = UnixStream::connect(sock_path)
         .map_err(|e| format!("connect card-worker socket {sock_path}: {e}"))?;
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    crate::panic_guard::this_is_a_worker_on(std::os::fd::AsFd::as_fd(&sock));
     let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(600)));
 
@@ -193,7 +195,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
                 include_vision: open.has_vision,
                 include_mtp,
                 kernel_code_bytes_per_card: 16 << 20,
-                border_buffers: 2,
+                border_buffers: border_buffers_from_env()?,
             },
             budgets,
             workspace,
@@ -416,6 +418,10 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let _ = Coefficients::verify(H6_VERSION, &launch.h6_bytes)
         .map_err(|e| format!("verify H6: {e}"))?;
     let requested = parse_pci_list(&launch.raw_pcis)?;
+    // TODO(rusty-bends-overhaul): never forward a single-card queue lease to multiple rank workers.
+    if requested.len() > 1 && grant.is_some() {
+        return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
+    }
     let resolved = resolve_pci_cards(&requested)?;
     let n = resolved.len();
 
@@ -501,7 +507,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             include_vision,
             include_mtp: launch.include_mtp,
             kernel_code_bytes_per_card: 16 << 20,
-            border_buffers: 2,
+            border_buffers: border_buffers_from_env()?,
         },
         budgets,
         workspace,
@@ -529,14 +535,14 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             )
         };
         if formats.lbf16_trunk && placement.stages.len() > 1 {
-            std::thread::scope(|scope| {
+            crate::threads::scope_result(|scope| {
                 let mut jobs = Vec::new();
                 for stage in &placement.stages {
-                    jobs.push(std::thread::Builder::new().spawn_scoped(scope, || check(stage))
+                    jobs.push(crate::threads::spawn_scoped_on(std::thread::Builder::new(), scope, || check(stage))
                         .map_err(|e| format!("LBF16 stage check: {e}"))?);
                 }
                 for job in jobs {
-                    job.join().map_err(|_| "LBF16 stage check panicked")??;
+                    crate::threads::wait(job).map_err(|_| "LBF16 stage check panicked")??;
                 }
                 Ok::<_, String>(())
             })?;
@@ -607,7 +613,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             worker_tiles(launch.lanes, launch.wide_profile.is_some()),
             launch.wide_profile.as_deref(),
         )?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }
@@ -616,7 +622,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let mut launched = Vec::with_capacity(n);
     let mut setup_err: Option<String> = None;
 
-    for (rank, (listener, child)) in listeners.into_iter().zip(children).enumerate() {
+    for (rank, (listener, mut child)) in listeners.into_iter().zip(children).enumerate() {
         let info = &resolved[rank];
         let wspec = WorkerOpenSpec::from_stage(
             &placement,
@@ -632,7 +638,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         .with_vision_max_patches(vision_max_patches);
         match listener.accept() {
             Ok((mut sock, _)) => {
-                crate::engine::direct_left::connected(child.id(), std::os::fd::AsFd::as_fd(&sock));
+                crate::engine::direct_left::connected(&mut child, std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(open_timeout));
                 let _ = sock.set_write_timeout(Some(open_timeout));
                 let res = (|| -> Result<(), String> {
@@ -677,7 +683,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             }
             Err(e) => {
                 setup_err = Some(format!("accept worker rank {rank}: {e}"));
-                let mut child = child;
+                // (the worker may have connected already: it ends once nobody can accept it)
+                drop(listener);
                 let _ = crate::engine::direct_left::wait(&mut child, Instant::now());
                 break;
             }
@@ -702,7 +709,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let mut members = Vec::with_capacity(n);
     let mut first_err: Option<String> = None;
     let load_t0 = Instant::now();
-    let ready_replies: Vec<Result<WorkerReply, String>> = std::thread::scope(|sc| {
+    let ready_replies: Vec<Result<WorkerReply, String>> = crate::threads::scope(|sc| {
         let mut joins = Vec::with_capacity(launched.len());
         for (wspec, sock, _) in &mut launched {
             let rank = wspec.rank;
@@ -714,9 +721,9 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         }
         joins
             .into_iter()
-            .map(|j| j.join().unwrap_or_else(|_| Err("ready wait panicked".into())))
+            .map(|j| crate::threads::wait(j).unwrap_or_else(|_| Err("ready wait panicked".into())))
             .collect()
-    });
+    })?;
 
     for ((wspec, sock, handle), rep) in launched.into_iter().zip(ready_replies) {
         match rep {

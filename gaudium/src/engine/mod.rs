@@ -118,7 +118,6 @@ pub mod lbf16;
 pub mod load_formats;
 pub mod lm_head;
 pub(crate) mod lane_slices;
-pub(crate) mod prefill_shapes;
 pub mod mem_report;
 pub mod mme_moe;
 pub mod mock;
@@ -150,10 +149,6 @@ pub mod direct_open;
 pub use direct_open::{
     DirectLoad, DirectOpened, DirectPlan, DirectSpecializations, PreparedDirect,
 };
-
-mod recipe_prepare;
-#[doc(hidden)]
-pub use recipe_prepare::{DecodeRecipe, PreparedDecodeRecipe};
 
 /// Engine-independent load configuration (model dir, kernels, context capacity, recipe cache).
 pub type EngineConfig = shared::config::Qwen3Config;
@@ -187,6 +182,13 @@ pub struct EmbedReport {
     pub prompt_tokens: usize,
     pub elapsed_ms: f64,
     pub batches: usize,
+}
+
+/// The caller reads generation events and may block writing them. Both a lane
+/// worker and a single Direct owner can send without waiting for that reader.
+/// Producers limit the events to the admitted prompt and reply.
+pub(crate) fn generation_events<T>() -> (std::sync::mpsc::Sender<T>, std::sync::mpsc::Receiver<T>) {
+    std::sync::mpsc::channel()
 }
 
 /// One request handed to an engine's lanes (`GenEngine::serve_lanes`).
@@ -459,7 +461,7 @@ pub fn serve_lanes_serially(
         };
         let report = set.and_then(|()| {
             generate_in_lane(eng, &mut out, |e, on_token| {
-                e.generate_cancellable(&prompt, &params, Some(&cancel), on_token)
+                e.generate_with_cancel(&prompt, &params, GenerationCancel::Shared(&cancel), on_token)
             })
         });
         let done = LaneDone {
@@ -473,6 +475,22 @@ pub fn serve_lanes_serially(
             state: "free",
             ..LaneView::default()
         }]);
+    }
+}
+
+/// A generation stop flag. A Direct owner can read a shared flag even while the
+/// caller's token callback is busy delivering earlier output.
+pub enum GenerationCancel<'a> {
+    Borrowed(Option<&'a AtomicBool>),
+    Shared(&'a Arc<AtomicBool>),
+}
+
+impl GenerationCancel<'_> {
+    fn flag(&self) -> Option<&AtomicBool> {
+        match self {
+            Self::Borrowed(flag) => *flag,
+            Self::Shared(flag) => Some(flag),
+        }
     }
 }
 
@@ -503,6 +521,17 @@ pub trait GenEngine: Send {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String>;
+
+    /// Runs generation with a flag that can be shared with the engine's owner.
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &GenParams,
+        cancel: GenerationCancel<'_>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        self.generate_cancellable(prompt_ids, params, cancel.flag(), on_token)
+    }
 
     /// Reads the prompt `ids` ahead, the start of the next turn of the chat whose last prompt was `last`,
     /// for a request that may never come ([`shared::prefix_cache::Reuse::Ahead`]). It gives way behind the
@@ -634,14 +663,6 @@ pub trait GenEngine: Send {
     /// Loaded activation steering handle, if this engine was opened with `--steer`.
     fn steer_patch(&self) -> Option<std::sync::Arc<crate::steer::Steering>> {
         None
-    }
-    #[doc(hidden)]
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        Vec::new()
-    }
-    #[doc(hidden)]
-    fn prepare_decode_recipe(&self, _job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        Err("this engine has no deferred decode recipes".into())
     }
     /// Work for the time between two requests (the host-RAM tier's save). `waiting`: how many
     /// requests wait for the card now; the work gives way once one does.
@@ -913,14 +934,6 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     DirectLoad::default().open(cfg)
 }
 
-/// One request of a `--build-cache` run (`--generate` options): its prompt, with the image rows
-/// laid out, and its images. An engine whose recipes depend on a request compiles that request's
-/// recipes too.
-pub struct BuildRequest<'a> {
-    pub prompt: &'a [i32],
-    pub images: &'a [crate::vision::PreparedImage],
-}
-
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
 /// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine (single-stream and in lanes)
 /// and Qwen4-MoE (single-stream and in lanes), Muse Glimmer (one lane and batched), and Gemma 4
@@ -998,73 +1011,6 @@ pub fn spec_off_per_request(family: ModelFamily, lanes: usize, direct: bool) -> 
     }
 }
 
-/// Whether `family` has an off-card build (`build_cache`).
-pub fn has_offcard_build(family: ModelFamily) -> bool {
-    match family {
-        ModelFamily::Qwen3
-        | ModelFamily::Qwen3Moe
-        | ModelFamily::Qwen35Dense
-        | ModelFamily::Qwen35Moe
-        | ModelFamily::Gemma4
-        | ModelFamily::Qwen4Moe
-        | ModelFamily::Inkling2 => true,
-        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => false,
-    }
-}
-
-/// Fills the recipe cache for `cfg` and prints its device memory plan without opening the card
-/// (`qwen3::Qwen3Engine::build_cache`, `gemma4::Gemma4Engine::build_cache`,
-/// `inkling2::build_cache`). Available for the
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine, Gemma 4, Qwen4-MoE, and Inkling 2; the Gemma 4 and Inkling 2
-/// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
-pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
-    let spec = model_spec(&cfg.model_dir)?;
-    check_bucket_target(cfg, &spec)?;
-    if cfg.ple_tier.is_some()
-        && spec
-            .qwen4
-            .as_ref()
-            .is_none_or(|q| q.ple_layer_ids.is_empty())
-    {
-        return Err("--ple-tier requires a Qwen4 model with per-layer embeddings".into());
-    }
-    if spec.is_embedding || cfg.embed_mode {
-        if spec.family != ModelFamily::Qwen3 {
-            return Err(format!(
-                "embedding engine supports Qwen3 / Qwen3-VL dense models only, got {:?}",
-                spec.family
-            ));
-        }
-        check_rope_scaling(cfg, &spec)?;
-        return embed::build_cache(cfg);
-    }
-    if cfg.embed_pooling.is_some() {
-        return Err("--pooling requires an embedding model (or --embeddings)".into());
-    }
-    check_rope_scaling(cfg, &spec)?;
-    match spec.family {
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            qwen3::build_cache_all(cfg)
-        }
-        ModelFamily::Gemma4 => {
-            // [kv8] these engines' graphs have no FP8 attention (as `load_engine`)
-            crate::core::kv_cache::check_engine_setting_taken(false, false, cfg.kv_dtype, "Gemma 4")?;
-            gemma4::build_cache(cfg, requests)
-        }
-        ModelFamily::Qwen4Moe => {
-            crate::core::kv_cache::check_engine_setting_taken(false, false, cfg.kv_dtype, "Qwen4-MoE")?;
-            qwen4::build_cache(cfg)
-        }
-        ModelFamily::Inkling2 => {
-            crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            inkling2::build_cache(cfg, requests)
-        }
-        other => Err(format!(
-            "--build-cache is not available for model family {other:?} yet"
-        )),
-    }
-}
-
 /// What a server's check of one model says before the server starts ([`launch_check`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchCheck {
@@ -1074,14 +1020,14 @@ pub enum LaunchCheck {
     Refused(String),
 }
 
-/// Checks, without the card and without compiling, that a load of `cfg` is not already known
-/// to fail on its context: the context is one the engine's kernels reach, and the smallest
-/// device-memory plan a load can come to fits `card_hbm_bytes`, the card's whole user HBM
-/// (`None` when no card is visible). `Ok(None)`: the model family has no such check and reports
-/// at load. `Err`: the configuration could not be planned; the load reports that.
+/// Checks, from the checkpoint and the options alone, that a load of `cfg` is not already known to
+/// fail: a Qwen4 context is one its kernels reach, and a Qwen3 checkpoint asked to draft with its
+/// own head has one. No check here sizes a load. The Direct owner of a model plans its memory
+/// against the card, so `_card_hbm_bytes` rules nothing out. `Ok(None)`: the model family has no
+/// such check and reports at load. `Err`: the configuration could not be read; the load reports that.
 pub fn launch_check(
     cfg: &EngineConfig,
-    card_hbm_bytes: Option<u64>,
+    _card_hbm_bytes: Option<u64>,
 ) -> Result<Option<LaunchCheck>, String> {
     if crate::gguf::looks_like_gguf(&cfg.model_dir) {
         return Ok(None);
@@ -1092,7 +1038,7 @@ pub fn launch_check(
         {
             Ok(qwen3::spec::mtp::check_checkpoint(&cfg.model_dir).err().map(LaunchCheck::Refused))
         }
-        ModelFamily::Qwen4Moe => qwen4::launch_check(cfg, card_hbm_bytes).map(Some),
+        ModelFamily::Qwen4Moe => qwen4::launch_check(cfg).map(Some),
         _ => Ok(None),
     }
 }
@@ -1124,11 +1070,18 @@ pub fn offered_ctx(model_dir: &std::path::Path, scaling: rope::RopeScaling) -> O
 /// applies to several models.
 pub fn clamp_ctx_to_model(requested: u64, model_dir: &std::path::Path, scaling: rope::RopeScaling) -> u64 {
     let chunk = qwen3::KV_CHUNK;
-    let want = crate::verified::align_up(requested.max(chunk), chunk);
     match offered_ctx(model_dir, scaling) {
-        Some(max_pos) => want.min((max_pos / chunk).max(1) * chunk),
-        None => want,
+        Some(max_pos) => align_served_ctx(requested.min((max_pos / chunk).max(1) * chunk)),
+        None => align_served_ctx(requested),
     }
+}
+
+/// Rounds up to a whole KV chunk, saturating at the largest representable whole chunk.
+// TODO(rusty-bends-overhaul): the result is a nonzero multiple of KV_CHUNK and the round-up cannot overflow.
+pub(crate) fn align_served_ctx(requested: u64) -> u64 {
+    let chunk = qwen3::KV_CHUNK;
+    let largest = u64::MAX / chunk * chunk;
+    crate::verified::align_up(requested.clamp(chunk, largest), chunk)
 }
 
 /// Runs the worker of a Direct model that `arg` names to its end, in the process that is that worker, and gives its exit
@@ -1151,8 +1104,9 @@ pub fn serve_direct_worker(arg: &str) -> Option<i32> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
     crate::signals::install();
-    #[cfg(feature = "rattle")]
+    #[cfg(any(feature = "rattle", feature = "openrattle-native"))]
     crate::panic_guard::this_is_a_worker();
+    direct_owner::tell_stoppable();
     let Err(e) = entry() else { return 0 };
     direct_left::tell_fault();
     eprintln!("Direct worker: {e}");
@@ -1205,14 +1159,6 @@ mod tests {
         std::fs::write(dir.join("config.json"), "{}").unwrap();
         assert_eq!(clamp(262144), 262144);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn has_offcard_build_includes_qwen4_moe() {
-        assert!(has_offcard_build(ModelFamily::Qwen4Moe));
-        assert!(has_offcard_build(ModelFamily::Qwen3));
-        assert!(has_offcard_build(ModelFamily::Gemma4));
-        assert!(has_offcard_build(ModelFamily::Inkling2));
     }
 
     #[test]
@@ -1476,6 +1422,12 @@ mod lane_drafter_tests {
         assert!(!lanes_supported(&g4, moe, LaneDrafter::LdOther));
     }
 }
+
+#[cfg(test)]
+mod checkpoint_fixtures;
+
+#[cfg(test)]
+mod neutral_graph_fixtures;
 
 #[cfg(test)]
 mod serial_tests;

@@ -46,9 +46,6 @@ pub struct Qwen3Config {
     pub audio_max_tokens: u64,
     /// Patch counts whose tower recipes are compiled at start-up (others on first use).
     pub vision_precompile: Vec<u64>,
-    /// Further patch counts whose tower recipes `build_cache` compiles into the recipe cache
-    /// (image sizes a load compiles on their first use). A load ignores them.
-    pub vision_cache_sizes: Vec<u64>,
     /// Evaluate the tower's GELU with the BF16 kernel (default: in F32).
     pub vision_gelu_bf16: bool,
     /// Where the shared Qwen vision tower runs (`VisCard` default, or `VisHost` on host CPU with
@@ -86,10 +83,6 @@ pub struct Qwen3Config {
     pub moe_cache_tier: MoeCacheTier,
     /// [moe] The model takes the lanes of `lanes` (`--moe-lanes`).
     pub moe_lanes: bool,
-    /// Prompt-tail tile lengths `1..=N` whose prefill recipes are loaded (compiled on a recipe
-    /// cache miss) while the engine loads, so the first request of a prompt length does not pay
-    /// for them inside its time to first token. 0 = on first use (the default).
-    pub prefill_warm_rows: u64,
     /// [step] Step-recipe options: DeltaNet verify state, drafter precision / readout width,
     /// device traces (`engine/step_opts.rs`).
     pub step: crate::engine::step_opts::StepOpts,
@@ -152,6 +145,11 @@ pub struct Qwen3Config {
     pub cards: Option<String>,
     /// This load is the one on card number `n` of `cards`, each of which holds the whole model.
     pub card_at: Option<crate::engine::multi_card::Seat>,
+    /// Optional explicit usable Direct-SCAL HBM cap in bytes (a user cap such as `--hbm-gib` or
+    /// the parent's resolved minimum budget across an alias's selected cards). Never raises
+    /// capacity above the physical card's own `direct_hbm::limit_of(dram)` and never masks a
+    /// missing or unknown selected card.
+    pub hbm_limit_bytes: Option<u64>,
     /// Multi-card inter-stage transport config for NemoChonk (default: `HostMemory`, network firmware OFF).
     pub nemochonk_transport: crate::engine::multi_card::transport::TransportConfig,
     /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
@@ -192,7 +190,6 @@ impl Qwen3Config {
             vision_max_tokens: 0,
             audio_max_tokens: 0,
             vision_precompile: Vec::new(),
-            vision_cache_sizes: Vec::new(),
             vision_gelu_bf16: false,
             vision_device: crate::verified::VisDevice::VisCard,
             vision_host_budget_bytes: 0,
@@ -208,7 +205,6 @@ impl Qwen3Config {
             moe_cache_host_mb: 0,
             moe_cache_tier: MoeCacheTier::Auto,
             moe_lanes: true,
-            prefill_warm_rows: 0,
             step: crate::engine::step_opts::StepOpts::from_env(),
             prefix_slots: 0,
             prefix_cache_asked: false,
@@ -231,8 +227,9 @@ impl Qwen3Config {
             embed_mode: false,
             embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
             embed_pooling: None,
-            cards: std::env::var("GAUDIUM_CARDS").ok().filter(|s| !s.trim().is_empty()),
+            cards: crate::engine::multi_card::pci::named_cards(None),
             card_at: None,
+            hbm_limit_bytes: None,
             nemochonk_transport: crate::engine::multi_card::transport::TransportConfig::default(),
             teardown_err: None,
             load_stop: crate::signals::LoadStop::default(),

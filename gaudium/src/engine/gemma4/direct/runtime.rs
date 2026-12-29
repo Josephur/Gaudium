@@ -12,13 +12,14 @@ use super::plan::{self, Acts, Extra, LaneLayout, Layout, Mat, Soft, CHUNK, STEP_
 use super::reuse::{Kept, INTERVAL};
 use super::program::{chunk_runs, coarse, groups, units, chunks_of, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
+use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_row_list::Lister;
 use super::audio::{AudioTower, DirectAudio};
 use crate::engine::direct_spare::{saving_order, sizes, ByWidth, LeftOut};
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::direct_lanes::{LaneKeep, LaneStage};
-use crate::engine::direct_prefix::position_at;
+use crate::engine::direct_prefix::{self, position_at};
 use crate::engine::direct_prompt::{Plan as PromptPlan, Submission, Tail};
 use crate::engine::direct_load::{check_stop, load_h6, packing::in_memory, zero_spans, Card, Pool, Source, WeightFiles, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
@@ -111,7 +112,7 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes)
     r.add(CatScratch, "step workspace", "activations", b.acts);
     r.add(CatScratch, "step workspace", "global attention", b.attn);
     r.add(CatScratch, "step workspace", "ids and readout", b.io);
-    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps + encoders.as_flattened().iter().sum::<u64>())
+    crate::engine::shared::session_size::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps + encoders.as_flattened().iter().sum::<u64>())
 }
 
 /// The memory plan of a load of `ctx` positions that keeps no earlier prompt, with
@@ -414,7 +415,9 @@ impl Prepare for OnCard<'_, '_> {
 
     fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<PreparedDag> {
         check_stop()?;
-        let p = prepare(self.session, self.emit, what, f).map_err(|e| format!("prepare {what}: {e}, after {}", self.pages()))?;
+        let p = prepare(self.session, self.emit, what, f).map_err(|e| {
+            crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))
+        })?;
         self.made += 1;
         Ok(p)
     }
@@ -431,7 +434,7 @@ impl Prepare for OnCard<'_, '_> {
                 Ok(Some(p))
             }
             Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) => Ok(None),
-            Err(e) => Err(format!("prepare {what}: {e}, after {}", self.pages()).into()),
+            Err(e) => Err(crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))),
         }
     }
 
@@ -445,7 +448,7 @@ impl Prepare for OnCard<'_, '_> {
 
     fn release(&mut self, v: Vec<PreparedDag>) -> Result<()> {
         self.made -= v.len();
-        v.into_iter().try_for_each(|p| self.session.release(p))
+        direct_prefix::release(self.session, v)
     }
 }
 
@@ -1747,12 +1750,7 @@ impl Resident {
             let mut labels = Vec::new();
             match prepare_named(&mut self.session, &emit, &what, |p, b| f(&emit, p, b), Some(&mut labels)) {
                 Ok(d) => out.push((d, labels)),
-                Err(e) => {
-                    for (d, _) in out {
-                        let _ = self.session.release(d);
-                    }
-                    return Err(format!("prepare {what}: {e}").into());
-                }
+                Err(e) => return super::check::finish_probes(Err(format!("prepare {what}: {e}").into()), out, |d| self.session.release(d)),
             }
         }
         Ok(out)
@@ -1791,27 +1789,14 @@ impl Resident {
         Ok(self.session.release(p)?)
     }
 
-    /// Releases every program and drains and closes the session.
+    /// Releases every program and drains and closes the session, also behind a step that failed.
     pub(crate) fn close(mut self) -> Result<()> {
         // The readers settle before a program or the session is released.
         let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
-        let taps = taps.and(self.lane_taps.take().map_or(Ok(()), LaneTaps::close));
-        if let Some(s) = self.stage.take() {
-            s.release(&mut self.session);
-        }
-        if let Some(p) = self.progs.take() {
-            for d in p.all() {
-                let _ = self.session.release(d);
-            }
-        }
-        if let Some(vit) = self.vit.take() {
-            vit.release(&mut self.session);
-        }
-        if let Some(encoder) = self.hearing.take() {
-            encoder.release(&mut self.session);
-        }
-        self.session.close()?;
-        Ok(taps?)
+        let lane_taps = self.lane_taps.take().map_or(Ok(()), LaneTaps::close);
+        let encoders = self.vit.into_iter().flat_map(DirectVit::all).chain(self.hearing.into_iter().flat_map(DirectAudio::all));
+        let programs = self.stage.into_iter().flat_map(LaneStage::all).chain(encoders).chain(self.progs.into_iter().flat_map(Programs::all));
+        release_and_close([taps, lane_taps], self.session, programs, DagSession::release, DagSession::close)
     }
 }
 

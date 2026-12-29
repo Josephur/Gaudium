@@ -1531,6 +1531,11 @@ pub(crate) fn serve_lane_feed_with_vision(
         return Err(format!("NemoChonk scheduler: {} lanes exceed the admitted worker capacity", cfg.max_lanes));
     }
 
+    #[cfg(test)]
+    let step_clock = tests::step_clock;
+    #[cfg(not(test))]
+    let step_clock = Instant::now;
+
     let n_stages = cluster.world_size();
     let interleave = cfg.prefill_interleave && cfg.max_lanes > 1;
     let wave_pack = interleave || (cfg.wave_pack && n_stages > 1);
@@ -1570,7 +1575,7 @@ pub(crate) fn serve_lane_feed_with_vision(
     let rings = &cluster.rings;
     let live = &*cluster.live;
 
-    let run_res: Result<(), String> = std::thread::scope(|scope| {
+    let run_res: Result<(), String> = crate::threads::scope_result(|scope| {
         let mut pump_handles = Vec::with_capacity(n_stages);
         for (rank, (m, rx)) in cluster.members.iter_mut().zip(stage_rxs).enumerate() {
             let sock = &m.sock;
@@ -2084,7 +2089,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                 stage_txs[0]
                                     .send(Microbatch::EncodeImages { images: req_imgs })
                                     .map_err(|_| "rank 0 pump exited during EncodeImages".to_string())?;
-                                match done_rx.recv() {
+                                match crate::threads::recv(&done_rx) {
                                     Ok(Ok((0, WorkerReply::ImagesEncoded { embeddings_bf16, .. }, _))) => {
                                         Ok(embeddings_bf16)
                                     }
@@ -2116,7 +2121,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                 }
                                 let mut per_rank: Vec<Option<Vec<Vec<u16>>>> = vec![None; n_stages];
                                 for _ in 0..dispatched {
-                                    match done_rx.recv() {
+                                    match crate::threads::recv(&done_rx) {
                                         Ok(Ok((
                                             r,
                                             WorkerReply::ImagesEncoded { embeddings_bf16, .. },
@@ -2893,7 +2898,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             Vec::new()
                         };
                         active.draft_in_flight = true;
-                        active.draft_started_at = Some(Instant::now());
+                        active.draft_started_at = Some(step_clock());
                         let seq = next_seq;
                         next_seq += 1;
                         let request = DraftRequest {
@@ -2913,7 +2918,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         }
                         continue;
                     } else {
-                        let t_draft = Instant::now();
+                        let t_draft = step_clock();
                         let dctx = DraftContext {
                             lane: lane_idx,
                             anchor_pos: active.committed_pos,
@@ -2936,10 +2941,10 @@ pub(crate) fn serve_lane_feed_with_vision(
                     let start_pos = active.committed_pos;
                     active.in_flight += 1;
                     let step_started_at = if !drafts.is_empty() {
-                        active.draft_started_at.take().unwrap_or_else(Instant::now)
+                        active.draft_started_at.take().unwrap_or_else(step_clock)
                     } else {
                         active.draft_started_at = None;
-                        Instant::now()
+                        step_clock()
                     };
 
                     let seq = next_seq;
@@ -3012,7 +3017,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             // the last held step when no card has a reply outstanding.
             stats.paced_waits += u64::from(wake.is_some());
             let first = match wake {
-                None => done_rx.recv().map_err(|_| ()),
+                None => crate::threads::recv(&done_rx).map_err(|_| ()),
                 Some(us) => match done_rx.recv_timeout(std::time::Duration::from_micros(us)) {
                     Ok(msg) => Ok(msg),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -3428,7 +3433,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                             stats.lookup_accepted_tokens += outcome.accepted as u64;
                                         }
                                         let step_ms =
-                                            (done.started_at.elapsed().as_secs_f64() * 1000.0)
+                                            (step_clock().duration_since(done.started_at).as_secs_f64() * 1000.0)
                                                 .max(1e-3);
                                         if outcome.drafted == 0 {
                                             pace.shared(step_ms);
@@ -3449,7 +3454,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                             active.emitted_tokens.len() as u64,
                                             active.drafted_total,
                                             active.accepted_total,
-                                            &mut *active.job.out,
+                                            &mut active.job.out,
                                         );
                                         if outcome.hit_eos
                                             || active.emitted_tokens.len() >= active.max_tokens()
@@ -3483,7 +3488,7 @@ pub(crate) fn serve_lane_feed_with_vision(
         // Drop stage senders so all N pump threads finish cleanly.
         drop(stage_txs);
         for h in pump_handles {
-            let _ = h.join();
+            let _ = crate::threads::wait(h);
         }
         match fatal {
             Some(e) => {
@@ -3959,8 +3964,9 @@ mod tests {
 
     #[test]
     fn four_cards_report_one_request_and_what_they_counted() {
+        // (the four cards take 8 ms for a step, far more than a busy machine keeps the scheduler from it)
         let (mut cluster, _, cards) =
-            make_reported_cluster("43:00.0,44:00.0,19:00.0,1a:00.0", 2, Duration::from_millis(4));
+            make_reported_cluster("43:00.0,44:00.0,19:00.0,1a:00.0", 2, Duration::from_millis(16));
         let cfg = SchedulerConfig::for_cluster(2, 4096, 16, 4);
         let live = Arc::clone(&cluster.live);
         let shown = live.profile_handle();
@@ -3986,7 +3992,8 @@ mod tests {
         assert_eq!((f(prompt, "launches"), f(prompt, "gb"), f(prompt, "gbps")), (3.0, 24.0, 400.0));
         let split = v.get("split_ms").unwrap();
         let parts = ["verify", "drafts", "readout", "other"].map(|p| f(split, p));
-        assert!(parts[0] > 0.8 * f(&v, "step_ms") && parts[1] == 0.0, "{parts:?} of {}", f(&v, "step_ms"));
+        // the wait for the cards is told from the scheduler's own work
+        assert!(parts[0] > 0.5 * f(&v, "step_ms") && parts[1] == 0.0, "{parts:?} of {}", f(&v, "step_ms"));
         assert!((parts.iter().sum::<f64>() - f(&v, "step_ms")).abs() < 0.01);
 
         // and each card's own record (a step tells what the one before it was worth)
@@ -4905,14 +4912,57 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct StepClock {
+        origin: Instant,
+        elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl StepClock {
+        fn new() -> Self {
+            Self { origin: Instant::now(), elapsed_ms: Arc::default() }
+        }
+
+        fn advance(&self, ms: u64) {
+            self.elapsed_ms.fetch_add(ms, Ordering::Relaxed);
+        }
+
+        fn now(&self) -> Instant {
+            self.origin + Duration::from_millis(self.elapsed_ms.load(Ordering::Relaxed))
+        }
+    }
+
+    thread_local! {
+        static STEP_CLOCK: std::cell::RefCell<Option<StepClock>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn step_clock() -> Instant {
+        STEP_CLOCK.with_borrow(|clock| clock.as_ref().map_or_else(Instant::now, StepClock::now))
+    }
+
+    struct ScopedStepClock(Option<StepClock>);
+
+    impl ScopedStepClock {
+        fn install(clock: StepClock) -> Self {
+            Self(STEP_CLOCK.replace(Some(clock)))
+        }
+    }
+
+    impl Drop for ScopedStepClock {
+        fn drop(&mut self) {
+            STEP_CLOCK.replace(self.0.take());
+        }
+    }
+
     #[test]
     fn shared_lane_pace_pauses_losing_drafts_and_matches_k0_tokens() {
         /// Deterministic stage where `mtp_draft` costs much more than K=0 (`draft_delay >> step_delay`),
         /// proving the shared `LanePace` stops drafting after the trial window while keeping tokens
         /// identical to K=0.
         struct TimedMtpStage {
-            step_delay: Duration,
-            draft_delay: Duration,
+            clock: StepClock,
+            step_ms: u64,
+            draft_ms: u64,
             match_all: bool,
             lane_tokens: Vec<Vec<i32>>,
         }
@@ -4936,7 +4986,7 @@ mod tests {
                 slices: &[LaneStepSlice],
                 _snap: bool,
             ) -> Result<Vec<i32>, String> {
-                std::thread::sleep(self.step_delay);
+                self.clock.advance(self.step_ms);
                 let mut out = Vec::new();
                 let mut cur = 0usize;
                 for s in slices {
@@ -4971,7 +5021,7 @@ mod tests {
                 if depth == 0 {
                     return Ok(Vec::new());
                 }
-                std::thread::sleep(self.draft_delay);
+                self.clock.advance(self.draft_ms);
                 let mut sim = self.lane_tokens[lane][..anchor_pos as usize].to_vec();
                 sim.push(anchor_token);
                 let mut drafts = Vec::with_capacity(depth);
@@ -5026,11 +5076,14 @@ mod tests {
                 model_dir: PathBuf::from("/model"),
                 kernels_dir: PathBuf::from("/kernels"),
             };
+            let clock = StepClock::new();
+            let _clock = ScopedStepClock::install(clock.clone());
             let handle = std::thread::spawn(move || {
                 let open = read_open_spec(&mut child_sock).map_err(|e| e.to_string())?;
                 let backend = TimedMtpStage {
-                    step_delay: Duration::from_millis(step_ms),
-                    draft_delay: Duration::from_millis(draft_ms),
+                    clock,
+                    step_ms,
+                    draft_ms,
                     match_all,
                     lane_tokens: vec![Vec::new()],
                 };

@@ -7,6 +7,7 @@
 //! lines of a further step are not copied, and the records of that step say that the reader was busy.
 //!
 //! Each lane has the records of its own requests ([`Records`]), numbered and timed as those of one lane.
+use crate::threads::{self, JoinHandle};
 use super::super::{
     lanes::{LaneEvent, Shape, StepPlanes, Stepped},
     Lanes, TapSource, View,
@@ -15,7 +16,7 @@ use super::{
     fw,
     gather::{
         align_copy_span, extract_lane_routes, prepare_gather, prepare_shared_routes, reduce_cells,
-        release_dags, run_dags, run_dags_chained, FlightGuard,
+        run_dags, run_dags_chained, skip, FlightGuard,
     },
     wire, Did, DirectLink, Gathered, Kind, Model, Output, Reports, ResidentBuffer, Run, Sample,
     Span, Step, TIMEOUT,
@@ -33,10 +34,9 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::AtomicUsize,
-        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+        mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError},
         Arc,
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -279,16 +279,17 @@ impl Watched {
 }
 
 /// The records of the lanes' requests, on the way to the thread that writes them.
+
 struct Records {
     lanes: Vec<Watched>,
-    tx: SyncSender<Told>,
+    tx: threads::SyncSender<Told>,
     worker: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl Records {
-    fn start(lanes: usize, worker: impl FnOnce(Receiver<Told>) -> Result<(), String> + Send + 'static) -> Result<Self, String> {
-        let (tx, rx) = sync_channel(16 * lanes);
-        let worker = thread::Builder::new().name("direct-observer".into()).spawn(move || worker(rx)).map_err(|e| e.to_string())?;
+    fn start(lanes: usize, worker: impl FnOnce(threads::Receiver<Told>) -> Result<(), String> + Send + 'static) -> Result<Self, String> {
+        let (tx, rx) = threads::sync_channel(16 * lanes);
+        let worker = threads::spawn_on(std::thread::Builder::new().name("direct-observer".into()), move || worker(rx)).map_err(|e| e.to_string())?;
         Ok(Self { lanes: (0..lanes).map(|_| Watched::of(false, Run::default(), 0)).collect(), tx, worker: Some(worker) })
     }
 
@@ -336,11 +337,12 @@ impl Records {
         let Some(of) = self.lanes.get_mut(lane).filter(|of| of.busy) else { return Ok(()) };
         of.busy = false;
         let gone = "observer worker stopped";
+        let worker = self.worker.as_ref().ok_or(gone)?;
         if let Some(step) = of.run.tail.take() {
-            self.tx.send(Told::Step(step, None, Gathered::None)).map_err(|_| gone)?;
+            threads::send_to(worker, &self.tx, Told::Step(step, None, Gathered::None)).map_err(|_| gone)?;
         }
         let (tx, rx) = sync_channel(1);
-        self.tx.send(Told::Flush(tx)).map_err(|_| gone)?;
+        threads::send_to(worker, &self.tx, Told::Flush(tx)).map_err(|_| gone)?;
         match rx.recv_timeout(END_WAIT) {
             Ok(written) => written,
             // (the other lanes do not wait for a slow reader: these records follow later)
@@ -351,8 +353,8 @@ impl Records {
 
     fn close(&mut self) -> Result<(), String> {
         let Some(worker) = self.worker.take() else { return Ok(()) };
-        let _ = self.tx.send(Told::Close);
-        worker.join().map_err(|_| "observer worker panicked".to_string())?
+        let _ = threads::send_to(&worker, &self.tx, Told::Close);
+        threads::wait(worker).map_err(|_| "observer worker panicked".to_string())?
     }
 }
 
@@ -549,8 +551,7 @@ impl LaneGather {
                     shared.insert(shape, built);
                 }
                 Err(why) => {
-                    release_dags(session, shared.into_values().flat_map(|(p, _)| p));
-                    eprintln!("[gaudium] Direct lane route gather skipped: {why}");
+                    skip(session, "Direct lane route gather", why, shared.into_values().flat_map(|(p, _)| p))?;
                     return Ok(None);
                 }
             }
@@ -560,9 +561,8 @@ impl LaneGather {
             match prepare_gather(session, &views, staging, 0, own_copy) {
                 Ok(progs) => own_programs.push(progs),
                 Err(why) => {
-                    release_dags(session, shared.into_values().flat_map(|(p, _)| p));
-                    release_dags(session, own_programs.into_iter().flatten());
-                    eprintln!("[gaudium] Direct lane route gather skipped: {why}");
+                    let made = shared.into_values().flat_map(|(p, _)| p).chain(own_programs.into_iter().flatten());
+                    skip(session, "Direct lane route gather", why, made)?;
                     return Ok(None);
                 }
             }
@@ -636,8 +636,7 @@ impl LaneGather {
                         shared.insert((shape, place), programs);
                     }
                     Err(why) => {
-                        release_dags(session, shared.into_values().flatten());
-                        eprintln!("[gaudium] Direct lane cell gather skipped: {why}");
+                        skip(session, "Direct lane cell gather", why, shared.into_values().flatten())?;
                         return Ok(None);
                     }
                 }
@@ -662,7 +661,7 @@ impl LaneGather {
                             own.insert((StepPlanes::Own { width, odd }, lane), programs);
                         }
                         Err(why) => {
-                            eprintln!("[gaudium] Direct lane own cell gather skipped: {why}");
+                            skip(session, "Direct lane own cell gather", why, [])?;
                             break;
                         }
                     }
@@ -929,7 +928,7 @@ impl LaneGather {
     }
 }
 
-fn work(rx: Receiver<Told>, model: &Model, mut link: DirectLink, mut told: (u64, u32), mut output: Output) -> Result<(), String> {
+fn work(rx: threads::Receiver<Told>, model: &Model, mut link: DirectLink, mut told: (u64, u32), mut output: Output) -> Result<(), String> {
     for message in rx {
         match message {
             Told::Step(step, copy, gathered) => {
@@ -967,8 +966,7 @@ fn work(rx: Receiver<Told>, model: &Model, mut link: DirectLink, mut told: (u64,
             Told::Close => break,
         }
     }
-    link.close()?;
-    output.result
+    output.closed(link.close())
 }
 
 pub(crate) struct LaneObserver<P = PreparedDag> {
@@ -1171,7 +1169,7 @@ mod tests {
     use super::*;
     use crate::{engine::direct_trace, nic::cores::played};
     use g2cf_exec::{arena::Arena, runtime::dag::RunReport};
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, sync::mpsc::Receiver};
 
     const HBM: u64 = 0x1001_6000_8000_0000;
     const STRIDE: u64 = fw::OBS_STRIDE as u64;
@@ -1309,7 +1307,7 @@ mod tests {
         if open {
             gate.send(()).unwrap();
         }
-        let worker = move |told: Receiver<Told>| {
+        let worker = move |told: threads::Receiver<Told>| {
             block.recv().unwrap();
             let mut seen = Seen::new();
             for message in told {
@@ -1363,7 +1361,7 @@ mod tests {
     /// each record, and the counts of the model's programs and of the drafter's in it.
     fn listener(lanes: usize) -> (LaneObserver<char>, Receiver<Vec<(usize, u64, [u64; 2])>>) {
         let (tx, rx) = sync_channel(1);
-        let worker = move |told: Receiver<Told>| {
+        let worker = move |told: threads::Receiver<Told>| {
             let mut seen = Vec::new();
             for message in told {
                 match message {
@@ -1512,7 +1510,7 @@ mod tests {
     fn unwatched_steps_skip_copies_and_mid_reply_toggle_recovers_cleanly() {
         let (tx, rx) = sync_channel(1);
         let (step_tx, step_rx) = sync_channel(16);
-        let worker = move |told: Receiver<Told>| {
+        let worker = move |told: threads::Receiver<Told>| {
             let mut seen = Vec::new();
             for message in told {
                 match message {

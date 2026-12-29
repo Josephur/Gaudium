@@ -3,14 +3,13 @@
 //! failure retires the engine, including its optional NIC workers.
 use super::{
     runtime,
-    spec::{readout::SpecInfo, SpecConfig, SpecMethod},
+    spec::{SpecConfig, SpecInfo, SpecMethod},
     Drafter, ModelSpec,
 };
 use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
 use crate::{
     core::kv_cache::fp8_values_unasked,
     engine::direct_calibrate::Calibration,
-    engine::first_scales::Scales,
     engine::direct_close::{keep_closed, owner_ended, Teardown},
     engine::direct_image::ImageLimits,
     engine::direct_plans::{made_of, Plans},
@@ -18,12 +17,12 @@ use crate::{
     engine::qwen3::{prefix_cache::PrefixStats, KV_CHUNK},
     engine::rope::{Positions, RopePlan},
     engine::{
-        lm_head::LmHeadPrecision, EmbedOpts, EmbedReport, EngineConfig, GenEngine, GenParams,
-        GenReport,
+        generation_events, lm_head::LmHeadPrecision, EmbedOpts, EmbedReport, EngineConfig, GenEngine,
+        GenParams, GenReport, GenerationCancel,
     },
-    live_report::{LiveReporter, ProfileHandle},
+    live_report::{LaunchEvent, LaunchSink, LiveReporter, ProfileHandle},
     model_spec::ModelFamily,
-    synapse::ffi::SynDataType,
+    graph::DataType as SynDataType,
     verified::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
@@ -100,7 +99,7 @@ impl Proposals {
         cache: bool,
         tall: bool,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         self.layout_observed(model, ctx, cache, tall, crate::nic::options::get().observatory, super::nic::watched(model))
@@ -117,7 +116,7 @@ impl Proposals {
         observed: bool,
         watch: Option<u64>,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         self.layout_observed_steered(model, ctx, cache, tall, observed, watch, None)
@@ -138,7 +137,7 @@ impl Proposals {
         watch: Option<u64>,
         steer_layer: Option<usize>,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         let keep = |t: u32| t != 512 || tall || model.fp8_weights;
@@ -214,6 +213,7 @@ pub(super) enum Event {
     Token(i32),
     Preview(Vec<i32>, u64),
     SteerVerdict(bool),
+    Launch(LaunchEvent),
     /// The reply, its vision report and the load's prompt reuse counters after it.
     Done(Box<GenReport>, Option<VisionReport>, Option<PrefixStats>),
     Rejected(String),
@@ -223,7 +223,8 @@ pub(super) struct Request {
     pub images: Vec<PreparedImage>,
     pub params: GenParams,
     pub stop: Arc<AtomicBool>,
-    pub reply: SyncSender<Reply<Event>>,
+    pub reply: mpsc::Sender<Reply<Event>>,
+    pub report_launches: bool,
     pub max_new: usize,
     pub widths: Vec<u64>,
     /// The form of this request's positions (`RopePlan::choose`).
@@ -236,6 +237,41 @@ pub(super) struct Request {
     pub steer_mark: Option<crate::engine::qwen3::prefix_cache::ImageId>,
     /// Optional Phase-1 `Mode::Auto` probe `(reading, verdict_row)` (local 1-lane).
     pub steer_auto: Option<(Option<usize>, usize)>,
+}
+
+impl Request {
+    pub(super) fn forward_launches(&self, live: &LiveReporter) -> Option<LaunchFeed> {
+        if !self.report_launches {
+            return None;
+        }
+        let profile = live.profile_handle();
+        let reply = self.reply.clone();
+        profile.set_launch_sink(Some(Box::new(move |ev| {
+            let _ = reply.send(Ok(Event::Launch(*ev)));
+        })));
+        Some(LaunchFeed { profile, sink: None })
+    }
+}
+
+/// Restores the caller's sink after generation, or clears the owner's
+/// forwarding sink when the request ends. The latter must release its channel
+/// sender before the owner sends the final reply or exits with an error.
+pub(super) struct LaunchFeed {
+    profile: ProfileHandle,
+    sink: Option<LaunchSink>,
+}
+
+impl LaunchFeed {
+    fn take(profile: &ProfileHandle) -> Option<Self> {
+        let sink = profile.take_launch_sink()?;
+        Some(Self { profile: profile.clone(), sink: Some(sink) })
+    }
+}
+
+impl Drop for LaunchFeed {
+    fn drop(&mut self) {
+        self.profile.set_launch_sink(self.sink.take());
+    }
 }
 
 /// What the owner of a load is asked.
@@ -280,7 +316,7 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
         _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
     };
     // (several lanes verify the drafts of all in one step of one width)
-    let of_block = if cfg.lanes > 1 { &[7] } else { of_block };
+    let of_block = if cfg.lanes > 1 { &[crate::engine::qwen3::DIRECT_LANE_WIDTH] } else { of_block };
     let mut widths = setup.draft_k.clone();
     if widths.is_empty() {
         widths = of_block.to_vec()
@@ -344,9 +380,9 @@ fn seeded(cfg: &EngineConfig) -> bool {
 
 // TODO(rusty-bends-overhaul): a seed verifies one fixed width, 7 or 15, on
 // the qualified dense target, and names no drafter checkpoint or option.
-fn seed(cfg: &EngineConfig, scales: Scales) -> Reply<(u64, ModelSpec)> {
+fn seed(cfg: &EngineConfig) -> Reply<(u64, ModelSpec)> {
     let width = seed_shape(cfg)?;
-    Ok((width, target(cfg, "DFusion seed", scales)?))
+    Ok((width, target(cfg, "DFusion seed")?))
 }
 
 // The seed's own options, before its checkpoint is read.
@@ -372,34 +408,27 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
 
 /// The width and target of the seed verifier this configuration selects.
 pub(crate) fn seed_descriptor(cfg: &EngineConfig) -> Reply<(u64, ModelSpec)> {
-    seed(cfg, Scales::Read)
+    seed(cfg)
 }
 
 /// The fixed verify width of the target-only DFusion seed verifier this
 /// configuration selects: 7 unless the method pins 15. Fails for any other
 /// method, model, precision or owner option.
 pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
-    seed(cfg, Scales::Read).map(|(width, _)| width)
+    seed(cfg).map(|(width, _)| width)
 }
 
-// The qualified dense target at the requested weight and K/V precision. `scales`: whether its table
-// of activation scales is read here, or measured before the load (`first_scales::ensure`).
-fn target(cfg: &EngineConfig, what: &str, scales: Scales) -> Reply<ModelSpec> {
+// The qualified dense target at the requested weight and K/V precision.
+fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let mut model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
     // A missing or foreign activation table fails here, before the card is opened.
     // TODO(rusty-bends-overhaul): every layer of an FP8 load has the scales of its four sites, and
     // the plan, the programs and the weights keep the same blocks in BF16.
-    if model.fp8_weights && scales == Scales::Read {
+    if model.fp8_weights {
         let path = crate::engine::fp8_pack::act_path_of(cfg);
         model.bf16_sites = crate::engine::fp8_pack::q3_scales(&path, &cfg.model_dir, &super::emitted(&model))
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
-        if model.is_moe() && !model.bf16_sites.is_empty() {
-            return Err(format!("{} keeps feed-forward blocks in BF16, which a model with routed experts cannot do", path.display()));
-        }
-        if let Some(site) = model.bf16_sites.iter().find(|s| !s.ends_with("_h2")) {
-            return Err(format!("{} keeps site {site} in BF16; this engine keeps only whole feed-forward blocks", path.display()));
-        }
     }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
@@ -437,6 +466,7 @@ pub(crate) fn label(family: ModelFamily) -> &'static str {
 // TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with K/V its attention reads
 // (`takes_kv8`), and one no kernel is built for never.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
+    crate::engine::direct_target::check_weights(&model)?;
     let fp8 = cfg
         .precision
         .dense_fp8(model.fp8_quantized)
@@ -512,18 +542,12 @@ fn embeds(model: &ModelSpec, cfg: &EngineConfig) -> bool {
     model.is_embedding || cfg.embed_mode
 }
 
-pub(super) fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
-    proposals_as(cfg, Scales::Read)
-}
-
 /// Everything a load of `cfg` is refused for before its memory is planned: its context, lanes, formats,
 /// readout, drafter and draft widths, its images, its steering and its readers. A load decides them with
 /// the same functions ([`proposals`], [`vision`], [`taps_of`]). `nic`: whether it is given a staged NIC
-/// profile. `scales`: [`Scales::Pending`] for the check before a calibration, which the same load then
-/// passes with its table.
-// TODO(rusty-bends-overhaul): a load refused here with its table is refused here without it.
-pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool, scales: Scales) -> Reply<()> {
-    let model = proposals_as(cfg, scales)?.2;
+/// profile.
+pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool) -> Reply<()> {
+    let model = proposals(cfg)?.2;
     vision(cfg)?;
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
@@ -549,26 +573,26 @@ fn calibration(cfg: &EngineConfig, model: &ModelSpec) -> Reply<Option<Calibratio
 fn group_of(cfg: &EngineConfig, model: &ModelSpec, nic: bool) -> Reply<Option<crate::engine::multi_card::relay::Group>> {
     let group = crate::engine::multi_card::relay::Group::of_environment().map_err(|e| e.to_string())?;
     if let Some(group) = &group {
-        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings")];
+        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings"), (crate::nic::options::get().capture_dir.is_some(), "decode capture")];
         group.check(&not_yet).map_err(|e| e.to_string())?;
     }
     Ok(group)
 }
 
-fn proposals_as(cfg: &EngineConfig, scales: Scales) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
+pub(super) fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
     if seeded(cfg) {
-        let (width, model) = seed(cfg, scales)?;
+        let (width, model) = seed(cfg)?;
         return Ok((Proposals::Seed { width }, vec![width], model));
     }
     if cfg.spec.is_none() {
-        let model = plain_descriptor_as(cfg, scales)?;
+        let model = plain_descriptor(cfg)?;
         let source = match model.is_embedding {
             true => Proposals::Embed { deep: vision(cfg)?.map_or(0, |vs| vs.deepstack.len()) },
             false => Proposals::Plain,
         };
         return Ok((source, vec![], model));
     }
-    let (draft, widths, model, block) = descriptor_as(cfg, scales)?;
+    let (draft, widths, model, block) = descriptor(cfg)?;
     let draft = draft.to_path_buf();
     Ok((Proposals::Drafter { draft, block }, widths, model))
 }
@@ -587,10 +611,6 @@ pub(super) fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
 /// The target of a load without a drafter.
 // TODO(rusty-bends-overhaul): a load without a drafter names no drafter option.
 pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
-    plain_descriptor_as(cfg, Scales::Read)
-}
-
-fn plain_descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<ModelSpec> {
     admit_owner(cfg)?;
     if cfg.step.draft_fp8.is_some()
         || cfg.step.draft_head_fp8.is_some()
@@ -599,7 +619,7 @@ fn plain_descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<ModelSpec> {
     {
         return Err("a drafter precision needs a drafter".into());
     }
-    let mut model = target(cfg, "K=0", scales)?;
+    let mut model = target(cfg, "K=0")?;
     if model.is_embedding {
         // (the size of a packed tile: refused where it is no size, never replaced)
         crate::engine::embed::normalize_embed_batch(cfg.embed_batch)?;
@@ -625,14 +645,10 @@ fn drafter_fp8(cfg: &EngineConfig, draft: &Path, model: &ModelSpec) -> bool {
             .unwrap_or_else(|| cfg.step.draft_fp8_act.is_some() || table.is_file())
 }
 
-pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
-    descriptor_as(cfg, Scales::Read)
-}
-
 // TODO(rusty-bends-overhaul): no explicit drafter precision, activation-scale, or calibration flag
 // is silently dropped on Direct Qwen3; unsupported flags and invalid/missing DSpine FP8 tables are
 // refused before target calibration or card acquisition.
-fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
+pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
     let setup = cfg.spec.as_ref().ok_or("no drafter was named")?;
     let (draft, widths) = admit(cfg, setup)?;
     if cfg.step.draft_fp8_calibrate.is_some() {
@@ -659,7 +675,7 @@ fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, 
                     .into(),
             );
         }
-        let model = target(cfg, "DFlash2", scales)?;
+        let model = target(cfg, "DFlash2")?;
         let opened = DFlash2::open(draft, &model)?;
         opened.check_headers()?;
         let mut dc = opened.cfg;
@@ -670,7 +686,7 @@ fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, 
         }
         (model, Drafter::DFlash2(dc))
     } else {
-        let model = target(cfg, "DSpine", scales)?;
+        let model = target(cfg, "DSpine")?;
         let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
         if !fp8 {
             if cfg.step.draft_fp8_act.is_some() {
@@ -808,24 +824,25 @@ pub(super) fn report(
     let full = raw
         .checked_next_multiple_of(4096)
         .ok_or("Direct HBM page overflow")?;
+    let taken = super::runtime::reserved(l, full, plan)?;
     r.add(CatOther, "alignment", "pages", full - raw);
     r.add(
         CatOther,
         "SCAL command memory",
         "commands",
-        plan.shared_bytes(),
+        taken.commands,
     );
     r.add(
         CatOther,
         "SCAL setup",
         "setup",
-        super::runtime::setup_bytes(l, plan),
+        taken.setup + taken.compact,
     );
     r.add(
         CatOther,
         "H6 coefficients",
         "coefficients",
-        g2cf_exec::tpc::H6_BYTES,
+        taken.coefficients,
     );
     let total = ledger
         .iter()
@@ -837,16 +854,40 @@ pub(super) fn report(
     Ok(r)
 }
 
+/// The largest memory plan of a load of `model` with `ctx` positions, one lane, no drafter and no images.
+pub(crate) fn plain_report(model: &ModelSpec, ctx: u64) -> Reply<MemReport> {
+    let mut cfg = EngineConfig::new(Default::default(), Default::default());
+    cfg.max_ctx = ctx;
+    cfg.vision_max_patches = 0;
+    use crate::engine::fp8_graph::WeightPrecision;
+    cfg.precision = if model.fp8_weights { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
+    let model = qualify(model.clone(), &cfg, "memory plan")?;
+    let plans = runtime::plans(&cfg, &model, &Proposals::Plain, false, Some(false)).map_err(|e| e.to_string())?;
+    plans.into_iter().map(|p| p.report).max_by_key(MemReport::total_bytes).ok_or_else(|| "missing Direct plans".into())
+}
+
 pub(crate) fn serving_plans(
     cfg: &EngineConfig,
     nic: bool,
     images: Option<bool>,
 ) -> Reply<Vec<MemReport>> {
-    static PLANS: Plans<Vec<MemReport>> = Plans::new(64);
+    Ok(planned_sessions(cfg, nic, images)?.into_iter().map(|p| p.report).collect())
+}
+
+fn planned_sessions(cfg: &EngineConfig, nic: bool, images: Option<bool>) -> Reply<Vec<runtime::Planned>> {
+    use crate::engine::direct_hbm::{card_dram_for, no_room, placement_of};
+    static PLANS: Plans<Vec<runtime::Planned>> = Plans::new(64);
     let (source, widths, model) = proposals(cfg)?;
     let tower = [cfg.model_dir.join("preprocessor_config.json")];
-    let key = format!("{nic} {images:?} {widths:?} {model:?} {}", made_of(cfg, &tower));
-    PLANS.get(key, || runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string()))
+    let trace = crate::engine::direct_trace::traced();
+    let key = format!("{nic} {images:?} {widths:?} {model:?} {trace} {}", made_of(cfg, &tower));
+    let plans = PLANS.get(key, || runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string()))?;
+    if let Some(card) = card_dram_for(placement_of(cfg))? {
+        if let Some(required) = plans.iter().map(|p| p.required_free).max().filter(|&need| need > card) {
+            return Err(no_room(format!("Direct Qwen3 needs {required} bytes with the configured SCAL pools, card has {card}")));
+        }
+    }
+    Ok(plans)
 }
 /// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
 /// for its worker (`(0, 0)`: nothing is parked).
@@ -860,16 +901,32 @@ pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
     let park = runtime::park_plan(cfg, &model, &source, nic).map_err(|e| e.to_string())?;
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
 }
+fn block_spec_info(method: &'static str, draft_k: Vec<u64>, fp8: bool) -> SpecInfo {
+    SpecInfo {
+        method,
+        draft_k,
+        samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: Some(if fp8 { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
+    }
+}
+
 /// How a load of `cfg` drafts (`None`: it has no drafter).
 pub(super) fn drafting(cfg: &EngineConfig) -> Reply<Option<SpecInfo>> {
     let (source, draft_k, _) = proposals(cfg)?;
-    Ok(source.drafter().map(|d| SpecInfo {
-        method: d.method(),
-        draft_k,
-        samples: true,
-        tree: None,
-        drafter_matrix: Some(if d.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
-    }))
+    Ok(source.drafter().map(|d| block_spec_info(d.method(), draft_k, d.fp8())))
+}
+
+#[cfg(test)]
+pub(crate) fn loaded_spec_info_for_test(cfg: &EngineConfig) -> Reply<Option<SpecInfo>> {
+    let Some(setup) = cfg.spec.as_ref() else { return Ok(None) };
+    let (_, draft_k) = admit(cfg, setup)?;
+    let method = match &setup.method {
+        SpecMethod::DSpine { .. } => "dspine",
+        SpecMethod::DFlash2 { .. } => "dflash2",
+        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
+    };
+    Ok(Some(block_spec_info(method, draft_k, false)))
 }
 
 /// The step taps of a load of `cfg`, with the staged images (`nic`) or without them.
@@ -892,8 +949,12 @@ pub(crate) fn with_commands(cfg: EngineConfig, nic: bool) -> Reply<EngineConfig>
     if cfg.lanes > 1 || cfg.more_commands.is_some() || cfg.max_ctx <= KV_CHUNK || matches!(source, Proposals::Embed { .. }) {
         return Ok(cfg);
     }
-    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable());
-    let more = if !holds_more_commands(total, card) { 0 } else {
+    let plans = planned_sessions(&cfg, nic, None)?;
+    let total = plans.iter().map(|p| p.report.total_bytes()).max().ok_or("missing Direct plans")?;
+    let required = plans.iter().map(|p| p.required_free).max().ok_or("missing Direct plans")?;
+    let card = super::reuse::usable_for(&cfg)?;
+    let dram = crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::placement_of(&cfg))?;
+    let more = if !holds_more_commands(total, card) || !holds_more_commands(required, dram) { 0 } else {
         let key = format!("{nic} {widths:?} {model:?} {}", made_of(&cfg, &[]));
         let short = SHORT.get(key, || runtime::short_of_commands(&cfg, &model, &source, nic).map_err(|e| e.to_string()))?;
         if short && !widens {
@@ -916,9 +977,9 @@ pub(crate) fn serving_lanes(cfg: &EngineConfig, nic: bool) -> Reply<(u64, crate:
 // Reserve the largest admissible plan for queue admission. The child
 // reports exactly the allocation actually selected under the lease.
 fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    Ok(serving_plans(cfg, nic, None)?
+    Ok(planned_sessions(cfg, nic, None)?
         .iter()
-        .map(|p| p.total_bytes())
+        .map(|p| p.report.total_bytes())
         .max()
         .ok_or("missing Direct plans")?)
 }
@@ -941,7 +1002,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         });
     }
     if cfg.lanes > 1 {
-        return lanes_config(cfg, super::reuse::usable().unwrap_or(u64::MAX), |c| largest_plan(c, nic));
+        return lanes_config(cfg, super::reuse::usable_for(cfg)?.unwrap_or(u64::MAX), |c| largest_plan(c, nic));
     }
     let mut cfg = cfg.clone();
     if let Some(store) = &cfg.prompt_store {
@@ -950,6 +1011,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         cfg.prefix_slots = cfg.prefix_slots.max(1);
     }
     let cfg = &cfg;
+    let usable_limit = super::reuse::usable_for(cfg)?;
     let fp8 = proposals(cfg)?.2.fp8_weights;
     // (parking is logged by the plan of the load itself, which follows)
     use crate::engine::direct_prefix::quietly;
@@ -966,7 +1028,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         made.borrow_mut().insert(key, bytes.clone());
         bytes
     };
-    settle(cfg, fp8, super::reuse::usable, plan, |c| quietly(|| Ok(park_told(c, nic)?.0)))
+    settle(cfg, fp8, || usable_limit, plan, |c| quietly(|| Ok(park_told(c, nic)?.0)))
 }
 
 /// `cfg` for several lanes ([`direct_lanes::lanes_config`]).
@@ -1056,17 +1118,12 @@ pub(crate) fn load_with_transport(
     images: bool,
     remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
     if cfg.lanes != 1 {
         return Err("this Direct Qwen3 owner runs one lane".into());
     }
-    let mut cfg = kept_config(cfg, nic.is_some())?;
-    let (source, widths, model) = proposals(&cfg)?;
-    if model.is_embedding {
-        cfg.embed_batch = crate::engine::embed::normalize_embed_batch(cfg.embed_batch)?;
-    }
-    // (a worker has what the profile it was started on gives it, which its parent planned)
-    cfg.more_commands = Some(crate::engine::direct_owner::own_more_commands(model.is_moe())?);
-    let cfg = &cfg;
+    let (source, widths, model) = proposals(cfg)?;
+    let embed_batch = model.is_embedding.then(|| crate::engine::embed::normalize_embed_batch(cfg.embed_batch)).transpose()?;
     let seed = source.seed().is_some();
     let proposed = match &source {
         Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 })),
@@ -1087,6 +1144,14 @@ pub(crate) fn load_with_transport(
         eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of {:?} stay in BF16, as the activation table says", model.bf16_sites);
     }
     let group = group_of(cfg, &model, nic.is_some())?;
+    // (a wrong option is told first: it needs no card)
+    // TODO(rusty-bends-overhaul): no load reaches the device open before its card has told its size.
+    let mut cfg = kept_config(cfg, nic.is_some())?;
+    crate::engine::direct_hbm::limit_for(&cfg)?;
+    cfg.embed_batch = embed_batch.unwrap_or(cfg.embed_batch);
+    // (a worker has what the profile it was started on gives it, which its parent planned)
+    cfg.more_commands = Some(crate::engine::direct_owner::own_more_commands(model.is_moe())?);
+    let cfg = &cfg;
     let load = Load {
         remote,
         calib: calib.clone(),
@@ -1339,7 +1404,7 @@ impl GenEngine for Engine {
         (!self.widths.is_empty()).then(|| SpecInfo {
             method: self.proposed.0,
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
             tree: None,
             drafter_matrix: self.proposed.1,
         })
@@ -1364,6 +1429,16 @@ impl GenEngine for Engine {
         prompt: &[i32],
         p: &GenParams,
         cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Reply<GenReport> {
+        self.generate_with_cancel(prompt, p, GenerationCancel::Borrowed(cancel), on_token)
+    }
+
+    fn generate_with_cancel(
+        &mut self,
+        prompt: &[i32],
+        p: &GenParams,
+        cancel: GenerationCancel<'_>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
         // (a calibration pass reads its prompt and generates nothing)
@@ -1428,15 +1503,23 @@ impl GenEngine for Engine {
             _ if self.seed => return Err("invalid Direct DFusion seed engine".into()),
             choices => request_widths(ctx, choices, prompt.len(), p)?,
         };
-        let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-        let stop = Arc::new(AtomicBool::new(stopped()));
-        let (reply, events) = mpsc::sync_channel(1);
+        let stopped = |flag: Option<&AtomicBool>| flag.is_some_and(|c| c.load(Ordering::Relaxed));
+        let (stop, borrowed) = match cancel {
+            GenerationCancel::Shared(flag) => (Arc::clone(flag), None),
+            GenerationCancel::Borrowed(flag) => (Arc::new(AtomicBool::new(stopped(flag))), flag),
+        };
+        // The request can emit at most max_new tokens, and at most one preview
+        // and launch report per decode step. Prefill progress is limited by
+        // the admitted prompt, even if auto steering reads it a second time.
+        let (reply, events) = generation_events();
+        let mut launches = LaunchFeed::take(&self.ready.profile);
         let request = Request {
             prompt: prompt.iter().map(|&v| v as u32).collect(),
             params: p.clone(),
             images,
             stop: stop.clone(),
             reply,
+            report_launches: launches.is_some(),
             max_new,
             widths,
             positions,
@@ -1456,11 +1539,16 @@ impl GenEngine for Engine {
             return Err("Direct owner unavailable".into());
         }
         loop {
-            if stopped() {
+            if stopped(borrowed) {
                 stop.store(true, Ordering::Relaxed)
             }
             match events.recv_timeout(Duration::from_millis(10)) {
                 Ok(Ok(Event::Token(id))) => on_token(id),
+                Ok(Ok(Event::Launch(ev))) => {
+                    if let Some(sink) = launches.as_mut().and_then(|feed| feed.sink.as_mut()) {
+                        sink(&ev);
+                    }
+                }
                 Ok(Ok(Event::Preview(inputs, room))) => {
                     if let Some(tap) = &p.ghost {
                         tap.preview_inputs(&inputs, room)
@@ -1488,5 +1576,140 @@ impl GenEngine for Engine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+
+    fn pipe_with_no_write_room() -> (io::PipeReader, io::PipeWriter, usize) {
+        const F_GETPIPE_SZ: i32 = 1032;
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        }
+        let (read, mut write) = io::pipe().unwrap();
+        // SAFETY: the descriptor is a live Linux pipe and this command ignores the third argument.
+        let capacity = unsafe { fcntl(write.as_raw_fd(), F_GETPIPE_SZ, 0) };
+        assert!(capacity > 0, "{}", io::Error::last_os_error());
+        let capacity = capacity as usize;
+        write.write_all(&vec![0; capacity]).unwrap();
+        (read, write, capacity)
+    }
+
+    fn run_with_output_blocked(cancel: bool) {
+        const LIMIT: usize = 8;
+        const WAIT: Duration = Duration::from_secs(5);
+        const LAUNCH: u8 = 0x80;
+        let live = LiveReporter::in_memory("gaudium", "test", "engine");
+        live.begin_request(1, "Qwen3", "K=0");
+        let profile = live.profile_handle();
+        assert!(profile.is_live());
+        let (mut read, mut write, capacity) = pipe_with_no_write_room();
+        let mut launch_output = write.try_clone().unwrap();
+        profile.set_launch_sink(Some(Box::new(move |_| {
+            launch_output.write_all(&[LAUNCH]).unwrap();
+        })));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (started, in_callback) = mpsc::channel();
+        let (resume, may_decode) = mpsc::channel();
+        let (completion, owner_done) = mpsc::channel();
+        let (tx, requests) = mpsc::sync_channel(0);
+        let owner = thread::spawn(move || {
+            let Ask::Generate(request) = requests.recv().unwrap() else {
+                panic!("expected the generation request")
+            };
+            assert_eq!(request.max_new, LIMIT);
+            let launches = request.forward_launches(&live);
+            let mut tokens = vec![1];
+            request.reply.send(Ok(Event::Token(1))).unwrap();
+            live.first_token(Some(1.0), 1);
+            may_decode.recv().unwrap();
+            while tokens.len() < request.max_new && !request.stop.load(Ordering::Relaxed) {
+                let id = tokens.len() as i32 + 1;
+                tokens.push(id);
+                request.reply.send(Ok(Event::Token(id))).unwrap();
+                live.step(1, 0, 0);
+            }
+            let report = GenReport {
+                generated_tokens: tokens,
+                stopped_by_cancel: request.stop.load(Ordering::Relaxed),
+                ..GenReport::default()
+            };
+            let outcome = (report.generated_tokens.len(), report.stopped_by_cancel);
+            drop(launches);
+            request.reply.send(Ok(Event::Done(Box::new(report), None, None))).unwrap();
+            completion.send(outcome).unwrap();
+            Ok(())
+        });
+        let (model, _) = super::super::tests::model_8b();
+        let cfg = EngineConfig::new("model".into(), "kernels".into());
+        let mut engine = Engine {
+            max_ctx: cfg.max_ctx,
+            rope: RopePlan::new(&model.rope_facts(), cfg.rope_scaling).unwrap(),
+            model,
+            vision: None,
+            limits: ImageLimits::new("Qwen3", &cfg, None),
+            pending: vec![],
+            pending_texts: vec![],
+            last: None,
+            prefix: None,
+            widths: vec![],
+            seed: false,
+            proposed: ("K=0", None),
+            ready: Prepared { profile, ledger: [0; 5], tapped: false },
+            tx: Some(tx),
+            owner: Some(owner),
+            teardown: Default::default(),
+            calib: None,
+            is_remote: false,
+            steer: None,
+            steer_plan: None,
+        };
+
+        let flag = Arc::clone(&stop);
+        let client = thread::spawn(move || {
+            let params = GenParams { max_new: LIMIT as u64, ..Default::default() };
+            let report = engine.generate_with_cancel(&[1], &params, GenerationCancel::Shared(&flag), &mut |id| {
+                if id == 1 {
+                    started.send(()).unwrap();
+                }
+                write.write_all(&[id as u8]).unwrap();
+            });
+            engine.ready.profile.set_launch_sink(None);
+            report
+        });
+        let entered = in_callback.recv_timeout(WAIT);
+        if cancel {
+            stop.store(true, Ordering::Relaxed);
+        }
+        resume.send(()).unwrap();
+        let result = owner_done.recv_timeout(WAIT);
+
+        // Drain even on a regression so the owner and callback can both exit.
+        let mut bytes = Vec::new();
+        read.read_to_end(&mut bytes).unwrap();
+        let report = client.join().unwrap().unwrap();
+
+        entered.expect("the token callback never reached the full pipe");
+        let expected = if cancel { 1 } else { LIMIT };
+        assert_eq!(result.expect("the Direct owner waited for the client pipe"), (expected, cancel));
+        assert_eq!(report.generated_tokens, (1..=expected as i32).collect::<Vec<_>>());
+        assert_eq!(report.stopped_by_cancel, cancel);
+        let stream: Vec<u8> = (1..=expected as u8).flat_map(|id| [id, LAUNCH]).collect();
+        assert_eq!(&bytes[capacity..], &stream);
+    }
+
+    #[test]
+    fn a_full_pipe_does_not_hold_the_direct_owner() {
+        run_with_output_blocked(false);
+    }
+
+    #[test]
+    fn a_shared_cancel_reaches_the_direct_owner_while_its_client_is_blocked() {
+        run_with_output_blocked(true);
     }
 }

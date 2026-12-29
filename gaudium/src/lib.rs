@@ -1,23 +1,24 @@
-//! Gaudium — Intel Gaudi 2 Inference Engine (RustyBends v1: Verified Core, Rust Shell).
+//! Host inference engine for Intel Gaudi 2.
 //!
-//! All pure domain state machines, accounting, budgets, and bounds are formally verified
-//! in `verified/*.bend` at build time (Bend 2 `--check-only` + Lean `--verdict`) and
-//! emitted as zero-overhead pure Rust into `OUT_DIR/verified.rs`.
+//! The default host build uses the checked-in snapshot for domain state and
+//! accounting. Separate verification targets describe their own coverage.
 
-/// The process allocator: the system allocator, with a per-thread heap count that only a
-/// metered task (the PDF reader) turns on ([`heap_meter`]).
+/// Meter allocations for bounded tasks such as PDF decoding. OpenRattle
+/// requires the allocator to be installed in the executable's crate.
+#[cfg(not(feature = "openrattle-native"))]
 #[global_allocator]
 static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
 pub use gaudium_base::{
-    base64, child_program, circuit_breaker, fp8, heap_meter, host_clock, hostmem, json, prefix_park, safetensors,
-    signals, tls, tls_cert, verified,
+    base64, child_program, circuit_breaker, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json,
+    own_files, prefix_park, safetensors, signals, tls, tls_cert, verified,
 };
 pub use gaudium_pictures::{audio, image, pdf};
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub use gaudium_base::panic_guard;
 #[allow(unused_imports)]
 pub(crate) use gaudium_base::{card_meter, logit_row, wide};
+pub(crate) use gaudium_base::threads;
 pub use gaudium_card::{live_profile, live_report, mme, synapse};
 
 pub mod media {
@@ -67,6 +68,7 @@ pub mod model_text;
 pub mod moe_cache;
 pub mod nic;
 pub mod observatory;
+pub mod prompt_capture;
 pub mod prompt_store;
 pub mod proto;
 pub mod sampler;
@@ -88,24 +90,41 @@ pub fn set_build_commit(commit: Option<&'static str>) {
 }
 
 /// The crate version, then the commit the build was given in `GAUDIUM_BUILD_COMMIT`, if any: what
-/// `gaudium --version` prints and the web page shows.
+/// `gaudium --version` prints and the web page shows. A native OpenRattle build says so.
 pub fn version() -> String {
-    version_of(BUILD_COMMIT.get().copied().flatten())
+    version_of(BUILD_COMMIT.get().copied().flatten(), cfg!(feature = "openrattle-native"))
 }
 
-fn version_of(commit: Option<&str>) -> String {
+fn version_of(commit: Option<&str>, native: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    match commit.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(commit) => format!("{version} ({commit})"),
-        None => version.into(),
+    let commit = commit.map(str::trim).filter(|c| !c.is_empty());
+    match (commit, native) {
+        (Some(commit), false) => format!("{version} ({commit})"),
+        (Some(commit), true) => format!("{version} ({commit}, OpenRattle, unproved link)"),
+        (None, false) => version.into(),
+        (None, true) => format!("{version} (OpenRattle, unproved link)"),
     }
 }
 
 #[test]
 fn the_version_names_the_commit_of_a_build_that_was_given_one() {
     let plain = env!("CARGO_PKG_VERSION");
-    assert_eq!(version_of(Some(" 0123abcd\n")), format!("{plain} (0123abcd)"));
+    assert_eq!(version_of(Some(" 0123abcd\n"), false), format!("{plain} (0123abcd)"));
+    assert_eq!(version_of(Some("0123abcd"), true), format!("{plain} (0123abcd, OpenRattle, unproved link)"));
     for none in [None, Some(""), Some(" ")] {
-        assert_eq!(version_of(none), plain);
+        assert_eq!(version_of(none, false), plain);
+        assert_eq!(version_of(none, true), format!("{plain} (OpenRattle, unproved link)"));
+    }
+}
+
+/// Propagate a planner panic where unwinding is supported. The native
+/// aborting runtime has no panic payload to resume after a thread join.
+pub(crate) fn joined<T>(result: std::thread::Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        #[cfg(not(feature = "openrattle-native"))]
+        Err(payload) => std::panic::resume_unwind(payload),
+        #[cfg(feature = "openrattle-native")]
+        Err(never) => match never {},
     }
 }

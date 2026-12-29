@@ -59,7 +59,8 @@ def export(tree, rev, target):
 
 
 def build(tree, rev, dest):
-    """Cargo checks the exported engine and dependency identities on cache misses."""
+    """Check runner compatibility on every build request, including cache hits."""
+    compatible(tree, rev)
     dest = Path(dest).resolve()
     dest.mkdir(exist_ok=True, parents=True)
     with (dest/".build.lock").open("a") as lock:

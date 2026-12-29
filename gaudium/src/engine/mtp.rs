@@ -42,6 +42,7 @@
 //! step embed generated tokens only. Positions are RoPE positions of the trunk (`cursor`
 //! based), never cache slots.
 
+use std::borrow::Cow;
 
 use super::super::*;
 use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
@@ -200,6 +201,16 @@ pub fn reclassify(
 // ============================================================================
 // Graph passes
 // ============================================================================
+
+/// The BF16 readout matrix as the packer names it (the checkpoint's `lm_head`, or the tied
+/// embedding table): the host source of a draft vocabulary's rows, whatever the device holds.
+fn lm_weight(spec: &ModelSpec) -> &'static str {
+    if spec.tie_word_embeddings {
+        "embed_table"
+    } else {
+        "W_lm"
+    }
+}
 
 /// Appends the readout of MTP rows `hn {H, T}`. `nvd > 0` reads only `nvd` rows of the
 /// `lm_head` (a copy, `mtp_W_lmd`, of the rows [`draft_vocab_ids`]): drafts are guesses, so a
@@ -1413,173 +1424,124 @@ pub fn build_first_graph(
 }
 
 // ============================================================================
-// Loaded drafter
+// The head of a checkpoint
 // ============================================================================
 
-/// The MTP head of a loaded engine: its own recipes and bindings.
-pub struct Mtp {
-    /// Drafts per step (the chain width, or the tree's spine).
-    pub kd: u64,
-    /// Rows of the draft readout (0 = the full `lm_head`).
-    pub nvd: u64,
-    /// Prompt-lookup rows after the drafts of a chain step.
-    pub lookup: super::lookup::LookupOpts,
-    tree: Option<TreeShape>,
-    ctx: HashMap<(u64, u64), CompiledRecipe>,
-    first: HashMap<u64, CompiledRecipe>,
+/// Checks that the target can carry the MTP passes, with `kd` drafts and a draft readout of `nvd` rows
+/// (0: the full `lm_head`). The checkpoint itself is checked when its tensors are packed.
+pub fn check_target(spec: &ModelSpec, kd: u64, nvd: u64) -> Result<(), String> {
+    if !nvd.is_multiple_of(128) || nvd > spec.vocab {
+        return Err(format!(
+            "--draft-vocab {nvd}: a multiple of 128, at most the vocabulary ({})",
+            spec.vocab
+        ));
+    }
+    let moe_ok =
+        spec.family == ModelFamily::Qwen35Moe && crate::engine::moe::supported_shape(spec);
+    if !(spec.family == ModelFamily::Qwen35Dense || moe_ok) || spec.head_dim != 256 {
+        return Err(format!(
+            "--spec mtp: the MTP drafter needs a hybrid Qwen3.5 / 3.8 target (dense or mixture-of-experts) with 256-channel attention heads (family {:?}, head_dim {})",
+            spec.family, spec.head_dim
+        ));
+    }
+    if spec.n_linear_layers() == 0 {
+        return Err("--spec mtp: target without linear-attention layers".into());
+    }
+    if kd == 0 || kd > MTP_MAX_DRAFTS {
+        return Err(format!(
+            "--spec mtp: 1..={MTP_MAX_DRAFTS} drafts per step (got {kd})"
+        ));
+    }
+    Ok(())
 }
 
-impl Mtp {
-    /// Drafts of a step whose key asks for `key_kd`: with lookup rows every step drafts the
-    /// block the load admitted (`ds_chain_block`), whatever rows it verifies.
-    pub fn step_drafts(&self, key_kd: u64) -> u64 {
-        if self.lookup.rows > 0 {
-            self.kd
-        } else {
-            key_kd
-        }
-    }
+/// The target as its MTP layer is packed: one full-attention layer stored as `mtp.layers.0.*`.
+pub fn layer_spec(spec: &ModelSpec) -> ModelSpec {
+    let mut layer = spec.clone();
+    layer.text_prefix = "mtp.".into();
+    layer.layer_types = vec!["full_attention".into()];
+    // The head runs in BF16 in every graph (its matrices are not `L<l>_*` names, so an FP8
+    // trunk leaves them alone): a block-FP8 checkpoint's head matrices are dequantised here.
+    layer.fp8_weights = false;
+    layer.fp8_moe_experts = false;
+    // [kv8] and its own cache is BF16 whatever the trunk's is (`kv_layer_dtype`): its V
+    // projection keeps the BF16 row order
+    layer.kv_dtype = crate::engine::qwen3::kv8::cache_dtype(spec, "M_");
+    layer
+}
 
-    /// Checks that the target can carry the MTP passes (the checkpoint itself is checked when
-    /// its tensors are packed).
-    pub fn new(
-        spec: &ModelSpec,
-        kd: u64,
-        nvd: u64,
-        tree: Option<&TreeShape>,
-    ) -> Result<Self, String> {
-        if !nvd.is_multiple_of(128) || nvd > spec.vocab {
+/// Device bytes of one MTP weight or table. `packer` reads the target's checkpoint, `layer` its MTP layer
+/// ([`layer_spec`]).
+pub fn pack<'a>(
+    name: &str,
+    nvd: u64,
+    spec: &ModelSpec,
+    packer: &WeightPacker<'a>,
+    layer: &WeightPacker<'a>,
+) -> Result<Cow<'a, [u8]>, String> {
+    let store = packer.store();
+    // borrowed from the mapping, or produced on read (a GGUF head)
+    let raw = |tensor: &str, shape: &[u64]| -> Result<Cow<'a, [u8]>, String> {
+        let meta = store
+            .get(tensor)
+            .map_err(|e| format!("the checkpoint has no MTP head tensor '{tensor}': {e}"))?;
+        if meta.dtype != "BF16" || meta.shape != shape {
             return Err(format!(
-                "--draft-vocab {nvd}: a multiple of 128, at most the vocabulary ({})",
-                spec.vocab
+                "MTP tensor '{tensor}': dtype {} shape {:?}, expected BF16 {shape:?}",
+                meta.dtype, meta.shape
             ));
         }
-        let moe_ok =
-            spec.family == ModelFamily::Qwen35Moe && crate::engine::moe::supported_shape(spec);
-        if !(spec.family == ModelFamily::Qwen35Dense || moe_ok) || spec.head_dim != 256 {
-            return Err(format!(
-                "--spec mtp: the MTP drafter needs a hybrid Qwen3.5 / 3.8 target (dense or mixture-of-experts) with 256-channel attention heads (family {:?}, head_dim {})",
-                spec.family, spec.head_dim
-            ));
-        }
-        if spec.n_linear_layers() == 0 {
-            return Err("--spec mtp: target without linear-attention layers".into());
-        }
-        if kd == 0 || kd > MTP_MAX_DRAFTS {
-            return Err(format!(
-                "--spec mtp: 1..={MTP_MAX_DRAFTS} drafts per step (got {kd})"
-            ));
-        }
-        Ok(Self {
-            kd,
-            nvd,
-            lookup: super::lookup::LookupOpts::default(),
-            tree: tree.cloned(),
-            ctx: HashMap::new(),
-            first: HashMap::new(),
-        })
-    }
-
-    /// Graphs whose persistent tensors size this module's device plan.
-    pub fn sizing_graphs(
-        &self,
-        spec: &ModelSpec,
-        lmax: u64,
-        max_chunks: u64,
-        prefill_tile: u64,
-        elf_hashes: &[(String, String)],
-    ) -> Vec<GraphBuilder> {
-        vec![
-            build_ctx_graph(spec, prefill_tile, lmax, max_chunks, elf_hashes),
-            build_first_graph(
-                spec,
-                lmax,
-                max_chunks,
-                self.kd,
-                self.nvd,
-                self.tree.as_ref(),
-                elf_hashes,
-            ),
-        ]
-    }
-
-    pub(super) fn needs_first_graph(&self, nch: u64) -> bool {
-        !self.first.contains_key(&nch)
-    }
-
-    pub(super) fn first_graph(
-        &self,
-        spec: &ModelSpec,
-        lmax: u64,
-        nch: u64,
-        elf_hashes: &[(String, String)],
-    ) -> GraphBuilder {
-        build_first_graph(spec, lmax, nch, self.kd, self.nvd, self.tree.as_ref(), elf_hashes)
-    }
-
-    /// The head's own recipes of KV chunk count `nch` that a request compiles on first use
-    /// (device-less pre-compilation): the prompt-tile rows and the first block, and with image
-    /// input (`image`) the image form of the prompt-tile rows.
-    pub fn lazy_graphs(
-        &self,
-        spec: &ModelSpec,
-        lmax: u64,
-        prefill_tile: u64,
-        nch: u64,
-        image: bool,
-        elf_hashes: &[(String, String)],
-    ) -> Vec<GraphBuilder> {
-        let mut v = vec![
-            build_ctx_graph(spec, prefill_tile, lmax, nch, elf_hashes),
-            self.first_graph(spec, lmax, nch, elf_hashes),
-        ];
-        if image {
-            v.push(build_ctx_graph_image(spec, prefill_tile, lmax, nch, elf_hashes));
-        }
-        v
-    }
-
-    /// Compiles the recipes whose workspace must be known before the allocation seal.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile_eager(
-        &mut self,
-        spec: &ModelSpec,
-        lmax: u64,
-        prefill_tile: u64,
-        elf_hashes: &[(String, String)],
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        verbose: bool,
-    ) -> Result<u64, String> {
-        let first = build_first_graph(
-            spec,
-            lmax,
-            1,
-            self.kd,
-            self.nvd,
-            self.tree.as_ref(),
-            elf_hashes,
-        )
-        .compile(Arc::clone(api), cache, driver_version)
-        .map_err(|e| format!("compile mtp first block: {e}"))?;
-        let ctx = build_ctx_graph(spec, prefill_tile, lmax, 1, elf_hashes)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile mtp ctx T={prefill_tile}: {e}"))?;
-        if verbose {
-            for r in [&first, &ctx] {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    r.ws_size as f64 / (1024.0 * 1024.0)
-                );
+        store
+            .tensor_data(tensor)
+            .map_err(|e| format!("read '{tensor}': {e}"))
+    };
+    let hid = spec.hidden;
+    match name {
+        "mtp_w_e" => raw("mtp.pre_fc_norm_embedding.weight", &[hid]),
+        "mtp_w_h" => raw("mtp.pre_fc_norm_hidden.weight", &[hid]),
+        "mtp_w_norm" => raw("mtp.norm.weight", &[hid]),
+        "mtp_W_fc_e" | "mtp_W_fc_h" => {
+            // fc.weight [HID, 2 HID] = [W_e | W_h] per output row
+            let src = raw("mtp.fc.weight", &[hid, 2 * hid])?;
+            let half = (hid as usize) * 2;
+            let off = if name == "mtp_W_fc_e" { 0 } else { half };
+            let mut dst = Vec::with_capacity((hid as usize) * half);
+            for row in src.chunks_exact(2 * half) {
+                dst.extend_from_slice(&row[off..off + half]);
             }
+            Ok(Cow::Owned(dst))
         }
-        let ws = first.ws_size.max(ctx.ws_size);
-        self.first.insert(1, first);
-        self.ctx.insert((prefill_tile, 1), ctx);
-        Ok(ws)
+        "mtp_W_lmd" => {
+            // the lm_head rows of the draft vocabulary, in table order
+            let full = packer.pack_weight(lm_weight(spec))?;
+            let row = (hid * 2) as usize;
+            let mut dst = Vec::with_capacity(nvd as usize * row);
+            for id in draft_vocab_ids(spec, nvd) {
+                let o = id as usize * row;
+                dst.extend_from_slice(&full[o..o + row]);
+            }
+            Ok(Cow::Owned(dst))
+        }
+        "mtp_dv_ids" => Ok(Cow::Owned(
+            draft_vocab_ids(spec, nvd)
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect(),
+        )),
+        "mtp_fpos" => Ok(Cow::Owned(
+            (0..NF as i32).flat_map(|i| i.to_le_bytes()).collect(),
+        )),
+        "mtp_fz_k" | "mtp_fz_v" => Ok(Cow::Owned(vec![
+            0u8;
+            (spec.head_dim * NF * spec.n_kv_heads * 2)
+                as usize
+        ])),
+        _ => {
+            let what = name
+                .strip_prefix("M_")
+                .ok_or_else(|| format!("unknown MTP weight '{name}'"))?;
+            layer.pack_weight(&format!("L0_{what}"))
+        }
     }
 }
 
@@ -1721,11 +1683,11 @@ mod tests {
           "head_dim": 128, "vocab_size": 151936, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0,
           "tie_word_embeddings": false}"#;
         let dense = ModelSpec::from_config_json(cfg).unwrap();
-        assert!(Mtp::new(&dense, 4, 0, None).is_err());
+        assert!(check_target(&dense, 4, 0).is_err());
         let spec = target_27b();
-        assert!(Mtp::new(&spec, 4, 0, None).is_ok());
-        assert!(Mtp::new(&spec, 0, 0, None).is_err());
-        assert!(Mtp::new(&spec, 4, 100, None).is_err());
+        assert!(check_target(&spec, 4, 0).is_ok());
+        assert!(check_target(&spec, 0, 0).is_err());
+        assert!(check_target(&spec, 4, 100).is_err());
         // a draft vocabulary shrinks the MTP readouts only: the verify keeps the full head
         let g = build_chain_step_graph(&spec, 4096, 1, 5, 5, 98304, &[]);
         assert_eq!(dims(&g, "mtp_W_lmd"), Some(vec![5120, 98304]));
@@ -1745,7 +1707,7 @@ mod tests {
         s2.eos_token_ids = vec![7];
         assert_eq!(draft_vocab_ids(&s2, 256), (0..256).collect::<Vec<i32>>());
         assert_eq!(dims(&g, "logits"), Some(vec![248320, 5]));
-        assert!(Mtp::new(&spec, MTP_MAX_DRAFTS + 1, 0, None).is_err());
+        assert!(check_target(&spec, MTP_MAX_DRAFTS + 1, 0).is_err());
     }
 
     #[test]

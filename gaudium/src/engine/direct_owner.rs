@@ -2,20 +2,15 @@
 //! cannot observe which prompt rows have actually finished on the device.
 
 use super::direct_close::{keep_closed, Repeats, Teardown};
-use super::qwen4::direct::device::{Exclusive, Lease};
+use super::shared::{lease::{card_untouched, Exclusive, Lease}, session_size};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
 use crate::{live_report::LiveReporter, signals::LoadStop};
-use g2cf_exec::{
-    runtime::dag::{DagConfig, MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES, MAX_STOCK_SHARED_BYTES, MAX_STOCK_WIDE_SHARED_BYTES},
-    tpc::H6_BYTES,
-};
+use g2cf_exec::runtime::dag::DagConfig;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::{
-    io,
-    process::{Child, Command},
-};
+use gaudium_base::process::{Child, Command};
+use std::io;
 
 pub(super) mod command;
 
@@ -96,25 +91,6 @@ pub(super) fn finish_command(
     }
 }
 
-// Pinned G2CFirm SDK, runtime/dag/session.rs (stock DagConfig). The
-// private coefficient buffer and two setup pages are outside both pools
-// requested by the caller. The data reserve is the runner's own headroom.
-const STOCK_HEADROOM: u64 = 64 << 20;
-pub(super) const STOCK_RESERVE: u64 = STOCK_HEADROOM + MAX_STOCK_SHARED_BYTES + 2 * 4096 + H6_BYTES;
-
-// TODO(rusty-bends-overhaul): the offline total and the live allocation
-// include exactly the same page-rounded layout, data reserve and SDK pools.
-fn stock_dag(bytes: u64) -> Result<DagConfig, String> {
-    DagConfig {
-        hbm_bytes: bytes
-            .checked_add(STOCK_HEADROOM)
-            .ok_or("Direct HBM size overflow")?,
-        shared_bytes: MAX_STOCK_SHARED_BYTES,
-    }
-    .validate()
-    .map_err(|e| e.to_string())
-}
-
 /// The configuration of a stock session of `bytes`, for the open that follows it. Every stock
 /// owner gets its configuration here, so none opens before the last owner's memory is back.
 // TODO(rusty-bends-overhaul): a configuration is returned only after check_free passed for
@@ -126,14 +102,17 @@ pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
 /// As [`stock_config`], for a session with `more` bytes for commands beyond the common ones, which it
 /// has only on a wide profile.
 pub(super) fn stock_config_with(bytes: u64, more: u64) -> Result<DagConfig, String> {
-    let config = DagConfig { shared_bytes: MAX_STOCK_SHARED_BYTES + more, ..stock_dag(bytes)? };
-    let config = if more > 0 { config.validate_wide() } else { config.validate() }.map_err(|e| e.to_string())?;
-    super::direct_hbm::check_free(stock_total(bytes)?.checked_add(more).ok_or("Direct HBM reservation overflow")?)?;
-    Ok(config)
+    checked_config(bytes, false, more)
 }
 
-// A session has the same room for commands beyond the common 128 MiB whichever matrix image it opens.
-const _: () = assert!(MAX_STOCK_WIDE_SHARED_BYTES - MAX_STOCK_SHARED_BYTES == CommandArea::WIDE);
+/// Every configuration an owner opens with: sized by [`session_size`], and only if the card has the room.
+fn checked_config(bytes: u64, routed: bool, more: u64) -> Result<DagConfig, String> {
+    let config = session_size::config(bytes, routed, more)?;
+    let profile = session_size::profile(routed, more > 0);
+    let reservation = session_size::reserved(config, profile)?;
+    super::direct_hbm::check_free(&reservation, profile)?;
+    Ok(config)
+}
 
 /// Whether a card of `card` bytes holds a finished plan of `total` bytes with [`CommandArea::WIDE`] beside it.
 /// A card of unknown size counts as too small.
@@ -159,7 +138,7 @@ pub(crate) fn more_commands(short: bool, total: u64, card: Option<u64>) -> u64 {
 pub(crate) fn note_common_commands(what: &str) {
     super::direct_prefix::note(format!(
         "[gaudium] {what}: {} MiB for commands. {} MiB more need a staged NIC profile (--direct-nic), and without them long steps may read more keys than they have",
-        MAX_STOCK_SHARED_BYTES >> 20, CommandArea::WIDE >> 20
+        session_size::commands(false) >> 20, CommandArea::WIDE >> 20
     ));
 }
 
@@ -182,13 +161,10 @@ pub(crate) fn own_more_commands(routed: bool) -> Result<u64, String> {
     Ok(if wide.map_err(|e| format!("{}: {e}", root.display()))? { CommandArea::WIDE } else { 0 })
 }
 
-/// As [`stock_config`], for a session that routes experts; `bytes` includes
-/// [`super::direct_experts::routes::SETUP`], and `wide` is [`wide_commands`] of the load, beside them.
+/// As [`stock_config`], for a session that routes experts. The SDK sizes its private storage
+/// beside the caller's data, and `wide` is the load's extra shared command space.
 pub(super) fn routed_config(bytes: u64, wide: u64) -> Result<DagConfig, String> {
-    let config = DagConfig { shared_bytes: MAX_COMPACT_SHARED_BYTES + wide, ..stock_dag(bytes)? };
-    let config = if wide > 0 { config.validate_compact_wide() } else { config.validate_compact() }.map_err(|e| e.to_string())?;
-    super::direct_hbm::check_free(stock_total(bytes)? + wide)?;
-    Ok(config)
+    checked_config(bytes, true, wide)
 }
 
 /// The SCAL patch of a routed profile with room for 224 MiB of commands instead of 128 MiB.
@@ -238,7 +214,7 @@ pub(crate) struct CommandArea {
 
 impl CommandArea {
     /// The bytes of commands the wide area has beyond the common one, on each card.
-    pub(crate) const WIDE: u64 = MAX_COMPACT_WIDE_SHARED_BYTES - MAX_COMPACT_SHARED_BYTES;
+    pub(crate) const WIDE: u64 = session_size::MORE_COMMANDS;
 
     fn enter(wide: u64, lanes: usize) -> Self {
         Self { before: CHOSEN.replace(Some((wide, lanes))), wide }
@@ -463,39 +439,10 @@ fn widens(lanes: usize, root: Option<&Path>) -> bool {
     lanes > 1 && root.is_some_and(|p| super::qwen4::direct::nic_profile::holds_nic(p) || p.join(WIDE_PATCH).is_file())
 }
 
-pub(super) fn stock_total(bytes: u64) -> Result<u64, String> {
-    stock_dag(bytes)?;
-    bytes
-        .checked_add(STOCK_RESERVE)
-        .ok_or_else(|| "Direct HBM reservation overflow".into())
-}
-
-pub(super) fn stock_report(mut report: MemReport, bytes: u64) -> Result<(MemReport, u64), String> {
-    let total = stock_total(bytes)?;
-    let padding = bytes
-        .checked_sub(report.total_bytes())
-        .ok_or("Direct layout exceeds its arena")?;
-    report.add(
-        crate::verified::HbmCat::CatOther,
-        "session",
-        "data reserve, commands, H6 and page padding",
-        STOCK_RESERVE + padding,
-    );
-    Ok((report, total))
-}
-
-/// `report` of `total` bytes with `more` for commands ([`CommandArea::WIDE`]).
-pub(super) fn with_more_commands((mut report, total): (MemReport, u64), more: u64) -> (MemReport, u64) {
-    if more > 0 {
-        report.add(crate::verified::HbmCat::CatOther, "session", "more room for commands", more);
-    }
-    (report, total + more)
-}
-
 // TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors
 // never release a grant while the opener could have work in flight.
 pub(super) fn finish_child(
-    child: &mut std::process::Child,
+    worker: &mut super::direct_left::Launched,
     socket: &std::os::unix::net::UnixStream,
     teardown: &Teardown,
     repeats: &mut Repeats,
@@ -503,7 +450,7 @@ pub(super) fn finish_child(
     // Unblock a peer waiting for a frame or a reader. Its own thread
     // closes the session at a synchronous boundary before it exits.
     let _ = socket.shutdown(std::net::Shutdown::Both);
-    let closed = match super::direct_left::wait(child, std::time::Instant::now()) {
+    let closed = match super::direct_left::wait(worker, std::time::Instant::now()) {
         Ok(()) => repeats.closed(),
         Err(why) => Some(format!("Direct worker teardown unconfirmed ({why})")),
     };
@@ -512,19 +459,97 @@ pub(super) fn finish_child(
     }
 }
 
+/// The first word of a worker, ahead of its answer to the load: this byte, no code of an answer, and the number
+/// of its parent.
+const STOPPABLE: u8 = 0xa5;
+const STOPPABLE_WORDS: usize = 5;
+
+unsafe extern "C" {
+    fn send(socket: i32, from: *const u8, len: usize, flags: i32) -> isize;
+    fn recv(socket: i32, to: *mut u8, len: usize, flags: i32) -> isize;
+    fn getppid() -> i32;
+}
+
+/// In a worker whose handler for SIGTERM is in place: tells the server so through the connection, which is its
+/// standard input. A server learns it there without a descriptor or a number to look the worker up by.
+#[allow(unsafe_code)]
+pub(crate) fn tell_stoppable() {
+    const MSG_DONTWAIT_NOSIGNAL: i32 = 0x40 | 0x4000;
+    // SAFETY: `getppid` has no arguments; `send` reads the whole array. An input that is no socket takes nothing,
+    // and the worker then says itself what is wrong with it.
+    unsafe {
+        let mut words = [STOPPABLE; STOPPABLE_WORDS];
+        words[1..].copy_from_slice(&getppid().to_le_bytes());
+        send(0, words.as_ptr(), words.len(), MSG_DONTWAIT_NOSIGNAL);
+    }
+}
+
+/// Takes the word of [`tell_stoppable`] off `socket` if that comes next, and leaves anything else there. Whether
+/// the worker behind it is this process's own child: a launcher in between has no such handler.
+// TODO(rusty-bends-overhaul): `take_stoppable` consumes all `STOPPABLE_WORDS` bytes (retrying EINTR)
+// and returns `Some` only when all 5 bytes were removed from the socket.
+#[allow(unsafe_code)]
+fn take_stoppable(socket: &UnixStream) -> Option<bool> {
+    take_stoppable_with(socket.as_raw_fd(), |fd, buf, flags| {
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+        let n = unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), flags) };
+        if n < 0 {
+            Err(gaudium_base::c_error::last())
+        } else {
+            Ok(n as usize)
+        }
+    })
+}
+
+fn take_stoppable_with(
+    fd: i32,
+    mut recv_fn: impl FnMut(i32, &mut [u8], i32) -> io::Result<usize>,
+) -> Option<bool> {
+    const MSG_PEEK_DONTWAIT: i32 = 2 | 0x40;
+    const EINTR: i32 = 4;
+    let mut words = [0u8; STOPPABLE_WORDS];
+    loop {
+        match recv_fn(fd, &mut words, MSG_PEEK_DONTWAIT) {
+            Ok(n) if n == words.len() && words[0] == STOPPABLE => break,
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            _ => return None,
+        }
+    }
+    let mut read = 0usize;
+    while read < words.len() {
+        match recv_fn(fd, &mut words[read..], 0) {
+            Ok(0) => return None,
+            Ok(n) => read += n,
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            Err(_) => return None,
+        }
+    }
+    (words[0] == STOPPABLE).then_some(words[1..] == std::process::id().to_le_bytes())
+}
+
 /// Waits for the first answer of a worker that loads: until its socket has something to read or it
-/// has left. A stop asked for meanwhile is passed on to it once; the worker ends its load at the
-/// next boundary, closes the device and answers with the reason.
-// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once, and the wait
-// ends only with the worker's answer or its exit.
+/// has left. A stop asked for meanwhile is passed on to it once, as soon as it has said that it can be stopped
+/// ([`tell_stoppable`], which every worker does first); the worker ends its load at the next boundary, closes the
+/// device and answers with the reason. Nothing else is taken for that word: a child that catches the signal may be
+/// a launcher, and ends or passes it on as it likes.
+// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once and never before its
+// handler is in place, it reaches no process between the two, and the wait ends only with the worker's answer or
+// its exit.
 pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
-    let mut told = false;
-    while !crate::signals::wait_readable(socket.as_raw_fd(), 100) {
-        if !matches!(child.try_wait(), Ok(None)) {
+    let (mut told, mut stoppable) = (false, false);
+    loop {
+        if crate::signals::wait_readable(socket.as_raw_fd(), 100) {
+            match take_stoppable(socket) {
+                Some(own) => stoppable = own,
+                None => return,
+            }
+        } else if super::direct_left::gone(&child.try_wait()) {
+            // (what it said just before it left is still there)
+            take_stoppable(socket);
             return;
         }
-        if !told && stop.asked() {
-            told = crate::signals::stop_child(child);
+        if !told && stoppable && stop.asked() {
+            told = crate::signals::terminate_child(child);
         }
     }
 }
@@ -550,7 +575,7 @@ pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option
         Some(e) => Err(e),
         None => g2cf_exec::runtime::signal_restore_status().map_err(String::from),
     };
-    let untouched = super::qwen4::direct::device::card_untouched() || super::direct_hbm::refused_before_open();
+    let untouched = card_untouched() || super::direct_hbm::refused_before_open();
     failed_load(crate::signals::term_requested(), untouched, why, closed)
 }
 
@@ -562,7 +587,7 @@ pub(super) fn assert_stop_counts(why: String, clean: bool) {
 }
 
 fn failed_load(asked: bool, untouched: bool, why: String, closed: Result<(), String>) -> Result<(), String> {
-    use super::qwen4::direct::device::{STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
+    use super::shared::lease::{STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
     // A close that failed is written behind the reason, so the reason no longer ends the text.
     let stopped = asked
         && [super::direct_load::STOPPED, STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS]
@@ -586,11 +611,16 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
     apply_stock_config(cmd, path.as_deref().map(Path::new))
 }
 
-/// The setup of the card for one lane of a model of `spec` in a process of its own, beside a server that may
-/// name another for Qwen4, whose workers inherit it. What is returned must live until the process has ended.
+/// The setup of the card for one lane of a model of `spec` in a process of its own: the staged profile its
+/// worker gets (`nic`), else what a worker of its family without one gets, which for Qwen4 is what this
+/// process has. What is returned must live until the process has ended.
 // TODO(rusty-bends-overhaul): the same choice as the workers of these families make.
-pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
+pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec, nic: Option<&Path>) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
     use crate::model_spec::ModelFamily::Qwen4Moe;
+    if let Some(root) = nic {
+        profile_environment(cmd, root);
+        return Ok(None);
+    }
     match (spec.family == Qwen4Moe, spec.is_moe()) {
         (true, _) => Ok(None),
         (_, true) => routed_environment(cmd, 1),
@@ -708,14 +738,18 @@ fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), Stri
 }
 
 /// Keep the parent's environment immutable. Only an internally queued child
-/// receives overrides, and it must verify the actual parent's ticket.
+/// receives grant overrides, and any configured `--load-threads` override is
+/// forwarded explicitly so the parent never mutates its own environment.
 pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
+    crate::prompt_capture::hand_to(cmd);
     let Some((owner, dir)) = grant else {
+        cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(OPEN);
     };
     if owner.is_empty() || !dir.is_absolute() {
         return Err("invalid Direct queue grant".into());
     }
+    cmd.envs(crate::engine::direct_load::packing::child_env());
     cmd.env("GAUDI_CARD_OWNER", owner)
         .env("GAUDI_CARDLOCK_DIR", dir);
     Ok(OPEN_QUEUED)
@@ -755,17 +789,45 @@ pub(super) fn acquire(parent: Option<u32>) -> Result<(Exclusive, Lease), String>
     Ok(guard)
 }
 
+/// One borrow of the batch counters and the reporter owned by the worker or its session.
+pub(super) type LaneProgress<'a> = (&'a mut LaneViews, &'a LiveReporter);
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LaneReportEvent {
+    ReadersEnded(usize),
+    ViewRetired(usize),
+    StateReleased(usize),
+    StepReleased,
+    StepPublished,
+}
+
 /// What each lane of a batch does, for the live report.
 pub(super) struct LaneViews {
     lanes: Vec<LaneView>,
     /// Of the running step: the tokens it made, the drafts it tried and those it took.
     pending: [u64; 3],
     active: bool,
+    #[cfg(test)]
+    pub(super) trace: Option<Vec<LaneReportEvent>>,
 }
 
 impl LaneViews {
     pub fn new(lanes: u32) -> Self {
-        Self { lanes: vec![LaneView::default(); lanes as usize], pending: [0; 3], active: false }
+        Self {
+            lanes: vec![LaneView::default(); lanes as usize],
+            pending: [0; 3],
+            active: false,
+            #[cfg(test)]
+            trace: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record(&mut self, event: LaneReportEvent) {
+        if let Some(trace) = &mut self.trace {
+            trace.push(event);
+        }
     }
 
     pub fn admit(&mut self, live: &LiveReporter, lane: usize, prompt: usize) {
@@ -818,6 +880,8 @@ impl LaneViews {
     pub fn retire(&mut self, live: &LiveReporter, lane: usize) {
         self.lanes[lane] = LaneView::default();
         live.lane_view(&self.lanes);
+        #[cfg(test)]
+        self.record(LaneReportEvent::ViewRetired(lane));
     }
 
     fn report_step(&mut self, live: &LiveReporter) {
@@ -836,6 +900,8 @@ impl LaneViews {
             live.end_request();
             self.active = false;
         }
+        #[cfg(test)]
+        self.record(LaneReportEvent::StepPublished);
     }
 
     pub fn clear(&mut self, live: &LiveReporter) {
@@ -895,6 +961,10 @@ impl Owner {
         })
     }
 
+    pub fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.lanes, &self.live)
+    }
+
     pub fn admit(&mut self, lane: usize, prompt: usize) {
         self.lanes.admit(&self.live, lane, prompt);
     }
@@ -928,6 +998,7 @@ impl Owner {
 #[cfg(test)]
 pub(super) fn check_worker_phase(live: &LiveReporter, phase: &str) {
     live.set_phase(phase, "");
+    live.flush_for_test();
     let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
     let record = crate::json::parse_json(&text).unwrap();
     assert_eq!(record.get("source").unwrap().as_str(), Some("engine"));
@@ -1004,10 +1075,15 @@ mod tests {
     }
 
     #[test]
-    fn batch_close_preserves_both_errors() {
-        let e = finish_command(Err("output".to_owned()), Err("teardown")).unwrap_err();
-        assert!(e.contains("output") && e.contains("teardown"));
-        assert!(finish_command(Ok(()), Err("close")).is_err());
+    fn batch_finish_preserves_run_and_close_results() {
+        let mismatch = "drafted replies differ from the undrafted ones: req_3+draft";
+        assert_eq!(finish_command(Ok(()), Ok::<(), &str>(())), Ok(()));
+        assert_eq!(finish_command(Err(mismatch.to_owned()), Ok::<(), &str>(())), Err(mismatch.to_owned()));
+        assert_eq!(finish_command(Ok(()), Err("teardown")), Err("close Direct batch: teardown".to_owned()));
+        assert_eq!(
+            finish_command(Err(mismatch.to_owned()), Err("teardown")),
+            Err(format!("{mismatch} (close Direct batch: teardown)"))
+        );
     }
     use std::ffi::OsStr;
 
@@ -1038,17 +1114,6 @@ mod tests {
         );
         let config = cmd.get_envs().find(|(k, _)| *k == "SCAL_CFG_OVERRIDE_PATH");
         assert_eq!(config.unwrap().1, Some(path.as_os_str()));
-    }
-
-    #[test]
-    fn stock_reservations_match_the_pinned_sdk() {
-        let bytes = 51 << 30;
-        let cfg = stock_dag(bytes).unwrap();
-        let total = stock_total(bytes).unwrap();
-        assert_eq!(total, cfg.hbm_bytes + H6_BYTES + cfg.shared_bytes + 8192);
-        assert_eq!(total, bytes + (192 << 20) + H6_BYTES);
-        assert!(stock_dag(bytes + 1).is_err());
-        assert!(stock_total(u64::MAX).is_err());
     }
 
     #[test]
@@ -1085,6 +1150,7 @@ mod tests {
         check_worker_phase(&live, "ready");
         let mut views = LaneViews::new(8);
         let check = |running: u64, outcome: Option<&str>| {
+            live.flush_for_test();
             let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
             let record = crate::json::parse_json(&text).unwrap();
             assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(running), "{text}");
@@ -1129,7 +1195,7 @@ mod tests {
         check_worker_phase(&live, "closing");
         let path = live.path().unwrap().to_owned();
         drop(live);
-        assert!(!path.exists());
+        LiveReporter::wait_for_removal_for_test(&path);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1169,19 +1235,45 @@ mod tests {
         (child, ours)
     }
 
+    /// Every step waits for the one before it, none for a time. The signals are counted once the wait is over: one
+    /// that was sent during it is there before the line that asks for the count.
     #[test]
-    fn a_stop_reaches_a_loading_worker_once_and_its_answer_ends_the_wait() {
-        use std::io::Read;
-        // Asked before the worker catches the signal: it is told as soon as it does.
-        let (mut child, mut socket) =
-            loading("sleep 0.3; n=0; trap 'n=$((n+1))' TERM; while [ $n = 0 ]; do sleep 0.05; done; for i in 1 2 3 4 5 6; do sleep 0.05; done; echo $n >&0");
-        let stop = LoadStop::default();
-        stop.stop();
-        await_start(&mut child, &socket, &stop);
-        assert!(child.wait().unwrap().success());
-        let mut said = String::new();
-        socket.read_to_string(&mut said).unwrap();
-        assert_eq!(said, "1\n");
+    fn a_stop_reaches_a_worker_that_said_it_can_be_stopped_and_nobody_else() {
+        use std::io::{Read, Write};
+        let word = |parent: u32| {
+            let bytes: String = parent.to_le_bytes().iter().map(|b| format!("\\{b:03o}")).collect();
+            // (one write, as a worker sends it: bash alone splits its output behind a line break byte)
+            format!("{{ printf '\\245{bytes}' | dd bs=5 iflag=fullblock status=none; }} >&0")
+        };
+        let (own, other) = (word(std::process::id()), word(0x000a_0a0a));
+        const CATCHES: &str = "n=0; trap 'n=$((n+1))' TERM";
+        const COUNTS: &str = "echo ready >&0; read -r _ <&0; echo $n >&0";
+        for (script, stopped, said) in [
+            // it is asked before it catches the signal, and told once however often it says that it does
+            (format!("{CATCHES}; {own}; while [ $n = 0 ]; do :; done; {own}; {COUNTS}"), true, "ready\n1\n"),
+            // a launcher that catches the signal: the word is about another process, or none came yet
+            (format!("{CATCHES}; {other}; {COUNTS}"), true, "ready\n0\n"),
+            (format!("{CATCHES}; {COUNTS}"), true, "ready\n0\n"),
+            (format!("{CATCHES}; {own}; {COUNTS}"), false, "ready\n0\n"),
+        ] {
+            let (mut child, mut socket) = loading(&script);
+            let stop = LoadStop::default();
+            if stopped {
+                stop.stop();
+            }
+            await_start(&mut child, &socket, &stop);
+            socket.write_all(b"\n").unwrap();
+            let mut answer = String::new();
+            socket.read_to_string(&mut answer).unwrap();
+            assert_eq!(answer, said, "{script}");
+            assert!(child.wait().unwrap().success(), "{script}");
+        }
+        // it leaves right behind its word
+        let (mut child, mut socket) = loading(&format!("{own}; exit 0"));
+        await_start(&mut child, &socket, &LoadStop::default());
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        assert!(answer.is_empty() && child.wait().unwrap().success());
     }
 
     #[test]
@@ -1193,10 +1285,91 @@ mod tests {
         }
     }
 
+    /// Consuming the 5-byte stoppable preamble retries `EINTR`, handles partial reads, verifies
+    /// all 5 bytes were consumed from the socket, and rejects short reads / errors.
+    #[test]
+    #[allow(unsafe_code)]
+    fn take_stoppable_retries_eintr_and_checks_full_preamble_read() {
+        use std::io::{Read, Write};
+        const EINTR: i32 = 4;
+        let real_recv = |fd: i32, buf: &mut [u8], flags: i32| -> io::Result<usize> {
+            // SAFETY: `buf` is valid for `buf.len()` bytes.
+            let n = unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), flags) };
+            if n < 0 { Err(gaudium_base::c_error::last()) } else { Ok(n as usize) }
+        };
+
+        // EINTR on both peek and consuming recv still consumes all 5 bytes and leaves the next byte intact.
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut frame = [STOPPABLE; STOPPABLE_WORDS];
+        frame[1..].copy_from_slice(&std::process::id().to_le_bytes());
+        theirs.write_all(&frame).unwrap();
+        theirs.write_all(&[0x42]).unwrap();
+        let mut peek_eintr = 1usize;
+        let mut consume_eintr = 2usize;
+        let got = take_stoppable_with(ours.as_raw_fd(), |fd, buf, flags| {
+            if flags != 0 && peek_eintr > 0 {
+                peek_eintr -= 1;
+                return Err(io::Error::from_raw_os_error(EINTR));
+            }
+            if flags == 0 && consume_eintr > 0 {
+                consume_eintr -= 1;
+                return Err(io::Error::from_raw_os_error(EINTR));
+            }
+            real_recv(fd, buf, flags)
+        });
+        assert_eq!(got, Some(true));
+        assert_eq!((peek_eintr, consume_eintr), (0, 0));
+        let mut next = [0u8; 1];
+        ours.read_exact(&mut next).unwrap();
+        assert_eq!(next, [0x42], "preamble bytes were left behind in the socket");
+
+        // Partial reads interleaved with EINTR assemble the full 5-byte preamble.
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(&frame).unwrap();
+        theirs.write_all(&[0x77]).unwrap();
+        let mut step = 0usize;
+        let got = take_stoppable_with(ours.as_raw_fd(), |fd, buf, flags| {
+            if flags != 0 {
+                return real_recv(fd, buf, flags);
+            }
+            step += 1;
+            match step {
+                1 => real_recv(fd, &mut buf[..2], 0),
+                2 => Err(io::Error::from_raw_os_error(EINTR)),
+                _ => real_recv(fd, buf, 0),
+            }
+        });
+        assert_eq!(got, Some(true));
+        ours.read_exact(&mut next).unwrap();
+        assert_eq!(next, [0x77]);
+
+        // Short EOF or non-EINTR error during consume returns None instead of pretending success.
+        let got_eof = take_stoppable_with(0, |_fd, buf, flags| {
+            if flags != 0 {
+                buf.copy_from_slice(&frame);
+                Ok(frame.len())
+            } else {
+                Ok(0)
+            }
+        });
+        assert_eq!(got_eof, None);
+
+        let got_err = take_stoppable_with(0, |_fd, buf, flags| {
+            if flags != 0 {
+                buf.copy_from_slice(&frame);
+                Ok(frame.len())
+            } else {
+                Err(io::Error::from_raw_os_error(5))
+            }
+        });
+        assert_eq!(got_err, None);
+    }
+
     /// The server notes that the card stays closed while the worker that told the error still lives.
     #[test]
     fn a_worker_that_stays_behind_its_error_closes_the_card_at_once() {
-        let (mut child, socket) = loading("printf gaudium-fault > /proc/$$/comm; sleep 60; :");
+        let (child, socket) = loading("printf gaudium-fault > /proc/$$/comm; sleep 60; :");
+        let mut child = crate::engine::direct_left::Launched::for_test(child);
         let (teardown, start) = (Teardown::default(), std::time::Instant::now());
         finish_child(&mut child, &socket, &teardown, &mut Repeats::alone());
         assert!(start.elapsed() < std::time::Duration::from_secs(20));

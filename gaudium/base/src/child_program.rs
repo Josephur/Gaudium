@@ -8,7 +8,7 @@
 //! needs a child and has none is refused before anything starts, and a named program is asked for the
 //! contract ([`CONTRACT_FLAG`]) before its first use.
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use crate::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 

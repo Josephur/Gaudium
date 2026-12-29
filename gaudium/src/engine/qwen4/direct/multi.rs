@@ -2,7 +2,6 @@
 //! in the command arena and share only the model and activation bindings.
 use super::{
     abi,
-    device::Lease,
     experts, hc,
     planner::{in_parallel, RowsBindings, RowsPlan, Widths},
     point, replay,
@@ -15,7 +14,8 @@ use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::direct_gdn;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
-use crate::synapse::{ffi::SynDataType, graph::{NodeIoView, TensorView}};
+use crate::engine::shared::lease::Lease;
+use crate::graph::{DataType as SynDataType, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,
@@ -132,8 +132,15 @@ pub(super) const fn route_batches(t: u64) -> u64 {
 
 /// HBM a single-card Direct load may plan, SDK reservations included: the card's own HBM less
 /// SCAL's fixed pools ([`crate::engine::direct_hbm`]).
+#[cfg(test)]
 pub(super) fn hbm_limit() -> std::result::Result<u64, String> {
     crate::engine::direct_hbm::limit()
+}
+
+/// HBM a Direct load of `cfg` may plan, resolving `cfg`'s own PCI placement (or the default card)
+/// and tightening by any explicit `cfg.hbm_limit_bytes` cap.
+pub(super) fn hbm_limit_for(cfg: &crate::engine::EngineConfig) -> std::result::Result<u64, String> {
+    crate::engine::direct_hbm::limit_for(cfg)
 }
 
 /// Adds single-lane prompt widths to `taken` (whose first plan sets the model layout): from each
@@ -160,7 +167,7 @@ pub(super) fn widen(widths: &mut Widths<'_>,
         for (i, &form) in forms.iter().enumerate() {
             if i == 1 {
                 // (the widest does not fit, so the others are asked for)
-                widths.ahead(&forms[1..]);
+                widths.ahead(&forms[1..])?;
             }
             let p = widths.plan(form)?;
             if p.layout != layout || !packed::uses_only(&p, &banks)? {
@@ -187,7 +194,7 @@ fn route(t: u64) -> Option<Program> {
     let p = point::contract("gaudium_moe_route")?;
     macro_rules! row {
         ($n:literal) => {{
-            const ABI: abi::Signature = abi::Signature::new(
+            const ABI: abi::Signature = abi::signature!(
                 &[
                     Input(F32),
                     Input(Bf16),
@@ -982,7 +989,7 @@ impl Bound<'_> {
         let mut active = None;
         let mut w12 = 0;
         let mut w3 = 0;
-        let mut expected_split = None;
+        let mut expected_split: Option<String> = None;
         let mut seen_ids_cat = false;
         let mut steered_count = 0usize;
         if let Some(st) = steer {
@@ -2252,11 +2259,11 @@ mod tests {
         let forms = [(1, false), (64, false), (512, true)];
         let mut widths = Widths::new(&spec, ctx).unwrap();
         // (the first is made when it is asked for)
-        widths.ahead(&forms[1..]);
+        widths.ahead(&forms[1..]).unwrap();
         let alone = crate::engine::qwen4::direct::planner::in_parallel(&forms, |&(rows, packed)| {
             let plan = if packed { RowsPlan::build_wide_prompt_packed(&spec, rows, ctx) } else { RowsPlan::build_replay_ctx(&spec, rows, ctx) };
             text(plan.unwrap())
-        });
+        }).unwrap();
         for (form, alone) in forms.into_iter().zip(alone) {
             // (not `assert_eq`: a plan prints as megabytes)
             assert!(text(widths.plan(form).unwrap()) == alone, "{form:?}");

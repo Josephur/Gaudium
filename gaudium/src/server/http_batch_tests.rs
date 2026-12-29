@@ -144,12 +144,12 @@ fn a_batch_request_that_a_stop_ends_runs_again() {
         assert_eq!(status, 200, "{text}");
         at(&json::parse_json(&text).unwrap(), &["request_counts", what]).as_u64()
     };
-    let ended = || h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop());
+    let ended = || h.state.cancels.lock().unwrap().values().any(|e| stop_finished(e));
     // it waits: another one has the card
     let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
     std::thread::scope(|sc| {
         let runner = sc.spawn(|| batches::step(&h.state, &store));
-        await_recipe_case("the batch request waits", || h.state.slot.lock().unwrap().waiting[0] > 0);
+        wait_until("the batch request waits", || h.state.slot.lock().unwrap().waiting[0] > 0);
         stops_replies(&h, 0, || runner.join().unwrap());
     });
     drop(turn);
@@ -162,7 +162,7 @@ fn a_batch_request_that_a_stop_ends_runs_again() {
         let runner = sc.spawn(|| batches::step(&h.state, &store));
         h.held_request();
         stops_replies(&h, 16, || {
-            await_recipe_case("the stop ends it", ended);
+            wait_until("the stop ends it", ended);
             h.release();
             runner.join().unwrap()
         });

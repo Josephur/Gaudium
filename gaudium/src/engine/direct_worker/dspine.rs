@@ -128,6 +128,7 @@ pub(crate) fn start_dspine(
     lease: Option<(&str, &Path)>,
     images: bool,
 ) -> Result<Box<dyn GenEngine>, String> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     // Without a NIC profile the owner runs on stock engines with no taps.
     match profile {
         Some(profile) => preflight_dspine(h6, profile, crate::engine::model_spec(&cfg.model_dir)?.is_moe())?,
@@ -152,9 +153,14 @@ pub(crate) fn start_dspine(
         .transpose()?;
     let plan = ds::plan_taps(&model, cfg.max_ctx, [1, 1], cfg.probes_file.as_deref(), profile.is_some())?;
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
+        .and_then(super::Ask::with_decode_capture)
         .map_err(|e| e.to_string())?;
     // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
-    let cfg = &ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;
+    let mut cfg = ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+    }
+    let cfg = &cfg;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let park = ds::park_told(cfg, profile.is_some())?;
     let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?
@@ -197,7 +203,7 @@ impl Client {
         let widths = match cfg.spec.as_ref().map(|spec| spec.draft_k.as_slice()) {
             // no drafter and no seed: every request runs at K=0
             None => vec![],
-            Some(_) if !seed => vec![7, 3, 1],
+            Some(_) if !seed => crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS.to_vec(),
             Some([]) => vec![7],
             Some([k @ (1 | 3 | 7)]) => vec![*k],
             Some(_) => return Err("invalid Qwen4 seed width".into()),
@@ -267,6 +273,7 @@ impl Client {
             }
             None => w.tag(0)?,
         }
+        w.send(cfg.hbm_limit_bytes.unwrap_or(0))?;
         Ok(())
     }
     pub(super) fn steer(&self) -> Option<Arc<crate::steer::Steering>> {
@@ -279,7 +286,9 @@ impl Client {
                 Source::Block { method, .. } => method,
             },
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: crate::engine::direct_target::DirectTarget::for_model(self.family)
+                .map(|target| target.drafting.samples)
+                .unwrap_or(false),
             tree: None,
             drafter_matrix: match self.source {
                 Source::Seed => None,
@@ -391,6 +400,9 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     } else {
         None
     };
+    let hbm_cap = w.recv()?;
+    cfg.cards = None;
+    cfg.hbm_limit_bytes = (hbm_cap > 0).then_some(hbm_cap);
     Ok(images)
 }
 
@@ -2013,6 +2025,22 @@ mod tests {
         assert_eq!(round(&dspine).unwrap().park_told, Some((2, 114_688)));
         dspine.park = (2, 0);
         assert!(round(&dspine).is_err());
+        dspine.park = (0, 0);
+        // the resolved HBM cap survives the open frame, and the worker never inherits parent cards
+        for cap in [None, Some(48 << 30)] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.cards = Some("02:00.0".into());
+            cfg.hbm_limit_bytes = cap;
+            dspine.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            child.cards = Some("01:00.0".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!(child.hbm_limit_bytes, cap);
+            assert_eq!(child.cards, None);
+        }
     }
 
     #[test]

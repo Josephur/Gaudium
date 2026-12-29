@@ -1,4 +1,4 @@
-//! Model admission, lane/context/vision/drafter planning, engine config, and recipe cache build.
+//! Model admission, lane/context/vision/drafter planning and engine configuration.
 
 use super::*;
 
@@ -54,7 +54,10 @@ pub(super) fn planned_drafter_of(
 ) -> Option<(Option<PathBuf>, &'static str, Vec<u64>)> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let family = own.and_then(|o| o.direct_family);
-    if fusion::selected(cfg, id) && !own.is_some_and(|o| o.own_mtp || o.draft_model.is_some()) {
+    let has_draft = |o: &ModelRunOptions| {
+        o.own_mtp || o.draft_model.as_deref().is_some_and(|d| d.as_os_str() != "off")
+    };
+    if fusion::selected(cfg, id) && !own.is_some_and(has_draft) {
         // Direct batch workers emit K=0 labels. Keep their lane admission
         // and advertised methods independent of the single-lane verifier.
         if family.is_some() && own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) > 1 {
@@ -70,7 +73,7 @@ pub(super) fn planned_drafter_of(
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         return Some((None, "mtp", vec![own_mtp_width(dir, form)]));
     }
-    let dir = opts.draft_model.as_ref()?;
+    let dir = opts.draft_model.as_ref().filter(|d| d.as_os_str() != "off")?;
     match family {
         Some(ModelFamily::MuseGlimmer) => return Some((Some(dir.clone()), "dflash2", vec![15])),
         Some(ModelFamily::Qwen4Moe) => return Some((Some(dir.clone()), "dflash2", vec![7])),
@@ -102,6 +105,17 @@ pub(super) fn planned_drafter_of(
         ("dspine", vec![7, 15])
     };
     Some((Some(dir.clone()), kind, draft_k))
+}
+
+/// Validates cross-model drafter settings (`--draft-k`, `--draft-fp8`, `--draft-beside`)
+/// shared by server startup (`run_server_with`, `run_routed_server_inner`, `measure_first`).
+// TODO(rusty-bends-overhaul): invalid drafter settings are rejected by one shared check
+// before any first-load calibration or card open.
+pub(super) fn check_startup_drafters(cfg: &ServerConfig) -> Result<(), String> {
+    check_draft_k_target(cfg)?;
+    check_draft_format(cfg)?;
+    check_second_drafter(cfg)?;
+    Ok(())
 }
 
 /// Check the entire serving configuration even when an offline build
@@ -197,17 +211,48 @@ pub(super) fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (u
     served_lanes_with_opts(cfg, id, spec, &step_opts)
 }
 
-/// The cards that each hold the whole of Direct model `id` and serve users of their own (`--cards`).
+/// Validate `id`'s card count against its embedding and card-queue constraints.
+/// Shared across startup (`run_server_with`, `run_routed_server`) and speculative
+/// registration/load admission (`admit_added`, `plan_as_set_with`).
+// TODO(rusty-bends-overhaul): startup and registry preflight enforce identical card-count
+// and embedding single-card rules before any calibration or card open.
+pub(super) fn check_model_cards(
+    cfg: &ServerConfig,
+    id: &str,
+    spec: &ModelSpec,
+) -> Result<(bool, u64, crate::model_spec::PoolingType, usize), String> {
+    let (is_embedding, embed_batch, pooling) = embed_settings_of(cfg, id, spec)?;
+    let cards = cards_of(cfg, id).map_err(|e| format!("model '{id}': {e}"))?;
+    if cards > 1 && is_embedding {
+        return Err(format!(
+            "model '{id}': an embedding model runs on one card, not on the {cards} of --cards"
+        ));
+    }
+    if cfg.card_queue.is_some() && spec.family == ModelFamily::NemoChonk
+        && stage_cards_of(cfg, id).map_err(|e| format!("model '{id}': {e}"))? > 1
+    {
+        return Err(format!("model '{id}': {}", direct::ONE_QUEUE));
+    }
+    Ok((is_embedding, embed_batch, pooling, cards))
+}
+
+/// The cards that each hold the whole of Direct model `id` and serve users of their own
+/// (`--cards`, or `GAUDIUM_CARDS` when `--cards` is omitted on a Direct non-NemoChonk model).
 /// A family split over its cards is one engine.
-// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each.
+// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each,
+// and an explicit `--cards` always overrides `GAUDIUM_CARDS`.
 pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
-    let Some(own) = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o) else { return Ok(1) };
-    match (&own.cards, own.direct_family) {
-        (None, _) | (_, Some(ModelFamily::NemoChonk)) => Ok(1),
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let family = own.and_then(|o| o.direct_family).or_else(|| direct::family_of(id));
+    let explicit = own.and_then(|o| o.cards.as_deref());
+    match (explicit, family) {
+        (_, Some(ModelFamily::NemoChonk)) => Ok(1),
         (Some(_), None) => Err("--cards needs a Direct model".into()),
+        (None, None) => Ok(1),
         #[cfg(target_os = "linux")]
-        (Some(list), Some(_)) => {
-            let cards = crate::engine::multi_card::seat::served(Some(list))?;
+        // (without a list of its own a load takes that of `GAUDIUM_CARDS`)
+        (list, Some(_)) => {
+            let cards = crate::engine::multi_card::seat::copies(list)?;
             if cards > 1 && cfg.card_queue.is_some() {
                 return Err(direct::ONE_QUEUE.into());
             }
@@ -215,7 +260,23 @@ pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
         }
         #[cfg(not(target_os = "linux"))]
         (Some(_), Some(_)) => Err("--cards needs Linux".into()),
+        #[cfg(not(target_os = "linux"))]
+        (None, Some(_)) => {
+            if std::env::var("GAUDIUM_CARDS").ok().is_some_and(|s| !s.trim().is_empty()) {
+                return Err("--cards needs Linux".into());
+            }
+            Ok(1)
+        }
     }
+}
+
+/// The cards that hold the parts of NemoChonk model `id`, one engine: those of its `--cards`, else those the
+/// environment names. ([`cards_of`] counts engines and says 1.)
+// TODO(rusty-bends-overhaul): this is the number of cards a load of `id` opens.
+pub(super) fn stage_cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.cards.as_deref());
+    let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(own)?;
+    Ok(crate::engine::nemochonk::cards::pci::parse_pci_list(&list)?.len())
 }
 
 /// Resolved anti-thrash switch hold for model `id`.
@@ -281,8 +342,16 @@ pub(super) fn served_lanes_with_opts(
     let draft_kind = method.as_ref().map(|m| m.lane_kind());
     let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
-    let dump_on = spec.family == ModelFamily::Inkling2
-        && crate::engine::inkling2::dump_dir_from_env().is_some();
+    let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
+        (
+            crate::engine::inkling2::step_prefill_from_env(),
+            crate::engine::inkling2::verify_check_from_env(),
+            crate::engine::inkling2::dump_dir_from_env().is_some(),
+            crate::engine::inkling2::mtp_dump_dir_from_env().is_some(),
+        )
+    } else {
+        (false, 0, false, false)
+    };
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
         routed: planned_moe_routed(spec, form),
@@ -294,10 +363,10 @@ pub(super) fn served_lanes_with_opts(
         ),
         fp8_calibrate: false,
         draft_fp8_calibrate: false,
-        step_prefill: false,
-        verify_check: 0,
+        step_prefill,
+        verify_check,
         dump_on,
-        mtp_dump_on: false,
+        mtp_dump_on,
         draft_kind,
     };
     let mut engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
@@ -344,9 +413,16 @@ pub(super) fn served_lanes_with_opts(
     ) as usize;
     let why = (parallel > 1 && n <= 1).then_some(
         if spec.family == ModelFamily::Inkling2
-            && crate::verified::ikl_single_stream_only(false, false, false, 0, dump_on, false)
+            && crate::verified::ikl_single_stream_only(
+                false,
+                false,
+                step_prefill,
+                verify_check,
+                dump_on,
+                mtp_dump_on,
+            )
         {
-            "GAUDIUM_IK_DUMP requires one lane"
+            "GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP requires one lane"
         } else if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.family == ModelFamily::Qwen4Moe {
@@ -559,11 +635,10 @@ pub(super) fn served_max_ctx_over(
                 let cap_pos = mt.max_positions();
                 let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
                 return if clamped > embed_batch {
-                    let up = crate::verified::align_up(clamped, KV_CHUNK);
-                    match cap_pos {
-                        Some(mp) if mp >= KV_CHUNK => up.min((mp / KV_CHUNK) * KV_CHUNK),
-                        _ => up,
-                    }
+                    let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
+                        clamped.min(mp / KV_CHUNK * KV_CHUNK)
+                    });
+                    crate::engine::align_served_ctx(limit)
                 } else {
                     clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
                 };
@@ -575,7 +650,7 @@ pub(super) fn served_max_ctx_over(
     let per_slot = budget.per_slot().unwrap_or(KV_CHUNK);
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     crate::engine::clamp_ctx_to_model(
-        crate::verified::align_up(per_slot.max(KV_CHUNK), KV_CHUNK),
+        per_slot,
         dir,
         own.map_or_else(Default::default, |o| o.rope_scaling),
     )
@@ -753,9 +828,7 @@ pub(super) fn draft_step_of(cfg: &ServerConfig, id: &str) -> crate::engine::step
     step
 }
 
-/// The one place that turns the server's options into an engine configuration: a model load and
-/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
-/// other looks up.
+/// Resolve the server options for a load of this model.
 pub(super) fn engine_config_of(
     cfg: &ServerConfig,
     id: &str,
@@ -763,6 +836,10 @@ pub(super) fn engine_config_of(
     max_ctx: u64,
 ) -> (Qwen3Config, Option<PathBuf>) {
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
+    // The constructor inherits the unscoped CLI edit. Planning sees the same tensor shapes
+    // as the edited view, and lifecycle::ensure_loaded_using selects the patches by alias.
+    // TODO(rusty-bends-overhaul): a default patch never reaches a Direct planner as a raw edit.
+    qcfg.weight_patch = None;
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.mixed_bucket_server = serves_several_models(cfg);
@@ -806,16 +883,6 @@ pub(super) fn engine_config_of(
         qcfg.vision_max_tokens = tokens;
         qcfg.vision_device = device;
         qcfg.vision_host_budget_bytes = cfg.vision_host_mb.saturating_mul(1 << 20);
-        if device == crate::verified::VisDevice::VisCard {
-            // The card tower's buffers are planned for the largest image. Its recipes are compiled
-            // at load for that size (so the shared workspace covers them); other image sizes
-            // compile on their first use and stay in the recipe cache.
-            qcfg.vision_precompile = vec![patches];
-            // `--build-cache` also compiles the sizes that usual pictures come to
-            if let Ok(Some(serve)) = vision_serve_of(cfg, id, dir, max_ctx) {
-                qcfg.vision_cache_sizes = serve.common_patch_counts();
-            }
-        }
         // audio input (the encoder's soft tokens land in the image path's feature buffer): the
         // registration's rule, so a load plans what the server advertises
         if let Ok(Some(_)) = audio_in::audio_serve_of(dir, cfg.audio_max_tokens, true) {
@@ -859,9 +926,7 @@ pub(super) fn engine_config_of(
         if let Some(p) = opts.lm_head {
             qcfg.lm_head = p;
         }
-        if let Some(cards) = &opts.cards {
-            qcfg.cards = Some(cards.clone());
-        }
+        qcfg.cards = crate::engine::multi_card::pci::named_cards(opts.cards.as_deref());
         if let Some(tr) = opts.nemochonk_transport {
             qcfg.nemochonk_transport = tr;
         }
@@ -869,7 +934,7 @@ pub(super) fn engine_config_of(
     let drafter_dir = planned_drafter_of(cfg, id).and_then(|(dir, kind, mut draft_k)| {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
         let method = planned_method(kind, dir.clone())?;
-        // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
+        // Leave Inkling 2's own MTP default empty so the engine resolves
         // `ikr_mtp_width` identically for both CLI and server.
         if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
             draft_k.clear();
@@ -932,20 +997,38 @@ pub(super) fn engine_config_of(
     (qcfg, drafter_dir)
 }
 
-/// The start's check of every served model's context (`engine::launch_check`), with the engine
-/// configuration a load of the model takes ([`engine_config_of`]): a context the engine's
-/// kernels do not reach, or whose smallest device-memory plan is larger than the card's whole
-/// user HBM (`card_hbm`, `None` when no card is visible), is refused with the numbers. So is a
-/// Direct model whose plan is larger than a load may use. The server starts without the refused
+/// The start's check of every served model. A Direct model whose plan is larger than a load may use
+/// of the card's whole user HBM (`card_hbm`, `None` when no card is visible) is refused with the
+/// numbers. A model without a Direct route is checked from its checkpoint and options alone
+/// (`engine::launch_check`), with the configuration a load of it takes ([`engine_config_of`]):
+/// a context the kernels do not reach is refused. The server starts without the refused
 /// models and says why; it does not start when no model is left. A graph model whose configuration
 /// cannot be planned here is left to its load, which reports it.
 // TODO(rusty-bends-overhaul): the start fails only when every model is refused.
+#[cfg(test)]
 pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
+    launch_checks_with(cfg, selection, &|_, _| Ok(card_hbm))
+}
+
+/// [`launch_checks`] resolving stated card HBM capacity per text alias (`cap_of`), so disjoint
+/// aliases on different cards are checked against their own placement.
+// TODO(rusty-bends-overhaul): every text alias is checked against its own resolved card capacity,
+// and the start fails only when every model is refused (or a selected card cannot be resolved).
+pub(super) fn launch_checks_with(
+    cfg: &ServerConfig,
+    selection: Option<&direct::Comparison>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
     let mut refused = Refusals::new();
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
+        if entry.dir.join("model_index.json").is_file() {
+            continue;
+        }
+        let card_hbm = cap_of(cfg, &entry.id)
+            .map_err(|e| format!("model '{}': {e}", entry.id))?;
         if let Some(direct::Comparison::Aliases(routes)) = selection {
             if let Some(owner) = routes.get(&entry.id) {
                 if let Err(why) = owner.check_memory(&entry.id, card_hbm) {
@@ -973,6 +1056,7 @@ pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection
     if refused.len() == cfg.models.len() {
         return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
     }
+    registry::check_refusals(&refused)?;
     for (id, why) in &refused {
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
     }
@@ -983,13 +1067,12 @@ pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection
 pub(super) type Refusals = std::collections::BTreeMap<String, String>;
 
 /// Whether this server serves several models: the input of the NIC-core feature decision
-/// (`nic::options::set_several_models`), set the same way by the server and by its off-card build.
+/// (`nic::options::set_several_models`).
 pub(super) fn serves_several_models(cfg: &ServerConfig) -> bool {
     cfg.models.len() > 1
 }
 
-// Validate the entire model set before an off-card build or a lazy server start.
-// A build filtered to a secondary model still uses the serving configuration.
+// Validate the entire model set before a lazy server start.
 pub(super) fn check_bucket_targets(cfg: &ServerConfig) -> Result<(), String> {
     if !crate::mme::start::started().is_some_and(|s| s.buckets_requested) {
         return Ok(());
@@ -1025,69 +1108,4 @@ pub(super) fn bucket_targets(cfg: &ServerConfig) -> Result<Vec<&str>, String> {
         return Err("--mme-buckets-v2 requires a served Qwen4-35B-A3B model".into());
     }
     Ok(ids)
-}
-
-/// `--serve ... --build-cache`: compiles the off-card set of recipes for the served models
-/// into the recipe cache without opening the card or listening. `only`
-/// limits it to those model ids. Each model takes the engine configuration a load of it takes
-/// ([`engine_config_of`]). A model family without an off-card build is skipped with a note.
-pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
-    if cfg.models.is_empty() {
-        return Err("at least one --model <dir> is required for --serve --build-cache".into());
-    }
-    if let Some(id) = only
-        .iter()
-        .find(|o| !cfg.models.iter().any(|m| &m.id == *o))
-    {
-        return Err(format!(
-            "--build-cache-only '{id}': no --model with that id"
-        ));
-    }
-    check_draft_k_target(cfg)?;
-    check_draft_format(cfg)?;
-    check_second_drafter(cfg)?;
-    check_bucket_targets(cfg)?;
-    let cache = server_recipe_cache(cfg);
-    if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
-        return Err("--serve --build-cache requires a recipe cache (--cache-dir or GAUDIUM_RECIPE_CACHE)".into());
-    }
-    reclaim_recipe_staging(&cache);
-    // the off-card build decides the NIC-core features as the server it prepares does: on a
-    // server of several models a feature a model cannot take is off for it (and its recipes are
-    // those of an engine without it), so it must not fail that model's build. The count is that
-    // of the served models, not of the ones `only` picks.
-    crate::nic::options::set_several_models(serves_several_models(cfg));
-    let mut failed: Vec<String> = Vec::new();
-    for entry in cfg
-        .models
-        .iter()
-        .filter(|m| only.is_empty() || only.contains(&m.id))
-    {
-        let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
-        let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
-        eprintln!(
-            "[server] build-cache: model '{}' at context {max_ctx}",
-            entry.id
-        );
-        let family = ModelText::open(&entry.dir)
-            .and_then(|t| t.spec())
-            .map(|s| s.family)
-            .map_err(|e| format!("model description of '{}': {e}", entry.id))?;
-        if !crate::engine::has_offcard_build(family) {
-            eprintln!(
-                "[server] build-cache: model '{}' skipped: no off-card build for family {family:?} (its recipes compile on its first load)",
-                entry.id
-            );
-            continue;
-        }
-        if let Err(e) = crate::engine::build_cache(&qcfg, &[]) {
-            eprintln!("[server] build-cache: model '{}' FAILED: {e}", entry.id);
-            failed.push(entry.id.clone());
-        }
-    }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("build-cache failed for: {}", failed.join(", ")))
-    }
 }

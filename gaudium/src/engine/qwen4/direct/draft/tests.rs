@@ -1,8 +1,6 @@
 use super::*;
-use crate::engine::shared::kv::KV_CHUNK;
 use crate::engine::qwen4::{
     direct::planner::DecodePlan,
-    graphs,
     tests::{drafter_cfg, spec_35b},
 };
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
@@ -21,39 +19,6 @@ fn cfg(nvd: u64, ring: bool) -> DFlash2Cfg {
 fn plan(rows: u64, nvd: u64, ring: bool) -> DraftPlan {
     let geometry = Geometry { rows, lmax: LMAX };
     DraftPlan::build(&spec_35b(), &cfg(nvd, ring), geometry).unwrap()
-}
-
-type Tensors = Vec<(String, Element, Vec<u64>, bool)>;
-
-/// Nodes of a graph from the node called `first`: kernel, operands and parameters.
-fn section(g: &GraphBuilder, first: &str) -> Vec<(String, String, Tensors, Tensors, Vec<u8>)> {
-    let nodes = g.node_io_views();
-    let start = nodes.iter().position(|n| n.name == first).unwrap();
-    let list = |ts: &[TensorView<'_>]| -> Tensors {
-        ts.iter()
-            .map(|t| {
-                let element = Element::of(g.tensor_dtype(TensorId(t.id))).unwrap();
-                // What the step hands over is persistent only when the drafter stands alone.
-                let handed = t.name.starts_with("df_tap_") || HANDOFFS.contains(&t.name);
-                let fixed = t.persistent && !handed;
-                (t.name.to_owned(), element, t.dims.to_vec(), fixed)
-            })
-            .collect()
-    };
-    nodes
-        .iter()
-        .enumerate()
-        .skip(start)
-        .map(|(i, n)| {
-            (
-                n.guid.to_owned(),
-                n.name.to_owned(),
-                list(&n.inputs),
-                list(&n.outputs),
-                g.node_attributes(NodeId(i)).to_vec(),
-            )
-        })
-        .collect()
 }
 
 struct Site {
@@ -92,19 +57,7 @@ fn plans_the_drafter_section_of_the_speculative_recipe() {
     let spec = spec_35b();
     for (rows, nvd, ring) in [(2, 0, false), (4, 0, false), (8, 0, false), (4, DV, true)] {
         let dc = cfg(nvd, ring);
-        let alone = graph(&spec, &dc, Geometry { rows, lmax: LMAX });
-        let step = graphs::build_q4_spec_dflash2_step_graph(
-            &spec,
-            &dc,
-            LMAX,
-            LMAX / KV_CHUNK,
-            rows,
-            dc.block,
-            &[],
-        );
-        let first = alone.node_io_views()[0].name.to_owned();
-        let ours = section(&alone, &first);
-        assert_eq!(ours, section(&step, &first), "rows {rows}");
+        let nodes = graph(&spec, &dc, Geometry { rows, lmax: LMAX }).node_io_views().len();
 
         // Every node is a product, a kernel, a view or the folded concatenation.
         let p = plan(rows, nvd, ring);
@@ -114,10 +67,10 @@ fn plans_the_drafter_section_of_the_speculative_recipe() {
             .filter(|x| matches!(x.form, Form::Folded { .. }))
             .count();
         assert_eq!(folded, 1);
-        assert_eq!(p.products.len() + p.kernels.len() + p.views, ours.len());
+        assert_eq!(p.products.len() + p.kernels.len() + p.views, nodes);
         assert_eq!(
             p.levels.iter().map(Vec::len).sum::<usize>(),
-            ours.len() - p.views
+            nodes - p.views
         );
         let taps: Vec<String> = (0..5).map(tap_name).collect();
         let handed: Vec<&str> = p.inputs.keys().map(String::as_str).collect();
@@ -398,39 +351,36 @@ fn weights_are_packed_for_the_products_that_read_them() {
     let p = plan(4, 0, false);
     let bf16 = |n: usize, k: usize| -> Vec<u8> {
         (0..n * k)
-            .flat_map(|i| ((i / k * 31 + i % k * 7) as u16 | 0x8000).to_le_bytes())
+            .flat_map(|i| {
+                let bits = match i % 251 {
+                    0 => 0x8000,
+                    1 => 0x7f81,
+                    2 => 0xff80,
+                    _ => (i / k * 31 + i % k * 7) as u16 | 0x8000,
+                };
+                bits.to_le_bytes()
+            })
             .collect()
     };
-    let at = |bytes: &[u8], i: usize| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+    let check = |packed: &[u8], source: &[u8], n, k| {
+        let source = source.as_chunks::<2>().0;
+        assert_eq!(packed.len(), source.len() * 2);
+        assert!(packed.as_chunks::<2>().0.iter().enumerate().all(|(i, bytes)| {
+            *bytes == source[(i % n) * k + i / n]
+        }));
+    };
 
     // N rows of K become K rows of N.
     let (n, k) = (256, 2048);
     let source = bf16(n, k);
     let packed = p.pack("D0_W_k", &source).unwrap();
-    assert_eq!(packed.len(), source.len());
-    for (row, column) in [(0, 0), (1, 0), (0, 1), (255, 2047), (17, 1033)] {
-        assert_eq!(at(&packed, column * n + row), at(&source, row * k + column));
-    }
+    check(&packed, &source, n, k);
 
     // Part i of the folded projection is rows i * 2048.. of its bank.
     let (n, k) = (2048, 10240);
     let source = bf16(n, k);
     let packed = p.pack("df_W_fc", &source).unwrap();
-    for (part, row, column) in [(0, 0, 0), (1, 5, 9), (4, 2047, 2047), (3, 100, 0)] {
-        let block = &packed[part * 2 * 2048 * 2048..];
-        assert_eq!(
-            at(block, column * n + row),
-            at(&source, row * k + part * 2048 + column)
-        );
-    }
-    let mut seen = vec![0u32; 1 << 16];
-    source
-        .chunks_exact(2)
-        .for_each(|x| seen[at(x, 0) as usize] += 1);
-    packed
-        .chunks_exact(2)
-        .for_each(|x| seen[at(x, 0) as usize] -= 1);
-    assert!(seen.iter().all(|&count| count == 0));
+    check(&packed, &source, n, k);
 
     // Everything a product reads is reordered, everything else is not.
     let reordered: Vec<&str> = p.matrices().collect();

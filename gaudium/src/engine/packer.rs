@@ -21,9 +21,8 @@ pub struct WeightPacker<'a> {
     /// [moe/fp8 hook] Extension asked first for every device tensor: FP8 checkpoints, FP8 device
     /// weights and MoE wide MLPs (`engine/fp8_pack.rs`).
     pub ext: Option<&'a crate::engine::fp8_pack::ExtPacker<'a>>,
-    /// [kv8] The K/V scale-table source of a compressed K/V load (`fp8` or `k8v4`): the layers'
-    /// scale tables (`L<l>_kv8`) are built from it.
-    pub kv8: Option<&'a crate::engine::qwen3::kv8::Kv8Tables>,
+    /// [kv8] The load has FP8 keys and queries: the layers' scale tables (`L<l>_kv8`) are packed.
+    pub kv8: bool,
     /// What the load's positions multiply the rotated channels of q and k by
     /// (`rope::RopePlan::gain`): the scale tables leave that much more room.
     pub rope_gain: f32,
@@ -36,7 +35,7 @@ impl<'a> WeightPacker<'a> {
             spec,
             chunked_attn: true,
             ext: None,
-            kv8: None,
+            kv8: false,
             rope_gain: 1.0,
         }
     }
@@ -277,63 +276,12 @@ impl<'a> WeightPacker<'a> {
             match what {
                 // [kv8] the layer's FP8 scale table, from its norm weights as packed above
                 "kv8" => {
-                    let src = self.kv8.ok_or_else(|| {
-                        format!("'{name}': an FP8 K/V scale table without a K/V scale source")
-                    })?;
+                    if !self.kv8 {
+                        return Err(format!("'{name}': an FP8 K/V scale table for a load without FP8 K/V"));
+                    }
                     let qn = self.pack_weight(&format!("L{layer_idx}_qn_w"))?;
                     let kn = self.pack_weight(&format!("L{layer_idx}_kn_w"))?;
-                    match src {
-                        crate::engine::qwen3::kv8::Kv8Tables::Calibrated { cal, .. } => {
-                            return crate::engine::qwen3::kv8::table_bytes(
-                                m, cal, layer_idx, &qn, &kn, self.rope_gain,
-                            )
-                            .map(Cow::Owned);
-                        }
-                        crate::engine::qwen3::kv8::Kv8Tables::Analytical => {
-                            let (in_full, in_t) =
-                                self.tensor_ref(&format!("{lpfx}input_layernorm.weight"))?;
-                            let mut w_in = self.read_1d_as_f32(&in_full, in_t, hid)?;
-                            if m.norm_plus1 {
-                                for x in &mut w_in {
-                                    *x += 1.0;
-                                }
-                            }
-                            let (v_full, v_t) =
-                                self.tensor_ref(&format!("{lpfx}self_attn.v_proj.weight"))?;
-                            let v_bounds = if v_t.dtype == "BF16" {
-                                self.need_bf16(&v_full, v_t, kvd, Some(hid))?;
-                                let v_raw = self.raw_bytes(&v_full)?;
-                                crate::engine::qwen3::kv8::analytical_v_bounds_bf16(
-                                    &w_in,
-                                    &v_raw,
-                                    nkv,
-                                    dh,
-                                )?
-                            } else if v_t.dtype == "F8_E4M3" {
-                                crate::engine::fp8_pack::fp8_value_bounds(
-                                    self.store, &v_full, &w_in, nkv, dh,
-                                )?
-                            } else {
-                                return Err(format!(
-                                    "analytical V bound: unsupported dtype '{}' for '{v_full}'",
-                                    v_t.dtype
-                                ));
-                            };
-                            return crate::engine::qwen3::kv8::table_bytes_from_bounds(
-                                m, layer_idx, &qn, &kn, self.rope_gain, &v_bounds,
-                            )
-                            .map(Cow::Owned);
-                        }
-                        crate::engine::qwen3::kv8::Kv8Tables::QkOnly => {
-                            return crate::engine::qwen3::kv8::table_bytes_qk_only(
-                                m, layer_idx, &qn, &kn, self.rope_gain,
-                            )
-                            .map(Cow::Owned);
-                        }
-                        crate::engine::qwen3::kv8::Kv8Tables::Rows => {
-                            return crate::engine::qwen3::kv8::table_bytes_rows(m, layer_idx, &qn, &kn, self.rope_gain).map(Cow::Owned);
-                        }
-                    }
+                    return crate::engine::qwen3::kv8::table_bytes_rows(m, layer_idx, &qn, &kn, self.rope_gain).map(Cow::Owned);
                 }
                 "W_qg" => {
                     let (full, t) = self.tensor_ref(&format!("{lpfx}self_attn.q_proj.weight"))?;
@@ -517,15 +465,15 @@ impl<'a> WeightPacker<'a> {
 
     /// Builds `{128, lmax}` F32 `rope_c` and `rope_s` tables matching `attn_prep_gaudi2.c`, with
     /// the checkpoint's own positions (`engine/rope.rs`).
-    pub fn build_rope_tables(&self, lmax: usize) -> (Vec<u8>, Vec<u8>) {
+    pub fn build_rope_tables(&self, lmax: usize) -> Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
         rope_tables(&self.spec.own_rope(), lmax)
     }
 }
 
 /// The `{128, lmax}` F32 cos and sin tables of every slot at its own number.
-pub fn rope_tables(rope: &crate::engine::rope::Rope, lmax: usize) -> (Vec<u8>, Vec<u8>) {
-    let (c, s) = rope.rows(0, lmax, |_| 0, |slot, _| slot as i64);
-    (f32_slice_to_bytes(&c), f32_slice_to_bytes(&s))
+pub fn rope_tables(rope: &crate::engine::rope::Rope, lmax: usize) -> Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
+    let (c, s) = rope.rows(0, lmax, |_| 0, |slot, _| slot as i64)?;
+    Ok((f32_slice_to_bytes(&c), f32_slice_to_bytes(&s)))
 }
 
 fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -659,7 +607,7 @@ mod tests {
         let spec8 = ModelSpec::from_config_json(cfg8).unwrap();
         let store = SafetensorsStore::empty();
         let packer8 = WeightPacker::new(&store, &spec8);
-        let (rc, rs) = packer8.build_rope_tables(2);
+        let (rc, rs) = packer8.build_rope_tables(2).unwrap();
         let read_f32 = |b: &[u8], i: usize| {
             f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
         };
@@ -701,7 +649,7 @@ mod tests {
         assert_eq!(spec27.gdn_qkvz_dim(), 16384);
         assert_eq!(spec27.gdn_ba_dim(), 128);
         let packer27 = WeightPacker::new(&store, &spec27);
-        let (rc27, rs27) = packer27.build_rope_tables(2);
+        let (rc27, rs27) = packer27.build_rope_tables(2).unwrap();
         assert!((read_f32(&rc27, 128) - 1.0f32.cos()).abs() < 1e-6);
         assert!((read_f32(&rc27, 128 + 16) - 1.0f32.cos()).abs() < 1e-6);
         assert_eq!(read_f32(&rc27, 128 + 32), 1.0);
@@ -710,7 +658,7 @@ mod tests {
         // A table long enough to be filled by several threads is bit-identical to the
         // position-by-position formula, at every row (the tables decide token exactness).
         let lmax = 5000usize;
-        let (rc, rs) = packer27.build_rope_tables(lmax);
+        let (rc, rs) = packer27.build_rope_tables(lmax).unwrap();
         let (theta, rot) = (spec27.rope_theta, spec27.rotary_dim as usize);
         let np = rot / 4;
         for pos in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 4999] {

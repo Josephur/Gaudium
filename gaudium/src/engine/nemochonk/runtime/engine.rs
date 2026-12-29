@@ -22,7 +22,7 @@ use crate::engine::mem_report::MemReport;
 use crate::engine::multi_card::lane_spread::{LaneSpread, LANE_SPREAD_ENV};
 use crate::engine::multi_card::telemetry::{reported_job, ReportedFeed};
 use crate::engine::nemochonk::cards::decode_stage_join::packed::{parse_packed_step_env, PACKED_MAX_ROWS, PACKED_STEP_ENV};
-use crate::engine::nemochonk::cards::pci::{parse_pci_list, resolve_pci_cards, PciAddr};
+use crate::engine::nemochonk::cards::pci::{parse_pci_list, PciAddr};
 use crate::engine::nemochonk::cards::placement::{
     BlockWorkspace, CardBudget, PlacementPlan, SpecPlacementOpts,
 };
@@ -474,18 +474,11 @@ pub const NEMOCHONK_MAX_CTX: u64 = 1_048_576;
 /// Resolves the ordered PCI card list from an explicit `--cards` option, `GAUDIUM_CARDS`, or
 /// `IG_PCI` (whitespace- or comma-separated).
 pub fn resolve_cards_list(explicit: Option<&str>) -> Result<String, String> {
-    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(s.split_whitespace().collect::<Vec<_>>().join(","));
-    }
-    for env_key in ["GAUDIUM_CARDS", "IG_PCI"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let joined = val.split_whitespace().collect::<Vec<_>>().join(",");
-            if !joined.is_empty() {
-                return Ok(joined);
-            }
-        }
-    }
-    Err("NemoChonk requires --cards <pci0[,pci1,...]> (or GAUDIUM_CARDS / IG_PCI)".into())
+    let blank = |s: &str| s.trim().is_empty();
+    crate::engine::multi_card::pci::named_cards(explicit.filter(|s| !blank(s)))
+        .or_else(|| std::env::var("IG_PCI").ok().filter(|s| !blank(s)))
+        .map(|list| list.split_whitespace().collect::<Vec<_>>().join(","))
+        .ok_or_else(|| "NemoChonk requires --cards <pci0[,pci1,...]> (or GAUDIUM_CARDS / IG_PCI)".into())
 }
 
 /// Resolved multi-card launch plan produced before opening any card.
@@ -852,23 +845,11 @@ pub(crate) fn plan_with_readers(
             b
         }
         None => {
-            let resolved = resolve_pci_cards(&cards)?;
-            let mut out = Vec::with_capacity(resolved.len());
-            for info in resolved {
-                let dram = info
-                    .probe_hw()
-                    .map(|p| p.dram_size_bytes)
-                    .filter(|&b| b > 0)
-                    .ok_or_else(|| {
-                        format!(
-                            "card {} ({}) HBM size unavailable",
-                            info.pci,
-                            info.control_node.display()
-                        )
-                    })?;
-                out.push(CardBudget::from_dram_bytes(info.pci, dram, false));
-            }
-            out
+            let resolved = crate::engine::direct_hbm::resolve_pci_cards_dram(&cards)?;
+            resolved
+                .into_iter()
+                .map(|(info, dram)| CardBudget::from_dram_bytes(info.pci, dram, false))
+                .collect()
         }
     };
 
@@ -884,10 +865,14 @@ pub(crate) fn plan_with_readers(
     )?;
     let state = spec.default_state_opts(max_ctx, lanes as u64)
         .with_cache_formats(kv_format, indexer_format);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let border_buffers = crate::engine::nemochonk::cards::direct_stage::border_buffers_from_env()?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let border_buffers = 1;
     let placement = crate::engine::nemochonk::cards::placement::plan_direct(spec, SpecPlacementOpts {
         state, max_step_rows, tile_rows, prefix_slots: 0,
         include_vision: vision_patches.is_some(), include_mtp,
-        kernel_code_bytes_per_card: 16 << 20, border_buffers: 2,
+        kernel_code_bytes_per_card: 16 << 20, border_buffers,
     }, budgets, readers, vision_patches.unwrap_or(0), formats, options.tiles)?;
     for stage in &placement.stages {
         validate_lookup_rows(lookup_max, stage.step_rows)?;
@@ -904,31 +889,6 @@ pub(crate) fn plan_with_readers(
                 return Err(format!(
                     "stage {} [{}] {PREFILL_TILE_ENV}={tile_rows} ({PREFILL_SLOT_H_ENV}={prefill_slot_h}) at max_ctx={max_ctx} needs ~{} prefill command pages (+ {reserve} reserve) > {pool} command-page pool; use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1, {PREFILL_TILE_ENV}=2048, {PREFILL_TILE_ENV}=auto or max_ctx<=262144",
                     s.rank, s.pci, p.prefill,
-                ));
-            }
-        }
-    }
-    // On multi-card large tiles (`tile_rows > 1024`), also verify before opening any card that
-    // the separate 2-bank transport buffer (`BorderBanksLayout`) fits inside card HBM headroom.
-    // TODO(rusty-bends-overhaul): fail closed before card open if stage HBM + separate 2-bank
-    // border banks exceeds usable_hbm_bytes.
-    if cards.len() > 1 && tile_rows > NEMOCHONK_TILE_ROWS {
-        for s in &placement.stages {
-            let banks = usize::from(s.rank > 0) + usize::from(s.rank + 1 < placement.stages.len());
-            let tile_bank_bytes = placement
-                .border_token_bytes
-                .saturating_mul(u64::from(tile_rows))
-                .next_multiple_of(128);
-            let extra_border_banks = tile_bank_bytes.saturating_mul(2 * banks as u64).next_multiple_of(4096);
-            let need = s.total_hbm_bytes.saturating_add(extra_border_banks);
-            if need > s.usable_hbm_bytes {
-                return Err(format!(
-                    "stage {} [{}] large-tile T={tile_rows} requires {:.2} GiB (incl. {:.0} MiB 2-bank border transport) > {:.2} GiB usable HBM",
-                    s.rank,
-                    s.pci,
-                    need as f64 / (1u64 << 30) as f64,
-                    extra_border_banks as f64 / (1u64 << 20) as f64,
-                    s.usable_hbm_bytes as f64 / (1u64 << 30) as f64,
                 ));
             }
         }
@@ -965,6 +925,25 @@ pub struct NemoChonkEngine {
 
 pub use super::scheduler::host::PersistenceStats;
 
+pub(crate) fn build_spec_info(
+    drafter_kind: DrafterKind,
+    builtin_mtp_depth: usize,
+) -> Option<SpecInfo> {
+    let k = drafter_kind.max_draft_k().max(builtin_mtp_depth);
+    let method = if builtin_mtp_depth > 0 {
+        "mtp"
+    } else {
+        drafter_kind.label()
+    };
+    (k > 0).then(|| SpecInfo {
+        method,
+        draft_k: vec![k as u64],
+        samples: super::drafter::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: None,
+    })
+}
+
 impl NemoChonkEngine {
     /// Live counters for this pipeline, including writes completed since the last reply.
     pub fn persistence_stats(&self) -> Option<PersistenceStats> {
@@ -989,22 +968,8 @@ impl NemoChonkEngine {
         }
         let prefix = PrefixTracker::new(scheduler_cfg.max_lanes, scheduler_cfg.tile_rows);
         let pace = LanePace::new(scheduler_cfg.max_lanes);
-        let k = drafter
-            .kind()
-            .max_draft_k()
-            .max(scheduler_cfg.builtin_mtp_depth);
-        let method = if scheduler_cfg.builtin_mtp_depth > 0 {
-            "mtp"
-        } else {
-            drafter.kind().label()
-        };
-        let spec_info = (k > 0).then(|| SpecInfo {
-            method,
-            draft_k: vec![k as u64],
-            samples: true,
-            tree: None,
-            drafter_matrix: None,
-        });
+        let spec_info = build_spec_info(drafter.kind(), scheduler_cfg.builtin_mtp_depth);
+        let speculative_enabled = spec_info.is_some();
         Self {
             spec,
             cluster,
@@ -1015,7 +980,7 @@ impl NemoChonkEngine {
             pace,
             ledger,
             spec_info,
-            speculative_enabled: k > 0,
+            speculative_enabled,
             vision_spec: None,
             vision_limits: None,
             pending_images: Vec::new(),
@@ -1355,6 +1320,11 @@ impl Placed {
         self.plan.placement.stages.iter().map(|s| s.total_hbm_bytes).collect()
     }
 
+    /// The HBM a load may plan on each of those cards.
+    pub(crate) fn per_card_usable(&self) -> Vec<u64> {
+        self.plan.placement.stages.iter().map(|s| s.usable_hbm_bytes).collect()
+    }
+
     /// The HBM the load reserves on the card that holds the most of it.
     pub(crate) fn card_bytes(&self) -> u64 {
         self.plan.placement.stages.iter().map(|s| s.total_hbm_bytes).max().unwrap_or(0)
@@ -1488,6 +1458,10 @@ pub(crate) fn open_live_for_alias(
     direct_nic: Option<&Path>,
     model_label: &str,
 ) -> Result<Box<dyn GenEngine>, String> {
+    // TODO(rusty-bends-overhaul): a single-card queue lease never reaches a multi-card NemoChonk launch.
+    if grant.is_some() && parse_pci_list(&resolve_cards_list(cfg.cards.as_deref())?)?.len() > 1 {
+        return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
+    }
     let prefill_buckets = prefill_buckets_from_env()?;
     // Before any card opens: the cards read the same variable and refuse the same values.
     let lane_spread = LaneSpread::from_env()?;
@@ -1809,7 +1783,7 @@ impl GenEngine for NemoChonkEngine {
                 if let Some(tok) = ev.as_token() {
                     let (ack, heard) = std::sync::mpsc::sync_channel(1);
                     if tok_tx.send((tok, at_once.then_some(ack))).is_ok() && at_once {
-                        let _ = heard.recv();
+                        let _ = crate::threads::recv(&heard);
                     }
                 } else if let LaneOut::Done(d) = ev {
                     *r_out.lock().unwrap() = Some((d.report, d.vision));
@@ -1840,7 +1814,7 @@ impl GenEngine for NemoChonkEngine {
             _ => None,
         };
 
-        let sched_res = std::thread::scope(|s| {
+        let sched_res = crate::threads::scope_result(|s| {
             let worker = s.spawn(move || {
                 if spec_on {
                     serve_single_with_vision(cluster, drafter, cfg, job, prefix, pace, vision_rt)
@@ -1870,12 +1844,16 @@ impl GenEngine for NemoChonkEngine {
                             }
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        #[cfg(feature = "openrattle-native")]
+                        if worker.is_finished() {
+                            break;
+                        }
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            worker
-                .join()
+            crate::threads::wait(worker)
                 .unwrap_or_else(|_| Err("NemoChonk scheduler thread panicked".into()))
         });
 

@@ -61,57 +61,93 @@ fn model_cap(positions: u64) -> u64 {
     (positions / KV_CHUNK).max(1) * KV_CHUNK
 }
 
-/// The memory of the card a load of `cfg` gets. The mock engine has one of the usual size, and so have
-/// host tests, whatever cards their machine has.
-pub(super) fn capacity(cfg: &ServerConfig) -> Result<Option<u64>, String> {
-    if cfg!(test) || cfg.mock_engine.is_some() {
+/// The PCI card list for alias `id` alone (plus whether `id` is NemoChonk), if it selects cards
+/// explicitly (`--cards`) or via environment (`GAUDIUM_CARDS`, plus `IG_PCI` for NemoChonk).
+/// Never inspects any other alias.
+fn cards_list_for(cfg: &ServerConfig, id: &str) -> Result<(Option<String>, bool), String> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let entry = cfg.models.iter().find(|m| m.id == id);
+    let is_nemochonk = own.and_then(|o| o.direct_family) == Some(ModelFamily::NemoChonk)
+        || direct::family_of(id) == Some(ModelFamily::NemoChonk)
+        || entry.is_some_and(|m| crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&m.dir).is_ok());
+    if let Some(explicit) = own.and_then(|o| o.cards.as_deref()) {
+        if is_nemochonk && !explicit.trim().is_empty() {
+            return Ok((Some(explicit.split_whitespace().collect::<Vec<_>>().join(",")), true));
+        }
+        return Ok((Some(explicit.to_owned()), is_nemochonk));
+    }
+    if is_nemochonk {
+        return crate::engine::nemochonk::runtime::engine::resolve_cards_list(None).map(|l| (Some(l), true));
+    }
+    Ok((std::env::var("GAUDIUM_CARDS").ok().filter(|s| !s.trim().is_empty()), false))
+}
+
+/// Whether the cards alias `id` names, if any, are PCI addresses at all. (Whether they are there is for
+/// [`capacity_for`].)
+pub(super) fn cards_well_formed(cfg: &ServerConfig, id: &str) -> bool {
+    cards_list_for(cfg, id).is_ok_and(|(list, _)| {
+        list.is_none_or(|l| crate::engine::multi_card::pci::parse_pci_list(&l).is_ok())
+    })
+}
+
+/// The stated user HBM (bytes) of the card(s) alias `id` in `cfg` gets. Uses only `id`'s own
+/// placement (never another alias's `--cards` list), takes the minimum when `id` spans cards,
+/// validates launcher substitutions (`{module}`) for every selected card of seat-launched families,
+/// and refuses any missing, unknown, duplicate, or unreadable selected card before device open.
+/// A machine without a readable default card is such an error too ([`default_capacity`]).
+// TODO(rusty-bends-overhaul): capacity resolution for `id` depends only on `id`'s own placement.
+pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, String> {
+    if cfg.mock_engine.is_some() {
         return Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES));
     }
-    match crate::media::probe::card_hbm() {
-        Ok(v) => Ok(v),
-        Err(single_err) => {
-            // Multi-card NemoChonk servers open one isolated worker per PCI address rather than
-            // opening a card in the coordinator process. Probe the minimum HBM across the
-            // explicitly configured PCI cards (or IG_PCI for a NemoChonk alias).
-            if let Some(hbm) = multi_card_pci_hbm(cfg) {
-                Ok(Some(hbm))
-            } else {
-                Err(single_err)
+    let (list, is_nemochonk) = cards_list_for(cfg, id)?;
+    match list.as_deref() {
+        Some(cards) => {
+            let (resolved, dram) = crate::engine::direct_hbm::pci_placement_for(cards)?;
+            if !is_nemochonk {
+                #[cfg(target_os = "linux")]
+                crate::engine::multi_card::seat::check_launch_for(
+                    std::env::var(crate::engine::multi_card::seat::LAUNCH).ok().as_deref(),
+                    &resolved,
+                )?;
+                #[cfg(not(target_os = "linux"))]
+                let _ = resolved;
             }
+            Ok(Some(dram))
         }
+        None => default_capacity(cfg),
     }
 }
 
-fn multi_card_pci_hbm(cfg: &ServerConfig) -> Option<u64> {
-    let explicit = cfg
-        .per_model
-        .iter()
-        .find_map(|(_, o)| o.cards.as_deref())
-        .map(str::to_owned);
-    let list = explicit.or_else(|| {
-        let has_nc = cfg.models.iter().any(|m| {
-            crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&m.dir).is_ok()
-        });
-        if has_nc {
-            crate::engine::nemochonk::runtime::engine::resolve_cards_list(None).ok()
-        } else {
-            None
-        }
-    })?;
-    let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&list).ok()?;
-    let resolved = crate::engine::nemochonk::cards::pci::resolve_pci_cards(&parsed).ok()?;
-    let mut min_dram = u64::MAX;
-    for info in resolved {
-        let dram = info.probe_hw().map(|p| p.dram_size_bytes).filter(|&b| b > 0)?;
-        min_dram = min_dram.min(dram);
+/// The stated user HBM (bytes) of this process's default card. A server never goes on without it: `None`
+/// stands for a plan without a size, which only offline planning makes.
+// TODO(rusty-bends-overhaul): every live check of a load (start, restore, registration, change of context or
+// formats, model screen) gets the size of a card that is there or an error, never a skipped HBM check.
+pub(super) fn default_capacity(cfg: &ServerConfig) -> Result<Option<u64>, String> {
+    if cfg.mock_engine.is_some() {
+        return Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES));
     }
-    (min_dram < u64::MAX).then_some(min_dram)
+    use crate::engine::direct_hbm::{card_dram_for, Placement, NO_CARD};
+    card_dram_for(Placement::Default)?.map(Some).ok_or_else(|| NO_CARD.into())
 }
 
 /// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served
 /// without the images it has by default, if so.
 pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String> {
-    check_on(cfg, id, capacity(cfg)?).map(|c| c.images_left_out)
+    check_with(cfg, id, capacity_for(cfg, id))
+}
+
+/// [`check`] with a pre-probed card HBM result so wrong options are reported before an
+/// ambiguous multi-card control-node error, while valid options still fail closed on it.
+pub(super) fn check_with(
+    cfg: &ServerConfig,
+    id: &str,
+    cap: Result<Option<u64>, String>,
+) -> Result<Option<String>, String> {
+    let checked = check_on(cfg, id, cap.clone().ok().flatten())?;
+    // (a wrong option is told first: it needs no card)
+    cap?;
+    Ok(checked.images_left_out)
 }
 
 /// Refuses a change that leaves the widths of `--draft-k` without a drafter. `cfg` is the whole configuration of the
@@ -130,29 +166,36 @@ pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
 
 /// What a passed check knows of the load.
 struct Checked {
-    /// The device memory of the load was planned in full. A graph engine plans it only while it loads,
-    /// so there a passed check does not promise that the size fits.
+    /// The device memory of the load was planned in full, which the Direct owner of an alias does.
+    /// Without one a passed check does not promise that the size fits.
     planned: bool,
     images_left_out: Option<String>,
 }
 
 fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, String> {
-    let mut cfg = cfg.clone();
-    let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
-    crate::nic::options::set_several_models(serves_several_models(&cfg));
-    let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
-    let ctx = served_max_ctx(&cfg, id, &dir);
-    vision_serve_of(&cfg, id, &dir, ctx)?;
-    if direct || cfg.mock_engine.is_some() {
-        let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
-        return Ok(Checked { planned: direct, images_left_out });
-    }
-    let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
-    match crate::engine::launch_check(&engine, hbm) {
-        Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
-        // a plan that cannot be made here is reported by the load, as at a start
-        _ => Ok(Checked { planned: false, images_left_out: None }),
-    }
+    crate::nic::options::planned_apart(|| {
+        let mut cfg = cfg.clone();
+        let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
+        crate::nic::options::set_several_models(serves_several_models(&cfg));
+        let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
+        if let Ok(spec) = ModelText::open(&dir).and_then(|t| t.spec()) {
+            if !embed_settings_of(&cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
+                ctx_budget::CtxBudget::of(&cfg, id).per_slot()?;
+            }
+        }
+        let ctx = served_max_ctx(&cfg, id, &dir);
+        vision_serve_of(&cfg, id, &dir, ctx)?;
+        if direct || cfg.mock_engine.is_some() {
+            let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
+            return Ok(Checked { planned: direct, images_left_out });
+        }
+        let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
+        match crate::engine::launch_check(&engine, hbm) {
+            Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
+            // a plan that cannot be made here is reported by the load, as at a start
+            _ => Ok(Checked { planned: false, images_left_out: None }),
+        }
+    })
 }
 
 /// The contexts a model offers, and what is known about them before a load.
@@ -194,7 +237,7 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits 
             let sizes = (1..=tries).map(|i| fits + chunks * i / (tries + 1) * KV_CHUNK);
             let answers: Vec<_> = std::thread::scope(|scope| {
                 let asked: Vec<_> = sizes.map(|n| (n, scope.spawn({ let admit = &admit; move || admit(n) }))).collect();
-                asked.into_iter().map(|(n, t)| (n, t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))).collect()
+                asked.into_iter().map(|(n, t)| (n, crate::joined(t.join()))).collect()
             });
             for (n, answer) in answers {
                 match answer {
@@ -214,7 +257,7 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits 
 pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Result<String, String> {
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
-    let hbm = capacity(base)?;
+    let hbm = capacity_for(base, &m.id)?;
     let cap = cap_of(base, &m.id, offered(base, &m.id, &m.dir));
     let planned = AtomicBool::new(true);
     // (what each size it tries would leave out is no news: no load has that size)
@@ -256,5 +299,138 @@ fn every_size_up_to_the_models_own_limit_is_offered() {
     assert_eq!(none, Limits { stops: vec![k, 2 * k, 4 * k], fits: 0, reason: Some("no".into()) });
     assert_eq!(limits(k, under(k)), Limits { stops: vec![k], fits: k, reason: None });
     assert_eq!([100, 3 * k + 1].map(model_cap), [k, 3 * k]);
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use crate::engine::direct_hbm::{with_test_probes, TestFixture, SCAL_OVERHEAD, TEST_CARD_BYTES};
+    use std::path::PathBuf;
+
+    fn server_cfg(entries: &[(&str, Option<&str>)]) -> ServerConfig {
+        let mut cfg = crate::server::http_tests::embed_http_tests::build_embed_harness(
+            &[("seed", true, Some("last"))],
+            4096,
+            64,
+            1,
+            Vec::new(),
+            None,
+        )
+        .server_config();
+        cfg.mock_engine = None;
+        cfg.models.clear();
+        cfg.per_model.clear();
+        for &(id, cards) in entries {
+            cfg.models.push(ModelSpecEntry {
+                id: id.into(),
+                dir: PathBuf::from(format!("/nonexistent/{id}")),
+            });
+            cfg.per_model.push((
+                id.into(),
+                ModelRunOptions {
+                    cards: cards.map(str::to_owned),
+                    ..Default::default()
+                },
+            ));
+        }
+        cfg
+    }
+
+    /// Two disjoint aliases resolve their own cards independently; an unplaced alias never
+    /// borrows another alias's PCI list; unequal spanning cards take the minimum; missing devices
+    /// and missing control nodes fail closed; and the existing single-card route keeps working.
+    #[test]
+    fn per_alias_capacity_isolates_disjoint_aliases_and_rejects_missing_devices() {
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+
+        let multi = TestFixture::from_cards(
+            &[
+                ("01:00.0", 0, Some(card96)),
+                ("02:00.0", 1, Some(card48)),
+                ("03:00.0", 2, None),
+            ],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(multi, || {
+            let cfg = server_cfg(&[
+                ("big", Some("01:00.0")),
+                ("small", Some("02:00.0")),
+                ("span", Some("01:00.0,02:00.0")),
+                ("unplaced", None),
+                ("missing", Some("09:00.0")),
+                ("dead", Some("03:00.0")),
+            ]);
+            assert_eq!(capacity_for(&cfg, "big"), Ok(Some(card96)));
+            assert_eq!(capacity_for(&cfg, "small"), Ok(Some(card48)));
+            assert_eq!(capacity_for(&cfg, "span"), Ok(Some(card48)));
+            assert!(capacity_for(&cfg, "unplaced").unwrap_err().contains(ambiguous));
+            let p_miss = crate::engine::multi_card::pci::PciAddr::parse("09:00.0").unwrap().canonical();
+            let p_dead = crate::engine::multi_card::pci::PciAddr::parse("03:00.0").unwrap().canonical();
+            let miss = capacity_for(&cfg, "missing").unwrap_err();
+            assert!(miss.contains(&p_miss) && miss.contains("not found"), "{miss}");
+            let dead = capacity_for(&cfg, "dead").unwrap_err();
+            assert!(dead.contains(&p_dead) && dead.contains("HBM size unknown"), "{dead}");
+
+            // `launch_checks_with` evaluates each alias against its own card: a 60 GiB route
+            // fits `big` (96 GiB) and is refused ONLY for `small` (48 GiB).
+            let disjoint = server_cfg(&[("big", Some("01:00.0")), ("small", Some("02:00.0"))]);
+            let need = 60 * G;
+            let routes = direct::Comparison::Aliases(std::collections::BTreeMap::from([
+                ("big".into(), direct::Route::Qwen4 { h6: "h6".into(), profile: None, bytes: need }),
+                ("small".into(), direct::Route::Qwen4 { h6: "h6".into(), profile: None, bytes: need }),
+            ]));
+            let refused = launch_checks_with(&disjoint, Some(&routes), &capacity_for).unwrap();
+            assert_eq!(refused.keys().collect::<Vec<_>>(), vec!["small"]);
+            assert!(!refused.contains_key("big"));
+
+            // A missing card on one alias fails closed before any device open and names the alias.
+            let broken = server_cfg(&[("big", Some("01:00.0")), ("missing", Some("09:00.0"))]);
+            let broken_routes = direct::Comparison::Aliases(std::collections::BTreeMap::from([
+                ("big".into(), direct::Route::Qwen4 { h6: "h6".into(), profile: None, bytes: 1 }),
+                ("missing".into(), direct::Route::Qwen4 { h6: "h6".into(), profile: None, bytes: 1 }),
+            ]));
+            let err = launch_checks_with(&broken, Some(&broken_routes), &capacity_for).unwrap_err();
+            assert!(
+                err.contains("missing") && err.contains(&p_miss) && err.contains("not found"),
+                "expected alias name and missing PCI error, got: {err}"
+            );
+        });
+
+        // Existing single-card route (no --cards): resolves the host's single card cleanly,
+        // reflects driver-reordered sizes on the same control node, and refuses an explicit
+        // missing --cards instead of borrowing the default card.
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(64 * G + SCAL_OVERHEAD))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            let p_miss = crate::engine::multi_card::pci::PciAddr::parse("09:00.0").unwrap().canonical();
+            let cfg = server_cfg(&[("plain", None), ("missing", Some("09:00.0"))]);
+            assert_eq!(capacity_for(&cfg, "plain"), Ok(Some(64 * G + SCAL_OVERHEAD)));
+            assert!(capacity_for(&cfg, "missing").unwrap_err().contains(&p_miss));
+        });
+        let reordered = TestFixture::from_cards(
+            &[("02:00.0", 0, Some(card48))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(reordered, || {
+            let cfg = server_cfg(&[("plain", None)]);
+            assert_eq!(capacity_for(&cfg, "plain"), Ok(Some(card48)));
+        });
+
+        // Missing default control node fails closed before any device open.
+        let missing_ctrl = TestFixture::from_cards(
+            &[],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD99"))),
+        );
+        with_test_probes(missing_ctrl, || {
+            let cfg = server_cfg(&[("plain", None)]);
+            let err = capacity_for(&cfg, "plain").unwrap_err();
+            assert!(err.contains("accel_controlD99") && err.contains("did not answer"), "{err}");
+        });
+    }
 }
 

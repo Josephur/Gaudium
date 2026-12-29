@@ -48,8 +48,7 @@ gaudium --generate --model <E-size dir> --kernels <dir> --audio clip.wav [--audi
 - `--audio-max-tokens <N>`: audio soft tokens one request may hold (default with `--audio`: 750,
   one 30 s clip; 0: no audio input). The encoder's buffers are planned for the longest clip this
   allows; a clip or a request that does not fit is refused with both numbers.
-- The clips' soft tokens land in the image path's feature buffer, so an audio run plans the image
-  path too (`--vision-max-patches`, default 4096 then).
+- An audio run plans the image path too (`--vision-max-patches`, default 4096 then).
 - `--dump-audio-emb <file>`: the clips' soft tokens as the decoder reads them (tokens x hidden,
   raw BF16), for comparison with a reference.
 
@@ -58,22 +57,12 @@ on audio prompts as on text and image prompts (measured below).
 
 ## How it runs
 
-- Host: WAV decoding, resampling and the log-mel frontend (`gaudium/src/audio/`), the clip's
-  stage-1 tap rows and the stage-2 gather table (`engine/gemma4_audio.rs`).
-- Card, three recipes per clip size (`engine/gemma4_audio_graphs.rs`): the two subsampling stages
-  as GEMMs (stage 2 gathers its neighbours' rows by the host's table), one generic encoder layer
-  launched once per layer (banded attention with a distance term: `gaudium_ga_relattn`; causal
-  depthwise convolution: `gaudium_ga_dwconv`), the output projection and the embedder written
-  straight into the feature buffer at the clip's column.
-- A clip runs in recipes of its token count rounded up to 8 rows (fewer recipes to compile); the
-  encoder is causal, so the rows behind the clip change nothing in front of them and land in the
-  feature buffer's padding columns. Media are encoded in prompt order, so the next image or clip
-  overwrites them.
+- Host: WAV decoding, resampling and the log-mel frontend (`gaudium/src/audio/`).
+- Media are encoded in prompt order.
 - Audio rows are causal in the decoder (only images attend their block both ways); at a soft-token
   row the per-layer input gathers the pad id, as the reference does.
 - The 12B: the host cuts the clip into frames of 640 samples (the last zero-padded, as its
-  processor pads it); one recipe of 256 rows (BF16 frames, the weightless norm in f32 with one
-  rounding, the projection to 3840) runs once per 256 soft tokens into the feature buffer.
+  processor pads it).
 - The 12B on Direct-SCAL (`--g4-direct`, `engine/gemma4/direct/image.rs`, `engine/direct_audio.rs`):
   the same reader, frames, limits and pairing of clips with placeholder runs. The host rounds the
   frames to BF16 and norms them; the card runs the projection, one more matrix (4.7 MiB) in the
@@ -219,4 +208,4 @@ on one thread, on the same card with the driver 1.24.1; "now" is Direct with the
 - Not measured: more than 2,500 tokens around a clip.
 
 ## Not yet
-- `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.
+- Longer contexts (> 2,500 tokens around a clip) are not yet measured. (Direct Gemma 4 audio compiles no Synapse recipes; `--build-cache` is retired.)

@@ -26,7 +26,7 @@ use super::{ModelSpec, KV_CHUNK};
 use crate::engine::qwen3::spec::dspine::DSpineCfg;
 use crate::engine::qwen3::spec;
 pub(crate) use drafter::Drafter;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 // The 27B checkpoint's native RoPE limit. Each attention page is four
 // 4,096-row KV heads. The draft is a sliding-window model.
 use super::{
@@ -127,13 +127,13 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>) -> Vec<(u32, Grap
     // Select the replay nodes by their registered kind. Each ELF is
     // authenticated separately against the Direct catalog before use.
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
-    let mut graphs = vec![(1, super::build_decode_step_graph(s, ctx, 1, &hs))];
+    let mut graphs = vec![(1, super::build_decode_step_graph_ir(s, ctx, 1, &hs))];
     for w in [8, 16] {
         // (every verify width runs in the 16 slots of the convolution's rows)
         let g = match dc {
             Some(d) if w > d.rows() => continue,
             Some(d) => d.step(s, ctx, w.into(), 16, &hs),
-            None => spec::build_spec_step_graph(s, ctx, 1, w.into(), 16, None, &hs),
+            None => spec::build_spec_step_graph_ir(s, ctx, 1, w.into(), 16, None, &hs),
         };
         graphs.push((w, g));
     }
@@ -162,7 +162,7 @@ fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>, rows: u64) -> Grap
 }
 
 fn tile_with(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>, rows: u64, deep: usize) -> GraphBuilder {
-    use crate::synapse::ffi::SynDataType::{Bf16, Float, Int32};
+    use crate::graph::DataType::{Bf16, Float, Int32};
 
     let mut g = GraphBuilder::new("direct_prompt".to_owned());
     let table = g.add_persistent_tensor("embed_table", Bf16, &[s.hidden, s.vocab]);
@@ -214,11 +214,13 @@ mod sides;
 pub(crate) use engine::serving_lanes;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::{admit_load, admitted_formats, qualify as qualify_target, with_values};
+#[cfg(test)]
+pub(crate) use engine::loaded_spec_info_for_test;
 use engine::{Ask, Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{
     label,
-    descriptor, kept_config, with_commands, load_with_transport, park_told, plain_descriptor, request_widths, seed_descriptor,
+    descriptor, kept_config, with_commands, load_with_transport, park_told, plain_descriptor, plain_report, request_widths, seed_descriptor,
     seed_request_widths, serving_plans,
 };
 pub use nic::nic_profile;

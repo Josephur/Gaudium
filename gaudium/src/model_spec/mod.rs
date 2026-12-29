@@ -10,8 +10,10 @@ use std::path::Path;
 
 use crate::json::{parse_json, JsonValue};
 
+mod declared;
 mod families;
 mod helpers;
+pub mod nemochonk;
 mod parse;
 mod types;
 mod validate;

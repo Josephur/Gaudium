@@ -3,7 +3,7 @@
 
 use crate::{
     engine::{
-        direct_close::{Failed, Left, Repeats, Teardown},
+        direct_close::{both, Failed, Left, Repeats, Teardown},
         direct_owner, mem_report::MemReport, EngineConfig, FeedHead, GenEngine, GenParams,
         GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneSteps, LaneView,
     },
@@ -13,6 +13,7 @@ use crate::{
     model_spec::ModelSpec,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
+use gaudium_base::process::Stdio;
 use std::{
     fs::File,
     io,
@@ -21,7 +22,6 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -252,7 +252,7 @@ pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<
     let mut srv = S::open_with_parent(o.cfg, o.h6, o.lanes, o.parent)?;
     let served = serve(&mut srv);
     let closed = srv.close(*served.as_ref().unwrap_or(&Left::Whole));
-    served.and(closed.map_err(|e| format!("Direct batch close: {e}")))
+    both(served.map(drop), closed.map_err(|e| format!("Direct batch close: {e}"))).map_err(|e| e.to_string())
 }
 
 use super::direct_batch_pick::{Control, HostRows, LANE_DRAFTS, LIST, ROW};
@@ -264,7 +264,7 @@ use super::direct_wire::{bad, Link};
 use super::lane_reuse::LaneHomes;
 use super::listed_pick;
 use super::rope::RopeScaling;
-use super::qwen3::spec::readout::SpecInfo;
+use super::shared::spec::SpecInfo;
 use crate::verified::VisDevice;
 
 mod client;

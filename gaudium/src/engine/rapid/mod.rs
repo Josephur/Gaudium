@@ -244,7 +244,7 @@ impl Session {
 
     // TODO(rusty-bends-overhaul): a refused or expired queue grant cannot start another experiment.
     fn gate(&self, event: &str) -> Result<(), String> {
-        let status = std::process::Command::new(&self.queue)
+        let status = gaudium_base::process::Command::new(&self.queue)
             .arg(event)
             .status()
             .map_err(|e| format!("queue {event}: {e}"))?;
@@ -350,8 +350,7 @@ fn event(line: &str) {
 
 /// The transport banks a stage opens beside its arena, counted as the worker counts them.
 fn border_banks(a: &StageArenaPlan) -> Result<u64, String> {
-    let wanted = std::env::var_os(ASYNC_BORDERS_ENV);
-    let buffers = border_buffers_wanted(wanted.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
+    let buffers = border_buffers_from_env()?;
     Ok(BorderBanksLayout::plan(a, buffers)?.map_or(0, |x| x.total_bytes))
 }
 
@@ -802,6 +801,73 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use crate::engine::multi_card::worker::{read_cmd, read_reply, write_cmd, write_reply, WorkerCmd, WorkerReply};
 
+    #[test]
+    fn every_shared_rapid_entry_point_is_feature_gated() {
+        // scored, picked, pinned_kernel, bound_kernel, handed, stage_arena, check_worker,
+        // install and worker each have one caller. The dead-code check catches their loss.
+        // Add them here if they gain a second caller.
+        let sites = [
+            (
+                "prefill cache",
+                include_str!("../nemochonk/cards/prefill_cache/compile.rs"),
+                None,
+            ),
+            (
+                "joined decode",
+                include_str!("../nemochonk/cards/decode_stage_join/compile.rs"),
+                None,
+            ),
+            (
+                "wide MoE decode",
+                include_str!("../nemochonk/cards/decode_cache/wide_moe.rs"),
+                None,
+            ),
+            (
+                "chained prefill",
+                include_str!("../nemochonk/cards/direct_stage/prefill_chain.rs"),
+                None,
+            ),
+            (
+                "stage open",
+                include_str!("../nemochonk/cards/direct_stage/backend/open.rs"),
+                Some(["\"schedule\",", "\"prewarm\","]),
+            ),
+        ];
+        for (site, source, open_settings) in sites {
+            let hook = if open_settings.is_some() {
+                "rapid::opened("
+            } else {
+                "rapid::issue("
+            };
+            let calls: Vec<_> = source.match_indices(hook).collect();
+            assert_eq!(
+                calls.len(),
+                open_settings.map_or(1, |settings| settings.len()),
+                "{site}: {hook}"
+            );
+            for (index, (at, _)) in calls.into_iter().enumerate() {
+                let (previous, statement) = source[..at].rsplit_once('\n').unwrap();
+                assert!(
+                    !statement.trim_start().starts_with("//"),
+                    "{site}: {hook} is commented out"
+                );
+                assert_eq!(
+                    previous.lines().next_back().map(str::trim),
+                    Some(r#"#[cfg(feature = "rapid-stage")]"#),
+                    "{site}: {hook} needs its feature gate"
+                );
+                if let Some(settings) = open_settings {
+                    let args = source[at + hook.len()..].trim_start();
+                    assert!(
+                        args.starts_with(settings[index]),
+                        "{site}: expected {}",
+                        settings[index]
+                    );
+                }
+            }
+        }
+    }
+
     /// Rapid cannot replace a kernel its file's list leaves out: it would not know the pin.
     #[test]
     fn the_pin_lists_name_every_pinned_kernel_of_their_file() {
@@ -810,8 +876,8 @@ mod tests {
             include_str!("../nemochonk/sparse/kernels.rs"),
         ] {
             let mut declared: Vec<&str> = source
-                .match_indices(": Kernel = Kernel {")
-                .map(|(at, _)| source[..at].rsplit(' ').next().unwrap())
+                .match_indices(": Kernel =")
+                .map(|(at, _)| source[..at].split_whitespace().next_back().unwrap())
                 .collect();
             let list = source.split_once("fn rapid_pins()").expect("the list").1;
             let list = list.split_once('{').unwrap().1.split_once(".into_iter()").unwrap().0;

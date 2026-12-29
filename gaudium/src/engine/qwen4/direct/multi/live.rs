@@ -22,7 +22,7 @@ mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
-use crate::engine::{direct_close::Failed, direct_experts::reports, qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS};
+use crate::engine::{direct_close::{both, Failed}, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -36,10 +36,8 @@ use crate::{
     live_report::LiveReporter,
     safetensors::SafetensorsStore,
 };
-use g2cf_exec::{
-    runtime::dag::{DagConfig, RunReport as Ran},
-    tpc::H6_BYTES,
-};
+use g2cf_exec::runtime::dag::{DagConfig, DagReservation, RunReport as Ran};
+use crate::engine::shared::session_size;
 use std::time::Instant;
 pub(in crate::engine::qwen4::direct) use taps::Taps;
 
@@ -1323,7 +1321,7 @@ impl Session<'_, '_> {
         }
         let active_rows = valid.unwrap_or(t);
         // TODO(rusty-bends-overhaul): the reader ends inside the step, also when a program fails.
-        let (done, ahead) = std::thread::scope(|scope| {
+        let (done, ahead) = crate::threads::scope(|scope| {
             let reader = next.map(|tokens| {
                 let mut ctx = l.ctx.clone();
                 ctx.advance(&input[..valid.unwrap_or(t)]);
@@ -1337,8 +1335,8 @@ impl Session<'_, '_> {
                 marked.into_iter().for_each(|m| m.finish(&format!("a lane's own step of {t} rows")));
                 Ok(())
             })();
-            (done, reader.and_then(|r| r.join().ok()).flatten())
-        });
+            (done, reader.and_then(|r| crate::threads::wait(r).ok()).flatten())
+        })?;
         done?;
         self.ahead = ahead;
         if let Some(st) = self.steer.as_mut().filter(|st| st.verify && (valid.is_some() || st.arena.slots == 1)) {
@@ -1568,7 +1566,7 @@ impl Chosen {
             _ => &[512, 128],
         };
         let likely = [1, 2, 4, 8, 32, 64].into_iter().chain(extra.iter().copied());
-        widths.ahead(&likely.map(|t| (t, false)).collect::<Vec<_>>());
+        widths.ahead(&likely.map(|t| (t, false)).collect::<Vec<_>>())?;
         let mut plans = [1, 2, 4, 8].into_iter().map(|t| widths.plan((t, false))).collect::<std::result::Result<Vec<_>, _>>()?;
         // The order in which rows are added decides the last bits of a reply, a prompt tile only how fast
         // it is read: room for the first comes before the tiles.
@@ -1647,6 +1645,7 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
 impl Setup {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn build(
         spec: &ModelSpec,
@@ -1660,7 +1659,23 @@ impl Setup {
         steer: Option<&crate::engine::direct_steer::SteerPlan>,
         batch: Option<WidePrompt>,
     ) -> Result<Self> {
-        let limit = hbm_limit()?;
+        Self::build_within(hbm_limit()?, spec, pins, dir, max_ctx, taps, site, slots, parked, steer, batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine::qwen4::direct) fn build_within(
+        limit: u64,
+        spec: &ModelSpec,
+        pins: &Path,
+        dir: Option<&Path>,
+        max_ctx: u64,
+        taps: Option<&DirectPlan>,
+        site: Option<&Site>,
+        slots: u64,
+        parked: kept::Parked,
+        steer: Option<&crate::engine::direct_steer::SteerPlan>,
+        batch: Option<WidePrompt>,
+    ) -> Result<Self> {
         let steer_layer = steer.map(|s| s.layer);
         let steer_slots = u32::from(steer.is_some());
         let steer_max = |plans: &[RowsPlan], blk: Option<&block::Objects>| -> u64 {
@@ -2017,7 +2032,7 @@ fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &P
         }
         Ok::<_, Box<dyn std::error::Error>>(lib)
     };
-    let libraries = in_parallel(plans, |p| library(p).map_err(|e| e.to_string())).into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
+    let libraries = in_parallel(plans, |p| library(p).map_err(|e| e.to_string()))?.into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
     Ok((in_place, libraries))
 }
 
@@ -2074,6 +2089,7 @@ struct Memory {
     /// Bytes of one kept prompt position.
     slot: u64,
     config: DagConfig,
+    taken: DagReservation,
     report: MemReport,
     /// Several lanes have the room to add in the order of the prompt tiles.
     ordered: bool,
@@ -2098,7 +2114,7 @@ impl Memory {
         // (max rows, dose slots) for activation steering ((0, 0): steering off).
         steer: (u64, u32),
     ) -> Result<Self> {
-        use super::super::decode::{COMPACT, SETUP};
+        use super::super::decode::{reserved, scal_lines};
         use crate::verified::HbmCat::*;
         let layout = &plans.first().ok_or("missing target widths")?.layout;
         let banks = packed::catalog(&plans[0])?;
@@ -2172,8 +2188,8 @@ impl Memory {
         let config = DagConfig {
             hbm_bytes,
             shared_bytes: arena,
-        }
-        .validate_compact()?;
+        };
+        let taken = reserved(config)?;
         let mut report = MemReport::new();
         for (cat, part, label, bytes) in [
             (CatWeights, "target", "weights and tables", layout.weights),
@@ -2199,17 +2215,11 @@ impl Memory {
             ),
             (CatOther, "reset", "zero source", reset::BYTES),
             (CatOther, "model", "page padding", config.hbm_bytes - used),
-            (
-                CatOther,
-                "SCAL",
-                "commands and kernels",
-                config.shared_bytes,
-            ),
-            (CatOther, "SCAL", "setup pages", SETUP),
-            (CatOther, "SCAL", "H6 coefficients", H6_BYTES),
-            (CatOther, "SCAL", "Compact tables", COMPACT),
         ] {
             report.add(cat, part, label, bytes)
+        }
+        for (label, bytes) in scal_lines(&taken) {
+            report.add(CatOther, "SCAL", label, bytes)
         }
         for (cat, part, label, bytes) in lanes.map(|l| l.lines(layout)).into_iter().flatten() {
             report.add(cat, part, label, bytes)
@@ -2219,18 +2229,17 @@ impl Memory {
             report.add(CatScratch, "steer workspace", "dose cell and steering residual buffers", steer_work);
         }
         report.set_source("SCAL", if lanes.is_some() { "Direct-SCAL lanes" } else if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL block verifier" });
-        if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
+        if !report.matches_plan(session_size::bytes(&taken))
             || !report.unclassified().is_empty()
         {
             return Err("incomplete Direct verifier memory plan".into());
         }
-        Ok(Self { draft, scratch, slot, config, report, ordered: false })
+        Ok(Self { draft, scratch, slot, config, taken, report, ordered: false })
     }
 
     /// Every byte the plan takes on the card, SDK reservations included.
     fn planned(&self) -> u64 {
-        use super::super::decode::{COMPACT, SETUP};
-        self.config.hbm_bytes + self.config.shared_bytes + SETUP + H6_BYTES + COMPACT
+        session_size::bytes(&self.taken)
     }
 }
 
@@ -2441,7 +2450,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             rest.or_else(|e| {
                 let undo = settle::Settle::drop_width(s, t);
                 let pair = s.pairs.pop().ok_or("missing prompt pair")?;
-                super::cleanup::finish(Err(e), "release prompt pair", undo.and(pair.release(s.s)))
+                super::cleanup::finish(Err(e), "release prompt pair", both(undo, pair.release(s.s)))
             })
         });
         let free = s.s.free_command_pages();
@@ -2501,10 +2510,11 @@ impl<'a, 'b> Resident<'a, 'b> {
             }
         }
         if !all {
-            for pair in &mut s.pairs {
-                let drop = pair.fronts.extract_if(.., |f| made.contains(&(pair.plan.rows, f.reach))).flat_map(Front::into_programs);
-                super::cleanup::release_all(drop, |p| s.s.release(p))?;
-            }
+            let gone = s.pairs.iter_mut().flat_map(|pair| {
+                let (rows, made) = (pair.plan.rows, &made);
+                pair.fronts.extract_if(.., move |f| made.contains(&(rows, f.reach)))
+            });
+            super::cleanup::release_all(gone.flat_map(Front::into_programs), |p| s.s.release(p))?;
         }
         let free = s.s.free_command_pages();
         let list: Vec<_> = made.iter().map(|(rows, r)| format!("T{rows} to {}{}", r.until, if r.in_place { " in place" } else if r.behind { " without groups" } else { "" })).collect();
@@ -2890,6 +2900,60 @@ mod setup_tests {
             assert_eq!(short_of_pages(&e.to_string()), short, "{e}");
         }
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
+    }
+
+    #[test]
+    fn preparation_rollback_failure_disables_serving_capacity_fallbacks() {
+        use crate::engine::{direct_prefix, direct_refusal};
+        use g2cf_exec::packets::PacketError;
+
+        struct Settled;
+
+        impl direct_refusal::Session for Settled {
+            fn settle(&mut self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn close(self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+
+        const RELEASE: &str = "missing Compact MME table slot during release";
+        for released in [true, false] {
+            let mut attempted = Vec::new();
+            let error = direct_prefix::each(
+                &mut attempted,
+                [0, 1],
+                |_, item| {
+                    if item == 0 {
+                        Ok(item)
+                    } else {
+                        Err(PacketError::CommandSpace.into())
+                    }
+                },
+                |attempted, item| {
+                    attempted.push(item);
+                    if released { Ok(()) } else { Err(RELEASE.into()) }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(attempted, [0]);
+            assert_eq!(
+                error.downcast_ref::<PacketError>(),
+                released.then_some(&PacketError::CommandSpace),
+            );
+            let why = format!("(40 pages available): {error}");
+            assert!(why.contains(&PacketError::CommandSpace.to_string()));
+            assert_eq!(why.contains(RELEASE), !released);
+            assert_eq!(direct_prefix::short_of_pages(&why), released);
+            assert_eq!(short_of_pages(&why), released);
+            assert_eq!(direct_refusal::left_something(&why), !released);
+            assert_eq!(
+                direct_refusal::is_refused(&direct_refusal::settled(why, &mut Settled)),
+                released,
+            );
+        }
     }
 
     /// At the longest context every format still reads its prompt in 128-row tiles beside a picture

@@ -306,27 +306,6 @@ impl StepOpts {
         self.mtp_gate = false;
     }
 
-    /// Clears SynapseAI-only drafter steering experiment fields copied from a mixed server's
-    /// shared command line so a Direct alias served beside SynapseAI models keeps only its own
-    /// supported block behavior (explicit per-model `--draft-lookup <id=L>` is checked separately).
-    pub(crate) fn clear_server_draft_steering(&mut self) {
-        self.draft_block = None;
-        self.draft_gate = None;
-        self.draft_gate_min = None;
-        self.draft_gate_cut = None;
-        self.draft_gate_width = None;
-        self.draft_gate_fresh = None;
-        self.draft_full_rows = None;
-        self.draft_share_scratch = None;
-        self.draft_lookup = None;
-        self.draft_lookup_match = None;
-        self.draft_lookup_branch = None;
-        self.draft_lookup_branch_min = None;
-        self.draft_lookup_branch_rows = None;
-        self.draft_lookup_branch_low = None;
-        self.draft_lookup_check = false;
-    }
-
     /// Lists every SynapseAI-only drafter steering or decode-step flag set in `self` (excluding
     /// defaults and explicit `--draft-lookup 0` opt-out). Destructures `Self` exhaustively so any
     /// new `StepOpts` field must be classified for Direct.
@@ -639,14 +618,5 @@ mod tests {
             let err = s.check_direct_step_flags("Direct Qwen3").unwrap_err();
             assert!(err.contains(flag), "missing {flag:?}: {err}");
         }
-
-        // Mixed-server steering clear removes all 15 drafter steering options.
-        let mut all_steering = StepOpts::default();
-        for (_, mutate) in &cases[..15] {
-            mutate(&mut all_steering);
-        }
-        assert!(all_steering.check_direct_step_flags("Direct Qwen3").is_err());
-        all_steering.clear_server_draft_steering();
-        assert!(all_steering.check_direct_step_flags("Direct Qwen3").is_ok());
     }
 }

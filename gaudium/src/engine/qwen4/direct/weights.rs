@@ -1,10 +1,10 @@
 //! Load the immutable part of a BF16 one-step plan. The checkpoint stays mapped, and
 //! `direct_load::packing` bounds what is staged at a time.
-use super::device::Lease;
 use super::planner::{DecodePlan, Tile};
 use crate::engine::direct_load::{Bank, Card, Link, Pool, Source};
 use crate::engine::fp8_pack::ExtPacker;
-use crate::engine::qwen4::{packer::Qwen4Packer, split_layer, KV_CHUNK};
+use crate::engine::qwen4::{split_layer, Qwen4Packer, KV_CHUNK};
+use crate::engine::shared::lease::Lease;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
@@ -196,7 +196,7 @@ fn stream(plan: &DecodePlan, token: bool, store: &SafetensorsStore, spec: &Model
     let ext = ExtPacker::new(store, spec, Default::default(), None);
     let mut packer = Qwen4Packer::new(store, spec);
     packer.base.ext = Some(&ext);
-    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
+    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize)?;
     let mut matrices_by_name = BTreeMap::<&str, Vec<&Tile>>::new();
     let mut experts = BTreeMap::new();
     for tile in &plan.tiles {

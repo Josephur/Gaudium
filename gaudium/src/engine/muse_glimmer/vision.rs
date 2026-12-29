@@ -287,17 +287,17 @@ struct Run<'a> {
 }
 
 /// `x[rows][in] @ w + bias`.
-fn gemm(x: &[f32], w: &PackedLinear, rows: usize, run: Run) -> Vec<f32> {
+fn gemm(x: &[f32], w: &PackedLinear, rows: usize, run: Run) -> Result<Vec<f32>, String> {
     assert_eq!(x.len(), rows * w.in_dim);
     let mut y = vec![0f32; rows * w.out_dim];
-    gemm_bf16_linear(x, w, &mut y, rows, false, run.threads, run.stop);
-    y
+    gemm_bf16_linear(x, w, &mut y, rows, false, run.threads, run.stop)?;
+    Ok(y)
 }
 
-fn layernorm(x: &[f32], ln: &LayerNormWeights, rows: usize, run: Run) -> Vec<f32> {
+fn layernorm(x: &[f32], ln: &LayerNormWeights, rows: usize, run: Run) -> Result<Vec<f32>, String> {
     let mut y = vec![0f32; x.len()];
-    layer_norm_rows(x, &mut y, ln, rows, V_HIDDEN, run.threads, run.stop);
-    y
+    layer_norm_rows(x, &mut y, ln, rows, V_HIDDEN, run.threads, run.stop)?;
+    Ok(y)
 }
 
 fn norm(store: &SafetensorsStore, name: &str) -> Result<LayerNormWeights, String> {
@@ -351,7 +351,7 @@ fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
 /// Resampled position embedding of every patch, following the HF swap: the
 /// helper is called with `(t, w, h)`, so patch `idx` reads axis coordinates
 /// `(idx / grid_h, idx % grid_h)` against axis lengths `(grid_w, grid_h)`.
-fn position_embeds(table: &[f32], grid_h: usize, grid_w: usize) -> Vec<f32> {
+fn position_embeds(table: &[f32], grid_h: usize, grid_w: usize) -> Result<Vec<f32>, String> {
     let n = grid_h * grid_w;
     let mut out = vec![0f32; n * V_HIDDEN];
     par_rows(&mut out, V_HIDDEN, |idx, dst| {
@@ -370,8 +370,8 @@ fn position_embeds(table: &[f32], grid_h: usize, grid_w: usize) -> Vec<f32> {
                 }
             }
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// Window reorder for one frame: returns the patch order and per-window segment
@@ -441,10 +441,10 @@ fn to_heads(
     rows: usize,
     rope: Option<(&[f32], &[f32], &[usize])>,
     scale: f32,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, String> {
     let half = V_HEAD_DIM / 2;
     let mut out = vec![0f32; rows * V_HIDDEN];
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for (head, dst) in out.chunks_mut((rows * V_HEAD_DIM).max(1)).enumerate() {
             sc.spawn(move || {
                 for (r, d) in dst.chunks_exact_mut(V_HEAD_DIM).enumerate() {
@@ -462,8 +462,8 @@ fn to_heads(
                 }
             });
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -503,15 +503,15 @@ impl Front {
     }
 
     /// The rows entering the first layer, in window order.
-    fn rows(&self, img: &PreparedImage, order: &[usize], run: Run) -> Vec<f32> {
+    fn rows(&self, img: &PreparedImage, order: &[usize], run: Run) -> Result<Vec<f32>, String> {
         let n = img.n_patches();
-        let rows = wide(&img.pixels, PATCH_ROW);
-        let mut x = gemm(&rows, &self.patch, n, run);
-        for (x, p) in x.iter_mut().zip(position_embeds(&self.pos_table, img.grid_h, img.grid_w)) {
+        let rows = wide(&img.pixels, PATCH_ROW)?;
+        let mut x = gemm(&rows, &self.patch, n, run)?;
+        for (x, p) in x.iter_mut().zip(position_embeds(&self.pos_table, img.grid_h, img.grid_w)?) {
             *x += p;
         }
-        let x = layernorm(&x, &self.ln_pre, n, run);
-        order.iter().flat_map(|&at| &x[at * V_HIDDEN..(at + 1) * V_HIDDEN]).copied().collect()
+        let x = layernorm(&x, &self.ln_pre, n, run)?;
+        Ok(order.iter().flat_map(|&at| &x[at * V_HIDDEN..(at + 1) * V_HIDDEN]).copied().collect())
     }
 }
 
@@ -633,22 +633,22 @@ impl GlimmerVision {
         let (gh, gw) = (img.grid_h, img.grid_w);
         let n = gh * gw;
         let (order, window_lens) = window_index(gh, gw);
-        let mut xr = self.front.rows(img, &order, run);
+        let mut xr = self.front.rows(img, &order, run)?;
         let (cos, sin) = rope_tables(gh, gw);
         let full_lens = vec![n];
         for layer in &self.layers {
             if stop() {
                 return Err("the request was cancelled during image encoding".into());
             }
-            self.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run);
+            self.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run)?;
         }
-        let merged = merge_rows(&layernorm(&xr, &self.ln_post, n, run), &order, [gh, gw]);
+        let merged = merge_rows(&layernorm(&xr, &self.ln_post, n, run)?, &order, [gh, gw]);
         let tokens = n / (MERGE * MERGE);
-        let mut a = gemm(&merged, &self.adapter_fc1, tokens, run);
-        apply_gelu_inplace(&mut a, false, run.threads, stop);
-        let mut b = gemm(&a, &self.adapter_fc2, tokens, run);
-        apply_gelu_inplace(&mut b, false, run.threads, stop);
-        let out = gemm(&b, &self.projection, tokens, run);
+        let mut a = gemm(&merged, &self.adapter_fc1, tokens, run)?;
+        apply_gelu_inplace(&mut a, false, run.threads, stop)?;
+        let mut b = gemm(&a, &self.adapter_fc2, tokens, run)?;
+        apply_gelu_inplace(&mut b, false, run.threads, stop)?;
+        let out = gemm(&b, &self.projection, tokens, run)?;
         if stop() {
             return Err("the request was cancelled during image encoding".into());
         }
@@ -663,12 +663,12 @@ impl GlimmerVision {
         seqlens: &[usize],
         rope: (&[f32], &[f32], &[usize]),
         run: Run,
-    ) {
-        let h = layernorm(x, &layer.norm1, rows, run);
+    ) -> Result<(), String> {
+        let h = layernorm(x, &layer.norm1, rows, run)?;
         let scale = (V_HEAD_DIM as f32).sqrt().recip();
-        let q = gemm(&h, &layer.q, rows, run);
-        let k = gemm(&h, &layer.k, rows, run);
-        let v = gemm(&h, &layer.v, rows, run);
+        let q = gemm(&h, &layer.q, rows, run)?;
+        let k = gemm(&h, &layer.k, rows, run)?;
+        let v = gemm(&h, &layer.v, rows, run)?;
         // bidirectional attention inside each consecutive segment (a window, or the whole frame)
         let mut attn = vec![0f32; rows * V_HIDDEN];
         let mut start = 0usize;
@@ -676,27 +676,28 @@ impl GlimmerVision {
             let at = start * V_HIDDEN..(start + len) * V_HIDDEN;
             let seg = (rope.0, rope.1, &rope.2[start..start + len]);
             tiled_attention(
-                &to_heads(&q[at.clone()], len, Some(seg), scale),
-                &to_heads(&k[at.clone()], len, Some(seg), 1.0),
-                &to_heads(&v[at.clone()], len, None, 1.0),
+                &to_heads(&q[at.clone()], len, Some(seg), scale)?,
+                &to_heads(&k[at.clone()], len, Some(seg), 1.0)?,
+                &to_heads(&v[at.clone()], len, None, 1.0)?,
                 &mut attn[at],
                 len,
                 V_HEADS,
                 V_HEAD_DIM,
                 run.threads,
                 run.stop,
-            );
+            )?;
             start += len;
         }
-        gemm_bf16_linear(&attn, &layer.proj, x, rows, true, run.threads, run.stop);
-        let h2 = layernorm(x, &layer.norm2, rows, run);
+        gemm_bf16_linear(&attn, &layer.proj, x, rows, true, run.threads, run.stop)?;
+        let h2 = layernorm(x, &layer.norm2, rows, run)?;
         // the MLP in strips, so its wide activations do not grow with the image
         for (h2, x) in h2.chunks(MLP_STRIP * V_HIDDEN).zip(x.chunks_mut(MLP_STRIP * V_HIDDEN)) {
             let rows = h2.len() / V_HIDDEN;
-            let mut m = gemm(h2, &layer.fc1, rows, run);
-            apply_gelu_inplace(&mut m, false, run.threads, run.stop);
-            gemm_bf16_linear(&m, &layer.fc2, x, rows, true, run.threads, run.stop);
+            let mut m = gemm(h2, &layer.fc1, rows, run)?;
+            apply_gelu_inplace(&mut m, false, run.threads, run.stop)?;
+            gemm_bf16_linear(&m, &layer.fc2, x, rows, true, run.threads, run.stop)?;
         }
+        Ok(())
     }
 }
 
@@ -708,7 +709,7 @@ pub(super) mod card {
         direct_vit::{AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower},
         lane_media::Fault,
     };
-    use g2cf_exec::runtime::dag::DagSession;
+    use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
 
     type Error = Box<dyn std::error::Error>;
 
@@ -791,13 +792,13 @@ pub(super) mod card {
         }
 
         /// The rows in front of the first layer, in window order.
-        fn patches(&self, img: &PreparedImage, run: Run<'_>) -> Patches {
+        fn patches(&self, img: &PreparedImage, run: Run<'_>) -> Result<Patches, Error> {
             let (order, windows) = window_index(img.grid_h, img.grid_w);
             let (cos, sin) = rope_tables(img.grid_h, img.grid_w);
             let pairs = |t: &[f32]| -> Vec<f32> {
                 order.iter().flat_map(|&at| &t[at * V_HEAD_DIM..][..V_HEAD_DIM / 2]).copied().collect()
             };
-            Patches { rows: self.front.rows(img, &order, run), cos: pairs(&cos), sin: pairs(&sin), windows }
+            Ok(Patches { rows: self.front.rows(img, &order, run)?, cos: pairs(&cos), sin: pairs(&sin), windows })
         }
 
         /// BF16 decoder embedding rows of every tower input, as [`GlimmerVision::encode`] returns
@@ -814,7 +815,7 @@ pub(super) mod card {
                 session,
                 &sizes,
                 |i| self.patches(images[i], run),
-                |i, rows| merged(images[i], rows),
+                |i, rows| Ok(merged(images[i], rows)),
                 stop,
             )?;
             Ok(rows.map(|rows| rows.into_iter().map(finish).collect()))
@@ -828,8 +829,9 @@ pub(super) mod card {
             rows.ok_or_else(|| Fault::Request("the request was cancelled during image encoding".into()))
         }
 
-        pub(in super::super) fn release(self, session: &mut DagSession) {
-            self.vit.release(session);
+        /// Every program, to be released.
+        pub(in super::super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+            self.vit.all()
         }
     }
 }
@@ -944,7 +946,7 @@ mod tests {
                 let n = t.whole.len();
                 let vit = card::CardVision::load(session, &kernels, &store, t.clone()).unwrap();
                 let got = vit.encode(session, &run, &|| false).unwrap().unwrap();
-                vit.release(session);
+                crate::engine::direct_prefix::release(session, vit.all()).unwrap();
                 while host.layers.len() < n {
                     host.layers.push(layers.next().unwrap());
                 }
@@ -995,14 +997,14 @@ mod tests {
         let href_rows = read_npy_f32(&format!("{prefix}_rows.npy"));
         eprintln!("rows cos={:.6}", cos_of(&rows, &href_rows));
         let run = Run { threads: host_vision_threads(), stop: &|| false };
-        let mut x = gemm(&rows, &vision.front.patch, n, run);
-        let pos = position_embeds(&vision.front.pos_table, gh, gw);
+        let mut x = gemm(&rows, &vision.front.patch, n, run).unwrap();
+        let pos = position_embeds(&vision.front.pos_table, gh, gw).unwrap();
         for i in 0..n * V_HIDDEN {
             x[i] += pos[i];
         }
         let href = read_npy_f32(&format!("{prefix}_patchpos.npy"));
         eprintln!("patchpos cos={:.6}", cos_of(&x, &href));
-        let x = layernorm(&x, &vision.front.ln_pre, n, run);
+        let x = layernorm(&x, &vision.front.ln_pre, n, run).unwrap();
         let href = read_npy_f32(&format!("{prefix}_lnpre.npy"));
         eprintln!("lnpre cos={:.6}", cos_of(&x, &href));
         let (order, window_lens) = window_index(gh, gw);
@@ -1022,7 +1024,7 @@ mod tests {
         eprintln!("cos cos={:.6}", cos_of(&cos_w, &href_cos));
         let full_lens = vec![n];
         for (i, layer) in vision.layers.iter().enumerate() {
-            vision.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run);
+            vision.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run).unwrap();
             if [0usize, 1, 3].contains(&i) {
                 let href = read_npy_f32(&format!("{prefix}_layer{i}.npy"));
                 eprintln!("layer{i} cos={:.6}", cos_of(&xr, &href));
@@ -1033,7 +1035,7 @@ mod tests {
             back[src * V_HIDDEN..(src + 1) * V_HIDDEN]
                 .copy_from_slice(&xr[dst * V_HIDDEN..(dst + 1) * V_HIDDEN]);
         }
-        let back = layernorm(&back, &vision.ln_post, n, run);
+        let back = layernorm(&back, &vision.ln_post, n, run).unwrap();
         let href = read_npy_f32(&format!("{prefix}_lnpost.npy"));
         eprintln!("lnpost cos={:.6}", cos_of(&back, &href));
         // Pixel-shuffle merge: channel-major (`view(-1, 4, dim).permute(0, 2, 1)`),

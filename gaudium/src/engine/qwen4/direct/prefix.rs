@@ -5,10 +5,8 @@ use super::{
     super::{Q4Plan, KV_CHUNK},
     resident::Result,
 };
-use crate::synapse::{
-    graph::GraphBuilder,
-    recipe_cache::{sha256_hex, Sha256},
-};
+use crate::graph::GraphBuilder;
+use crate::synapse::recipe_cache::{sha256_hex, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
@@ -310,6 +308,7 @@ impl Archive {
         Ok((path, header, size))
     }
 
+    /// A Wave address and a Direct binding describe the same logical field.
     /// Only packed live rows enter the private, checkpoint-bound file.
     pub(super) fn save_state(
         &self,

@@ -1,84 +1,8 @@
-//! Handling shared by the Synapse graph engines (Gemma 4, Inkling 2) and the lane runtimes of
-//! every graph family (Gemma 4, Inkling 2, Qwen3, Qwen4).
-//!
-//! Only model-independent plumbing lives here: the enqueue-ahead gate and step-bucket ladder,
-//! opening SynapseAI and the recipe cache, compiling a recipe onto the shared workspace, exact
-//! binding selection, the one-scalar staging copies, the on-card sampler parameter upload, the
-//! decode rates of a report, the `/slots` lane view, and the token hand-over of a lane request.
-//! Attention, recurrence, routing, tensor layout and state movement stay with each model.
-
-use std::sync::Arc;
+//! Small helpers the model families share: the step-bucket ladder, the soft cap of a logits row and the
+//! `/slots` view of the lanes. Attention, recurrence, routing and tensor layout stay with each model.
 
 use crate::core::lanes::LaneTable;
-use crate::engine::{EngineConfig, LaneView};
-#[cfg(test)]
-use crate::sampler::DevSampleParams;
-use crate::synapse::device::CompileSession;
-use crate::synapse::ffi::SynapseApi;
-use crate::synapse::recipe_cache::RecipeCache;
-
-use crate::vision::vit::VisionTower;
-use crate::vision::VisionSpec;
-
-pub(super) fn plan_vision(
-    spec: &crate::model_spec::ModelSpec,
-    cfg: &EngineConfig,
-    validate: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<VisionTower>, String> {
-    let max_patches = cfg.vision_plan_patches();
-    if max_patches == 0 {
-        return Ok(None);
-    }
-    if !spec.has_vision {
-        return Err(
-            "image input was requested but this checkpoint has no vision tower (config.json has no vision_config)".into(),
-        );
-    }
-    validate()?;
-    let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
-    vs.gelu_bf16 = cfg.vision_gelu_bf16;
-    VisionTower::plan_with_device(
-        vs,
-        spec.hidden,
-        max_patches,
-        cfg.vision_max_tokens,
-        &cfg.vision_precompile,
-        cfg.vision_device,
-        cfg.vision_host_budget_bytes,
-    )
-    .map(Some)
-}
-
-// ============================================================================
-// Enqueue-ahead gate and step buckets
-// ============================================================================
-
-/// May a request take the enqueue-ahead `K = 0` loop? Decided by `verified/step_ahead.bend`:
-/// the card must pick each token itself (`step_card_feeds`: greedy, or sampled with the on-card
-/// sampler) and the host must have no turn between steps (`step_host_turn`: teacher forcing,
-/// explicit plain loop, or a host re-check such as `sample_check`).
-#[cfg(test)]
-pub fn step_ahead_allowed_for(
-    switch: bool,
-    sampled: bool,
-    card_sampler: bool,
-    forced: bool,
-    plain: bool,
-    recheck: bool,
-) -> bool {
-    crate::verified::step_ahead_allowed(
-        switch,
-        crate::verified::step_card_feeds(sampled, card_sampler),
-        crate::verified::step_host_turn(forced, plain, recheck, false),
-    )
-}
-
-/// May a greedy request take the enqueue-ahead loop? Convenience wrapper over
-/// [`step_ahead_allowed_for`].
-#[cfg(test)]
-pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
-    step_ahead_allowed_for(switch, false, false, forced, plain, recheck)
-}
+use crate::engine::LaneView;
 
 /// Decode-step bucket (chunks of the global caches a step reads): the smallest rung of the ladder
 /// `1, 2, 3, 4, 6, 8, 12, 16, ...` that holds `need` chunks, capped at `max_chunks`.
@@ -98,71 +22,8 @@ pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
     }
 }
 
-/// The decode-step buckets of a context of `max_chunks` chunks (every rung a decode can reach).
-pub(in crate::engine) fn step_buckets(max_chunks: u64) -> Vec<u64> {
-    let mut v: Vec<u64> = (1..=max_chunks).map(|n| step_bucket(n, max_chunks)).collect();
-    v.dedup();
-    v
-}
-
-// ============================================================================
-// SynapseAI session, device and recipe cache
-// ============================================================================
-
-pub(crate) fn mib(b: u64) -> f64 {
-    b as f64 / (1024.0 * 1024.0)
-}
-
-/// Loads `libSynapse.so` and reads the driver version recipes are fingerprinted with.
-pub(crate) fn load_synapse() -> Result<(Arc<SynapseApi>, String), String> {
-    let api = Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
-    let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
-    Ok((api, driver_version))
-}
-
-/// `--build-cache`: SynapseAI without a device (`None` on the card). The caller binds it before
-/// every compiled recipe so recipes drop before the session closes.
-pub(crate) fn compile_session(
-    api: &Arc<SynapseApi>,
-    plan_only: bool,
-) -> Result<Option<CompileSession>, String> {
-    if !plan_only {
-        return Ok(None);
-    }
-    CompileSession::open(Arc::clone(api))
-        .map(Some)
-        .map_err(|e| format!("initialize SynapseAI (no device): {e}"))
-}
-
-/// The recipe cache a load uses (`--no-cache`, `--cache-dir`, or the environment default).
-pub(crate) fn recipe_cache(cfg: &EngineConfig, plan_only: bool) -> RecipeCache {
-    if cfg.no_cache {
-        RecipeCache::disabled()
-    } else if let Some(dir) = &cfg.cache_dir {
-        RecipeCache::at_dir(dir)
-    } else {
-        RecipeCache::from_env()
-    }
-    .for_offcard_build(plan_only)
-}
-
-// ============================================================================
-// Logit softcap helpers
-// ============================================================================
-
-/// Applies a final-logit soft cap `cap * tanh(x / cap)` in f32 to a row of BF16 bit patterns, as
-/// the reference does, rounding back to BF16 (`cap <= 0`: none).
-#[cfg(test)]
-pub(crate) fn softcap_bf16(words: &mut [u16], cap: f32) {
-    if cap > 0.0 {
-        let table = softcap_table(cap);
-        for bits in words {
-            *bits = table[usize::from(*bits)];
-        }
-    }
-}
-
-/// [softcap_bf16] for a row whose arg-max the card took before the cap. The rounding after the cap
+/// Applies a final-logit soft cap `cap * tanh(x / cap)` in f32 to a row of BF16 bit patterns whose
+/// arg-max the card took before the cap, rounding back to BF16 (`cap <= 0`: none). The rounding
 /// makes ties of logits that were apart: those that tie with the top but were below it go one
 /// BF16 step down, so that a pick from the row is the card's (the lowest index of the highest
 /// raw logits).
@@ -207,26 +68,6 @@ fn softcap_table(cap: f32) -> std::sync::Arc<[u16]> {
     table
 }
 
-/// The log-probability entry of `token` from one raw logits row (little-endian BF16) under the
-/// request's sampler: the row is soft-capped first when the card wrote it before the cap
-/// (`cap > 0`), so the numbers describe the distribution the token was picked from.
-#[cfg(test)]
-pub(crate) fn capped_row_logprob(
-    raw: &[u8],
-    cap: f32,
-    dev: &DevSampleParams,
-    token: i32,
-    top: u64,
-) -> crate::logprobs::TokenLogprob {
-    let mut words: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
-    softcap_bf16(&mut words, cap);
-    crate::logprobs::row_logprobs_u16(&words, dev, token, top)
-}
-
-// ============================================================================
-// Reports and lanes
-// ============================================================================
-
 /// The request half of one lane's `/slots` row.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LaneJobView {
@@ -263,43 +104,9 @@ pub(crate) fn lane_views(
         .collect()
 }
 
-/// The request bookkeeping every lane runtime's `Run` shares, expanded inside `impl Run`.
-///
-/// The struct must have the fields `out`, `generated`, `drafted`, `accepted`, `lane_steps`,
-/// `cancel`, `breaker`, `budget`, `cur_tok`, `eos`, `params.stop_on_eos`, `stopped_by_eos` and
-/// `stopped_by_cancel`, and `LaneOut` must be in scope. `lane_run_common!(emit)` also defines the
-/// plain `emit`; a lane with extra per-token work writes its own `emit` from `admit_token` and
-/// `hand_over`. The methods are inherent and statically dispatched, so the decode loops compile
-/// to what the per-model copies did.
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Logprobs of a soft-capped engine (Inkling 2) come from the capped row, the one the host
-    /// sampler draws from; an uncapped one (Gemma 4 caps on the card) reads the row as it is.
-    #[test]
-    fn a_logprob_row_is_soft_capped_as_the_sampler_caps_it() {
-        let vals = [100.0f32, 40.0, 0.0, -100.0];
-        let raw: Vec<u8> = vals
-            .iter()
-            .flat_map(|&v| crate::fp8::f32_to_bf16_rne(v).to_le_bytes())
-            .collect();
-        let dev = crate::sampler::SampleParams::default().to_dev(vals.len() as u64);
-        let mut capped: Vec<u16> = vals.iter().map(|&v| crate::fp8::f32_to_bf16_rne(v)).collect();
-        softcap_bf16(&mut capped, 30.0);
-        assert!(capped.iter().all(|&b| crate::fp8::bf16_to_f32(b).abs() <= 30.0));
-        let want = crate::logprobs::row_logprobs_u16(&capped, &dev, 1, 2);
-        let got = capped_row_logprob(&raw, 30.0, &dev, 1, 2);
-        assert_eq!(got.logprob, want.logprob);
-        assert_eq!(got.top.len(), 2);
-        // without the cap token 1 is 60 nats below the top; with it, a few nats
-        let raw_lp = capped_row_logprob(&raw, 0.0, &dev, 1, 2).logprob;
-        assert!(raw_lp < -50.0 && got.logprob > -10.0, "{raw_lp} {}", got.logprob);
-        let mut same = capped.clone();
-        softcap_bf16(&mut same, 0.0);
-        assert_eq!(same, capped);
-    }
 
     #[test]
     fn a_soft_capped_row_keeps_the_top_the_card_picked() {
@@ -308,10 +115,11 @@ mod tests {
             let v: Vec<f32> = row.iter().map(|&b| bf16_to_f32(b)).collect();
             (0..v.len()).fold(0, |m, i| if v[i] > v[m] { i } else { m })
         };
+        let capped = |row: &[u16]| row.iter().map(|&b| softcap_table(30.0)[usize::from(b)]).collect::<Vec<u16>>();
         for vals in [[70.0f32, 71.0, 71.0, 3.0], [-0.0, -5.0, 0.0, -1.0], [-90.0, -80.0, -80.5, -95.0], [16.0, 12.0, 16.125, 16.0]] {
             let raw: Vec<u16> = vals.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-            let (mut plain, mut kept) = (raw.clone(), raw.clone());
-            softcap_bf16(&mut plain, 30.0);
+            let plain = capped(&raw);
+            let mut kept = raw.clone();
             softcap_bf16_keeping_top(&mut kept, 30.0);
             let top = first_max(&raw);
             assert_eq!(first_max(&kept), top, "{vals:?}");
@@ -320,48 +128,8 @@ mod tests {
             assert!(kept.iter().zip(&plain).all(|(&k, &p)| k == p || k == bf16_below(p)), "{vals:?}");
         }
         // 70 and 71 cap to the same BF16
-        let mut tied = [70.0f32, 71.0].map(f32_to_bf16_rne);
-        softcap_bf16(&mut tied, 30.0);
+        let tied = capped(&[70.0f32, 71.0].map(f32_to_bf16_rne));
         assert_eq!(tied[0], tied[1]);
-    }
-
-    #[test]
-    fn greedy_step_ahead_gate_follows_the_verified_laws() {
-        assert!(greedy_step_ahead_allowed(true, false, false, false));
-        assert!(!greedy_step_ahead_allowed(false, false, false, false));
-        assert!(!greedy_step_ahead_allowed(true, true, false, false));
-        assert!(!greedy_step_ahead_allowed(true, false, true, false));
-        assert!(!greedy_step_ahead_allowed(true, false, false, true));
-    }
-
-    #[test]
-    fn sampled_step_ahead_gate_follows_the_verified_laws() {
-        // greedy: card-fed with or without the on-card sampler
-        assert!(step_ahead_allowed_for(
-            true, false, false, false, false, false
-        ));
-        assert!(step_ahead_allowed_for(
-            true, false, true, false, false, false
-        ));
-        // sampled: allowed iff the on-card sampler serves it and no host turn exists
-        assert!(step_ahead_allowed_for(
-            true, true, true, false, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, false, false, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            false, true, true, false, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, true, true, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, true, false, true, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, true, false, false, true
-        ));
     }
 
     #[test]

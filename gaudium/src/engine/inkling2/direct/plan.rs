@@ -12,17 +12,18 @@ pub(crate) use super::lower::{STEER_DIR, STEER_DOSE, STEER_IN};
 use super::{draft, lower};
 use crate::engine::direct_steer::DOSE_CELL_BYTES;
 use crate::engine::inkling2::{
-    build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
-    is_prefill_special, is_weight_name, source_buffers_keep, split_name, try_build_app_graph, try_build_lanes_step_graph, try_build_step_graph, IkDims,
-    CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
+    build_embed_graph_ir, build_final_graph_ir, build_head_graph_ir, is_hist_name, is_kv_name,
+    is_prefill_special, is_weight_name, source_buffers_keep, split_name, try_build_app_graph_ir,
+    try_build_lanes_step_graph, try_build_step_graph_ir, IkDims, CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
-use crate::engine::direct_experts::{pieces, routes};
+use crate::engine::direct_experts::pieces;
 use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::direct_owner;
 use crate::engine::direct_prefix::Kept;
 use crate::engine::direct_row_list::LIST_BYTES;
 use crate::engine::mem_report::MemReport;
-use crate::synapse::graph::GraphBuilder;
+use crate::engine::shared::session_size;
+use crate::graph::GraphBuilder;
 use crate::verified::HbmCat;
 use g2cf_exec::tpc::KERNEL_BYTES;
 use std::collections::BTreeMap;
@@ -87,8 +88,10 @@ pub(crate) struct Plan {
     pub scratch: u64,
     /// That of the decode steps ([`steps_scratch`]), which no prompt tile changes.
     pub steps: u64,
-    /// One instruction window per kernel text (the row lists' too), and the route words and run tables.
+    /// The data arena's allowance for instruction windows (including the row lists).
     pub code: u64,
+    /// Extra shared space for the commands of a wide profile.
+    pub more_commands: u64,
     /// The lanes of a load of several, and what they keep of their prompts.
     pub lanes: usize,
     pub keep: LaneKeep,
@@ -260,7 +263,13 @@ impl Plan {
     /// The memory plan as a session reserves it (the arena, the readers of the step taps, and the SDK's
     /// pools and headroom).
     pub(crate) fn serving_bytes(&self) -> Result<u64, String> {
-        crate::engine::direct_owner::stock_total(add(self.total()?, self.taps.bytes)?)
+        let arena = self.session_arena(0)?;
+        session_size::routed_reservation(arena, self.more_commands).map(|r| session_size::bytes(&r))
+    }
+
+    /// The caller data passed to the SDK, including readers and kept positions beside the arena.
+    pub(super) fn session_arena(&self, kept: u64) -> Result<u64, String> {
+        add(add(self.total()?, kept)?, self.taps.bytes)
     }
 
     /// The plan itemised by category, with the session's reserve and page padding, and the
@@ -295,7 +304,7 @@ impl Plan {
         }
         r.add(HbmCat::CatOther, "prompt rows", "row buffers, ids and cursor", self.acts - named);
         r.add(HbmCat::CatScratch, "prompt scratch", "lifetime-packed intermediates", self.scratch);
-        r.add(HbmCat::CatOther, "kernel code", "instruction windows, run tables, route words and a wide command area", self.code);
+        r.add(HbmCat::CatOther, "kernel code", "allowance for instruction windows", self.code);
         r.set_source("weights", "checkpoint");
         if self.vision != [0; 2] {
             r.add(HbmCat::CatWeights, "vision-weights", "bf16 vision tower and adapter", self.vision[0]);
@@ -310,8 +319,7 @@ impl Plan {
         if self.taps.bytes > 0 {
             r.add(HbmCat::CatScratch, "nic-taps", "radar and probe readers", self.taps.bytes);
         }
-        let (r, total) = crate::engine::direct_owner::stock_report(r, add(add(self.total()?, kept.bytes())?, self.taps.bytes)?)?;
-        Ok((r, total))
+        session_size::routed_report(r, self.session_arena(kept.bytes())?, self.more_commands)
     }
 }
 
@@ -372,10 +380,10 @@ fn prompt_shapes(d: &IkDims, tile: u64, max_ctx: u64) -> Vec<(u64, u64)> {
 /// The prompt graphs of a tile: embedding, the final mix, the head and every application kind of
 /// [`prompt_shapes`].
 fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
-    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
+    let mut g = vec![build_embed_graph_ir(d, tile, &[]), build_final_graph_ir(d, tile, &[]), build_head_graph_ir(d, &[])];
     for (t, nch) in prompt_shapes(d, tile, max_ctx) {
         for kind in d.kinds() {
-            g.push(try_build_app_graph(d, kind, t, max_ctx, nch, &[])?);
+            g.push(try_build_app_graph_ir(d, kind, t, max_ctx, nch, &[])?);
         }
     }
     Ok(g)
@@ -506,7 +514,7 @@ fn step_private<'a>(d: &'a IkDims, p: &'a Plan) -> impl Fn(&str) -> bool + 'a {
 /// The step of `t` rows that a lane of load `p` takes alone over `nch` chunks of its context. A load that
 /// steers has its `gaudium_steer` projection behind the application.
 pub(crate) fn lane_lower(d: &IkDims, p: &Plan, nch: u64, t: u64) -> Result<lower::Lowered, String> {
-    let g = try_build_step_graph(d, p.max_ctx, nch, t, &[])?;
+    let g = try_build_step_graph_ir(d, p.max_ctx, nch, t, &[])?;
     if p.taps.every {
         return step_lower_steered(&g, p.steer_app, d.hid);
     }
@@ -555,9 +563,9 @@ pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
         }
         Ok::<u64, String>(most)
     };
-    std::thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         let all: Vec<_> = (0..threads).map(|_| s.spawn(&work)).collect();
-        all.into_iter().try_fold(0, |most, t| Ok(most.max(t.join().map_err(|_| "a step could not be planned".to_string())??)))
+        all.into_iter().try_fold(0, |most, t| Ok(most.max(crate::threads::wait(t).map_err(|_| "a step could not be planned".to_string())??)))
     })
 }
 
@@ -637,7 +645,7 @@ pub(crate) fn build_lanes_steered(
 
 /// The plan of the load `p` describes: its context, prompt tile and lanes, what they keep, the application
 /// it steers and what its step taps read. The rest of `p` is empty.
-fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
+pub(crate) fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     let Plan { max_ctx, tile, attend, lanes, keep, steer_app, .. } = p;
     let d = &IkDims { attend, ..d.clone() };
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {
@@ -701,12 +709,17 @@ fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
         let one = std::mem::take(&mut p.buffers);
         // TODO(rusty-bends-overhaul): each kept position fits every separately aligned ring and history, each shelf all its cache chunks.
         let state = one.iter().filter(|(name, _)| class(d, name) == Class::Ring).try_fold(0, |total, (_, &bytes)| add(total, up(bytes)?))?;
-        let retention = keep.retention(lanes as u64, state, d.chunk)?;
+        // (a shelf holds chunks of every cache of a lane, in the order of their names)
+        let shelved = |name: &str| keep.shelves > 0 && of_lane(d, name) && class(d, name) == Class::Cache;
+        let chunk_bytes: Vec<u64> = one.iter().filter(|(name, _)| shelved(name)).map(|(_, &bytes)| bytes / nch).collect();
+        let retention = keep.retention(lanes as u64, state, d.chunk, &chunk_bytes)?;
+        let mut cache = 0;
         for (name, &bytes) in &one {
             if of_lane(d, name) {
                 p.buffers.extend((0..lanes).map(|j| (Place::Lane(j).name(name), bytes)));
-                if keep.shelves > 0 && class(d, name) == Class::Cache {
-                    let held = retention.cache_bytes(bytes / nch)?;
+                if shelved(name) {
+                    let held = retention.cache_bytes(cache)?;
+                    cache += 1;
                     p.buffers.extend((0..keep.shelves as usize).map(|i| (Place::Shelf(i).name(name), held)));
                 }
             }
@@ -739,12 +752,13 @@ fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     p.acts = add(p.acts, up(4 * tile)?)?;
     p.acts = add(p.acts, up(CURSORS)?)?;
     p.scratch = p.scratch.max(super::banks::area(d)?);
-    // Every text of the table is staged, and the pass's; then what routing adds to the session.
+    // Count the existing data allowance for each kernel text. The SDK adds its own storage.
     let windows = super::kernels::DEFS.len() as u64
         + pieces::windows().map_err(|e| e.to_string())?
         + u64::from(steer_app.is_some())
         + 1;
-    p.code = KERNEL_BYTES * windows + routes::SETUP + direct_owner::wide_commands(lanes);
+    p.code = KERNEL_BYTES * windows;
+    p.more_commands = direct_owner::wide_commands(lanes);
     Ok(p)
 }
 
@@ -838,7 +852,7 @@ mod tests {
         // What the applications of `t` rows over 1, 2, .. chunks need, whole or in halves.
         let needs = |fp8: bool, t: u64, halves: bool| -> Vec<u64> {
             let d = IkDims { attend: if halves { 0 } else { u64::MAX }, ..draft::tests::drafting(fp8) };
-            let need = |nch| d.kinds().into_iter().map(|k| of(&try_build_app_graph(&d, k, t, longest, nch, &[]).unwrap())).max().unwrap();
+            let need = |nch| d.kinds().into_iter().map(|k| of(&try_build_app_graph_ir(&d, k, t, longest, nch, &[]).unwrap())).max().unwrap();
             (1..=tile_chunks(&d, t, longest)).map(need).collect()
         };
         let mut all = std::collections::BTreeMap::new();
@@ -1047,7 +1061,7 @@ mod tests {
     #[test]
     fn the_prompt_head_writes_the_readout() {
         let d = mini_routed(MAX_TILE);
-        let l = lower::lower_with(&build_head_graph(&d, &[]), &prompt_scratch).unwrap();
+        let l = lower::lower_with(&build_head_graph_ir(&d, &[]), &prompt_scratch).unwrap();
         let b = l.buffers.iter().find(|b| b.name == READOUT).expect("the head names its readout");
         assert!(b.persistent);
         assert!(l.buffers.iter().any(|b| b.name == "logits" && !b.persistent));
@@ -1056,7 +1070,7 @@ mod tests {
     /// A tensor another graph of the load reads from its buffer is no scratch of the one that writes it.
     #[test]
     fn scratch_with_the_name_of_a_buffer_is_refused() {
-        let l = lower::lower_with(&build_head_graph(&mini_routed(MAX_TILE), &[]), &prompt_scratch).unwrap();
+        let l = lower::lower_with(&build_head_graph_ir(&mini_routed(MAX_TILE), &[]), &prompt_scratch).unwrap();
         let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, 8 << 30).unwrap();
         let mut span = |bytes: u64| arena.persistent(up(bytes).unwrap(), bind::ALIGN).unwrap();
         let area = span(bind::scratch(&l).unwrap().1);
@@ -1113,6 +1127,25 @@ mod tests {
         let t = r.totals();
         assert_eq!((t[0], t[1], t[2], t[3]), (p.weights, p.kv, p.rings, p.scratch));
         assert!(t[4] >= p.acts + p.code);
+    }
+
+    #[test]
+    fn the_routed_report_matches_the_open_with_private_storage_beside_data() {
+        let d = mini_routed(MAX_TILE);
+        for more in [0, session_size::MORE_COMMANDS] {
+            let mut p = build(&d, 4 * IK_CHUNK, MAX_TILE).unwrap();
+            p.more_commands = more;
+            p.taps.bytes = 8192;
+            let kept = Kept { slots: 1, slots_bytes: 4096, park: None };
+            let arena = p.total().unwrap() + kept.slots_bytes + p.taps.bytes;
+            let config = session_size::config(p.session_arena(kept.bytes()).unwrap(), true, more).unwrap();
+            let open = session_size::reserved(config, session_size::profile(true, more > 0)).unwrap();
+            let (report, total) = p.mem_report(&d, &kept).unwrap();
+            assert_eq!(open.data, arena + (64 << 20));
+            assert_eq!(open.compact, 3 << 20);
+            assert_eq!(open.need.hbm_shared, (128 << 20) + more);
+            assert!(report.matches_plan(total) && total == session_size::bytes(&open));
+        }
     }
 
     #[test]

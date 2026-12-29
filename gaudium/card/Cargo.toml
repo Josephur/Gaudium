@@ -4,21 +4,22 @@ version = "0.0.3"
 edition = "2021"
 license = "MIT"
 
+# The native driver selects the assembly leaf. Cargo uses its intrinsics.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+
 [features]
 default = []
 rusty-bends = ["gaudium-base/rusty-bends"]
 rattle = ["gaudium-base/rattle"]
 rattle-trial = ["rattle", "gaudium-base/rattle-trial"]
 test-support = ["gaudium-base/test-support"]
-q4-direct-lookup = []
-q4-direct-single = ["q4-direct-lookup"]
-q4-direct-t64-trim = []
 
 [dependencies]
 gaudium-base = { path = "../base" }
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
+g2cf-proto.workspace = true
+g2cf-mme-desc.workspace = true
+g2cf-exec.workspace = true
 
 [dev-dependencies]
 gaudium-base = { path = "../base", features = ["test-support"] }

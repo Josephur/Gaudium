@@ -25,16 +25,23 @@ mod taps;
 pub mod worker;
 
 #[cfg(test)]
+pub(crate) fn default_spec_info_for_test() -> Option<crate::engine::shared::spec::SpecInfo> {
+    worker::drafter_spec_info(draft::COUNTS.to_vec())
+}
+
+#[cfg(test)]
 mod tests {
     use super::runtime::{self, PromptKey};
     use super::{bind, kernels, lower, plan, program};
     use crate::engine::direct_experts::{pieces, routes::{Routes, ROUTE_ARENA}, Step};
     use crate::engine::direct_schedule::StepOrder;
     use crate::engine::inkling2::{
-        build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini,
-        try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK,
+        build_embed_graph_ir as build_embed_graph, build_final_graph_ir as build_final_graph,
+        build_head_graph_ir as build_head_graph, packer::IkExpertFmt, tests::mini,
+        try_build_app_graph_ir as try_build_app_graph,
+        try_build_step_graph_ir as try_build_step_graph, IkDims, IK_CHUNK,
     };
-    use crate::synapse::graph::GraphBuilder;
+    use crate::graph::GraphBuilder;
     use g2cf_exec::{arena::Arena, packets::dag::Operation, tpc::Operand};
     use std::collections::BTreeMap;
 

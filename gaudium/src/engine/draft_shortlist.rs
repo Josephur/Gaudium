@@ -33,10 +33,9 @@ use crate::engine::direct_abi::{pin, Pinned};
 use crate::fp8::{
     bf16_to_f32, f32_to_bf16_rne, f32_to_e4m3, pow2_ceil, weight_scale_quotient, MIN_WEIGHT_SCALE,
 };
-use crate::sampler::{
-    key_ceil, key_of, row_key, search_step, val_of_key, DevSampleParams, SampleResult, SearchState,
-    F_COUPLED, F_DTRUNC, F_GREEDY, F_MINP, F_TOPP, NEG, NIT, NTH,
-};
+use crate::sampler::{DevSampleParams, F_COUPLED, F_DTRUNC, F_GREEDY, F_TOPP, NIT};
+#[cfg(test)]
+use crate::sampler::{key_ceil, key_of, row_key, search_step, val_of_key, SampleResult, SearchState, F_MINP, NEG, NTH};
 use crate::tokenizer::tekken::{tekken_vocab_bytes, TEKKEN_FILE};
 
 /// Environment variable selecting the draft-only FP8 shortlist size (`0`/`off`/`full` = disable
@@ -104,11 +103,7 @@ impl DraftShortlistConfig {
         self.resident_fp8_vocab > 0
     }
 
-    pub const fn has_partial_shortlist(&self) -> bool {
-        self.shortlist_vocab > 0 && self.shortlist_vocab < self.resident_fp8_vocab
-            || (self.shortlist_vocab > 0 && self.resident_fp8_vocab == self.shortlist_vocab)
-    }
-
+    #[cfg(test)]
     pub const fn has_full_fp8(&self, full_vocab: usize) -> bool {
         self.resident_fp8_vocab == full_vocab && full_vocab > 0
     }
@@ -435,6 +430,7 @@ pub struct PackedDraftShortlistHead {
 /// `fp8_143` weights with exact zero-clip upward power-of-two per-row BF16 weight scales.
 // TODO(rusty-bends-overhaul): every row's scale is a finite positive power of two >= MIN_WEIGHT_SCALE
 // so no weight clips in e4m3; `vocab_map_interleaved` bijectively encodes `ordered_ids` in 128-blocks.
+#[cfg(test)]
 pub fn pack_shortlist_head_fp8(
     raw_bf16: &[u8],
     full_vocab: usize,
@@ -526,7 +522,7 @@ pub fn pack_shortlist_head_fp8_with_threads(
     if threads == 1 || rows_per_chunk >= v_res {
         pack_chunk(&mut w_fp8, &mut w_scale_bf16, ordered_ids);
     } else {
-        std::thread::scope(|scope| -> Result<(), String> {
+        crate::threads::scope_result(|scope| -> Result<(), String> {
             let mut chunks = w_fp8
                 .chunks_mut(rows_per_chunk * dim)
                 .zip(w_scale_bf16.chunks_mut(rows_per_chunk))
@@ -541,7 +537,7 @@ pub fn pack_shortlist_head_fp8_with_threads(
             }
             let mut failed = false;
             for h in handles {
-                if h.join().is_err() {
+                if crate::threads::wait(h).is_err() {
                     failed = true;
                 }
             }
@@ -595,24 +591,12 @@ impl ShortlistLaneTracker {
         self.total_oov = 0;
     }
 
-    pub fn window_len(&self) -> usize {
-        self.recent_oov.len()
-    }
-
     pub fn window_oov_rate(&self) -> f32 {
         if self.recent_oov.is_empty() {
             0.0
         } else {
             (self.oov_count as f32) / (self.recent_oov.len() as f32)
         }
-    }
-
-    pub fn total_seen(&self) -> u64 {
-        self.total_seen
-    }
-
-    pub fn total_oov(&self) -> u64 {
-        self.total_oov
     }
 }
 
@@ -699,10 +683,6 @@ impl DraftShortlistGate {
             return true;
         }
         tracker.window_oov_rate() <= self.max_oov_rate
-    }
-
-    pub fn max_oov_rate(&self) -> f32 {
-        self.max_oov_rate
     }
 }
 
@@ -1479,13 +1459,10 @@ pub fn emit_draft_sample_nodes(
     Ok(n_fin)
 }
 
-// ===========================================================================
-// Exact CPU twin of the on-card coupled shortlist sampler
-// ===========================================================================
-
 /// Bit-exact CPU twin of `draft_samp_scale_bmax -> init -> [part/red] -> gumbel_map -> final`.
 /// Keys Gumbel noise by `vocab_map[i]` (full-vocabulary token ID) so noise is coupled bit-for-bit
 /// with [`crate::sampler::sample_row`] on the full-vocabulary target verifier.
+#[cfg(test)]
 pub fn sample_shortlist_row(
     raw_bf16: &[u16],
     w_scale_bf16: Option<&[u16]>,

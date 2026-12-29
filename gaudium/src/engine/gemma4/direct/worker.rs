@@ -29,6 +29,7 @@ use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
 use crate::engine::gemma4::spec::G4SpecCfg;
 use crate::engine::direct_handover::Handover;
 use crate::engine::insight::direct::link::Ask;
+use crate::engine::insight::direct::{decode_capture::Capture, Step};
 use crate::engine::shared::spec::SpecStats;
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::live_profile::{part, Phase};
@@ -53,16 +54,22 @@ pub(super) const METHODS: [&str; 4] = ["k0", "assistant", "dflash2", "assistant+
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     if let Some(store) = &cfg.prompt_store {
         crate::prompt_store::Store::check_dir(store)?;
     }
-    let Admitted { spec, report, total, kept, taps, images, audio, draft, more, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    let card = card_bytes(cfg)?;
+    let Admitted { spec, report, total, kept, taps, images, audio, draft, more, .. } = admit(cfg, card, nic.is_some())?;
     if let Some(note) = super::codes::quality_note(&spec) {
         eprintln!("[gaudium] Gemma 4 Direct: {note}");
     }
-    let ask = taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
+    let ask = Ask::selected(taps.as_ref(), cfg.probes_file.as_deref()).and_then(Ask::with_decode_capture).map_err(|e| e.to_string())?;
+    let ask = (ask != Ask::default()).then_some(ask);
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = card;
+    }
     cfg.prefix_slots = kept.slots;
     cfg.park_told = Some(kept.parked());
     let vision = images.map(|(geo, _)| {
@@ -84,16 +91,19 @@ pub fn serve_worker() -> Reply<()> {
     direct_batch_worker::serve_worker_in(PROFILE, |o, serve| {
         if o.cfg.lanes > 1 {
             direct_batch_worker::open_serve_close::<super::batch::Server>(o, serve)
+        } else if crate::nic::options::get().capture_dir.is_some() {
+            direct_batch_worker::open_serve_close::<Server<true>>(o, serve)
         } else {
-            direct_batch_worker::open_serve_close::<Server>(o, serve)
+            direct_batch_worker::open_serve_close::<Server<false>>(o, serve)
         }
     })
 }
 
 /// The session and the one request it runs. The session is declared before the owner so the
 /// card grant and the reporter outlive its last drain.
-struct Server {
+struct Server<const CAPTURE: bool> {
     resident: Resident,
+    capture: Option<Capture>,
     owner: Owner,
     eos: Vec<i32>,
     ctx: usize,
@@ -236,7 +246,7 @@ fn decode(r: &mut Resident, lane: &mut Lane<u32, Reuse>, lease: &Lease) -> Reply
     Ok(Some(out))
 }
 
-impl Server {
+impl<const CAPTURE: bool> Server<CAPTURE> {
     /// The draft counts of every drafter, widest first, each once.
     fn all_widths(&self) -> Vec<u64> {
         let mut all: Vec<u64> = self.widths.iter().flat_map(|x| x.1.iter().copied()).collect();
@@ -248,6 +258,9 @@ impl Server {
     /// Ends the request: its report, with what it took over from an earlier prompt.
     fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> Reply<GenReport> {
         self.resident.tap_end().map_err(|e| format!("Direct taps: {e}"))?;
+        if CAPTURE {
+            self.capture.as_mut().ok_or("missing Direct decode capture")?.end();
+        }
         self.owner.retire(0);
         let (resume, common) = (lane.auxiliary.plan.resume, lane.auxiliary.plan.lcp);
         let drafting = &lane.auxiliary.drafting;
@@ -358,7 +371,7 @@ impl StepRows for Readout<'_> {
     }
 }
 
-impl LaneServer for Server {
+impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
     fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
         self.vision.as_ref().map(|v| (&v.spec, v.limits))
     }
@@ -454,6 +467,9 @@ impl LaneServer for Server {
             }
             // The request is gone: a reader that fails here fails the next one's start.
             let _ = self.resident.tap_end();
+            if CAPTURE {
+                let _ = self.capture.as_mut().map(Capture::end);
+            }
         }
         self.owner.clear();
     }
@@ -559,6 +575,9 @@ impl LaneServer for Server {
             self.owner.live.set_cached(plan.resume);
             let placed = self.encode(images, clips, &runs, blocks, encode_resume_for(probe.is_some(), plan.resume as usize))?;
             self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
+            if CAPTURE {
+                self.capture.as_mut().ok_or("missing Direct decode capture")?.begin(&a.prompt);
+            }
             let at = plan.resume as usize;
             let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, media: ids, plan, placed, drafting });
             (lane.pos, lane.started) = (at, started);
@@ -649,6 +668,15 @@ impl LaneServer for Server {
             r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
         }
         let Taken { tokens, eos, full, stopped, own } = taken;
+        if CAPTURE && !reading && !tokens.is_empty() {
+            let capture = self.capture.as_mut().ok_or("missing Direct decode capture")?;
+            let committed = tokens.len();
+            let width = drafts.len() as u32 + 1;
+            let previous = lane.generated.len().checked_sub(committed + 1).and_then(|i| lane.generated.get(i)).ok_or("decode capture without its input token")?;
+            let inputs = std::iter::once(*previous).chain(drafts.iter().copied()).take(committed).collect::<Vec<_>>();
+            owner.lease.verify()?;
+            capture.step(&mut r.session, Step { lane: 0, pos: at, width, committed, odd: false }, &inputs, &tokens, &[])?;
+        }
         let tokens: Vec<(usize, i32)> = tokens.into_iter().map(|t| (0, t)).collect();
         // The card holds its own argmax; any other choice is written before a plain step.
         let on_card = step.is_none() && own && stopped.is_none();
@@ -682,7 +710,7 @@ impl LaneServer for Server {
 pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<(Admitted, Owner, Resident)> {
     let profile = direct_owner::staged_profile();
     // (the parent settled the room for commands, and started this process on a profile that has it)
-    let mut adm = admit(&EngineConfig { more_commands: Some(direct_owner::own_more_commands(false)?), ..cfg.clone() }, card_bytes(), profile.is_some())?;
+    let mut adm = admit(&EngineConfig { more_commands: Some(direct_owner::own_more_commands(false)?), ..cfg.clone() }, card_bytes(cfg)?, profile.is_some())?;
     // (all together: the load, its pictures and its clips take the room of the same host)
     let lanes = adm.images.as_ref().filter(|_| cfg.lanes > 1);
     let pictures = lanes.map(|(geo, _)| LaneImages::stage(cfg, &geo.spec));
@@ -701,23 +729,23 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
         format!("Gemma 4 Direct load: {e}")
     })?;
     // The layout the session built is the one the parent admitted, byte for byte.
-    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes).map(|r| direct_owner::with_more_commands(r, adm.more)) {
+    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes).map(|r| crate::engine::shared::session_size::with_more_commands(r, adm.more)) {
         Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
             r.log_plan();
             r.publish_live(&owner.live);
         }
         _ => {
-            let _ = resident.close();
+            let why = direct_owner::load_failed("Gemma 4 Direct memory plan changed during loading".into(), resident.close());
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-            return Err("Gemma 4 Direct memory plan changed during loading".into());
+            return Err(why);
         }
     }
     Ok((adm, owner, resident))
 }
 
-impl BatchLaneServer for Server {
+impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
-        let (adm, owner, mut resident) = open_resident(cfg, h6, parent)?;
+        let (mut adm, owner, mut resident) = open_resident(cfg, h6, parent)?;
         let areas = [resident.hbm];
         let made = reuse::state_of(&resident.layout).map_err(Into::into).and_then(|state| {
             let disk = state.disk(cfg.prompt_store.as_ref(), &reuse::key(cfg, adm.spec.fp8_weights, &resident.layout), &areas, adm.kept.slots)?;
@@ -740,14 +768,30 @@ impl BatchLaneServer for Server {
             next: Vec::new(),
             report: None,
         });
-        let widths = resident.progs.as_ref().map_or_else(Vec::new, |p| Maker::ALL.map(|m| (m, p.steps.drafts(m))).into_iter().filter(|x| !x.1.is_empty()).collect());
+        let widths: Vec<_> = resident.progs.as_ref().map_or_else(Vec::new, |p| Maker::ALL.map(|m| (m, p.steps.drafts(m))).into_iter().filter(|x| !x.1.is_empty()).collect());
+        let capture = if let Some(plan) = adm.capture.take() {
+            let ks = Maker::ALL.map(|maker| widths.iter().find(|(m, _)| *m == maker)
+                .map_or_else(Vec::new, |(_, ks)| ks.iter().map(|&k| k as u32).collect()));
+            let rows = super::draft::step_rows(&ks);
+            match super::taps::bind_capture(plan, &resident.layout, &rows, resident.hbm) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let why = direct_owner::load_failed(e, resident.close());
+                    owner.live.set_phase("idle", "Gemma 4 Direct capture failed to open");
+                    return Err(why);
+                }
+            }
+        } else { None };
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafting: None, drafted: Vec::new(), steer_next: crate::engine::direct_steer::SteerStart::Fixed(0.0), steer_auto_probe: None })
+        Ok(Self { resident, capture, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafting: None, drafted: Vec::new(), steer_next: crate::engine::direct_steer::SteerStart::Fixed(0.0), steer_auto_probe: None })
     }
 
     fn close(self, _: Left) -> Reply<()> {
-        let Self { resident, owner, .. } = self;
+        let Self { resident, mut capture, owner, .. } = self;
         let closed = resident.close().map_err(|e| format!("close Gemma 4 Direct: {e}"));
+        if let Some(capture) = capture.as_mut() {
+            capture.end();
+        }
         owner.live.set_phase("idle", "closed");
         closed
     }
@@ -859,5 +903,16 @@ mod tests {
         assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW04"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
+    }
+
+    #[test]
+    fn standalone_load_refuses_multi_card_without_replica_seat() {
+        let mut cfg = EngineConfig::new("missing-model".into(), "kernels".into());
+        cfg.cards = Some("01:00.0,02:00.0".into());
+        let err = load(&cfg, Path::new("h6"), None).err().expect("multi-card load without seat must fail");
+        assert!(
+            err.contains("single-worker") && err.contains("2 cards"),
+            "expected multi-card single-worker refusal before admission: {err}"
+        );
     }
 }

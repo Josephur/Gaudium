@@ -1,10 +1,21 @@
-//! The routed-expert slot cache plan of a MoE trunk (`--moe-cache-mb`): the verified plan
-//! (`verified/moe_slots.bend`, `ms_plan`) and memory sizing helpers.
+//! The plan of a routed-expert slot cache (`--moe-cache-mb`): the routed form with fewer experts on the card than
+//! the model has, and the rest in host memory.
+//!
+//! - **Slots.** The stacked expert tensors of a spilled layer (`L<l>_EW12`, `L<l>_EW3`) hold `S` experts instead of
+//!   all `E`. The verified plan (`verified/moe_slots.bend`, `ms_plan`) says how many layers spill and how many slots
+//!   each keeps: the cap is spread evenly over as many layers as the host memory can hold whole, and a layer never
+//!   keeps fewer slots than one gate can need.
+//! - **The gate.** A decode-step pass of such a layer runs `gaudium_moe_slot_gate` between the router and the
+//!   expert-select node (`engine/moe.rs`): it turns the router's expert ids into slot indices through a table
+//!   (`L<l>_ESLOT`), and waits in the layer's gate block (`L<l>_EGATE`) until the host has filled what is missing.
+//!
+//! The Direct engine refuses an expert cache for now (#1035), so no load runs this plan. The plan, the graph forms
+//! that take it and their tests are kept for it.
 
 use crate::model_spec::{ModelSpec, MoeSlots};
 use crate::verified::{
-    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_plan,
-    ms_spill_layers, ms_spill_slots, MsPlan,
+    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_plan, ms_spill_layers,
+    ms_spill_slots, MsPlan,
 };
 
 /// Bytes of one expert in each stacked tensor: `EW12` (gate and up rows) and `EW3` (down).
@@ -157,28 +168,6 @@ impl SlotPlan {
 
     pub fn host_bytes(&self) -> u64 {
         ms_host_bytes(self.n_experts, self.e12 + self.e3, self.plan).unwrap_or(0)
-    }
-
-    /// Bytes of the gate blocks of every spilled layer (one region, read in one copy).
-    pub fn gate_region_bytes(spec: &ModelSpec, n_spilled: usize) -> u64 {
-        crate::engine::moe::gate_block_elems(spec) * 4 * n_spilled as u64
-    }
-}
-
-/// Host memory for the expert store (`need` bytes), asked for at load against what the host has
-/// available now. The rule between the two host stores of a model: the expert store is part of
-/// the model, the host-RAM prefix store (`--cache-ram`) only saves prefill work, so the prefix
-/// store gives way.
-// TODO(rusty-bends-overhaul): the expert store takes room from the prefix store, never the reverse.
-#[cfg(test)]
-pub(crate) fn store_leave(
-    cache: Option<&crate::cache_ram::SharedCache>,
-    need: u64,
-) -> Result<crate::hostmem::Admitted, String> {
-    const WHAT: &str = "the MoE expert store";
-    match cache {
-        Some(c) => c.admit_beside(WHAT, need),
-        None => crate::hostmem::HostMemory::read().admit(WHAT, need),
     }
 }
 

@@ -847,18 +847,12 @@ fn edited_engine_preserves_weight_patch_view_lifetime_drop_order_and_zero_overhe
     let ckpt_dir = TempDir::new("patch-ckpt");
     let model_dir = write_bf16_safetensors_checkpoint(&ckpt_dir, &qwen3_dense_json(false));
 
-    let patch_file = root.write(
-        "patch.json",
-        br#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+    let patch = Arc::new(
+        crate::weight_patch::Patch::parse(
+            r#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+        )
+        .unwrap(),
     );
-    let mut opts = crate::weight_patch::Options::default();
-    let mut args = vec![
-        "gaudium".into(),
-        "--weight-patch".into(),
-        patch_file.to_string_lossy().into_owned(),
-    ];
-    assert!(opts.take_one(&mut args).unwrap());
-    let patch = opts.for_model(None).unwrap();
 
     // Standalone live_patches are refused (never silently dropped).
     let mut live_cfg = EngineConfig::new(model_dir.clone(), root.path().join("kernels"));
@@ -1076,6 +1070,44 @@ fn offline_memory_planning_works_across_direct_families() {
     assert!(nc_bytes > 0, "nc-nano: expected positive HBM plan");
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn inkling_explicit_dram_respects_the_same_hbm_cap_as_worker_admission() {
+    let root = TempDir::new("inkling-dram-cap");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("inkling-mini");
+    inkling2_checkpoint(&dir);
+
+    let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+    cfg.max_ctx = 8192;
+    cfg.precision = WeightPrecision::Bf16;
+    let dram = crate::engine::direct_hbm::TEST_CARD_BYTES;
+    let preflight = |cfg: &EngineConfig| DirectLoad::with_h6(&h6).preflight(cfg).unwrap();
+
+    for lanes in [1, 2] {
+        cfg.lanes = lanes;
+        cfg.prefix_slots = 0;
+        let no_prefix = preflight(&cfg).serving_bytes_for_dram(dram).unwrap();
+        cfg.prefix_slots = 2;
+        let mut plan = preflight(&cfg);
+        let uncapped = plan.serving_bytes_for_dram(dram).unwrap();
+        assert!(uncapped > no_prefix, "{lanes} lanes: {uncapped} <= {no_prefix}");
+
+        plan.cfg.hbm_limit_bytes = Some(dram + (1 << 30));
+        assert_eq!(plan.serving_bytes_for_dram(dram), Ok(uncapped));
+
+        plan.cfg.hbm_limit_bytes = Some(no_prefix);
+        let expected = plan.serving_bytes().unwrap();
+        assert!(expected <= no_prefix);
+        assert_eq!(plan.serving_bytes_for_dram(dram), Ok(expected), "{lanes} lanes");
+
+        // Apply the same too-small cap even if a card size is supplied explicitly.
+        plan.cfg.hbm_limit_bytes = Some(1 << 30);
+        let error = plan.serving_bytes().unwrap_err();
+        assert_eq!(plan.serving_bytes_for_dram(dram), Err(error), "{lanes} lanes");
+    }
+}
+
 /// One change of a load, by name, and the words its refusal must have.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 type Refused = (&'static str, Box<dyn Fn(&mut EngineConfig, &mut DirectLoad)>, &'static str);
@@ -1119,7 +1151,7 @@ fn a_load_its_owner_refuses_measures_no_scales() {
     let both = || {
         vec![
             refused("lanes", |c, _| c.lanes = 65, "lanes"),
-            refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "one card"),
+            refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "--cards"),
             refused("own card", |c, _| (c.lanes, c.cards) = (1, Some("01:00.0".into())), "--cards"),
             refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8, "BF16"),
         ]
@@ -1144,7 +1176,7 @@ fn a_load_its_owner_refuses_measures_no_scales() {
     mg.push(refused("width", move |c, _| c.spec = mg5.clone(), "fixed K="));
     let mut g4 = vec![
         refused("lanes", |c, _| c.lanes = 65, "lanes"),
-        refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "one card"),
+        refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "--cards"),
         refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8, "readout"),
     ];
     g4.push(refused("context", |c, _| c.max_ctx = 4096 << 20, "131072 positions"));
@@ -1178,6 +1210,163 @@ fn a_load_its_owner_refuses_measures_no_scales() {
             assert!(e.contains(why), "{family} {name}: {e}");
             assert!(!table.parent().unwrap().exists(), "{family} {name}: a calibration was begun");
         }
+        // An admitted load begins one on a card that tells its size and on no other, and only on images that
+        // were checked. (The program of the children is this test program, which checks none.)
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+        let bare = TestFixture::from_cards(&[], Ok(None));
+        let e = with_test_probes(bare, || load.prepare(&cfg).err().expect("prepared without a card"));
+        assert!(e.contains("no card is on this machine"), "{family}: {e}");
+        assert!(!table.parent().unwrap().exists(), "{family}: a calibration was begun without a card");
+        let e = load.prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared without a table"));
+        // (the one-lane plan of Qwen4 reads the kernel files, which are not here)
+        let why = if family == "q4" { "direct_embedp_gaudi2.o" } else { "the firmware images this program was started on" };
+        assert!(e.contains(why), "{family}: {e}");
+        let nic = root.path().join("nic");
+        fs::create_dir_all(&nic).unwrap();
+        let e = load.with_nic(Some(nic.clone())).prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared on no profile"));
+        let on_nic = format!("on the profile {}", nic.display());
+        // (and outside --serve it takes a profile for BF16 only)
+        assert!(e.contains(if family == "q4" { "--q4-direct-nic" } else { &on_nic }), "{family}: {e}");
+        let images = |nic| crate::engine::first_scales::check_images(&cfg, nic).unwrap_err();
+        let option = if family == "q4" { "Add --q4-direct-nic <" } else { "Add --direct-nic <" };
+        assert!(images(None).contains(option) && images(Some(nic.as_path())).contains(&on_nic), "{family}");
+        assert!(!table.parent().unwrap().exists(), "{family}: a calibration was begun on images nobody checked");
+    }
+}
+
+/// The process that measures the scales is started on the images of the load's own worker: its staged
+/// profile, else what a worker of the family has without one.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn scales_are_measured_on_the_images_of_the_worker() {
+    const ALONE: &str = "TEST_IMAGES_OF_A_CALIBRATION";
+    const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
+    if std::env::var_os(ALONE).is_none() {
+        // (what names images holds for the whole process)
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_DIRECT_STOCK_CONFIG")
+            .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let root = TempDir::new("images");
+    let stock = root.write("stock-sram.json", b"{}").display().to_string();
+    let routed = root.path().join("routed");
+    fs::create_dir_all(routed.join("images")).unwrap();
+    fs::write(routed.join("config.json"), "{}").unwrap();
+    let seen = root.path().join("seen");
+    let of = |dir: &str| vec![format!("{dir}/config.json"), format!("{dir}/images"), "-".into()];
+    let server = vec!["/server/config.json".to_string(), "/server/images".into(), "/server/debug".into()];
+    for (family, json, precision) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8),
+        ("q35", qwen35_dense_json().to_string(), WeightPrecision::Fp8),
+        ("q35moe", qwen35_moe_json().to_string(), WeightPrecision::Fp8),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        let started_on = |nic: Option<&Path>| -> Vec<String> {
+            let _ = fs::remove_file(&seen);
+            let e = crate::engine::first_scales::ensure_by(&cfg, Path::new("h6"), nic, false, || {
+                let mut run = gaudium_base::process::Command::new("/bin/sh");
+                let [a, b, c] = NAMES.map(|name| format!("${{{name}--}}"));
+                run.arg("-c").arg(format!("printf '%s\\n' \"{a}\" \"{b}\" \"{c}\" > '{}'; exit 3", seen.display()));
+                Ok(run)
+            })
+            .unwrap_err();
+            assert!(e.contains("exit status: 3"), "{family}: {e}");
+            fs::read_to_string(&seen).unwrap().lines().map(str::to_owned).collect()
+        };
+        // A staged profile is the only selection its process sees, whatever else is named.
+        assert_eq!(started_on(Some(Path::new("/staged"))), of("/staged"), "{family}");
+        assert_eq!(started_on(None), server, "{family}");
+        std::env::set_var("GAUDIUM_DIRECT_STOCK_CONFIG", &stock);
+        std::env::set_var("GAUDIUM_DIRECT_ROUTED_PROFILE", &routed);
+        assert_eq!(started_on(Some(Path::new("/staged"))), of("/staged"), "{family}");
+        let own = match family {
+            "q4" => server.clone(),
+            "q35moe" => of(routed.to_str().unwrap()),
+            _ => vec![stock.clone(), "-".into(), "/server/debug".into()],
+        };
+        assert_eq!(started_on(None), own, "{family}");
+        std::env::remove_var("GAUDIUM_DIRECT_STOCK_CONFIG");
+        std::env::remove_var("GAUDIUM_DIRECT_ROUTED_PROFILE");
+    }
+}
+
+/// A load that its card does not hold, or whose scales cannot be measured there in BF16, is refused with
+/// the sizes and takes no card time. The prompt positions a load keeps give way before that.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_load_the_card_does_not_hold_measures_no_scales() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+    ]);
+    let root = TempDir::new("no-room");
+    let load = DirectLoad::with_h6(root.write("coeff.h6", b"stub-h6"));
+    for (family, json, precision) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        let begun = crate::engine::fp8_pack::act_path_of(&cfg).parent().unwrap().to_path_buf();
+        let bytes = |cfg: &EngineConfig| {
+            let plan = load.preflight(cfg).unwrap();
+            crate::engine::fp8_pack::with_tables_to_come(crate::engine::first_scales::table_to_make(cfg), || plan.serving_bytes()).unwrap()
+        };
+        let with = |cfg: &EngineConfig, limit| {
+            let cfg = EngineConfig { hbm_limit_bytes: Some(limit), ..cfg.clone() };
+            let e = load.prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared without a table"));
+            assert!(!begun.exists() || e.contains("the FP8 calibration of"), "{family}: {e}");
+            e
+        };
+        if family == "q4" {
+            // (the plan of one lane reads the kernel files, that of several does not)
+            cfg.lanes = 2;
+            let e = with(&cfg, 4 << 30);
+            assert!(e.contains("GiB"), "{e}");
+            assert!(!begun.exists(), "a calibration was begun");
+            continue;
+        }
+        // (Gemma 4 plans its memory against the limit and says itself what is missing)
+        let short = |e: &str| match family {
+            "g4" => e.contains(": 1 short (the load does not fit the card's memory)"),
+            _ => e.contains(" GiB of card memory with these settings, 1 MiB more than the "),
+        };
+        cfg.prefix_slots = 0;
+        let bare = bytes(&cfg);
+        let e = with(&cfg, bare - 1);
+        assert!(short(&e), "{family}: {e}");
+        assert!(!begun.exists(), "{family}: a calibration was begun");
+        // Kept positions are not what such a load is refused for.
+        cfg.prefix_slots = 1;
+        let e = with(&cfg, bare - 1);
+        assert!(short(&e), "{family}: {e}");
+        // It fits in FP8, and the load in BF16 that measures it does not.
+        let e = with(&cfg, bare);
+        assert!(e.contains("BF16") && !e.contains("with these settings"), "{family}: {e}");
+        assert!(!begun.exists(), "{family}: a calibration was begun");
     }
 }
 
@@ -1206,7 +1395,7 @@ fn a_calibrator_is_admitted_like_a_load() {
         let e = load.clone().with_nic(Some(nic.clone())).preflight_calibrator(&cfg).unwrap_err();
         assert!(e.contains("no readers"), "{name}: {e}");
         let one = EngineConfig { cards: Some("01:00.0".into()), ..cfg.clone() };
-        assert!(load.preflight_calibrator(&one).unwrap_err().contains("--cards 01:00.0"), "{name}");
+        assert!(load.preflight_calibrator(&one).unwrap_err().contains("in-process Direct load cannot honor --cards"), "{name}");
         let long = EngineConfig { max_ctx: 4096 << 20, ..cfg.clone() };
         assert!(load.preflight_calibrator(&long).is_err(), "{name}: a context no owner has");
         let bad_batch = EngineConfig { embed_batch: 3, ..cfg.clone() };
@@ -1352,6 +1541,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
         })
     };
     let four = "01:00.0,02:00.0,03:00.0,04:00.0";
+    let border_buffers = crate::engine::nemochonk::cards::direct_stage::border_buffers_from_env().unwrap();
     for lookup_env in [Some("0"), None] {
         let _env = EnvGuard::set(&[
             ("GAUDIUM_CARDS", None),
@@ -1368,7 +1558,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                     (cfg.cards, cfg.precision, cfg.spec) = (Some(cards.into()), precision, spec);
                     cfg.max_ctx = 32_768;
                     let drafts = cfg.spec.is_some();
-                    let what = format!("{name}, lookup={lookup_env:?}, {precision:?}, drafts {drafts}");
+                    let what = format!("{name}, lookup={lookup_env:?}, {border_buffers} transport banks, {precision:?}, drafts {drafts}");
                     let bytes = DirectLoad::with_h6(&h6)
                         .preflight(&cfg)
                         .and_then(|p| p.serving_bytes_for_dram(dram))
@@ -1403,7 +1593,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                             include_vision: false,
                             include_mtp: launch.include_mtp,
                             kernel_code_bytes_per_card: 16 << 20,
-                            border_buffers: 2,
+                            border_buffers,
                         },
                         budgets(),
                         launch.readers,
@@ -1521,11 +1711,91 @@ fn named_cards_and_draft_widths_are_run_or_refused() {
     // A load in this process cannot choose its card, and no other family runs on two.
     for (name, json) in [("q3", qwen3_dense_json(false)), ("mg", muse_glimmer_json())] {
         let cfg = at(name, json);
-        for (cards, why) in [("01:00.0", "in this process"), ("01:00.0,02:00.0", "names 2 cards"), ("nonsense", "")] {
+        for cards in ["01:00.0", "01:00.0,02:00.0", "nonsense"] {
             let e = load.preflight(&EngineConfig { cards: Some(cards.into()), ..cfg.clone() }).unwrap_err();
-            assert!(e.contains(why), "{name} {cards}: {e}");
+            assert!(e.contains("in-process Direct load cannot honor") && e.contains(cards), "{name} {cards}: {e}");
         }
     }
+}
+
+/// Every standalone load takes the cards it opens and refuses the others: none in this process, one in a
+/// worker without a seat of its own, and all of them for NemoChonk.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_load_takes_only_the_cards_it_opens() {
+    use DirectEngine::*;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_CARDS", None), ("GAUDIUM_CARD_LAUNCH", Some("true --only {pci} --"))]);
+    let root = TempDir::new("cards-of-a-load");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("q3");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), qwen3_dense_json(false)).unwrap();
+    let mut plan = DirectLoad::with_h6(&h6)
+        .preflight(&EngineConfig::new(dir, root.path().join("kernels")))
+        .unwrap();
+    let mut told = |engine, lanes, cards: Option<&str>| {
+        (plan.engine, plan.cfg.lanes, plan.cfg.cards) = (engine, lanes, cards.map(str::to_owned));
+        plan.check_cards(plan.in_worker())
+    };
+    let (one, two) = ("02:00.0", "01:00.0,02:00.0");
+    let here = [(Qwen3, 1), (Qwen3Embed, 1), (Gemma4Check, 1), (MuseGlimmer, 1), (Qwen4, 1)];
+    let worker = [(Gemma4, 1), (Inkling2, 1), (Qwen3, 2), (MuseGlimmer, 2), (Qwen4, 2)];
+    for (engine, lanes) in here {
+        for cards in [one, two] {
+            let e = told(engine, lanes, Some(cards)).unwrap_err();
+            assert!(e.contains("in-process Direct load cannot honor") && e.contains(cards), "{engine:?}: {e}");
+        }
+    }
+    for (engine, lanes) in worker {
+        assert_eq!(told(engine, lanes, Some(one)), Ok(()), "{engine:?}");
+        let e = told(engine, lanes, Some(two)).unwrap_err();
+        assert!(e.contains("single-worker Direct load cannot honor 2 cards") && e.contains(two), "{engine:?}: {e}");
+    }
+    for cards in [one, two] {
+        assert_eq!(told(NemoChonk, 1, Some(cards)), Ok(()));
+    }
+    for (engine, lanes) in here.into_iter().chain(worker).chain([(NemoChonk, 1)]) {
+        assert_eq!(told(engine, lanes, None), Ok(()), "{engine:?}");
+    }
+}
+
+/// A load of edited weights answers every question as its engine does. A method of the trait with a
+/// default that [`EditedEngine`] does not forward would compile and lose what the engine does there.
+#[test]
+fn an_edited_engine_forwards_every_method() {
+    fn methods<'a>(source: &'a str, from: &str) -> Vec<&'a str> {
+        let start = source.find(from).unwrap_or_else(|| panic!("no {from}"));
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").unwrap()];
+        body.lines()
+            .filter_map(|l| l.strip_prefix("    fn "))
+            .map(|l| &l[..l.find(['(', '<']).unwrap()])
+            .collect()
+    }
+    let all = methods(include_str!("mod.rs"), "pub trait GenEngine");
+    let edited = include_str!("direct_open.rs");
+    let own = methods(edited, "impl GenEngine for EditedEngine");
+    assert!(all.len() > 30, "{all:?}");
+    for name in &all {
+        assert!(own.contains(name), "{name} is not forwarded");
+        assert!(edited.contains(&format!(".{name}(")), "{name} does not ask the engine");
+    }
+}
+
+/// What an owner says of `cfg` before the table of its activation scales is measured.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn before_its_table(cfg: &EngineConfig, owner: impl FnOnce(&EngineConfig) -> Result<(), String>) -> Result<(), String> {
+    use crate::engine::fp8_pack::{act_path_of, with_tables_to_come};
+    with_tables_to_come([act_path_of(cfg)], || owner(cfg))
+}
+
+/// What the one-lane Qwen4 load of a server's worker decides.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn served(cfg: &EngineConfig) -> Result<(), String> {
+    use crate::engine::qwen4::direct::{decode, Options};
+    let ask = decode::Ask { resume: None, options: Options::TOKEN, readout: None, profile: false, remote: true };
+    decode::admit(cfg, ask, false).map(drop)
 }
 
 /// Standalone 1-lane Qwen4 offline memory planning accepts pinned DFlash2 widths (`draft_k = [3]`)
@@ -1534,7 +1804,7 @@ fn named_cards_and_draft_widths_are_run_or_refused() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn qwen4_standalone_planner_accepts_pinned_dflash2_width_while_server_refuses_it() {
-    use crate::engine::{first_scales::Scales, qwen4::direct};
+    use crate::engine::qwen4::direct;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
     let root = TempDir::new("q4-pinned-width");
@@ -1577,7 +1847,7 @@ fn qwen4_standalone_planner_accepts_pinned_dflash2_width_while_server_refuses_it
     let spec = crate::engine::model_spec(&dir).unwrap();
     let srv_bytes = direct::Options::TOKEN.verifier_bytes(&spec, &pinned, false).unwrap_err();
     assert!(srv_bytes.contains("Direct serving chooses DFlash2 width per request"), "{srv_bytes}");
-    let srv_admit = direct::admit_worker(&pinned, false, Scales::Read).unwrap_err();
+    let srv_admit = served(&pinned).unwrap_err();
     assert!(srv_admit.contains("Direct serving chooses DFlash2 width per request"), "{srv_admit}");
 }
 
@@ -2084,7 +2354,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
-    use crate::engine::{first_scales::Scales::Pending, shared::drafts::dspine, step_opts::GdnVerify};
+    use crate::engine::{shared::drafts::dspine, step_opts::GdnVerify};
     use crate::verified::LookupMode;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[
@@ -2174,10 +2444,10 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
             let e_pre = load.preflight(&bad).unwrap_err();
             let e_prep = load.prepare(&bad).err().unwrap();
             let e_own = if lanes > 1 {
-                crate::engine::qwen3::direct::batch_worker::admit_load(&bad, false, Pending)
+                before_its_table(&bad, |cfg| crate::engine::qwen3::direct::batch_worker::admit_load(cfg, false))
                     .unwrap_err()
             } else {
-                crate::engine::qwen3::direct::admit_load(&bad, false, Pending).unwrap_err()
+                before_its_table(&bad, |cfg| crate::engine::qwen3::direct::admit_load(cfg, false)).unwrap_err()
             };
             for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
                 assert!(err.contains(flag), "lanes={lanes} {flag} ({where_}): {err}");
@@ -2198,7 +2468,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
             bad.step.gdn_verify = mode;
             assert!(!bad.step.gdn_verify_asked);
             let e_pre = load.preflight(&bad).unwrap_err();
-            let e_own = crate::engine::qwen3::direct::admit_load(&bad, false, Pending).unwrap_err();
+            let e_own = before_its_table(&bad, |cfg| crate::engine::qwen3::direct::admit_load(cfg, false)).unwrap_err();
             assert!(e_pre.contains("--gdn-verify"), "{mode:?} preflight: {e_pre}");
             assert!(e_own.contains("--gdn-verify"), "{mode:?} owner: {e_own}");
         }
@@ -2230,7 +2500,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
-    use crate::engine::{first_scales::Scales, qwen4::direct};
+    use crate::engine::qwen4::direct;
     use crate::synapse::profiler::ProfileWindow;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
@@ -2251,7 +2521,7 @@ fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
     load.preflight(&one)
         .unwrap_or_else(|e| panic!("1-lane BF16 K=0 profiling should pass: {e}"));
     // Remote 1-lane served worker refuses `--profile-steps` because its wire does not carry it.
-    let err = direct::admit_worker(&one, false, Scales::Read).unwrap_err();
+    let err = served(&one).unwrap_err();
     assert!(err.contains("--profile-steps"), "1-lane worker: {err}");
 
     // Multi-lane (`lanes = 2`) BF16 and FP8All loads refuse `--profile-steps` everywhere before
@@ -2266,14 +2536,12 @@ fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
         let e_pre = load.preflight(&two).unwrap_err();
         let e_prep = load.prepare(&two).err().unwrap();
         let e_opts = direct::batch_worker::options(&two).unwrap_err();
-        let e_admit = direct::batch_worker::admit_load(&two, false, Scales::Pending).unwrap_err();
-        let e_served = direct::batch_worker::admit_served(&two, false, Scales::Pending).unwrap_err();
+        let e_admit = before_its_table(&two, |cfg| direct::batch_worker::admit_load(cfg, false)).unwrap_err();
         for (where_, err) in [
             ("preflight", e_pre),
             ("prepare", e_prep),
             ("options", e_opts),
             ("admit_load", e_admit),
-            ("admit_served", e_served),
         ] {
             assert!(
                 err.contains("--profile-steps"),
@@ -2292,7 +2560,6 @@ fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
-    use crate::engine::first_scales::Scales::Pending;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[
         ("GAUDIUM_FP8_ACT", None),
@@ -2325,9 +2592,9 @@ fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
                 let e_pre = load.preflight(&bad).unwrap_err();
                 let e_prep = load.prepare(&bad).err().unwrap();
                 let e_own = if name == "gemma4" {
-                    crate::engine::gemma4::direct::admit_load(&bad, false, Pending).unwrap_err()
+                    before_its_table(&bad, |cfg| crate::engine::gemma4::direct::admit_load(cfg, false)).unwrap_err()
                 } else {
-                    crate::engine::muse_glimmer::direct::admit_load(&bad, false, Pending).unwrap_err()
+                    before_its_table(&bad, |cfg| crate::engine::muse_glimmer::direct::admit_load(cfg, false)).unwrap_err()
                 };
                 for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
                     assert!(
@@ -2384,7 +2651,7 @@ fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
             let e_pre = load.preflight(&orphan).unwrap_err();
             let e_prep = load.prepare(&orphan).err().unwrap();
             let e_own =
-                crate::engine::gemma4::direct::admit_load(&orphan, false, Pending).unwrap_err();
+                before_its_table(&orphan, |cfg| crate::engine::gemma4::direct::admit_load(cfg, false)).unwrap_err();
             for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
                 assert!(
                     err.contains("--draft-beside"),
@@ -2397,4 +2664,129 @@ fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
             );
         }
     }
+}
+
+#[test]
+fn public_direct_preflight_rejects_ignored_nic_on_g4_check_and_q4_prefill_on_calibrator() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None)]);
+    let root = TempDir::new("preflight-950");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let nic = root.path().join("nic");
+    fs::create_dir_all(&nic).unwrap();
+
+    // 1. Gemma4Check rejects an ignored NIC directory before touching any weight view,
+    // calibrating, or opening a card, while Gemma4Check without NIC and Gemma4 generation with NIC
+    // stay valid.
+    let g4 = root.path().join("g4");
+    fs::create_dir_all(&g4).unwrap();
+    fs::write(g4.join("config.json"), gemma4_e4b_json()).unwrap();
+    let g4_cfg = EngineConfig::new(g4.clone(), root.path().join("kernels"));
+
+    let patch = Arc::new(
+        crate::weight_patch::Patch::parse(
+            r#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+        )
+        .unwrap(),
+    );
+    let mut g4_with_patch = g4_cfg.clone();
+    g4_with_patch.weight_patch = Some(Arc::clone(&patch));
+    let err = DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_nic(Some(nic.clone()))
+        .preflight(&g4_with_patch)
+        .unwrap_err();
+    assert!(err.contains("staged NIC profile"), "{err}");
+
+    let err_prep = DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_nic(Some(nic.clone()))
+        .prepare(&g4_with_patch)
+        .err()
+        .unwrap();
+    assert!(err_prep.contains("staged NIC profile"), "{err_prep}");
+
+    assert!(DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_ensure_first_scales(false)
+        .preflight(&g4_cfg)
+        .is_ok());
+    assert!(DirectLoad::with_h6(&h6)
+        .with_nic(Some(nic.clone()))
+        .with_ensure_first_scales(false)
+        .preflight(&g4_cfg)
+        .is_ok());
+
+    // 2. Calibrator preflight rejects q4_save_prefill and q4_resume_prefill across Gemma 4,
+    // Muse Glimmer, Qwen3, and Qwen4 before calibration or device open, while ordinary valid
+    // calibration without them stays valid.
+    for (name, json) in [
+        ("g4-cal", gemma4_e4b_json()),
+        ("mg-cal", muse_glimmer_json()),
+        ("q3-cal", qwen3_dense_json(false)),
+        ("q4-cal", qwen4_moe_json().into()),
+    ] {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let base_cfg = EngineConfig::new(dir, root.path().join("kernels"));
+
+        assert!(
+            DirectLoad::with_h6(&h6).preflight_calibrator(&base_cfg).is_ok(),
+            "{name} ordinary calibrator preflight should pass"
+        );
+
+        let mut save = base_cfg.clone();
+        save.q4_save_prefill = Some(root.path().join(format!("{name}-save")));
+        let err = DirectLoad::with_h6(&h6)
+            .preflight_calibrator(&save)
+            .unwrap_err();
+        assert!(err.contains("--q4-save-prefill"), "{name} save: {err}");
+
+        let mut resume = base_cfg;
+        resume.q4_resume_prefill = Some(root.path().join(format!("{name}-resume")));
+        let err = DirectLoad::with_h6(&h6)
+            .preflight_calibrator(&resume)
+            .unwrap_err();
+        assert!(err.contains("--q4-resume-prefill"), "{name} resume: {err}");
+    }
+}
+
+#[test]
+fn gemma4_check_rejects_wrong_prompt_count_before_prepare_on_unprepared_checkpoint() {
+    let root = TempDir::new("preflight-951");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let g4 = root.path().join("g4-unprepared");
+    fs::create_dir_all(&g4).unwrap();
+    fs::write(g4.join("config.json"), gemma4_e4b_json()).unwrap();
+
+    // Unprepared checkpoint (missing H6 and unmaterialized weight patch): wrong prompt counts fail
+    // via `check_prompt_count` before `prepare()` runs.
+    let patch = Arc::new(
+        crate::weight_patch::Patch::parse(
+            r#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+        )
+        .unwrap(),
+    );
+    let mut unprepared = EngineConfig::new(g4.clone(), root.path().join("kernels"));
+    unprepared.weight_patch = Some(patch);
+    let unprepared_load = DirectLoad::with_h6(root.path().join("missing.h6")).with_gemma4_check(true);
+    for count in [0usize, 2] {
+        let err = unprepared_load.check_prompt_count(count).unwrap_err();
+        assert!(err.contains("--g4-direct-check runs one prompt"), "count={count}: {err}");
+    }
+    assert!(unprepared_load.check_prompt_count(1).is_ok());
+    assert!(unprepared_load.prepare(&unprepared).is_err());
+
+    // Valid one-prompt Gemma4Check path stays valid through preflight and prepare.
+    let valid_cfg = EngineConfig::new(g4, root.path().join("kernels"));
+    let valid_load = DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_ensure_first_scales(false);
+    assert!(valid_load.check_prompt_count(1).is_ok());
+    assert!(valid_load.prepare(&valid_cfg).is_ok());
+
+    // Ordinary non-check loads accept any prompt count.
+    let ordinary = DirectLoad::with_h6(&h6);
+    assert!(ordinary.check_prompt_count(2).is_ok());
 }

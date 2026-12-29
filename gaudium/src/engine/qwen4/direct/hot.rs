@@ -1,13 +1,14 @@
 //! Replay the projection subset of a BF16 step at its actual SRAM addresses.
 //! The capture holds activations only. All weights come from the model packer.
-use super::super::{split_layer, ModelSpec, SafetensorsStore};
-use crate::engine::{fp8_pack::ExtPacker, packer::WeightPacker, qwen4::packer::Qwen4Packer};
+use super::super::{
+    split_layer, ExtPacker, ModelSpec, Qwen4Packer, SafetensorsStore, WeightPacker,
+};
 use super::{
     device, finite,
     planner::{Attention, DecodePlan, Tile},
     sha256_hex, EXPERTS, HEADER, POISON,
 };
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use std::{
     collections::{BTreeMap, BTreeSet},
