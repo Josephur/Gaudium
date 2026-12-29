@@ -2321,7 +2321,7 @@ mod tests {
             });
             let engine: Box<dyn GenEngine> = Box::new(Engine {
                 max_ctx: 4096,
-                model: crate::engine::qwen4::tests::spec_35b(),
+                model: ModelSpec::from_config_json(&crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap(),
                 mode: Mode::Plain,
                 drafter: Drafter::Absent,
                 limits: ImageLimits::new("Muse Glimmer", &cfg(1, None), None),
