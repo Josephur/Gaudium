@@ -45,6 +45,10 @@ pub fn read_holds(row: usize, start: usize, end: usize, len: usize, width: usize
 }
 
 /// Whether the predecessors `list` of the operation `at` stand before it in ascending order.
+///
+/// It says nothing of how many they are. The planner's list is of operations and may be longer
+/// than the 64 that a packet can name: a family holds the nodes it makes of the list to its own
+/// bound afterwards.
 #[total]
 pub fn waits_hold(list: &[usize], at: usize) -> bool
     ensures { result ≡ true → specs.Waits list.now at }

@@ -42,7 +42,9 @@ place order 1,0 refused: invalid issue at 0, source 1
 
 The first asks for the submission at row 32 of a 76-row prompt on a load of two 32-row tiles: the tiles 32 to 64 and 58 to 76, and the row to read is row 17 of the second. The third has a write of bytes 0 to 8, a read of them and a second write: the read waits for the first write, and the second write for the read.
 
-A request the planner refuses gets the planner's own message after `refused:`. A line that is no request gets `bad request`. A load the planner cannot have (a width of 0, or one above the capacity) ends the program with the planner's assertion, as it ends the engine's load.
+A request the planner refuses gets the planner's own message after `refused:`. A line that is no request gets `bad request`. A `walk` writes up to 4,096 submissions and ends with `more` only where the planner has another one. `over` cuts one row past the end, which the planner refuses. Where the end is the largest number there is no such row, and the cut makes no progress instead, refused likewise.
+
+A graph request may have 8,192 operations and 65,536 edges (control edges with those of its groups' chains, or the predecessors of its works). The planner keeps one bit for each pair of operations, 8 MiB at that size, and one edge for each operation of each group. A request with more gets `too large: N operations, at most 8192` or `too large: N edges, at most 65536` before the planner sees it, and the next line is answered as any other. The count is judged where it is read, so a line past the budget is too large whatever follows the count. A load the planner cannot have (a width of 0, or one above the capacity) ends the program with the planner's assertion, as it ends the engine's load.
 
 ## Builds and what each one shows
 
@@ -57,7 +59,7 @@ A request the planner refuses gets the planner's own message after `refused:`. A
 
 `tools/rattle/planner` needs `RATTLE_HOME`, and `prove` also `RATTLE_PROOFS`, as the tools of [rattle.md](rattle.md) do. `tools/rattle/prove` reads the theorem of a library, so the last two rows are built with Bazel directly, with the options that tool passes.
 
-The ordinary test suite needs no OpenRattle. `gaudium/tests/direct_planner.rs` sends 48,078 fixed and generated requests through the engine's files and pins a digest of the answers, so a change of what the planner answers fails there first. The requests cover every cursor of every prompt at four widths up to a capacity of 68 rows, loads at the ends of the numbers, each cut and pairing rule, ties under each weight, each kind of refusal and which of several the planner names, empty and reversed byte ranges, and the 64-predecessor limit.
+The ordinary test suite needs no OpenRattle. `gaudium/tests/direct_planner.rs` sends 48,106 fixed and generated requests through the engine's files and pins a digest of the answers, so a change of what the planner answers fails there first. The requests cover every cursor of every prompt at four widths up to a capacity of 68 rows, loads at the ends of the numbers, each cut and pairing rule, ties under each weight, each kind of refusal and which of several the planner names, empty and reversed byte ranges, 64 and 65 independent predecessors with the planner's chains and without, walks of 4,095, 4,096 and 4,097 submissions, a cut past the largest number, and graphs at and past the budget with a request after each.
 
 ## What is proved
 
@@ -68,7 +70,7 @@ The contracts are in `bounds.rt`. The native program passes each answer through 
 | `tile_holds` | sound and complete | A tile `start..end` holds the cursor (`start <= at < end`), ends inside the prompt (`end <= len`) and inside its own room (`end <= start + width`), and its padded writes end inside the load (`start + width <= capacity`). |
 | `pair_holds` | sound and complete | A pair of tiles is within the limit of rows. |
 | `read_holds` | sound and complete | The row to read is the last row of the prompt and lies inside the last tile. |
-| `waits_hold` | sound | Each predecessor of an operation stands before it, and they ascend with none twice. |
+| `waits_hold` | sound | Each predecessor of an operation stands before it, and they ascend with none twice. Nothing about how many there are. |
 | `places_hold` | sound | The places undo the order: each operation is issued once. |
 | `edges_hold` | sound | Each dependency goes from a lower place to a higher one. |
 
@@ -76,11 +78,23 @@ Each check also ends for every input and never panics. The statements are about 
 
 For the files without contracts, the engine's three and the program's own, OpenRattle proves what it proves of any code in its Rust dialect: that it is safe. Such code may still panic, run forever or give a wrong answer.
 
+## An answer is not yet a program
+
+The lists of `order` and `plan` are the planner's own, of operations as the request names them (unexpanded). The planner keeps every conflict that no other kept one implies. It does not hold a list to the 64 predecessors that one packet can name (`direct_order::MAX_WAITS`): 65 independent writers before one reader give a list of 65, and the checks above pass it, since they are about order and not about length. The planner makes chains only for a group that the request names (`GROUPS` of `plan`, or the same edges as control edges of `order`), and the reader then waits for the last 64.
+
+A family applies its own rule to the lists afterwards, and that rule stays where it is:
+
+- NemoChonk adds chain edges where a list is longer than `MAX_WAITS` and plans again.
+- Inkling turns each predecessor into its device nodes, up to 8 for an operation with many products, and refuses a node that waits for more than 64 of them (`inkling2/direct/program.rs`). So its bound is on the expanded list: a list of 9 wide operations can be refused, and one of 64 single nodes passes.
+
+Anything that takes an answer of this program as a program must do the same.
+
 ## What is not proved
 
 - That the planner computes the right plan. Its files carry no contract. Nothing proves that `predecessors` orders every conflict or keeps only direct edges, that `issue` picks by priority and breaks ties as it does, or that `Plan` makes the fewest tiles.
 - That the program applies the checks to the right numbers. `protocol.rs` is ordinary code.
-- That the program ends, or that it fits its stack and memory.
+- That a list of predecessors fits a packet (see above).
+- That the program ends, or that it fits its stack and memory. The budget of a graph request bounds the planner's table, and the test runs the program within 384 MiB of address space, of which an OpenRattle program reserves 256 MiB at its start.
 - Anything about the engine as Rust compiles it. The proofs are about OpenRattle's reading of the files. The comparison of answers links the two, on the requests of the test and no others.
 - The compiler itself, the pinned library's own proofs and the Bazel rules are trusted.
 

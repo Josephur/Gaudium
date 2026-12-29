@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 /// The number of requests, and the digests of their lines and of the lines of their answers. A
 /// change of the planner that changes an answer changes the last one: run
 /// `tools/rattle/planner check` on the new code before you write the new numbers here.
-const PINNED: (usize, u64, u64) = (48078, 0xA77ECE43CE28E7CD, 0x4FF02B05F64CF3E5);
+const PINNED: (usize, u64, u64) = (48106, 0xE97C76C54EF49AF2, 0x7CB0ADA3B41D511F);
 
 /// The largest number of the program's words.
 const MOST: u64 = u64::MAX;
@@ -206,19 +206,92 @@ fn orders(out: &mut Vec<String>, n: &mut Numbers) {
         control(&mut line, n, ops, 6);
         out.push(line);
     }
-    // more independent writers than one operation can wait for, in chains and without
+    // more independent writers than one packet can name, in chains and without
     for (writers, chained) in [(64u64, false), (65, false), (65, true), (200, true), (200, false)] {
-        let mut line = format!("order {}", writers + 1);
-        for i in 0..writers {
-            write!(line, " 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
-        }
-        write!(line, " 1 1 0 {} {} {}", writers * 8, 1u64 << 20, (1u64 << 20) + 8).unwrap();
-        let edges = if chained { writers.saturating_sub(64) } else { 0 };
-        write!(line, " {edges}").unwrap();
-        for i in 0..edges {
-            write!(line, " {} {}", i, i + 64).unwrap();
-        }
-        out.push(line);
+        out.push(fan_in(writers, chained));
+    }
+}
+
+/// `order`: a reader of all the bytes of `writers` operations that write 8 bytes each, with the
+/// control edges of the planner's chains or with none.
+fn fan_in(writers: u64, chained: bool) -> String {
+    let mut line = format!("order {}", writers + 1);
+    for i in 0..writers {
+        write!(line, " 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
+    }
+    write!(line, " 1 1 0 {} {} {}", writers * 8, 1u64 << 20, (1u64 << 20) + 8).unwrap();
+    let edges = if chained { writers.saturating_sub(64) } else { 0 };
+    write!(line, " {edges}").unwrap();
+    for i in 0..edges {
+        write!(line, " {} {}", i, i + 64).unwrap();
+    }
+    line
+}
+
+/// `plan`: the same reader and writers, with the writers as one group or as none.
+fn fan_in_plan(writers: u64, grouped: bool) -> String {
+    let mut line = format!("plan critical {}", writers + 1);
+    for i in 0..writers {
+        write!(line, " 0 0 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
+    }
+    write!(line, " 0 0 1 1 0 {} {} {}", writers * 8, 1u64 << 20, (1u64 << 20) + 8).unwrap();
+    if grouped {
+        write!(line, " 1 0 {writers} 0").unwrap();
+    } else {
+        line.push_str(" 0 0");
+    }
+    line
+}
+
+/// A request that has an answer, to follow one that has none.
+const KNOWN: (&str, &str) = ("tile 32 90 1 shift 32 76 64 end yes", "tile 32-64 58-76 read 1:17");
+
+/// The most operations and edges of a graph request (`OPERATIONS` and `EDGES` of the program's words).
+const OPERATIONS: usize = 8192;
+const EDGES: usize = 65536;
+
+/// A graph of `ops` operations that touch no byte and wait for nothing, as `order` and as `issue`.
+fn idle(ops: usize) -> [String; 2] {
+    [format!("order {ops}{} 0", " 0 0".repeat(ops)), format!("issue critical {ops}{}", " 0 0 0".repeat(ops))]
+}
+
+/// Two operations with `edges` control edges between them, all the same one.
+fn edged(edges: usize) -> String {
+    format!("order 2 0 0 0 0 {edges}{}", " 0 1".repeat(edges))
+}
+
+/// 200 operations with `groups` groups of all of them: 136 chain edges each.
+fn grouped(groups: usize) -> String {
+    format!("plan critical 200{} {groups}{} 0", " 0 0 0 0".repeat(200), " 0 200".repeat(groups))
+}
+
+/// The bounds of the program itself: a walk of as many submissions as one answer holds, of one
+/// fewer and of one more, a cut past the largest number, and graphs at and past the budget. A
+/// request with a known answer follows each that is refused, since the program has to go on.
+fn at_the_bounds_of_the_program(out: &mut Vec<String>) {
+    for len in [4095, 4096, 4097] {
+        out.push(format!("walk 1 5000 0 shift 0 {len} 1 end no"));
+    }
+    let last = MOST - 1;
+    out.push(format!("tile 1 {MOST} 0 shift {last} {MOST} 1 over yes"));
+    out.push(format!("tile {MOST} {MOST} 0 shift 0 {MOST} {MOST} over yes"));
+    out.push(format!("walk 1 {MOST} 0 shift {last} {MOST} 1 over yes"));
+    out.push(format!("tile 1 {MOST} 0 shift {last} {MOST} 1 end yes"));
+    out.push(format!("tile 1 {MOST} 0 shift {} {last} 1 over yes", last - 1));
+    // the planner's table for these would be 298 MiB
+    out.extend(idle(50_000));
+    out.push(KNOWN.0.to_string());
+    out.extend(idle(OPERATIONS));
+    out.extend(idle(OPERATIONS + 1));
+    out.push(KNOWN.0.to_string());
+    out.extend([edged(EDGES), edged(EDGES + 1), KNOWN.0.to_string()]);
+    out.extend([grouped(481), grouped(482), KNOWN.0.to_string()]);
+    out.push(format!("issue critical 2 0 0 0 0 0 {}{}", EDGES + 1, " 0".repeat(EDGES + 1)));
+    // a count past the budget is refused where it is read, whatever follows it
+    out.push(format!("order 9000{}", " x".repeat(9000)));
+    out.push(KNOWN.0.to_string());
+    for (writers, grouped) in [(64, false), (65, false), (65, true)] {
+        out.push(fan_in_plan(writers, grouped));
     }
 }
 
@@ -411,6 +484,7 @@ fn requests() -> Vec<String> {
     issues(&mut out, &mut n);
     places(&mut out, &mut n);
     plans(&mut out, &mut n);
+    at_the_bounds_of_the_program(&mut out);
     out.extend(NO_REQUESTS.map(String::from));
     out
 }
@@ -467,6 +541,93 @@ fn answers_with_a_known_reading() {
     for request in NO_REQUESTS {
         assert_eq!(protocol::answer(request), "bad request", "{request}");
     }
+}
+
+#[test]
+fn a_walk_ends_with_more_only_where_the_planner_has_another_submission() {
+    for (len, end) in [
+        (4095, " | 4093-4094 read - | 4094-4095 read 0:0 | none"),
+        // as many as one answer holds, and the prompt ends with the last
+        (4096, " | 4094-4095 read - | 4095-4096 read 0:0 | none"),
+        (4097, " | 4094-4095 read - | 4095-4096 read - | more"),
+        (5000, " | 4094-4095 read - | 4095-4096 read - | more"),
+    ] {
+        let answer = protocol::answer(&format!("walk 1 5000 0 shift 0 {len} 1 end no"));
+        assert!(answer.ends_with(end), "{len}: {}", &answer[answer.len() - 60..]);
+        assert_eq!(answer.matches(" read ").count(), len.min(4096), "{len}");
+    }
+    // a walk the planner ends early says so, at any length
+    assert_eq!(protocol::answer("walk 1 5000 0 shift 4096 4096 1 end no"), "walk none");
+}
+
+#[test]
+fn a_cut_past_the_end_is_refused_at_the_largest_number_too() {
+    let last = MOST - 1;
+    for (request, answer) in [
+        (format!("tile 1 {MOST} 0 shift {last} {MOST} 1 over yes"), "tile none".to_string()),
+        (format!("tile {MOST} {MOST} 0 shift 0 {MOST} {MOST} over yes"), "tile none".to_string()),
+        (format!("walk 1 {MOST} 0 shift {last} {MOST} 1 over yes"), "walk none".to_string()),
+        // the tile is there for a cut that keeps its end
+        (format!("tile 1 {MOST} 0 shift {last} {MOST} 1 end yes"), format!("tile {last}-{MOST} read 0:0")),
+        (format!("tile 1 {MOST} 0 shift {last} {MOST} 1 most yes"), format!("tile {last}-{MOST} read 0:0")),
+        // one row lower there is a row past the end, as anywhere
+        (format!("tile 1 {MOST} 0 shift {} {last} 1 over yes", last - 1), "tile none".to_string()),
+        (format!("tile 1 {MOST} 0 shift {} {last} 1 end yes", last - 1), format!("tile {}-{last} read 0:0", last - 1)),
+    ] {
+        assert_eq!(protocol::answer(&request), answer, "{request}");
+    }
+}
+
+/// The planner keeps a bit for each pair of operations, and its chains an edge for each operation
+/// of each group. A request is held to the budget before any of that is made.
+#[test]
+fn a_graph_past_the_budget_is_refused_before_the_planner_and_the_next_request_answered() {
+    let large = |n: usize, what: &str, most: usize| format!("too large: {n} {what}, at most {most}");
+    for request in idle(50_000) {
+        assert_eq!(protocol::answer(&request), large(50_000, "operations", OPERATIONS));
+        assert_eq!(protocol::answer(KNOWN.0), KNOWN.1);
+    }
+    let [order, issue] = idle(OPERATIONS).map(|request| protocol::answer(&request));
+    assert_eq!(order, format!("order{}", " []".repeat(OPERATIONS)));
+    assert!(issue.starts_with("issue order 0,1,2,") && issue.ends_with(",8190,8191"), "{}", &issue[..40]);
+    for request in idle(OPERATIONS + 1) {
+        assert_eq!(protocol::answer(&request), large(OPERATIONS + 1, "operations", OPERATIONS));
+    }
+    assert_eq!(protocol::answer(&edged(EDGES)), "order [] [0]");
+    assert_eq!(protocol::answer(&edged(EDGES + 1)), large(EDGES + 1, "edges", EDGES));
+    // 136 chain edges for each group of 200 operations
+    assert!(protocol::answer(&grouped(481)).starts_with("plan [] [] "));
+    assert_eq!(protocol::answer(&grouped(482)), large(482 * 136, "edges", EDGES));
+    assert_eq!(protocol::answer(&format!("issue critical 2 0 0 0 0 0 {}{}", EDGES + 1, " 0".repeat(EDGES + 1))), large(EDGES + 1, "edges", EDGES));
+    // the count is judged where it is read: a line that cannot hold it is no request, and one
+    // that can is too large whatever follows
+    assert_eq!(protocol::answer("order 9000"), "bad request");
+    assert_eq!(protocol::answer(&format!("order 9000{}", " x".repeat(9000))), large(9000, "operations", OPERATIONS));
+    assert_eq!(protocol::answer(KNOWN.0), KNOWN.1);
+}
+
+/// The lists of an answer are the planner's own, of operations as the request names them. The
+/// planner does not hold them to the predecessors a packet can name: it makes chains for a group it
+/// is told of, and a family holds the nodes it makes of the list to its own bound afterwards.
+#[test]
+fn the_lists_are_the_planners_own_past_the_predecessors_a_packet_can_name() {
+    assert_eq!(direct_order::MAX_WAITS, 64);
+    let list = |from: usize, to: usize| format!("[{}]", (from..to).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    let last = |answer: &str| answer.split(' ').filter(|word| word.starts_with('[')).last().unwrap().to_string();
+    // 64 fit a packet
+    assert_eq!(last(&protocol::answer(&fan_in(64, false))), list(0, 64));
+    // 65 do not, and the list has them all the same: this answer is no program yet
+    assert_eq!(last(&protocol::answer(&fan_in(65, false))), list(0, 65));
+    // with the planner's chain the first writer goes before the last, and the reader waits for 64
+    let chained = protocol::answer(&fan_in(65, true));
+    assert_eq!(last(&chained), list(1, 65));
+    assert!(chained.ends_with(&format!(" [0] {}", list(1, 65))), "{chained}");
+    // `plan` makes the chains itself, of a group that the request names
+    let alone = protocol::answer(&fan_in_plan(65, false));
+    assert!(alone.contains(&format!(" [] {} order ", list(0, 65))), "{alone}");
+    let grouped = protocol::answer(&fan_in_plan(65, true));
+    assert!(grouped.contains(&format!(" [0] {} order ", list(1, 65))), "{grouped}");
+    assert!(protocol::answer(&fan_in_plan(64, true)).contains(&format!(" [] {} order ", list(0, 64))));
 }
 
 /// A number of the answer `words`, which may end one of its lists.
@@ -534,9 +695,15 @@ fn an_impossible_load_ends_the_program_with_the_planners_words() {
     }
 }
 
-/// What `program` writes for these lines, and how it ends.
+/// The address space the program gets, in KiB: the 256 MiB that an OpenRattle program reserves at
+/// its start and half as much again. The planner's table for a graph of 50,000 operations alone
+/// is 298 MiB, so a program that does not refuse one ends here.
+const ROOM: u64 = 384 << 10;
+
+/// What `program` writes for these lines within [`ROOM`], and how it ends.
 fn run(program: &std::ffi::OsStr, lines: &[String]) -> (Vec<String>, String, std::process::ExitStatus) {
-    let mut child = Command::new(program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the planner starts");
+    let limited = format!("ulimit -v {ROOM} && exec \"$0\"");
+    let mut child = Command::new("sh").arg("-c").arg(limited).arg(program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the planner starts");
     let mut input = child.stdin.take().unwrap();
     let text: String = lines.iter().flat_map(|line| [line.as_str(), "\n"]).collect();
     let writer = std::thread::spawn(move || input.write_all(text.as_bytes()));

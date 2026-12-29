@@ -15,14 +15,31 @@
 //! [`Cut`] and [`Together`]). `plan` goes the way of a program: the predecessors from the bytes, with
 //! the chains of each group and the edges as control, then the order and its places.
 //!
+//! A graph request may have [`OPERATIONS`] operations and [`EDGES`] edges. One with more gets
+//! `too large: ..` before the planner sees it, and the next line is answered as any other.
+//!
+//! The lists of `order` and `plan` are the planner's own, of operations as the request names them.
+//! One may be longer than the 64 predecessors a packet can name: the planner keeps every conflict
+//! that no other implies, and leaves the bound to its callers. So an answer is no program yet. A
+//! family still has to pass it through its own rule: one adds chain edges where a list is longer,
+//! and one turns each predecessor into its device nodes and refuses more than 64 of those.
+//!
 //! Nothing here plans. It reads the words, calls the engine's planner and writes what that said.
-use super::direct_order::{chains, predecessors, Access};
+use super::direct_order::{chains, predecessors, Access, MAX_WAITS};
 use super::direct_prompt::{Plan, Submission, Tail, Tile};
 use super::priority::{issue, mapping, Weights, Work, CRITICAL};
 use std::ops::Range;
 
-/// The submissions one `walk` writes before it ends with `more`.
+/// The submissions one `walk` writes. It ends with `more` only where the planner has another.
 const STEPS: usize = 4096;
+
+/// The most operations of one graph request. The planner keeps one bit for each pair of them, 8 MiB
+/// here, and looks through all that are ready for each one it issues.
+const OPERATIONS: usize = 8192;
+
+/// The most edges of one graph request: its control edges with those of its groups' chains, or the
+/// predecessors of its works.
+const EDGES: usize = 65536;
 
 /// The answer where a proved bound does not hold of what the planner said (`bounds.rt`).
 const REFUSED: &str = "refused by the proved bounds";
@@ -30,6 +47,10 @@ const REFUSED: &str = "refused by the proved bounds";
 struct Words<'a> {
     words: Vec<&'a str>,
     next: usize,
+    /// The edges of the request so far.
+    edges: usize,
+    /// Why the request is too large, where it is: the answer then, whatever else the line has.
+    large: Option<String>,
 }
 
 impl<'a> Words<'a> {
@@ -58,6 +79,26 @@ impl<'a> Words<'a> {
     fn count(&mut self) -> Option<usize> {
         let n = self.size()?;
         (n <= self.words.len() - self.next).then_some(n)
+    }
+
+    /// The count of the operations of a graph, within [`OPERATIONS`].
+    fn operations(&mut self) -> Option<usize> {
+        let n = self.count()?;
+        if n > OPERATIONS {
+            self.large = Some(format!("too large: {n} operations, at most {OPERATIONS}"));
+            return None;
+        }
+        Some(n)
+    }
+
+    /// Takes `n` more edges of the request's [`EDGES`].
+    fn spend(&mut self, n: usize) -> Option<()> {
+        self.edges = self.edges.saturating_add(n);
+        if self.edges > EDGES {
+            self.large = Some(format!("too large: {} edges, at most {EDGES}", self.edges));
+            return None;
+        }
+        Some(())
     }
 
     fn flag(&mut self) -> Option<bool> {
@@ -98,7 +139,7 @@ enum Cut {
     End,
     /// `stay`: no progress.
     Stay,
-    /// `over`: one row past the end.
+    /// `over`: one row past the end. Past the largest number there is none, so no progress there.
     Over,
     /// `zero`: the start of the prompt.
     Zero,
@@ -128,7 +169,7 @@ impl Cut {
         match self {
             Cut::End => end,
             Cut::Stay => pos,
-            Cut::Over => end.saturating_add(1),
+            Cut::Over => end.checked_add(1).unwrap_or(pos),
             Cut::Zero => 0,
             Cut::Most => usize::MAX,
             Cut::Grid(grid) => match (pos / grid).checked_add(1).and_then(|lines| lines.checked_mul(grid)) {
@@ -208,15 +249,16 @@ fn tiles(w: &mut Words, walk: bool) -> Option<String> {
     let mut out = String::from(if walk { "walk" } else { "tile" });
     let mut steps = 0;
     loop {
+        let Some(next) = plan.next(at, len, limit, |pos, end| cut.stop(pos, end), |a, b| together.holds(a, b)) else {
+            out.push_str(" none");
+            break;
+        };
+        // one more than the answer holds
         if steps == STEPS {
             out.push_str(" more");
             break;
         }
         steps += 1;
-        let Some(next) = plan.next(at, len, limit, |pos, end| cut.stop(pos, end), |a, b| together.holds(a, b)) else {
-            out.push_str(" none");
-            break;
-        };
         if !tiles_hold(width, capacity, at, len, limit, next) {
             return Some(String::from(REFUSED));
         }
@@ -258,7 +300,9 @@ fn ranges(w: &mut Words, n: usize) -> Option<Vec<Range<u64>>> {
 
 fn edges(w: &mut Words) -> Option<Vec<(usize, usize)>> {
     let mut out = Vec::new();
-    for _ in 0..w.count()? {
+    let n = w.count()?;
+    w.spend(n)?;
+    for _ in 0..n {
         out.push((w.size()?, w.size()?));
     }
     Some(out)
@@ -278,8 +322,9 @@ fn weights(w: &mut Words) -> Option<Weights> {
 
 fn works(w: &mut Words) -> Option<Vec<Work>> {
     let mut out = Vec::new();
-    for _ in 0..w.count()? {
+    for _ in 0..w.operations()? {
         let (matrix, bytes, waits) = (w.flag()?, w.number()?, w.count()?);
+        w.spend(waits)?;
         let mut after = Vec::new();
         for _ in 0..waits {
             after.push(w.size()?);
@@ -331,7 +376,7 @@ fn order_and_places(out: &mut String, order: Result<Vec<usize>, String>, work: &
 
 fn order(w: &mut Words) -> Option<String> {
     let mut ops = Vec::new();
-    for _ in 0..w.count()? {
+    for _ in 0..w.operations()? {
         ops.push(access(w)?);
     }
     let control = edges(w)?;
@@ -378,7 +423,7 @@ fn placed(w: &mut Words) -> Option<String> {
 fn planned(w: &mut Words) -> Option<String> {
     let weights = weights(w)?;
     let (mut ops, mut kinds) = (Vec::new(), Vec::new());
-    for _ in 0..w.count()? {
+    for _ in 0..w.operations()? {
         kinds.push((w.flag()?, w.number()?));
         ops.push(access(w)?);
     }
@@ -390,6 +435,8 @@ fn planned(w: &mut Words) -> Option<String> {
         if from > to || to > ops.len() {
             return None;
         }
+        // one chain edge for each operation of the group after its first MAX_WAITS
+        w.spend((to - from).saturating_sub(MAX_WAITS))?;
         control.extend(chains(from..to));
     }
     control.extend(edges(w)?);
@@ -415,7 +462,7 @@ fn planned(w: &mut Words) -> Option<String> {
 
 /// The answer to one request.
 pub(super) fn answer(line: &str) -> String {
-    let mut w = Words { words: line.split_ascii_whitespace().collect(), next: 0 };
+    let mut w = Words { words: line.split_ascii_whitespace().collect(), next: 0, edges: 0, large: None };
     let answer = match w.word() {
         Some("tile") => tiles(&mut w, false),
         Some("walk") => tiles(&mut w, true),
@@ -425,7 +472,7 @@ pub(super) fn answer(line: &str) -> String {
         Some("plan") => planned(&mut w),
         _ => None,
     };
-    answer.unwrap_or_else(|| String::from("bad request"))
+    answer.or(w.large).unwrap_or_else(|| String::from("bad request"))
 }
 
 // What the native program proves of each answer before it writes it (`bounds.rt`). Rust has no such

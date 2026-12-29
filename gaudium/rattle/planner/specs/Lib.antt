@@ -19,7 +19,8 @@ Tile start end at len width capacity =
 abbrev pub Read : (row start end len width : ℕ) → Type 0
 Read row start end len width = (end ≡ len) × (start + row + 1 ≡ len) × (row < width)
 
--- The predecessors of the operation `at` stand before it, and ascend with none twice.
+-- The predecessors of the operation `at` stand before it, and ascend with none twice. Their
+-- number is not bounded here: the planner leaves that to the family that makes nodes of them.
 abbrev pub Waits : List ℕ → ℕ → Type 0
 Waits list at =
     (i : ℕ) → i < length list → (item list i < at) × (0 < i → item list (i - 1) < item list i)
