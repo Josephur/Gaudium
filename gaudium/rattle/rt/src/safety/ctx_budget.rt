@@ -229,7 +229,6 @@ pub(crate) fn split(total: u64, slots: u64, chunk: u64) -> Split
             min_budget: 0,
         };
     }
-    let _next_per = (chunks + 1) * chunk;
     let Some(above) = chunk_slots_total(chunks + 1, chunk, slots) else {
         return Split {
             status: SPLIT_UNEVEN,

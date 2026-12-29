@@ -233,7 +233,7 @@ mod tests {
             let err = b(8192, slots).per_slot().unwrap_err();
             assert!(err.contains("exceed the maximum context budget"), "{err}");
             assert!(!err.contains("at least "), "{err}");
-            assert_eq!(b(u64::MAX, slots).per_slot().is_err(), true);
+            assert!(b(u64::MAX, slots).per_slot().is_err());
             assert_eq!(b(u64::MAX, slots).uneven(), None);
             assert_eq!(b(u64::MAX, slots).log_line("m"), None);
         }
@@ -279,90 +279,27 @@ mod tests {
 
     #[test]
     fn real_admission_and_direct_route_callers_use_the_shared_split() {
-        use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use crate::model_spec::ModelFamily;
         use super::super::admission::served_max_ctx_over;
-        use super::super::{
-            served_max_ctx, ModelRunOptions, ModelSpecEntry,
-            RecipePreparation, ResponseStoreLimits, ServerConfig,
-        };
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "gaudium-ctx-budget-callers-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        use super::super::{embed_http_tests::build_embed_harness, served_max_ctx, ModelRunOptions, ModelSpecEntry};
+        // (the harness gives the settings of a plain server and removes its directory, also after a failure)
+        let harness = build_embed_harness(&[("first", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+        let base = &harness.h.state.cfg;
+        let dir = base.models[0].dir.join("qwen");
+        std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let h6 = dir.join("h6.bin");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         std::fs::write(&h6, b"h6").unwrap();
 
-        let make_cfg = |max_ctx: u64, parallel: u64, family: Option<ModelFamily>| ServerConfig {
-            dfusion: None,
-            host: "127.0.0.1".into(),
-            port: 0,
-            models: vec![ModelSpecEntry { id: "m".into(), dir: dir.clone() }],
-            kernels_dir: PathBuf::from("/kernels"),
-            ui_dir: None,
-            max_ctx,
-            cache_dir: None,
-            no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
-            lazy: true,
-            mock_engine: None,
-            idle_park_secs: 0,
-            queue_config: None,
-            card_queue: None,
-            api_key: None,
-            a2ui: false,
-            ghost_drafts: false,
-            a2ui_prompt: None,
-            verbose: false,
-            debug_endpoints: false,
-            xray: false,
-            per_model: vec![(
-                "m".into(),
-                ModelRunOptions {
-                    direct_family: family,
-                    parallel: Some(parallel),
-                    ..Default::default()
-                },
-            )],
-            draft_k: Vec::new(),
-            draft_step: crate::engine::step_opts::StepOpts::default(),
-            vision: false,
-            vision_max_patches: super::super::DEFAULT_VISION_MAX_PATCHES,
-            vision_max_tokens: super::super::DEFAULT_VISION_MAX_TOKENS,
-            vision_host: false,
-            vision_host_mb: 0,
-            audio_max_tokens: 0,
-            prefix_slots: 0,
-            prefix_cache_asked: false,
-            mcp_proxy: super::super::ProxyOptions::default(),
-            pdf: crate::pdf::Limits::default(),
-            tls_cert: None,
-            tls_key: None,
-            tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
-            hsts_max_age: super::super::DEFAULT_HSTS_MAX_AGE,
-            http_head: Default::default(),
-            max_choices: super::super::choices::DEFAULT_MAX_CHOICES,
-            ple_tier: None,
-            cache_ram_bytes: Some(0),
-            parallel: 1,
-            cache_trim: None,
-            profile: Vec::new(),
-            response_store: ResponseStoreLimits::default(),
-            files: Default::default(),
-            turn_prefill: false,
-            vdec: crate::media::VdecConfig::default(),
-            loop_guard: super::super::loop_guard::Config::default(),
-            embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
-            pooling: None,
-            embeddings: false,
-            switch_hold_secs: 0,
-            exit_on_card_fault: None,
-            batches: Default::default(),
+        let make_cfg = |max_ctx: u64, parallel: u64, family: Option<ModelFamily>| {
+            let mut cfg = base.clone();
+            cfg.mock_engine = None;
+            cfg.models = vec![ModelSpecEntry { id: "m".into(), dir: dir.clone() }];
+            cfg.max_ctx = max_ctx;
+            cfg.per_model = vec![("m".into(), ModelRunOptions { direct_family: family, parallel: Some(parallel), ..Default::default() })];
+            cfg
         };
 
         // 1. Admission (`served_max_ctx` / `served_max_ctx_over`) splits once in whole chunks and
@@ -416,7 +353,5 @@ mod tests {
                 );
             }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
