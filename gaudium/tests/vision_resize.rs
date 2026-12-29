@@ -217,21 +217,23 @@ fn wide_resize_passes_stay_inside_fenced_slices() {
 #[cfg_attr(test, test)]
 fn processors_are_judged_by_what_they_and_their_system_report() {
     const FMA: u32 = 1 << 12;
+    const XSAVE: u32 = 1 << 26;
     const OSXSAVE: u32 = 1 << 27;
-    const AVX: u32 = 1 << 28;
     const AVX2: u32 = 1 << 5;
-    const OTHERS: u32 = !(FMA | OSXSAVE | AVX);
+    const SAVED: u32 = XSAVE | OSXSAVE;
+    const OTHERS: u32 = !(FMA | SAVED);
     // (largest leaf, ECX of leaf 1, XCR0 or none where reading it would fault, EBX of leaf 7, AVX2, FMA)
-    let processors: [(&str, u32, u32, Option<u64>, u32, bool, bool); 12] = [
-        ("AVX2 and FMA, saved by the system", 13, OSXSAVE | AVX | FMA, Some(0b111), AVX2, true, true),
+    let processors: [(&str, u32, u32, Option<u64>, u32, bool, bool); 13] = [
+        ("AVX2 and FMA, kept by the system", 13, SAVED | FMA, Some(0b111), AVX2, true, true),
         ("the same with every other bit set", u32::MAX, u32::MAX, Some(u64::MAX), u32::MAX, true, true),
-        ("AVX2 without FMA", 13, OSXSAVE | AVX | OTHERS, Some(0b111), AVX2, true, false),
-        ("the system has not enabled XSAVE", 13, AVX | FMA | OTHERS, None, u32::MAX, false, false),
-        ("the system saves no YMM registers", 13, OSXSAVE | AVX | FMA, Some(0b011), AVX2, false, false),
-        ("the system saves YMM without XMM", 13, OSXSAVE | AVX | FMA, Some(0b101), AVX2, false, false),
-        ("the system saves neither", 13, OSXSAVE | AVX | FMA, Some(!0b110), AVX2, false, false),
-        ("AVX and FMA without AVX2", 13, OSXSAVE | AVX | FMA, Some(0b111), !AVX2, false, false),
-        ("AVX2 reported without AVX", 13, OSXSAVE | FMA | OTHERS, None, AVX2, false, false),
+        ("AVX2 without FMA", 13, SAVED | OTHERS, Some(0b111), AVX2, true, false),
+        ("the system has not enabled XSAVE", 13, XSAVE | FMA | OTHERS, None, u32::MAX, false, false),
+        ("OSXSAVE reported without XSAVE", 13, OSXSAVE | FMA | OTHERS, None, u32::MAX, false, false),
+        ("the system keeps no YMM registers", 13, SAVED | FMA, Some(0b011), AVX2, false, false),
+        ("the system keeps YMM without XMM", 13, SAVED | FMA, Some(0b101), AVX2, false, false),
+        ("the system keeps neither", 13, SAVED | FMA, Some(!0b110), AVX2, false, false),
+        ("FMA without AVX2", 13, SAVED | FMA, Some(0b111), !AVX2, false, false),
+        ("leaf 7 is the last one", 7, SAVED | FMA, Some(0b110), AVX2, true, true),
         ("no leaf 7, whatever a read of it gives", 6, u32::MAX, None, u32::MAX, false, false),
         ("no leaf 1", 0, u32::MAX, None, u32::MAX, false, false),
         ("nothing", 13, 0, None, 0, false, false),

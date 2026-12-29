@@ -37,7 +37,7 @@ fn level() -> u8 {
                 unsafe { gaudium_vision_cpuid(leaf, part, &mut registers) };
                 registers
             },
-            // SAFETY: `decide` asks only after CPUID has reported OSXSAVE.
+            // SAFETY: `decide` asks only after CPUID has reported XSAVE and OSXSAVE.
             || unsafe { gaudium_vision_xgetbv0() },
         )
     })
@@ -60,24 +60,24 @@ unsafe extern "C" {
 }
 
 /// The answer for a processor, from its CPUID registers (`cpuid(leaf, part)` gives EAX, EBX, ECX
-/// and EDX) and its XCR0.
-// TODO(rusty-bends-overhaul): `xcr0` is read only after leaf 1 has reported OSXSAVE, and the answer
-// holds AVX2 only if XCR0 keeps the XMM and YMM state and leaf 7 exists and reports AVX2.
+/// and EDX) and its XCR0: the rule of the standard library.
+// TODO(rusty-bends-overhaul): `xcr0` is read only after leaf 1 has reported XSAVE and OSXSAVE, and the
+// answer holds AVX2 only if XCR0 keeps the XMM and YMM state and leaf 7 exists and reports AVX2.
 #[cfg(any(
     all(test, target_arch = "x86_64"),
     all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")
 ))]
 pub(crate) fn decide(cpuid: impl Fn(u32, u32) -> [u32; 4], xcr0: impl FnOnce() -> u64) -> u8 {
     const LEAF1_FMA: u32 = 1 << 12;
+    const LEAF1_XSAVE: u32 = 1 << 26;
     const LEAF1_OSXSAVE: u32 = 1 << 27;
-    const LEAF1_AVX: u32 = 1 << 28;
     const LEAF7_AVX2: u32 = 1 << 5;
     const XCR0_XMM_YMM: u64 = 0b110;
     if cpuid(0, 0)[0] < 7 {
         return 0;
     }
     let features = cpuid(1, 0)[2];
-    if features & (LEAF1_OSXSAVE | LEAF1_AVX) != LEAF1_OSXSAVE | LEAF1_AVX {
+    if features & (LEAF1_XSAVE | LEAF1_OSXSAVE) != LEAF1_XSAVE | LEAF1_OSXSAVE {
         return 0;
     }
     if xcr0() & XCR0_XMM_YMM != XCR0_XMM_YMM || cpuid(7, 0)[1] & LEAF7_AVX2 == 0 {
@@ -97,7 +97,7 @@ mod tests {
                 let r = __cpuid_count(leaf, part);
                 [r.eax, r.ebx, r.ecx, r.edx]
             },
-            // SAFETY: `decide` asks only after CPUID has reported OSXSAVE.
+            // SAFETY: `decide` asks only after CPUID has reported XSAVE and OSXSAVE.
             || unsafe { _xgetbv(0) },
         );
         let avx2 = std::arch::is_x86_feature_detected!("avx2");
