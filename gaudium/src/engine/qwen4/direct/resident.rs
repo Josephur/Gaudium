@@ -3,12 +3,12 @@
 //! SRAM workspace, weight banks, cache rows, code and coefficient table.
 use super::{
     combine,
-    device::Lease,
     experts, hc,
     options::Schedule,
     planner::{Bindings, DecodePlan, Product, Tile},
     point, sequence, Program, EXPERTS,
 };
+use crate::engine::shared::lease::Lease;
 use crate::graph::{GraphBuilder, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},

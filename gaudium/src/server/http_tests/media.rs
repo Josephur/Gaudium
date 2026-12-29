@@ -574,6 +574,7 @@ mod cases {
         std::fs::create_dir_all(&drafter).unwrap();
         std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
         std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::readout::tests::DSPINE_27B).unwrap();
+        crate::engine::shared::drafts::dspine::write_test_headers(&drafter, None, None);
         let plan = |lanes: u32, asked: &[u64]| {
             let mut cfg = harness().state.cfg.clone();
             let own = ModelRunOptions {
@@ -626,6 +627,7 @@ mod cases {
               "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
                 "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [5, 19, 33, 47, 61]}
             }"#).unwrap();
+            crate::engine::shared::drafts::dflash2::write_test_headers(&flash, None, None);
             for lanes in [1, 2, 4, 8] {
                 for (name, own) in [("DSpine", &drafter), ("DFlash2", &flash)] {
                     assert_eq!(start(lanes, own, false), Ok(()), "{lanes} lanes with {name}");
@@ -637,6 +639,251 @@ mod cases {
             let e = start(9, &drafter, false).unwrap_err();
             assert!(e.contains("up to 8 with a drafter"), "{e}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Direct server never silently drops SynapseAI drafter steering or step flags across one
+    /// or several bound Direct aliases (including multi-family Direct sets and image siblings),
+    /// ahead of calibration and route planning; a mixed server keeps compatibility only when
+    /// another actual non-Direct text owner can honour every requested flag, while still refusing
+    /// explicit per-model `--draft-lookup <id=L>` (`L > 0`).
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn single_model_direct_server_refuses_steering_flags_on_one_and_several_lanes() {
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::engine::step_opts::GdnVerify;
+        use direct::DirectAliases;
+        let dir = std::env::temp_dir().join(format!("gaudium-direct-srv-steer-{}", std::process::id()));
+        let drafter = dir.join("T-DSpine-b16");
+        let g4_dir = dir.join("g4");
+        let img_dir = dir.join("img");
+        let h6 = dir.join("h6");
+        std::fs::create_dir_all(&drafter).unwrap();
+        std::fs::create_dir_all(&g4_dir).unwrap();
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::write(&h6, b"h6").unwrap();
+        std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
+        std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::readout::tests::DSPINE_27B).unwrap();
+        crate::engine::shared::drafts::dspine::write_test_headers(&drafter, None, None);
+        let gemma = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        std::fs::write(g4_dir.join("config.json"), gemma).unwrap();
+        std::fs::write(img_dir.join("model_index.json"), r#"{"_class_name":"QwenImagePipeline"}"#).unwrap();
+
+        let ids = ["a".to_string()];
+        let two_ids = ["a".to_string(), "b".to_string()];
+        let b_ids = ["b".to_string()];
+        let make_cfg = |lanes: u64, precision: WeightPrecision| {
+            let mut cfg = harness().state.cfg.clone();
+            cfg.vision = false;
+            cfg.parallel = lanes;
+            cfg.models = vec![ModelSpecEntry { id: "a".into(), dir: dir.clone() }];
+            cfg.per_model = vec![(
+                "a".into(),
+                ModelRunOptions {
+                    draft_model: Some(drafter.clone()),
+                    precision: Some(precision),
+                    parallel: Some(lanes),
+                    max_ctx: Some(lanes * 8192),
+                    ..Default::default()
+                },
+            )];
+            cfg
+        };
+        let check_q3 = |cfg: &mut ServerConfig| {
+            let owners = [Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None, None];
+            direct::prepare(cfg, owners.each_ref().map(Option::as_ref))?;
+            direct::admit_before_scales(cfg, &owners, [None, None])?;
+            direct::routes_of(cfg, owners, None, None, false).map(drop)
+        };
+
+        // 1. Single-model Direct Qwen3 DSpine with `--parallel 2 --draft-block 8 --draft-lookup 4`
+        // (and 1-lane, and `--draft-lookup 4` alone, and `gdn_verify = Mme` without `asked`) is
+        // refused ahead of calibration and route planning.
+        for lanes in [1u64, 2] {
+            for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+                for (label, flag, mutate) in [
+                    (
+                        "block+lookup",
+                        "--draft-block",
+                        (|c: &mut ServerConfig| {
+                            c.draft_step.draft_block = Some(8);
+                            c.draft_step.draft_lookup = Some(4);
+                        }) as fn(&mut ServerConfig),
+                    ),
+                    (
+                        "lookup only",
+                        "--draft-lookup",
+                        |c| c.draft_step.draft_lookup = Some(4),
+                    ),
+                    (
+                        "gdn_verify enum without asked",
+                        "--gdn-verify",
+                        |c| {
+                            c.draft_step.gdn_verify = GdnVerify::Mme;
+                            assert!(!c.draft_step.gdn_verify_asked);
+                        },
+                    ),
+                ] {
+                    let mut cfg = make_cfg(lanes, precision);
+                    mutate(&mut cfg);
+                    let owners = [Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None, None];
+                    direct::check_owners(&cfg, &owners).unwrap();
+                    direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+                    let e_cal = direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap_err();
+                    let e_routes = direct::routes_of(&cfg, owners, None, None, false).err().unwrap();
+                    assert!(e_cal.contains(flag), "lanes={lanes} {precision:?} {label} admit_before_scales: {e_cal}");
+                    assert!(e_routes.contains(flag), "lanes={lanes} {precision:?} {label} routes_of: {e_routes}");
+                }
+            }
+        }
+
+        // 2. Two actually bound Direct Qwen3 DSpine aliases (`models = ["a", "b"]`, passing live
+        // `check_owners`) with `--parallel 2 --draft-block 8 --draft-lookup 4` (and `--draft-lookup 4`
+        // alone) must refuse global steering before calibration and route planning because no owner
+        // in the server can honour it.
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+            for (label, flag, block, lookup) in [
+                ("two bound Q3 block+lookup", "--draft-block", Some(8), Some(4)),
+                ("two bound Q3 lookup only", "--draft-lookup", None, Some(4)),
+            ] {
+                let mut cfg = make_cfg(2, precision);
+                cfg.models.push(ModelSpecEntry { id: "b".into(), dir: dir.clone() });
+                cfg.per_model.push((
+                    "b".into(),
+                    ModelRunOptions {
+                        draft_model: Some(drafter.clone()),
+                        precision: Some(precision),
+                        parallel: Some(2),
+                        max_ctx: Some(16_384),
+                        ..Default::default()
+                    },
+                ));
+                cfg.draft_step.draft_block = block;
+                cfg.draft_step.draft_lookup = lookup;
+                let owners = [Some(DirectAliases { ids: &two_ids, h6: h6.clone(), profile: None }), None, None, None, None, None];
+                direct::check_owners(&cfg, &owners).unwrap();
+                direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+                let e_cal = direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap_err();
+                let e_routes = direct::routes_of(&cfg, owners, None, None, false).err().unwrap();
+                assert!(e_cal.contains(flag), "{precision:?} {label} admit_before_scales: {e_cal}");
+                assert!(e_routes.contains(flag), "{precision:?} {label} routes_of: {e_routes}");
+            }
+        }
+        // Two bound Direct Qwen3 aliases: opting out both aliases (`a=0`, `b=0`) passes; opting
+        // out only `a=0` still refuses `b`.
+        {
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16);
+            cfg.models.push(ModelSpecEntry { id: "b".into(), dir: dir.clone() });
+            cfg.per_model.push((
+                "b".into(),
+                ModelRunOptions {
+                    draft_model: Some(drafter.clone()),
+                    precision: Some(WeightPrecision::Bf16),
+                    parallel: Some(2),
+                    max_ctx: Some(16_384),
+                    ..Default::default()
+                },
+            ));
+            cfg.draft_step.draft_lookup = Some(4);
+            cfg.per_model[0].1.draft_lookup = Some(0);
+            let owners = [Some(DirectAliases { ids: &two_ids, h6: h6.clone(), profile: None }), None, None, None, None, None];
+            direct::check_owners(&cfg, &owners).unwrap();
+            direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+            let err = direct::routes_of(&cfg, owners.clone(), None, None, false).err().unwrap();
+            assert!(err.contains("Direct alias b") && err.contains("--draft-lookup"), "{err}");
+
+            cfg.per_model[1].1.draft_lookup = Some(0);
+            direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap();
+            direct::routes_of(&cfg, owners, None, None, false).unwrap();
+        }
+
+        // 3. Two bound Direct aliases of different families (Qwen3 + Gemma 4) and Direct + image
+        // alias both pass `check_owners` and refuse global steering.
+        {
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16);
+            cfg.models.push(ModelSpecEntry { id: "b".into(), dir: g4_dir.clone() });
+            cfg.per_model.push((
+                "b".into(),
+                ModelRunOptions {
+                    precision: Some(WeightPrecision::Bf16),
+                    parallel: Some(2),
+                    max_ctx: Some(8192),
+                    ..Default::default()
+                },
+            ));
+            cfg.draft_step.draft_block = Some(8);
+            cfg.draft_step.draft_lookup = Some(4);
+            let owners = [
+                Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }),
+                None,
+                None,
+                Some(DirectAliases { ids: &b_ids, h6: h6.clone(), profile: None }),
+                None,
+                None,
+            ];
+            direct::check_owners(&cfg, &owners).unwrap();
+            direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+            let e_cal = direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap_err();
+            let e_routes = direct::routes_of(&cfg, owners, None, None, false).err().unwrap();
+            assert!(e_cal.contains("--draft-block"), "q3+g4 admit_before_scales: {e_cal}");
+            assert!(e_routes.contains("--draft-block"), "q3+g4 routes_of: {e_routes}");
+        }
+        {
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16);
+            cfg.models.push(ModelSpecEntry { id: "img".into(), dir: img_dir.clone() });
+            cfg.draft_step.draft_block = Some(8);
+            cfg.draft_step.draft_lookup = Some(4);
+            let owners = [Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None, None];
+            direct::check_owners(&cfg, &owners).unwrap();
+            direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+            let e_cal = direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap_err();
+            let e_routes = direct::routes_of(&cfg, owners, None, None, false).err().unwrap();
+            assert!(e_cal.contains("--draft-block"), "q3+img admit_before_scales: {e_cal}");
+            assert!(e_routes.contains("--draft-block"), "q3+img routes_of: {e_routes}");
+        }
+
+        // 4. Single-model `--parallel 2 --draft-lookup 4 --draft-lookup a=0` honours explicit opt-out.
+        {
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16);
+            cfg.draft_step.draft_lookup = Some(4);
+            cfg.per_model[0].1.draft_lookup = Some(0);
+            check_q3(&mut cfg).unwrap();
+        }
+
+        // 5. Single-model Direct Gemma 4 K=0 also refuses server-wide steering flags.
+        {
+            let mut cfg = harness().state.cfg.clone();
+            cfg.vision = false;
+            cfg.models = vec![ModelSpecEntry { id: "a".into(), dir: g4_dir.clone() }];
+            cfg.per_model = vec![(
+                "a".into(),
+                ModelRunOptions {
+                    precision: Some(WeightPrecision::Bf16),
+                    parallel: Some(2),
+                    max_ctx: Some(8192),
+                    ..Default::default()
+                },
+            )];
+            cfg.draft_step.draft_block = Some(8);
+            cfg.draft_step.draft_lookup = Some(4);
+            let owners = [None, None, None, Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None];
+            direct::check_owners(&cfg, &owners).unwrap();
+            direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+            let e_cal = direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap_err();
+            let e_routes = direct::routes_of(&cfg, owners, None, None, false).err().unwrap();
+            assert!(e_cal.contains("--draft-block"), "g4 admit_before_scales: {e_cal}");
+            assert!(e_routes.contains("--draft-block"), "g4 routes_of: {e_routes}");
+        }
+
+        // 6. An alias's own rows are refused as the server's are.
+        {
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16);
+            cfg.per_model[0].1.draft_lookup = Some(4);
+            let err = check_q3(&mut cfg).unwrap_err();
+            assert!(err.contains("--draft-lookup"), "own lookup=4: {err}");
+        }
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -659,6 +906,7 @@ mod cases {
           "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077,
             "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37]}
         }"#).unwrap();
+        crate::engine::shared::drafts::dflash2::write_test_headers(&flash, None, None);
         let gemma = crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
         // (the BF16 checkpoint, which needs no table of scales)
         let routed = QWEN36_MOE_CONFIG.replacen(r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#, "", 1);
@@ -697,6 +945,63 @@ mod cases {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The card queue stands for the calibration: with a queue it is refused where it would start. (What a
+    /// start names is that of a process, so each case has one of its own. The command line has checked the
+    /// H6 file before, whose real bytes no test has.)
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured() {
+        use crate::engine::fp8_graph::WeightPrecision::Fp8All;
+        use direct::DirectAliases;
+        const CASE: &str = "GAUDIUM_TEST_QWEN4_PLAN";
+        const SCALES: &str = "need a table of activation scales";
+        // (the lanes of the second alias, the reader and the schedule)
+        let cases = [
+            (2, None, None, SCALES),
+            (2, None, Some("bogus"), "--q4-direct-plan needs"),
+            (2, Some("bogus"), None, "--q4-direct-g2r1 needs"),
+            // the choice of an ordinary run is taken with several lanes too, and one lane runs no other
+            (2, Some("reports"), Some("token"), SCALES),
+            (1, None, Some("windowed"), "(1-lane) runs with"),
+        ];
+        let Ok(case) = std::env::var(CASE) else {
+            for case in 0..cases.len() {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", concat!(module_path!(), "::a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured").split_once("::").unwrap().1])
+                    .env_remove("GAUDIUM_MODEL_REGISTRY")
+                    .env_remove("GAUDIUM_FP8_ACT")
+                    .env_remove("GAUDIUM_CARDS")
+                    .env(CASE, case.to_string())
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && said.contains("1 passed"), "{case}: {said}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        let (lanes, reader, schedule, why) = cases[case.parse::<usize>().unwrap()];
+        let root = std::env::temp_dir().join(format!("gaudium-q4-plan-{}", std::process::id()));
+        let (dir, h6) = (root.join("q4"), root.join("h6"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&h6, b"h6").unwrap();
+        fs::write(dir.join("config.json"), include_str!("../../../tests/data/qwen4-moe.json")).unwrap();
+        fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+        let ids = ["a".to_string(), "b".to_string()];
+        let mut cfg = harness().state.cfg.clone();
+        cfg.vision = false;
+        cfg.mock_engine = None;
+        cfg.card_queue = Some(crate::server::card_queue::tests::test_config(&root));
+        cfg.models = ids.iter().map(|id| ModelSpecEntry { id: id.clone(), dir: dir.clone() }).collect();
+        cfg.per_model = ids.iter().zip([2, lanes]).map(|(id, lanes)| (id.clone(), ModelRunOptions {
+            precision: Some(Fp8All), parallel: Some(lanes), max_ctx: Some(8192), ..Default::default()
+        })).collect();
+        let mut owners = [const { None }; 6];
+        owners[1] = Some(DirectAliases { ids: &ids, h6, profile: None });
+        let told = direct::run_routed_server(cfg, owners, reader, schedule).unwrap_err();
+        assert!(told.contains(why) && (why == SCALES || !told.contains("activation scales")), "{told}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Which served models get a vision tower, and what a load of them is configured with.
     #[test]
     fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
@@ -732,7 +1037,6 @@ mod cases {
             max_ctx: 262_144,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -781,7 +1085,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -817,13 +1120,10 @@ mod cases {
             vision_plan_of(&cfg, "plain", &dir, 4096),
             Some((4096, 4096 - 128, card))
         );
-        // what a load and the off-card build are configured with
+        // The Direct load keeps the image budget without requesting any graph builds.
         let (q, _) = engine_config_of(&cfg, "ds", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
-        assert_eq!(q.vision_precompile, vec![4096]);
-        assert!(
-            q.vision_cache_sizes.contains(&4032) && q.vision_cache_sizes.iter().all(|&n| n <= 4096)
-        );
+        assert!(q.vision_precompile.is_empty());
         let (q, _) = engine_config_of(&cfg, "mtp", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
         // what requests may carry
@@ -850,7 +1150,7 @@ mod cases {
             vision_plan_of(&cfg, "big", &dir, 262_144),
             Some((8192, 16_384, card))
         );
-        // host-vision per model: native patch cap (65536), no precompiled card ViT recipes
+        // host-vision per model: native patch cap (65536), no card tower
         cfg.per_model.push((
             "host_auto".into(),
             opt(&|o| o.vision_device = Some(host)),
@@ -874,7 +1174,6 @@ mod cases {
         assert_eq!(qh.vision_device, host);
         assert_eq!(qh.vision_max_patches, 65_536);
         assert!(qh.vision_precompile.is_empty());
-        assert!(qh.vision_cache_sizes.is_empty());
         let serve_h = vision_serve_of(&cfg, "host_auto", &dir, 262_144)
             .unwrap()
             .unwrap();
@@ -958,7 +1257,6 @@ mod cases {
             max_ctx: 524_288,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -1003,7 +1301,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 4,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -1216,7 +1513,7 @@ mod cases {
         let jobs = vec![job(1, Some(vec![image]), None), job(2, None, Some(vec![clip]))];
         let mut feed = join_lanes(&h.state, 0, jobs, None, &|| false).unwrap();
         // After admission, leave both generations unread until their senders have finished.
-        await_recipe_case("lane session blocked on the reader", || h.state.lanes.sessions() == 0);
+        wait_until("lane session blocked on the reader", || h.state.lanes.sessions() == 0);
         for (i, text) in replies.iter().enumerate() {
             assert!(matches!(feed.recv(), Some((r, LaneOut::Started { .. })) if r == i));
             let ids = h.state.models[0].tokenizer.encode(text, true);
@@ -1337,15 +1634,15 @@ mod cases {
                 // of thread start time or the short collection window.
                 h.state.turns.set_gate(true);
                 let left = send_raw(&h.state, PATH, &body(0, seed, steps[0]));
-                await_recipe_case("first image ticket", || images.waiting(id) == 1);
+                wait_until("first image ticket", || images.waiting(id) == 1);
                 let right = send_raw(&h.state, PATH, &body(1, seed + 1, steps[1]));
-                await_recipe_case("second image ticket", || images.waiting(id) == 2);
+                wait_until("second image ticket", || images.waiting(id) == 2);
                 assert_eq!(h.post(PATH, &body(0, 99, 1)).0, 400);
                 assert_eq!(h.post(PATH, &body(0, 99, steps[0])).0, 503);
                 h.state.turns.set_gate(false);
                 let pair = |step| Pair(step, [130, 273], true, true);
                 if interrupt {
-                    await_recipe_case("second paired projection", || {
+                    wait_until("second paired projection", || {
                         probe.events.lock().unwrap().contains(&pair(1))
                     });
                     let slots = h.get("/slots").1;
@@ -1355,7 +1652,7 @@ mod cases {
                     read(left, seed, steps[0]);
                 }
                 read(right, seed + 1, steps[1]);
-                await_recipe_case("release image slots", || images.slots() == "[]");
+                wait_until("release image slots", || images.slots() == "[]");
                 let trace = std::mem::take(&mut *probe.events.lock().unwrap());
                 let mut expected = vec![];
                 if interrupt {

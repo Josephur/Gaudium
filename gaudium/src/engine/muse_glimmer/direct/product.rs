@@ -4,6 +4,7 @@ use super::{
     head_columns, joint::MAX_JOINT_ROWS, Error, Result, HEAD_BLOCK, HEAD_BLOCKS, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, N_KV_HEADS, PF_MLP_BLOCK, PF_SWA_M_ATTN, PREFILL_ROWS,
     PV_CHUNK, Q_DIM, ROWS, SWA_RING, VOCAB_PAD,
 };
+use crate::engine::direct_dense::{check_operands, operand_batch, operand_bytes};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
@@ -39,13 +40,6 @@ pub(super) struct Dense {
 
 /// The columns of the last block of a readout.
 const HEAD_LAST: u32 = head_columns(HEAD_BLOCKS - 1);
-
-fn size(x: u32, y: u32, elem: u32) -> Result<u64> {
-    u64::from(x)
-        .checked_mul(u64::from(y))
-        .and_then(|r| r.checked_mul(u64::from(elem)))
-        .ok_or_else(|| Error::from("Muse Glimmer projection extent overflow"))
-}
 
 fn bf(b: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(b.address(), b.bytes(), pitch)
@@ -255,35 +249,21 @@ impl Dense {
 
     pub(super) fn bytes(self) -> Result<[u64; 3]> {
         self.validate_shape()?;
-        let c = match self.kind {
-            Format::Scores => size(self.m, self.n, 4)?,
-            Format::Values | Format::Bf16Nk | Format::DraftNk | Format::Fp8Nk | Format::DraftFp8Nk => {
-                size(self.m, self.n, 2)?
-            }
-        };
-        let ab = if matches!(self.kind, Format::Fp8Nk | Format::DraftFp8Nk) { 1 } else { 2 };
-        Ok([size(self.m, self.k, ab)?, size(self.k, self.n, ab)?, c])
+        let input = if matches!(self.kind, Format::Fp8Nk | Format::DraftFp8Nk) { 1 } else { 2 };
+        let output = if self.kind == Format::Scores { 4 } else { 2 };
+        operand_bytes(self.m, self.k, self.n, input, output)
+            .ok_or_else(|| Error::from("Muse Glimmer projection extent overflow"))
     }
 
     pub(super) fn products(self, buffers: [Span; 3]) -> Result<Vec<Operation>> {
         let bytes = self.bytes()?;
-        for (idx, b) in buffers.iter().enumerate() {
-            if !b.address().is_multiple_of(CACHE_LINE)
-                || b.bytes() != bytes[idx] * u64::from(self.batches)
-                || buffers[..idx].iter().any(|v| v.overlaps(*b))
-            {
-                return Err(format!(
-                    "invalid Muse Glimmer operand {idx} for {self:?} at {buffers:?}"
-                )
-                .into());
-            }
-        }
+        check_operands(&buffers, bytes, self.batches)
+            .map_err(|idx| format!("invalid Muse Glimmer operand {idx} for {self:?} at {buffers:?}"))?;
         // (rows of many lanes are more tiles than one lane's or a prompt tile's panel)
         let max_tiles = if self.n == VOCAB_PAD && self.m > 16 && self.m != PREFILL_ROWS || self.m > 64 && self.m <= MAX_JOINT_ROWS { 256 } else { 64 };
         let mut out = Vec::with_capacity(self.batches as usize);
         for i in 0..self.batches {
-            let part = |j: usize| buffers[j].subspan(u64::from(i) * bytes[j], bytes[j]);
-            let [a, b, c] = [part(0)?, part(1)?, part(2)?];
+            let [a, b, c] = operand_batch(&buffers, i, bytes, bytes)?;
             match self.kind {
                 Format::Bf16Nk | Format::DraftNk => {
                     let long = (self.k > 8192 || self.n.is_multiple_of(512))
@@ -406,6 +386,50 @@ mod tests {
         d.bytes()
             .unwrap()
             .map(|v| ar.persistent(v * u64::from(d.batches), CACHE_LINE).unwrap())
+    }
+
+    #[test]
+    fn attention_rejects_invalid_operands_before_slicing() {
+        let d = Dense::dg_attn_values(64, SWA_RING);
+        crate::engine::direct_dense::assert_invalid_operands(d.bytes().unwrap(), d.batches, |spans, i| {
+            let err = d.products(spans).err().unwrap();
+            assert_eq!(err.to_string(), format!("invalid Muse Glimmer operand {i} for {d:?} at {spans:?}"));
+        });
+    }
+
+    #[test]
+    fn attention_descriptors_follow_each_target_and_draft_head() -> Result<()> {
+        use g2cf_mme_desc::{Fp32Gemm, Fp32Matrix};
+
+        for d in [
+            Dense::attn_scores(16, KV_CHUNK),
+            Dense::attn_values(16, PV_CHUNK),
+            Dense::dg_attn_scores(64, SWA_RING),
+            Dense::dg_attn_values(64, SWA_RING),
+        ] {
+            let Dense { m, k, n, batches, kind } = d;
+            let spans = reserve(d);
+            let ops = d.products(spans)?;
+            assert_eq!(ops.len(), batches as usize);
+            for (i, op) in ops.iter().enumerate() {
+                let at = |j: usize, bytes| spans[j].address() + i as u64 * bytes;
+                let (x, w, y) = (u64::from(m * k) * 2, u64::from(k * n) * 2, u64::from(m * n));
+                let a = Bf16Matrix::new(at(0, x), x, k);
+                let b = Bf16Matrix::new(at(1, w), w, HEAD_DIM);
+                match (kind, op) {
+                    (Format::Scores, Operation::Fp32(g)) => {
+                        let c = Fp32Matrix::new(at(2, y * 4), y * 4, n);
+                        assert_eq!(*g, Fp32Gemm::new(m, k, n, BLayout::Nk, a, b, c)?);
+                    }
+                    (Format::Values, Operation::Gemm(g)) => {
+                        let c = Bf16Matrix::new(at(2, y * 2), y * 2, n);
+                        assert_eq!(*g, Gemm::bf16(m, k, n, a, b, c)?);
+                    }
+                    _ => panic!("unexpected descriptor for {d:?}"),
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -15,11 +15,14 @@ pub(super) mod reset;
 mod rotate;
 pub(super) mod settle;
 mod speculate;
+pub(in crate::engine::qwen4::direct) use speculate::admit_drafter;
+#[cfg(test)]
+pub(crate) use speculate::{draft_headers, draft_headers_with};
 mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
-use crate::engine::{direct_close::Failed, direct_experts::reports, qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS};
+use crate::engine::{direct_close::Failed, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -2887,6 +2890,60 @@ mod setup_tests {
             assert_eq!(short_of_pages(&e.to_string()), short, "{e}");
         }
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
+    }
+
+    #[test]
+    fn preparation_rollback_failure_disables_serving_capacity_fallbacks() {
+        use crate::engine::{direct_prefix, direct_refusal};
+        use g2cf_exec::packets::PacketError;
+
+        struct Settled;
+
+        impl direct_refusal::Session for Settled {
+            fn settle(&mut self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn close(self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+
+        const RELEASE: &str = "missing Compact MME table slot during release";
+        for released in [true, false] {
+            let mut attempted = Vec::new();
+            let error = direct_prefix::each(
+                &mut attempted,
+                [0, 1],
+                |_, item| {
+                    if item == 0 {
+                        Ok(item)
+                    } else {
+                        Err(PacketError::CommandSpace.into())
+                    }
+                },
+                |attempted, item| {
+                    attempted.push(item);
+                    if released { Ok(()) } else { Err(RELEASE.into()) }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(attempted, [0]);
+            assert_eq!(
+                error.downcast_ref::<PacketError>(),
+                released.then_some(&PacketError::CommandSpace),
+            );
+            let why = format!("(40 pages available): {error}");
+            assert!(why.contains(&PacketError::CommandSpace.to_string()));
+            assert_eq!(why.contains(RELEASE), !released);
+            assert_eq!(direct_prefix::short_of_pages(&why), released);
+            assert_eq!(short_of_pages(&why), released);
+            assert_eq!(direct_refusal::left_something(&why), !released);
+            assert_eq!(
+                direct_refusal::is_refused(&direct_refusal::settled(why, &mut Settled)),
+                released,
+            );
+        }
     }
 
     /// At the longest context every format still reads its prompt in 128-row tiles beside a picture

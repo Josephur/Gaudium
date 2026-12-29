@@ -189,7 +189,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
         ring_fds.push(fd);
     }
 
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::child_program::path()?;
     let sock_dir = std::env::temp_dir().join(format!("nc-ref-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sock_dir);
     std::fs::create_dir_all(&sock_dir).map_err(|e| e.to_string())?;
@@ -208,7 +208,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
             n,
             "nemochonk-ref",
         )?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }
@@ -218,7 +218,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
     for (rank, listener) in listeners.into_iter().enumerate() {
         match listener.accept() {
             Ok((mut sock, _)) => {
-                crate::engine::direct_left::connected(children[rank].id(), std::os::fd::AsFd::as_fd(&sock));
+                crate::engine::direct_left::connected(&mut children[rank], std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(600)));
                 let has_rx = rank > 0;

@@ -82,7 +82,7 @@ impl Media {
     /// Encodes the next images or the next clip that the tiles from row `from` of lane `lane`'s prompt on read,
     /// and says whether there was one ([`LaneInputs::prepare`]).
     pub(super) fn prepare(&mut self, lane: usize, from: usize, r: &mut Resident, lease: &Lease) -> std::result::Result<bool, Fault> {
-        let fault = |e: Box<dyn std::error::Error>| match e.downcast::<Refused>() {
+        let fault = |e: Box<dyn std::error::Error + 'static>| match e.downcast::<Refused>() {
             Ok(why) => Fault::Request(why.0),
             Err(e) => Fault::Device(e.to_string()),
         };

@@ -216,7 +216,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
     let e = build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
     let state = &e.h.state;
     let never = || false;
-    let fail = || state.ensure_loaded_using(1, true, &never, &never, |_| Err("broken".into())).unwrap_err();
+    let fail = || state.ensure_loaded_using(1, true, &never, &|_| true, |_| Err("broken".into())).unwrap_err();
     let after = || state.after_failure(1);
     let next = || {
         let After::Load(idx, number) = after() else { panic!("the first model is not asked for") };
@@ -243,7 +243,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
     let (running, runs) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let load = scope.spawn(move || {
-            let ended = state.ensure_loaded_using(1, true, &never, &never, |cfg| {
+            let ended = state.ensure_loaded_using(1, true, &never, &|_| true, |cfg| {
                 running.send(()).unwrap();
                 while !cfg.load_stop.asked() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -267,7 +267,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
 fn a_load_of_the_start_gives_way_to_what_is_asked_after_it() {
     let harness = || build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
     let person = |model: &str| Pick { model: model.into(), disabled: 0, client: String::new(), person: true };
-    let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|| false, |_| Err("broken".into())).unwrap_err();
+    let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|_| true, |_| Err("broken".into())).unwrap_err();
     // `meanwhile` runs while the load has to wait for the card
     let run = |state: &AppState, ask: Ask, meanwhile: &dyn Fn()| {
         std::thread::scope(|scope| {
@@ -342,4 +342,84 @@ fn only_the_button_of_a_page_says_what_a_person_wants() {
     assert!(!by_person(&HashMap::new(), &page), "a program that names a tab");
     assert!(!by_person(&from("cross-site"), &page) && !by_person(&from("none"), &page));
     assert!(!by_person(&from("same-origin"), &v(r#"{"action":"load","model":"a"}"#)));
+}
+
+/// Registration and the Direct routes read the one split of the context (`ctx_budget`).
+#[test]
+fn real_admission_and_direct_route_callers_use_the_shared_split() {
+    use crate::model_spec::ModelFamily;
+    use crate::server::admission::served_max_ctx_over;
+    use crate::server::ctx_budget::CtxBudget;
+    use crate::server::KV_CHUNK;
+    // (the harness gives the settings of a plain server and removes its directory, also after a failure)
+    let harness = build_embed_harness(&[("first", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+    let base = &harness.h.state.cfg;
+    let dir = base.models[0].dir.join("qwen");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let h6 = dir.join("h6.bin");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    std::fs::write(&h6, b"h6").unwrap();
+
+    let make_cfg = |max_ctx: u64, parallel: u64, family: Option<ModelFamily>| {
+        let mut cfg = base.clone();
+        cfg.mock_engine = None;
+        cfg.models = vec![ModelSpecEntry { id: "m".into(), dir: dir.clone() }];
+        cfg.max_ctx = max_ctx;
+        cfg.per_model = vec![("m".into(), ModelRunOptions { direct_family: family, parallel: Some(parallel), ..Default::default() })];
+        cfg
+    };
+
+    // 1. Admission (`served_max_ctx` / `served_max_ctx_over`) splits once in whole chunks and
+    // preserves single-slot and fallback semantics.
+    let cfg_uneven = make_cfg(100_000, 3, Some(ModelFamily::Qwen35Dense));
+    assert_eq!(CtxBudget::of(&cfg_uneven, "m"), CtxBudget { total: 100_000, slots: 3 });
+    assert_eq!(served_max_ctx(&cfg_uneven, "m", &dir), 32_768);
+    assert_eq!(
+        served_max_ctx_over(&cfg_uneven, "m", &dir, CtxBudget { total: 8192, slots: 4 }),
+        KV_CHUNK
+    );
+    // Single-slot keeps the whole budget (aligned up by admission and clamped to model max).
+    let cfg_single = make_cfg(5000, 1, Some(ModelFamily::Qwen35Dense));
+    assert_eq!(served_max_ctx(&cfg_single, "m", &dir), 8192);
+
+    // 2. Direct route admission (`direct::aliases::routes_of`) refuses too-small budgets for
+    // Qwen3, Qwen4, and Muse Glimmer, both when `slots * KV_CHUNK` fits and when it overflows.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use crate::server::direct::{routes_of, DirectAliases};
+        let ids = [String::from("m")];
+        let alias = DirectAliases { ids: &ids, h6: h6.clone(), profile: None };
+        let overflow_slots = (u64::MAX / KV_CHUNK) + 1;
+        for (slot_idx, family) in [
+            (0usize, ModelFamily::Qwen35Dense),
+            (1usize, ModelFamily::Qwen4Moe),
+            (2usize, ModelFamily::MuseGlimmer),
+        ] {
+            let mut owners: [Option<DirectAliases<'_>>; 6] = [None, None, None, None, None, None];
+            owners[slot_idx] = Some(alias.clone());
+
+            let cfg_small = make_cfg(8192, 4, Some(family));
+            let err_small = routes_of(&cfg_small, owners.clone(), None, None, false)
+                .err()
+                .expect("too-small multi-slot budget must be refused");
+            assert!(
+                err_small.starts_with("Direct alias m: a context of 8192 tokens split over 4 parallel slots")
+                    && err_small.contains("at least 16384"),
+                "{family:?}: {err_small}"
+            );
+
+            let cfg_overflow = make_cfg(8192, overflow_slots, Some(family));
+            let err_overflow = routes_of(&cfg_overflow, owners, None, None, false)
+                .err()
+                .expect("overflowing minimum budget must be refused without wrapping");
+            assert!(
+                err_overflow.starts_with("Direct alias m: a context of 8192 tokens")
+                    && err_overflow.contains("exceed the maximum context budget")
+                    && !err_overflow.contains("at least "),
+                "{family:?}: {err_overflow}"
+            );
+        }
+    }
 }

@@ -30,7 +30,7 @@ pub(crate) mod up_to_the_grant {
     use std::process::Command;
 
     const DIR: &str = "GAUDIUM_TEST_UP_TO_THE_GRANT";
-    /// What a [`Lease`](crate::engine::qwen4::direct::device::Lease) says without an owner in the environment.
+    /// What a [`Lease`](crate::engine::shared::lease::Lease) says without an owner in the environment.
     const NO_GRANT: &str = "environment variable not found";
 
     /// `header` and `payload` bytes behind it, as a safetensors file.
@@ -114,14 +114,14 @@ mod tests {
     // TODO(rusty-bends-overhaul): no function that a load calls behind its grant is on this list.
     #[test]
     fn the_places_that_read_a_checkpoint_are_known() {
-        const READS: [&str; 16] = [
-            "SafetensorsStore::open", "WeightFiles::open", "Checkpoints::open", "open_weights(", "DSpine::open", "DFlash2::open", "Gguf::open",
+        const READS: [&str; 17] = [
+            "SafetensorsStore::open", "WeightFiles::open", "Checkpoints::open", "open_weights(", "DSpine::open", "DSpine::admit_headers", "DFlash2::open", "Gguf::open",
             "parse_json", "model_spec(", "from_model_dir(", "ModelText::open", "read_draft_logit_scale(", "first_added_token(",
             "Checkpoint::open(", "HostPle::open(", "setup.files(",
         ];
         const GRANT: [&str; 3] = ["direct_owner::acquire(", "Owner::open(", "Lease::acquire"];
-        const KNOWN: [(&str, &str); 56] = [
-            ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit"),
+        const KNOWN: [(&str, &str); 58] = [
+            ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit_as"),
             ("gemma4/direct/engine.rs", "files"),
             ("inkling2/direct/cli.rs", "run"), ("inkling2/direct/draft.rs", "file"), ("inkling2/direct/runtime.rs", "describe_tiled"),
             // (a check by hand, and what it opens; it is not part of a load)
@@ -132,16 +132,17 @@ mod tests {
             ("muse_glimmer/direct/engine.rs", "descriptor"), ("muse_glimmer/direct/engine.rs", "owner_loop"), ("muse_glimmer/direct/engine.rs", "weight_mode"),
             ("muse_glimmer/direct/runtime.rs", "check_matrices"), ("muse_glimmer/direct/spec.rs", "check_draft_checkpoint"),
             ("muse_glimmer/direct/spec.rs", "parse_draft_logit_scale_json"),
-            ("qwen3/direct/batch.rs", "run_cli"), ("qwen3/direct/batch_worker.rs", "start_with_grant"), ("qwen3/direct/engine.rs", "load_with_transport"),
+            ("qwen3/direct/batch.rs", "run_cli"), ("qwen3/direct/batch_worker.rs", "options"), ("qwen3/direct/batch_worker.rs", "start_with_grant"),
+            ("qwen3/direct/engine.rs", "descriptor_as"), ("qwen3/direct/engine.rs", "load_with_transport"),
             ("qwen3/direct/engine.rs", "qualify"), ("qwen3/direct/engine.rs", "target"), ("qwen3/direct/engine.rs", "vision"),
             ("qwen3/direct/runtime.rs", "plans"), ("qwen3/direct/runtime.rs", "run"), ("qwen3/direct/runtime.rs", "short_of_commands"),
             ("qwen3/direct/stream.rs", "open"),
-            ("qwen4/direct/batch_worker.rs", "start_with_grant"), ("qwen4/direct/decode.rs", "load_with_transport"), ("qwen4/direct/decode.rs", "run"),
+            ("qwen4/direct/batch_worker.rs", "admitted"), ("qwen4/direct/decode.rs", "admit"), ("qwen4/direct/decode.rs", "run"),
             ("qwen4/direct/decode.rs", "vision_site"), ("qwen4/direct/decode/speculative.rs", "run"), ("qwen4/direct/draft/store.rs", "open"),
             ("qwen4/direct/group.rs", "tables"), ("qwen4/direct/multi/batch.rs", "add_terminator"), ("qwen4/direct/multi/batch.rs", "open_ple"),
-            ("qwen4/direct/multi/live.rs", "files"), ("qwen4/direct/multi/live/lanes.rs", "image_input"), ("qwen4/direct/multi/live/lanes.rs", "model_spec"),
+            ("qwen4/direct/multi/live.rs", "files"), ("qwen4/direct/multi/live/lanes.rs", "image_input"), ("qwen4/direct/multi/live/lanes.rs", "model_spec_as"),
             ("qwen4/direct/multi/live/lanes.rs", "report"), ("qwen4/direct/multi/live/lanes.rs", "serve"), ("qwen4/direct/multi/live/lanes.rs", "told"),
-            ("qwen4/direct/multi/live/speculate.rs", "create"), ("direct_worker.rs", "start"), ("direct_worker/dspine.rs", "qwen4"),
+            ("qwen4/direct/multi/live/speculate.rs", "admit_drafter"), ("direct_worker.rs", "start"), ("direct_worker/dspine.rs", "qwen4"),
             ("direct_worker/dspine.rs", "start_dspine"), ("direct_worker/owner.rs", "run"),
             // (a request of a file, a replay and a check by hand, and plans no load uses)
             ("qwen4/direct/multi/batch/spec/cli.rs", "parse_spec_jsonl_line"), ("qwen4/direct/hot.rs", "replay"), ("qwen4/direct/v5/head.rs", "verify"),

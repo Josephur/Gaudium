@@ -17,3 +17,9 @@ gaudium-both = { path = "../both" }
 gaudium-base = { path = "../base" }
 gaudium-pictures = { path = "../pictures" }
 gaudium-rattle = { path = "../rattle", optional = true }
+
+# The decoder processes of this test are the test program itself, so it has a `main` of its own.
+[[test]]
+name = "decoder_process"
+harness = false
+required-features = ["test-support"]

@@ -1,7 +1,7 @@
 //! `--fp8-calibrate --g4-direct`: the activation scales of an FP8 load, measured over prompts read
 //! with the BF16 matrices ([`crate::engine::direct_calibrate`]). The sites and the table are those
 //! of the graph path, so a table made by either serves both.
-use super::engine::{admit, card_bytes};
+use super::engine::{admit, card_bytes, Admitted};
 use super::plan::TILE;
 use super::runtime::{Beside, Resident};
 use crate::engine::direct_calibrate::Calibration;
@@ -29,12 +29,23 @@ struct Measure {
     vocab: usize,
 }
 
+/// The calibration `cfg` asks for, the load it measures and what that load is: its refusal, before a card
+/// is asked for.
+fn admitted(cfg: &EngineConfig) -> Reply<(Calibration, EngineConfig, Admitted)> {
+    let cal = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
+    let cfg = EngineConfig { precision: WeightPrecision::Bf16, fp8_calibrate: false, prefix_slots: 0, ..cfg.clone() };
+    let adm = admit(&cfg, card_bytes(), false)?;
+    Ok((cal, cfg, adm))
+}
+
+/// What [`calibrate`] refuses of `cfg` before it asks for the card.
+pub(crate) fn admit_calibration(cfg: &EngineConfig) -> Reply<()> {
+    admitted(cfg).map(drop)
+}
+
 /// Opens the calibration load `cfg` asks for.
 pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>> {
-    let cal = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
-    let mut cfg = cfg.clone();
-    (cfg.precision, cfg.fp8_calibrate, cfg.prefix_slots) = (WeightPrecision::Bf16, false, 0);
-    let adm = admit(&cfg, card_bytes(), false)?;
+    let (cal, cfg, adm) = admitted(cfg)?;
     adm.check_host([])?;
     crate::signals::register_direct()?;
     let files = WeightFiles::open(&cfg.model_dir, [])?;

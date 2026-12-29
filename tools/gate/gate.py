@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression gate: token identity of the served methods, on the card, run by hand (docs/gate.md).
 
-    tools/gate/gate.py --models <dir> --kernels <dir> --cache-dir <dir> [--gaudium <bin>] [--full] [--only <row>]
+    tools/gate/gate.py --models <dir> --kernels <dir> [--h6 <file>] [--gaudium <bin>] [--full] [--only <row>]
 
 Rows come from tools/gate/gate.json, each one engine process, one after another:
 
@@ -14,8 +14,9 @@ Rows come from tools/gate/gate.json, each one engine process, one after another:
   lanes     a `gaudium --serve --parallel N` on a free local port, then tools/lanes_check.py: references one
             request at a time, then the same requests side by side; every stream must equal its reference.
 
-Quick rows run by default (a few minutes); --full adds the rest. --build-cache compiles every selected
-row's recipes without the card (run it first, beside anything). --dry-run prints the commands.
+Quick rows run by default (a few minutes); --full adds the rest. Direct engines compile no Synapse recipes;
+pass --h6 <file> (or set GAUDIUM_H6) for the coefficient file, or --dry-run to print the exact commands
+without opening the card.
 
 This opens the card: run it under the card lock of your site, with nothing else holding the device, and
 never from a scheduled or push-triggered job. Exit status 0 only when every selected row passed.
@@ -140,7 +141,11 @@ class Gate:
         self.a, self.cfg = a, cfg
         self.ties = {(t["row"], t["prompt"], t["sampling"], int(t["index"])): t for t in ties}
         self.prompts = {p["name"]: prompt_text(p) for p in cfg["prompts"]}
-        self.common = ["--kernels", a.kernels] + (["--cache-dir", a.cache_dir] if a.cache_dir else [])
+        self.common = ["--kernels", a.kernels]
+        if a.h6:
+            self.common += ["--h6", a.h6]
+        if a.cache_dir:
+            self.common += ["--cache-dir", a.cache_dir]
         self.golden_changed = {}
         self.goldens = {}            # golden key -> its streams, loaded once: rows sharing a key see each other's writes
         self.written = set()         # (golden key, stream key) written by this run
@@ -183,8 +188,7 @@ class Gate:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(self.prompts[n])
             files.append(path)
-        mode = "--build-cache" if self.a.build_cache else "--generate"
-        cmd = [self.a.gaudium, mode, "--model", os.path.join(self.a.models, row["model"])] + self.common
+        cmd = [self.a.gaudium, "--generate", "--model", os.path.join(self.a.models, row["model"])] + self.common
         cmd += sub_models(self.cfg["args"] + row.get("args", []), self.a.models)
         cmd += ["--prompt-file", files[0]] + [x for f in files[1:] for x in ("--also-prompt-file", f)]
         for s in samplings:
@@ -193,8 +197,6 @@ class Gate:
         rc, text = self.run_cmd(cmd, os.path.join(rdir, "stderr.log"), self.a.timeout, os.path.join(rdir, "stdout.txt"))
         if self.a.dry_run:
             return {"status": "dry", "failures": []}
-        if self.a.build_cache:
-            return {"status": "pass" if rc == 0 else "fail", "failures": [] if rc == 0 else [f"exit status {rc}"]}
         failures, notes = [], []
         if rc != 0:
             failures.append(f"the engine exited with status {rc} (log: {os.path.join(rdir, 'stderr.log')})")
@@ -278,8 +280,6 @@ class Gate:
         cmd = [self.a.gaudium, "--vision-suite", SUITE, "--models", self.a.models] + self.common + ["--out", os.path.join(rdir, "suite")]
         for o in row.get("only") or []:
             cmd += ["--only", o]
-        if self.a.build_cache:
-            cmd.append("--build-cache")
         if self.a.extra:
             cmd += ["--"] + self.a.extra
         rc, text = self.run_cmd(cmd, os.path.join(rdir, "stderr.log"), self.a.timeout * 8, os.path.join(rdir, "stdout.txt"))
@@ -293,9 +293,6 @@ class Gate:
         model = row["model"]
         serve = [self.a.gaudium, "--serve", "--model", f"{model}={os.path.join(self.a.models, model)}"] + self.common
         serve += sub_models(row.get("serve_args", []), self.a.models) + self.a.extra
-        if self.a.build_cache:
-            rc, _ = self.run_cmd(serve + ["--build-cache"], os.path.join(rdir, "stderr.log"), self.a.timeout)
-            return {"status": "pass" if rc == 0 else "fail", "failures": [] if rc == 0 else [f"exit status {rc}"]}
         port = self.a.port or free_port()
         serve += ["--host", "127.0.0.1", "--port", str(port)]
         base = f"http://127.0.0.1:{port}"
@@ -378,7 +375,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("--models", help="directory the model names and {models} resolve in")
     ap.add_argument("--kernels", help="built kernel directory (or GAUDIUM_KERNELS)", default=os.environ.get("GAUDIUM_KERNELS"))
-    ap.add_argument("--cache-dir", help="recipe cache (or GAUDIUM_RECIPE_CACHE)", default=os.environ.get("GAUDIUM_RECIPE_CACHE"))
+    ap.add_argument("--h6", help="Direct H6 coefficient file (or GAUDIUM_H6)")
+    ap.add_argument("--cache-dir", help="optional scratch directory for Direct edited weight views")
     ap.add_argument("--gaudium", default="gaudium", help="the engine binary (default: gaudium on PATH)")
     ap.add_argument("--config", default=os.path.join(HERE, "gate.json"))
     ap.add_argument("--ties", default=os.path.join(HERE, "known_ties.json"))
@@ -386,12 +384,15 @@ def main(argv=None):
     ap.add_argument("--only", action="append", default=[], help="run the rows whose name starts with this (repeatable)")
     ap.add_argument("--out", help="output directory (default: gate-out/<UTC time>)")
     ap.add_argument("--write-golden", action="store_true", help="write the golden streams of the selected rows from runs identical to K=0")
-    ap.add_argument("--build-cache", action="store_true", help="compile the selected rows' recipes without the card")
+    ap.add_argument("--build-cache", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true", help="print the commands, run nothing")
     ap.add_argument("--list", action="store_true", help="list the rows and exit")
     ap.add_argument("--timeout", type=float, default=1800, help="seconds per engine process (default 1800)")
     ap.add_argument("--port", type=int, default=0, help="port of a lanes row's server (default: a free one)")
     a = ap.parse_args(argv)
+    if a.build_cache:
+        ap.error("--build-cache has been retired: Direct engines compile no Synapse recipes. "
+                 "Use --dry-run to inspect commands or run the gate directly with --h6 <file> / GAUDIUM_H6")
     a.extra = extra
     with open(a.config, encoding="utf-8") as f:
         cfg = json.load(f)
@@ -400,28 +401,35 @@ def main(argv=None):
     rows = [r for r in cfg["rows"] if (a.full or r.get("quick") or a.only) and (not a.only or any(r["name"].startswith(o) for o in a.only))]
     if a.list:
         for r in cfg["rows"]:
-            print(f"{'quick' if r.get('quick') else 'full ':5s} {r['kind']:8s} {r['name']}")
+            tag = f"  [DEFERRED: {r['deferred']}]" if r.get("deferred") else ""
+            print(f"{'quick' if r.get('quick') else 'full ':5s} {r['kind']:8s} {r['name']}{tag}")
         return 0
     if not rows:
         ap.error("no row selected")
+    if all(r.get("deferred") for r in rows):
+        details = "; ".join(f"{r['name']}: {r['deferred']}" for r in rows)
+        ap.error(f"every selected gate row is deferred on Direct: {details}")
     if not a.models or not a.kernels:
         ap.error("--models and --kernels are needed")
     a.models = os.path.abspath(a.models)
     a.out = a.out or os.path.join("gate-out", datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     os.makedirs(a.out, exist_ok=True)
     gate = Gate(a, cfg, ties)
-    print(f"gate: {len(rows)} row(s), {'full' if a.full else 'quick'}{' (build-cache)' if a.build_cache else ''}; engine {engine_version(a.gaudium)}; out {a.out}")
+    print(f"gate: {len(rows)} row(s), {'full' if a.full else 'quick'}; engine {engine_version(a.gaudium)}; out {a.out}")
     results, t_all = [], time.monotonic()
     for row in rows:
-        rdir = os.path.join(a.out, row["name"].replace("/", "__"))
-        os.makedirs(rdir, exist_ok=True)
-        missing = [p for p in sub_models(row.get("requires", []), a.models) if not os.path.exists(p)]
         print(f"\n== {row['name']} ({row['kind']})", flush=True)
         t0 = time.monotonic()
-        if missing:
-            res = {"status": "skip", "failures": [], "notes": [f"not on this host: {', '.join(os.path.basename(m) for m in missing)}"]}
+        if row.get("deferred"):
+            res = {"status": "deferred", "failures": [], "notes": [f"deferred: {row['deferred']}"]}
         else:
-            res = getattr(gate, row["kind"])(row, rdir)
+            rdir = os.path.join(a.out, row["name"].replace("/", "__"))
+            os.makedirs(rdir, exist_ok=True)
+            missing = [p for p in sub_models(row.get("requires", []), a.models) if not os.path.exists(p)]
+            if missing:
+                res = {"status": "skip", "failures": [], "notes": [f"not on this host: {', '.join(os.path.basename(m) for m in missing)}"]}
+            else:
+                res = getattr(gate, row["kind"])(row, rdir)
         res.update({"row": row["name"], "seconds": round(time.monotonic() - t0, 1)})
         results.append(res)
         for n in res.get("notes", []):

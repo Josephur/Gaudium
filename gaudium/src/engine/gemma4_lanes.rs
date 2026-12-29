@@ -328,7 +328,6 @@ pub(super) struct G4LanePlan {
     pub specs: G4LaneSpecs,
     pub eager: Vec<(G4StepKey, CompiledRecipe)>,
     pub max_ws: u64,
-    pub fresh: bool,
 }
 
 /// Verified byte breakdown returned by [`plan_multilane_bytes`] / [`check_multilane_fit`] and
@@ -390,7 +389,7 @@ fn lane_recipe_keys(
                     sampled: samp,
                 });
                 if all_chunks && kd > 0 {
-                    // `--build-cache` / background warmup also precompiles K=0 batched tail steps.
+                    // the K=0 batched tail steps too
                     keys.push(G4StepKey {
                         b,
                         t: 1,
@@ -645,7 +644,6 @@ impl G4LanePlan {
             specs,
             eager,
             max_ws,
-            fresh,
         })
     }
 }
@@ -862,7 +860,6 @@ pub(super) struct G4LaneRt {
     pub events: Vec<(DeviceEvent, DeviceEvent)>,
     pub next_event: usize,
     pub launched: u64,
-    pub fresh: bool,
     /// Step taps: the batched steps' tapped tensors, whose buffer a launch picks by its turn.
     pub tap_tensors: Vec<String>,
 }
@@ -959,7 +956,6 @@ impl G4LaneRt {
             events: Vec::new(),
             next_event: 0,
             launched: 0,
-            fresh: plan.fresh,
             tap_tensors: specs.tap_tensors,
         })
     }
@@ -1012,59 +1008,6 @@ impl G4LaneRt {
                 .map_err(|e| format!("zero drafter block cache: {e}"))?;
         }
         Ok(())
-    }
-
-    pub fn build_cache_recipes(
-        plan: &G4LanePlan,
-        dims: &G4Dims,
-        sc: Option<&spec::G4SpecCfg>,
-        max_ctx: u64,
-        max_chunks: u64,
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        note: &mut impl FnMut(&CompiledRecipe),
-    ) -> Result<(), String> {
-        for key in lane_recipe_keys(
-            &plan.specs.family,
-            plan.specs.n,
-            max_chunks,
-            plan.specs.sampled,
-            true,
-        ) {
-            let what = plan.specs.family.name(sc, &key);
-            let r = plan
-                .specs
-                .family
-                .graph(dims, sc, max_ctx, &key)?
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile batched step {what}: {e}"))?;
-            note(&r);
-        }
-        Ok(())
-    }
-
-    pub fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
-        if self.fresh {
-            return Vec::new();
-        }
-        lane_recipe_keys(&self.family, self.n, max_chunks, self.sampled, true)
-            .into_iter()
-            .filter(|key| !self.recipes.contains_key(key))
-            .map(|k| {
-                if k.t == 1 && k.kd == 0 {
-                    crate::engine::DecodeRecipe::Lane(vec![1; k.b as usize], k.nch, k.sampled)
-                } else {
-                    crate::engine::DecodeRecipe::GemmaLane {
-                        b: k.b,
-                        t: k.t,
-                        kd: k.kd,
-                        nch: k.nch,
-                        sampled: k.sampled,
-                    }
-                }
-            })
-            .collect()
     }
 }
 
@@ -2973,7 +2916,6 @@ mod tests {
             },
             eager: vec![],
             max_ws: MIN_SHARED_WORKSPACE_BYTES,
-            fresh: false,
         };
         let ws = MIN_SHARED_WORKSPACE_BYTES;
         let ml = plan_multilane_bytes(

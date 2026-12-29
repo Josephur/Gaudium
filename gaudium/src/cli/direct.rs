@@ -1,6 +1,6 @@
 //! Parse coefficient overrides in one place. Only parsed option names reach
 //! this module. A prompt, system message or file name cannot select a backend.
-use gaudium::engine::direct_target::{DirectTarget, FAMILIES};
+use gaudium::engine::direct_target::{default_h6, missing_h6_message as missing, DirectTarget, FAMILIES};
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,22 @@ pub(super) struct Selection {
 
 pub const RETIRED_STEP: &str =
     "--q4-step-prefill has been retired. Use Qwen4 Direct generation or serving";
+pub const RETIRED_BUILD_CACHE: &str =
+    "--build-cache has been retired: Direct engines compile no Synapse recipes. Run --generate, --serve, --embed or --vision-suite directly with --h6 FILE (or GAUDIUM_H6), or inspect checkpoints offline with --inspect-model";
+pub const RETIRED_BUILD_CACHE_CHUNKS: &str =
+    "--build-cache-chunks has been retired: Direct engines compile no Synapse recipes. Run --generate directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_BUILD_CACHE_ONLY: &str =
+    "--build-cache-only has been retired: Direct serving compiles no Synapse recipes. Start --serve directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_PREPARE_RECIPES: &str =
+    "--prepare-recipes has been retired: Direct serving compiles no deferred Synapse decode recipes. Omit --prepare-recipes";
+pub const RETIRED_TRIM_CACHE: &str =
+    "--trim-cache has been retired: Direct engines compile no Synapse recipe cache. Remove any obsolete *.recipe files manually if an old cache directory remains";
+pub const RETIRED_CACHE_TRIM: &str =
+    "--cache-max-gb, --cache-keep-days and --cache-trim-every have been retired: Direct serving compiles no Synapse recipe cache. Omit them";
+pub const RETIRED_CHECK_PLACEMENT: &str =
+    "--check-placement has been retired: Direct engines compile no Synapse graph recipes. Direct memory layout is validated automatically before opening the card";
+pub const RETIRED_MME_BUCKETS_V2: &str =
+    "--mme-buckets-v2 has been retired: Qwen4 runs on Direct without Wave MME bucket graphs. Pass --h6 FILE or set GAUDIUM_H6";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -89,8 +105,7 @@ impl DirectArgs {
     /// Only routes that actually open a standalone server (`--q3-direct` without DFusion on at
     /// most one model, `--q4-direct` with a diagnostic plan on one model, or bare `--q4-direct`
     /// without `--model`) run the standalone front guard; selectors that produce routed aliases
-    /// check only single-model tap profiles here and defer routed option validation to
-    /// `run_routed_server`.
+    /// also take weight edits here, which `run_routed_server` validates per alias.
     // TODO(rusty-bends-overhaul): pre-open server front checks match the actual standalone vs
     // routed target of `DirectArgs::serve` for both `serve` and `--serve`.
     pub fn check_serve_front(
@@ -119,11 +134,22 @@ impl DirectArgs {
             };
             if standalone {
                 check_controls(target.engine, front, q4_profile, stock_profile);
-            } else if model_count <= 1 {
-                check_tap_profile(target.engine, front, q4_profile, stock_profile);
+            } else {
+                check_routed_controls(target.engine, front, model_count, q4_profile, stock_profile);
             }
         }
         Ok(())
+    }
+
+    /// Refuse global options that no Direct family takes where the checkpoint is going to name
+    /// the one owner. Its name is not needed for that, so none of them has taken effect. Only
+    /// `--generate` asks here: `run` and a server know the owner before their options take effect.
+    // TODO(rusty-bends-overhaul): an inferred standalone owner never starts behind a global
+    // option it does not take, and such an option creates or changes nothing first.
+    pub fn check_inferred_front(&self, front: &DirectFront) {
+        if !self.has_override() && self.ids.iter().all(Vec::is_empty) && !front.standalone() {
+            refuse_front(front);
+        }
     }
 
     pub fn has_override(&self) -> bool {
@@ -134,12 +160,8 @@ impl DirectArgs {
         self.common.is_some() || self.has_override() || self.ids.iter().any(|ids| !ids.is_empty())
     }
 
-    fn default_h6(&self) -> Option<PathBuf> {
-        self.common.clone().or_else(|| {
-            std::env::var_os("GAUDIUM_H6")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-        })
+    pub fn default_h6(&self) -> Option<PathBuf> {
+        self.common.clone().or_else(default_h6)
     }
 
     pub fn check_single(&self) -> Result<(), String> {
@@ -255,35 +277,54 @@ fn wrong_h6(file: &Path, mock: bool) -> Option<String> {
 }
 
 /// Explicit and inferred standalone loads have identical tap requirements. The parsed front
-/// decides them, so a refusal comes before any global option takes effect.
+/// decides them, so an explicit selector is refused before any global option takes effect.
 pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
-    use DirectEngine::*;
-    if !front.standalone() || (front.steers() && !matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)) {
-        eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls");
-        std::process::exit(2);
+    if !front.standalone() || !takes_steering(engine, front) {
+        refuse_front(front);
     }
     check_tap_profile(engine, front, q4_profile, stock_profile);
+}
+
+/// The same for a routed server. It checks weight edits for each alias itself, and with several
+/// models steering as well. Every other option a Direct owner does not take is refused here.
+pub fn check_routed_controls(
+    engine: DirectEngine,
+    front: &DirectFront,
+    model_count: usize,
+    q4_profile: bool,
+    stock_profile: bool,
+) {
+    if model_count <= 1 {
+        check_tap_profile(engine, front, q4_profile, stock_profile);
+    }
+    if !front.routed() || (model_count <= 1 && !takes_steering(engine, front)) {
+        refuse_front(front);
+    }
+}
+
+fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
+    use DirectEngine::*;
+    !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)
+}
+
+fn refuse_front(front: &DirectFront) -> ! {
+    front.refuse_retired();
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    std::process::exit(2);
 }
 
 /// Single-model Direct loads with NIC taps require the engine's parsed profile flag before
 /// global setup or model loading.
 pub fn check_tap_profile(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     if front.taps() {
-        let (profile, flag) = if engine == DirectEngine::Qwen4 {
-            (q4_profile, "--q4-direct-nic")
+        let (profile, needs) = if engine == DirectEngine::Qwen4 {
+            (q4_profile, "--q4-direct-nic <dir> and --q4-direct-plan token")
         } else {
-            (stock_profile, "--direct-nic")
+            (stock_profile, "--direct-nic <dir>")
         };
         if !profile {
-            eprintln!("FAIL: Direct NIC taps require {flag} <dir>");
+            eprintln!("FAIL: Direct NIC taps require {needs}; or leave out --context-radar, --mind-reader and --observatory");
             std::process::exit(2);
         }
     }
-}
-
-fn missing(target: DirectTarget) -> String {
-    format!(
-        "Direct needs an H6 file. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted)",
-        target.flag
-    )
 }

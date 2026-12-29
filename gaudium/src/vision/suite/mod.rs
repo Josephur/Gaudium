@@ -34,13 +34,15 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
-pub use judge::{judge, RowResult};
+pub use judge::{judge, judge_with_plan, RowPlan, RowResult};
+#[cfg(test)]
+pub(crate) use runner::row_process;
 pub use manifest::{Expect, ImageCase, Method, ModelRow, Suite};
 pub use parse::{
     answer_ok, bf16_ulp, classify, near_tie, parse_child_stderr, ChildReport, IdentityLine,
     RunReport,
 };
-pub use runner::{child_args, run, table_line, SuiteOptions};
+pub use runner::{child_args, child_command, run, table_line, ChildCommand, SuiteOptions};
 
 /// Pause between two rows: the next child opens the card only after the previous one exited
 /// and the driver has finished releasing the device.

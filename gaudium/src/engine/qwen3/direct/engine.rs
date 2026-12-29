@@ -6,10 +6,11 @@ use super::{
     spec::{readout::SpecInfo, SpecConfig, SpecMethod},
     Drafter, ModelSpec,
 };
-use crate::engine::qwen3::spec::{dflash2::DFlash2Cfg, dspine::DSpineCfg};
+use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
 use crate::{
     core::kv_cache::fp8_values_unasked,
     engine::direct_calibrate::Calibration,
+    engine::first_scales::Scales,
     engine::direct_close::{keep_closed, owner_ended, Teardown},
     engine::direct_image::ImageLimits,
     engine::direct_plans::{made_of, Plans},
@@ -27,7 +28,6 @@ use crate::{
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -296,6 +296,7 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
 // The single-owner options, common to DSpine, a DFusion seed and a load without a drafter, which
 // alone takes several lanes.
 fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
+    cfg.step.check_direct_step_flags("Direct Qwen3")?;
     if !super::supported_context(cfg.max_ctx) {
         return Err(format!(
             "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
@@ -343,9 +344,9 @@ fn seeded(cfg: &EngineConfig) -> bool {
 
 // TODO(rusty-bends-overhaul): a seed verifies one fixed width, 7 or 15, on
 // the qualified dense target, and names no drafter checkpoint or option.
-fn seed(cfg: &EngineConfig) -> Reply<(u64, ModelSpec)> {
+fn seed(cfg: &EngineConfig, scales: Scales) -> Reply<(u64, ModelSpec)> {
     let width = seed_shape(cfg)?;
-    Ok((width, target(cfg, "DFusion seed")?))
+    Ok((width, target(cfg, "DFusion seed", scales)?))
 }
 
 // The seed's own options, before its checkpoint is read.
@@ -359,7 +360,11 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
         [k @ (7 | 15)] => *k,
         _ => return Err("a Direct Qwen3.8 DFusion seed verifies one width, 7 or 15".into()),
     };
-    if cfg.step.draft_fp8.is_some() {
+    if cfg.step.draft_fp8.is_some()
+        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
         return Err("a Direct Qwen3.8 DFusion seed has no drafter precision".into());
     }
     Ok(width)
@@ -367,33 +372,28 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
 
 /// The width and target of the seed verifier this configuration selects.
 pub(crate) fn seed_descriptor(cfg: &EngineConfig) -> Reply<(u64, ModelSpec)> {
-    seed(cfg)
+    seed(cfg, Scales::Read)
 }
 
 /// The fixed verify width of the target-only DFusion seed verifier this
 /// configuration selects: 7 unless the method pins 15. Fails for any other
 /// method, model, precision or owner option.
 pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
-    seed(cfg).map(|(width, _)| width)
+    seed(cfg, Scales::Read).map(|(width, _)| width)
 }
 
-// The qualified dense target at the requested weight and K/V precision.
-fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
+// The qualified dense target at the requested weight and K/V precision. `scales`: whether its table
+// of activation scales is read here, or measured before the load (`first_scales::ensure`).
+fn target(cfg: &EngineConfig, what: &str, scales: Scales) -> Reply<ModelSpec> {
     let mut model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
     // A missing or foreign activation table fails here, before the card is opened.
     // TODO(rusty-bends-overhaul): every layer of an FP8 load has the scales of its four sites, and
     // the plan, the programs and the weights keep the same blocks in BF16.
-    if model.fp8_weights {
+    if model.fp8_weights && scales == Scales::Read {
         let path = crate::engine::fp8_pack::act_path_of(cfg);
         model.bf16_sites = crate::engine::fp8_pack::q3_scales(&path, &cfg.model_dir, &super::emitted(&model))
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
-        if model.is_moe() && !model.bf16_sites.is_empty() {
-            return Err(format!("{} keeps feed-forward blocks in BF16, which a model with routed experts cannot do", path.display()));
-        }
-        if let Some(site) = model.bf16_sites.iter().find(|s| !s.ends_with("_h2")) {
-            return Err(format!("{} keeps site {site} in BF16; this engine keeps only whole feed-forward blocks", path.display()));
-        }
     }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
@@ -507,19 +507,62 @@ fn embeds(model: &ModelSpec, cfg: &EngineConfig) -> bool {
 }
 
 pub(super) fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
+    proposals_as(cfg, Scales::Read)
+}
+
+/// Everything a load of `cfg` is refused for before its memory is planned: its context, lanes, formats,
+/// readout, drafter and draft widths, its images, its steering and its readers. A load decides them with
+/// the same functions ([`proposals`], [`vision`], [`taps_of`]). `nic`: whether it is given a staged NIC
+/// profile. `scales`: [`Scales::Pending`] for the check before a calibration, which the same load then
+/// passes with its table.
+// TODO(rusty-bends-overhaul): a load refused here with its table is refused here without it.
+pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool, scales: Scales) -> Reply<()> {
+    let model = proposals_as(cfg, scales)?.2;
+    vision(cfg)?;
+    let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
+    rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
+    if cfg.lanes <= 1 {
+        calibration(cfg, &model)?;
+        group_of(cfg, &model, nic)?;
+    }
+    crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?;
+    runtime::taps_of(cfg, &model, nic).map(drop).map_err(|e| e.to_string())
+}
+
+/// The calibration a load of `cfg` measures, if it asks for one.
+fn calibration(cfg: &EngineConfig, model: &ModelSpec) -> Reply<Option<Calibration>> {
+    let calib = Calibration::of(cfg, model.fp8_weights)?.map(|c| if model.is_moe() { c } else { c.keeping_mlp() });
+    if calib.is_some() && cfg.steer_file.is_some() {
+        return Err(format!("{}: a calibration load takes no steering patch", crate::nic::options::STEER_FLAG));
+    }
+    Ok(calib)
+}
+
+/// The cards that read the prompts of a one-lane load of `cfg` together, if there are several; refused
+/// for what they cannot do yet.
+fn group_of(cfg: &EngineConfig, model: &ModelSpec, nic: bool) -> Reply<Option<crate::engine::multi_card::relay::Group>> {
+    let group = crate::engine::multi_card::relay::Group::of_environment().map_err(|e| e.to_string())?;
+    if let Some(group) = &group {
+        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings")];
+        group.check(&not_yet).map_err(|e| e.to_string())?;
+    }
+    Ok(group)
+}
+
+fn proposals_as(cfg: &EngineConfig, scales: Scales) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
     if seeded(cfg) {
-        let (width, model) = seed(cfg)?;
+        let (width, model) = seed(cfg, scales)?;
         return Ok((Proposals::Seed { width }, vec![width], model));
     }
     if cfg.spec.is_none() {
-        let model = plain_descriptor(cfg)?;
+        let model = plain_descriptor_as(cfg, scales)?;
         let source = match model.is_embedding {
             true => Proposals::Embed { deep: vision(cfg)?.map_or(0, |vs| vs.deepstack.len()) },
             false => Proposals::Plain,
         };
         return Ok((source, vec![], model));
     }
-    let (draft, widths, model, block) = descriptor(cfg)?;
+    let (draft, widths, model, block) = descriptor_as(cfg, scales)?;
     let draft = draft.to_path_buf();
     Ok((Proposals::Drafter { draft, block }, widths, model))
 }
@@ -538,11 +581,23 @@ pub(super) fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
 /// The target of a load without a drafter.
 // TODO(rusty-bends-overhaul): a load without a drafter names no drafter option.
 pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
+    plain_descriptor_as(cfg, Scales::Read)
+}
+
+fn plain_descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<ModelSpec> {
     admit_owner(cfg)?;
-    if cfg.step.draft_fp8.is_some() {
+    if cfg.step.draft_fp8.is_some()
+        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
         return Err("a drafter precision needs a drafter".into());
     }
-    let mut model = target(cfg, "K=0")?;
+    let mut model = target(cfg, "K=0", scales)?;
+    if model.is_embedding {
+        // (the size of a packed tile: refused where it is no size, never replaced)
+        crate::engine::embed::normalize_embed_batch(cfg.embed_batch)?;
+    }
     if let Some(pooling) = cfg.embed_pooling {
         if !model.is_embedding {
             return Err("--pooling requires an embedding model (or --embeddings)".into());
@@ -552,27 +607,56 @@ pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     Ok(model)
 }
 
-/// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when its
-/// activation table is there. The programs of the sizes measured on the card have an FP8 drafter.
+/// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when
+/// `--draft-fp8-act` is requested or its default activation table is there. The programs of the
+/// sizes measured on the card have an FP8 drafter.
 fn drafter_fp8(cfg: &EngineConfig, draft: &Path, model: &ModelSpec) -> bool {
-    let table = crate::engine::qwen3::spec::dspine::act_table_path(draft, &cfg.step);
-    super::commands::measured(model) || cfg.step.draft_fp8.unwrap_or_else(|| table.is_file())
+    let table = crate::engine::shared::drafts::dspine::act_table_path(draft, &cfg.step);
+    super::commands::measured(model)
+        || cfg
+            .step
+            .draft_fp8
+            .unwrap_or_else(|| cfg.step.draft_fp8_act.is_some() || table.is_file())
 }
 
 pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
+    descriptor_as(cfg, Scales::Read)
+}
+
+// TODO(rusty-bends-overhaul): no explicit drafter precision, activation-scale, or calibration flag
+// is silently dropped on Direct Qwen3; unsupported flags and invalid/missing DSpine FP8 tables are
+// refused before target calibration or card acquisition.
+fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
     let setup = cfg.spec.as_ref().ok_or("no drafter was named")?;
     let (draft, widths) = admit(cfg, setup)?;
+    if cfg.step.draft_fp8_calibrate.is_some() {
+        return Err(
+            "Direct Qwen3 does not support --draft-fp8-calibrate (drafter FP8 activation calibration); pass an existing --draft-fp8-act table or omit it to use weight-derived scales"
+                .into(),
+        );
+    }
+    if cfg.step.draft_head_fp8.is_some() {
+        return Err(
+            "Direct Qwen3 ties the drafter readout precision to the drafter and does not support --draft-head"
+                .into(),
+        );
+    }
     let bf16 = |model: &ModelSpec, name: &str| {
         if cfg.verbose && model.fp8_weights {
             eprintln!("[gaudium] Direct {name}: the drafter runs BF16 weights beside the FP8 model");
         }
     };
     let (model, mut block) = if matches!(setup.method, SpecMethod::DFlash2 { .. }) {
-        if cfg.step.draft_lookup.unwrap_or(0) != 0 {
-            return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
+        if cfg.step.draft_fp8_act.is_some() {
+            return Err(
+                "Direct Qwen3 DFlash2 computes FP8 input scales from weights and does not support --draft-fp8-act"
+                    .into(),
+            );
         }
-        let model = target(cfg, "DFlash2")?;
-        let mut dc = DFlash2Cfg::of_drafter(draft)?;
+        let model = target(cfg, "DFlash2", scales)?;
+        let opened = DFlash2::open(draft, &model)?;
+        opened.check_headers()?;
+        let mut dc = opened.cfg;
         // (FP8 where it is asked for, beside every format of the model: the target alone makes tokens)
         dc.fp8 = cfg.step.draft_fp8 == Some(true);
         if !dc.fp8 {
@@ -580,15 +664,23 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
         }
         (model, Drafter::DFlash2(dc))
     } else {
-        let model = target(cfg, "DSpine")?;
+        let model = target(cfg, "DSpine", scales)?;
         let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
         if !fp8 {
+            if cfg.step.draft_fp8_act.is_some() {
+                return Err(
+                    "--draft-fp8-act requires an FP8 DSpine drafter (this load runs the drafter in BF16)"
+                        .into(),
+                );
+            }
             bf16(&model, "DSpine");
         }
-        let mut dc = DSpineCfg::from_json(
-            &fs::read_to_string(draft.join("config.json"))
-                .map_err(|e| format!("Direct drafter: {e}"))?,
-        )?;
+        let mut dc = DSpine::admit_headers(draft, &model)?;
+        if fp8 {
+            // Validate explicit `--draft-fp8-act` (or an existing default table) before target
+            // calibration and card acquisition so missing/incomplete tables never fail late in upload.
+            dc.load_fp8_act_table(draft, &cfg.step, true)?;
+        }
         dc.fp8 = fp8;
         dc.fp8_head = fp8;
         dc.nvd = if fp8 { model.vocab } else { 0 };
@@ -838,6 +930,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
             park: None,
             prompt_store: None,
             direct_tall: Some(cfg.max_ctx > KV_CHUNK),
+            embed_batch: crate::engine::embed::normalize_embed_batch(cfg.embed_batch)?,
             ..cfg.clone()
         });
     }
@@ -962,6 +1055,9 @@ pub(crate) fn load_with_transport(
     }
     let mut cfg = kept_config(cfg, nic.is_some())?;
     let (source, widths, model) = proposals(&cfg)?;
+    if model.is_embedding {
+        cfg.embed_batch = crate::engine::embed::normalize_embed_batch(cfg.embed_batch)?;
+    }
     // (a worker has what the profile it was started on gives it, which its parent planned)
     cfg.more_commands = Some(crate::engine::direct_owner::own_more_commands(model.is_moe())?);
     let cfg = &cfg;
@@ -977,21 +1073,14 @@ pub(crate) fn load_with_transport(
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
-    let calib = Calibration::of(cfg, model.fp8_weights)?.map(|c| if model.is_moe() { c } else { c.keeping_mlp() });
-    if calib.is_some() && cfg.steer_file.is_some() {
-        return Err(format!("{}: a calibration load takes no steering patch", crate::nic::options::STEER_FLAG));
-    }
+    let calib = calibration(cfg, &model)?;
     let steer_plan = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?;
     let steer = steer_plan.as_ref().map(|p| Arc::clone(&p.steering));
     let is_remote = remote.is_some();
     if cfg.verbose && !model.bf16_sites.is_empty() {
         eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of {:?} stay in BF16, as the activation table says", model.bf16_sites);
     }
-    let group = crate::engine::multi_card::relay::Group::of_environment().map_err(|e| e.to_string())?;
-    if let Some(group) = &group {
-        let not_yet = [(seed, "a DFusion seed"), (nic.is_some(), "readouts"), (steer.is_some(), "steering"), (calib.is_some(), "a calibration"), (model.is_embedding, "embeddings")];
-        group.check(&not_yet).map_err(|e| e.to_string())?;
-    }
+    let group = group_of(cfg, &model, nic.is_some())?;
     let load = Load {
         remote,
         calib: calib.clone(),

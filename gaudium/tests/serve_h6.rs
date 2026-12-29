@@ -6,6 +6,9 @@ use std::process::Command;
 
 /// Bytes of the real table, which is not distributed.
 const H6_BYTES: usize = 819_200;
+/// The file of `--weight-patch`, which no folder here has. The option takes effect behind the checks
+/// of a start and reads it, so a start that fails for it got past them, and no other did.
+const EDIT: &str = "no-edit.json";
 /// What `first_scales` writes before it starts the calibration's process.
 const CALIBRATES: &str = "measuring its activation scales";
 
@@ -65,13 +68,13 @@ impl Root {
     }
 
     /// The error of a server that has two FP8 aliases of one checkpoint, which has no table of
-    /// scales yet, and `--check-placement` with a new folder.
+    /// scales yet, and a global option whose file ([`EDIT`]) is not there.
     fn refused(&self, form: &str, args: &[&str], env: Option<&str>) -> String {
         let (a, b) = (format!("a={}", self.at("q3")), format!("b={}", self.at("q3")));
-        let (placement, kernels) = (self.at("placement"), self.at("kernels"));
+        let kernels = self.at("kernels");
         self.fails(
             &[
-                &["--no-comm-layer", "--check-placement", &placement, form, "--model", &a, "--model", &b, "--kernels", &kernels, "--precision", "a=fp8", "--precision", "b=fp8"],
+                &["--weight-patch", EDIT, form, "--model", &a, "--model", &b, "--kernels", &kernels, "--precision", "a=fp8", "--precision", "b=fp8"],
                 args,
             ]
             .concat(),
@@ -83,8 +86,22 @@ impl Root {
         self.fails_in(args, &[("GAUDIUM_H6", h6)])
     }
 
-    /// The error with these variables set, or taken out.
+    /// The error of a start its own checks end, with these variables set, or taken out.
     fn fails_in(&self, args: &[&str], env: &[(&str, Option<&str>)]) -> String {
+        let (code, stderr) = self.run_in(args, env);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert!(!stderr.contains(EDIT), "{args:?} took effect: {stderr}");
+        stderr
+    }
+
+    /// Asserts that a start gets past its checks: the first global option to take effect ends it.
+    fn begins_in(&self, args: &[&str], env: &[(&str, Option<&str>)]) {
+        let (code, stderr) = self.run_in(args, env);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert!(stderr.starts_with("FAIL: ") && stderr.contains(EDIT), "{args:?}: {stderr}");
+    }
+
+    fn run_in(&self, args: &[&str], env: &[(&str, Option<&str>)]) -> (Option<i32>, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
         for name in [
             "GAUDIUM_MODEL", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_KERNELS", "GAUDIUM_H6", "GAUDIUM_FP8_ACT",
@@ -102,9 +119,8 @@ impl Root {
         }
         let out = command.args(args).current_dir(&self.0).output().unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
         assert!(!stderr.contains(CALIBRATES), "{args:?} started a calibration: {stderr}");
-        stderr
+        (out.status.code(), stderr)
     }
 }
 
@@ -180,13 +196,13 @@ fn kernels_that_are_not_there_end_both_forms_before_any_setup() {
             // (told beside the H6 file, whose real bytes no test has)
             let model = format!("a={}", root.at("q3"));
             let stderr = root.fails(
-                &["--check-placement", &root.at("placement"), form, "--model", &model, "--kernels", kernels, "--h6", &h6],
+                &["--weight-patch", EDIT, form, "--model", &model, "--kernels", kernels, "--h6", &h6],
                 None,
             );
             assert!(stderr.contains("needs an H6 file") && stderr.contains(&format!("--kernels {kernels} is not a directory")), "{stderr}");
             assert_eq!(root.files(), before, "{form}");
         }
-        let stderr = root.fails(&["--check-placement", &root.at("placement"), form, "--model", "a=q3", "--h6", &h6], None);
+        let stderr = root.fails(&["--weight-patch", EDIT, form, "--model", "a=q3", "--h6", &h6], None);
         assert!(stderr.contains("missing --kernels"), "{stderr}");
         assert_eq!(root.files(), before, "{form}");
     }
@@ -222,10 +238,10 @@ fn a_model_split_over_cards_never_starts_with_the_queue_of_one_card() {
     let root = Root::new("ranks");
     let before = root.files();
     let model = format!("n={}", root.at("nemo"));
-    let (file, dir, placement) = (root.at("short"), root.at("directory"), root.at("placement"));
+    let (file, dir) = (root.at("short"), root.at("directory"));
     for form in ["serve", "--serve"] {
         let start = [
-            "--no-comm-layer", "--check-placement", &placement, form, "--model", &model, "--mock-engine", "--h6", &file,
+            "--weight-patch", EDIT, form, "--model", &model, "--mock-engine", "--h6", &file,
             "--card-queue", "unused-tool", "--card-queue-dir", &dir,
         ];
         for (args, env, why) in [
@@ -242,9 +258,7 @@ fn a_model_split_over_cards_never_starts_with_the_queue_of_one_card() {
             assert_eq!(root.files(), before, "{form} {args:?} {env:?} left something");
         }
         // the option goes before the environment, and one card may wait: the start gets past its checks
-        let stderr = root.fails_in(&[&start[..], &["--cards", "01:00.0", "--draft-model", "n=other"]].concat(), &[("GAUDIUM_CARDS", Some(TWO))]);
-        assert!(stderr.contains("Direct alias n"), "{form}: {stderr}");
-        std::fs::remove_dir(&placement).expect("the global option took effect");
+        root.begins_in(&[&start[..], &["--cards", "01:00.0"]].concat(), &[("GAUDIUM_CARDS", Some(TWO))]);
     }
 }
 
@@ -254,7 +268,7 @@ fn cards_that_no_load_accepts_end_both_forms_before_any_setup() {
     let root = Root::new("cards");
     let before = root.files();
     let model = format!("a={}", root.at("q3"));
-    let (file, dir, placement) = (root.at("short"), root.at("directory"), root.at("placement"));
+    let (file, dir) = (root.at("short"), root.at("directory"));
     let queue = ["--card-queue", "unused-tool", "--card-queue-dir", &dir];
     for form in ["serve", "--serve"] {
         for queue in [&queue[..], &[]] {
@@ -267,7 +281,7 @@ fn cards_that_no_load_accepts_end_both_forms_before_any_setup() {
                 ("01:00.0", Some("true"), "GAUDIUM_CARD_LAUNCH names no card"),
             ] {
                 let start = [
-                    "--no-comm-layer", "--check-placement", &placement, form, "--model", &model, "--mock-engine",
+                    "--weight-patch", EDIT, form, "--model", &model, "--mock-engine",
                     "--h6", &file, "--cards", cards,
                 ];
                 let stderr = root.fails_in(&[&start[..], queue].concat(), &[(LAUNCH, launch)]);
@@ -287,12 +301,12 @@ fn cards_of_the_environment_are_those_the_load_takes() {
     let root = Root::new("env-cards");
     let before = root.files();
     let (a, n) = (format!("a={}", root.at("q3")), format!("n={}", root.at("nemo")));
-    let (file, dir, placement) = (root.at("short"), root.at("directory"), root.at("placement"));
+    let (file, dir) = (root.at("short"), root.at("directory"));
     let queue = ["--card-queue", "unused-tool", "--card-queue-dir", &dir];
     let no_launch = ("GAUDIUM_CARD_LAUNCH", None);
     for form in ["serve", "--serve"] {
         let start = [
-            "--no-comm-layer", "--check-placement", &placement, form, "--model", &a, "--mock-engine", "--h6", &file,
+            "--weight-patch", EDIT, form, "--model", &a, "--mock-engine", "--h6", &file,
         ];
         let split = ["--model", &n];
         for (args, env, why) in [
@@ -310,8 +324,7 @@ fn cards_of_the_environment_are_those_the_load_takes() {
             assert!(stderr.contains("SERVE FAIL: model 'a': ") && why.iter().all(|w| stderr.contains(w)), "{form} {args:?} {env:?}: {stderr}");
             assert_eq!(root.files(), before, "{form} {args:?} {env:?} left something");
         }
-        // these get past the checks, to a refusal where the aliases are planned
-        let planned = ["--parallel", "2", "--draft-model", "a=mtp"];
+        // these get past the checks
         for (args, env) in [
             (&["--cards", "a=01:00.0"][..], &[("GAUDIUM_CARDS", Some(TWO))][..]),
             (&["--cards", "01:00.0"], &[("GAUDIUM_CARDS", Some("bad"))]),
@@ -319,9 +332,7 @@ fn cards_of_the_environment_are_those_the_load_takes() {
             (&[], &[("IG_PCI", Some(TWO)), no_launch]),
             (&[], &[("IG_PCI", Some("bad")), no_launch]),
         ] {
-            let stderr = root.fails_in(&[&start[..], &queue, &planned, args].concat(), env);
-            assert!(stderr.contains("Direct alias a"), "{form} {args:?} {env:?}: {stderr}");
-            std::fs::remove_dir(&placement).expect("the global option took effect");
+            root.begins_in(&[&start[..], &queue, args].concat(), env);
         }
     }
 }
@@ -350,14 +361,11 @@ fn a_start_in_order_still_applies_its_global_options() {
     let root = Root::new("control");
     // (the mock engine loads no coefficients, so any file will do, whatever the environment names)
     let (file, missing) = (root.at("short"), root.at("missing"));
+    let model = format!("a={}", root.at("q3"));
     for form in ["serve", "--serve"] {
-        // one card may wait in the queue. Lanes with MTP are refused where the aliases are planned
-        let args = [
-            "--mock-engine", "--h6", &file, "--card-queue", "unused-tool", "--card-queue-dir", &root.at("directory"),
-            "--cards", "01:00.0", "--parallel", "2", "--draft-model", "a=mtp",
-        ];
-        let stderr = root.refused(form, &args, Some(&missing));
-        assert!(stderr.contains("Direct alias a"), "{form}: {stderr}");
-        std::fs::remove_dir(root.at("placement")).expect("the global option took effect");
+        // one card may wait in the queue
+        let queue = ["--card-queue", "unused-tool", "--card-queue-dir", &root.at("directory"), "--cards", "01:00.0"];
+        let start = ["--weight-patch", EDIT, form, "--model", &model, "--mock-engine", "--h6", &file];
+        root.begins_in(&[&start[..], &queue].concat(), &[("GAUDIUM_H6", Some(&missing))]);
     }
 }

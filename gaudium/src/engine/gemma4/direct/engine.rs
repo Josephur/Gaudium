@@ -15,6 +15,7 @@ use crate::engine::direct_owner::{holds_more_commands, more_commands, note_commo
 use crate::engine::direct_plans::Plans;
 use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
+use crate::engine::first_scales::Scales;
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4::audio::G4aKind;
 use crate::engine::gemma4::{spec::G4SpecCfg, vision::run::G4vGeo, G4Dims};
@@ -74,6 +75,17 @@ impl Admitted {
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
+    admit_as(cfg, card, profile, Scales::Read)
+}
+
+/// What [`admit`] refuses, for the check before a load and before the calibration ahead of it
+/// ([`Scales::Pending`]: the table of activation scales is measured first, and the load reads it then).
+// TODO(rusty-bends-overhaul): a load refused with its table is refused without it, for the same reason.
+pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
+    admit_as(cfg, card_bytes(), profile, scales).map(drop)
+}
+
+fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales) -> Reply<Admitted> {
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     if !matches!(spec.family, ModelFamily::Gemma4) {
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
@@ -93,7 +105,8 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Gemma 4 Direct")?;
     crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Gemma 4 Direct")?;
     spec.kv_dtype = cfg.kv_dtype;
-    let fp8 = match Fp8Files::of_kept(cfg, &spec, CALIBRATE)? {
+    let table = if scales == Scales::Read { Fp8Files::of_kept(cfg, &spec, CALIBRATE)? } else { None };
+    let fp8 = match table {
         Some((files, kept)) => {
             spec.bf16_sites = kept;
             Some(files)
@@ -126,10 +139,20 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.kv_scales.is_some() || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
         return Err("Gemma 4 Direct has no K/V calibration or scales or weight patches yet, and measures activation scales with --fp8-calibrate alone".into());
     }
+    if cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
+        return Err("Gemma 4 Direct does not support --draft-head, --draft-fp8-act or --draft-fp8-calibrate".into());
+    }
     let (max_pos, gen_eos) = crate::engine::gemma4::read_model_limits(cfg);
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;
     let ctx = check_context(cfg.max_ctx, limit)?;
+    // TODO(rusty-bends-overhaul): `--draft-beside` is never admitted without a primary drafter in `cfg.spec`.
+    if cfg.spec.is_none() && cfg.draft_beside.is_some() {
+        return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
+    }
     let beside = cfg.draft_beside.as_ref().map(|dir| G4SpecCfg::beside(dir));
     let mut draft = Vec::new();
     for own in cfg.spec.as_ref().map(G4SpecCfg::open).into_iter().chain(beside) {
@@ -145,8 +168,13 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         }
         draft.push((own, sizes));
     }
-    if draft.is_empty() && cfg.draft_beside.is_some() || matches!(&draft[..], [a, b] if a.1.maker() == b.1.maker()) {
+    if matches!(&draft[..], [a, b] if a.1.maker() == b.1.maker()) {
         return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
+    }
+    // TODO(rusty-bends-overhaul): a K=0 Gemma 4 Direct load never silently discards `--draft-fp8`
+    // or starts first-load calibration with an unused drafter precision setting.
+    if draft.is_empty() && cfg.step.draft_fp8.is_some() {
+        return Err("a drafter precision needs a drafter".into());
     }
     let suppress = super::plan::runs(&crate::model_text::ModelText::open(&cfg.model_dir)?.suppressed_ids()?, d.vocab)?;
     // the most rows a lane steps at once

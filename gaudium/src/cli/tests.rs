@@ -47,7 +47,7 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let mut turn = super::Turn::new(None, Default::default(), |_| {
+    let mut turn = super::Turn::new(None, Default::default(), |_, _| {
         panic!("turn.begin() ran on a foreign --check table");
     });
     let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
@@ -86,7 +86,7 @@ fn fp8_calibration_conflicts_return_before_turn_begin() {
         ),
     ] {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        let mut turn = super::Turn::new(None, Default::default(), |_| {
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| {
             panic!("turn.begin() ran on calibration conflict {args:?}");
         });
         let error = turn
@@ -292,12 +292,12 @@ fn q4_cli_checkpoint(label: &str) -> std::path::PathBuf {
 fn generate_with(
     task: Option<super::Task>,
     args: &[String],
-    load: impl FnOnce(
-        &Qwen3Config, &Path, Qwen4Options, Option<&Path>, Option<&Path>,
-    ) -> Result<Box<dyn GenEngine>, String>,
+    load: impl FnOnce(&gaudium::engine::DirectLoad, &Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
 ) -> Result<(), String> {
-    let mut turn = super::Turn::new(task, Default::default(), |mode| assert_eq!(mode, Some("--generate")));
-    turn.offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, load))
+    let mut turn = super::Turn::new(task, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
+    turn.offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, |direct, cfg, _, _, _| {
+        load(direct, cfg).map(gaudium::engine::DirectOpened::Engine)
+    }))
         .expect("the line names --generate")
 }
 
@@ -324,7 +324,7 @@ fn q4_direct_checks_the_score_parent_before_the_model_loader() {
             "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
         ].map(str::to_owned);
         for task in GENERATE_FORMS {
-            let error = generate_with(task, &args, |_, _, _, _, _| Err("model loader reached".into())).unwrap_err();
+            let error = generate_with(task, &args, |_, _| Err("model loader reached".into())).unwrap_err();
             assert!(error.contains(expected), "{}: {error}", scores.display());
             if expected != "model loader reached" {
                 assert!(error.contains("--score-rows") && error.contains("parent"), "{error}");
@@ -354,7 +354,7 @@ fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
             "--sampling", sampling, "--max-new", "1",
         ].map(str::to_owned);
         for task in GENERATE_FORMS {
-            let error = generate_with(task, &args, |_, _, _, _, _| {
+            let error = generate_with(task, &args, |_, _| {
                 panic!("model loader reached for {expected}");
             }).unwrap_err();
             assert!(error.contains("--score-rows") && error.contains(expected), "{error}");
@@ -459,7 +459,7 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
             "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
             "--temperature", "0.7", "--sampling", "0", "--max-new", "2", "--max-ctx", ctx,
         ].map(str::to_owned);
-        generate_with(task, &args, |cfg, _, _, _, _| {
+        generate_with(task, &args, |_, cfg| {
             Ok(Box::new(Scorer {
                 spec: spec.clone(),
                 destination: scores.clone(),
@@ -629,7 +629,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
     };
     let run = |task, more: &[&str], fault| {
         let replies = Arc::new(Mutex::new(Vec::new()));
-        let done = generate_with(task, &command(more), |_, _, _, _, _| {
+        let done = generate_with(task, &command(more), |_, _| {
             Ok(Box::new(Runner { spec: spec.clone(), fault, replies: replies.clone(), teardown: Arc::default() }))
         });
         let replies = replies.lock().unwrap().clone();
@@ -711,7 +711,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
             (&over, &[], 64, 65),
         ] {
             let args = command(&[&["--force-tokens-file", reference.as_str()][..], more].concat());
-            let error = generate_with(task, &args, |_, _, _, _, _| {
+            let error = generate_with(task, &args, |_, _| {
                 panic!("model loader reached with a budget of {budget}");
             }).unwrap_err();
             let expected = format!("--score-rows: --max-new {budget} ends inside the reference of {need} tokens");
@@ -733,7 +733,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
         // Without a score file a short budget still runs, and cuts the reference short.
         let (at, args) = (Arc::new(Mutex::new(Vec::new())), command(&["--force-tokens-file", &two, "--max-new", "1"]));
         let unscored: Vec<String> = args.iter().filter(|a| *a != "--score-rows" && *a != scores.to_str().unwrap()).cloned().collect();
-        generate_with(task, &unscored, |_, _, _, _, _| {
+        generate_with(task, &unscored, |_, _| {
             Ok(Box::new(Runner { spec: spec.clone(), fault: Fault::None, replies: at.clone(), teardown: Arc::default() }))
         }).unwrap();
         assert_eq!(*at.lock().unwrap(), [[7]]);
@@ -810,10 +810,10 @@ fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
                 args[5] = format!("{selector}={value}");
             }
             let calls = Arc::new(Mutex::new(Vec::new()));
-            generate_with(task, &args, |cfg, h6, options, readout, nic| {
-                assert_eq!(h6, Path::new("unused-h6"));
-                assert_eq!(options, Qwen4Options::TOKEN);
-                assert!(readout.is_none() && nic.is_none());
+            generate_with(task, &args, |load, cfg| {
+                assert_eq!(load.h6.as_deref(), Some(Path::new("unused-h6")));
+                assert_eq!(load.specializations.qwen4_options, Some(Qwen4Options::TOKEN));
+                assert!(load.specializations.qwen4_save_readout.is_none() && load.nic.is_none());
                 assert_eq!(cfg.kv_dtype, KvBf16);
                 assert_eq!(cfg.kv_fp8_values, Some(mixed));
                 Ok(Box::new(Recorder { spec: spec.clone(), calls: calls.clone(), teardown: Arc::default() }))
@@ -875,7 +875,7 @@ fn q4_save_readout_and_g4_check_reject_unsupported_combinations_before_loading()
         ];
         args.extend(extra.into_iter().map(str::to_owned));
         for task in GENERATE_FORMS {
-            let error = generate_with(task, &args, |_, _, _, _, _| {
+            let error = generate_with(task, &args, |_, _| {
                 panic!("model loader reached for {expected}");
             }).unwrap_err();
             assert!(error.contains(expected), "{error}");
@@ -982,7 +982,7 @@ fn direct_embed_prints_json_only_after_clean_teardown() {
                 });
             }
             let mut out = Vec::new();
-            let mut turn = super::Turn::new(task, Default::default(), |mode| {
+            let mut turn = super::Turn::new(task, Default::default(), |mode, _| {
                 assert_eq!(mode, Some("--embed"));
             });
             let result = turn
@@ -1166,7 +1166,7 @@ fn a_command_is_named_by_an_option_of_its_own_parser_never_by_a_value() {
     let began = std::cell::Cell::new(0);
     let read = |line: &str| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(None, Default::default(), |mode| {
+        let mut turn = super::Turn::new(None, Default::default(), |mode, _| {
             assert_eq!(mode, Some("--toy"));
             began.set(began.get() + 1);
         });
@@ -1203,7 +1203,7 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
 fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
     let asked = |line: &str, placed: bool| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(None, Default::default(), |_| unreachable!("no command begins"));
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| unreachable!("no command begins"));
         assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
         turn.asked_without_a_parser(&args, placed)
     };
@@ -1233,5 +1233,454 @@ fn help_among_handed_on_options_is_read_by_their_parser() {
     // what the parser refuses is refused before the command they are handed to starts
     for line in ["--other", "--other --help", "--flag --other -h"] {
         assert_eq!(asked(line), Err("unknown --other".into()), "{line}");
+    }
+}
+
+#[test]
+fn vision_suite_qwen4_planning_uses_shared_generate_parser_and_never_treats_values_as_flags() {
+    use gaudium::vision::suite::{child_command, RowPlan, Suite, SuiteOptions};
+    use std::path::{Path, PathBuf};
+
+    let suite_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vision_suite/suite.json");
+    let suite = Suite::load(&suite_path).unwrap();
+    let q4 = suite
+        .models
+        .iter()
+        .find(|m| m.name == "qwen4-35b-a3b-bf16")
+        .unwrap();
+    let k0 = q4.methods.iter().find(|k| k.name == "k0").unwrap();
+    let df2 = q4.methods.iter().find(|k| k.name == "dflash2").unwrap();
+
+    let base_opts = SuiteOptions {
+        models_dir: Some(PathBuf::from("/models")),
+        kernels: Some(PathBuf::from("/k")),
+        h6: Some(PathBuf::from("/h6/coeffs.bin")),
+        parse_generate_flags: Some(super::generate::parse_forwarded_flags),
+        validate_child_command: Some(super::generate::validate_complete_generate_flags),
+        ..Default::default()
+    };
+
+    // Every shipped runnable row in both tracked manifests passes complete child validation.
+    for manifest in ["tests/vision_suite/suite.json", "tests/vision_suite/lm_head_fp8.json"] {
+        let s = Suite::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(manifest)).unwrap();
+        for row in &s.models {
+            for method in &row.methods {
+                if !method.is_deferred() {
+                    child_command(&s, &base_opts, row, method, Path::new("/out/shipped"))
+                        .unwrap_or_else(|e| panic!("{manifest} {}/{}: {e}", row.name, method.name));
+                }
+            }
+        }
+    }
+
+    // `--system --spec` and `--prompt --q4-direct-nic` are values, never flags.
+    let mut collision = base_opts.clone();
+    collision.extra = vec![
+        "--system".into(),
+        "--spec".into(),
+        "--prompt".into(),
+        "--q4-direct-nic".into(),
+    ];
+    let c0 = child_command(&suite, &collision, q4, k0, Path::new("/out/q4-k0")).unwrap();
+    assert_eq!(
+        c0.plan,
+        RowPlan {
+            compare_k0: false,
+            after_request_index: Some(suite.n_requests()),
+            supports_cache_dir: false,
+            opt_in_forks: Some(false),
+        }
+    );
+    assert!(
+        !c0.args.contains(&"--compare-k0".to_string()),
+        "value '--spec' after '--system' must not add --compare-k0: {:?}",
+        c0.args
+    );
+
+    // An actual `--q4-direct-nic` flag is still refused.
+    let mut bad_nic = base_opts.clone();
+    bad_nic.extra = vec!["--q4-direct-nic".into(), "/nic".into()];
+    let err = child_command(&suite, &bad_nic, q4, df2, Path::new("/out/q4-df2")).unwrap_err();
+    assert!(err.contains("--q4-direct-nic"), "{err}");
+
+    // A real `--dfusion-file` flag activates verification (`compare_k0: true`).
+    let mut dfusion = base_opts.clone();
+    dfusion.extra = vec!["--dfusion-file".into(), "seed.dfusion".into()];
+    let c_df = child_command(&suite, &dfusion, q4, k0, Path::new("/out/q4-df")).unwrap();
+    assert!(c_df.plan.compare_k0 && c_df.args.contains(&"--compare-k0".to_string()));
+
+    // Cross-source duplicates and conflicts are rejected before spawning any child.
+    let mut dup_h6 = base_opts.clone();
+    dup_h6.extra = vec!["--h6".into(), "/other/h6.bin".into()];
+    let err = child_command(&suite, &dup_h6, q4, k0, Path::new("/out/dup-h6")).unwrap_err();
+    assert!(err.contains("duplicate --h6"), "{err}");
+
+    let mut conflict_selector = base_opts.clone();
+    conflict_selector.extra = vec!["--q4-direct".into(), "/other/h6.bin".into()];
+    let err = child_command(&suite, &conflict_selector, q4, k0, Path::new("/out/conflict")).unwrap_err();
+    assert!(err.contains("only one Direct backend"), "{err}");
+
+    let mut manifest_and_extra_conflict = base_opts.clone();
+    manifest_and_extra_conflict.h6 = None;
+    let mut suite_with_h6 = suite.clone();
+    suite_with_h6.args.extend(["--h6".into(), "/manifest/h6.bin".into()]);
+    manifest_and_extra_conflict.extra = vec!["--q4-direct".into(), "/extra/h6.bin".into()];
+    let err = child_command(&suite_with_h6, &manifest_and_extra_conflict, q4, k0, Path::new("/out/m-conflict")).unwrap_err();
+    assert!(err.contains("only one Direct backend"), "{err}");
+
+    let mut dup_kernels = base_opts.clone();
+    dup_kernels.extra = vec!["--kernels".into(), "/other-k".into()];
+    let err = child_command(&suite, &dup_kernels, q4, k0, Path::new("/out/dup-k")).unwrap_err();
+    assert!(err.contains("duplicate --kernels"), "{err}");
+
+    // Malformed manifest `samplings` are rejected during row planning before `--out` creation.
+    let mut bad_sampling_suite = suite.clone();
+    bad_sampling_suite.samplings.push("0.7:oops".into());
+    let err = child_command(&bad_sampling_suite, &base_opts, q4, k0, Path::new("/out/bad-samp")).unwrap_err();
+    assert!(err.contains("invalid --sampling '0.7:oops'"), "{err}");
+
+    // Complete-line requirements missing across the whole assembled row are rejected before
+    // `--out` creation or child launch.
+    for (extra, expected) in [
+        (vec!["--score-rows".into(), "rows.bin".into()], "--score-rows needs --force-tokens-file"),
+        (vec!["--dfusion-rank".into(), "4".into()], "DFusion options require --dfusion-file"),
+        (vec!["--tree".into(), "4:1-2@2".into()], "need --spec <method>"),
+        (vec!["--spec".into(), "dfusion".into()], "--spec dfusion requires --dfusion-file and no --draft-model"),
+        (vec!["--spec".into(), "dspine".into()], "--spec dspine needs --draft-model"),
+        (vec!["--spec".into(), "dflash2".into()], "--spec dflash2 needs --draft-model"),
+    ] {
+        let mut incomplete = base_opts.clone();
+        incomplete.extra = extra;
+        let err = child_command(&suite, &incomplete, q4, k0, Path::new("/out/incomplete")).unwrap_err();
+        assert!(err.contains(expected), "{err}");
+    }
+
+    // Documented DFusion invocations infer `--spec` from `--dfusion-file` (with `--draft-model`
+    // or `--draft-k`) and must not be rejected by early complete-command validation.
+    for extra in [
+        vec!["--dfusion-file".into(), "seed.dfusion".into(), "--draft-model".into(), "/draft".into()],
+        vec!["--dfusion-file".into(), "seed.dfusion".into(), "--draft-k".into(), "7".into()],
+    ] {
+        let mut cmd = vec!["--generate".into()];
+        cmd.extend(extra.iter().cloned());
+        super::generate::validate_complete_generate_flags(&cmd)
+            .unwrap_or_else(|e| panic!("documented DFusion invocation {cmd:?} was rejected: {e}"));
+
+        let mut inferred = base_opts.clone();
+        inferred.extra = extra;
+        let c = child_command(&suite, &inferred, q4, k0, Path::new("/out/dfusion-infer"))
+            .unwrap_or_else(|e| panic!("DFusion vision row was rejected: {e}"));
+        assert!(c.plan.compare_k0 && c.args.contains(&"--compare-k0".to_string()));
+    }
+}
+
+#[test]
+fn vision_suite_opt_in_judging_never_treats_option_values_as_tree_or_mme_flags() {
+    use gaudium::vision::suite::{
+        child_command, judge_with_plan, parse_child_stderr, Method, Suite, SuiteOptions,
+    };
+    use std::path::{Path, PathBuf};
+
+    let suite_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vision_suite/suite.json");
+    let mut suite = Suite::load(&suite_path).unwrap();
+    suite.cases.truncate(1);
+    suite.samplings = vec!["0".into()];
+    suite.text_expect = vec![vec!["paris".into()]];
+    suite.cases[0].expect = vec![vec!["red".into()]];
+
+    let row = &suite.models[0];
+    let opts = SuiteOptions {
+        models_dir: Some(PathBuf::from("/models")),
+        kernels: Some(PathBuf::from("/k")),
+        h6: Some(PathBuf::from("/h6/coeffs.bin")),
+        parse_generate_flags: Some(super::generate::parse_forwarded_flags),
+        validate_child_command: Some(super::generate::validate_complete_generate_flags),
+        ..Default::default()
+    };
+
+    // `--system --tree` passes `--tree` as literal system text; it must NOT relax exact identity.
+    let value_collision = Method {
+        name: "dflash2-system-tree".into(),
+        args: vec![
+            "--spec".into(),
+            "dflash2".into(),
+            "--draft-model".into(),
+            "{models}/draft".into(),
+            "--system".into(),
+            "--tree".into(),
+        ],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd = child_command(&suite, &opts, row, &value_collision, Path::new("/out/tie")).unwrap();
+    assert_eq!(cmd.plan.opt_in_forks, Some(false));
+
+    // Overriding `--gdn-verify mme` with `--gdn-verify replay` also stays exact-identity.
+    let overridden_mme = Method {
+        name: "dflash2-gdn-replay".into(),
+        args: vec![
+            "--spec".into(),
+            "dflash2".into(),
+            "--draft-model".into(),
+            "{models}/draft".into(),
+            "--gdn-verify".into(),
+            "mme".into(),
+            "--gdn-verify".into(),
+            "replay".into(),
+        ],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd_replay =
+        child_command(&suite, &opts, row, &overridden_mme, Path::new("/out/replay")).unwrap();
+    assert_eq!(cmd_replay.plan.opt_in_forks, Some(false));
+
+    // Real `--gdn-verify mme` and real `--tree` with `opt_in_forks: true` DO permit a traced tie.
+    let real_mme = Method {
+        name: "dflash2-gdn-mme".into(),
+        args: vec![
+            "--spec".into(),
+            "dflash2".into(),
+            "--draft-model".into(),
+            "{models}/draft".into(),
+            "--gdn-verify".into(),
+            "mme".into(),
+        ],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd_mme = child_command(&suite, &opts, row, &real_mme, Path::new("/out/mme")).unwrap();
+    assert_eq!(cmd_mme.plan.opt_in_forks, Some(true));
+
+    // Appending `-- --gdn-verify replay` overrides the method's `--gdn-verify mme` in the
+    // final child command, so judging must fall back to exact identity.
+    let mut replay_override_opts = opts.clone();
+    replay_override_opts.extra = vec!["--gdn-verify".into(), "replay".into()];
+    let cmd_mme_overridden =
+        child_command(&suite, &replay_override_opts, row, &real_mme, Path::new("/out/mme-replay"))
+            .unwrap();
+    assert_eq!(cmd_mme_overridden.plan.opt_in_forks, Some(false));
+
+    let real_tree = Method {
+        name: "mtp-tree".into(),
+        args: vec!["--spec".into(), "mtp".into(), "--tree".into(), "4:1-2@2".into()],
+        opt_in_forks: true,
+        deferred: None,
+    };
+    let cmd_tree = child_command(&suite, &opts, row, &real_tree, Path::new("/out/tree")).unwrap();
+    assert_eq!(cmd_tree.plan.opt_in_forks, Some(true));
+
+    let traced_tie_stderr = "\
+[gaudium] request 0: prompt_tokens=20 sampling: greedy
+TOKENS: [1]
+[gaudium] IDENTITY vs K=0 (greedy): FIRST DIVERGENCE at generated index 0: K=0 2 vs speculative 1 (of 1 / 1 tokens)
+[gaudium] FORK TRACE at generated index 0: K=0 token 2 logit 21.3750 vs the run's token 1 logit 21.2500 (margin 0.1250 BF16 logits)
+[gaudium] FORK TRACE done: the run's 1 tokens replayed on the K=0 loop, 1 disagreement(s)
+[gaudium] request 1: prompt_tokens=300 sampling: greedy
+TOKENS: [5]
+[gaudium] IDENTITY vs K=0 (greedy): identical, 1 tokens
+AFTER TOKENS: [1]
+";
+    let rep = parse_child_stderr(traced_tie_stderr);
+    let decode = |ids: &[i32]| -> String {
+        match ids.first() {
+            Some(1) => "Paris.".into(),
+            Some(5) => "Red.".into(),
+            _ => String::new(),
+        }
+    };
+    let strict_verdict = judge_with_plan(&suite, &value_collision, &rep, cmd.plan, &decode);
+    assert!(
+        !strict_verdict.pass && !strict_verdict.identity_ok,
+        "dash-looking --system value '--tree' must not relax identity: {strict_verdict:?}"
+    );
+    let mme_verdict = judge_with_plan(&suite, &real_mme, &rep, cmd_mme.plan, &decode);
+    assert!(
+        mme_verdict.pass && mme_verdict.identity_ok,
+        "real --gdn-verify mme with opt_in_forks should accept a traced tie: {mme_verdict:?}"
+    );
+    let mme_overridden_verdict =
+        judge_with_plan(&suite, &real_mme, &rep, cmd_mme_overridden.plan, &decode);
+    assert!(
+        !mme_overridden_verdict.pass && !mme_overridden_verdict.identity_ok,
+        "forwarded `-- --gdn-verify replay` override must enforce exact identity: {mme_overridden_verdict:?}"
+    );
+    let tree_verdict = judge_with_plan(&suite, &real_tree, &rep, cmd_tree.plan, &decode);
+    assert!(
+        tree_verdict.pass && tree_verdict.identity_ok,
+        "real --tree with opt_in_forks should accept a traced tie: {tree_verdict:?}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_direct_refuses_repeat_with_force_tokens_before_loading() {
+    let dir = q4_cli_checkpoint("q4-forced-repeat");
+    let forced = dir.join("ref.txt");
+    let scores = dir.join("rows.bin");
+    std::fs::write(&forced, "7 6\n").unwrap();
+
+    for extra in [
+        vec!["--force-tokens-file", forced.to_str().unwrap(), "--repeat", "2"],
+        vec![
+            "--force-tokens-file",
+            forced.to_str().unwrap(),
+            "--score-rows",
+            scores.to_str().unwrap(),
+            "--repeat",
+            "2",
+        ],
+    ] {
+        let mut args = vec![
+            "--generate".to_owned(),
+            "--model".to_owned(),
+            dir.to_str().unwrap().to_owned(),
+            "--kernels".to_owned(),
+            "unused-kernels".to_owned(),
+            "--h6".to_owned(),
+            "unused-h6".to_owned(),
+            "--prompt-ids".to_owned(),
+            "17".to_owned(),
+        ];
+        args.extend(extra.into_iter().map(str::to_owned));
+        for task in GENERATE_FORMS {
+            let err = generate_with(task, &args, |_, _| {
+                panic!("Qwen4 Direct must refuse --repeat with --force-tokens-file before loading");
+            })
+            .unwrap_err();
+            assert!(err.contains("--repeat"), "{err}");
+            assert!(!scores.exists(), "refused run must not create --score-rows");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
+    use gaudium::engine::direct_load::packing;
+    use std::ffi::OsString;
+    use std::process::Command;
+    const CASE_VAR: &str = "CLI_LOAD_THREADS_ISOLATED_CASE";
+    const TEST_NAME: &str = "cli::tests::parse_front_defers_load_threads_until_setup_and_keeps_last_value";
+
+    let vec_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    if let Ok(case) = std::env::var(CASE_VAR) {
+        match case.as_str() {
+            "help_and_refusals_leave_unset" => {
+                let mut args = vec_args(&["gaudium", "--load-threads", "4", "--help"]);
+                let setup = super::options::parse_front(&mut args);
+                assert!(setup.is_some());
+                assert_eq!(args, ["gaudium", "--help"]);
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                let mut version_args = vec_args(&["gaudium", "--load-threads", "4", "--version"]);
+                assert!(super::options::parse_front(&mut version_args).is_none());
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                // Genuine help behind --serve with repeated --stop-limit never runs setup.
+                let mut serve_args = vec_args(&[
+                    "gaudium",
+                    "--load-threads",
+                    "4",
+                    "--serve",
+                    "--stop-limit",
+                    "320",
+                    "--stop-limit",
+                    "5",
+                    "--help",
+                ]);
+                let (front, setup) = super::options::parse_front(&mut serve_args).unwrap();
+                let mut turn = super::Turn::new(None, front, setup);
+                assert_eq!(
+                    turn.offer(&["--serve"], |turn| super::run_serve(&serve_args[1..], turn)),
+                    Some(Ok(()))
+                );
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                // Invalid repeated --stop-limit behind --load-threads fails before setup runs.
+                let mut bad_stop = vec_args(&[
+                    "gaudium",
+                    "--load-threads",
+                    "4",
+                    "--serve",
+                    "--stop-limit",
+                    "320",
+                    "--stop-limit",
+                    "oops",
+                ]);
+                let (front, setup) = super::options::parse_front(&mut bad_stop).unwrap();
+                let mut turn = super::Turn::new(None, front, setup);
+                let err = turn
+                    .offer(&["--serve"], |turn| super::run_serve(&bad_stop[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("--stop-limit expects"), "{err}");
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                let mut calibration = vec_args(&[
+                    "gaudium", "--load-threads", "4", "--fp8-calibrate",
+                    "--model", "unused-model", "--kernels", "unused-kernels",
+                    "--check", "unused-table", "--out", "unused-output",
+                ]);
+                let (front, setup) = super::options::parse_front(&mut calibration).unwrap();
+                let mut turn = super::Turn::new(None, front, setup);
+                let err = turn
+                    .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&calibration[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("--check measures a table and writes none"), "{err}");
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+            }
+            "setup_applies_last_without_env_mutation" => {
+                let generate = [
+                    "--generate", "--q3-direct", "unused-h6", "--model", "/dev/null/unused-model",
+                    "--kernels", "unused-kernels", "--prompt", "hi",
+                ];
+                let mut args = vec_args(&["gaudium", "--load-threads", "4", "--load-threads", "9"]);
+                args.extend(generate.map(str::to_string));
+                let (front, setup) = super::options::parse_front(&mut args).unwrap();
+                assert_eq!(args[1..], generate);
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+                let mut turn = super::Turn::new(None, front, setup);
+                let err = turn
+                    .offer(&["--generate"], |turn| super::run_generate(&args[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("no config.json"), "{err}");
+                assert_eq!(packing::configured(), Some(9));
+                assert_eq!(
+                    std::env::var_os(packing::ENV),
+                    Some(OsString::from("17")),
+                    "setup must never mutate the process environment"
+                );
+            }
+            other => panic!("unknown isolated case: {other}"),
+        }
+        return;
+    }
+
+    for case in ["help_and_refusals_leave_unset", "setup_applies_last_without_env_mutation"] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", TEST_NAME, "--nocapture"])
+            .env_clear()
+            .env(CASE_VAR, case)
+            .env(packing::ENV, "17");
+        if let Some(lib_path) = std::env::var_os("LD_LIBRARY_PATH") {
+            cmd.env("LD_LIBRARY_PATH", lib_path);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "case {case} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
     }
 }

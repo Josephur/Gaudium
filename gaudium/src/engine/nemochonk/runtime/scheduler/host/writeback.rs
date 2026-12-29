@@ -111,12 +111,18 @@ pub(super) struct Writer {
     stats: Arc<Mutex<PersistenceStats>>,
     saves: Arc<Mutex<Saves>>,
     leases: Mutex<Vec<std::sync::Weak<Lease>>>,
+    #[cfg(test)]
+    completed: Arc<std::sync::Condvar>,
 }
 
 impl Writer {
     pub(super) fn new(disk: Arc<Store>, stats: Arc<Mutex<PersistenceStats>>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Source>(CAPACITY);
         let counts = stats.clone();
+        #[cfg(test)]
+        let completed = Arc::new(std::sync::Condvar::new());
+        #[cfg(test)]
+        let notify = completed.clone();
         let worker = std::thread::Builder::new()
             .name("prompt-writer".into())
             .stack_size(256 << 10)
@@ -164,6 +170,8 @@ impl Writer {
                         "[gaudium] NemoChonk writeback {result:?}, queue_depth={} dropped_writes={} coalesced_writes={} flush_ms={elapsed:.2}",
                         snapshot.queue_depth, snapshot.dropped_writes, snapshot.coalesced_writes
                     );
+                    #[cfg(test)]
+                    notify.notify_all();
                 }
             })
             .map_err(|e| eprintln!("[gaudium] cannot start prompt writer: {e}"))
@@ -174,6 +182,8 @@ impl Writer {
             stats,
             leases: Mutex::default(),
             saves: Arc::default(),
+            #[cfg(test)]
+            completed,
         }
     }
 
@@ -256,6 +266,26 @@ impl Drop for Writer {
 }
 
 impl Host {
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn wait_for_test_writes(&self) -> PersistenceStats {
+        let writer = self.writer.as_ref().expect("test requires a prompt writer");
+        let backstop = std::time::Duration::from_secs(120);
+        let (stats, _) = writer
+            .completed
+            .wait_timeout_while(writer.stats.lock().unwrap(), backstop, |s| {
+                s.queue_depth != 0
+            })
+            .unwrap();
+        let finished = *stats;
+        drop(stats);
+        assert_eq!(
+            finished.queue_depth, 0,
+            "prompt writes did not finish within {backstop:?}: {finished:?}"
+        );
+        finished
+    }
+
     pub(crate) fn persistence_stats(&self) -> PersistenceStats {
         *self.persistence.lock().unwrap_or_else(|e| e.into_inner())
     }

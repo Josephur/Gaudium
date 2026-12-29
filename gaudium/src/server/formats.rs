@@ -726,7 +726,7 @@ impl Screen<'_> {
 pub(super) fn each<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
     std::thread::scope(|scope| {
         let all: Vec<_> = items.iter().map(|item| scope.spawn({ let make = &make; move || make(item) })).collect();
-        all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        all.into_iter().map(|t| crate::joined(t.join())).collect()
     })
 }
 

@@ -19,7 +19,10 @@ pub(super) struct DirectFront {
     store: usize,
     steer: usize,
     edit: usize,
+    live_edit: usize,
     load: usize,
+    mme_buckets_v2: bool,
+    check_placement: bool,
     firmware: bool,
     observatory: bool,
     observatory_trace: bool,
@@ -38,6 +41,14 @@ impl DirectFront {
                 + self.steer
                 + self.load
                 + if self.generation_first { self.edit } else { 0 }
+    }
+
+    /// Whether every global option is one a routed Direct server takes: those of a standalone
+    /// owner, and weight edits, which the routed server checks for each alias.
+    // TODO(rusty-bends-overhaul): a routed Direct server refuses every global option its workers
+    // neither take nor check for each alias.
+    pub(super) fn routed(&self) -> bool {
+        self.count == self.taps + self.store + self.steer + self.load + self.edit + self.live_edit
     }
 
     /// Whether every global option is one Direct embeddings and FP8 calibration take
@@ -68,10 +79,31 @@ impl DirectFront {
         self.observatory
     }
 
+    /// What a retired option among them is refused with.
+    fn retired(&self) -> Option<&'static str> {
+        if self.mme_buckets_v2 {
+            Some(super::direct::RETIRED_MME_BUCKETS_V2)
+        } else if self.check_placement {
+            Some(super::direct::RETIRED_CHECK_PLACEMENT)
+        } else {
+            None
+        }
+    }
+
+    /// A retired option is refused by its own name before any other rule speaks of the options.
+    // TODO(rusty-bends-overhaul): no command takes effect behind a retired global option.
+    pub(super) fn refuse_retired(&self) {
+        if let Some(e) = self.retired() {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
+
     /// Side-effect-free front-option-vs-mode checks so incompatible mode combinations fail
     /// before reading checkpoints, checking required paths, or installing process-wide state.
-    pub(super) fn check_mode(&self, mode: &str) {
-        if matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate") && self.firmware {
+    pub(super) fn check_mode(&self, mode: &str, live: bool) {
+        self.refuse_retired();
+        if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite") && self.firmware {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
             process::exit(2);
         }
@@ -84,8 +116,11 @@ impl DirectFront {
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
-/// options (`turn.rs`): only its parser tells a request for help from a value.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>))> {
+/// options (`turn.rs`): only its parser tells a request for help from a value. The command
+/// checks the returned [`DirectFront`] against those options first, before anything takes effect.
+/// The setup is also told whether the command is live: an offline one opens no Direct owner. It
+/// owns what it read (`'static`): newer editions otherwise hold `args` borrowed with it.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, bool) + 'static)> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -94,13 +129,16 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut direct_store_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
+    let mut live_edit_args = 0;
     #[allow(unused_mut)]
     let mut direct_load_args = 0;
     let mut observatory = false;
     let mut observatory_trace = false;
     let mut comm_layer_off = false;
-    let mut placement_dir = None;
+    let mut check_placement = false;
     let mut busy_wait = None;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut load_threads = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
     let mut mme_buckets_v2 = false;
@@ -122,6 +160,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
+        let live_edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::LIVE);
         match patches.take_one(args).and_then(|taken| {
             if taken {
                 Ok(true)
@@ -136,6 +175,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                     direct_steer_args += before - args.len();
                 } else if edit {
                     edit_args += before - args.len();
+                } else if live_edit {
+                    live_edit_args += before - args.len();
                 }
                 if is_observatory {
                     observatory = true;
@@ -172,11 +213,12 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         match gaudium::engine::direct_load::packing::take_flag(args) {
-            Ok(true) => {
+            Ok(Some(n)) => {
+                load_threads = Some(n);
                 direct_load_args += before - args.len();
                 continue;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
@@ -210,8 +252,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             }
         }
         match gaudium::synapse::placement::take_flag(args) {
-            Ok(Some(d)) => {
-                placement_dir = Some(d);
+            Ok(Some(_)) => {
+                check_placement = true;
                 continue;
             }
             Ok(None) => {}
@@ -277,30 +319,45 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         println!("gaudium {}", gaudium::version());
         return None;
     }
+    let front_count = original_count - args.len();
     let front = DirectFront {
-        count: original_count - args.len(),
+        count: front_count,
         taps: direct_tap_args,
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,
+        live_edit: live_edit_args,
         load: direct_load_args,
-        firmware: mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some(),
+        mme_buckets_v2,
+        check_placement,
+        firmware: mme_firmware.is_some() || nic_firmware.is_some(),
         observatory,
         observatory_trace,
         generation_first,
     };
-    let standalone_load_only = front.load_only();
-    let setup = move |mode: Option<&str>| {
+    let load_only = front.load_only();
+    let retired = front.retired();
+    let setup = move |mode: Option<&str>, live: bool| {
+        if let Some(e) = retired {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
         // Direct never stages compute firmware through the graph runtime. This guard also
-        // applies when checkpoint metadata selects every owner.
-        if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate"))
-            && (mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some())
+        // applies when checkpoint metadata selects every owner. The mock engine opens none.
+        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
+            && (mme_firmware.is_some() || nic_firmware.is_some())
         {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
             process::exit(2);
         }
-        if matches!(mode, Some("--embed" | "--fp8-calibrate")) && !standalone_load_only {
-            eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options");
+        if mode == Some("--vision-suite")
+            && front_count != direct_tap_args + direct_steer_args + direct_load_args
+        {
+            eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer) and --load-threads; watchdog, wait, recorder and other global runtime controls are unsupported");
+            process::exit(2);
+        }
+        if live && matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
+            eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options except --load-threads");
             process::exit(2);
         }
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
@@ -324,9 +381,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             let budget = gaudium::synapse::wait_poll::configure(asked);
             eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
         }
-        if let Some(dir) = placement_dir {
-            // before any mode loads the runtime library, while the process is single-threaded
-            if let Err(e) = gaudium::synapse::placement::configure(dir) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(n) = load_threads {
+            if let Err(e) = gaudium::engine::direct_load::packing::configure(n) {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
@@ -379,14 +436,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 process::exit(2);
             }
         }
-        if mme_buckets_v2 && mme_firmware.is_none() {
-            eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
-            process::exit(2);
-        }
         if let Some(image) = mme_firmware {
             // SAFETY: called during single-threaded startup before any worker thread or
             // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-            if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
+            if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }

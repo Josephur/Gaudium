@@ -581,7 +581,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         ring_fds.push(fds);
     }
 
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::child_program::path()?;
     let sock_dir = std::env::temp_dir().join(format!(
         "nc-cluster-{}-{}",
         std::process::id(),
@@ -607,7 +607,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             worker_tiles(launch.lanes, launch.wide_profile.is_some()),
             launch.wide_profile.as_deref(),
         )?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }
@@ -616,7 +616,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let mut launched = Vec::with_capacity(n);
     let mut setup_err: Option<String> = None;
 
-    for (rank, (listener, child)) in listeners.into_iter().zip(children).enumerate() {
+    for (rank, (listener, mut child)) in listeners.into_iter().zip(children).enumerate() {
         let info = &resolved[rank];
         let wspec = WorkerOpenSpec::from_stage(
             &placement,
@@ -632,7 +632,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         .with_vision_max_patches(vision_max_patches);
         match listener.accept() {
             Ok((mut sock, _)) => {
-                crate::engine::direct_left::connected(child.id(), std::os::fd::AsFd::as_fd(&sock));
+                crate::engine::direct_left::connected(&mut child, std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(open_timeout));
                 let _ = sock.set_write_timeout(Some(open_timeout));
                 let res = (|| -> Result<(), String> {
@@ -677,7 +677,6 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             }
             Err(e) => {
                 setup_err = Some(format!("accept worker rank {rank}: {e}"));
-                let mut child = child;
                 let _ = crate::engine::direct_left::wait(&mut child, Instant::now());
                 break;
             }

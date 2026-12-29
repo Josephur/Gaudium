@@ -8,12 +8,15 @@ mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
-pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, load_as_run, Refusal};
+pub(super) use aliases::{admit, family_of, lanes_widths, plan, scope_selection, selection_snapshot, settings, Selection, load_as_run, Refusal};
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
-pub use aliases::{complete_direct_selection, run_alias_server, run_routed_server, DirectAliases};
+pub(super) use aliases::{admit_before_scales, check_owners, leave_out_images, planned_routes, prepare, routes_of};
+pub use aliases::{
+    complete_direct_selection, run_alias_server, run_managed_server_with_defaults, run_routed_server,
+    run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -157,7 +160,7 @@ impl Direct {
     }
 }
 
-// Keep endpoint options shared. A hardware, model or recipe switch needs
+// Keep endpoint options shared. A hardware or model switch needs
 // explicit support before either comparison process may accept it.
 fn shared(flag: &str) -> bool {
     matches!(
@@ -274,7 +277,6 @@ fn text_only(cfg: &mut ServerConfig) {
     cfg.vdec.hbm_bps = 0;
     cfg.cache_ram_bytes = Some(0);
     cfg.prefix_slots = 0;
-    cfg.recipe_preparation = super::RecipePreparation::OnDemand;
 }
 
 /// Run a single Qwen4 text server on the diagnostic engine that reads one row a step, for a
@@ -291,6 +293,7 @@ pub fn run_direct_server(
         return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
     }
     check_server(&cfg, flags, "--q4-direct", allowed)?;
+    cfg.draft_step.check_direct_step_flags("Direct Qwen4")?;
     let model = &cfg.models[0];
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
@@ -455,12 +458,12 @@ pub fn run_dspine_server(
         }){
         return Err("--serve --q3-direct requires an external lease, a context that is a multiple of 4096 up to 262144, and one lane".into())
     }
+    cfg.draft_step.check_direct_step_flags("Direct Qwen3")?;
     cfg.audio_max_tokens=0;
     // The vendor's decoder library would load libSynapse beside a Direct owner.
     cfg.vdec.library=false;
     cfg.vdec.hbm_bps=0;
     cfg.prefix_slots=cfg.prefix_slots.min(1);
-    cfg.recipe_preparation=super::RecipePreparation::OnDemand;
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     let taps=aliases::takes_taps(&cfg, &model.id);
     #[cfg(all(target_os="linux",target_arch="x86_64"))]

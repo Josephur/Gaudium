@@ -235,10 +235,7 @@ pub(super) fn print_operator_reference() {
          \x20   and tokenize. Direct GGUF loading and Qwen checkpoint MTP are pending.\n\
          \n\
          \x20 gaudium --generate [options]              Run live Gaudi 2 LLM generation\n\
-         \x20 gaudium --build-cache [generate options]  Compile every recipe of that configuration into\n\
-         \x20                                           the recipe cache and print its exact HBM plan,\n\
-         \x20                                           without opening the card (every engine with an\n\
-         \x20                                           off-card build; others say so)\n\
+         \x20 gaudium --build-cache                     Retired. Direct engines compile no Synapse recipes.\n\
          \x20 gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server\n\
          \x20 gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)\n\
          \x20 gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)\n\
@@ -256,14 +253,9 @@ pub(super) fn print_operator_reference() {
          \x20                                           speculative method of the suite file with its\n\
          \x20                                           fixed images (gaudium/tests/vision_suite), one\n\
          \x20                                           --generate process per row, one after another\n\
-         \x20                                           (this process never opens the card). Each row\n\
-         \x20                                           restages the selected MME and NIC firmware\n\
-         \x20                                           and rechecks it on live runs. Pass Qwen4-only\n\
-         \x20                                           options only to a Qwen4 subset (--only).\n\
-         \x20 gaudium --trim-cache --cache-max-gb <N> [options]\n\
-         \x20                                           Remove the least recently used recipes of the\n\
-         \x20                                           recipe cache until it fits N GiB (host only;\n\
-         \x20                                           safe beside a server using the directory)\n\
+         \x20                                           (this process never opens the card). Pass --h6\n\
+         \x20                                           or set GAUDIUM_H6 for Direct execution.\n\
+         \x20 gaudium --trim-cache [--dry-run]          Retired. Direct engines compile no Synapse recipe cache.\n\
          \x20 gaudium --make-cert <dir> [options]       Make the server's HTTPS certificate (host only): a\n\
          \x20                                           local certificate authority, made once and trusted\n\
          \x20                                           once on each device, and a server certificate\n\
@@ -274,6 +266,10 @@ pub(super) fn print_operator_reference() {
          \x20 gaudium --help | -h                       Print the command overview\n\
          \x20 gaudium --help-all                        Print this full reference\n\
          \x20 gaudium --version | -V                    Print the version (and the commit of a release build)\n\
+         \x20 gaudium --child-contract                  Print the contract of this build's worker and\n\
+         \x20                                           calibration entries. A program that links Gaudium\n\
+         \x20                                           asks the gaudium program it names with this\n\
+         \x20                                           (GAUDIUM_CHILD_PROGRAM) before it starts a worker\n\
          \n\
          Options for every mode (first, before the mode, in any order:\n\
          gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):\n\
@@ -289,7 +285,8 @@ pub(super) fn print_operator_reference() {
          \x20 --load-threads <n>    Threads that read and convert the weights of a Direct model\n\
          \x20                       while they are uploaded, 1 to 256 (default: the cores this\n\
          \x20                       process may use less one, at most 32). Each takes up to 16 MiB of\n\
-         \x20                       host memory. Sets GAUDIUM_LOAD_THREADS\n\
+         \x20                       host memory. Overrides GAUDIUM_LOAD_THREADS for the command\n\
+         \x20                       and its Direct load workers\n\
          \x20 --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step\n\
          \x20                       first poll the runtime's query call, which reads the counter\n\
          \x20                       the driver maps into the process and never sleeps, for up to\n\
@@ -344,15 +341,9 @@ pub(super) fn print_operator_reference() {
          \x20                       own reads (coarser). Tokens and speed stay as they are\n\
          \x20                       (docs/flight-recorder.md)\n\
          \x20 --check-placement <dir>\n\
-         \x20                       Diagnostic, opt-in (default: off). Has the graph compiler write\n\
-         \x20                       its record of every graph it compiles into <dir> (sets\n\
-         \x20                       DUMP_POST_GRAPHS=<dir> in the process environment), compiles\n\
-         \x20                       every recipe (the recipe cache is not read; it is still\n\
-         \x20                       written) and refuses a recipe whose compiler workspace tensors\n\
-         \x20                       share a byte with a kept tensor (a K/V cache, a ring). The\n\
-         \x20                       record of a recipe that passes is deleted, a refused one's\n\
-         \x20                       stays. Works with --build-cache (no card); the records are\n\
-         \x20                       large (megabytes per recipe)\n\
+         \x20                       Retired. Direct engines compile no Synapse graph recipes and\n\
+         \x20                       validate Direct memory layout automatically before device open\n\
+         \x20                       (historically set DUMP_POST_GRAPHS=<dir>)\n\
          \x20 --nic-firmware <image>\n\
          \x20                       Opt-in (default: the card's stock NIC firmware). Loads the\n\
          \x20                       engine's own firmware (firmware/nic-core, built separately) on\n\
@@ -390,15 +381,7 @@ pub(super) fn print_operator_reference() {
          \x20                       it) and enables Wave MME routed-MoE scheduling for decode (K=0,\n\
          \x20                       batched, and speculative steps) and prefill tiles (BF16 T <= 64,\n\
          \x20                       FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16\n\
-         \x20 --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for\n\
-         \x20                       2 through 16 rows. Requires --mme-firmware. The authenticated\n\
-         \x20                       V2 image and both live cores must support CAP_INDIRECT_V2.\n\
-         \x20                       Compact runs accept pinned Compact and Reports images with\n\
-         \x20                       matching live capabilities on both cores. Wave uses MMIO on\n\
-         \x20                       both images. V1 images and prefill keep V1 routing.\n\
-         \x20                       With --serve, applies only to Qwen4-35B-A3B models. At least\n\
-         \x20                       one must be configured. Other families keep their usual path.\n\
-         \x20                       Models on Direct run in workers of their own and ignore it.\n\
+         \x20 --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.\n\
          \x20 --observatory         Before --serve, publish a bounded Direct step stream to the\n\
          \x20                       status API at /gaudium/observatory and /ui/observatory.html.\n\
          \x20                       Use one NIC ARC for all layers. Requires the observer image in each\n\
@@ -642,23 +625,19 @@ pub(super) fn print_operator_reference() {
          \x20                       of a model's --parallel slots, each of which gets an equal\n\
          \x20                       share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:\n\
          \x20                       262144 per slot); an embedding model's input limit is not split\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
-         \x20 --cache-max-gb <N>    Trim the recipe cache to N GiB (decimals allowed) in the\n\
-         \x20                       background: once the first model load is done (at start with\n\
-         \x20                       --lazy), then every --cache-trim-every minutes, least recently\n\
-         \x20                       used recipes first (see --trim-cache; default: never trimmed).\n\
-         \x20                       Recipes this server has loaded or compiled are never removed\n\
-         \x20 --cache-keep-days <D> With --cache-max-gb: recipes used within D days are kept even\n\
-         \x20                       over the budget (default: 1; decimals allowed)\n\
-         \x20 --cache-trim-every <M> With --cache-max-gb: minutes between trims (default: 60)\n\
+         \x20 --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)\n\
+         \x20                       and cache DSpine tables for Qwen. Serving ignores the legacy\n\
+         \x20                       GAUDIUM_RECIPE_CACHE setting.\n\
+         \x20 --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.\n\
+         \x20                       Edited weight views still use --cache-dir.\n\
+         \x20 --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.\n\
+         \x20 --cache-keep-days <D> Retired. Direct serving compiles no Synapse recipe cache.\n\
+         \x20 --cache-trim-every <M> Retired. Direct serving compiles no Synapse recipe cache.\n\
          \x20 --profile-steps <A-B[:file]>  Device trace of the batched launches A..B (0-based,\n\
          \x20                       counted from the load) of a model served with --parallel\n\
          \x20                       lanes: prints each launch's split by node family (a slot's\n\
          \x20                       nodes fold together as s#_) and engine; :file also writes the\n\
-         \x20                       raw events. Repeatable. The batched recipes compile fresh\n\
-         \x20                       (the others load from the recipe cache); a profiled run is\n\
-         \x20                       not a timing result\n\
+         \x20                       raw events. Repeatable. Exclude profiled runs from timing results.\n\
          \x20 --lazy                Start without holding Gaudi 2; load on first chat/start\n\
          \x20 --mock-engine         Test tool, never for serving: every model is served by a\n\
          \x20                       card-free stand-in engine (the card is never opened, nothing\n\
@@ -672,17 +651,10 @@ pub(super) fn print_operator_reference() {
          \x20                       Sampling settings are accepted, not applied\n\
          \x20 --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to\n\
          \x20                       100000); the prefill takes 20 ms + 4000 prompt tokens a second\n\
-         \x20 --build-cache         With --serve: prepare recipes for the configured models and\n\
-         \x20                       exit, without opening the card or listening. Use the same\n\
-         \x20                       model, kernels, context and drafter options as the server.\n\
-         \x20 --build-cache-only <id>  The same for one served model id (repeatable)\n\
-         \x20 --prepare-recipes <on-demand|eager|idle>\n\
-         \x20                       Deferred decode recipes: compile on first use (default),\n\
-         \x20                       before the model is marked ready (eager), or one recipe\n\
-         \x20                       at a time after three quiet seconds (idle). Eager and idle\n\
-         \x20                       require a recipe cache. Work yields at recipe boundaries.\n\
-         \x20                       If eager preparation stops early, missing recipes remain\n\
-         \x20                       on demand. See docs/reference.md.\n\
+         \x20 --build-cache         Retired. Direct serving compiles no Synapse recipes.\n\
+         \x20 --build-cache-only <id>  Retired. Direct serving compiles no Synapse recipes.\n\
+         \x20 --prepare-recipes <mode>  Retired. The server rejects all recipe preparation modes.\n\
+         \x20                       Idle DFusion runs independently when configured.\n\
          \x20 --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)\n\
          \x20 --exit-on-card-fault <dir>\n\
          \x20                       When a fault closes the card for good, answer the waiting\n\
@@ -959,20 +931,15 @@ pub(super) fn print_operator_reference() {
          \x20                       DFlash2 drafter, dense or routed, text or vision, and\n\
          \x20                       uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off\n\
          \x20                       to force one lane).\n\
-         \x20                       Host-spilled expert slots stay at one lane. Its batched\n\
-         \x20                       steps take minutes each to compile and a load or a\n\
-         \x20                       request waits for them: run --serve --build-cache\n\
-         \x20                       with the same options first. Several streams gain with K=0\n\
-         \x20                       or MTP; with a DFlash2 drafter one lane serves as many tokens\n\
+         \x20                       Host-spilled expert slots stay at one lane. Several streams\n\
+         \x20                       gain with K=0 or MTP; with a DFlash2 drafter one lane serves\n\
+         \x20                       as many tokens\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of\n\
          \x20                       its --parallel slots, as for --max-ctx. A model\n\
          \x20                       whose context no load can run is refused at the start, with\n\
          \x20                       the numbers: the server serves its other models and answers\n\
          \x20                       requests for this one with the reason, and does not start if\n\
-         \x20                       no model is left (a Qwen4-MoE model: one past what its block selection\n\
-         \x20                       ranks, or whose memory plan for the served lanes, counted with\n\
-         \x20                       the workspace of its recipes already in the recipe cache, is\n\
-         \x20                       larger than the card's HBM); the exact plan is checked at load\n\
+         \x20                       no model is left. The server checks the exact memory plan at load.\n\
          \x20 --embeddings          Force embedding mode for checkpoints without auto-detected\n\
          \x20                       embedding metadata (POST /v1/embeddings and /embeddings).\n\
          \x20                       A model with a vision tower on a Direct engine also takes\n\
@@ -1295,7 +1262,7 @@ pub(super) fn print_operator_reference() {
          \x20                       the same token. off: no reply is watched. A request sets its\n\
          \x20                       own with gaudium_loop_guard (false, true, or\n\
          \x20                       {{\"repeats\": R, \"tokens\": T}}); docs/server.md 7.9\n\
-         \x20 --verbose             Print server, HBM, and recipe diagnostics\n\
+         \x20 --verbose             Print server and HBM diagnostics\n\
          \x20 --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the\n\
          \x20                       last 64 chat requests (job, reply id, endpoint, model,\n\
          \x20                       streamed or not, still running or not, and the newest request\n\

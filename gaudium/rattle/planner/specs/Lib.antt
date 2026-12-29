@@ -25,6 +25,11 @@ abbrev pub Waits : List ℕ → ℕ → Type 0
 Waits list at =
     (i : ℕ) → i < length list → (item list i < at) × (0 < i → item list (i - 1) < item list i)
 
+-- The predecessors of the operation `at` stand before it, ascend with none twice, and fit the
+-- packet wait bound (`direct_order::MAX_WAITS = 64`).
+abbrev pub BoundedWaits : List ℕ → ℕ → Type 0
+BoundedWaits list at = (length list ≤ 64) × Waits list at
+
 -- `places` undoes `order`: the operation issued at place `k` has the place `k`. With two lists of
 -- one length, each operation is then issued once.
 abbrev pub Places : (order places : List ℕ) → Type 0

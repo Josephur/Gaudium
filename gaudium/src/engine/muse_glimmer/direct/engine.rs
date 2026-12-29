@@ -24,7 +24,7 @@ use super::{
     HIDDEN, INTER, MAX_CTX, N_LAYERS, VOCAB,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, direct_image::{image_ids, image_runs, ImageLimits}, direct_files, direct_prefix::Snapshots, direct_steer::{self, SteerPlan}, direct_vit::{DirectVit, Tower}, direct_wait::Wait, fp8_graph::{ActCalibrator, WeightPrecision}, insight::direct::DirectPlan, multi_card::{relay::Group, Together}, lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, direct_image::{image_ids, image_runs, ImageLimits}, direct_files, direct_prefix::Snapshots, direct_steer::{self, SteerPlan}, direct_vit::{DirectVit, Tower}, direct_wait::Wait, first_scales::Scales, fp8_graph::{ActCalibrator, WeightPrecision}, insight::direct::DirectPlan, multi_card::{relay::Group, Together}, lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_profile::{part, Phase},
     model_spec::{ModelFamily, ModelSpec},
     nic::insight::InsightTap,
@@ -818,7 +818,18 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     }
     let fp8 = wmode.is_fp8();
     Calibration::of(cfg, fp8)?;
-    let (_, draft_dir) = mode_of(cfg)?;
+    let (mode, draft_dir) = mode_of(cfg)?;
+    // TODO(rusty-bends-overhaul): a Muse Glimmer load without a DFlash2 drafter never silently
+    // discards `--draft-fp8` or starts first-load calibration with an unused drafter precision.
+    if !mode.has_drafter() && cfg.step.draft_fp8.is_some() {
+        return Err("a drafter precision needs a drafter".into());
+    }
+    if cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
+        return Err("Direct Muse Glimmer does not support --draft-head, --draft-fp8-act or --draft-fp8-calibrate".into());
+    }
     let model = crate::engine::model_spec(&cfg.model_dir)?;
     if model.family != ModelFamily::MuseGlimmer
         || (
@@ -1710,6 +1721,40 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     )?.1)
 }
 
+/// The cards that read the prompts of a one-lane load of `cfg` together, if there are several; refused
+/// for what they cannot do yet. `tapped`: whether the load has readers.
+fn group_of(cfg: &EngineConfig, tapped: bool) -> Reply<Option<Group>> {
+    let group = Group::of_environment().map_err(|e| e.to_string())?;
+    if let Some(group) = &group {
+        let seed = matches!(mode_of(cfg)?.0, Mode::Seed);
+        let not_yet = [(seed, "a DFusion seed"), (tapped, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration")];
+        group.check(&not_yet).map_err(|e| e.to_string())?;
+    }
+    Ok(group)
+}
+
+/// What a load of `cfg` is refused for before its memory is planned: what [`descriptor`] refuses, its
+/// image encoder and its readers, decided by the functions the load itself decides them with. `profile`:
+/// whether it is given a staged NIC profile. `scales`: whether the table of an FP8 load is read, or
+/// measured before the load.
+// TODO(rusty-bends-overhaul): a load refused with its table is refused without it, for the same reason.
+pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
+    let spec = descriptor(cfg)?;
+    vision_tower(cfg)?;
+    if cfg.lanes > 1 {
+        // (it plans the readers of the lanes)
+        super::batch::LaneLoad::of(cfg, profile)?;
+    } else {
+        Calibration::of(cfg, spec.fp8_weights)?;
+        steer_plan_of(cfg)?;
+        group_of(cfg, tap_plan(cfg, profile)?.is_some())?;
+    }
+    if scales == Scales::Read {
+        super::runtime::load_fp8_files(cfg, &spec)?;
+    }
+    Ok(())
+}
+
 /// Load the engine `cfg` describes: plain (`cfg.spec` unset), with the block
 /// verifier for a DFusion seed (`SpecMethod::DFusion`), or with the DFlash2
 /// assistant drafter (`SpecMethod::DFlash2`).
@@ -1727,6 +1772,13 @@ pub fn load_spec(
     draft_dir: &Path,
     nic: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
+    load(&with_assistant(cfg, draft_dir)?, h6, nic)
+}
+
+/// `cfg` of a load with the DFlash2 drafter of the assistant checkpoint in `draft_dir`: its `spec` is
+/// unset, or names the same directory with `SpecMethod::DFlash2`.
+// TODO(rusty-bends-overhaul): a drafter directory named beside the configuration is the one the load runs, or it is refused.
+pub(crate) fn with_assistant(cfg: &EngineConfig, draft_dir: &Path) -> Reply<EngineConfig> {
     if !draft_dir.is_dir() {
         return Err(format!(
             "DFlash2 drafter directory {} does not exist",
@@ -1753,7 +1805,7 @@ pub fn load_spec(
             return Err("a DFusion seed engine loads no drafter checkpoint".into());
         }
     }
-    load(&cfg, h6, nic)
+    Ok(cfg)
 }
 
 pub(super) fn load_owner(
@@ -1777,11 +1829,7 @@ pub(super) fn load_owner(
     let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
     let calib = Calibration::of(cfg, spec.fp8_weights)?;
     let steer = steer_plan_of(cfg)?;
-    let group = Group::of_environment().map_err(|e| e.to_string())?;
-    if let Some(group) = &group {
-        let not_yet = [(matches!(mode, Mode::Seed), "a DFusion seed"), (tapped, "readouts"), (steer.is_some(), "steering"), (calib.is_some(), "a calibration")];
-        group.check(&not_yet).map_err(|e| e.to_string())?;
-    }
+    let group = group_of(cfg, tapped)?;
     let steer_ctrl = steer.as_ref().map(|s| Arc::clone(&s.steering));
     let steer_meta = steer.clone();
     let (prefix_stats, vision_report) = (Told::default(), Told::default());

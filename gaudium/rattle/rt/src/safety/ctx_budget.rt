@@ -1,0 +1,261 @@
+//! Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`):
+//! one slot keeps the whole budget; several split it evenly in whole K/V chunks without
+//! exceeding `total`, and suggested exact/minimum budgets are emitted only when they fit in `u64`.
+#![dialect(Rust)]
+use super::product;
+
+/// Single slot (`slots <= 1`): keeps `total` untouched.
+pub(crate) const SINGLE: u8 = 0;
+/// Multiple slots with an exact whole-chunk split (`per_slot * slots == total`).
+pub(crate) const SPLIT_EXACT: u8 = 1;
+/// Multiple slots with an uneven whole-chunk split (`per_slot * slots < total`).
+pub(crate) const SPLIT_UNEVEN: u8 = 2;
+/// Multiple slots whose `total` cannot give every slot one whole chunk (`total < slots * chunk`).
+pub(crate) const TOO_SMALL: u8 = 3;
+/// Multiple slots asked with a zero chunk size (`chunk == 0`).
+pub(crate) const INVALID_CHUNK: u8 = 4;
+
+/// The arithmetic result of splitting `total` tokens across `slots` in whole chunks of `chunk`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Split {
+    pub(crate) status: u8,
+    pub(crate) has_above: bool,
+    pub(crate) has_min_budget: bool,
+    pub(crate) per_slot: u64,
+    pub(crate) used: u64,
+    pub(crate) unused: u64,
+    pub(crate) above: u64,
+    pub(crate) min_budget: u64,
+}
+
+fn empty(status: u8, has_min_budget: bool, min_budget: u64) -> Split
+    ensures shape {
+        (result.status ≡ status) ×
+        (result.has_above ≡ false) ×
+        (result.has_min_budget ≡ has_min_budget) ×
+        (result.per_slot ≡ 0) ×
+        (result.used ≡ 0) ×
+        (result.unused ≡ 0) ×
+        (result.above ≡ 0) ×
+        (result.min_budget ≡ min_budget)
+    }
+{
+    Split {
+        status,
+        has_above: false,
+        has_min_budget,
+        per_slot: 0,
+        used: 0,
+        unused: 0,
+        above: 0,
+        min_budget,
+    }
+}
+
+/// Largest multiple of `chunk` at most `quot` (or `0` when `chunk == 0`).
+#[inline(always)]
+fn floor_chunk(quot: u64, chunk: u64) -> u64
+    ensures exact { 0 < chunk → result ≡ (quot / chunk) * chunk }
+    ensures aligned { 0 < chunk → result % chunk ≡ 0 }
+    ensures under { 0 < chunk → result ≤ quot }
+    ensures maximal { 0 < chunk → quot < result + chunk }
+{
+    if chunk == 0 {
+        return 0;
+    }
+    (quot / chunk) * chunk
+}
+
+/// `(n * chunk) * slots`, if it fits in `u64`, retaining divisibility by `chunk`.
+#[inline(always)]
+fn chunk_slots_total(n: u64, chunk: u64, slots: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ (n * chunk) * slots }
+    ensures aligned { (r : ℕ) → result ≡ Some r → 0 < chunk → r % chunk ≡ 0 }
+    ensures none { result ≡ None → 0 < chunk → 18446744073709551615 < (n * chunk) * slots }
+{
+    let Some(ns) = product(n, slots) else { return None };
+    product(ns, chunk)
+}
+
+/// Splits `total` across `slots` in whole chunks of `chunk`.
+///
+/// - `slots <= 1`: preserves single-slot semantics (`per_slot == total`).
+/// - `slots > 1` and `chunk == 0`: refuses without dividing by zero (`INVALID_CHUNK`).
+/// - `slots > 1` and `total < slots * chunk`: refuses (`TOO_SMALL`) and returns
+///   `min_budget = slots * chunk` iff it fits in `u64`.
+/// - `slots > 1` and `total >= slots * chunk`: admits the largest positive multiple of `chunk`
+///   with `per_slot * slots <= total`; when uneven, returns `above = used + slots * chunk` iff
+///   it fits in `u64`.
+pub(crate) fn split(total: u64, slots: u64, chunk: u64) -> Split
+    ensures status_range { result.status ≤ 4 }
+    ensures single_if {
+        slots ≤ 1 →
+        (result.status ≡ 0) ×
+        (result.per_slot ≡ total) ×
+        (result.used ≡ total) ×
+        (result.unused ≡ 0) ×
+        (result.has_above ≡ false) ×
+        (result.above ≡ 0) ×
+        (result.has_min_budget ≡ false) ×
+        (result.min_budget ≡ 0)
+    }
+    ensures single_only { result.status ≡ 0 → slots ≤ 1 }
+    ensures zero_chunk_if {
+        1 < slots → chunk ≡ 0 →
+        (result.status ≡ 4) ×
+        (result.per_slot ≡ 0) ×
+        (result.used ≡ 0) ×
+        (result.unused ≡ 0) ×
+        (result.has_above ≡ false) ×
+        (result.above ≡ 0) ×
+        (result.has_min_budget ≡ false) ×
+        (result.min_budget ≡ 0)
+    }
+    ensures zero_chunk_only { result.status ≡ 4 → (1 < slots) × (chunk ≡ 0) }
+    ensures split_admitted {
+        ((result.status ≡ 1) ⊎ (result.status ≡ 2)) →
+        (1 < slots) ×
+        (0 < chunk) ×
+        (0 < result.per_slot) ×
+        (result.used ≡ result.per_slot * slots) ×
+        (result.used ≤ total) ×
+        (result.used + result.unused ≡ total) ×
+        (result.has_min_budget ≡ false) ×
+        (result.min_budget ≡ 0)
+    }
+    ensures split_aligned {
+        ((result.status ≡ 1) ⊎ (result.status ≡ 2)) → result.per_slot % chunk ≡ 0
+    }
+    ensures split_maximal {
+        ((result.status ≡ 1) ⊎ (result.status ≡ 2)) → total < (result.per_slot + chunk) * slots
+    }
+    ensures exact_split {
+        result.status ≡ 1 →
+        (result.used ≡ total) ×
+        (result.unused ≡ 0) ×
+        (result.has_above ≡ false) ×
+        (result.above ≡ 0)
+    }
+    ensures uneven_split {
+        result.status ≡ 2 →
+        (result.used < total) ×
+        (0 < result.unused) ×
+        (result.unused < slots * chunk)
+    }
+    ensures uneven_above_value {
+        result.status ≡ 2 → result.has_above ≡ true →
+        (result.above ≡ result.used + slots * chunk) ×
+        (result.above ≡ (result.per_slot + chunk) * slots) ×
+        (total < result.above) ×
+        (result.above ≤ 18446744073709551615)
+    }
+    ensures uneven_above_aligned {
+        result.status ≡ 2 → result.has_above ≡ true → result.above % chunk ≡ 0
+    }
+    ensures uneven_above_none {
+        result.status ≡ 2 → result.has_above ≡ false →
+        (result.above ≡ 0) ×
+        (18446744073709551615 < result.used + slots * chunk)
+    }
+    ensures too_small {
+        result.status ≡ 3 →
+        (1 < slots) ×
+        (0 < chunk) ×
+        (total < slots * chunk) ×
+        (result.per_slot ≡ 0) ×
+        (result.used ≡ 0) ×
+        (result.unused ≡ 0) ×
+        (result.has_above ≡ false) ×
+        (result.above ≡ 0)
+    }
+    ensures min_budget_some {
+        result.status ≡ 3 → result.has_min_budget ≡ true →
+        (result.min_budget ≡ slots * chunk) ×
+        (total < result.min_budget) ×
+        (0 < result.min_budget) ×
+        (result.min_budget ≤ 18446744073709551615) ×
+        (result.min_budget % chunk ≡ 0)
+    }
+    ensures min_budget_none {
+        result.status ≡ 3 → result.has_min_budget ≡ false →
+        (result.min_budget ≡ 0) ×
+        (18446744073709551615 < slots * chunk)
+    }
+    ensures multi_admits_when_enough {
+        1 < slots → 0 < chunk → slots * chunk ≤ total →
+        ((result.status ≡ 1) ⊎ (result.status ≡ 2))
+    }
+    ensures multi_refuses_when_short {
+        1 < slots → 0 < chunk → total < slots * chunk →
+        result.status ≡ 3
+    }
+{
+    if slots <= 1 {
+        return Split {
+            status: SINGLE,
+            has_above: false,
+            has_min_budget: false,
+            per_slot: total,
+            used: total,
+            unused: 0,
+            above: 0,
+            min_budget: 0,
+        };
+    }
+    if chunk == 0 {
+        return empty(INVALID_CHUNK, false, 0);
+    }
+    let quot = total / slots;
+    let chunks = quot / chunk;
+    if chunks == 0 {
+        return match product(slots, chunk) {
+            Some(min_budget) => empty(TOO_SMALL, true, min_budget),
+            None => empty(TOO_SMALL, false, 0),
+        };
+    }
+    let per_slot = floor_chunk(quot, chunk);
+    let used = per_slot * slots;
+    let unused = total - used;
+    if unused == 0 {
+        return Split {
+            status: SPLIT_EXACT,
+            has_above: false,
+            has_min_budget: false,
+            per_slot,
+            used,
+            unused: 0,
+            above: 0,
+            min_budget: 0,
+        };
+    }
+    // (unused, but the proof needs the name: that this product fits is what bounds the next step up)
+    let _next_per = (chunks + 1) * chunk;
+    let Some(above) = chunk_slots_total(chunks + 1, chunk, slots) else {
+        return Split {
+            status: SPLIT_UNEVEN,
+            has_above: false,
+            has_min_budget: false,
+            per_slot,
+            used,
+            unused,
+            above: 0,
+            min_budget: 0,
+        };
+    };
+    Split {
+        status: SPLIT_UNEVEN,
+        has_above: true,
+        has_min_budget: false,
+        per_slot,
+        used,
+        unused,
+        above,
+        min_budget: 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_ctx_budget_split(total: u64, slots: u64, chunk: u64, out: &mut Split) {
+    *out = split(total, slots, chunk);
+}

@@ -1,12 +1,14 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::engine::direct_target::{DirectTarget, FAMILIES};
+use crate::engine::option_support::DirectEngine;
 use crate::json::quote_json;
 use crate::verified::{vs_row_verdict, vs_suite_ok};
 
-use super::judge::{judge, RowResult};
+use super::judge::{judge_with_plan, RowPlan, RowResult};
 use super::manifest::{Method, ModelRow, Suite};
 use super::parse::parse_child_stderr;
 use super::SETTLE;
@@ -22,6 +24,8 @@ pub struct SuiteOptions {
     /// Directory relative model paths and `{models}` are resolved in.
     pub models_dir: Option<PathBuf>,
     pub kernels: Option<PathBuf>,
+    /// Optional Direct H6 coefficient file forwarded to each child (`GAUDIUM_H6` is also inherited).
+    pub h6: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     /// Where prompts, child logs and `report.json` go.
     pub out_dir: PathBuf,
@@ -29,9 +33,12 @@ pub struct SuiteOptions {
     pub only: Vec<String>,
     /// Options added to every child (after the suite's own).
     pub extra: Vec<String>,
-    /// Compile every row's recipes into the recipe cache (`--build-cache` children, which never
-    /// open the card) instead of running the rows.
-    pub build_cache: bool,
+    /// Shared CLI `--generate` option parser used to inspect row options without duplicating
+    /// flag/value arity rules (populated by the binary CLI).
+    pub parse_generate_flags: Option<fn(&[String]) -> Result<Vec<String>, String>>,
+    /// Shared CLI complete-command validator run on every assembled `--generate ...` child
+    /// command line before creating `--out` or spawning children (populated by the binary CLI).
+    pub validate_child_command: Option<fn(&[String]) -> Result<Vec<String>, String>>,
 }
 
 pub(super) fn selected(only: &[String], model: &str, method: &str) -> bool {
@@ -41,14 +48,68 @@ pub(super) fn selected(only: &[String], model: &str, method: &str) -> bool {
             .any(|o| o == model || *o == format!("{model}/{method}"))
 }
 
-/// The child's command line for one row (prompt files already written to `row_dir`).
-pub fn child_args(
+/// Resolved child command and backend plan for one runnable vision-suite row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildCommand {
+    pub model_path: PathBuf,
+    pub engine: Option<DirectEngine>,
+    pub plan: RowPlan,
+    pub args: Vec<String>,
+}
+
+fn detect_row_engine(
+    model_path: &Path,
+    row: &ModelRow,
+    parsed_flags: &[String],
+) -> Result<Option<DirectEngine>, String> {
+    if model_path.exists() {
+        let text = crate::model_text::ModelText::open(model_path)?;
+        let target = DirectTarget::checkpoint(&text)?;
+        return Ok(Some(target.engine));
+    }
+    for target in FAMILIES {
+        if parsed_flags.iter().any(|a| a == target.flag) {
+            return Ok(Some(target.engine));
+        }
+    }
+    if row.model.to_ascii_lowercase().starts_with("qwen4") {
+        return Ok(Some(DirectEngine::Qwen4));
+    }
+    Ok(None)
+}
+
+fn plan_for_engine(
+    engine: Option<DirectEngine>,
+    suite: &Suite,
+    parsed_flags: &[String],
+) -> Result<RowPlan, String> {
+    if engine == Some(DirectEngine::Qwen4) {
+        if parsed_flags.iter().any(|a| a == "--q4-direct-nic") {
+            return Err(
+                "Direct Qwen4 vision rows do not accept --q4-direct-nic (diagnostic NIC profile is BF16 text-only at 4096 context and unsupported with images or standalone DFlash2 verification)".into(),
+            );
+        }
+        let verify = parsed_flags
+            .iter()
+            .any(|a| a == "--spec" || a == "--dfusion-file");
+        return Ok(RowPlan {
+            compare_k0: verify,
+            after_request_index: Some(suite.n_requests()),
+            supports_cache_dir: false,
+            opt_in_forks: None,
+        });
+    }
+    Ok(RowPlan::default())
+}
+
+/// Builds the backend-aware child command and judging plan for one runnable row.
+pub fn child_command(
     suite: &Suite,
     opts: &SuiteOptions,
     row: &ModelRow,
     method: &Method,
     row_dir: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<ChildCommand, String> {
     let models = opts.models_dir.as_ref().map(|p| p.display().to_string());
     let subst = |a: &String| -> Result<String, String> {
         match (&models, a.contains("{models}")) {
@@ -65,17 +126,47 @@ pub fn child_args(
             None => return Err(format!("model '{}' is relative: give --models <dir>", row.model)),
         }
     };
+    let mut row_extra = Vec::new();
+    for x in suite.args.iter().chain(&row.args).chain(&method.args) {
+        row_extra.push(subst(x)?);
+    }
+    row_extra.extend(opts.extra.iter().cloned());
+    let parsed_flags = match opts.parse_generate_flags {
+        Some(parse) => parse(&row_extra)?,
+        None => method.args.clone(),
+    };
+    let model_path = PathBuf::from(&model);
+    let engine = detect_row_engine(&model_path, row, &parsed_flags)?;
+    let mut plan = plan_for_engine(engine, suite, &parsed_flags)?;
+
+    if opts.parse_generate_flags.is_some() {
+        if parsed_flags.iter().any(|f| f == "--model") {
+            return Err("duplicate --model: vision-suite sets --model per row".into());
+        }
+        if opts.kernels.is_some() && parsed_flags.iter().any(|f| f == "--kernels") {
+            return Err("duplicate --kernels: given both to --vision-suite and in row/forwarded options".into());
+        }
+        if plan.supports_cache_dir
+            && opts.cache_dir.is_some()
+            && parsed_flags.iter().any(|f| f == "--cache-dir")
+        {
+            return Err("duplicate --cache-dir: given both to --vision-suite and in row/forwarded options".into());
+        }
+    }
+
     let mut a = vec!["--generate".to_string(), "--model".into(), model];
     if let Some(k) = &opts.kernels {
         a.extend(["--kernels".into(), k.display().to_string()]);
     }
-    if let Some(c) = &opts.cache_dir {
-        a.extend(["--cache-dir".into(), c.display().to_string()]);
+    if let Some(h6) = &opts.h6 {
+        a.extend(["--h6".into(), h6.display().to_string()]);
     }
-    for x in suite.args.iter().chain(&row.args).chain(&method.args) {
-        a.push(subst(x)?);
+    if plan.supports_cache_dir {
+        if let Some(c) = &opts.cache_dir {
+            a.extend(["--cache-dir".into(), c.display().to_string()]);
+        }
     }
-    a.extend(opts.extra.iter().cloned());
+    a.extend(row_extra);
     let text = row_dir.join("text.txt");
     a.extend(["--prompt-file".into(), text.display().to_string()]);
     for (i, c) in suite.cases.iter().enumerate() {
@@ -86,58 +177,69 @@ pub fn child_args(
             a.extend(["--image".into(), suite.image_path(img).display().to_string()]);
         }
     }
-    a.extend(["--after-prompt-file".into(), text.display().to_string()]);
-    a.extend(["--compare-k0".into(), "--dump-tokens".into()]);
+    if plan.after_request_index.is_some() {
+        a.extend(["--also-prompt-file".into(), text.display().to_string()]);
+    } else {
+        a.extend(["--after-prompt-file".into(), text.display().to_string()]);
+    }
+    if plan.compare_k0 {
+        a.push("--compare-k0".into());
+    }
+    a.push("--dump-tokens".into());
     for s in &suite.samplings {
         a.extend(["--sampling".into(), s.clone()]);
     }
-    Ok(a)
+    // Validate the full assembled child command line (suite flags, manifest args,
+    // forwarded args, and manifest samplings together, including whole-line requirements
+    // like `--dfusion-file`, `--force-tokens-file` for `--score-rows`, and `--spec`)
+    // before creating `--out` or spawning any child, and derive opt-in fork status from
+    // the final effective parsed options.
+    let final_flags = if let Some(validate) = opts.validate_child_command {
+        Some(validate(&a)?)
+    } else if let Some(parse) = opts.parse_generate_flags {
+        Some(parse(&a[1..])?)
+    } else {
+        None
+    };
+    if let Some(flags) = &final_flags {
+        plan.opt_in_forks = Some(method.opt_in_with_flags(flags));
+    }
+    Ok(ChildCommand {
+        model_path,
+        engine,
+        plan,
+        args: a,
+    })
 }
 
-/// Restage the parent's checked copies in each process. Inheriting the
-/// composed SCAL environment alone would skip authentication and leave
-/// recipe selection unaware of the active engines.
-// TODO(rusty-bends-overhaul): Reapply a selected cluster only once per
-// child. A cached recipe and its later live run use the same graph options.
+/// The child's command line for one row (prompt files already written to `row_dir`).
+pub fn child_args(
+    suite: &Suite,
+    opts: &SuiteOptions,
+    row: &ModelRow,
+    method: &Method,
+    row_dir: &Path,
+) -> Result<Vec<String>, String> {
+    child_command(suite, opts, row, method, row_dir).map(|cmd| cmd.args)
+}
+
+/// Forward supported Direct front options (NIC taps and steering) to each child row.
 pub(super) fn row_runtime(
-    nic: Option<&Path>,
-    mme: Option<(&Path, bool)>,
     taps: &crate::nic::options::Options,
     model: &str,
-    row: usize,
-    wait_us: u64,
-    live: bool,
+    engine: Option<DirectEngine>,
 ) -> Result<Vec<String>, String> {
-    use crate::{mme, nic, synapse};
+    use crate::nic;
+    let probes = taps.probes_for(Some(model));
+    let steer = taps.steer_for(Some(model)).map(|s| s.path);
+    if engine == Some(DirectEngine::Qwen4)
+        && (taps.radar || taps.observatory || probes.is_some() || steer.is_some())
+    {
+        return Err(
+            "Direct Qwen4 vision rows do not support NIC taps or steering (--q4-direct-nic is BF16 text-only at 4096 context and unsupported with images or standalone DFlash2 verification)".into(),
+        );
+    }
     let mut args = Vec::new();
-    let image = |dir: &Path, name: &str| {
-        dir.join(format!("{name}.bin"))
-            .into_os_string()
-            .into_string()
-            .map_err(|_| "vision-suite firmware path is not UTF-8".to_string())
-    };
-    if let Some(dir) = nic {
-        args.push(synapse::comm_layer::FLAG.into());
-        args.extend([
-            nic::start::FLAG.into(),
-            image(dir, nic::layout::IMAGE_NAME)?,
-        ]);
-    }
-    if let Some((dir, buckets)) = mme {
-        args.extend([
-            mme::start::FLAG.into(),
-            image(dir, mme::layout::IMAGE_NAME)?,
-        ]);
-        if buckets {
-            args.push("--mme-buckets-v2".into());
-        }
-    }
-    if live && wait_us != 0 {
-        args.extend([synapse::wait_poll::FLAG.into(), wait_us.to_string()]);
-    }
-    if live && taps.recorder {
-        args.push(nic::options::RECORDER_FLAG.into());
-    }
     if taps.radar {
         args.push(nic::options::RADAR_FLAG.into());
         if let Some(layer) = taps.radar_layer {
@@ -145,40 +247,27 @@ pub(super) fn row_runtime(
         }
     }
     for (flag, path) in [
-        (nic::options::PROBES_FLAG, taps.probes_for(Some(model))),
-        (
-            nic::options::STEER_FLAG,
-            taps.steer_for(Some(model)).map(|s| s.path),
-        ),
+        (nic::options::PROBES_FLAG, probes),
+        (nic::options::STEER_FLAG, steer),
     ] {
         if let Some(path) = path {
             args.extend([flag.into(), path.display().to_string()]);
         }
     }
-    if let Some(dir) = &taps.capture_dir {
-        let path = dir.join(format!("row-{row}"));
-        args.extend([
-            nic::options::CAPTURE_FLAG.into(),
-            path.display().to_string(),
-            nic::options::CAPTURE_TENSORS_FLAG.into(),
-            taps.capture_tensors.join(","),
-        ]);
-    }
     Ok(args)
 }
 
-/// Sends SIGTERM (a stop between synced launches; never SIGKILL, which could leave launches
-/// queued on the card).
-#[allow(unsafe_code)]
-fn term_child(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGTERM: i32 = 15;
-    // SAFETY: plain syscall on our own child's pid.
-    unsafe {
-        kill(pid as i32, SIGTERM);
-    }
+/// The process of one row. It inherits this process's load thread setting.
+pub(crate) fn row_process(exe: &Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(exe);
+    // Undo the parent's patches in reverse order. Each child validates
+    // its own images and composes each requested override exactly once.
+    crate::mme::start::restore_for_child(&mut cmd);
+    crate::nic::start::restore_for_child(&mut cmd);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cmd.envs(crate::engine::direct_load::packing::child_env());
+    cmd.args(args);
+    cmd
 }
 
 /// Runs one child to its exit; returns its exit code (`None` when it ended by a signal).
@@ -189,13 +278,8 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
         .map_err(|e| format!("create {}: {e}", row_dir.display()))?;
     std::fs::write(row_dir.join("command.txt"), args.join("\n") + "\n")
         .map_err(|e| format!("write command: {e}"))?;
-    let mut cmd = Command::new(exe);
-    // Undo the parent's patches in reverse order. Each child validates
-    // its own images and composes each requested override exactly once.
-    crate::mme::start::restore_for_child(&mut cmd);
-    crate::nic::start::restore_for_child(&mut cmd);
+    let mut cmd = row_process(exe, args);
     let mut child = cmd
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
@@ -209,8 +293,9 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
             Err(e) => return Err(format!("wait for the row's process: {e}")),
         }
         if crate::signals::term_requested() && !forwarded {
-            term_child(child.id());
-            forwarded = true;
+            // Stop between synced launches and wait for the row to drain.
+            // (asked again where it could not be sent)
+            forwarded = crate::signals::terminate_child(&mut child);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -261,11 +346,16 @@ pub fn table_line(r: &RowResult) -> String {
             r.tokens_per_launch.iter().sum::<f64>() / r.tokens_per_launch.len() as f64
         )
     };
+    let ident = if r.identity.1 > 0 {
+        format!("{}/{}", r.identity.0, r.identity.1)
+    } else {
+        "-".into()
+    };
     format!(
         "{:<22} {:<10} {:>7} {:>7} {:>5} {:>7} {:>6} {:>6.0}s  {}",
         r.model,
         r.method,
-        format!("{}/{}", r.identity.0, r.identity.1),
+        ident,
         format!("{}/{}", r.semantic.0, r.semantic.1),
         if r.after_ok { "ok" } else { "FAIL" },
         acc,
@@ -276,7 +366,7 @@ pub fn table_line(r: &RowResult) -> String {
 }
 
 /// Runs the selected rows one after another and prints the result table. Returns whether
-/// every row passed.
+/// every runnable row passed.
 pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
     let suite = Suite::load(&opts.suite)?;
     for c in &suite.cases {
@@ -289,28 +379,67 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             }
         }
     }
-    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
-    std::fs::create_dir_all(&opts.out_dir)
-        .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
-    crate::signals::install();
-    let rows: Vec<(&ModelRow, &Method)> = suite
+    let matched: Vec<(&ModelRow, &Method)> = suite
         .models
         .iter()
         .flat_map(|m| m.methods.iter().map(move |k| (m, k)))
         .filter(|(m, k)| selected(&opts.only, &m.name, &k.name))
         .collect();
-    if rows.is_empty() {
+    if matched.is_empty() {
         return Err("no row of the suite file matches --only".into());
     }
+    let (deferred, rows): (Vec<_>, Vec<_>) =
+        matched.into_iter().partition(|(_, k)| k.is_deferred());
+    if rows.is_empty() {
+        let details: Vec<String> = deferred
+            .iter()
+            .map(|(m, k)| {
+                format!(
+                    "{}/{}: {}",
+                    m.name,
+                    k.name,
+                    k.deferred.as_deref().unwrap_or("deferred")
+                )
+            })
+            .collect();
+        return Err(format!(
+            "every selected vision-suite row is deferred on Direct: {}",
+            details.join("; ")
+        ));
+    }
+    // Validate every runnable row's command and Direct front options before creating `--out`
+    // or starting any child process.
+    let taps = crate::nic::options::get();
+    let mut planned = Vec::with_capacity(rows.len());
+    for &(row, method) in &rows {
+        let row_dir = opts.out_dir.join(format!("{}--{}", row.name, method.name));
+        let mut cmd = child_command(&suite, opts, row, method, &row_dir)?;
+        let front = row_runtime(taps, &row.name, cmd.engine)?;
+        cmd.args.splice(0..0, front);
+        planned.push((row, method, row_dir, cmd));
+    }
+    let exe = crate::child_program::path()?;
+    std::fs::create_dir_all(&opts.out_dir)
+        .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
+    crate::signals::install();
     eprintln!(
-        "[vision-suite] {} row(s), {} image case(s) + a text request, {} sampler setting(s); logs in {}",
-        rows.len(),
+        "[vision-suite] {} runnable row(s) ({} deferred), {} image case(s) + a text request, {} sampler setting(s); logs in {}",
+        planned.len(),
+        deferred.len(),
         suite.cases.len(),
         suite.samplings.len(),
         opts.out_dir.display()
     );
+    for (row, method) in &deferred {
+        eprintln!(
+            "[vision-suite] DEFERRED: {} / {}: {}",
+            row.name,
+            method.name,
+            method.deferred.as_deref().unwrap_or("")
+        );
+    }
     let mut results: Vec<RowResult> = Vec::new();
-    for (i, (row, method)) in rows.iter().enumerate() {
+    for (i, (row, method, row_dir, cmd)) in planned.iter().enumerate() {
         if crate::signals::term_requested() {
             eprintln!("[vision-suite] stop requested: the remaining rows are not run");
             break;
@@ -318,8 +447,7 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         if i > 0 {
             std::thread::sleep(SETTLE);
         }
-        let row_dir = opts.out_dir.join(format!("{}--{}", row.name, method.name));
-        std::fs::create_dir_all(&row_dir)
+        std::fs::create_dir_all(row_dir)
             .map_err(|e| format!("create {}: {e}", row_dir.display()))?;
         std::fs::write(row_dir.join("text.txt"), &suite.text_prompt)
             .map_err(|e| format!("write prompt: {e}"))?;
@@ -327,61 +455,26 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             std::fs::write(row_dir.join(format!("case{ci}-{}.txt", c.name)), &c.prompt)
                 .map_err(|e| format!("write prompt: {e}"))?;
         }
-        let mut args = child_args(&suite, opts, row, method, &row_dir)?;
-        // `child_args` puts the model after `--generate --model`; taken before any option is
-        // put in front of the mode
-        let model_path = args[2].clone();
-        let front = row_runtime(
-            crate::nic::start::started().map(|s| s.dir.as_path()),
-            crate::mme::start::started().map(|s| (s.dir.as_path(), s.buckets_requested)),
-            crate::nic::options::get(),
-            &row.name,
+        eprintln!(
+            "[vision-suite] {}/{}: {} / {} ...",
             i + 1,
-            crate::synapse::wait_poll::budget_us(),
-            !opts.build_cache,
-        )?;
-        if opts.build_cache {
-            args[0] = "--build-cache".into();
-        } else {
-            // `--flight-recorder` given to the suite: each row's process records to its own file
-            let fr = crate::synapse::flight_recorder::child_options(&row_dir.join("flight-recorder.bin"));
-            args.splice(0..0, fr);
-            // `--circuit-breaker` given to the suite: each row's process watches its requests
-            args.splice(0..0, crate::circuit_breaker::child_options());
-        }
-        args.splice(0..0, front);
-        eprintln!("[vision-suite] {}/{}: {} / {} ...", i + 1, rows.len(), row.name, method.name);
+            planned.len(),
+            row.name,
+            method.name
+        );
         let t0 = Instant::now();
-        let exit = run_child(&exe, &args, &row_dir)?;
-        if opts.build_cache {
-            let ok = exit == Some(0);
-            eprintln!(
-                "[vision-suite]   build-cache {} in {:.0}s{}",
-                if ok { "done" } else { "FAILED" },
-                t0.elapsed().as_secs_f64(),
-                if ok {
-                    String::new()
-                } else {
-                    format!(" (see {})", row_dir.join("stderr.txt").display())
-                }
-            );
-            if !ok {
-                return Ok(false);
-            }
-            continue;
-        }
+        let exit = run_child(&exe, &cmd.args, row_dir)?;
         let stderr = std::fs::read_to_string(row_dir.join("stderr.txt")).unwrap_or_default();
         let rep = parse_child_stderr(&stderr);
         // the model's own tokenizer for the answers
-        let tok = crate::model_text::ModelText::open(Path::new(&model_path))
-            .and_then(|t| t.tokenizer());
+        let tok = crate::model_text::ModelText::open(&cmd.model_path).and_then(|t| t.tokenizer());
         let decode = |ids: &[i32]| -> String {
             match &tok {
                 Ok(t) => t.decode(ids, true),
                 Err(_) => String::new(),
             }
         };
-        let mut r = judge(&suite, method, &rep, &decode);
+        let mut r = judge_with_plan(&suite, method, &rep, cmd.plan, &decode);
         r.model = row.name.clone();
         r.exit = exit;
         r.seconds = t0.elapsed().as_secs_f64();
@@ -400,11 +493,8 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         eprintln!("[vision-suite]   {}", table_line(&r));
         results.push(r);
     }
-    if opts.build_cache {
-        return Ok(!crate::signals::term_requested());
-    }
     let all = vs_suite_ok(
-        rows.len() as u64,
+        planned.len() as u64,
         results.len() as u64,
         results.iter().all(|r| r.pass),
     );
@@ -423,16 +513,48 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             let _ = writeln!(out, "    answer: {w}");
         }
     }
+    for (row, method) in &deferred {
+        let _ = writeln!(
+            out,
+            "{:<22} {:<10} {:>7} {:>7} {:>5} {:>7} {:>6} {:>7}  DEFERRED ({})",
+            row.name,
+            method.name,
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            method.deferred.as_deref().unwrap_or("")
+        );
+    }
     let _ = writeln!(
         out,
-        "vision suite: {}",
-        if all { "PASS" } else { "FAIL" }
+        "vision suite: {}{}",
+        if all { "PASS" } else { "FAIL" },
+        if deferred.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} deferred)", deferred.len())
+        }
     );
+    let deferred_json: Vec<String> = deferred
+        .iter()
+        .map(|(row, method)| {
+            format!(
+                "{{\"model\":{},\"method\":{},\"reason\":{}}}",
+                quote_json(&row.name),
+                quote_json(&method.name),
+                quote_json(method.deferred.as_deref().unwrap_or(""))
+            )
+        })
+        .collect();
     let report = format!(
-        "{{\"suite\":{},\"pass\":{},\"rows\":[{}]}}\n",
+        "{{\"suite\":{},\"pass\":{},\"rows\":[{}],\"deferred\":[{}]}}\n",
         quote_json(&opts.suite.display().to_string()),
         all,
-        results.iter().map(row_json).collect::<Vec<_>>().join(",")
+        results.iter().map(row_json).collect::<Vec<_>>().join(","),
+        deferred_json.join(",")
     );
     std::fs::write(opts.out_dir.join("report.json"), report)
         .map_err(|e| format!("write report.json: {e}"))?;
