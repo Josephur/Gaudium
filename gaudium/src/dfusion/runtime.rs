@@ -1,6 +1,7 @@
 //! The device stays with Gaudium's normal owner. A bounded CPU worker
 //! consumes verified examples and checkpoints snapshots off the decode path.
 //! Background target calls are short, cancellable jobs on that same owner.
+use crate::threads::{self, JoinHandle};
 use super::{
     checkpoint::{Binding, Needs, State, Store, EMPTY, LIMITED, SETTLED},
     config::{Discovery, Lock, Modes, Options, Promotion, MAX_GOALS},
@@ -22,7 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -382,8 +383,11 @@ impl Drop for Runtime {
         self.interrupt();
         if let Some(t) = self.worker.take() {
             t.thread().unpark();
-            if t.join().is_err() {
-                eprintln!("[DFusion] training worker exited unexpectedly")
+            if threads::wait(t).is_err() {
+                eprintln!("[DFusion] training worker exited unexpectedly");
+                // A native parked trainer may still hold the checkpoint state lock.
+                #[cfg(feature = "openrattle-native")]
+                return;
             }
         }
         if let Err(e) = self.save() {
@@ -707,10 +711,9 @@ impl Runtime {
         let worker = if shared.store.is_some() {
             let cpu = shared.clone();
             Some(
-                thread::Builder::new()
-                    .name("dfusion-cpu".into())
-                    .stack_size(1 << 20)
-                    .spawn(move || cpu.worker())
+                threads::spawn_on(
+                    thread::Builder::new().name("dfusion-cpu".into()).stack_size(1 << 20), move || cpu.worker(),
+                )
                     .map_err(|e| format!("DFusion worker: {e}"))?,
             )
         } else {

@@ -194,22 +194,22 @@ impl Front {
     }
 
     /// The rows that enter the first layer: the class row, then the patches in the order of their tokens.
-    fn rows(&self, d: &IkvDims, img: &PreparedImage) -> Vec<f32> {
+    fn rows(&self, d: &IkvDims, img: &PreparedImage) -> Reply<Vec<f32>> {
         let (hid, n, threads) = (d.hid as usize, img.n_patches(), host_vision_threads());
-        let pixels = wide(&img.pixels, d.row_len() as usize);
+        let pixels = wide(&img.pixels, d.row_len() as usize)?;
         let mut x = vec![0f32; (n + 1) * hid];
         x[..hid].copy_from_slice(&self.class);
-        gemm_bf16_linear(&pixels, &self.patch, &mut x[hid..], n, false, threads, &|| false);
+        gemm_bf16_linear(&pixels, &self.patch, &mut x[hid..], n, false, threads, &|| false)?;
         let taps = interp_taps(img.grid_h, img.grid_w, d.grid as usize, d.merge as usize);
         par_rows(&mut x[hid..], hid, |i, row| {
             let (at, w) = &taps[i];
             for (c, v) in row.iter_mut().enumerate() {
                 *v += at.iter().zip(w).map(|(&at, w)| self.table[at * hid + c] * w).sum::<f32>();
             }
-        });
+        })?;
         let mut y = vec![0f32; x.len()];
-        layer_norm_rows(&x, &mut y, &self.norm, n + 1, hid, threads, &|| false);
-        y
+        layer_norm_rows(&x, &mut y, &self.norm, n + 1, hid, threads, &|| false)?;
+        Ok(y)
     }
 }
 
@@ -272,9 +272,9 @@ impl CardVision {
         self.vit.fits(img.n_patches()) && img.n_patches().is_multiple_of(self.dims.ppt() as usize) && img.pixels.len() as u64 == img.n_patches() as u64 * self.dims.row_len()
     }
 
-    fn patches(&self, img: &PreparedImage) -> Patches {
+    fn patches(&self, img: &PreparedImage) -> Reply<Patches> {
         let (cos, sin) = angles(&self.dims, img);
-        Patches { rows: self.front.rows(&self.dims, img), cos, sin, windows: vec![img.n_patches() + 1] }
+        Ok(Patches { rows: self.front.rows(&self.dims, img)?, cos, sin, windows: vec![img.n_patches() + 1] })
     }
 
     /// The embedding rows of every image, BF16. `loan`: leave to work where the model does ([`Self::load`]).
@@ -282,7 +282,7 @@ impl CardVision {
         let (hid, out) = (self.dims.hid as usize, self.dims.out as usize);
         let sizes: Vec<usize> = images.iter().map(|i| i.n_patches()).collect();
         // (the class row is part of no token, and the patches of one follow each other)
-        let rows = self.vit.run_tapped(session, loan, &sizes, |i| self.patches(images[i]), |_, _, rows| rows[hid..].to_vec(), &|| false)?;
+        let rows = self.vit.run_tapped(session, loan, &sizes, |i| Ok(self.patches(images[i])?), |_, _, rows| Ok(rows[hid..].to_vec()), &|| false)?;
         let wide = out.next_multiple_of(OUTPUTS as usize);
         let narrow = |rows: Vec<f32>| rows.chunks_exact(wide).flat_map(|r| r[..out].iter().map(|&v| f32_to_bf16_rne(v))).collect();
         Ok(rows.and_then(|mut all| all.pop()).ok_or("an image without rows")?.into_iter().map(narrow).collect())
@@ -590,7 +590,7 @@ pub(crate) mod tests {
             let mut alone = vec![];
             for (file, img) in files.iter().zip(&images) {
                 let t0 = std::time::Instant::now();
-                let host = vit.patches(img).rows.len();
+                let host = vit.patches(img).unwrap().rows.len();
                 let host_ms = t0.elapsed().as_secs_f64() * 1e3;
                 let [first, again] = [(); 2].map(|_| {
                     let t0 = std::time::Instant::now();

@@ -61,7 +61,7 @@ impl Placed {
             Some(way) => way,
             None => {
                 let at = self.rope[0].len() as u64 / ROPE_ROW;
-                let (cos, sin) = mrope_rows(p.theta, p.dim, p.sections, slots.start, slots.end, |slot, section| p.images.layout.position(slot, section));
+                let (cos, sin) = mrope_rows(p.theta, p.dim, p.sections, slots.start, slots.end, |slot, section| p.images.layout.position(slot, section))?;
                 self.rope[0].extend(cos);
                 self.rope[1].extend(sin);
                 (ctx + at) as i64 - slots.start as i64
@@ -135,7 +135,7 @@ mod tests {
     /// The rotary row `at` of the tables with `placed` behind them.
     fn rope(p: &Pictures, placed: &Placed, at: i64) -> [Vec<u8>; 2] {
         if at < CTX as i64 {
-            let (c, s) = mrope_rows(p.theta, p.dim, p.sections, at as usize, at as usize + 1, |slot, _| slot as i64);
+            let (c, s) = mrope_rows(p.theta, p.dim, p.sections, at as usize, at as usize + 1, |slot, _| slot as i64).unwrap();
             return [c, s];
         }
         let from = (at - CTX as i64) as usize * ROPE_ROW as usize;
@@ -163,7 +163,7 @@ mod tests {
                     }
                     // (the keys of a block turn by the row of its first slot, up to three before the tile)
                     for slot in pos / 4 * 4..pos + rows {
-                        let (c, s) = mrope_rows(p.theta, p.dim, p.sections, slot, slot + 1, |slot, section| p.images.layout.position(slot, section));
+                        let (c, s) = mrope_rows(p.theta, p.dim, p.sections, slot, slot + 1, |slot, section| p.images.layout.position(slot, section)).unwrap();
                         assert_eq!(rope(&p, &placed, slot as i64 + way), [c, s], "start {start} rows {rows} slot {slot}");
                     }
                     // text on one side of the picture needs no row of its own

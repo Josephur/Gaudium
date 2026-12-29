@@ -121,13 +121,13 @@ fn fft(re: &mut [f64; FFT], im: &mut [f64; FFT]) {
 /// The log-mel rows (`MELS` values each, row-major) of the first `frames` frames of `samples`
 /// (16 kHz). Frame i reads samples `[i * HOP - HALF, i * HOP - HALF + WIN)`, zeros before the
 /// clip; the caller counts the frames with the verified rule, which keeps every read inside.
-pub fn log_mel(samples: &[f32], frames: usize) -> Vec<f32> {
+pub fn log_mel(samples: &[f32], frames: usize) -> Result<Vec<f32>, gaudium_both::threads::Parked> {
     /// Frames worth a thread of their own (about a millisecond of work).
     const SHARE: usize = 128;
     let mut out = vec![0f32; frames * MELS];
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let share = frames.div_ceil(cores.min(8)).max(SHARE);
-    std::thread::scope(|t| {
+    gaudium_both::threads::scope(|t| {
         let mut parts = out.chunks_mut(share * MELS).enumerate();
         let first = parts.next();
         for (p, rows) in parts {
@@ -136,8 +136,8 @@ pub fn log_mel(samples: &[f32], frames: usize) -> Vec<f32> {
         if let Some((_, rows)) = first {
             mel_rows(samples, 0, rows);
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// The rows of [`log_mel`] from frame `first` on.
@@ -217,7 +217,7 @@ mod tests {
                 (seed >> 16) as f32 / 65_536.0 - 0.5
             })
             .collect();
-        let got = log_mel(&samples, frames);
+        let got = log_mel(&samples, frames).unwrap();
         assert_eq!(got.len(), frames * MELS);
         for (i, row) in got.chunks_exact(MELS).enumerate().step_by(97) {
             let (mut re, mut im) = ([0f64; FFT], [0f64; FFT]);
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn silence_is_the_floor() {
-        let rows = log_mel(&[0.0; 1600], 9);
+        let rows = log_mel(&[0.0; 1600], 9).unwrap();
         assert_eq!(rows.len(), 9 * MELS);
         assert!(rows.iter().all(|&v| v == (MEL_FLOOR.ln() as f32)));
     }

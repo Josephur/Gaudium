@@ -431,7 +431,7 @@ pub(crate) fn read(src: &[u8], out: &mut [u8]) {
         let len = src.len().checked_sub(lead as usize)? / BLOCK * BLOCK;
         let mut blocks = vec![0u8; len + BLOCK];
         let start = blocks.as_ptr().align_offset(BLOCK);
-        read_file_parallel(&file, at + lead, blocks.get_mut(start..start + len)?, 1).then_some((lead as usize, start, len, blocks))
+        read_file_parallel(&file, at + lead, blocks.get_mut(start..start + len)?, 1).ok()?.then_some((lead as usize, start, len, blocks))
     });
     match cold {
         // TODO(rusty-bends-overhaul): lead, whole blocks and tail cover `src` once.

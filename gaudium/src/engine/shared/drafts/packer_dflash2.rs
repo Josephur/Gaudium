@@ -55,11 +55,11 @@ pub fn rope128_rows(theta: f64, positions: impl Iterator<Item = u64>) -> (Vec<f3
 /// The tables of a text request: slot `i` sits at position `i`. Rows are independent and a long
 /// context has a million of them, so several threads fill them.
 // TODO(rusty-bends-overhaul): every row is that of `rope128_rows` at its own position.
-pub fn rope128_tables(theta: f64, n: usize) -> (Vec<f32>, Vec<f32>) {
+pub fn rope128_tables(theta: f64, n: usize) -> Result<(Vec<f32>, Vec<f32>), crate::threads::Parked> {
     let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 32);
     let per = n.div_ceil(threads).max(1024);
     let (mut c, mut s) = (vec![0f32; n * BLOCK], vec![0f32; n * BLOCK]);
-    std::thread::scope(|scope| {
+    crate::threads::scope(|scope| {
         for (i, (c, s)) in c.chunks_mut(per * BLOCK).zip(s.chunks_mut(per * BLOCK)).enumerate() {
             scope.spawn(move || {
                 let first = (i * per) as u64;
@@ -68,8 +68,8 @@ pub fn rope128_tables(theta: f64, n: usize) -> (Vec<f32>, Vec<f32>) {
                 s.copy_from_slice(&sin);
             });
         }
-    });
-    (c, s)
+    })?;
+    Ok((c, s))
 }
 
 /// Little-endian bytes of an f32 table.
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn rope_rows_follow_positions_not_slots() {
-        let (c, s) = rope128_tables(1e7, 4);
+        let (c, s) = rope128_tables(1e7, 4).unwrap();
         assert_eq!(c.len(), 4 * 128);
         // position 0: no rotation
         assert!(c[..128].iter().all(|&x| x == 1.0) && s[..128].iter().all(|&x| x == 0.0));

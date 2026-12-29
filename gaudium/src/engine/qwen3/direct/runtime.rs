@@ -2942,12 +2942,12 @@ fn overlap_radar<R>(
     issue: impl FnOnce() -> Result<R>,
 ) -> Result<R> {
     let Some(task) = old else { return issue() };
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("prefill-radar".into())
-            .spawn_scoped(scope, task)?;
+    crate::threads::scope_result(|scope| {
+        let worker = crate::threads::spawn_scoped_on(
+            std::thread::Builder::new().name("prefill-radar".into()), scope, task,
+        )?;
         let tile = issue();
-        worker.join().map_err(|_| "prefill radar thread failed")??;
+        crate::threads::wait(worker).map_err(|_| "prefill radar thread failed")??;
         tile
     })
 }
