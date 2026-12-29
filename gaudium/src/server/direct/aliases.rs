@@ -177,6 +177,14 @@ impl Route {
         Ok(bytes)
     }
 
+    /// The staged NIC profile its worker is started on.
+    fn profile(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::DSpine { profile, .. } | Self::Q3Batch { profile, .. } | Self::Qwen4 { profile, .. } | Self::Q4Batch { profile, .. } | Self::Glimmer { profile, .. } | Self::Gemma4 { profile, .. } | Self::Inkling2 { profile, .. } | Self::NemoChonk { profile, .. } => profile.as_deref(),
+            Self::Refused(_) => None,
+        }
+    }
+
     /// What its lanes have beside their context (`None`: it has one lane).
     fn beside(&self) -> Option<&Beside> {
         match self {
@@ -1468,9 +1476,10 @@ pub(in crate::server) fn planned_routes_for(
 
 /// Measures the missing scale tables of a start. Before the first one is measured the whole start is planned
 /// as it is with them, so options, firmware, profiles or an unreadable card refuse it without a calibration.
-/// Each alias whose serving plan fits also validates its one-lane BF16 calibration plan before any child is
-/// started. Nothing is measured for a model whose serving plan is larger than the card: its table is returned,
-/// for the last plan, which refuses that model alone.
+/// Each alias whose serving plan fits also validates its one-lane BF16 calibration plan, and the firmware
+/// images of its own worker that the calibration runs on (`images_ready`), before any child is started.
+/// Nothing is measured for a model whose serving plan is larger than the card: its table is returned, for
+/// the last plan, which refuses that model alone.
 // TODO(rusty-bends-overhaul): `measure` runs only behind a passed serving plan of every alias and a passed
 // BF16 calibration plan for every alias to be calibrated.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1479,10 +1488,11 @@ pub(in crate::server) fn measure_first(
     owners: &PerFamily<Option<DirectAliases<'_>>>,
     choices: [Option<&str>; 2],
     lanes_ready: &dyn Fn() -> Result<(), String>,
+    images_ready: &dyn Fn(&Qwen3Config, Option<&std::path::Path>) -> Result<(), String>,
     capacity_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, Option<&std::path::Path>, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
-    measure_first_with(cfg, owners, choices, Some(lanes_ready), capacity_of, measure)
+    measure_first_with(cfg, owners, choices, Some((lanes_ready, images_ready)), capacity_of, measure)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -1491,7 +1501,7 @@ pub(in crate::server) fn measure_first_unpreflighted(
     owners: &PerFamily<Option<DirectAliases<'_>>>,
     choices: [Option<&str>; 2],
     capacity_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, Option<&std::path::Path>, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
     measure_first_with(cfg, owners, choices, None, capacity_of, measure)
 }
@@ -1501,9 +1511,9 @@ fn measure_first_with(
     cfg: &ServerConfig,
     owners: &PerFamily<Option<DirectAliases<'_>>>,
     choices: [Option<&str>; 2],
-    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+    firmware: Option<(&dyn Fn() -> Result<(), String>, &dyn Fn(&Qwen3Config, Option<&std::path::Path>) -> Result<(), String>)>,
     capacity_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, Option<&std::path::Path>, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
     super::super::check_startup_drafters(cfg)?;
     let mut due = Vec::new();
@@ -1521,10 +1531,10 @@ fn measure_first_with(
         return Ok(unmeasured);
     }
     let shared = cfg.card_queue.is_some();
-    let run = |id: &str, engine: &Qwen3Config, h6: &std::path::Path| measure(engine, h6, shared).map_err(|e| format!("Direct alias {id}: {e}"));
+    let run = |id: &str, engine: &Qwen3Config, h6: &std::path::Path, nic: Option<&std::path::Path>| measure(engine, h6, nic, shared).map_err(|e| format!("Direct alias {id}: {e}"));
     if shared {
         // (it measures nothing, and says how to make the table by hand)
-        due.iter().try_for_each(|(id, h6, engine, _)| run(id, engine, h6))?;
+        due.iter().try_for_each(|(id, h6, engine, _)| run(id, engine, h6, None))?;
         return Ok(unmeasured);
     }
     let capacities: BTreeMap<String, Result<Option<u64>, String>> = owners
@@ -1536,7 +1546,7 @@ fn measure_first_with(
     let cap_for = |id: &str| capacities.get(id).and_then(|r| r.as_ref().ok().copied().flatten());
     let tables = due.iter().map(|d| d.3.clone());
     let routes = crate::nic::options::planned_apart(|| crate::engine::quietly(|| crate::engine::fp8_pack::with_tables_to_come(tables, || {
-        planned_routes_for(&mut cfg.clone(), owners.clone(), choices, lanes_ready, &cap_for)
+        planned_routes_for(&mut cfg.clone(), owners.clone(), choices, firmware.map(|f| f.0), &cap_for)
     })))?;
     // (a wrong option is told first: it needs no card; then the aliases that would open one)
     let due_first = due.iter().map(|d| d.0).chain(capacities.keys());
@@ -1546,20 +1556,26 @@ fn measure_first_with(
     let mut to_measure = Vec::new();
     for (id, h6, engine, table) in due {
         let cap = cap_for(id);
-        if routes.get(id).is_some_and(|r| r.fits(id, cap).is_ok()) {
+        if let Some(route) = routes.get(id).filter(|r| r.fits(id, cap).is_ok()) {
             // Live calibration requires a real physical card capacity; optional `None` is only
             // for offline planning.
             if cap.is_none() {
                 return Err(format!("Direct alias {id}: {}", crate::engine::direct_hbm::NO_CARD));
             }
             crate::engine::first_scales::check_calibration_plan(&engine, &format!("Direct alias {id}"), cap).map_err(Refusal::text)?;
-            to_measure.push((id, h6, engine));
+            to_measure.push((id, h6, engine, route.profile()));
         } else {
             unmeasured.insert(table);
         }
     }
-    for (id, h6, engine) in to_measure {
-        run(id, &engine, h6)?;
+    // (the firmware of all of them, before the first one takes card time)
+    if let Some((_, images_ready)) = firmware {
+        for (id, _, engine, nic) in &to_measure {
+            images_ready(engine, *nic).map_err(|e| format!("Direct alias {id}: {e}"))?;
+        }
+    }
+    for (id, h6, engine, nic) in to_measure {
+        run(id, &engine, h6, nic)?;
     }
     Ok(unmeasured)
 }
@@ -2213,7 +2229,7 @@ fn run_routed_server_inner(
         let lanes_ready: &dyn Fn() -> Result<(), String> = &crate::engine::qwen4::direct::worker::preflight_lanes;
         // (the mock engine has no card to measure on)
         let unmeasured = if cfg.mock_engine.is_none() {
-            measure_first(&cfg, &owners, [reader, schedule], lanes_ready, &super::super::context::capacity_for, &crate::engine::first_scales::ensure)?
+            measure_first(&cfg, &owners, [reader, schedule], lanes_ready, &crate::engine::first_scales::check_images, &super::super::context::capacity_for, &crate::engine::first_scales::ensure)?
         } else {
             BTreeSet::new()
         };

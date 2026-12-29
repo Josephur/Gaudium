@@ -383,11 +383,15 @@ Usage:
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
   gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>
-                          preflight <dir> | preflight-lanes | probe <dir> <H6>
+                          preflight <dir> | preflight-lanes |
+                          preflight-own <stock|reports> | probe <dir> <H6>
                         Stage a private stock-scheduler profile or verify its
                         process-local SCAL settings offline. preflight-lanes
                         checks the firmware several Qwen4 lanes would open with
-                        when no --q4-direct-nic is given. Only probe opens
+                        when no --q4-direct-nic is given, preflight-own the
+                        images the program was started on, as the measuring of
+                        FP8 scales opens them: a stock matrix engine or, for
+                        models with routed experts, Reports. Only probe opens
                         the leased card for NIC discovery and segmented HBM.
   gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>
                                             Check one BF16 expert layer and its sum on

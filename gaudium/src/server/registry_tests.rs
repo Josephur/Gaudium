@@ -2964,24 +2964,30 @@ mod direct_binding {
 
         let card = crate::engine::direct_hbm::TEST_CARD_BYTES;
         let (steps, measured) = (RefCell::new(Vec::new()), Cell::new(0));
-        let run = |cfg: &ServerConfig, lanes: Result<(), String>, room: Result<Option<u64>, String>| {
+        let ready = Ok::<(), String>(());
+        let on = |cfg: &ServerConfig, lanes: Result<(), String>, images: Result<(), String>, room: Result<Option<u64>, String>| {
             steps.borrow_mut().clear();
             measured.set(0);
             measure_first(cfg, &owners, [None, None], &|| { steps.borrow_mut().push("firmware"); lanes.clone() },
+                &|_, _| { steps.borrow_mut().push("images"); images.clone() },
                 &|_, _| {
                     if steps.borrow().last() != Some(&"card") {
                         steps.borrow_mut().push("card");
                     }
                     room.clone()
                 },
-                &|_, _, shared| {
+                &|_, _, _, shared| {
                     steps.borrow_mut().push("measure");
                     measured.set(measured.get() + 1);
                     if shared { Err("by hand".into()) } else { Ok(()) }
                 })
         };
+        let run = |cfg: &ServerConfig, lanes, room| on(cfg, lanes, ready.clone(), room);
         assert!(run(&cfg, Ok(()), Ok(Some(card))).unwrap().is_empty());
-        assert_eq!(*steps.borrow(), ["card", "firmware", "measure"]);
+        assert_eq!(*steps.borrow(), ["card", "firmware", "images", "measure"]);
+        let e = on(&cfg, Ok(()), Err("foreign images".into()), Ok(Some(card))).unwrap_err();
+        assert!(e.contains("fp8") && e.contains("foreign images"), "{e}");
+        assert_eq!(measured.get(), 0);
         assert!(run(&cfg, Err("bad firmware".into()), Ok(Some(card))).unwrap_err().contains("bad firmware"));
         assert_eq!(measured.get(), 0);
         assert!(run(&cfg, Ok(()), Err("8 cards".into())).unwrap_err().contains("8 cards"));
@@ -3044,8 +3050,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &crate::server::context::capacity_for,
-                &|c, _, _| {
+                &|c, _, _, _| {
                     measured.set(measured.get() + 1);
                     seen_cards.borrow_mut().push(c.cards.clone());
                     Ok(())
@@ -3065,8 +3072,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &crate::server::context::capacity_for,
-                &|c, _, _| {
+                &|c, _, _, _| {
                     measured.set(measured.get() + 1);
                     seen_cards.borrow_mut().push(c.cards.clone());
                     Ok(())
@@ -3509,8 +3517,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &|_, _| Ok(Some(room)),
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },
@@ -3548,8 +3557,9 @@ mod direct_binding {
             &owners,
             [None, None],
             &|| Ok(()),
+            &|_, _| Ok(()),
             &|_, _| Ok(Some(TEST_CARD_BYTES)),
-            &|engine, _, _| {
+            &|engine, _, _, _| {
                 *seen_cards.borrow_mut() = engine.cards.clone();
                 Ok(())
             },
@@ -3585,8 +3595,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3625,8 +3636,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3656,8 +3668,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3681,8 +3694,9 @@ mod direct_binding {
                     &owners,
                     [None, None],
                     &|| Ok(()),
+                    &|_, _| Ok(()),
                     &crate::server::context::capacity_for,
-                    &|_, _, _| {
+                    &|_, _, _, _| {
                         measured.set(measured.get() + 1);
                         Ok(())
                     },
@@ -3868,7 +3882,7 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|_, _| Ok(Some(room)),
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },
@@ -4168,11 +4182,12 @@ mod direct_binding {
                     lane_checks.set(lane_checks.get() + 1);
                     Ok(())
                 },
+                &|_, _| Ok(()),
                 &|_, _| {
                     card_probes.set(card_probes.get() + 1);
                     Ok(Some(TEST_CARD_BYTES))
                 },
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },
@@ -4502,8 +4517,9 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
+                &|_, _| Ok(()),
                 &crate::server::context::capacity_for,
-                &|_, _, _| {
+                &|_, _, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
                 },

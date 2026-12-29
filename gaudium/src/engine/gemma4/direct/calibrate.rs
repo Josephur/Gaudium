@@ -3,7 +3,7 @@
 //! of the graph path, so a table made by either serves both.
 use super::engine::{admit, Admitted};
 use super::plan::TILE;
-use super::runtime::{Beside, Resident, Result};
+use super::runtime::{Beside, Resident, Result, Tapping};
 use crate::engine::direct_calibrate::Calibration;
 use crate::engine::direct_close::{both, keep_closed, release_and_close, Teardown};
 use crate::engine::direct_load::WeightFiles;
@@ -64,8 +64,9 @@ pub(crate) fn admit_calibration(cfg: &EngineConfig) -> Reply<()> {
     admitted(cfg, crate::engine::direct_hbm::limit_if_told(cfg)).map(drop)
 }
 
-/// Opens the calibration load `cfg` asks for.
-pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>> {
+/// Opens the calibration load `cfg` asks for, through the staged profile this process was started on (`nic`)
+/// where there is one.
+pub fn calibrate(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn MeasuresScales>> {
     crate::engine::direct_hbm::check_in_process_placement(cfg)?;
     let card = crate::engine::direct_hbm::limit_for(cfg)?;
     let (cal, cfg, adm) = admitted(cfg, Some(card))?;
@@ -73,7 +74,8 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     crate::signals::register_direct()?;
     let files = WeightFiles::open(&cfg.model_dir, [])?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
-    let beside = Beside { bytes: adm.beside_bytes(), ..Default::default() };
+    let tapping = nic.map(|profile| Tapping { profile, plan: None });
+    let beside = Beside { bytes: adm.beside_bytes(), tapping, ..Default::default() };
     let res = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     let mut m = Measure { res: Some(res), own: vec![], owner, cal, ctx: adm.ctx as usize, vocab: adm.d.vocab as usize, teardown: Teardown::default() };
     let res = m.res.as_mut().ok_or("the load is closed")?;

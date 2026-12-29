@@ -1172,15 +1172,99 @@ fn a_load_its_owner_refuses_measures_no_scales() {
             assert!(e.contains(why), "{family} {name}: {e}");
             assert!(!table.parent().unwrap().exists(), "{family} {name}: a calibration was begun");
         }
-        // An admitted load begins one, on a card that tells its size and on no other. (The program of the
-        // children is this test program, which knows no --fp8-calibrate.)
+        // An admitted load begins one on a card that tells its size and on no other, and only on images that
+        // were checked. (The program of the children is this test program, which checks none.)
         use crate::engine::direct_hbm::{with_test_probes, TestFixture};
         let bare = TestFixture::from_cards(&[], Ok(None));
         let e = with_test_probes(bare, || load.prepare(&cfg).err().expect("prepared without a card"));
         assert!(e.contains("no card is on this machine"), "{family}: {e}");
         assert!(!table.parent().unwrap().exists(), "{family}: a calibration was begun without a card");
         let e = load.prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared without a table"));
-        assert!(e.contains("the FP8 calibration of") && e.contains("did not finish"), "{family}: {e}");
+        // (the one-lane plan of Qwen4 reads the kernel files, which are not here)
+        let why = if family == "q4" { "direct_embedp_gaudi2.o" } else { "the firmware images this program was started on" };
+        assert!(e.contains(why), "{family}: {e}");
+        let nic = root.path().join("nic");
+        fs::create_dir_all(&nic).unwrap();
+        let e = load.with_nic(Some(nic.clone())).prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared on no profile"));
+        let on_nic = format!("on the profile {}", nic.display());
+        // (and outside --serve it takes a profile for BF16 only)
+        assert!(e.contains(if family == "q4" { "--q4-direct-nic" } else { &on_nic }), "{family}: {e}");
+        let images = |nic| crate::engine::first_scales::check_images(&cfg, nic).unwrap_err();
+        let option = if family == "q4" { "Add --q4-direct-nic <" } else { "Add --direct-nic <" };
+        assert!(images(None).contains(option) && images(Some(nic.as_path())).contains(&on_nic), "{family}");
+        assert!(!table.parent().unwrap().exists(), "{family}: a calibration was begun on images nobody checked");
+    }
+}
+
+/// The process that measures the scales is started on the images of the load's own worker: its staged
+/// profile, else what a worker of the family has without one.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn scales_are_measured_on_the_images_of_the_worker() {
+    const ALONE: &str = "TEST_IMAGES_OF_A_CALIBRATION";
+    const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
+    if std::env::var_os(ALONE).is_none() {
+        // (what names images holds for the whole process)
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_DIRECT_STOCK_CONFIG")
+            .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let root = TempDir::new("images");
+    let stock = root.write("stock-sram.json", b"{}").display().to_string();
+    let routed = root.path().join("routed");
+    fs::create_dir_all(routed.join("images")).unwrap();
+    fs::write(routed.join("config.json"), "{}").unwrap();
+    let seen = root.path().join("seen");
+    let of = |dir: &str| vec![format!("{dir}/config.json"), format!("{dir}/images"), "-".into()];
+    let server = vec!["/server/config.json".to_string(), "/server/images".into(), "/server/debug".into()];
+    for (family, json, precision) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8),
+        ("q35", qwen35_dense_json().to_string(), WeightPrecision::Fp8),
+        ("q35moe", qwen35_moe_json().to_string(), WeightPrecision::Fp8),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        let started_on = |nic: Option<&Path>| -> Vec<String> {
+            let _ = fs::remove_file(&seen);
+            let e = crate::engine::first_scales::ensure_by(&cfg, Path::new("h6"), nic, false, || {
+                let mut run = gaudium_base::process::Command::new("/bin/sh");
+                let [a, b, c] = NAMES.map(|name| format!("${{{name}--}}"));
+                run.arg("-c").arg(format!("printf '%s\\n' \"{a}\" \"{b}\" \"{c}\" > '{}'; exit 3", seen.display()));
+                Ok(run)
+            })
+            .unwrap_err();
+            assert!(e.contains("exit status: 3"), "{family}: {e}");
+            fs::read_to_string(&seen).unwrap().lines().map(str::to_owned).collect()
+        };
+        // A staged profile is the only selection its process sees, whatever else is named.
+        assert_eq!(started_on(Some(Path::new("/staged"))), of("/staged"), "{family}");
+        assert_eq!(started_on(None), server, "{family}");
+        std::env::set_var("GAUDIUM_DIRECT_STOCK_CONFIG", &stock);
+        std::env::set_var("GAUDIUM_DIRECT_ROUTED_PROFILE", &routed);
+        assert_eq!(started_on(Some(Path::new("/staged"))), of("/staged"), "{family}");
+        let own = match family {
+            "q4" => server.clone(),
+            "q35moe" => of(routed.to_str().unwrap()),
+            _ => vec![stock.clone(), "-".into(), "/server/debug".into()],
+        };
+        assert_eq!(started_on(None), own, "{family}");
+        std::env::remove_var("GAUDIUM_DIRECT_STOCK_CONFIG");
+        std::env::remove_var("GAUDIUM_DIRECT_ROUTED_PROFILE");
     }
 }
 

@@ -635,11 +635,16 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
     apply_stock_config(cmd, path.as_deref().map(Path::new))
 }
 
-/// The setup of the card for one lane of a model of `spec` in a process of its own, beside a server that may
-/// name another for Qwen4, whose workers inherit it. What is returned must live until the process has ended.
+/// The setup of the card for one lane of a model of `spec` in a process of its own: the staged profile its
+/// worker gets (`nic`), else what a worker of its family without one gets, which for Qwen4 is what this
+/// process has. What is returned must live until the process has ended.
 // TODO(rusty-bends-overhaul): the same choice as the workers of these families make.
-pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
+pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec, nic: Option<&Path>) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
     use crate::model_spec::ModelFamily::Qwen4Moe;
+    if let Some(root) = nic {
+        profile_environment(cmd, root);
+        return Ok(None);
+    }
     match (spec.family == Qwen4Moe, spec.is_moe()) {
         (true, _) => Ok(None),
         (_, true) => routed_environment(cmd, 1),
