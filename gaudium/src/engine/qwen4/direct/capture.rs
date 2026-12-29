@@ -4,7 +4,7 @@
 use super::super::{Addrs, EngineConfig, ModelFamily, ModelSpec, Q4LoadGraphs, Q4Run, Qwen4Engine};
 use super::{combine, EXPERTS as SLOTS, MATRIX, OUT, ROW};
 use crate::engine::lm_head::LmHeadPrecision;
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 use g2cf_mme_desc::{K, N};
 use g2cf_proto::mme_indirect::is_valid_user_hbm_va;
 use std::path::PathBuf;
@@ -241,7 +241,7 @@ mod tests {
         let mut spec = spec_35b();
         assert!(Capture::supported(&cfg, &spec, true, Q4Run::Load));
         assert!(!Capture::supported(&cfg, &spec, false, Q4Run::Load));
-        assert!(!Capture::supported(&cfg, &spec, true, Q4Run::Plan));
+        assert!(!Capture::supported(&cfg, &spec, true, Q4Run::Launch { card_hbm_bytes: None }));
         spec.fp8_moe_experts = true;
         assert!(!Capture::supported(&cfg, &spec, true, Q4Run::Load));
         spec.fp8_moe_experts = false;

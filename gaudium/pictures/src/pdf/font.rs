@@ -1060,9 +1060,8 @@ fn is_symbol_font(base_font: &[u8]) -> bool {
 }
 
 /// The built-in metrics of the 14 standard fonts (data tables, see the header of the file).
-mod core14 {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/pdf-core14-metrics/metrics.rs"));
-}
+#[path = "../../../../third_party/pdf-core14-metrics/metrics.rs"]
+mod core14;
 
 /// One of the 14 standard fonts, as its built-in metrics know it.
 #[derive(Clone, Copy, Debug, PartialEq)]

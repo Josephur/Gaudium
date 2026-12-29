@@ -23,7 +23,7 @@ use crate::{
     },
     live_report::{LiveReporter, ProfileHandle},
     model_spec::ModelFamily,
-    synapse::ffi::SynDataType,
+    graph::DataType as SynDataType,
     verified::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
@@ -100,7 +100,7 @@ impl Proposals {
         cache: bool,
         tall: bool,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         self.layout_observed(model, ctx, cache, tall, crate::nic::options::get().observatory, super::nic::watched(model))
@@ -117,7 +117,7 @@ impl Proposals {
         observed: bool,
         watch: Option<u64>,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         self.layout_observed_steered(model, ctx, cache, tall, observed, watch, None)
@@ -138,7 +138,7 @@ impl Proposals {
         watch: Option<u64>,
         steer_layer: Option<usize>,
     ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        Vec<(u32, crate::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         let keep = |t: u32| t != 512 || tall || model.fp8_weights;
@@ -394,12 +394,6 @@ fn target(cfg: &EngineConfig, what: &str, scales: Scales) -> Reply<ModelSpec> {
         model.bf16_sites = crate::engine::fp8_pack::q3_scales(&path, &cfg.model_dir, &super::emitted(&model))
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
-        if model.is_moe() && !model.bf16_sites.is_empty() {
-            return Err(format!("{} keeps feed-forward blocks in BF16, which a model with routed experts cannot do", path.display()));
-        }
-        if let Some(site) = model.bf16_sites.iter().find(|s| !s.ends_with("_h2")) {
-            return Err(format!("{} keeps site {site} in BF16; this engine keeps only whole feed-forward blocks", path.display()));
-        }
     }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;

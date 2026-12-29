@@ -43,17 +43,20 @@ use crate::synapse::ffi::{SYN_SUCCESS, SynDeviceId, SynStreamHandle, SynapseApi,
 
 mod copy;
 mod probe;
+mod stream;
 
 #[cfg(test)]
 mod tests;
 
-pub use copy::stream_copy;
 pub use probe::probe;
+pub use stream::stream_copy;
 
 #[cfg(test)]
-use copy::{run_jobs, STREAM_MIN_BYTES};
+use copy::run_jobs;
 #[cfg(test)]
 use probe::probe_admission;
+#[cfg(test)]
+use stream::STREAM_MIN_BYTES;
 
 /// Buffers and bytes per buffer of the ring an engine keeps.
 pub const RING_BUFS: usize = 4;

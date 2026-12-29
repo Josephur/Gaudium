@@ -54,9 +54,26 @@ const SIGTERM: i32 = 15;
 /// `SIG_IGN` as `signal` takes it.
 const SIG_IGN: usize = 1;
 
-extern "C" {
+unsafe extern "C" {
     /// `signal(2)`; the handler is a function address or `SIG_IGN` / `SIG_DFL`.
     fn signal(sig: i32, handler: usize) -> usize;
+}
+
+/// Take ownership of child exits before the executable starts its first
+/// thread. An ignored SIGCHLD survives exec and makes the kernel discard
+/// exit statuses, releasing the child number before its owner can wait.
+/// Library users that spawn workers must likewise retain exclusive waits.
+/// TODO(rusty-bends-overhaul): a child retains its number until its own wait.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub fn claim_child_exits() -> std::io::Result<()> {
+    const SIGCHLD: i32 = 17;
+    const SIG_DFL: usize = 0;
+    // SAFETY: use the default disposition, never a Rust function pointer.
+    if unsafe { signal(SIGCHLD, SIG_DFL) } == usize::MAX {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[allow(unsafe_code)]
@@ -66,8 +83,11 @@ fn set_handlers() {
     #[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
     // SAFETY: the handler only performs async-signal-safe atomic operations.
     unsafe {
-        signal(SIGINT, on_term_signal as extern "C" fn(i32) as usize);
-        signal(SIGTERM, on_term_signal as extern "C" fn(i32) as usize);
+        // The signal ABI takes either a C function address or a sentinel word.
+        // The transmute checks the word and C function pointer sizes at compile time.
+        let handler = std::mem::transmute::<extern "C" fn(i32), usize>(on_term_signal);
+        signal(SIGINT, handler);
+        signal(SIGTERM, handler);
     }
 }
 
@@ -160,18 +180,51 @@ impl Drop for LoadStopClaim {
 }
 
 /// Sends SIGTERM to `child` once it catches the signal, and returns whether it was sent. Before
-/// that the signal would end it without the clean way out its handler leads to.
+/// that the signal would end it without the clean way out its handler leads to. A status that cannot
+/// be read (for example, when no free descriptor is available) is no word on the handler: nothing is
+/// sent, and the caller asks again or learns from the child itself that it is ready.
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
-#[allow(unsafe_code)]
-pub fn stop_child(child: &std::process::Child) -> bool {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+pub fn stop_child(child: &mut crate::process::Child) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
+    catches(&status, SIGTERM) && terminate_child(child)
+}
+
+/// Sends SIGTERM to `child` whether or not it handles it, and returns whether it was sent. False: it
+/// has ended, or the signal could not be sent now. An owner that still has the child asks again.
+/// The queue and the vision runner use it, and owners of a worker that said it has its handler.
+/// Use [`stop_child`] for a worker that has not.
+// TODO(rusty-bends-overhaul): the signal reaches the original child or nobody, whoever else collects children.
+pub fn terminate_child(child: &mut crate::process::Child) -> bool {
+    #[cfg(feature = "openrattle-native")]
+    {
+        // The launch handle stays bound to this child even if the kernel
+        // reaps it between a status check and this signal.
+        child.terminate().is_ok()
     }
-    let pid = child.id();
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    // SAFETY: `kill` takes two integers. The caller owns the child and has not reaped it (it has
-    // no other way to lose the pid), so the pid cannot belong to another process.
-    catches(&status, SIGTERM) && unsafe { kill(pid as i32, SIGTERM) } == 0
+    // Also check the cached status. A second call after wait must not
+    // use the number again, even if another process has acquired it.
+    #[cfg(all(not(feature = "openrattle-native"), feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    {
+        // (behind a panic the guard collects children too)
+        crate::panic_guard::terminate(child.id(), || matches!(child.try_wait(), Ok(None)))
+    }
+    #[cfg(not(any(
+        feature = "openrattle-native",
+        all(feature = "rattle", target_os = "linux", target_arch = "x86_64")
+    )))]
+    #[allow(unsafe_code)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        // SAFETY: kill takes two integers. We own the wait exclusively and
+        // claimed child exits before spawning. Even a simultaneous exit
+        // leaves the number assigned until we wait.
+        unsafe { kill(child.id() as i32, SIGTERM) == 0 }
+    }
 }
 
 /// Whether a process with this `/proc/<pid>/status` has a handler of its own for `sig`.
@@ -195,7 +248,7 @@ pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
         events: i16,
         revents: i16,
     }
-    extern "C" {
+    unsafe extern "C" {
         fn poll(fds: *mut PollFd, nfds: std::ffi::c_ulong, timeout: i32) -> i32;
     }
     const POLLIN: i16 = 0x001;
@@ -275,7 +328,7 @@ mod tests {
 
     #[allow(unsafe_code)]
     fn libc_dup(fd: i32) -> i32 {
-        extern "C" {
+        unsafe extern "C" {
             fn dup(fd: i32) -> i32;
         }
         // SAFETY: `dup` on a descriptor the caller keeps open

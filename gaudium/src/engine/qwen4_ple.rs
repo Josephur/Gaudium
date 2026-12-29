@@ -42,7 +42,7 @@ pub(crate) enum FileAdvice {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
-    extern "C" {
+    unsafe extern "C" {
         fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     }
     if let (Ok(off), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) {
@@ -303,7 +303,7 @@ pub(crate) fn direct_ple_requested_bytes(model_dir: &Path, ple_tier: Option<PleT
 /// `direct_host::tell`, falling back `auto` to `nvme` when the shared policy keeps the table on
 /// disk. Returns a borrowed or adjusted `EngineConfig` to send to the worker.
 pub(crate) fn tell_worker_ple<'a>(
-    cmd: &mut std::process::Command,
+    cmd: &mut gaudium_base::process::Command,
     cfg: &'a crate::engine::EngineConfig,
     is_qwen4: bool,
 ) -> std::borrow::Cow<'a, crate::engine::EngineConfig> {
@@ -1539,6 +1539,7 @@ fn ngram_rows_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::test_dir::write_st;
     use std::path::PathBuf;
 
     #[test]
@@ -1804,27 +1805,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    /// A safetensors file of `(name, dtype, shape, bytes)` tensors.
-    fn write_st(path: &Path, tensors: &[(String, &str, Vec<u64>, Vec<u8>)]) {
-        let mut header = Vec::new();
-        let mut data = Vec::new();
-        for (name, dtype, shape, bytes) in tensors {
-            let beg = data.len();
-            data.extend_from_slice(bytes);
-            let dims: Vec<String> = shape.iter().map(u64::to_string).collect();
-            header.push(format!(
-                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{beg},{}]}}",
-                dims.join(","),
-                data.len()
-            ));
-        }
-        let h = format!("{{{}}}", header.join(","));
-        let mut out = (h.len() as u64).to_le_bytes().to_vec();
-        out.extend_from_slice(h.as_bytes());
-        out.extend_from_slice(&data);
-        std::fs::write(path, out).unwrap();
     }
 
     /// The BF16 value stored at (row, col): a pattern that names its row.

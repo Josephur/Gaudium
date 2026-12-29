@@ -7,7 +7,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, Stdio};
+use gaudium_both::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -68,20 +68,11 @@ fn hello(codec: MediaCodec, most: (u32, u32)) -> Vec<u8> {
     [&most.0.to_le_bytes()[..], &most.1.to_le_bytes(), &memory(most).to_le_bytes(), &[u8::from(codec == MediaCodec::Hevc)]].concat()
 }
 
-/// The program that becomes the decoder: the one that runs the engine's child entries, never
-/// whichever program happens to hold this library.
-#[cfg(not(test))]
-fn program() -> Result<Command, String> {
+/// The program that becomes the decoder, told so by `argument`: the one that runs the engine's child
+/// entries, never whichever program happens to hold this library.
+fn program(argument: &str) -> Result<Command, String> {
     let mut c = gaudium_base::child_program::command()?;
-    c.arg(ARGUMENT);
-    Ok(c)
-}
-
-/// In a test the decoder is one of this test program's own tests.
-#[cfg(test)]
-fn program() -> Result<Command, String> {
-    let mut c = Command::new("/proc/self/exe");
-    tests::as_decoder(&mut c, "good");
+    c.arg(argument);
     Ok(c)
 }
 
@@ -259,7 +250,7 @@ pub(crate) fn decode_track<T: Clone + Send>(
     stop: &dyn Fn() -> Option<String>,
 ) -> Result<Vec<T>, String> {
     let open = |gone: &dyn Fn() -> bool| -> Result<Box<dyn Pictures>, String> {
-        Ok(Box::new(Decoder::spawn(program()?, track.codec, largest(track), (track.width, track.height), gone)?))
+        Ok(Box::new(Decoder::spawn(program(ARGUMENT)?, track.codec, largest(track), (track.width, track.height), gone)?))
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = processes(memory(largest(track)), HostMemory::read().available(), threads)?;
@@ -316,101 +307,13 @@ fn work(before: impl FnOnce(&mut UnixStream)) -> std::io::Result<()> {
     }
 }
 
+/// What a test does with real decoder processes.
+#[cfg(feature = "test-support")]
+pub mod trial;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(super) fn as_decoder(c: &mut Command, how: &str) {
-        c.args(["--exact", "soft::process::tests::as_a_process", "--nocapture", "--test-threads=1", "--ignored", how]);
-    }
-
-    /// This test binary as a decoder process. `how` is what the process does before its first answer.
-    fn started(how: &str) -> Result<Decoder, String> {
-        let mut c = Command::new("/proc/self/exe");
-        as_decoder(&mut c, how);
-        Decoder::spawn(c, MediaCodec::H264, (1920, 1088), (1920, 1080), &|| false)
-    }
-
-    /// The child of the tests below.
-    #[test]
-    #[ignore = "started by the other tests of this module"]
-    fn as_a_process() {
-        let args: Vec<String> = std::env::args().collect();
-        let how = args.last().unwrap().clone();
-        let _ = work(|link| match how.as_str() {
-            "hang" => loop {
-                std::hint::spin_loop();
-            },
-            "file" => drop(std::fs::File::open("/etc/hostname")),
-            "connect" => drop(std::net::TcpStream::connect("127.0.0.1:9")),
-            "thread" => drop(std::thread::Builder::new().spawn(|| {})),
-            "program" => drop(Command::new("/bin/true").spawn()),
-            "memory" => {
-                let mut all = Vec::new();
-                for _ in 0..64 {
-                    all.push(vec![1u8; 64 << 20]);
-                }
-                let _ = link.write_all(&[READY, all.len() as u8]);
-            }
-            "wrong" => drop(link.write_all(&[READY, PICTURE, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0, 0])),
-            _ => {}
-        });
-        std::process::exit(0);
-    }
-
-    fn is_there(pid: u32) -> bool {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
-
-    #[test]
-    fn a_process_that_leaves_its_room_ends() {
-        assert!(started("good").is_ok());
-        for how in ["file", "connect", "thread", "program", "memory"] {
-            assert!(started(how).is_err_and(|e| e.contains("stopped")), "{how}");
-        }
-    }
-
-    #[test]
-    fn a_process_that_hangs_is_ended_and_really_gone() {
-        let t = Instant::now();
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        ours.set_read_timeout(Some(POLL)).unwrap();
-        let mut c = Command::new("/proc/self/exe");
-        c.args(["--exact", "soft::process::tests::as_a_process", "--nocapture", "--test-threads=1", "--ignored", "hang"]);
-        let child = c.stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let pid = child.id();
-        let mut d = Decoder { child, link: ours, most: (64, 64), size: (64, 64) };
-        d.send(&hello(MediaCodec::H264, (64, 64)), Instant::now() + START_LIMIT, &|| false).unwrap();
-        assert!(d.byte(Instant::now() + Duration::from_secs(1), &|| false).unwrap_err().contains("too long"));
-        assert!(d.byte(Instant::now() + START_LIMIT, &|| true).unwrap_err().contains("not wanted"));
-        assert!(is_there(pid));
-        drop(d);
-        assert!(!is_there(pid));
-        assert!(t.elapsed() < Duration::from_secs(9));
-    }
-
-    #[test]
-    fn a_video_is_decoded_in_a_process_of_its_own() {
-        use crate::soft::{small_video, CAVLC};
-        let (track, mut file) = small_video([90, 60], &CAVLC);
-        let grey = |y: u8| nv12_to_rgb8(&[vec![y; 1024], vec![128; 512]].concat(), 32, 32, 32, Colour { matrix: YuvMatrix::Bt601, full: false }).unwrap();
-        let _turn = turn(&|| false).unwrap();
-        let all = decode_track(&track, &file, &[1, 0], &Ok, &|| None).unwrap();
-        assert_eq!(all.iter().map(|p| (p.width, p.height)).collect::<Vec<_>>(), [(32, 32); 2]);
-        assert!(all[0].data == grey(60) && all[1].data == grey(90));
-        // Given up, and damaged: the other key frame can still be had.
-        assert_eq!(decode_track(&track, &file, &[0], &Ok, &|| Some("enough".into())).unwrap_err(), "enough");
-        // (the slice header: samples may have any value)
-        file[5..14].fill(0);
-        assert!(decode_track(&track, &file, &[0], &Ok, &|| None).unwrap_err().starts_with("frame 0: "));
-        assert!(decode_track(&track, &file, &[1], &Ok, &|| None).unwrap()[0].data == grey(60));
-        // The same in HEVC.
-        let (track, mut file) = crate::soft::small_hevc([90, 60]);
-        let all = decode_track(&track, &file, &[1, 0], &Ok, &|| None).unwrap();
-        assert!(all.len() == 2 && all[0].data == grey(60) && all[1].data == grey(90));
-        file[6..12].fill(0);
-        assert!(decode_track(&track, &file, &[0], &Ok, &|| None).unwrap_err().starts_with("frame 0: "));
-    }
 
     // TODO(rusty-bends-overhaul): see `decodes`.
     #[test]
@@ -433,31 +336,5 @@ mod tests {
         assert_eq!(processes(memory((4096, 4096)), 64 * GIB, 32), Ok(2));
         assert_eq!(processes(4 * GIB, 5 * GIB, 32), Ok(1));
         assert!(processes(GIB, GIB - 1, 32).is_err());
-    }
-
-    #[test]
-    fn a_wrong_answer_is_not_believed() {
-        let mut d = started("wrong").unwrap();
-        assert!(d.answer(Instant::now() + START_LIMIT, &|| false).unwrap_err().contains("wrong answer"));
-    }
-
-    #[test]
-    fn no_handle_of_the_server_goes_along() {
-        // A handle that is not marked to be closed: what a library of the server might leave open.
-        let path = std::env::temp_dir().join(format!("gaudium-decoder-lock-{}", std::process::id()));
-        let file = std::fs::File::create(&path).unwrap();
-        sandbox::keep_on_exec(&file).unwrap();
-        file.lock().unwrap();
-        let d = started("good").unwrap();
-        drop(file);
-        // The lock is free although the decoder is still there. (A process that another test starts at this
-        // moment has it until it closes its handles, too.)
-        let (again, t) = (std::fs::File::open(&path).unwrap(), Instant::now());
-        while again.try_lock().is_err() {
-            assert!(t.elapsed() < START_LIMIT, "the decoder holds the lock");
-            std::thread::sleep(POLL);
-        }
-        std::fs::remove_file(&path).unwrap();
-        drop(d);
     }
 }

@@ -876,55 +876,12 @@ mod cases {
             assert!(e_routes.contains("--draft-block"), "g4 routes_of: {e_routes}");
         }
 
-        // 6. Mixed server where an actual non-Direct 1-lane SynapseAI Qwen3 DSpine sibling
-        // (`"wave"`) honours `--draft-block 8 --draft-lookup 4`: the Direct alias drops global
-        // steering cleanly, still refuses explicit per-model `--draft-lookup a=4`, and accepts
-        // `--draft-lookup a=0`. Conversely, if `"wave"` cannot honour those flags (2-lane or K=0),
-        // global steering is refused before calibration and route planning.
+        // 6. An alias's own rows are refused as the server's are.
         {
-            let make_mixed = |wave_lanes: u64, wave_drafter: Option<PathBuf>| {
-                let mut cfg = make_cfg(2, WeightPrecision::Bf16);
-                cfg.models.push(ModelSpecEntry { id: "wave".into(), dir: dir.clone() });
-                cfg.per_model.push((
-                    "wave".into(),
-                    ModelRunOptions {
-                        draft_model: wave_drafter,
-                        precision: Some(WeightPrecision::Bf16),
-                        parallel: Some(wave_lanes),
-                        max_ctx: Some(wave_lanes * 8192),
-                        ..Default::default()
-                    },
-                ));
-                cfg
-            };
-
-            let mut ok_mixed = make_mixed(1, Some(drafter.clone()));
-            ok_mixed.draft_step.draft_block = Some(8);
-            ok_mixed.draft_step.draft_lookup = Some(4);
-            check_q3(&mut ok_mixed).unwrap();
-
-            let mut explicit = make_mixed(1, Some(drafter.clone()));
-            explicit.per_model[0].1.draft_lookup = Some(4);
-            let err = check_q3(&mut explicit).unwrap_err();
-            assert!(err.contains("--draft-lookup"), "mixed own lookup=4: {err}");
-
-            let mut opt_out = make_mixed(1, Some(drafter.clone()));
-            opt_out.draft_step.draft_lookup = Some(4);
-            opt_out.per_model[0].1.draft_lookup = Some(0);
-            check_q3(&mut opt_out).unwrap();
-
-            // Incompatible non-Direct siblings (2-lane DSpine or 1-lane K=0) cannot honour
-            // `--draft-block 8 --draft-lookup 4`, so the server refuses them.
-            for (label, wave_lanes, wave_drafter) in [
-                ("2-lane graph sibling", 2, Some(drafter.clone())),
-                ("K=0 graph sibling", 1, None),
-            ] {
-                let mut bad_mixed = make_mixed(wave_lanes, wave_drafter);
-                bad_mixed.draft_step.draft_block = Some(8);
-                bad_mixed.draft_step.draft_lookup = Some(4);
-                let err = check_q3(&mut bad_mixed).unwrap_err();
-                assert!(err.contains("--draft-block"), "{label}: {err}");
-            }
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16);
+            cfg.per_model[0].1.draft_lookup = Some(4);
+            let err = check_q3(&mut cfg).unwrap_err();
+            assert!(err.contains("--draft-lookup"), "own lookup=4: {err}");
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1023,7 +980,6 @@ mod cases {
             max_ctx: 262_144,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -1072,7 +1028,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -1108,13 +1063,10 @@ mod cases {
             vision_plan_of(&cfg, "plain", &dir, 4096),
             Some((4096, 4096 - 128, card))
         );
-        // what a load and the off-card build are configured with
+        // The Direct load keeps the image budget without requesting any graph builds.
         let (q, _) = engine_config_of(&cfg, "ds", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
-        assert_eq!(q.vision_precompile, vec![4096]);
-        assert!(
-            q.vision_cache_sizes.contains(&4032) && q.vision_cache_sizes.iter().all(|&n| n <= 4096)
-        );
+        assert!(q.vision_precompile.is_empty());
         let (q, _) = engine_config_of(&cfg, "mtp", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
         // what requests may carry
@@ -1141,7 +1093,7 @@ mod cases {
             vision_plan_of(&cfg, "big", &dir, 262_144),
             Some((8192, 16_384, card))
         );
-        // host-vision per model: native patch cap (65536), no precompiled card ViT recipes
+        // host-vision per model: native patch cap (65536), no card tower
         cfg.per_model.push((
             "host_auto".into(),
             opt(&|o| o.vision_device = Some(host)),
@@ -1165,7 +1117,6 @@ mod cases {
         assert_eq!(qh.vision_device, host);
         assert_eq!(qh.vision_max_patches, 65_536);
         assert!(qh.vision_precompile.is_empty());
-        assert!(qh.vision_cache_sizes.is_empty());
         let serve_h = vision_serve_of(&cfg, "host_auto", &dir, 262_144)
             .unwrap()
             .unwrap();
@@ -1249,7 +1200,6 @@ mod cases {
             max_ctx: 524_288,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -1294,7 +1244,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 4,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -1507,7 +1456,7 @@ mod cases {
         let jobs = vec![job(1, Some(vec![image]), None), job(2, None, Some(vec![clip]))];
         let mut feed = join_lanes(&h.state, 0, jobs, None, &|| false).unwrap();
         // After admission, leave both generations unread until their senders have finished.
-        await_recipe_case("lane session blocked on the reader", || h.state.lanes.sessions() == 0);
+        wait_until("lane session blocked on the reader", || h.state.lanes.sessions() == 0);
         for (i, text) in replies.iter().enumerate() {
             assert!(matches!(feed.recv(), Some((r, LaneOut::Started { .. })) if r == i));
             let ids = h.state.models[0].tokenizer.encode(text, true);
@@ -1628,15 +1577,15 @@ mod cases {
                 // of thread start time or the short collection window.
                 h.state.turns.set_gate(true);
                 let left = send_raw(&h.state, PATH, &body(0, seed, steps[0]));
-                await_recipe_case("first image ticket", || images.waiting(id) == 1);
+                wait_until("first image ticket", || images.waiting(id) == 1);
                 let right = send_raw(&h.state, PATH, &body(1, seed + 1, steps[1]));
-                await_recipe_case("second image ticket", || images.waiting(id) == 2);
+                wait_until("second image ticket", || images.waiting(id) == 2);
                 assert_eq!(h.post(PATH, &body(0, 99, 1)).0, 400);
                 assert_eq!(h.post(PATH, &body(0, 99, steps[0])).0, 503);
                 h.state.turns.set_gate(false);
                 let pair = |step| Pair(step, [130, 273], true, true);
                 if interrupt {
-                    await_recipe_case("second paired projection", || {
+                    wait_until("second paired projection", || {
                         probe.events.lock().unwrap().contains(&pair(1))
                     });
                     let slots = h.get("/slots").1;
@@ -1646,7 +1595,7 @@ mod cases {
                     read(left, seed, steps[0]);
                 }
                 read(right, seed + 1, steps[1]);
-                await_recipe_case("release image slots", || images.slots() == "[]");
+                wait_until("release image slots", || images.slots() == "[]");
                 let trace = std::mem::take(&mut *probe.events.lock().unwrap());
                 let mut expected = vec![];
                 if interrupt {

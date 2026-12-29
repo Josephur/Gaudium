@@ -532,15 +532,17 @@ impl DirectPlan {
     /// Effective Qwen4 Direct options for this plan (explicit override or default schedule).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn resolved_qwen4_options(&self) -> Result<super::qwen4::direct::Options, String> {
+        use super::qwen4::direct::Options;
         if let Some(options) = self.specializations.qwen4_options {
             return Ok(options);
         }
-        let diagnostic = self.specializations.qwen4_save_readout.is_some()
-            || self.cfg.q4_save_prefill.is_some()
-            || self.cfg.q4_resume_prefill.is_some()
-            || !self.cfg.step.profile.is_empty()
-            || self.nic.is_some();
-        super::qwen4::direct::Options::choose(None, None, diagnostic)
+        let diagnostic = Options::TOKEN.diagnostic(
+            &self.cfg,
+            self.specializations.qwen4_save_readout.is_some(),
+            self.cfg.q4_resume_prefill.is_some(),
+            self.nic.is_some(),
+        );
+        Options::choose(None, None, diagnostic.is_some())
     }
 
     /// Computes the offline HBM reservation (bytes) for this Direct plan without opening any card.
@@ -1107,15 +1109,6 @@ impl GenEngine for EditedEngine {
     }
     fn steer_patch(&self) -> Option<Arc<crate::steer::Steering>> {
         self.engine.steer_patch()
-    }
-    fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        self.engine.decode_recipes()
-    }
-    fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        self.engine.prepare_decode_recipe(job)
     }
     fn idle_work(&mut self, waiting: &dyn Fn() -> u64) {
         self.engine.idle_work(waiting)

@@ -60,6 +60,7 @@ use crate::live_report::LiveReporter;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::sampler::{sample_row, SampleParams};
 use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
+use crate::graph::GraphBuilder as NeutralGraph;
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
 use crate::synapse::ops::u32_params;
@@ -636,19 +637,6 @@ fn ik_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> 
     (tv, t, step_bucket((pos + t).div_ceil(IK_CHUNK), max_chunks))
 }
 
-/// Every `(tile width, KV-chunk bucket)` a prefill of a prompt of up to `max_ctx` rows asks for,
-/// from any row prefix reuse leaves it at.
-fn ik_prefill_keys(max_ctx: u64, tile: u64, max_chunks: u64) -> std::collections::BTreeSet<(u64, u64)> {
-    crate::engine::prefill_shapes::every_prompt(
-        max_ctx,
-        crate::engine::prefill_shapes::Starts::Any { cap: tile },
-        |pos, left| {
-            let (tv, t, nch) = ik_tile_at(pos, left, tile, max_ctx, max_chunks);
-            (tv, (t, nch))
-        },
-    )
-}
-
 // ============================================================================
 // Pure graph builders (host-testable without the card)
 // ============================================================================
@@ -659,7 +647,7 @@ fn f32_bits(v: f32) -> u32 {
 
 /// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
 fn ik_attn_linear_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -681,7 +669,7 @@ fn ik_attn_linear_as(
 
 /// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
 fn ik_attn_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -694,7 +682,7 @@ fn ik_attn_linear(
 
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
 fn ik_linear_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -715,7 +703,7 @@ fn ik_linear_as(
 
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
 fn ik_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -728,7 +716,7 @@ fn ik_linear(
 
 /// A second view of `x` with other dims (no data moves: a workspace tensor behind a reshape).
 fn ik_view(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     name: &str,
     dtype: SynDataType,
@@ -742,7 +730,7 @@ fn ik_view(
 /// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
 /// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
 fn ik_linear_f32_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -765,7 +753,7 @@ fn ik_linear_f32_as(
 /// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
 /// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
 fn ik_linear_f32(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -776,23 +764,31 @@ fn ik_linear_f32(
     ik_linear_f32_as(gb, x, w_name, k, n, t, y_name, true)
 }
 
-fn record_elfs(gb: &mut GraphBuilder, elf_hashes: &[(String, String)]) {
+fn record_elfs(gb: &mut NeutralGraph, elf_hashes: &[(String, String)]) {
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
 }
 
-fn ik_graph(name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(name);
+fn ik_graph_ir(name: String, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = NeutralGraph::new(name);
     record_elfs(&mut gb, elf_hashes);
     gb
 }
 
-fn ik_graph_for(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph(name, elf_hashes);
+fn ik_graph_for_ir(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir(name, elf_hashes);
     gb.set_fp8_weights(d.fp8);
     gb.set_noreuse(d.fp8);
     gb
+}
+
+fn ik_graph(name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    ik_graph_ir(name, elf_hashes).into()
+}
+
+fn ik_graph_for(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    ik_graph_for_ir(d, name, elf_hashes).into()
 }
 
 /// Where one application's inputs and state come from.
@@ -820,7 +816,7 @@ struct IkIo<'a> {
 /// projected from the normalised pair `[h | m]` through the rank-`rank` bottleneck.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_gate(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     which: &str,
@@ -871,7 +867,7 @@ fn ik_lane_pfx(lanes: usize, j: usize, apfx: &str) -> String {
 }
 
 /// The `own` rows of every lane of `x`, `width` values each.
-fn ik_lane_rows(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, width: u64, own: u64, lanes: usize, name: &str) -> Vec<TensorId> {
+fn ik_lane_rows(gb: &mut NeutralGraph, x: TensorId, dt: SynDataType, width: u64, own: u64, lanes: usize, name: &str) -> Vec<TensorId> {
     if lanes == 1 {
         return vec![x];
     }
@@ -881,12 +877,12 @@ fn ik_lane_rows(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, width: u64,
 }
 
 /// What a lane makes of rows that [`ik_lanes_joined`] puts together.
-fn ik_lane_part(gb: &mut GraphBuilder, lanes: usize, name: &str, dt: SynDataType, dims: &[u64]) -> TensorId {
+fn ik_lane_part(gb: &mut NeutralGraph, lanes: usize, name: &str, dt: SynDataType, dims: &[u64]) -> TensorId {
     if lanes == 1 { gb.add_persistent_tensor(name, dt, dims) } else { gb.add_intermediate(name, dt, dims) }
 }
 
 /// The lanes' rows behind one another as `name`, `rows` in all.
-fn ik_lanes_joined(gb: &mut GraphBuilder, parts: &[TensorId], dt: SynDataType, width: u64, rows: u64, name: &str) -> TensorId {
+fn ik_lanes_joined(gb: &mut NeutralGraph, parts: &[TensorId], dt: SynDataType, width: u64, rows: u64, name: &str) -> TensorId {
     if let [one] = parts {
         return *one;
     }
@@ -900,7 +896,7 @@ fn ik_lanes_joined(gb: &mut GraphBuilder, parts: &[TensorId], dt: SynDataType, w
 /// layer's weights.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_attention(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     l: &str,
     a: &str,
@@ -926,7 +922,7 @@ fn append_ik_attention(
 // reads a score or probability of the other.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_attention_halved(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     l: &str,
     a: &str,
@@ -963,7 +959,7 @@ fn append_ik_attention_halved(
 /// tile needs is named by the second prefix, what the parts have in turn and the caches by the first.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_scores(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     l: &str,
     [a, own]: [&str; 2],
@@ -1111,7 +1107,7 @@ fn append_ik_scores(
 }
 
 /// The heads of the rows [`append_ik_scores`] left the sums and statistics of, over `nchx` pages.
-fn append_ik_combine(gb: &mut GraphBuilder, d: &IkDims, a: &str, [ao_part, stats]: [TensorId; 2], [qx, sink]: [TensorId; 2], core: TensorId, nchx: u64) {
+fn append_ik_combine(gb: &mut NeutralGraph, d: &IkDims, a: &str, [ao_part, stats]: [TensorId; 2], [qx, sink]: [TensorId; 2], core: TensorId, nchx: u64) {
     let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
     comb_params.extend(d.sink_off.map(|o| o as u32));
     if d.kv_fp8 {
@@ -1136,7 +1132,7 @@ pub(crate) fn value_rows(kv: u64, queries: u64) -> Attend {
 /// The products `names[0]` of the probabilities `p` of `t` tokens, of `b` heads and pages, with such values
 /// `v`, into `names[1]`: a row of a shared product is as wide as its heads, and holds something in its own
 /// head's place alone.
-fn append_ik_values(gb: &mut GraphBuilder, of: Attend, names: [&str; 2], [p, v]: [TensorId; 2], t: u64, b: u64) -> Result<TensorId, String> {
+fn append_ik_values(gb: &mut NeutralGraph, of: Attend, names: [&str; 2], [p, v]: [TensorId; 2], t: u64, b: u64) -> Result<TensorId, String> {
     let rows = u32::try_from(t).map_err(|_| format!("{}: {t} rows", names[0]))?;
     let y = gb.add_persistent_tensor(names[1], SynDataType::Float, &[128 * of.joint(rows), of.heads.queries * t, b]);
     gb.add_node(IK_VALUES, names[0], &[p, v], &[y], &u32_params(&[rows]));
@@ -1156,7 +1152,7 @@ fn append_ik_values(gb: &mut GraphBuilder, of: Attend, names: [&str; 2], [p, v]:
 /// out = bf16(r + conv(experts(norm(h))))
 /// ```
 fn append_ik_app(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     kind: IkKind,
@@ -1486,7 +1482,7 @@ fn append_ik_app(
 /// The experts as one node: the pass of `direct_experts::pieces` over the layer's expanded banks.
 /// A step and a prompt tile of any width build the same one, so they compute the same bits.
 fn append_ik_pieced_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     h2: TensorId,
@@ -1545,7 +1541,7 @@ const IK_BANK_SCALE: &str = "s";
 /// routing (zero for an unselected expert). The weights read are the ones the routed kernels read.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_dense_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     fmt: packer::IkExpertFmt,
@@ -1619,7 +1615,7 @@ impl IkDims {
 }
 
 /// Appends the normed embedding gather: `x0 = norm(table[id])`.
-fn append_ik_embed(gb: &mut GraphBuilder, d: &IkDims, ids: &[TensorId], t: u64) -> TensorId {
+fn append_ik_embed(gb: &mut NeutralGraph, d: &IkDims, ids: &[TensorId], t: u64) -> TensorId {
     let bf = SynDataType::Bf16;
     let table = gb.get_or_add_persistent_tensor("embed", bf, &[d.hid, d.vocab_in]);
     let w = gb.get_or_add_persistent_tensor("w_embed", bf, &[d.hid]);
@@ -1642,7 +1638,7 @@ fn append_ik_embed(gb: &mut GraphBuilder, d: &IkDims, ids: &[TensorId], t: u64) 
 
 /// Appends the final mix of the block states and the last layer's output, and the final norm.
 fn append_ik_final(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     states: [TensorId; 4],
     x: TensorId,
@@ -1675,7 +1671,7 @@ fn append_ik_final(
 /// Appends the readout: logits over the padded unembedding and the arg-max over the rows the
 /// model can emit. (The logit soft cap is monotonic: the greedy token needs no cap; a sampled
 /// request uses [`append_ik_head_samp`].)
-fn append_ik_head(gb: &mut GraphBuilder, d: &IkDims, h_final: TensorId, t: u64) -> (TensorId, TensorId) {
+fn append_ik_head(gb: &mut NeutralGraph, d: &IkDims, h_final: TensorId, t: u64) -> (TensorId, TensorId) {
     let logits = ik_linear(gb, h_final, "W_head", d.hid, d.vocab_pad, t, "logits");
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, t]);
     gb.add_node(
@@ -1691,7 +1687,7 @@ fn append_ik_head(gb: &mut GraphBuilder, d: &IkDims, h_final: TensorId, t: u64) 
 /// On-card softcap + Gumbel-max readout: masks `[vocab_out..vocab_pad)` to `-MAX_BF16` and
 /// samples row `r` at sequence index `base[0] + off + r` (`role = 0`).
 fn append_ik_head_samp(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     h_final: TensorId,
     t: u64,
@@ -1721,6 +1717,17 @@ fn four(states: &[TensorId], fill: TensorId) -> [TensorId; 4] {
     out
 }
 
+/// Neutral fallible monolithic decode step builder (`crate::graph::GraphBuilder`).
+pub(crate) fn try_build_step_graph_ir(
+    d: &IkDims,
+    lmax: u64,
+    nch: u64,
+    t: u64,
+    elf_hashes: &[(String, String)],
+) -> Result<NeutralGraph, String> {
+    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, false, 1)
+}
+
 /// Fallible monolithic decode step builder (`try_*` avoids panicking on unvalidated dims).
 pub fn try_build_step_graph(
     d: &IkDims,
@@ -1729,13 +1736,13 @@ pub fn try_build_step_graph(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, false, 1)
+    try_build_step_graph_ir(d, lmax, nch, t, elf_hashes).map(Into::into)
 }
 
 /// The step of `lanes` streams with `t` rows each. What a stream alone has is named with its place
 /// (`s0_A7_kring`, `s0_ids`, `s0_cursor`); the rows of the other tensors are the streams' behind one
 /// another. The nodes over them are those of one stream's step, so its rows get the same bits.
-pub(crate) fn try_build_lanes_step_graph(d: &IkDims, lmax: u64, nch: u64, t: u64, lanes: usize) -> Result<GraphBuilder, String> {
+pub(crate) fn try_build_lanes_step_graph(d: &IkDims, lmax: u64, nch: u64, t: u64, lanes: usize) -> Result<NeutralGraph, String> {
     try_build_step_graph_inner(d, lmax, nch, t, &[], false, lanes)
 }
 
@@ -1747,7 +1754,7 @@ pub fn try_build_step_graph_samp(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, true, 1)
+    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, true, 1).map(Into::into)
 }
 
 /// Monolithic decode step `g_ik_step_T{t}_C{nch}`: embedding, every layer application, the final
@@ -1783,11 +1790,11 @@ fn try_build_step_graph_inner(
     elf_hashes: &[(String, String)],
     sampled: bool,
     lanes: usize,
-) -> Result<GraphBuilder, String> {
+) -> Result<NeutralGraph, String> {
     if lanes == 0 || (sampled && lanes > 1) {
         return Err("a step of no lanes, or one that samples for several".into());
     }
-    let mut gb = ik_graph_for(
+    let mut gb = ik_graph_for_ir(
         d,
         format!(
             "g_ik_{}{}{}_T{t}_C{nch}_A{}",
@@ -1863,26 +1870,31 @@ fn try_build_step_graph_inner(
     Ok(gb)
 }
 
-/// Prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
-pub fn build_embed_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph(format!("g_ik_embed_T{t}"), elf_hashes);
+/// Neutral prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
+pub(crate) fn build_embed_graph_ir(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir(format!("g_ik_embed_T{t}"), elf_hashes);
     let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
     let _ = append_ik_embed(&mut gb, d, &[ids], t);
     gb
 }
 
+/// Prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
+pub fn build_embed_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_embed_graph_ir(d, t, elf_hashes).into()
+}
+
 /// The first position of the second half of a prompt tile whose attention runs in halves.
 pub(crate) const SECOND_HALF: &str = "cursor_half";
 
-/// Fallible generic single-application prefill recipe builder (`try_*`).
-pub fn try_build_app_graph(
+/// Neutral fallible generic single-application prefill graph builder.
+pub(crate) fn try_build_app_graph_ir(
     d: &IkDims,
     kind: IkKind,
     t: u64,
     lmax: u64,
     nch: u64,
     elf_hashes: &[(String, String)],
-) -> Result<GraphBuilder, String> {
+) -> Result<NeutralGraph, String> {
     let mut name = if kind.sliding {
         format!("g_ik_{}_T{t}", kind.tag())
     } else {
@@ -1898,7 +1910,7 @@ pub fn try_build_app_graph(
     if d.kv_fp8 {
         name.push_str("_KV8");
     }
-    let mut gb = ik_graph_for(d, name, elf_hashes);
+    let mut gb = ik_graph_for_ir(d, name, elf_hashes);
     let bf = SynDataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
     let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
@@ -1932,6 +1944,18 @@ pub fn try_build_app_graph(
     Ok(gb)
 }
 
+/// Fallible generic single-application prefill recipe builder (`try_*`).
+pub fn try_build_app_graph(
+    d: &IkDims,
+    kind: IkKind,
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+) -> Result<GraphBuilder, String> {
+    try_build_app_graph_ir(d, kind, t, lmax, nch, elf_hashes).map(Into::into)
+}
+
 /// Generic single-application prefill recipe of one kind: `g_ik_<kind>_T{t}[_C{nch}]`.
 /// Inputs under generic names: `x_in`, the block states `S0..S3`, for a kind with messages the
 /// sources `P0..P3`, `ph` and `ctl_msg`; the layer's weights `L_*`; the application's state and
@@ -1948,10 +1972,9 @@ pub fn build_app_graph(
         .expect("valid Inkling 2 application graph")
 }
 
-/// Final mix and norm over a prefill tile `g_ik_final_T{t}`: the block states `S0..S3` and the
-/// last layer's output `x_in` -> `h_final {hid, t}`.
-pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph(format!("g_ik_final_T{t}"), elf_hashes);
+/// Neutral final mix and norm over a prefill tile `g_ik_final_T{t}`.
+pub(crate) fn build_final_graph_ir(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir(format!("g_ik_final_T{t}"), elf_hashes);
     let bf = SynDataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
     let mut states = [x_in; 4];
@@ -1962,12 +1985,23 @@ pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) ->
     gb
 }
 
-/// One-row readout `g_ik_head_T1`: `h_in {hid, 1}` (a final-norm row) -> `logits`, `tokens`.
-pub fn build_head_graph(d: &IkDims, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph("g_ik_head_T1".into(), elf_hashes);
+/// Final mix and norm over a prefill tile `g_ik_final_T{t}`: the block states `S0..S3` and the
+/// last layer's output `x_in` -> `h_final {hid, t}`.
+pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_final_graph_ir(d, t, elf_hashes).into()
+}
+
+/// Neutral one-row readout `g_ik_head_T1`: `h_in {hid, 1}` -> `logits`, `tokens`.
+pub(crate) fn build_head_graph_ir(d: &IkDims, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir("g_ik_head_T1".into(), elf_hashes);
     let h_in = gb.add_persistent_tensor("h_in", SynDataType::Bf16, &[d.hid, 1]);
     let _ = append_ik_head(&mut gb, d, h_in, 1);
     gb
+}
+
+/// One-row readout `g_ik_head_T1`: `h_in {hid, 1}` (a final-norm row) -> `logits`, `tokens`.
+pub fn build_head_graph(d: &IkDims, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_head_graph_ir(d, elf_hashes).into()
 }
 
 /// One-row sampled readout `g_ik_shead_T1`: applies logit softcap and samples at `samp_pos0[0]`.
@@ -2861,7 +2895,6 @@ fn select_tile_for_ws(
     mut snap_on: bool,
     assumed_ws: u64,
     free_hbm: u64,
-    has_dev: bool,
     check_single_fit: &dyn Fn(u64) -> Result<(), String>,
     verbose: bool,
     insight: Option<&crate::engine::insight::Want>,
@@ -2939,15 +2972,11 @@ fn select_tile_for_ws(
             )?
             .total_bytes(),
         };
-        let fit_res = if has_dev {
-            match &lp_opt {
-                Some(lp) => lp
-                    .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
-                    .map(|_| ()),
-                None => check_single_fit(total),
-            }
-        } else {
-            Ok(())
+        let fit_res = match &lp_opt {
+            Some(lp) => lp
+                .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
+                .map(|_| ()),
+            None => check_single_fit(total),
         };
         let next_tile = ik_prefill_tile_next(tile);
         match fit_res {
@@ -3007,7 +3036,7 @@ fn finalize_multilane_plan(
     step_rows: u64,
     lanes_n: usize,
     init_snap_on: bool,
-    usable_opt: Option<u64>,
+    usable: u64,
 ) -> Result<(lanes::IkLanePlan, bool), String> {
     let lp = lanes::IkLanePlan::try_build(
         dims,
@@ -3022,9 +3051,6 @@ fn finalize_multilane_plan(
         lanes_n,
         init_snap_on,
     )?;
-    let Some(usable) = usable_opt else {
-        return Ok((lp, init_snap_on));
-    };
     if let Err(err) = lp.check_fit(usable, max_ctx) {
         if init_snap_on {
             let lp_nosnap = lanes::IkLanePlan::try_build(
@@ -3051,23 +3077,6 @@ unsafe impl Send for Inkling2Engine {}
 impl Inkling2Engine {
     /// Opens the card, validates the model, plans and seals device memory, uploads the weights.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
-        Self::load_or_plan(cfg, None).map(|o| o.expect("live Inkling 2 engine"))
-    }
-
-    /// Compiles every load-time, prefill, decode, drafter, vision, and batched-lane recipe for
-    /// `cfg` and `requests` into the recipe cache without opening a Gaudi 2 device.
-    pub fn build_cache(
-        cfg: &EngineConfig,
-        requests: &[crate::engine::BuildRequest<'_>],
-    ) -> Result<(), String> {
-        Self::load_or_plan(cfg, Some(requests)).map(|_| ())
-    }
-
-    fn load_or_plan(
-        cfg: &EngineConfig,
-        build_requests: Option<&[crate::engine::BuildRequest<'_>]>,
-    ) -> Result<Option<Self>, String> {
-        let plan_only = build_requests.is_some();
         let t_start = Instant::now();
         let model_name = cfg
             .model_dir
@@ -3379,21 +3388,19 @@ impl Inkling2Engine {
         }
 
         let (api, driver_version) = graph_shared::load_synapse()?;
-        // `--build-cache`: SynapseAI without a device. Declared before every compiled recipe so
-        // recipes drop before the session closes.
-        let _compile_session = graph_shared::compile_session(&api, plan_only)?;
-        let mut dev_opt = graph_shared::open_device(&api, cfg, plan_only)?;
-        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
+        // Declared before every compiled recipe so recipes drop before the device.
+        let mut dev = graph_shared::open_device(&api, cfg)?;
+        let live = LiveReporter::for_device(Some(&dev), &cfg.model_dir);
         // `--profile-steps`: the trace buffer comes before the plan reads the free HBM
         let prof = crate::engine::prof_rt::open_prefill_only(
-            dev_opt.as_mut(),
+            &mut dev,
             &cfg.step.profile,
             lanes_n,
             "inkling2",
         )?;
-        let (free_hbm, total_hbm) = graph_shared::hbm_info(dev_opt.as_ref())?;
+        let (free_hbm, total_hbm) = graph_shared::hbm_info(&dev)?;
 
-        let cache = graph_shared::recipe_cache(cfg, plan_only);
+        let cache = graph_shared::recipe_cache(cfg);
 
         // vision: the image tower's share of the plan (none without image input; a GGUF
         // model's tower is the projector file beside it, none there: text only)
@@ -3433,13 +3440,12 @@ impl Inkling2Engine {
         if let Some(n) = apps_cut {
             head_dims.n_apps = n.clamp(1, head_dims.apps.len());
         }
-        // step taps: what the NIC-core features and the capture ask of this load (a plan without
-        // a device plans the buffers as if the cores answered)
+        // step taps: what the NIC-core features and the capture ask of this load
         let tap_want = insight_rt::want(
             &head_dims,
             max_ctx,
             lanes_n,
-            dev_opt.as_ref(),
+            &dev,
             cfg.probes_file.as_deref(),
             cfg.steer_file.as_ref(),
         )?;
@@ -3454,17 +3460,11 @@ impl Inkling2Engine {
         };
 
         let check_single_fit = |total: u64| -> Result<(), String> {
-            match &dev_opt {
-                Some(dev) => dev
-                    .check_plan_fits(total, HBM_HEADROOM_BYTES)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                None => Ok(()),
-            }
+            dev.check_plan_fits(total, HBM_HEADROOM_BYTES)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         };
-        let usable_opt = dev_opt
-            .as_ref()
-            .map(|_| free_hbm.saturating_sub(HBM_HEADROOM_BYTES));
+        let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
 
         let mut assumed_ws = MIN_SHARED_WORKSPACE_BYTES;
         let mut snap_on = reuse_on;
@@ -3485,9 +3485,6 @@ impl Inkling2Engine {
             mut mtp_fold_recipe,
             batched_recipes,
             ledger,
-            hits,
-            built,
-            max_ws,
         ) = loop {
             let (tile, dims, plan, mtp_geo, mtp_plan, lane_plan_ws0, next_snap_after_tile) =
                 select_tile_for_ws(
@@ -3510,7 +3507,6 @@ impl Inkling2Engine {
                     snap_on,
                     assumed_ws,
                     free_hbm,
-                    dev_opt.is_some(),
                     &check_single_fit,
                     cfg.verbose,
                     tap_want.as_ref(),
@@ -3571,7 +3567,7 @@ impl Inkling2Engine {
                 .compile(Arc::clone(&api), &cache, &driver_version)
                 .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
             note(&step1);
-            let mut mtp_fold_recipe = match mtp_geo.as_ref() {
+            let mtp_fold_recipe = match mtp_geo.as_ref() {
                 Some((g, _)) if mtp::weights_fold_on_card(&g.c.weights)? => {
                     let r = mtp::build_fold_graph(g, &mtp_elf_hashes)
                         .compile(Arc::clone(&api), &cache, &driver_version)
@@ -3582,7 +3578,7 @@ impl Inkling2Engine {
                 _ => None,
             };
             let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
-            let mut batched_recipes = match &lane_plan_ws0 {
+            let batched_recipes = match &lane_plan_ws0 {
                 Some(lp) => Some(lanes::prepare_batched_recipes(
                     &api,
                     &cache,
@@ -3603,166 +3599,13 @@ impl Inkling2Engine {
                 )?),
                 None => None,
             };
-            let mut max_ws = head
+            let max_ws = head
                 .ws_size
                 .max(step1.ws_size)
                 .max(vis_ws)
                 .max(mtp_fold_recipe.as_ref().map_or(0, |r| r.ws_size))
                 .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
-            let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
-            let mut built = 2u64 - hits;
-            if let Some(r) = &mtp_fold_recipe {
-                if r.from_cache {
-                    hits += 1;
-                } else {
-                    built += 1;
-                }
-            }
-            if let Some(b) = &batched_recipes {
-                hits += b.hits;
-                built += b.built;
-            }
-            if dev_opt.is_none() {
-                batched_recipes = None;
-                mtp_fold_recipe = None;
-                let mut off_ws = max_ws;
-                let mut vis_ws_off = 0u64;
-                let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
-                    let r = gb
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile {what}: {e}"))?;
-                    if r.from_cache {
-                        hits += 1;
-                    } else {
-                        built += 1;
-                    }
-                    off_ws = off_ws.max(r.ws_size);
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                            r.name,
-                            r.from_cache,
-                            mib(r.ws_size)
-                        );
-                    }
-                    Ok(())
-                };
-
-                if samp_ready {
-                    compile_only(
-                        build_head_graph_samp(&dims, &samp_elf_hashes),
-                        "sampled head",
-                    )?;
-                }
-                let reqs = build_requests.unwrap_or(&[]);
-                // Every (tile width, bucket) a prompt of up to `max_ctx` rows asks for from any
-                // start, by the prefill's own tile picker (`ik_tile_at`): ladder widths, and the
-                // smaller ladder tiles a tail at the context's end splits into.
-                let mut keys = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
-                let mut vis_tok_counts = Vec::new();
-                for req in reqs {
-                    let len = req.prompt.len() as u64;
-                    keys.extend(crate::engine::prefill_shapes::walk(0, len, &|pos, left| {
-                        let (tv, t, nch) = ik_tile_at(pos, left, prefill_tile, max_ctx, max_chunks);
-                        (tv, (t, nch))
-                    }));
-                    for im in req.images {
-                        if let Some(v) = vision.as_ref() {
-                            let m = v.merge();
-                            vis_tok_counts.push(((im.grid_h / m) * (im.grid_w / m)) as u64);
-                        }
-                    }
-                }
-                let tiles: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
-                let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
-                let kinds = dims.kinds();
-                for &t in &tiles {
-                    compile_only(
-                        build_embed_graph(&dims, t, &elf_hashes),
-                        &format!("embed T={t}"),
-                    )?;
-                    compile_only(
-                        build_final_graph(&dims, t, &elf_hashes),
-                        &format!("final T={t}"),
-                    )?;
-                    for &kind in kinds.iter().filter(|k| k.sliding) {
-                        compile_only(
-                            try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
-                            &format!("prefill {} T={t}", kind.tag()),
-                        )?;
-                    }
-                }
-                for &(t, b) in &keys {
-                    for &kind in kinds.iter().filter(|k| !k.sliding) {
-                        compile_only(
-                            try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
-                            &format!("prefill {} T={t} C={b}", kind.tag()),
-                        )?;
-                    }
-                }
-                crate::engine::prefill_shapes::report("inkling2", max_ctx, keys.len(), &[]);
-                if let Some(v) = vision.as_ref() {
-                    vis_ws_off = v.compile_offcard(
-                        &api,
-                        &cache,
-                        &driver_version,
-                        &cfg.vision_cache_sizes,
-                        &vis_tok_counts,
-                        &dims,
-                        &tiles_vec,
-                        &elf_hashes,
-                        cfg.verbose,
-                    )?;
-                }
-                let mut widths = vec![1, step_rows.max(1)];
-                widths.dedup();
-                for &b in &buckets {
-                    for &rows in &widths {
-                        compile_only(
-                            try_build_step_graph(&dims, max_ctx, b, rows, &elf_hashes)?,
-                            &format!("step ({rows} rows, {b} chunks)"),
-                        )?;
-                        if samp_ready {
-                            compile_only(
-                                try_build_step_graph_samp(
-                                    &dims,
-                                    max_ctx,
-                                    b,
-                                    rows,
-                                    &samp_elf_hashes,
-                                )?,
-                                &format!("sampled step ({rows} rows, {b} chunks)"),
-                            )?;
-                        }
-                    }
-                }
-                if let Some((ref g, _)) = mtp_geo {
-                    let mut ctx_rows: Vec<u64> = tiles.into_iter().collect();
-                    ctx_rows.push(spec_rows);
-                    ctx_rows.sort_unstable();
-                    ctx_rows.dedup();
-                    for t in ctx_rows {
-                        compile_only(
-                            mtp::build_ctx_graph(g, t, &mtp_elf_hashes),
-                            &format!("drafter ctx T={t}"),
-                        )?;
-                    }
-                    for &b in &buckets {
-                        compile_only(
-                            mtp::build_block_graph(g, b, &mtp_elf_hashes),
-                            &format!("drafter block C={b}"),
-                        )?;
-                        if samp_ready && !mtp_samp_elf_hashes.is_empty() {
-                            compile_only(
-                                mtp::build_block_graph_samp(g, b, &mtp_samp_elf_hashes),
-                                &format!("drafter sampled block C={b}"),
-                            )?;
-                        }
-                    }
-                }
-                drop(compile_only);
-                max_ws = off_ws.max(vis_ws_off);
-            } else if cfg.verbose {
+            if cfg.verbose {
                 eprintln!(
                     "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
                     t_comp.elapsed().as_secs_f64(),
@@ -3777,54 +3620,49 @@ impl Inkling2Engine {
             let ring_bytes = plan.ring_bytes();
             let act_bytes = plan.act_bytes();
 
-            if let Some(usable) = usable_opt {
-                let raw_fits = if lane_plan_ws0.is_some() {
-                    let lp_check = lanes::IkLanePlan::try_build(
-                        &dims,
-                        &plan,
-                        max_ctx,
-                        max_chunks,
-                        ws_bytes,
-                        vision.as_ref(),
-                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                        samp_ready,
-                        step_rows,
-                        lanes_n,
-                        snap_on,
-                    )?;
-                    lp_check.check_fit(usable, max_ctx).is_ok()
-                } else {
-                    let led = try_load_ledger(
-                        &plan,
-                        ws_bytes,
-                        vision.as_ref().map(vision::IkVision::memory_plan),
-                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                        snap_on,
-                    )?;
-                    dev_opt
-                        .as_ref()
-                        .expect("usable_opt guarantees dev")
-                        .check_plan_fits(led.total_bytes(), HBM_HEADROOM_BYTES)
-                        .is_ok()
-                };
-                if !raw_fits
-                    && ws_bytes > assumed_ws
-                    && ws_retries < 8
-                    && (prefill_tile > IK_MIN_PREFILL_TILE || (lanes_n > 1 && snap_on))
-                {
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] inkling2: compiled ws {:.2} MiB exceeds initial tile estimate at tile={prefill_tile}; retrying tile selection",
-                            mib(ws_bytes)
-                        );
-                    }
-                    assumed_ws = ws_bytes;
-                    ws_retries += 1;
-                    drop(batched_recipes);
-                    drop(mtp_fold_recipe);
-                    drop(step1);
-                    continue;
+            let raw_fits = if lane_plan_ws0.is_some() {
+                let lp_check = lanes::IkLanePlan::try_build(
+                    &dims,
+                    &plan,
+                    max_ctx,
+                    max_chunks,
+                    ws_bytes,
+                    vision.as_ref(),
+                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    samp_ready,
+                    step_rows,
+                    lanes_n,
+                    snap_on,
+                )?;
+                lp_check.check_fit(usable, max_ctx).is_ok()
+            } else {
+                let led = try_load_ledger(
+                    &plan,
+                    ws_bytes,
+                    vision.as_ref().map(vision::IkVision::memory_plan),
+                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    snap_on,
+                )?;
+                dev.check_plan_fits(led.total_bytes(), HBM_HEADROOM_BYTES)
+                    .is_ok()
+            };
+            if !raw_fits
+                && ws_bytes > assumed_ws
+                && ws_retries < 8
+                && (prefill_tile > IK_MIN_PREFILL_TILE || (lanes_n > 1 && snap_on))
+            {
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] inkling2: compiled ws {:.2} MiB exceeds initial tile estimate at tile={prefill_tile}; retrying tile selection",
+                        mib(ws_bytes)
+                    );
                 }
+                assumed_ws = ws_bytes;
+                ws_retries += 1;
+                drop(batched_recipes);
+                drop(mtp_fold_recipe);
+                drop(step1);
+                continue;
             }
 
             let lane_plan = if lane_plan_ws0.is_some() {
@@ -3840,7 +3678,7 @@ impl Inkling2Engine {
                     step_rows,
                     lanes_n,
                     snap_on,
-                    usable_opt,
+                    usable,
                 )?;
                 snap_on = next_snap;
                 Some(lp)
@@ -3878,16 +3716,11 @@ impl Inkling2Engine {
                 mtp_fold_recipe,
                 batched_recipes,
                 ledger,
-                hits,
-                built,
-                max_ws,
             );
         };
         let planned_total = ledger.total_bytes();
         let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
 
-        let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
-        let hbm_bytes = [lw, lkv, lck, lsc, lot];
         let mem_report = build_mem_report_with_lanes(
             &plan,
             ws_bytes,
@@ -3903,32 +3736,10 @@ impl Inkling2Engine {
         );
         let mem_report_ok = mem_report.matches_plan(planned_total);
 
-        let Some(mut dev) = dev_opt else {
-            drop(head);
-            drop(step1);
-            eprintln!(
-                "[gaudium] build-cache: HBM plan {:.2} GiB (lanes={lanes_n}, tile={prefill_tile}, weights {:.2}, global KV {:.2}, rings {:.2}, acts {:.2}, ws {:.2} MiB); card not opened",
-                gib(planned_total),
-                gib(hbm_bytes[0]),
-                gib(hbm_bytes[1]),
-                gib(hbm_bytes[2]),
-                gib(hbm_bytes[3]),
-                mib(hbm_bytes[4]),
-            );
-            if mem_report_ok {
-                mem_report.log_plan();
-            }
-            eprintln!(
-                "[gaudium] build-cache: {} recipes ({hits} cached, {built} built, max_ws={:.2} MiB) in {:.1}s",
-                hits + built,
-                mib(max_ws),
-                t_start.elapsed().as_secs_f64()
-            );
-            return Ok(None);
-        };
-
+        // Bound again after the recipes: a load that fails from here on releases the device before
+        // it destroys recipes that may still run on it.
+        let mut dev = dev;
         if let Some(lp) = &lane_plan {
-            let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
             lp.check_fit(usable, max_ctx)?;
         } else {
             dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
@@ -4696,7 +4507,7 @@ impl Inkling2Engine {
         drop(stage_keep);
         engine.live.set_phase("idle", "ready");
         crate::hostmem::trim_allocator_heap();
-        Ok(Some(engine))
+        Ok(engine)
     }
 
     pub fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
@@ -4789,69 +4600,6 @@ impl Inkling2Engine {
         }
     }
 
-    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        use super::DecodeRecipe::*;
-        let mut jobs = Vec::new();
-        if self.samp_ready && self.head_samp.is_none() {
-            jobs.push(InklingSampledHead);
-        }
-        if self.mtp.is_some() && !self.mtp_has_ctx(self.spec_rows) {
-            jobs.push(InklingDraftContext(self.spec_rows));
-        }
-        let mut widths = vec![1, self.spec_rows.max(1)];
-        widths.dedup();
-        for bucket in crate::engine::graph_shared::step_buckets(self.max_chunks) {
-            for &rows in &widths {
-                if !self.step_recipes.contains_key(&(rows, bucket)) {
-                    jobs.push(InklingStep { rows, bucket, sampled: false });
-                }
-                if self.samp_ready && !self.step_samp_recipes.contains_key(&(rows, bucket)) {
-                    jobs.push(InklingStep { rows, bucket, sampled: true });
-                }
-            }
-            jobs.extend(self.mtp_block_jobs(bucket));
-            if let Some(rt) = &self.lanes {
-                for b in 2..=rt.n {
-                    for &rows in &widths {
-                        let ts = vec![rows; b];
-                        let keep_taps = self.mtp.is_some() && rows > 1;
-                        if !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
-                            ts: ts.clone(),
-                            nch: bucket,
-                            sampled: false,
-                            keep_taps,
-                        }) {
-                            jobs.push(Lane(ts.clone(), bucket, false));
-                        }
-                        if self.samp_ready
-                            && !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
-                                ts: ts.clone(),
-                                nch: bucket,
-                                sampled: true,
-                                keep_taps,
-                            })
-                        {
-                            jobs.push(Lane(ts, bucket, true));
-                        }
-                    }
-                }
-            }
-        }
-        jobs
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        super::recipe_prepare::prepare(
-            || self.describe_decode_recipe(job),
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
     fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         use super::DecodeRecipe::*;
         Ok(match job {
@@ -4861,31 +4609,6 @@ impl Inkling2Engine {
             InklingStep { rows, bucket, sampled: false } => {
                 try_build_step_graph(&self.dims, self.max_ctx, *bucket, *rows, &self.elf_hashes)?
             }
-            Lane(ts, bucket, sampled) => {
-                let hashes = if *sampled {
-                    &self.samp_elf_hashes
-                } else {
-                    &self.elf_hashes
-                };
-                let keep_taps =
-                    self.mtp.is_some() && ts.first().copied().unwrap_or(1) > 1;
-                let cap = self
-                    .lanes
-                    .as_ref()
-                    .and_then(|rt| self.dims.routed.then_some(rt.plan.routed_plan_cap));
-                lanes::try_build_batched_step_graph_with_cap(
-                    &self.dims,
-                    self.max_ctx,
-                    *bucket,
-                    ts,
-                    hashes,
-                    *sampled,
-                    keep_taps,
-                    cap,
-                )?
-            }
-            InklingDraft(bucket, sampled) => self.mtp_block_graph(*bucket, *sampled),
-            InklingDraftContext(rows) => self.mtp_ctx_graph(*rows),
             InklingSampledHead => build_head_graph_samp(&self.dims, &self.samp_elf_hashes),
             _ => return Err("invalid Inkling 2 decode recipe key".into()),
         })
@@ -6528,7 +6251,7 @@ impl Inkling2Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// The count `prefill_begin` starts from is the number of tiles the prefill runs, so the last
@@ -6558,15 +6281,13 @@ mod tests {
         assert_eq!(ik_prefill_tiles(max_ctx - 300, max_ctx, 256, max_ctx, max_chunks), 4);
     }
 
-    /// The build's key set holds every `(tile width, bucket)` a prefill launches, for every
-    /// prompt length up to the context and every row prefix reuse can start it at, with and
-    /// without the drafter's rows (they do not move the context's end). Lanes run the same
-    /// `prefill_tiles` of the one engine.
+    /// Every width a prefill launches, for prompt lengths up to the context and rows prefix reuse
+    /// can start it at, is the ladder's or a smaller ladder piece of a tail at the context's end,
+    /// which runs in the last bucket. Lanes run the same `prefill_tiles` of the one engine.
     #[test]
-    fn build_cache_keys_are_every_key_a_prompt_launches() {
+    fn a_prefill_runs_a_handful_of_ladder_widths() {
         for (max_ctx, tile) in [(IK_CHUNK, 64u64), (2 * IK_CHUNK, IK_MAX_PREFILL_TILE)] {
             let max_chunks = max_ctx / IK_CHUNK;
-            let keys = ik_prefill_keys(max_ctx, tile, max_chunks);
             let step = |pos, left| {
                 let (tv, t, nch) = ik_tile_at(pos, left, tile, max_ctx, max_chunks);
                 (tv, (t, nch))
@@ -6576,51 +6297,43 @@ mod tests {
             let starts = (0..max_ctx).step_by(331).chain(max_ctx - 2 * tile..max_ctx);
             for start in starts {
                 for len in start + 1..=max_ctx {
-                    for k in crate::engine::prefill_shapes::walk(start, len, &step) {
-                        assert!(keys.contains(&k), "ctx {max_ctx} tile {tile} {start}..{len}: {k:?}");
-                        launched.insert(k);
-                    }
+                    launched.extend(crate::engine::prefill_shapes::walk(start, len, &step));
                 }
             }
-            assert_eq!(keys, launched, "ctx {max_ctx} tile {tile}");
-            // every width is the ladder's or a smaller ladder piece of a tail at the context's end
-            // (the build compiles them all: no tile is left to its first use)
             let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
-            for &(t, b) in &keys {
+            for &(t, b) in &launched {
                 assert!(crate::engine::prefill_shapes::is_ladder_width(t, tile) && t <= tile, "T={t}");
                 if t < IK_MIN_PREFILL_TILE {
                     assert!(t.is_power_of_two());
                     assert_eq!(b, *buckets.last().unwrap(), "T={t}");
                 }
             }
-            let widths: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+            let widths: std::collections::BTreeSet<u64> = launched.iter().map(|k| k.0).collect();
             assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64 + 3, "{widths:?}");
         }
     }
 
+    /// A sliding layer reads no KV chunk, so its recipe is one for every bucket.
     #[test]
-    fn inkling_text_tail_recipes_match_the_first_chunk() {
+    fn a_sliding_layers_recipe_does_not_depend_on_the_bucket() {
         let dims = IkDims::from_spec(&mini(), 128).unwrap();
         for max_chunks in [1, 2, 8, 32, 64] {
             let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
             assert_eq!(buckets[0], step_bucket(1, max_chunks));
         }
-        let max_ctx = 2 * IK_CHUNK;
-        let keys = ik_prefill_keys(max_ctx, 128, 2);
-        // what the build compiles for a narrow tile (a sliding layer once, at bucket 0) is what
-        // `ensure_app` compiles at the bucket the tile runs in
-        for &(t, b) in keys.iter().filter(|k| k.0 < 128) {
-            for kind in dims.kinds() {
-                let built_b = if kind.sliding { 0 } else { b };
-                let built = try_build_app_graph(&dims, kind, t, max_ctx, built_b, &[]).unwrap();
-                let run = try_build_app_graph(&dims, kind, t, max_ctx, b, &[]).unwrap();
-                assert_eq!(built.recipe_name(), run.recipe_name());
-                assert_eq!(built.fingerprint("test"), run.fingerprint("test"));
+        for t in [1u64, 2, 4, 8, 16, 32, 64] {
+            for kind in dims.kinds().into_iter().filter(|k| k.sliding) {
+                let graph = |b| try_build_app_graph(&dims, kind, t, 2 * IK_CHUNK, b, &[]).unwrap();
+                let one = graph(0);
+                for b in [1, 2] {
+                    assert_eq!(one.recipe_name(), graph(b).recipe_name());
+                    assert_eq!(one.fingerprint("test"), graph(b).fingerprint("test"));
+                }
             }
         }
     }
 
-    pub(super) fn mini() -> ModelSpec {
+    pub(in crate::engine) fn mini() -> ModelSpec {
         ModelSpec::from_config_json(&mini_config()).unwrap()
     }
 
@@ -6919,7 +6632,10 @@ mod tests {
         // every width a prompt runs is bounded by a planned width of its form
         for tile in [8u64, 31, 32, 64, 128, 256] {
             let planned = ik_plan_app_widths(true, tile);
-            for (t, _) in ik_prefill_keys(4096, tile, 1) {
+            let widths: std::collections::BTreeSet<u64> = (0..4096)
+                .flat_map(|pos| (1..=tile.min(4096 - pos)).map(move |left| ik_tile_at(pos, left, tile, 4096, 1).1))
+                .collect();
+            for t in widths {
                 let dense = ik_dense_prefill(true, t);
                 assert!(
                     planned.iter().any(|&p| ik_dense_prefill(true, p) == dense && p >= t),
@@ -7228,7 +6944,7 @@ mod tests {
             8,
             2,
             true,
-            Some(usable),
+            usable,
         )
         .unwrap();
         assert!(!snap_on);
@@ -7282,7 +6998,7 @@ mod tests {
 
         let (t_init, _, _, _, _, _, snap_init) = select_tile_for_ws(
             &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_min, free_hbm, true, &check_ok, false, None,
+            true, 2, 64, true, ws_min, free_hbm, &check_ok, false, None,
         )
         .unwrap();
         assert_eq!(t_init, 64);
@@ -7290,7 +7006,7 @@ mod tests {
 
         let (t_retry, _, _, _, _, lp_retry, snap_retry) = select_tile_for_ws(
             &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_compiled, free_hbm, true, &check_ok, false, None,
+            true, 2, 64, true, ws_compiled, free_hbm, &check_ok, false, None,
         )
         .unwrap();
         assert_eq!(t_retry, 32);

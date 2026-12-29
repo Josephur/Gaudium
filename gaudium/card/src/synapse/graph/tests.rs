@@ -1,4 +1,5 @@
 use super::*;
+use crate::synapse::ffi::SynDataType;
 
 #[test]
 fn a_graph_whose_builder_failed_is_refused_with_the_first_error() {
@@ -39,9 +40,9 @@ fn retained_nodes_keep_every_producer_and_predecessor() {
     }
     assert!(g.node_io_view("dead_last").is_none());
     // The dependency follows its nodes to their new places.
-    assert_eq!(g.deps, [(NodeId(1), NodeId(2))]);
+    assert_eq!(g.deps(), [(NodeId(1), NodeId(2))]);
     g.retain_leading_to(|_, _| false);
-    assert!(g.node_io_views().is_empty() && g.deps.is_empty());
+    assert!(g.node_io_views().is_empty() && g.deps().is_empty());
 }
 
 #[test]
@@ -108,7 +109,7 @@ fn prepared_recipe_reuses_the_foreground_graph_identity() {
     };
     let name = "identity_test";
     let cache_root = std::env::temp_dir().join(format!("gaudium-fp-reuse-{}", std::process::id()));
-    let prepare_cache = RecipeCache::at_dir(&cache_root).for_offcard_build(true);
+    let prepare_cache = RecipeCache::at_dir(&cache_root);
     let active_cache = RecipeCache::at_dir(&cache_root);
     let fp = graph(128).fingerprint("driver-a");
     let writer = prepare_cache.test_compile_lock(&fp);
@@ -165,7 +166,7 @@ fn reordering_nodes_keeps_dependencies_on_their_nodes() {
     let names: Vec<String> = g.node_io_views().iter().map(|n| n.name.to_string()).collect();
     assert_eq!(names, ["n2", "n0", "n1"]);
     // the dependency still runs from n0 to n2, at their new places
-    assert_eq!(g.deps, vec![(NodeId(1), NodeId(0))]);
+    assert_eq!(g.deps(), vec![(NodeId(1), NodeId(0))]);
 }
 
 #[test]

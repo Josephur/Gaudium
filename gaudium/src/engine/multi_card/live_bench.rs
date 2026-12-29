@@ -25,7 +25,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use gaudium_base::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -577,7 +577,7 @@ pub fn run_transport_bench_with_flags(
         let listener =
             UnixListener::bind(&spath).map_err(|e| format!("bind {}: {e}", spath.display()))?;
         let child = spawn_card_process(&exe, worker_flag, &spath, info, rank, n)?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }
@@ -588,7 +588,7 @@ pub fn run_transport_bench_with_flags(
     for (rank, listener) in listeners.into_iter().enumerate() {
         match listener.accept() {
             Ok((mut sock, _)) => {
-                crate::engine::direct_left::connected(children[rank].id(), std::os::fd::AsFd::as_fd(&sock));
+                crate::engine::direct_left::connected(&mut children[rank], std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(60)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
                 let has_rx = rank > 0;

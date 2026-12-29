@@ -27,7 +27,7 @@ use crate::engine::{
     direct_host::{self, Copies, HostSide, LaneRows},
     direct_batch_worker::{request_widths, BatchLaneAdmit, LaneServer, Reply as Answered, Serve, Stepped},
     direct_beside::Beside,
-    direct_lanes::{self, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified},
+    direct_lanes::{self, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified},
     direct_image::ImageLimits,
     direct_owner::{self, LaneViews},
     direct_row_list::{Lister, LIST_BYTES},
@@ -1889,20 +1889,11 @@ impl LaneEngine for Lanes<'_, '_> {
         }
     }
 
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.views.admit(self.model.session.live, lane, prompt_len);
-    }
-
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.views.drafted(drafts);
-    }
-
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        self.views.advanced(self.model.session.live, lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.views, self.model.session.live)
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.views.retire(self.model.session.live, lane);
         if let Some(p) = &mut self.pictures {
             p.ended(lane);
         }
@@ -1920,10 +1911,9 @@ impl LaneEngine for Lanes<'_, '_> {
 
     // TODO(rusty-bends-overhaul): the loop reads all it takes from a step or a tile before it says so here,
     // and no lane's drafts or rows for its drafter wait behind the step.
-    fn lanes_stepped(&mut self) {
+    fn release_step(&mut self) {
         let drafting = matches!(&self.decoder, Decoder::Apart(turns, _) if turns.iter().any(|t| t.behind.is_some() || t.row.is_some()));
         self.running.take_if(|_| !drafting);
-        self.views.completed(self.model.session.live);
     }
 
     fn lanes_cleared(&mut self) {

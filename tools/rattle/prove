@@ -1,20 +1,206 @@
 #!/bin/bash
-# Checks the proofs of gaudium/rattle/rt: that no function of it panics and that its unsafe code is sound.
-# usage: tools/rattle/prove [LOG]   RATTLE_HOME: a built Rattle checkout. RATTLE_PROOFS: a folder for Bazel's files
+# Checks OpenRattle proofs in three distinct modes and reports their exact scope.
+#
+# Usage:
+#   RATTLE_HOME=/path/to/openrattle/rattle RATTLE_PROOFS=/path/to/bazel-root \
+#     tools/rattle/prove [--mode library|program|test] [LOG]
+#   Keeps each run's log under RATTLE_PROOFS/logs and optionally copies it to LOG.
+#
+# Optional environment variables:
+#   BAZEL               Path to Bazelisk/Bazel binary
+#   RATTLE_REPO_CACHE   Shared Bazel repository cache directory
+#   JOBS                Max Bazel jobs (default: 3)
+#   BAZEL_MEMORY_MB     Bazel local memory resource limit in MB (default: 16000)
+#   RATTLE_PROVE_DIR    Bazel workspace directory (default: gaudium/rattle/rt)
+#   RATTLE_PROVE_TARGET Bazel target to check (default: //:gaudium_rt)
+#   RATTLE_PROVE_MODE   Proof mode: library (default), program, or test
+#   RATTLE_PROVE_REPORT Optional path to write a JSON proof report
+#
+# Modes stay strictly distinct in both checks and reports:
+#   library  builds a `rattle_library` and checks `<name>.typing` + `<name>.theorem`
+#            (`proof_kind=library_theorem_only`, emits no executable).
+#   program  builds a proved `rattle_binary` and checks byte-identical `<name>.verdict`,
+#            no `.unproved`/`.unjoined`, empty/missing `.verdict.axioms`, and checked
+#            `<name>.theorem` (`proof_kind=proved_verdict_binary`).
+#   test     runs a proved `rattle_test` via `bazel test --nocache_test_results`, checks
+#            the proved harness verdict/theorem, the tested crate's linked theorem, and
+#            the real passed test count (`proof_kind=proved_test_verdict`).
+# A partial result can exit 0 when some artifacts could not be bound to this run.
+# Require status "passed" and the intended verified_proof_kind in the JSON report.
+# None of these modes certifies an unproved mixed-host binary linked by tools/rattle/cargo.
 set -uo pipefail
-cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../gaudium/rattle/rt" || exit 2
-: "${RATTLE_HOME:?a built Rattle checkout}" "${RATTLE_PROOFS:?a folder for the files of Bazel}"
-log=${1:-$RATTLE_PROOFS/last.log}; mkdir -p "$RATTLE_PROOFS/tmp"; export TMPDIR=$RATTLE_PROOFS/tmp; s=$(date +%s%N)
-nice -n 10 "${BAZEL:-bazel}" --output_user_root="$RATTLE_PROOFS" --host_jvm_args=-Xmx3g --max_idle_secs=900 build \
-  --override_module=rattle="$RATTLE_HOME" --jobs="${JOBS:-8}" --local_resources=cpu="${JOBS:-8}" --local_resources=memory=20000 \
-  --symlink_prefix=/ --lockfile_mode=off //:gaudium_rt > "$log" 2>&1; r=$?
-echo "exit $r in $((($(date +%s%N) - s) / 1000000)) ms, log $log"
-python3 - "$log" <<'PY'
-import re, sys
-goals = 0
-for line in open(sys.argv[1]):
-    if m := re.match(r'error: (.*)', line): print(m[1][:200])
-    if re.match(r'\s+goal ', line): goals += 1; print('   ', line.strip()[:420])
-print(goals, 'open goals')
-PY
-exit $r
+
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+repo_root=$(cd "$here/../.." && pwd)
+default_prove_dir="$repo_root/gaudium/rattle/rt"
+prove_dir=${RATTLE_PROVE_DIR:-$default_prove_dir}
+prove_target=${RATTLE_PROVE_TARGET:-//:gaudium_rt}
+prove_mode=${RATTLE_PROVE_MODE:-library}
+expected_compiler_label="@rattle//:bootstrapped"
+
+die() { echo "tools/rattle/prove: $*" >&2; exit 2; }
+
+# Never leave a stale passing report from an earlier run if this invocation fails early.
+prove_report=""
+if [ -n "${RATTLE_PROVE_REPORT:-}" ]; then
+  case "$RATTLE_PROVE_REPORT" in
+    /*) prove_report=$RATTLE_PROVE_REPORT ;;
+    *) prove_report="$PWD/$RATTLE_PROVE_REPORT" ;;
+  esac
+fi
+
+clear_previous_report() {
+  if [ -n "$prove_report" ]; then
+    rm -f -- "$prove_report" || die "cannot clear previous proof report"
+  fi
+}
+# Help leaves prior evidence alone. A malformed build request must invalidate it.
+usage_error() { clear_previous_report; die "$@"; }
+
+log_arg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode)
+      [ $# -ge 2 ] || usage_error "--mode requires an argument (library, program, or test)"
+      prove_mode=$2
+      shift 2
+      ;;
+    --mode=*)
+      prove_mode=${1#--mode=}
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,/^[^#]/{ /^#/p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit $?
+      ;;
+    --)
+      shift
+      [ $# -le 1 ] || usage_error "unexpected extra arguments: $*"
+      [ $# -eq 1 ] && log_arg=$1
+      break
+      ;;
+    -*)
+      usage_error "unknown option: $1"
+      ;;
+    *)
+      [ -z "$log_arg" ] || usage_error "unexpected extra argument: $1"
+      log_arg=$1
+      shift
+      ;;
+  esac
+done
+
+clear_previous_report
+case "$log_arg" in
+  "") log_dest="" ;;
+  /*) log_dest=$log_arg ;;
+  *) log_dest="$PWD/$log_arg" ;;
+esac
+
+case "$prove_mode" in
+  library|program) bazel_cmd="build" ;;
+  test) bazel_cmd="test" ;;
+  *) die "unsupported mode '$prove_mode' (expected library, program, or test)" ;;
+esac
+
+# Fail closed unless RATTLE_HOME points to a verified OpenRattle checkout.
+identity_env=$("$here/identity.py" --mode prove --format shell) || exit $?
+eval "$identity_env"
+
+[ -n "${RATTLE_PROOFS:-}" ] || die "RATTLE_PROOFS must be set to a Bazel output_user_root directory"
+# Resolve once, before changing workspaces, so relative roots also share actions.
+RATTLE_PROOFS=$(realpath -m -- "$RATTLE_PROOFS") || die "cannot resolve RATTLE_PROOFS"
+cd "$prove_dir" || die "cannot cd to $prove_dir"
+prove_dir_abs=$(pwd)
+
+if [ -n "${BAZEL:-}" ]; then
+  bazel_bin=$BAZEL
+elif [ -x "$RATTLE_HOME/../../bin/bazel" ]; then
+  bazel_bin=$RATTLE_HOME/../../bin/bazel
+else
+  bazel_bin=$(command -v bazel) || die "no bazel found; set BAZEL or add bazel to PATH"
+fi
+
+jobs=${JOBS:-3}
+mem_mb=${BAZEL_MEMORY_MB:-16000}
+export TMPDIR=$RATTLE_PROOFS/tmp
+mkdir -p -- "$TMPDIR" "$RATTLE_PROOFS/logs" || die "cannot create proof directories"
+bep_file=$(mktemp -- "$TMPDIR/prove-bep.XXXXXXXXXX.json") || die "cannot create build event file"
+staged_report=""
+if [ -n "$prove_report" ]; then
+  staged_report=$(mktemp -- "$TMPDIR/prove-report.XXXXXXXXXX.json") || die "cannot create staged report file"
+fi
+cleanup() {
+  [ -n "${bep_file:-}" ] && rm -f -- "$bep_file"
+  [ -n "${staged_report:-}" ] && rm -f -- "$staged_report"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# The log determines the open-goal count. Never read a caller-shared destination.
+log=$(mktemp -- "$RATTLE_PROOFS/logs/prove.XXXXXXXXXX.log") || die "cannot create proof log"
+
+bazel_args=(
+  "--disk_cache=$RATTLE_PROOFS/proof-actions"
+  "--override_module=rattle=$RATTLE_HOME"
+  "--@rattle//bazel:rattle=$expected_compiler_label"
+  "--build_event_json_file=$bep_file"
+  "--jobs=$jobs"
+  "--local_resources=cpu=$jobs"
+  "--local_resources=memory=$mem_mb"
+  "--symlink_prefix=/"
+  "--lockfile_mode=off"
+)
+if [ -n "${RATTLE_REPO_CACHE:-}" ]; then
+  bazel_args+=("--repository_cache=$RATTLE_REPO_CACHE")
+fi
+if [ "$prove_mode" = "test" ]; then
+  bazel_args+=(
+    "--nocache_test_results"
+    "--test_output=all"
+  )
+fi
+
+s=$(date +%s%N)
+sources_before=$(python3 "$here/verdict.py" --fingerprint-workspace "$prove_dir_abs") || die "cannot fingerprint workspace sources"
+nice -n 10 "$bazel_bin" \
+  --bazelrc="$here/proof-cache.bazelrc" \
+  --output_user_root="$RATTLE_PROOFS" \
+  --host_jvm_args=-Xmx3g \
+  --max_idle_secs=900 \
+  "$bazel_cmd" "${bazel_args[@]}" "$prove_target" > "$log" 2>&1
+r=$?
+elapsed_ms=$((($(date +%s%N) - s) / 1000000))
+echo "exit $r in ${elapsed_ms} ms, log $log"
+
+python3 "$here/verdict.py" \
+  "$prove_mode" "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
+  "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
+  "$staged_report" "$RATTLE_COMPILER_STAMP" "$sources_before"
+result=$?
+
+publish_file() {
+  local src=$1 dst=$2 label=$3
+  local dst_dir copy
+  dst_dir=$(dirname -- "$dst")
+  mkdir -p -- "$dst_dir" || die "cannot create $label directory $dst_dir"
+  if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+    cat -- "$src" > "$dst" || die "cannot write $label to $dst"
+  else
+    copy=$(mktemp -- "$dst_dir/.prove.XXXXXXXXXX") || die "cannot stage $label in $dst_dir"
+    if ! cp -- "$src" "$copy" || ! mv -fT -- "$copy" "$dst"; then
+      rm -f -- "$copy"
+      die "cannot publish $label to $dst"
+    fi
+  fi
+}
+
+# Publish optional log copy BEFORE publishing the JSON report so a log publication
+# failure can never exit nonzero while leaving a passing report behind.
+if [ -n "$log_dest" ]; then
+  publish_file "$log" "$log_dest" "log"
+fi
+if [ -n "$prove_report" ] && [ -s "$staged_report" ]; then
+  publish_file "$staged_report" "$prove_report" "report"
+fi
+exit "$result"

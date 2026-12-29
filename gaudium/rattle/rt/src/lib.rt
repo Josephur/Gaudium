@@ -8,13 +8,16 @@ use std::alloc::Heap;
 static HEAP: Heap = Heap;
 
 mod bounds;
+mod direct_prefix;
 mod files;
 mod gguf;
 mod grammar;
+mod hostmem;
 mod media;
 mod model_spec;
 mod model_text;
 mod nemochonk_spec;
+mod retention;
 mod safety;
 mod server_text;
 mod tokenizer;

@@ -1,0 +1,13 @@
+//! Positive control for the isolated negative proof fixture.
+//! Identical to `//negative/mismatch:neg_mismatch` except the machine-code
+//! immediate matches `ensures { result ≡ 0x1357_2468 }`.
+
+#![targets("x86_64-linux")]
+
+#[total]
+pub asm fn const_tag_u32() -> u32
+    ensures { result ≡ 0x1357_2468 }
+    for "x86-64-v3" { specs.tag_body }
+{
+    0x1357_2468
+}

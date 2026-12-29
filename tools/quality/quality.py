@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Quality suite: how far a precision variant (FP8 weights, FP8 K/V cache) moves from the BF16 reference (docs/quality.md).
 
-    tools/quality/quality.py --models <dir> --kernels <dir> --cache-dir <dir> [--gaudium <bin>] [--full] [--out <dir>]
+    tools/quality/quality.py --models <dir> --kernels <dir> [--h6 <file>] [--gaudium <bin>] [--full] [--out <dir>]
 
 Every variant of tools/quality/variants.json runs the same inputs at K = 0 (greedy, non-speculative), three engine
 processes each, one after another:
@@ -21,8 +21,8 @@ pooled perplexity ratio and on how often the variant's own greedy token is the r
 A variant's optional "gaudium" and "kernels" keys name the binary it runs and that build's kernels (default --gaudium and
 --kernels), so two builds can be compared on the same inputs (e.g. main against a branch, same arguments). The first variant is the reference. The scores go to stdout as a Markdown table and to <out>/score.json; the exit status
 is 1 when a variant is outside the bars of variants.json (perplexity ratio, agreement, every needle found) or a process
-failed. --build-cache compiles every process's recipes without the card; --dry-run prints the
-commands and leaves --out as it is.
+failed. Direct engines compile no Synapse recipes; pass --h6 <file> (or set GAUDIUM_H6) for the coefficient file,
+or --dry-run to print the commands and leave --out as it is.
 
 --long-needles <lengths> runs another check instead: one fresh prompt per context length (tokens, or max, max/2, max/4 of
 the model's own limit) with a labelled passkey at each of --depths, all asked for at once. The final answer and the
@@ -280,7 +280,11 @@ class Suite:
     def __init__(self, a, cfg):
         self.a, self.cfg = a, cfg
         self.model_dir = os.path.join(a.models, cfg["model"])
-        self.common = ["--model", self.model_dir] + (["--cache-dir", a.cache_dir] if a.cache_dir else [])
+        self.common = ["--model", self.model_dir]
+        if a.h6:
+            self.common += ["--h6", a.h6]
+        if a.cache_dir:
+            self.common += ["--cache-dir", a.cache_dir]
         # the context of the ppl and agree processes ("scoring_ctx" of the config, for an engine that needs more)
         self.short_ctx = str(cfg.get("scoring_ctx", 4096))
         self.inp = os.path.join(a.out, "inputs")
@@ -380,10 +384,9 @@ class Suite:
         return rc, text
 
     def engine(self, variant, extra):
-        mode = "--build-cache" if self.a.build_cache else "--generate"
         args = [x.replace("{models}", self.a.models) for x in variant["args"]]
         # a variant may name its own binary and kernels: two builds of the engine compared on the same inputs
-        return [variant.get("gaudium", self.a.gaudium), mode, "--kernels", variant.get("kernels", self.a.kernels)] + self.common + args + extra + self.a.extra
+        return [variant.get("gaudium", self.a.gaudium), "--generate", "--kernels", variant.get("kernels", self.a.kernels)] + self.common + args + extra + self.a.extra
 
     def long_needles(self, v, length, depths, reply, window):
         """One fresh prompt that fills `length` positions up to the reply reserve, with a passkey at every depth."""
@@ -405,7 +408,7 @@ class Suite:
                                            "--prompt-file", path]), name)
         res = {"variant": v["name"], "context": length, "reply_reserve": reply, "haystack_tokens": total, "exit": rc,
                "needles": needles}
-        if self.a.dry_run or self.a.build_cache:
+        if self.a.dry_run:
             return res
         # the suite's largest child: the engine, with the checkpoint pages it mapped
         res["host_peak_rss_gib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
@@ -511,7 +514,7 @@ class Suite:
             m, f = NLL_RE.search(log), FORCED_RE.search(log)
             forks = {int(at): int(tok) for at, tok in FORK_RE.findall(log)}
             want = len(x["forced"])
-            if self.a.dry_run or (self.a.build_cache and rc == 0):
+            if self.a.dry_run:
                 continue
             if not (m and f and rc == 0 and int(m.group(3)) == int(f.group(1)) == want and len(forks) == int(f.group(2))):
                 res["failures"].append(f"long score {name}: exit {rc}, no complete score of {want} positions")
@@ -520,7 +523,7 @@ class Suite:
         return res
 
     def variant(self, v, prep, ref_stream):
-        if self.cfg.get("one_load") and not self.a.build_cache:
+        if self.cfg.get("one_load"):
             return self.one_load(v, prep, ref_stream)
         res = {"variant": v["name"], "failures": []}
         # gen: the agreement prompt, then every needle prompt
@@ -528,7 +531,7 @@ class Suite:
                "--prompt-file", prep["agree"]] + [x for n in prep["needles"] for x in ("--also-prompt-file", n["path"])]
         rc, log = self.run(self.engine(v, gen), f"{v['name']}-gen")
         streams = [[int(x) for x in m.split(",") if x.strip()] for m in TOKENS_RE.findall(log)]
-        if rc != 0 or (not self.a.dry_run and not self.a.build_cache and len(streams) != 1 + len(prep["needles"])):
+        if rc != 0 or (not self.a.dry_run and len(streams) != 1 + len(prep["needles"])):
             res["failures"].append(f"gen: exit {rc}, {len(streams)} streams for {1 + len(prep['needles'])} prompts")
         if streams:
             res["stream"] = streams[0]
@@ -545,9 +548,6 @@ class Suite:
             m = NLL_RE.search(log)
             if self.a.dry_run:
                 pass
-            elif self.a.build_cache:
-                if rc != 0:
-                    res["failures"].append(f"ppl {t['name']}: exit {rc}")
             elif m and rc == 0 and int(m.group(3)) == t["scored"]:
                 res["ppl"].append({"text": t["name"], "nll": float(m.group(1)), "ppl": float(m.group(2)), "tokens": int(m.group(3)),
                                    "top1": float(m.group(4)) / 100})
@@ -557,7 +557,7 @@ class Suite:
                                        + (f"{m.group(3)} of {t['scored']} tokens scored" if m else "no NLL line"))
         # agree: the reference's greedy stream teacher-forced (the reference scores its own stream too)
         stream = ref_stream if ref_stream is not None else res.get("stream")
-        if stream or self.a.dry_run or self.a.build_cache:
+        if stream or self.a.dry_run:
             path = os.path.join(self.inp, "reference-stream.ids")
             write_ids(path, stream or [0])
             rc, log = self.run(self.engine(v, ["--chat", "--no-think", "--prompt-file", prep["agree"], "--force-tokens-file", path,
@@ -567,9 +567,6 @@ class Suite:
             want = len(stream or [0])
             if self.a.dry_run:
                 pass
-            elif self.a.build_cache:
-                if rc != 0:
-                    res["failures"].append(f"agree: exit {rc}")
             elif m and f and rc == 0 and int(f.group(1)) == want and int(m.group(3)) == want:
                 res["agree"] = {"positions": int(f.group(1)), "disagree": int(f.group(2)),
                                 "agreement": 1 - int(f.group(2)) / max(1, int(f.group(1))), "nll": float(m.group(1))}
@@ -703,8 +700,8 @@ def run_long(a, cfg, variants):
         for v in variants:
             print(f"\n== {v['name']}, {length} positions (model limit {limit})", flush=True)
             r = suite.long_needles(v, length, depths, a.reply_tokens, tc.get("sliding_window") or 0)
-            ok &= r["exit"] == 0 and (a.dry_run or a.build_cache or all(n["final"] for n in r["needles"]))
-            if a.dry_run or a.build_cache:
+            ok &= r["exit"] == 0 and (a.dry_run or all(n["final"] for n in r["needles"]))
+            if a.dry_run:
                 continue
             results = [x for x in results if (x["variant"], x["context"]) != (v["name"], length)] + [r]
             results.sort(key=lambda x: (x["context"], x["variant"]))
@@ -721,7 +718,7 @@ def run_long_score(a, cfg, variants):
     for v in variants:
         print(f"\n== {v['name']}", flush=True)
         results.append(suite.long_score(v, inputs))
-    if a.dry_run or a.build_cache:
+    if a.dry_run:
         return 1 if any(r["failures"] for r in results) else 0
     rows, bad = score(results, cfg["bars"])
     with open(os.path.join(a.out, "long-score.json"), "w") as f:
@@ -950,7 +947,8 @@ def parse(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("--models", required=True)
     ap.add_argument("--kernels", default=os.environ.get("GAUDIUM_KERNELS"))
-    ap.add_argument("--cache-dir", default=os.environ.get("GAUDIUM_RECIPE_CACHE"))
+    ap.add_argument("--h6", help="Direct H6 coefficient file (or GAUDIUM_H6)")
+    ap.add_argument("--cache-dir", help="optional scratch directory for Direct edited weight views")
     ap.add_argument("--gaudium", default="gaudium")
     ap.add_argument("--config", default=os.path.join(HERE, "variants.json"))
     ap.add_argument("--variants", help="comma-separated variant names (default: all of the mode; the first is the reference)")
@@ -958,7 +956,7 @@ def parse(argv):
     ap.add_argument("--ppl-tokens", type=int, default=1024, help="tokens scored per text (default 1024)")
     ap.add_argument("--gen-tokens", type=int, default=256, help="greedy tokens of the agreement prompt (default 256)")
     ap.add_argument("--out", help="output directory (default: quality-out/<UTC time>)")
-    ap.add_argument("--build-cache", action="store_true")
+    ap.add_argument("--build-cache", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--timeout", type=float, default=2400, help="seconds per engine process (default 2400)")
     ap.add_argument("--long-needles", metavar="LENGTHS", help="context lengths of the labelled-passkey check, e.g. max/4,max/2,max")
@@ -979,6 +977,10 @@ def parse(argv):
     ap.add_argument("--keep-rows", action="store_true", help="leave the rows of --long-rows in --out")
     a = ap.parse_args(argv)
     a.extra = extra
+    if a.build_cache:
+        ap.error("--build-cache has been retired: Direct engines compile no Synapse recipes. "
+                 "Use --dry-run to inspect commands, --fp8-pack for offline FP8 matrix caching, "
+                 "or run live scoring with --h6 <file> / GAUDIUM_H6")
     if not a.kernels:
         ap.error("--kernels (or GAUDIUM_KERNELS) is needed")
     a.models = os.path.abspath(a.models)
@@ -1020,7 +1022,7 @@ def suite_main(a, ap):
         if ref_stream is None:
             ref_stream = r.get("stream")
         results.append(r)
-    if a.dry_run or a.build_cache:
+    if a.dry_run:
         return 0 if all(not r["failures"] for r in results) else 1
     rows, bad = score(results, cfg["bars"], cfg.get("framed", {}).get("bars"))
     with open(os.path.join(a.out, "score.json"), "w") as f:

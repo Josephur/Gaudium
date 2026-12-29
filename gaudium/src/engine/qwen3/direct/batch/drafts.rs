@@ -4,10 +4,10 @@
 use super::*;
 use crate::engine::{
     direct_lane_drafts::LINE,
-    direct_lanes::stage_programs,
+    direct_lanes::stage_both,
     qwen3::direct::{abi::Slot, layout::{self, Own}, step::{self, Compiled}},
 };
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 /// The rows of a lane in a step that verifies drafts: its last token and the drafts behind it.
 pub(in super::super) const EACH: u32 = 8;
@@ -192,7 +192,7 @@ impl Drafts {
             let parts = parts.iter().map(&mut build).collect::<Result<_>>()?;
             let heads = [build(&heads[0])?, build(&heads[1])?];
             let pairs = seats.ring_pairs(one, within[0], lane)?;
-            Ok(OfLane { parts, heads, ring: [stage_programs(s, &pairs, Some(within), true)?, stage_programs(s, &pairs, Some(within), false)?], clear: zeros.of(s, pairs.iter().map(|p| p.1))? })
+            Ok(OfLane { parts, heads, ring: stage_both(s, &pairs, Some(within))?, clear: zeros.of(s, pairs.iter().map(|p| p.1))? })
         }).collect::<Result<_>>()?;
         Ok(Self { lanes, seats: seats.clone() })
     }

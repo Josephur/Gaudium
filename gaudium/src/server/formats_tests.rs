@@ -496,28 +496,25 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
+    use super::embed_http_tests::TempClean;
     use crate::dfusion::{Arguments, Origin, Runtime};
     use crate::server::fusion;
     let site = site();
     let id = "formats-glimmer-1";
-    let base = std::env::temp_dir().join(format!("gaudium-formats-dfusion-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    // the target and its drafter with the files that name them: the site has descriptions alone
-    let copy = |from: &str| {
-        let to = base.join(from);
-        fs::create_dir_all(&to).unwrap();
-        for file in fs::read_dir(site.dir.join(from)).unwrap().flatten() {
-            fs::copy(file.path(), to.join(file.file_name())).unwrap();
-        }
-        to
-    };
-    let (target, drafter) = (copy("glimmer"), copy("glimmer-dflash2"));
+    let base = site.dir.join("dfusion");
+    fs::create_dir(&base).unwrap();
+    let _cleanup = TempClean(vec![base.clone()]);
+    let target = base.join("glimmer");
+    let drafter = base.join("glimmer-dflash2");
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&drafter).unwrap();
+    fs::copy(site.dir.join("glimmer/config.json"), target.join("config.json")).unwrap();
     fs::write(target.join("tokenizer.json"), "{}").unwrap();
-    if !target.join("model.safetensors").exists() {
-        fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
-    }
+    fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    crate::engine::muse_glimmer::direct::draft_headers(&drafter);
     let layers = crate::engine::model_spec(&target).unwrap().n_layers;
-    let config = fs::read_to_string(drafter.join("config.json")).unwrap();
+    let original_config = site.dir.join("glimmer-dflash2/config.json");
+    let config = fs::read_to_string(&original_config).unwrap();
     fs::write(drafter.join("config.json"), config.replacen('{', &format!(r#"{{"num_target_layers": {layers},"#), 1)).unwrap();
 
     let mut cfg = site.cfg.clone();
@@ -655,7 +652,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     fs::write(&file, "damaged").unwrap();
     assert!(!settled(&cfg, Origin::Kept).unwrap().0);
     assert!(saved(&cfg, None).is_empty());
-    fs::remove_dir_all(&base).unwrap();
+    assert_eq!(fs::read_to_string(original_config).unwrap(), config);
 }
 
 /// A registry line from a server with configurable output layers must never

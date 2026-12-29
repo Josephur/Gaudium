@@ -4,7 +4,8 @@
 //! command `GAUDIUM_CARD_LAUNCH` names, which shows it that card alone. It knows no model.
 use super::{pci, rotation::{Door, MAX_CARDS}, users::UsersOverCards, Seat};
 use crate::engine::{host_table::Owner, qwen3::Qwen3Config as EngineConfig, GenEngine};
-use std::{path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicU64, Ordering}};
+use gaudium_base::process::Command;
+use std::{path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 /// The command that shows a worker one card: `{pci}` and `{module}` stand for its address and number.
 pub const LAUNCH: &str = "GAUDIUM_CARD_LAUNCH";
@@ -38,6 +39,16 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
     Ok(launch.split_whitespace().map(|w| w.replace("{pci}", pci).replace("{module}", &module)).collect())
 }
 
+pub(crate) fn launcher_command(launch: &str, pci: &str, module: Option<u8>, own: &Path) -> Result<Command, String> {
+    let words = words(launch, pci, module)?;
+    let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
+    let mut cmd = Command::new(first);
+    cmd.args(rest).arg(own);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cmd.envs(crate::engine::direct_load::packing::child_env());
+    Ok(cmd)
+}
+
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
     program_with(
@@ -47,7 +58,12 @@ pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
             let known = pci::resolve_pci_cards(std::slice::from_ref(card))?;
             Ok(known.first().and_then(|c| c.module_id))
         },
-        crate::child_program::command,
+        || {
+            let mut cmd = crate::child_program::command()?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cmd.envs(crate::engine::direct_load::packing::child_env());
+            Ok(cmd)
+        },
         crate::child_program::path,
     )
 }
@@ -67,13 +83,9 @@ fn program_with(
         .ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
     let module_id = resolve_module(card)?;
     let launch = launch.ok_or_else(|| format!("{LAUNCH} is not set"))?;
-    let words = words(launch, &card.canonical(), module_id)?;
-    let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
     // (the launcher is a program of its own: /proc/self would be it)
     let own = own_path().map_err(|e| format!("{e} (several cards need the program's file)"))?;
-    let mut cmd = Command::new(first);
-    cmd.args(rest).arg(own);
-    Ok(cmd)
+    launcher_command(launch, &card.canonical(), module_id, &own)
 }
 
 /// The file in host memory that the cards of a group share. Each card's process gets the same one, with its

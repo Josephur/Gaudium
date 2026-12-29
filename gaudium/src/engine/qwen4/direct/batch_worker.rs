@@ -126,7 +126,7 @@ pub(crate) fn start_with_grant(
     let mut cfg = cfg.clone();
     let drafter = cfg.spec.as_mut().map(|spec| {
         spec.draft_k = lanes::DRAFTS.to_vec();
-        SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::synapse::ffi::SynDataType::Bf16) }
+        SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::graph::DataType::Bf16) }
     });
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // (the worker has the shelves it is told)

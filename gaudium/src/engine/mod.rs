@@ -153,9 +153,22 @@ pub use direct_open::{
     DirectLoad, DirectOpened, DirectPlan, DirectSpecializations, PreparedDirect,
 };
 
-mod recipe_prepare;
-#[doc(hidden)]
-pub use recipe_prepare::{DecodeRecipe, PreparedDecodeRecipe};
+/// The decode recipes an engine compiles on first use.
+#[derive(Debug)]
+enum DecodeRecipe {
+    Plain(u64),
+    Sampled(u64),
+    Verify(u64, u64, bool),
+    GemmaVerify(u64, u64, u64),
+    GemmaDraft(u64, u64),
+    GemmaSampledHead,
+    InklingStep {
+        rows: u64,
+        bucket: u64,
+        sampled: bool,
+    },
+    InklingSampledHead,
+}
 
 /// Engine-independent load configuration (model dir, kernels, context capacity, recipe cache).
 pub type EngineConfig = shared::config::Qwen3Config;
@@ -637,14 +650,6 @@ pub trait GenEngine: Send {
     fn steer_patch(&self) -> Option<std::sync::Arc<crate::steer::Steering>> {
         None
     }
-    #[doc(hidden)]
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        Vec::new()
-    }
-    #[doc(hidden)]
-    fn prepare_decode_recipe(&self, _job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        Err("this engine has no deferred decode recipes".into())
-    }
     /// Work for the time between two requests (the host-RAM tier's save). `waiting`: how many
     /// requests wait for the card now; the work gives way once one does.
     fn idle_work(&mut self, _waiting: &dyn Fn() -> u64) {}
@@ -696,12 +701,6 @@ impl GenEngine for qwen3::Qwen3Engine {
         Some(self.synapse_device_id())
     }
 
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        qwen3::Qwen3Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        qwen3::Qwen3Engine::prepare_decode_recipe(self, job)
-    }
     fn spec(&self) -> &ModelSpec {
         qwen3::Qwen3Engine::spec(self)
     }
@@ -797,12 +796,6 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn patch_weights(&mut self, selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
         self.switch_weights(selection)
     }
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        gemma4::Gemma4Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        gemma4::Gemma4Engine::prepare_decode_recipe(self, job)
-    }
     fn spec(&self) -> &ModelSpec {
         gemma4::Gemma4Engine::spec(self)
     }
@@ -883,12 +876,6 @@ impl GenEngine for inkling2::Inkling2Engine {
         Some(self.synapse_device_id())
     }
 
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        inkling2::Inkling2Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        inkling2::Inkling2Engine::prepare_decode_recipe(self, job)
-    }
     fn spec(&self) -> &ModelSpec {
         inkling2::Inkling2Engine::spec(self)
     }
@@ -1216,14 +1203,6 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     DirectLoad::default().open(cfg)
 }
 
-/// One request of a `--build-cache` run (`--generate` options): its prompt, with the image rows
-/// laid out, and its images. An engine whose recipes depend on a request compiles that request's
-/// recipes too.
-pub struct BuildRequest<'a> {
-    pub prompt: &'a [i32],
-    pub images: &'a [crate::vision::PreparedImage],
-}
-
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
 /// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine (single-stream and in lanes)
 /// and Qwen4-MoE (single-stream and in lanes), Muse Glimmer (one lane and batched), and Gemma 4
@@ -1298,73 +1277,6 @@ pub fn spec_off_per_request(family: ModelFamily, lanes: usize, direct: bool) -> 
         | ModelFamily::MuseGlimmer
         | ModelFamily::NemoChonk => true,
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => lanes <= 1,
-    }
-}
-
-/// Whether `family` has an off-card build (`build_cache`).
-pub fn has_offcard_build(family: ModelFamily) -> bool {
-    match family {
-        ModelFamily::Qwen3
-        | ModelFamily::Qwen3Moe
-        | ModelFamily::Qwen35Dense
-        | ModelFamily::Qwen35Moe
-        | ModelFamily::Gemma4
-        | ModelFamily::Qwen4Moe
-        | ModelFamily::Inkling2 => true,
-        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => false,
-    }
-}
-
-/// Fills the recipe cache for `cfg` and prints its device memory plan without opening the card
-/// (`qwen3::Qwen3Engine::build_cache`, `gemma4::Gemma4Engine::build_cache`,
-/// `inkling2::Inkling2Engine::build_cache`). Available for the
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine, Gemma 4, Qwen4-MoE, and Inkling 2; the Gemma 4 and Inkling 2
-/// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
-pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
-    let spec = model_spec(&cfg.model_dir)?;
-    check_bucket_target(cfg, &spec)?;
-    if cfg.ple_tier.is_some()
-        && spec
-            .qwen4
-            .as_ref()
-            .is_none_or(|q| q.ple_layer_ids.is_empty())
-    {
-        return Err("--ple-tier requires a Qwen4 model with per-layer embeddings".into());
-    }
-    if spec.is_embedding || cfg.embed_mode {
-        if spec.family != ModelFamily::Qwen3 {
-            return Err(format!(
-                "embedding engine supports Qwen3 / Qwen3-VL dense models only, got {:?}",
-                spec.family
-            ));
-        }
-        check_rope_scaling(cfg, &spec)?;
-        return embed::Qwen3EmbedEngine::build_cache(cfg);
-    }
-    if cfg.embed_pooling.is_some() {
-        return Err("--pooling requires an embedding model (or --embeddings)".into());
-    }
-    check_rope_scaling(cfg, &spec)?;
-    match spec.family {
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            qwen3::Qwen3Engine::build_cache(cfg)
-        }
-        ModelFamily::Gemma4 => {
-            // [kv8] these engines' graphs have no FP8 attention (as `load_engine`)
-            crate::core::kv_cache::check_engine_setting_taken(false, false, cfg.kv_dtype, "Gemma 4")?;
-            gemma4::Gemma4Engine::build_cache(cfg, requests)
-        }
-        ModelFamily::Qwen4Moe => {
-            crate::core::kv_cache::check_engine_setting_taken(false, false, cfg.kv_dtype, "Qwen4-MoE")?;
-            qwen4::Qwen4Engine::build_cache(cfg)
-        }
-        ModelFamily::Inkling2 => {
-            crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            inkling2::Inkling2Engine::build_cache(cfg, requests)
-        }
-        other => Err(format!(
-            "--build-cache is not available for model family {other:?} yet"
-        )),
     }
 }
 
@@ -1456,6 +1368,7 @@ pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
     crate::signals::install();
     #[cfg(feature = "rattle")]
     crate::panic_guard::this_is_a_worker();
+    direct_owner::tell_stoppable();
     let Err(e) = entry() else { return 0 };
     direct_left::tell_fault();
     eprintln!("Direct worker: {e}");
@@ -1508,14 +1421,6 @@ mod tests {
         std::fs::write(dir.join("config.json"), "{}").unwrap();
         assert_eq!(clamp(262144), 262144);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn has_offcard_build_includes_qwen4_moe() {
-        assert!(has_offcard_build(ModelFamily::Qwen4Moe));
-        assert!(has_offcard_build(ModelFamily::Qwen3));
-        assert!(has_offcard_build(ModelFamily::Gemma4));
-        assert!(has_offcard_build(ModelFamily::Inkling2));
     }
 
     #[test]
@@ -1786,6 +1691,12 @@ mod lane_drafter_tests {
         assert!(!lanes_supported(&g4, moe, LaneDrafter::LdOther));
     }
 }
+
+#[cfg(test)]
+mod checkpoint_fixtures;
+
+#[cfg(test)]
+mod neutral_graph_fixtures;
 
 #[cfg(test)]
 mod serial_tests;

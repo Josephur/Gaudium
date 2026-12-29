@@ -19,7 +19,7 @@ use crate::engine::qwen4::{
     Q4Plan, KV_CHUNK,
 };
 use crate::engine::insight::direct::Blocks;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 use crate::verified::q4_pair_slot;
 use g2cf_exec::arena::SRAM_BYTES;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
@@ -711,7 +711,7 @@ impl Steps {
 pub(in crate::engine::qwen4::direct) fn in_parallel<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
     std::thread::scope(|scope| {
         let threads: Vec<_> = items.iter().map(|item| scope.spawn(|| make(item))).collect();
-        threads.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        threads.into_iter().map(|t| crate::joined(t.join())).collect()
     })
 }
 

@@ -13,7 +13,7 @@ install the Intel Gaudi driver, firmware and SDK from Intel, then build the kern
 | `/usr/lib/systemd/system/gaudium.service` | The server as a system service (installed, not enabled). |
 | `/etc/gaudium/gaudium.env` | The service's settings; an upgrade keeps your changes. |
 | `/var/lib/gaudium/kernels/` | The built kernels (made by `gaudium-build-kernels`, not by the package). |
-| `/var/cache/gaudium/` | The compiled-recipe cache of the service. |
+| `/var/cache/gaudium/` | Add `--cache-dir /var/cache/gaudium` to `GAUDIUM_SERVE_ARGS` to stage `--weight-patch` views and cache Qwen DSpine tables here. |
 | `/var/log/gaudium/` | The SDK runtime's logs of the service (the server logs to the journal). |
 | `/usr/share/doc/gaudium/` | This file, `INSTALL.md`, `BUILD-INFO.txt`, the licence and `docs/` (`docs/reference.md` is the full `--help`). |
 
@@ -29,14 +29,15 @@ install the Intel Gaudi driver, firmware and SDK from Intel, then build the kern
    sudo gaudium-build-kernels
    ```
 
-3. Name the model and the other server options in `/etc/gaudium/gaudium.env`
-   (`GAUDIUM_SERVE_ARGS=--model /path/to/model --max-ctx 32768`, and an API key when the port is
-   reachable from other machines).
+3. Configure Direct startup in `/etc/gaudium/gaudium.env`: set `GAUDIUM_H6=/path/to/h6_file`
+   (or pass `--h6 <file>` in `GAUDIUM_SERVE_ARGS`), name the model and server options
+   (`GAUDIUM_SERVE_ARGS=--model /path/to/model --max-ctx 32768`), and set an API key when the port
+   is reachable from other machines.
 4. Start the service, and at boot if wanted: `sudo systemctl enable --now gaudium`.
    `journalctl -u gaudium -f` shows the server's log; the API and the Web UI answer on port 8090.
 
-After an SDK upgrade, run `gaudium-build-kernels` again and clear the recipe cache
-(`sudo rm -rf /var/cache/gaudium/*`) before the next start.
+After an SDK upgrade, run `gaudium-build-kernels` again and update `GAUDIUM_H6` if the SDK
+coefficient file changed (Direct engines compile no Synapse recipe cache).
 
 Only one process may open the card at a time: stop the service cleanly (`systemctl stop gaudium`)
 before running anything else on it. Never `kill -9` (`SIGKILL`) or `docker rm -f` an active
@@ -50,10 +51,6 @@ clean drainage, and `gaudium --doctor` / startup preflight detects wedged `D`-st
   verify `/sys/class/accel/accel0/device/iommu_group/type` reports `identity`. Without passthrough,
   Gaudi 2 host-resident PMMU page tables (`hl_mmu_hr_init`) can fail or corrupt memory under
   translated `DMA`/`DMA-FQ` domains.
-- **`/dev/infiniband/uverbs*` vs `--no-comm-layer`:** SynapseAI initializes HCCL/IBV during
-  `synDeviceAcquire` by default. Ensure `/dev/infiniband/uverbs*` is present and accessible (and
-  passed into containers), or add `--no-comm-layer` in `/etc/gaudium/gaudium.env` for single-card
-  serving.
 - **Preflight and OS tuning:** run `gaudium --doctor` (or `gaudium --no-comm-layer --doctor`) to
   verify IOMMU passthrough, `/dev/accel/accel*` holders, `uverbs*` permissions, and NIC
   `pcs_link_toggles`. See `/usr/share/doc/gaudium/docs/host-tuning.md` for recommended production

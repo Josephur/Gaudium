@@ -48,9 +48,8 @@ use std::collections::BTreeMap;
 use crate::engine::fp8_graph::is_fp8_aux_suffix;
 use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
+use crate::synapse::graph::GraphBuilder;
 
 /// Kernel ELFs of the Qwen3.5 MoE shape (`DH=256, NKV=2, GQ=8, HK=16, HV=32`) plus the router and
 /// the routed activation.
@@ -175,7 +174,7 @@ pub const Q4_MOE_MAX_CHUNKS_PER_EXPERT: u64 = 32;
 /// graph compiler resolves to views of the stacked tensor: a launch binds one tensor per layer
 /// and kind, not one per expert). The views are created once per graph and stacked tensor.
 fn stacked_views(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lpfx: &str,
     key: &str,
     d0: u64,
@@ -187,7 +186,7 @@ fn stacked_views(
 
 /// Typed version of [`stacked_views`] for persistent 3-D stacked expert tensors `{d0, d1, ne}`.
 fn stacked_views_typed(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lpfx: &str,
     key: &str,
     dt: SynDataType,
@@ -214,7 +213,7 @@ fn stacked_views_typed(
 
 /// Per-expert 1-D views `{d0}` of a persistent 2-D stacked scale tensor `{d0, ne}`.
 fn stacked_views_1d_typed(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     lpfx: &str,
     key: &str,
     dt: SynDataType,
@@ -252,12 +251,12 @@ fn stacked_views_1d_typed(
 
 /// The `ne` matrices `{d0, d1}` of the stacked tensor `st {d0, d1, ne}`, as views (names start
 /// with `<lpfx><key>`).
-fn views_of(gb: &mut GraphBuilder, st: TensorId, lpfx: &str, key: &str, d0: u64, d1: u64, ne: u64) -> Vec<TensorId> {
+fn views_of(gb: &mut NeutralGraph, st: TensorId, lpfx: &str, key: &str, d0: u64, d1: u64, ne: u64) -> Vec<TensorId> {
     views_of_typed(gb, st, lpfx, key, SynDataType::Bf16, d0, d1, ne)
 }
 
 fn views_of_typed(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     st: TensorId,
     lpfx: &str,
     key: &str,
@@ -306,7 +305,7 @@ pub fn trunk_layer(wpfx: &str) -> Option<usize> {
 /// expert ids `rid` in, the slot of every assignment out (and the layer's gate block `<wpfx>EGATE`
 /// written for the host). The layer's table `<wpfx>ESLOT` names each expert's slot.
 fn append_slot_gate(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     rid: TensorId,
     wpfx: &str,
@@ -351,7 +350,7 @@ fn append_slot_gate(
 /// scales into BF16 scratch matrices. Returns the rows' entry numbers and the scratch matrices
 /// (all `EW12` entries, then all `EW3` entries).
 fn append_expand(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     (rid, cid): (TensorId, TensorId),
     wpfx: &str,
@@ -385,7 +384,7 @@ fn append_expand(
 /// router's ids `rid {K, t}` become slots of the layer's `hot` BF16 experts, and the experts of
 /// the pass in no slot are expanded into slots it gives up. Returns the slot of every assignment
 /// and the slots as matrices (all `EW12` entries, then all `EW3` entries).
-fn append_hot(gb: &mut GraphBuilder, spec: &ModelSpec, rid: TensorId, wpfx: &str, apfx: &str, t: u64) -> (TensorId, Vec<TensorId>) {
+fn append_hot(gb: &mut NeutralGraph, spec: &ModelSpec, rid: TensorId, wpfx: &str, apfx: &str, t: u64) -> (TensorId, Vec<TensorId>) {
     use crate::engine::moe_pack::{HOT_STATE_ELEMS, MAX_PASS_IDS, PACKED_KEYS};
     let (hid, ef, ek, s) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok, spec.moe_slots.hot);
     // the slots hold the experts of one pass (`mp_hot_holds_pass`) and the kernel's table its
@@ -427,7 +426,7 @@ fn append_hot(gb: &mut GraphBuilder, spec: &ModelSpec, rid: TensorId, wpfx: &str
 /// The persistent codes (`{d0, d1, slots}`) and scales (every expert's) of one packed stacked
 /// matrix.
 #[allow(clippy::too_many_arguments)]
-fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str, scales: &str, d0: u64, d1: u64, slots: u64) -> (TensorId, TensorId) {
+fn packed_pair(gb: &mut NeutralGraph, spec: &ModelSpec, wpfx: &str, codes: &str, scales: &str, d0: u64, d1: u64, slots: u64) -> (TensorId, TensorId) {
     use crate::verified::mp_blocks;
     let ne = spec.n_experts;
     let c = gb.get_or_add_persistent_tensor(format!("{wpfx}{codes}"), SynDataType::Uint8, &[d0, d1, slots]);
@@ -443,7 +442,7 @@ fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str,
 /// AutoRound stacked expert matrix (`engine/moe_autoround.rs`).
 #[allow(clippy::too_many_arguments)]
 fn ar_packed_triplet(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     wpfx: &str,
     codes: &str,
@@ -481,7 +480,7 @@ fn ar_packed_triplet(
 /// matrices via `gaudium_moe_ar_expand`.
 #[allow(clippy::too_many_arguments)]
 fn append_ar_expand(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     (rid, cid): (TensorId, TensorId),
     wpfx: &str,
@@ -525,7 +524,7 @@ fn append_ar_expand(
 /// (`gaudium_moe_hot` -> `gaudium_moe_ar_expandd`).
 #[allow(clippy::too_many_arguments)]
 fn append_ar_hot(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     rid: TensorId,
     wpfx: &str,
@@ -666,7 +665,7 @@ pub fn build_expand_all_graph(spec: &ModelSpec, slots: Option<(u64, u64)>, elf_h
 /// the host wrote into `rid` (`engine/moe_slots.rs`).
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -721,7 +720,7 @@ fn append_routed_experts(
         experts.extend(stacked_views(gb, STAGE_PFX, "EW3", ef, hid, staged));
     }
     // one expert-select node over `rows` rows
-    let node = |gb: &mut GraphBuilder, pfx: &str, (h, ids, who, w, out): (TensorId, TensorId, TensorId, TensorId, TensorId), rows: u64| {
+    let node = |gb: &mut NeutralGraph, pfx: &str, (h, ids, who, w, out): (TensorId, TensorId, TensorId, TensorId, TensorId), rows: u64| {
         let (ids, own) = if per_group_expand {
             if let Some(mats) = ar_mats {
                 append_ar_expand(gb, spec, (who, ids), wpfx, pfx, rows, mats)
@@ -762,7 +761,7 @@ fn append_routed_experts(
     }
     let ng = t.div_ceil(group_rows);
     let rows_of = |g: u64| group_rows.min(t - g * group_rows);
-    let part = |gb: &mut GraphBuilder, what: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
+    let part = |gb: &mut NeutralGraph, what: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
         (0..ng)
             .map(|g| gb.add_intermediate(format!("{apfx}mg{g}_{what}"), dt, &[d0, rows_of(g)]))
             .collect()
@@ -919,11 +918,7 @@ pub(crate) fn bind_ext_layer_weights(
     let pfx = format!("L{l}_");
     // every key of layer l sorts inside [pfx, "L<l>`"): '`' is the byte after '_'
     let end = format!("L{l}`");
-    let bounds = (
-        std::ops::Bound::Included(pfx.as_str()),
-        std::ops::Bound::Excluded(end.as_str()),
-    );
-    for (name, &addr) in weights_addr.range::<str, _>(bounds) {
+    for (name, &addr) in weights_addr.range::<String, _>(&pfx..&end) {
         let suffix = &name[pfx.len()..];
         if is_ext_layer_weight(suffix) {
             pool.insert(format!("L_{suffix}"), addr);
@@ -936,7 +931,7 @@ pub(crate) fn bind_ext_layer_weights(
 /// when the caller asks for it. Returns `(layer output, next layer's normed input)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_mlp(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,
@@ -970,7 +965,7 @@ pub(crate) fn append_moe_mlp(
 /// Gaudi 2 SynapseAI 1.24).
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts_fp8(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -1009,7 +1004,7 @@ fn append_routed_experts_fp8(
     let (xs, rids, rwbs, outs) = if n_groups == 1 {
         (vec![h2_xq], vec![rid], vec![rwb], vec![r_out])
     } else {
-        let mk = |gb: &mut GraphBuilder, tag: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
+        let mk = |gb: &mut NeutralGraph, tag: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
             sizes
                 .iter()
                 .enumerate()
@@ -1078,7 +1073,7 @@ fn append_routed_experts_fp8(
 /// intermediate activation absolute maxima `max(|silu(W1 x) * W2 x|)`.
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts_amax(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -1127,7 +1122,7 @@ pub const Q4_TPC_MOE_MAX_K: u64 = 12;
 /// tensors in place and fusing the shared-expert residual add `mo + r -> sr`.
 #[allow(clippy::too_many_arguments)]
 fn append_tpc_indexed_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -1217,7 +1212,7 @@ fn append_tpc_indexed_experts(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1249,7 +1244,7 @@ pub(crate) fn append_moe_sublayer(
 /// MME ordering barriers when `gb.mme_wave()` is active).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_with(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1284,7 +1279,7 @@ pub(crate) fn append_moe_sublayer_with(
 /// (`WAVE_BF16_MAX_T = 64`) stays as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_direct_grouped(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1313,7 +1308,7 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
 
 #[allow(clippy::too_many_arguments)]
 fn append_moe_sublayer_inner(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1334,14 +1329,14 @@ fn append_moe_sublayer_inner(
     let routed = spec.moe_routed;
     let inter = device_inter(spec);
     let use_interm = intermediates && include_routed;
-    let lin = |gb: &mut GraphBuilder, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
+    let lin = |gb: &mut NeutralGraph, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
         if use_interm {
             add_linear_bf16_interm(gb, x, w, k, n, t, name)
         } else {
             add_linear_bf16(gb, x, w, k, n, t, name)
         }
     };
-    let buf = |gb: &mut GraphBuilder, name: String, dt: SynDataType, dims: &[u64]| {
+    let buf = |gb: &mut NeutralGraph, name: String, dt: SynDataType, dims: &[u64]| {
         if use_interm {
             gb.add_intermediate(name, dt, dims)
         } else {
@@ -1528,7 +1523,7 @@ fn append_moe_sublayer_inner(
                 .map(|start| gb.mme_nodes_since(start))
                 .unwrap_or_default();
             let emit_w_down =
-                |gb: &mut GraphBuilder, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
+                |gb: &mut NeutralGraph, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
                     let wd_start = gb.node_count();
                     let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
                     let wd_mme = gb.mme_nodes_since(wd_start);
@@ -1645,7 +1640,7 @@ fn append_moe_sublayer_inner(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_mlp_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,

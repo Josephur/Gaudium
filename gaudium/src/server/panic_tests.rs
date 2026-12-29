@@ -172,9 +172,9 @@ fn card_worker() -> Result<(), String> {
 fn cluster(case: &Case) -> CardCluster {
     let listener = UnixListener::bind(case.dir.join("sock")).unwrap();
     let child = Command::new(std::env::current_exe().unwrap()).arg(CARD_WORKER).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
-    crate::engine::direct_left::started(child.id(), listener.as_fd());
+    let mut child = crate::engine::direct_left::started(child, listener.as_fd());
     let (sock, _) = listener.accept().unwrap();
-    crate::engine::direct_left::connected(child.id(), sock.as_fd());
+    crate::engine::direct_left::connected(&mut child, sock.as_fd());
     let spec = WorkerOpenSpec {
         rank: 0,
         world_size: 1,
@@ -444,7 +444,7 @@ fn a_panic_in_a_worker_ends_that_worker_in_order() {
                     run.until(|r| r.err().contains("a child process is still there"));
                 }
                 assert!(run.child.try_wait().unwrap().is_none(), "the server ended with its worker: {}", run.err());
-                assert!(crate::signals::stop_child(&run.child));
+                assert!(crate::signals::stop_child(&mut run.child));
                 if how == "worker-child" {
                     thread::sleep(Duration::from_secs(1));
                     assert!(run.child.try_wait().unwrap().is_none(), "the server did not wait: {}", run.err());

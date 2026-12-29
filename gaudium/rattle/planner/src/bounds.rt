@@ -1,0 +1,114 @@
+//! The bounds that the native planner holds each answer to before it writes it, with their proofs
+//! (`../specs/Lib.antt` says what each means, `../proofs/` why it holds).
+//!
+//! The planner itself is the engine's Rust, which can carry no contract. So nothing here plans: each
+//! function only tests what the planner said, and its contract says what a `true` promises.
+#![dialect(Rust)]
+
+/// Whether the tile `start..end` for the cursor `at` stays in its prompt, its buffer and its load.
+#[total]
+pub fn tile_holds(start: usize, end: usize, at: usize, len: usize, width: usize, capacity: usize) -> bool
+    ensures sound { result ≡ true → specs.Tile start end at len width capacity }
+    ensures complete { specs.Tile start end at len width capacity → result ≡ true }
+{
+    if start > at || at >= end || end > len || end - start > width {
+        return false;
+    }
+    match start.checked_add(width) {
+        Some(reach) => reach <= capacity,
+        None => false,
+    }
+}
+
+/// Whether a pair of tiles has its two padded widths of rows inside the live limit.
+#[total]
+pub fn pair_holds(width: usize, limit: usize) -> bool
+    ensures sound { result ≡ true → width + width ≤ limit }
+    ensures complete { width + width ≤ limit → result ≡ true }
+{
+    match width.checked_add(width) {
+        Some(pair) => pair <= limit,
+        None => false,
+    }
+}
+
+/// Whether `row` of the last tile `start..end` is the last row of a prompt of `len` rows.
+#[total]
+pub fn read_holds(row: usize, start: usize, end: usize, len: usize, width: usize) -> bool
+    ensures sound { result ≡ true → specs.Read row start end len width }
+    ensures complete { specs.Read row start end len width → result ≡ true }
+{
+    if end != len || start >= len {
+        return false;
+    }
+    row == len - start - 1 && row < width
+}
+
+/// Whether the predecessors `list` of the operation `at` stand before it in ascending order.
+///
+/// It says nothing of how many they are. The planner's list is of operations and may be longer
+/// than the 64 that a packet can name: a family holds the nodes it makes of the list to its own
+/// bound afterwards.
+#[total]
+pub fn waits_hold(list: &[usize], at: usize) -> bool
+    ensures { result ≡ true → specs.Waits list.now at }
+{
+    let mut i = 0;
+    while i < list.len() {
+        if list[i] >= at {
+            return false;
+        }
+        if i > 0 && list[i - 1] >= list[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether the predecessors `list` of the operation `at` stand before it in ascending order and
+/// fit the packet wait bound (`<= 64`, matching `direct_order::MAX_WAITS`).
+#[total]
+pub fn bounded_waits_hold(list: &[usize], at: usize) -> bool
+    ensures { result ≡ true → specs.BoundedWaits list.now at }
+{
+    list.len() <= 64 && waits_hold(list, at)
+}
+
+/// Whether `at` gives each operation of `order` the place where `order` issues it.
+#[total]
+pub fn places_hold(order: &[usize], at: &[usize]) -> bool
+    ensures { result ≡ true → specs.Places order.now at.now }
+{
+    if order.len() != at.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < order.len() {
+        let old = order[k];
+        if old >= at.len() || at[old] != k {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether each edge `before[e] -> behind[e]` goes from a lower place of `at` to a higher one.
+#[total]
+pub fn edges_hold(before: &[usize], behind: &[usize], at: &[usize]) -> bool
+    ensures { result ≡ true → specs.Edges before.now behind.now at.now }
+{
+    if before.len() != behind.len() {
+        return false;
+    }
+    let mut e = 0;
+    while e < before.len() {
+        let (from, to) = (before[e], behind[e]);
+        if from >= at.len() || to >= at.len() || at[from] >= at[to] {
+            return false;
+        }
+        e += 1;
+    }
+    true
+}

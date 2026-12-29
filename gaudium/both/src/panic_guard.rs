@@ -68,6 +68,8 @@ static STAYS_DOWN: AtomicBool = AtomicBool::new(false);
 /// for a helper the process itself. 0: free.
 static STARTED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 const HELPER: u64 = 1 << 63;
+const PIDFD_SEND_SIGNAL: std::ffi::c_long = 424;
+const PIDFD_OPEN: std::ffi::c_long = 434;
 
 /// glibc's `struct sigaction` on x86-64.
 #[repr(C)]
@@ -229,15 +231,22 @@ pub fn stay_down() {
     went_wrong();
 }
 
-/// Notes a process under `pid` with a descriptor of its own.
-fn note(pid: u32, fd: std::os::fd::OwnedFd, kind: u64) {
+/// Notes a process under `pid` with a descriptor of its own. The note names this start alone while it stands: no
+/// other one can have its descriptor.
+fn note(pid: u32, fd: std::os::fd::OwnedFd, kind: u64) -> Option<u64> {
     use std::os::fd::IntoRawFd;
     let word = kind | (fd.into_raw_fd() as u64) << 32 | u64::from(pid);
     if !STARTED.iter().any(|s| s.compare_exchange(0, word, SeqCst, SeqCst).is_ok()) {
         // (it is only not let go then: the process stays for it and says so)
         forget(word);
+        return None;
     }
+    Some(word)
 }
+
+/// The note of a worker, for whoever started it.
+#[derive(Debug)]
+pub struct Note(u64);
 
 fn descriptor(word: u64) -> i32 {
     (word >> 32 & 0x7fff_ffff) as i32
@@ -250,23 +259,22 @@ fn forget(word: u64) {
 }
 
 /// This process started the worker `pid`, which closes its card and ends when `connection` does.
-pub fn started_a_worker(pid: u32, connection: std::os::fd::BorrowedFd<'_>) {
-    if let Ok(own) = connection.try_clone_to_owned() {
-        note(pid, own, 0);
-    }
+pub fn started_a_worker(pid: u32, connection: std::os::fd::BorrowedFd<'_>) -> Option<Note> {
+    note(pid, connection.try_clone_to_owned().ok()?, 0).map(Note)
 }
 
-/// The worker `pid` was started ahead of its connection, which is this one.
-pub fn connected(pid: u32, connection: std::os::fd::BorrowedFd<'_>) {
-    ended(pid);
-    started_a_worker(pid, connection);
+/// This process looks after the end of the worker itself, or has seen it. Its number may be another one's by now.
+// TODO(rusty-bends-overhaul): the end of one worker never takes the note of another one, whatever its number.
+pub fn worker_ended(Note(word): Note) {
+    if STARTED.iter().any(|s| s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok()) {
+        forget(word);
+    }
 }
 
 /// This process started `pid`, not waited for yet, which never has a card and can be ended at any time.
 #[allow(unsafe_code)]
 pub fn started_a_helper(pid: u32) {
     use std::os::fd::FromRawFd;
-    const PIDFD_OPEN: std::ffi::c_long = 434;
     // SAFETY: two integers. The result is a new descriptor (closed on exec), or no descriptor.
     unsafe {
         let fd = syscall(PIDFD_OPEN, pid as i32, 0i32);
@@ -276,11 +284,11 @@ pub fn started_a_helper(pid: u32) {
     }
 }
 
-/// This process looks after the end of `pid` itself, or has seen it.
+/// This process has seen the end of the helper `pid`.
 pub fn ended(pid: u32) {
     for s in &STARTED {
         let word = s.load(SeqCst);
-        if word != 0 && word as u32 == pid && s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok() {
+        if word & HELPER != 0 && word as u32 == pid && s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok() {
             forget(word);
         }
     }
@@ -300,7 +308,6 @@ fn shutdown_of(socket: i32, how: i32) {
 // TODO(rusty-bends-overhaul): no worker is ever sent a signal from here, and each word is used by one thread alone.
 #[allow(unsafe_code)]
 fn let_go() {
-    const PIDFD_SEND_SIGNAL: std::ffi::c_long = 424;
     const BOTH: i32 = 2;
     for s in &STARTED {
         let word = s.swap(0, SeqCst);
@@ -320,9 +327,36 @@ fn let_go() {
     }
 }
 
+/// The guard has begun to collect children. A number may then belong to another process, although nobody but the guard
+/// has waited for the child that had it.
+static COLLECTS: AtomicBool = AtomicBool::new(false);
+
+/// Sends SIGTERM to the child `pid` if `unreaped`: its owner, who alone waits for it otherwise, has not collected it.
+/// False: it has ended, no descriptor is free, or the guard collects children. Then the guard has already let go of
+/// them all.
+// TODO(rusty-bends-overhaul): the descriptor names the child, because nobody had collected it after the descriptor was
+// opened. The signal goes through the descriptor, so a collection that comes later cannot redirect it.
+#[cfg_attr(feature = "openrattle-native", allow(dead_code))]
+#[allow(unsafe_code)]
+pub(crate) fn terminate(pid: u32, unreaped: impl FnOnce() -> bool) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: two integers. The result is a new descriptor (closed on exec), or no descriptor.
+    let handle = unsafe {
+        let fd = syscall(PIDFD_OPEN, pid as i32, 0i32);
+        if fd < 0 {
+            return false;
+        }
+        OwnedFd::from_raw_fd(fd as i32)
+    };
+    // SAFETY: a descriptor of this function, a signal number, no `siginfo_t` and no flags.
+    unreaped() && !COLLECTS.load(SeqCst) && unsafe { syscall(PIDFD_SEND_SIGNAL, handle.as_raw_fd(), SIGTERM, std::ptr::null::<c_void>(), 0i32) == 0 }
+}
+
 /// Collects the children that have ended: the thread that would do so may be the parked one.
 #[allow(unsafe_code)]
 fn collect() {
+    // (ahead of the first one, see `terminate`)
+    COLLECTS.store(true, SeqCst);
     // WNOHANG | WEXITED | __WALL
     const TAKE: i32 = 1 | 4 | 0x4000_0000;
     let mut info = [0u64; 16];
@@ -663,6 +697,51 @@ mod tests {
         for other in ["", "/dev/accel/accel", "/dev/accel/accel_controlD0", "/dev/null", "/sys/class/accel/x"] {
             assert!(!names_a_card(other.as_bytes()), "{other}");
         }
+    }
+
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep").arg("60").spawn().unwrap()
+    }
+
+    /// The child ends and is collected just behind the owner's look. Its number is free from then on.
+    #[test]
+    fn a_signal_never_goes_to_the_number_of_a_collected_child() {
+        let mut child = sleeper();
+        assert!(!terminate(child.id(), || {
+            child.kill().unwrap();
+            child.wait().is_ok()
+        }));
+        let mut child = sleeper();
+        assert!(!terminate(child.id(), || false));
+        assert!(matches!(child.try_wait(), Ok(None)), "the owner had collected it, yet it was signalled");
+        assert!(terminate(child.id(), || matches!(child.try_wait(), Ok(None))));
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&child.wait().unwrap()), Some(SIGTERM));
+    }
+
+    /// In a process of its own, since the guard collects every child there is.
+    #[test]
+    fn behind_the_guards_first_collection_no_owner_signals_by_number() {
+        const PEER: &str = "PANIC_GUARD_COLLECTS";
+        if std::env::var_os(PEER).is_none() {
+            let name = "panic_guard::tests::behind_the_guards_first_collection_no_owner_signals_by_number";
+            let peer = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(PEER, "1").output().unwrap();
+            assert!(peer.status.success() && String::from_utf8_lossy(&peer.stdout).contains("1 passed"), "{peer:?}");
+            return;
+        }
+        let (mut ends, mut stays) = (sleeper(), sleeper());
+        ends.kill().unwrap();
+        let left = crate::presence::Presence::of(&ends);
+        while left.there() {
+            std::thread::yield_now();
+        }
+        collect();
+        assert_eq!(ends.try_wait().unwrap_err().raw_os_error(), Some(10), "the guard did not collect it");
+        for child in [&mut ends, &mut stays] {
+            assert!(!crate::signals::terminate_child(child));
+        }
+        assert!(matches!(stays.try_wait(), Ok(None)));
+        stays.kill().unwrap();
+        stays.wait().unwrap();
     }
 
     #[test]
