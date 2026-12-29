@@ -446,7 +446,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
         if module == "direct_worker" {
             let owner = fs::read_to_string(engine_dir.join(module).join("owner.rs")).expect("Direct worker");
             let blocks = fs::read_to_string(engine_dir.join(module).join("dspine.rs")).expect("Direct block protocol");
-            assert!(src.contains("DirectPlan::new(") && blocks.contains("tap.push(frame)"));
+            assert!(src.contains("DirectPlan::select(") && blocks.contains("tap.push(frame)"));
             assert!(owner.contains("load_with_transport(") && blocks.contains("w.send_frames("));
             let delivery = fs::read_to_string(engine_dir.join(module).join("delivery.rs"))
                 .expect("Direct readout delivery");
@@ -457,6 +457,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let taps = fs::read_to_string(live.join("taps.rs")).expect("DFlash2 taps");
             let request = fs::read_to_string(live.join("request.rs")).expect("DFlash2 owner");
             assert!(taps.contains("self.active.stage(") && taps.contains("delivery.settle()"));
+            assert!(src.contains("Ask::with_decode_capture") && request.contains("capture.step("));
             assert_on_shared_taps(module, &taps, &[&taps]);
             assert!(request.contains("host.while_delivering(") && request.contains("host.block("));
             continue;
@@ -467,7 +468,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let dir = engine_dir.join(module);
             let taps = fs::read_to_string(dir.join("taps.rs")).expect("Direct tap binding");
             let step = fs::read_to_string(dir.join("step.rs")).expect("Direct decode step");
-            assert!(src.contains("DirectPlan::new(") && src.contains("Schedule::Token"));
+            assert!(src.contains("DirectPlan::select(") && src.contains("Schedule::Token"));
             assert!(src.contains("taps::bind(") && step.contains("taps.begin("));
             assert_on_shared_taps(module, &taps, &[&step, &src]);
             continue;

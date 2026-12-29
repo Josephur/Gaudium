@@ -1115,7 +1115,7 @@ impl Parking {
         }
         let plan = ParkPlan { slots: slots.len() as u64, ..plan };
         let (chunks, state) = slots.into_iter().unzip();
-        Ok(Some(Self { tier: ParkTier::new(arena.address(), plan, true, 0, false), rows, chunks, state, chunk_bytes, state_bytes }))
+        Ok(Some(Self { tier: ParkTier::new(arena.address(), plan, 0, false), rows, chunks, state, chunk_bytes, state_bytes }))
     }
 
     /// The tier, and the engine as the site of its copies.
@@ -2520,7 +2520,7 @@ mod tests {
                     true => PrefixCache::single_row(kept, 128),
                     false => PrefixCache::new(shape.tile, kept, 128, true, 0),
                 },
-                tier: ParkTier::new(1 << 40, plan, true, 0, false),
+                tier: ParkTier::new(1 << 40, plan, 0, false),
                 dev: Dev {
                     shape,
                     rows: vec![0; shape.rows as usize],

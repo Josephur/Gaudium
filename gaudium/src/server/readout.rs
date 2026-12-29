@@ -5,7 +5,7 @@
 //! was not measured is left out of the JSON (or `null`), never filled with a default, so a
 //! client shows it as unknown.
 
-use crate::engine::qwen3::spec::readout::SpecInfo;
+use crate::engine::shared::spec::SpecInfo;
 use crate::engine::qwen3_traffic::StepDtypes;
 use crate::live_report::{LaunchRec, RequestSummary};
 use crate::model_spec::{ModelSpec, MoeSlots};

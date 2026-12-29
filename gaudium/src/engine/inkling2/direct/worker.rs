@@ -269,8 +269,9 @@ pub(super) fn holds_readers() -> bool {
 }
 
 /// One loaded model and its one lane.
-pub(crate) struct Server {
+pub(crate) struct Server<const CAPTURE: bool = false> {
     engine: Engine,
+    capture: Option<crate::engine::insight::direct::decode_capture::Capture>,
     prompts: Prompts,
     /// The images of the request (`None`: the load reads text alone).
     pictures: Option<Pictures>,
@@ -335,7 +336,7 @@ fn taps_failed(why: String) -> String {
     format!("Inkling 2 Direct step taps: {why}")
 }
 
-impl Server {
+impl<const CAPTURE: bool> Server<CAPTURE> {
     fn check_steer_fault(&self) -> Reply<()> {
         if let Some(err) = &self.steer_fault {
             return Err(format!("Inkling 2 Direct steering device fault: {err}"));
@@ -429,6 +430,11 @@ impl Server {
         (lane.pos, lane.started, lane.reused) = (at, started, [at, from.lcp as usize]);
         self.engine.follow = lane.auxiliary.is_some();
         self.engine.readers.begin(lane.params.insight.clone(), lane.prompt.len()).map_err(taps_failed)?;
+        if CAPTURE {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.begin(&lane.prompt);
+            }
+        }
         self.lane = Some(lane);
         Ok(None)
     }
@@ -446,6 +452,11 @@ impl Server {
         self.pictures_ended();
         let Some(lane) = self.lane.take() else { return Ok(None) };
         self.engine.readers.end().map_err(taps_failed)?;
+        if CAPTURE {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.end();
+            }
+        }
         self.engine.owner.retire(0);
         let method = METHODS[usize::from(lane.auxiliary.is_some())];
         let mut r = lane.finish(method, eos, cancelled);
@@ -539,7 +550,7 @@ impl Server {
                     self.steer_auto_probe = None;
                     let rel_row = vrow - before_pos;
                     let verdict = self.engine.steer_eval_auto(reading_idx, rel_row)?;
-                    steer_verdicts.push((0, verdict.armed));
+                    steer_verdicts.push((0, verdict));
                     if verdict.armed && verdict.dose != 0.0 {
                         // Armed: discard unsteered probe state and restart prompt from row 0 at
                         // verdict.dose with fixed_dose_mark BEFORE any token pick.
@@ -592,7 +603,18 @@ impl Server {
         match (reading, tokens.len()) {
             (_, 0) => (),
             (true, _) => self.engine.readers.prefilled(st.prompt.len(), st.reused[0] as u64),
-            (false, rows) => self.engine.read_step(at, rows)?,
+            (false, rows) => {
+                self.engine.read_step(at, rows)?;
+                if CAPTURE {
+                    if let Some(capture) = self.capture.as_mut() {
+                        // The first input is the preceding token. Later inputs are the accepted
+                        // prefix already appended by take_rows, before its final output.
+                        let end = st.generated.len();
+                        let start = end.checked_sub(rows + 1).ok_or("capture has no decode anchor")?;
+                        self.engine.capture_step(capture, at, &st.generated[start..end - 1], &tokens)?;
+                    }
+                }
+            }
         }
         if !drafts.is_empty() && !tokens.is_empty() {
             st.drafts.step(drafts.len(), tokens.len() - 1);
@@ -617,7 +639,7 @@ impl Server {
     }
 }
 
-impl LaneServer for Server {
+impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
     fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
         self.pictures.as_ref().map(|p| (&p.images.spec, p.images.limits))
     }
@@ -703,6 +725,11 @@ impl LaneServer for Server {
 
     fn clear_all(&mut self) {
         let _ = self.engine.readers.end();
+        if CAPTURE {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.end();
+            }
+        }
         self.steer_retire();
         self.prompts.dropped();
         self.engine.owner.clear();
@@ -751,7 +778,7 @@ impl LaneServer for Server {
     }
 }
 
-impl BatchLaneServer for Server {
+impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
         let Admitted { options, model, kept, counts, report, total } = admit(cfg, h6, holds_readers(), parent)?;
         report.log_plan();
@@ -764,10 +791,15 @@ impl BatchLaneServer for Server {
             Ok(p) => p,
             Err(e) => return Err(engine.ends(e)),
         };
+        let capture = match engine.bind_capture() {
+            Ok(capture) => capture,
+            Err(e) => return Err(engine.ends(e)),
+        };
         engine.owner.live.set_phase("idle", "ready");
         let pictures = options.images.map(|i| Pictures::new(cfg, 1, i.spec));
         Ok(Self {
             engine,
+            capture,
             prompts,
             pictures,
             counts,
@@ -782,7 +814,11 @@ impl BatchLaneServer for Server {
     }
 
     fn close(mut self, left: Left) -> Reply<()> {
-        self.engine.close(left)
+        let closed = self.engine.close(left);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.abort();
+        }
+        closed
     }
 }
 
@@ -807,7 +843,9 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
     }
     direct_owner::check_routed_images()?;
     let Admitted { options, model, kept, counts, report, total } = admit(cfg, h6, nic.is_some(), None)?;
-    let ask = model.taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
+    let ask = Ask::selected(model.taps.as_ref(), cfg.probes_file.as_deref())
+        .and_then(Ask::with_decode_capture).map_err(|e| e.to_string())?;
+    let ask = (ask != Ask::default()).then_some(ask);
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
     if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
@@ -836,6 +874,8 @@ pub fn serve_worker() -> Reply<()> {
     direct_batch_worker::serve_worker_in(PROFILE, |o, serve| {
         if o.cfg.lanes > 1 {
             direct_batch_worker::open_serve_close::<super::lanes::Server>(o, serve)
+        } else if crate::nic::options::get().capture_dir.is_some() {
+            direct_batch_worker::open_serve_close::<Server<true>>(o, serve)
         } else {
             direct_batch_worker::open_serve_close::<Server>(o, serve)
         }

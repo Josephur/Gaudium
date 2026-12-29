@@ -502,15 +502,16 @@ pub(super) fn print_operator_reference() {
          \x20                       another model) writes taps-2.bin, taps-3.bin, ... and leaves\n\
          \x20                       the earlier files as they are. One lane (--parallel 1). Slows\n\
          \x20                       decode. Give both capture options before --generate or --serve.\n\
-         \x20                       Direct Qwen3 and Gemma 4 capture post-layer output rows\n\
-         \x20                       (L<l>_out) on one BF16 lane. A file error disables capture\n\
-         \x20                       for that load and is logged.\n\
+         \x20                       Direct Qwen3, Gemma 4 and Muse Glimmer capture L<l>_out.\n\
+         \x20                       Direct Qwen4 captures L<l>_R_out and Inkling 2 captures A<a>_out.\n\
+         \x20                       These captures require one lane with BF16 weights and K/V.\n\
+         \x20                       A file error disables capture for that load and is logged.\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture, each by the model's own name:\n\
          \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\
          \x20                       the layer's residual) and L<l>_qb (the query block of attention\n\
          \x20                       layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of\n\
-         \x20                       the looped trunk). Direct serves them on NemoChonk only.\n\
+         \x20                       the looped trunk). Direct query block capture is available on NemoChonk.\n\
          \x20                       Two names are rows of a prompt, which every Direct family has\n\
          \x20                       without a tap, on any number of lanes (only before --serve):\n\
          \x20                       steer_prompt (needs --steer) writes <dir>/steer-<n>.json for\n\
@@ -519,38 +520,13 @@ pub(super) fn print_operator_reference() {
          \x20                       prompt_logits writes <dir>/logits-<n>.bf16 for each request\n\
          \x20                       with logprobs: the BF16 logits row of its first token.\n\
          \x20                       tools/steer/dimmer.py reads both\n\
-         \x20 --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a\n\
-         \x20                       NaN or an infinity, or whose reply has fallen into a repetition\n\
-         \x20                       loop, with an error (\"circuit breaker: ...\"). Without nudges it\n\
-         \x20                       only watches: tokens and every decode loop stay as they are. The\n\
-         \x20                       loop detector runs on the host on every reply token; the logits\n\
-         \x20                       the host reads (sampled on the host, penalised) are checked\n\
-         \x20                       before their token is taken. Qwen3, Qwen4-MoE, Gemma 4 and\n\
-         \x20                       Inkling 2 engines, one request at a time and in lanes; other\n\
-         \x20                       engines say at load that they are not watched\n\
-         \x20                       (docs/circuit-breaker.md)\n\
-         \x20 --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's\n\
-         \x20                       output) of every decode step for NaNs and infinities on NIC core\n\
-         \x20                       ARC 68 (needs --nic-firmware; same loads as --mind-reader). The\n\
-         \x20                       decode loop never waits for the core: a trip ends the request at\n\
-         \x20                       the next token\n\
-         \x20 --circuit-breaker-repeat <N>\n\
-         \x20                       Periods a repetition loop repeats before it trips (default: 8;\n\
-         \x20                       0 turns loop detection off; at most 1024)\n\
-         \x20 --circuit-breaker-span <N>\n\
-         \x20                       Tokens a repetition loop spans at least before it trips\n\
-         \x20                       (default: 128; at most 1048576)\n\
-         \x20 --circuit-breaker-nudges <N>\n\
-         \x20                       Nudges a loop gets before the request ends (default: 0). A nudge\n\
-         \x20                       samples the following steps hotter (temperature +0.25 per nudge,\n\
-         \x20                       at most 2; a penalised request also gets +0.15 repetition\n\
-         \x20                       penalty). Changes tokens. With nudges, requests decode in the\n\
-         \x20                       plain loop (no pipelined greedy loop, no speculative decoding),\n\
-         \x20                       which the start log says; with the on-card sampler, and in a\n\
-         \x20                       lane (--parallel above 1), a nudge cannot change the sampling\n\
-         \x20                       and only delays the end\n\
-         \x20 --circuit-breaker-snapshot <file>\n\
-         \x20                       Append one JSON line per trip or nudge to <file>\n\
+         \x20 --circuit-breaker     Not available, a start with it is refused: no Direct engine lets it\n\
+         \x20                       watch a request for NaNs and repetition loops yet\n\
+         \x20                       (docs/circuit-breaker.md). A server ends a reply that repeats\n\
+         \x20                       itself without it (--loop-guard)\n\
+         \x20 --circuit-breaker-nic, --circuit-breaker-repeat <N>, --circuit-breaker-span <N>,\n\
+         \x20 --circuit-breaker-nudges <N>, --circuit-breaker-snapshot <file>\n\
+         \x20                       Its settings, refused with it\n\
          \x20 --prefix-park-gb <GiB|id=GiB>\n\
          \x20                       Prefix parking, opt-in (default: off). An engine with one lane,\n\
          \x20                       and several lanes of a Direct engine, keep up to <GiB> of\n\

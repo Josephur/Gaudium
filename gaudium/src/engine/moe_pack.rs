@@ -11,7 +11,7 @@
 //!   leaves the card: no copy from the host, no wait, no state between steps.
 //! - **The prefill** expands a packed layer whole into the staging tensors (`MS_EW12`, `MS_EW3`,
 //!   one layer's worth) and runs the layer's routed-experts recipe on them; a super-tile does it
-//!   once for all its tiles (`engine/moe_rt.rs`).
+//!   once for all its tiles.
 //!
 //! The expansion equals the load-time one for every nonzero weight (`code x scale`, rounded once
 //! to BF16). Only a zero weight's sign may differ: the load-time form keeps the sign of the code

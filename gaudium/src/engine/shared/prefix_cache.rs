@@ -522,6 +522,7 @@ impl PrefixCache {
     }
 
     /// Kept positions in rows, ascending (tests and the log).
+    #[cfg(test)]
     pub fn held_boundaries(&self) -> Vec<u64> {
         let mut v: Vec<u64> = self
             .slots
@@ -612,7 +613,8 @@ impl PrefixCache {
     /// the request allows; `rows_zeroed`: the K/V rows were zeroed since the held prompt
     /// was prefilled. After this call the table describes the running request; `tiles_done`,
     /// `prefill_end` and `request_end` close it.
-    pub fn plan(
+    #[cfg(test)]
+    pub(crate) fn plan(
         &mut self,
         prompt: &[i32],
         images: &[ImageId],
@@ -933,7 +935,8 @@ impl PrefixCache {
     }
 
     /// [`Self::keep_stop_with`] for a caller whose live state is consistent and owned (`can_copy = true`).
-    pub fn keep_stop(&mut self, prompt: &[i32], images: &[ImageId]) -> Option<usize> {
+    #[cfg(test)]
+    pub(crate) fn keep_stop(&mut self, prompt: &[i32], images: &[ImageId]) -> Option<usize> {
         self.keep_stop_with(prompt, images, true)
     }
 
@@ -1201,11 +1204,6 @@ impl PrefixCache {
     /// First position whose drafter context row is valid.
     pub fn ring_from(&self) -> u64 {
         self.ring_from
-    }
-
-    /// Rows of the drafter's context caches (0: no drafter that keeps context rows).
-    pub fn ctx_rows(&self) -> u64 {
-        self.ctx_rows
     }
 
     /// The device rows `lo..hi` now hold those of `tokens`, a prompt of which more may follow: the table

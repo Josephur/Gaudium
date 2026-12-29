@@ -213,7 +213,7 @@ pub fn run_pipeline_check(args: &[String]) -> Result<(), String> {
     let pipe_spec = NemoChonkSpec::from_dir(&model_dir).map_err(|e| e.to_string())?;
     let tile_rows =
         arena_tile_rows(tile_policy, &pipe_spec, n_cards, max_ctx, lanes.max(4), options)?;
-    let (mut cluster, _placement, sock_dir) = spawn_live_cluster(&LiveClusterLaunch {
+    let (mut cluster, _placement) = spawn_live_cluster(&LiveClusterLaunch {
         model_dir,
         kernels_dir,
         h6_bytes,
@@ -972,7 +972,6 @@ pub fn run_pipeline_check(args: &[String]) -> Result<(), String> {
     })();
 
     let close_res = cluster.close_all();
-    let _ = std::fs::remove_dir_all(&sock_dir);
 
     match (run_res, close_res) {
         (Ok(()), Ok(())) => {

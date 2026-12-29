@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::core::hbm::HbmLedgerGuard;
 use crate::json::quote_json;
-use crate::verified::{align_up, HbmCat};
+use crate::verified::HbmCat;
 
 const GB: f64 = 1e9;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -29,10 +29,6 @@ fn cat_index(cat: HbmCat) -> usize {
         HbmCat::CatScratch => 3,
         HbmCat::CatOther => 4,
     }
-}
-
-fn align256(n: u64) -> u64 {
-    align_up(n.max(256), 256)
 }
 
 /// One named part of a category: its verified byte sum, how many buffers it holds and the
@@ -104,19 +100,6 @@ impl MemReport {
         }
     }
 
-    /// Adds every buffer of a plan map (`name -> bytes`, each rounded up to the 256-byte
-    /// allocation unit as the allocator does), under the part `part_of(name)` names.
-    pub fn add_map(
-        &mut self,
-        cat: HbmCat,
-        specs: &BTreeMap<String, u64>,
-        part_of: impl Fn(&str) -> &'static str,
-    ) {
-        for (name, &bytes) in specs {
-            self.add(cat, part_of(name), name, align256(bytes));
-        }
-    }
-
     /// Adds one buffer of exactly `bytes` (already aligned by the caller) under `part`, or under
     /// [`UNCLASSIFIED_PART`] (recording `name` in [`Self::unclassified`]) when `part` is `None`.
     pub fn add_classified(
@@ -137,63 +120,6 @@ impl MemReport {
             }
         };
         self.add(cat, part, name, bytes);
-    }
-
-    /// Adds every buffer of a plan map (`name -> bytes`, each rounded up to the 256-byte
-    /// allocation unit as the allocator does), under the part `part_of(name)` names. Buffers for
-    /// which `part_of` returns `None` are still counted under [`UNCLASSIFIED_PART`] and recorded
-    /// in [`Self::unclassified`].
-    pub fn add_classified_map(
-        &mut self,
-        cat: HbmCat,
-        specs: &BTreeMap<String, u64>,
-        part_of: impl Fn(&str) -> Option<&'static str>,
-    ) {
-        for (name, &bytes) in specs {
-            self.add_classified(cat, part_of(name), name, align256(bytes));
-        }
-    }
-
-    /// Records every buffer of a shared [`crate::vision::vit::VisionTower`] under `(CatOther, "vision")`
-    /// (matching Qwen3, Gemma 4 and Inkling 2 so one number reports what vision costs), sized
-    /// directly through the verified `vis_hbm_bytes` plan (`0` in host-vision mode).
-    pub fn add_vision_tower(&mut self, v: &crate::vision::vit::VisionTower) {
-        if v.hbm_weights_bytes() == 0 && v.hbm_act_bytes() == 0 {
-            return;
-        }
-        let dev = v.device();
-        let plan = v.memory_plan();
-        for (name, &bytes) in &plan.weights {
-            let b = crate::verified::vis_hbm_bytes(dev, align256(bytes));
-            if b > 0 {
-                self.add_classified(HbmCat::CatOther, vision_tower_weight_part(name), name, b);
-            }
-        }
-        for (name, &bytes) in &plan.acts {
-            let b = crate::verified::vis_hbm_bytes(dev, align256(bytes));
-            if b > 0 {
-                self.add_classified(HbmCat::CatOther, vision_tower_act_part(name), name, b);
-            }
-        }
-        let xbuf = crate::verified::vis_hbm_bytes(dev, align256(plan.xbuf_bytes));
-        if xbuf > 0 {
-            self.add(HbmCat::CatOther, "vision", "block rows A", xbuf);
-            self.add(HbmCat::CatOther, "vision", "block rows B", xbuf);
-        }
-        let emb = crate::verified::vis_hbm_bytes(dev, align256(plan.emb_bytes));
-        if emb > 0 {
-            self.add(HbmCat::CatOther, "vision", "image embeddings", emb);
-        }
-        self.set_source(
-            "vision",
-            format!(
-                "vision tower, up to {} patches ({} image tokens): weights {:.2} GiB + activations {:.2} GiB",
-                v.max_patches(),
-                v.max_tokens(),
-                plan.weights_bytes() as f64 / GIB,
-                plan.act_bytes() as f64 / GIB,
-            ),
-        );
     }
 
     /// Buffer names that fell outside every named part (empty for every complete report).
@@ -455,37 +381,6 @@ fn strip_index(name: &str, max_letters: usize) -> Option<&str> {
     }
 }
 
-/// The part of a buffer of the step taps (`engine/insight/`): a tapped tensor's further
-/// buffers, a drafter's scratch of one, the radar's summaries and the probes' weights.
-pub fn tap_part(name: &str) -> Option<&'static str> {
-    name.starts_with("nc_").then_some("step-taps")
-}
-
-/// The part of a buffer of the single-stream step's activations: the step taps' own, or the
-/// step's activations.
-pub fn step_act_part(name: &str) -> &'static str {
-    tap_part(name).unwrap_or("activations")
-}
-
-/// The part of a buffer of the speculative step's plan: the drafter's own buffers, or the
-/// verify rows' activations (trunk layer buffers at the verify width).
-pub fn spec_act_part(name: &str) -> &'static str {
-    if let Some(p) = tap_part(name) {
-        return p;
-    }
-    let drafter = name.starts_with("ds")
-        || name.starts_with("df")
-        || name.starts_with("mtp")
-        || name.starts_with("as_")
-        || name.starts_with("ls_")
-        || (name.starts_with('D') && name[1..].starts_with(|c: char| c.is_ascii_digit()));
-    if drafter {
-        "drafter"
-    } else {
-        "verify"
-    }
-}
-
 /// The part of a trunk weight or table of the Qwen3 / Qwen3.5 / Qwen3.8 engine, or `None` when
 /// the buffer name is not recognized.
 pub fn qwen3_weight_part(name: &str) -> Option<&'static str> {
@@ -520,65 +415,6 @@ pub fn qwen3_weight_part(name: &str) -> Option<&'static str> {
             }
             _ => None,
         },
-    }
-}
-
-/// The part of a per-lane decoder M-RoPE table (`s{j}_rope_c` / `s{j}_rope_s`), or `None` when
-/// unrecognized.
-pub fn qwen3_lane_rope_part(name: &str) -> Option<&'static str> {
-    let rest = name.strip_prefix('s')?;
-    let (idx, tail) = rest.split_once('_')?;
-    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    matches!(tail, "rope_c" | "rope_s").then_some("lanes")
-}
-
-/// The part of a trunk weight or table, from its device name.
-pub fn trunk_weight_part(name: &str) -> &'static str {
-    if let Some(p) = qwen3_weight_part(name) {
-        return p;
-    }
-    match layer_suffix(name) {
-        Some(_) => "target-scales",
-        None => "target",
-    }
-}
-
-/// The part of a shared `VisionTower` weight tensor, or `None` when unrecognized.
-pub fn vision_tower_weight_part(name: &str) -> Option<&'static str> {
-    if matches!(
-        name,
-        "V_patch_W"
-            | "V_patch_b"
-            | "V_m_n_w"
-            | "V_m_n_b"
-            | "V_m_fc1_W"
-            | "V_m_fc1_b"
-            | "V_m_fc2_W"
-            | "V_m_fc2_b"
-    ) {
-        return Some("vision");
-    }
-    if let Some(rest) = name.strip_prefix('V') {
-        if let Some((digits, kind)) = rest.split_once('_') {
-            if !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && crate::vision::vit::BLOCK_WEIGHTS.contains(&kind)
-            {
-                return Some("vision");
-            }
-        }
-    }
-    None
-}
-
-/// The part of a shared `VisionTower` activation / input buffer, or `None` when unrecognized.
-pub fn vision_tower_act_part(name: &str) -> Option<&'static str> {
-    if name.starts_with("v_") || name.starts_with("vb_") || name.starts_with("vm_") {
-        Some("vision")
-    } else {
-        None
     }
 }
 
@@ -822,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn buffer_names_map_to_kinds_and_spec_parts() {
+    fn buffer_names_map_to_kinds() {
         assert_eq!(kind_of("L11_scores"), "scores");
         assert_eq!(kind_of("V26_fc1"), "fc1");
         assert_eq!(kind_of("D0_kcache"), "kcache");
@@ -834,43 +670,33 @@ mod tests {
         assert_eq!(kind_of("g_x"), "g_x");
         assert_eq!(kind_of("vb_scores"), "vb_scores");
         assert_eq!(kind_of("x2_"), "x2_");
-        assert_eq!(spec_act_part("ds_ctx_ring"), "drafter");
-        assert_eq!(spec_act_part("D3_scores"), "drafter");
-        assert_eq!(spec_act_part("L11_scores"), "verify");
-        assert_eq!(spec_act_part("Dense_x"), "verify");
     }
 
     #[test]
     fn trunk_weight_names_map_to_parts() {
-        assert_eq!(trunk_weight_part("embed_table"), "embedding");
-        assert_eq!(trunk_weight_part("W_lm"), "lm-head");
-        // the FP8 readout's tensors are the head's part too; the drafter's BF16 copy is the
-        // drafter's
+        assert_eq!(qwen3_weight_part("embed_table"), Some("embedding"));
+        assert_eq!(qwen3_weight_part("W_lm"), Some("lm-head"));
+        // the FP8 readout's tensors are the head's part too
         for n in ["W_lm8", "W_lm8_scale", "lm_head_cs", "lm_head_sa"] {
-            assert_eq!(trunk_weight_part(n), "lm-head", "{n}");
+            assert_eq!(qwen3_weight_part(n), Some("lm-head"), "{n}");
         }
-        assert_eq!(spec_act_part(crate::engine::qwen3::spec::dspine::DS_LM), "drafter");
-        assert_eq!(trunk_weight_part("rope_s"), "rope");
-        assert_eq!(trunk_weight_part("L12_W_up"), "target-mlp");
-        assert_eq!(trunk_weight_part("L3_W_qg"), "target-attn");
-        assert_eq!(trunk_weight_part("L0_W_qkvz"), "target-deltanet");
-        assert_eq!(trunk_weight_part("L63_W_o"), "target-out-proj");
-        assert_eq!(trunk_weight_part("L5_w_in"), "target-norms");
-        assert_eq!(trunk_weight_part("L5_some_scale"), "target-scales");
-        assert_eq!(trunk_weight_part("Lx_W_up"), "target");
-        assert_eq!(qwen3_lane_rope_part("s1_rope_c"), Some("lanes"));
-        assert_eq!(qwen3_lane_rope_part("s12_rope_s"), Some("lanes"));
-        assert_eq!(qwen3_lane_rope_part("s_rope_c"), None);
-        assert_eq!(qwen3_lane_rope_part("s1_other"), None);
+        assert_eq!(qwen3_weight_part("rope_s"), Some("rope"));
+        assert_eq!(qwen3_weight_part("L12_W_up"), Some("target-mlp"));
+        assert_eq!(qwen3_weight_part("L3_W_qg"), Some("target-attn"));
+        assert_eq!(qwen3_weight_part("L0_W_qkvz"), Some("target-deltanet"));
+        assert_eq!(qwen3_weight_part("L63_W_o"), Some("target-out-proj"));
+        assert_eq!(qwen3_weight_part("L5_w_in"), Some("target-norms"));
+        assert_eq!(qwen3_weight_part("L5_W_up_scale"), Some("target-scales"));
+        assert_eq!(qwen3_weight_part("L5_some_scale"), None);
+        assert_eq!(qwen3_weight_part("Lx_W_up"), None);
     }
 
     #[test]
-    fn classified_map_records_unclassified_buffers() {
-        let mut specs = BTreeMap::new();
-        specs.insert("embed_table".to_string(), 4096);
-        specs.insert("mystery_tensor".to_string(), 1024);
+    fn a_buffer_without_a_part_is_counted_and_named() {
         let mut r = MemReport::new();
-        r.add_classified_map(HbmCat::CatWeights, &specs, |name| (name == "embed_table").then_some("embedding"));
+        for (name, bytes) in [("embed_table", 4096), ("mystery_tensor", 1024)] {
+            r.add_classified(HbmCat::CatWeights, (name == "embed_table").then_some("embedding"), name, bytes);
+        }
         assert_eq!(r.unclassified(), &["mystery_tensor".to_string()]);
         assert_eq!(r.part_bytes("embedding"), 4096);
         assert_eq!(r.part_bytes(UNCLASSIFIED_PART), 1024);
@@ -878,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_mtp_gate_and_vision_buffers_classify_cleanly() {
+    fn qwen4_mtp_and_gate_buffers_classify_cleanly() {
         assert_eq!(qwen4_weight_part("M_EW12"), Some("mtp"));
         assert_eq!(qwen4_weight_part("M_W_qg"), Some("mtp"));
         assert_eq!(qwen4_weight_part("mtp_W_fc_e"), Some("mtp"));
@@ -894,14 +720,5 @@ mod tests {
         assert_eq!(qwen4_kv_part("M_ikcache"), Some("kv-mtp"));
         assert_eq!(qwen4_kv_part("M_ibcache"), Some("kv-mtp"));
         assert_eq!(qwen4_kv_part("M_mystery"), None);
-
-        assert_eq!(vision_tower_weight_part("V_patch_W"), Some("vision"));
-        assert_eq!(vision_tower_weight_part("V0_fc1_W"), Some("vision"));
-        assert_eq!(vision_tower_weight_part("V26_n2_b"), Some("vision"));
-        assert_eq!(vision_tower_weight_part("V0_bogus"), None);
-        assert_eq!(vision_tower_act_part("vb_scores"), Some("vision"));
-        assert_eq!(vision_tower_act_part("vm_f1"), Some("vision"));
-        assert_eq!(vision_tower_act_part("v_pix"), Some("vision"));
-        assert_eq!(vision_tower_act_part("other_buf"), None);
     }
 }

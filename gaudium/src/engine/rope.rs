@@ -10,7 +10,6 @@
 //! request that fits the model's own context keeps the model's own positions, also on a load with
 //! a longer context: the model cards advise against YaRN where it is not needed.
 
-use crate::core::budget::{BudgetError, SequenceBudget};
 use crate::engine::qwen3::prefix_cache::ImageId;
 use std::borrow::Cow;
 
@@ -307,11 +306,6 @@ impl RopePlan {
         }
     }
 
-    /// The model's own positions only.
-    pub fn plain(theta: f64, dim: usize) -> Self {
-        Self { native: Rope::native(theta, dim), long: None, limit: None }
-    }
-
     /// Refuses a load of `max_ctx` positions (whole chunks of `chunk`) past what its positions reach.
     pub fn check_ctx(&self, max_ctx: u64, chunk: u64) -> Result<(), String> {
         match self.limit {
@@ -442,14 +436,8 @@ impl RopeRows {
         runs
     }
 
-    /// Makes rows `[0, need)` hold a request's positions of `form`, its pictures' from slot
-    /// `first_picture` on: `write(lo..hi)` writes those rows of both tables (whole blocks, at
-    /// most [`RUN`] at a time, the last one cut at the table's end), and only the blocks that
-    /// hold something else are written. A block is recorded as holding the form only once its
-    /// write returned; a failed write leaves it to be written again. Returns the rows written.
-    // TODO(rusty-bends-overhaul): after `update(form, pic, need)` returns Ok, every row below
-    // `need` holds `form`'s position of its slot (or the request's picture positions from
-    // `pic` on), whatever earlier requests, forms, pictures and failed writes left there.
+    /// [`Self::update_of`] for rows `[0, need)` of a request without a number.
+    #[cfg(test)]
     pub fn update(
         &mut self,
         form: Positions,
@@ -460,7 +448,10 @@ impl RopeRows {
         self.update_of(0, form, first_picture, 0..need, write)
     }
 
-    /// [`Self::update`] for launches that read `rows` alone. Pictures of a `request` with a number
+    /// Makes `rows` hold a request's positions of `form`, its pictures' from slot `first_picture` on: `write(lo..hi)`
+    /// writes those rows of both tables (whole blocks, at most [`RUN`] at a time, the last one cut at the table's end),
+    /// and only the blocks that hold something else are written. A block is recorded as holding the form only once its
+    /// write returned; a failed write leaves it to be written again. Returns the rows written. Pictures of a `request` with a number
     /// (not 0) are written once: the blocks that hold them stay as they are until another request
     /// takes them.
     // TODO(rusty-bends-overhaul): two requests with pictures never have the same number.
@@ -487,102 +478,11 @@ impl RopeRows {
         }
         Ok(written)
     }
-
-    /// Makes rows `[0, need)` of the tables at `(cos, sin)` hold a request's positions: `layout`
-    /// for one with pictures (with its M-RoPE sections), every slot its own number otherwise.
-    /// Nothing may be queued on the card that reads them. Returns the rows written.
-    #[allow(clippy::too_many_arguments)]
-    pub fn set(
-        &mut self,
-        dev: &crate::synapse::device::HpuDevice,
-        stage: &mut crate::synapse::device::PinnedBuf,
-        (cos, sin): (u64, u64),
-        plan: &RopePlan,
-        form: Positions,
-        layout: Option<(&crate::vision::PromptLayout, [u64; 3])>,
-        need: usize,
-    ) -> Result<u64, String> {
-        let rope = plan.rope(form);
-        let first = layout.and_then(|(l, _)| l.first_image_slot());
-        self.update(form, first, need, |r| {
-            let (c, s) = match layout {
-                Some((l, sections)) => rope.rows(
-                    r.start,
-                    r.end,
-                    |pair| crate::vision::mrope::mrope_section_of(pair, sections),
-                    |slot, sec| l.position(slot, sec),
-                ),
-                None => rope.rows(r.start, r.end, |_| 0, |slot, _| slot as i64),
-            }?;
-            let at = (r.start * LANES * 4) as u64;
-            for (rows, addr, what) in [(&c, cos, "cos"), (&s, sin, "sin")] {
-                dev.upload_h2d_chunked(&row_bytes(rows), addr + at, stage)
-                    .map_err(|e| format!("upload RoPE {what} rows: {e}"))?;
-            }
-            Ok(())
-        })
-    }
 }
 
 /// Rows past a request's last one that its launches may still read (drafts read a few slots ahead
 /// of the accepted cursor).
 pub const ROW_MARGIN: usize = 64;
-/// Pinned memory the rows go through.
-const STAGE_BYTES: usize = 16 << 20;
-
-/// The positions of one load: its forms, what the rows of the active lane's tables hold, and the
-/// request now on that lane.
-pub struct RopeTables {
-    pub plan: RopePlan,
-    max_ctx: u64,
-    pub rows: RopeRows,
-    /// The form of the active lane's request.
-    pub form: Positions,
-    /// Absent on a load whose rows never change (one form, no pictures).
-    stage: Option<crate::synapse::device::PinnedBuf>,
-}
-
-impl RopeTables {
-    pub fn new(
-        dev: &crate::synapse::device::HpuDevice,
-        plan: RopePlan,
-        max_ctx: u64,
-        pictures: bool,
-    ) -> Result<Self, String> {
-        let stage = (pictures || plan.two_forms(max_ctx))
-            .then(|| dev.alloc_pinned(STAGE_BYTES).map_err(|e| format!("alloc pinned RoPE stage: {e}")))
-            .transpose()?;
-        Ok(Self { rows: RopeRows::loaded(max_ctx), plan, max_ctx, form: Positions::Native, stage })
-    }
-
-    /// Admits a request and settles the form of its positions: the budget is cut to the context
-    /// that form serves.
-    pub fn admit(&mut self, prompt: u64, max_new: u64) -> Result<SequenceBudget, BudgetError> {
-        let (form, ctx) = self.plan.choose(prompt, max_new, self.max_ctx);
-        self.form = form;
-        SequenceBudget::admit(prompt, Some(max_new), ctx)
-    }
-
-    /// Before the first launch of the admitted request: rows `[0, need)` of the tables at
-    /// `(cos, sin)` take its positions. Nothing may be queued that reads rows of another form or
-    /// of another request's pictures. Returns the rows written.
-    pub fn begin(
-        &mut self,
-        dev: &crate::synapse::device::HpuDevice,
-        tables: (u64, u64),
-        layout: Option<(&crate::vision::PromptLayout, [u64; 3])>,
-        need: usize,
-    ) -> Result<u64, String> {
-        let Some(stage) = self.stage.as_mut() else { return Ok(0) };
-        self.rows.set(dev, stage, tables, &self.plan, self.form, layout, need.min(self.max_ctx as usize))
-    }
-
-    pub fn preserve_for_teardown(&mut self) {
-        if let Some(s) = self.stage.as_mut() {
-            s.leak_for_device_teardown();
-        }
-    }
-}
 
 /// Bytes of table rows, as an upload takes them.
 pub fn row_bytes(v: &[f32]) -> Cow<'_, [u8]> {
@@ -593,6 +493,7 @@ pub fn row_bytes(v: &[f32]) -> Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::budget::SequenceBudget;
 
     /// A worker takes the setting its parent sends, and no other word for one.
     #[test]

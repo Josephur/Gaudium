@@ -1221,12 +1221,16 @@ fn a_load_its_owner_refuses_measures_no_scales() {
         // (the one-lane plan of Qwen4 reads the kernel files, which are not here)
         let why = if family == "q4" { "direct_embedp_gaudi2.o" } else { "the firmware images this program was started on" };
         assert!(e.contains(why), "{family}: {e}");
+        // (a load that opens the card in this process is checked itself, before the process that measures)
+        let itself = "so its activation scales are not measured either";
+        assert_eq!(e.contains(itself), matches!(family, "q3" | "mg"), "{family}: {e}");
         let nic = root.path().join("nic");
         fs::create_dir_all(&nic).unwrap();
         let e = load.with_nic(Some(nic.clone())).prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared on no profile"));
         let on_nic = format!("on the profile {}", nic.display());
         // (and outside --serve it takes a profile for BF16 only)
         assert!(e.contains(if family == "q4" { "--q4-direct-nic" } else { &on_nic }), "{family}: {e}");
+        assert_eq!(e.contains(itself), matches!(family, "q3" | "mg"), "{family}: {e}");
         let images = |nic| crate::engine::first_scales::check_images(&cfg, nic).unwrap_err();
         let option = if family == "q4" { "Add --q4-direct-nic <" } else { "Add --direct-nic <" };
         assert!(images(None).contains(option) && images(Some(nic.as_path())).contains(&on_nic), "{family}");
@@ -1303,6 +1307,88 @@ fn scales_are_measured_on_the_images_of_the_worker() {
         assert_eq!(started_on(None), own, "{family}");
         std::env::remove_var("GAUDIUM_DIRECT_STOCK_CONFIG");
         std::env::remove_var("GAUDIUM_DIRECT_ROUTED_PROFILE");
+    }
+}
+
+/// A load that opens the card in this process is refused before its scales are measured where its open would
+/// refuse the images, and the refusal names what to change. A load with a worker of its own is not.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_load_in_this_process_is_checked_on_its_own_images() {
+    const ALONE: &str = "TEST_IMAGES_OF_A_LOAD";
+    const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
+    if std::env::var_os(ALONE).is_none() {
+        // (what names images holds for the whole process)
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", std::thread::current().name().unwrap()]).env(ALONE, "1");
+        for name in NAMES.into_iter().chain(["GAUDIUM_FP8_ACT", "GAUDIUM_CARDS", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT"]) {
+            run.env_remove(name);
+        }
+        let run = run.output().unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let root = TempDir::new("own-images");
+    let load = DirectLoad::with_h6(root.write("coeff.h6", b"stub-h6"));
+    // Two folders that look like staged profiles with a NIC image: what matters is which one is named where.
+    let [own, other] = ["own", "other"].map(|name| {
+        let dir = root.path().join(name);
+        fs::create_dir_all(dir.join("images")).unwrap();
+        fs::write(dir.join("config.json"), "[]").unwrap();
+        fs::write(dir.join("images").join(crate::engine::insight::direct::profile::NAME), "nic").unwrap();
+        dir
+    });
+    // (a check of experts tells the two apart by what is wrong with them)
+    let short = other.join("images/eng_g2cf_mme.bin");
+    fs::write(&short, "mme").unwrap();
+    let started_on = |dir: Option<&Path>| match dir {
+        Some(dir) => {
+            std::env::set_var(NAMES[0], dir.join("config.json"));
+            std::env::set_var(NAMES[1], dir.join("images"));
+        }
+        None => NAMES.iter().for_each(|name| std::env::remove_var(name)),
+    };
+    let add_own = format!("Add --direct-nic {}", own.display());
+    let on_other = format!("SCAL_CFG_OVERRIDE_PATH={0}/config.json and HABANA_SCAL_BIN_PATH={0}/images", other.display());
+    let reports = "on the Reports matrix image";
+    // What is wrong, in the words of the one check that this load's open makes, and what to change.
+    let [stock, stock_nic] = ["set SCAL_CFG_OVERRIDE_PATH to stock-sram.json", "direct benchmark requires stock engine image paths"];
+    let routed = |why| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md): {why}");
+    let [routed_none, routed_own, routed_other] = ["no private image directory", "No such file or directory (os error 2)", &format!("wrong image size for {}", short.display())].map(routed);
+    // (what the start names: nothing, a folder that no option names, and another one than --direct-nic)
+    let dense = [(stock, "stock-sram.json"), (stock_nic, &add_own), ("wrong worker length", &on_other)];
+    for (family, json, precision, says) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8, dense),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8, dense),
+        ("q35moe", qwen35_moe_json().to_string(), WeightPrecision::Fp8, [(&*routed_none, reports), (&routed_own, reports), (&routed_other, &on_other)]),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All, [("no private image directory", reports), ("unexpected Stage 5 configuration", "image alone"), ("", "")]),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8, [("", ""); 3]),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        for (start, nic, says) in [(None, None, says[0]), (Some(&own), None, says[1]), (Some(&own), Some(&other), says[2])] {
+            if family == "q4" && nic.is_some() {
+                // (outside --serve it takes a profile for BF16 only)
+                continue;
+            }
+            started_on(start.map(|p| p.as_path()));
+            let load = load.clone().with_nic(nic.cloned());
+            for lanes in [1, 2] {
+                cfg.lanes = lanes;
+                let plan = load.preflight(&cfg).unwrap_or_else(|e| panic!("{family}, {lanes} lanes: {e}"));
+                let checked = plan.check_images_here();
+                if lanes > 1 || family == "g4" {
+                    assert_eq!(checked, Ok(()), "{family}, {lanes} lanes");
+                    continue;
+                }
+                let e = checked.expect_err(family);
+                let (_, said) = e.split_once(", so its activation scales are not measured either: ").unwrap_or_else(|| panic!("{family}: {e}"));
+                assert!(said.starts_with(&format!("{}. ", says.0)) && said.contains(says.1), "{family}, {says:?}: {e}");
+            }
+        }
     }
 }
 

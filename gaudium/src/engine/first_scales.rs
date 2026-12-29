@@ -271,16 +271,40 @@ pub(crate) fn own_nic_profile() -> Option<PathBuf> {
 
 /// Checks, without a card, that a load of one lane opens on the images this process was started on: the
 /// Reports MME image where it routes experts (`routed`), else the stock one, alone or in a staged profile.
-// TODO(rusty-bends-overhaul): passes exactly where the open of such a load accepts the images.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn check_own_images(routed: bool) -> Result<(), String> {
-    if routed {
-        return super::direct_experts::routes::Images::checked(None).map(drop).map_err(|e| e.to_string());
+    check_images_here(routed, own_nic_profile().as_deref())
+}
+
+/// [`check_own_images`] of a load that is given the staged profile `nic`, or none: the checks its open in
+/// this process makes before it takes the card.
+// TODO(rusty-bends-overhaul): passes exactly where the open of such a load accepts the images.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn check_images_here(routed: bool, nic: Option<&Path>) -> Result<(), String> {
+    use super::{direct_experts::routes::Images, insight::direct::stock};
+    match (routed, nic) {
+        (true, _) => Images::checked(nic.map(Path::to_path_buf)).and_then(|images| images.check_active()),
+        (false, Some(root)) => stock::preflight_active(root),
+        (false, None) => g2cf_exec::runtime::stock_sram_preflight(),
     }
-    match own_nic_profile() {
-        Some(root) => super::insight::direct::stock::preflight(&root),
-        None => g2cf_exec::runtime::stock_sram_preflight().map_err(|e| e.to_string()),
-    }
+    .map_err(|e| e.to_string())
+}
+
+/// The refusal of a load whose open in this process does not take the images (`why`), told before its
+/// scales are measured: what this program has to be started on.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn load_refused(cfg: &EngineConfig, spec: &ModelSpec, nic: Option<&Path>, why: &str) -> String {
+    use crate::model_spec::ModelFamily::Qwen4Moe;
+    let on = nic.map_or("the firmware images this program was started on".into(), |nic| format!("the profile {}", nic.display()));
+    let start = match (nic.map(Path::display), own_nic_profile(), spec.family == Qwen4Moe) {
+        (Some(nic), ..) => format!("Name a staged profile of this release and start the program on it, with SCAL_CFG_OVERRIDE_PATH={nic}/config.json and HABANA_SCAL_BIN_PATH={nic}/images and without HABANA_SCAL_DEBUG_BIN_PATH (docs/observatory.md)"),
+        // (a load of this model outside --serve takes the profile for BF16 only)
+        (_, Some(_), true) => "Start it on the Reports matrix image alone (docs/g2cfirm.md): FP8 weights of this model use a folder that also holds a NIC image only with --serve and --q4-direct-nic".into(),
+        _ if spec.is_moe() => "Start it on the Reports matrix image (docs/g2cfirm.md)".into(),
+        (_, Some(own), _) => format!("Add --direct-nic {}", own.display()),
+        _ => "Start it with the pinned stock-sram.json in SCAL_CFG_OVERRIDE_PATH, or on a staged profile that --direct-nic names".into(),
+    };
+    format!("{} cannot be loaded on {on}, so its activation scales are not measured either: {why}. {start}", cfg.model_dir.display())
 }
 
 /// The refusal of [`check_images`]: what is wrong with the images (`why`), and the option to add.
@@ -303,7 +327,14 @@ fn images_refused(cfg: &EngineConfig, spec: &ModelSpec, nic: Option<&Path>, why:
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
 // TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
 pub fn ensure(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, shared: bool) -> Result<(), String> {
+    ensure_for(cfg, h6, nic, shared, || Ok(()))
+}
+
+/// [`ensure`] for a load with a check of its own (`load`) of what would refuse it after the measurement.
+// TODO(rusty-bends-overhaul): no scales are measured for a load that `load` refuses.
+pub(super) fn ensure_for(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, shared: bool, load: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     ensure_by(cfg, h6, nic, shared, || {
+        load()?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         check_images(cfg, nic)?;
         program(cfg)

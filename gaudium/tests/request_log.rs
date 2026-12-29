@@ -23,20 +23,8 @@ const WAVE: &[&str] = &[
     "src/engine/draft_shortlist/",
     "src/engine/fp8_",
     "src/engine/insight/mod.rs",
-    "src/engine/kv8.rs",
-    "src/engine/layer_skip.rs",
     "src/engine/lm_head.rs",
-    "src/engine/moe_rt.rs",
-    "src/engine/mtp.rs",
-    "src/engine/qwen3.rs",
-    "src/engine/qwen3/prefill.rs",
-    "src/engine/qwen3/vision_hooks.rs",
-    "src/engine/qwen3_",
-    "src/engine/request_reset.rs",
     "src/engine/shared/drafts/",
-    "src/engine/spec.rs",
-    "src/engine/spec/",
-    "src/engine/tree_step.rs",
 ];
 
 /// Commands, Rapid and measurements, which serve nobody, and what only a diagnostic switch prints.

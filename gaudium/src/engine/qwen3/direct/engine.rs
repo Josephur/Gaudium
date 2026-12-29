@@ -3,7 +3,7 @@
 //! failure retires the engine, including its optional NIC workers.
 use super::{
     runtime,
-    spec::{readout::SpecInfo, SpecConfig, SpecMethod},
+    spec::{SpecConfig, SpecInfo, SpecMethod},
     Drafter, ModelSpec,
 };
 use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
@@ -212,7 +212,7 @@ pub(super) struct Prepared {
 pub(super) enum Event {
     Token(i32),
     Preview(Vec<i32>, u64),
-    SteerVerdict(bool),
+    SteerVerdict(crate::engine::direct_steer::AutoVerdict),
     Launch(LaunchEvent),
     /// The reply, its vision report and the load's prompt reuse counters after it.
     Done(Box<GenReport>, Option<VisionReport>, Option<PrefixStats>),
@@ -854,6 +854,18 @@ pub(super) fn report(
     Ok(r)
 }
 
+/// The largest memory plan of a load of `model` with `ctx` positions, one lane, no drafter and no images.
+pub(crate) fn plain_report(model: &ModelSpec, ctx: u64) -> Reply<MemReport> {
+    let mut cfg = EngineConfig::new(Default::default(), Default::default());
+    cfg.max_ctx = ctx;
+    cfg.vision_max_patches = 0;
+    use crate::engine::fp8_graph::WeightPrecision;
+    cfg.precision = if model.fp8_weights { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
+    let model = qualify(model.clone(), &cfg, "memory plan")?;
+    let plans = runtime::plans(&cfg, &model, &Proposals::Plain, false, Some(false)).map_err(|e| e.to_string())?;
+    plans.into_iter().map(|p| p.report).max_by_key(MemReport::total_bytes).ok_or_else(|| "missing Direct plans".into())
+}
+
 pub(crate) fn serving_plans(
     cfg: &EngineConfig,
     nic: bool,
@@ -1446,43 +1458,45 @@ impl GenEngine for Engine {
                 "Direct Qwen3.8 needs a nonempty prompt and in-vocabulary token IDs".into(),
             );
         }
-        if p.insight.is_some() && !self.ready.tapped {
-            if self.steer.is_some() {
-                if let Some(tap) = &p.insight {
-                    tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
-                }
-            } else {
-                return Err("the Direct NIC profile has no active taps".into());
-            }
+        if p.insight.is_some() && !self.ready.tapped && self.steer.is_none() {
+            return Err("the Direct NIC profile has no active taps".into());
         }
+        let mut steer_start_resolved = None;
         let (steer_dose, steer_snap, steer_auto) = if self.is_remote {
             (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None)
         } else {
             match &self.steer {
-                Some(st) => match crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start {
-                    crate::engine::direct_steer::SteerStart::Fixed(local_dose) => {
-                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
-                        let snap = crate::engine::direct_steer::InitialDose::snapshot(
-                            &cell,
-                            self.steer_plan.as_ref(),
-                        );
-                        (Some(cell), snap, None)
+                Some(st) => {
+                    let res = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                    steer_start_resolved = Some(res);
+                    match res.start {
+                        crate::engine::direct_steer::SteerStart::Fixed(local_dose) => {
+                            let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
+                            let snap = crate::engine::direct_steer::InitialDose::snapshot(
+                                &cell,
+                                self.steer_plan.as_ref(),
+                            );
+                            (Some(cell), snap, None)
+                        }
+                        crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                            let cell = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+                            (
+                                Some(cell),
+                                crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
+                                Some((reading, verdict_row)),
+                            )
+                        }
                     }
-                    crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
-                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
-                        (
-                            Some(cell),
-                            crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
-                            Some((reading, verdict_row)),
-                        )
-                    }
-                },
+                }
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Qwen3 Direct engine was started without --steer".into());
                 }
                 None => (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             }
         };
+        if !self.ready.tapped && self.steer.is_some() {
+            crate::engine::direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
+        }
         crate::engine::shared::sampling::validate_sampler(p)?;
         // a request that fits the model's own context keeps its own positions, also on a longer
         // load; its reply and verify windows stay inside the context of the form it takes
@@ -1543,9 +1557,16 @@ impl GenEngine for Engine {
                         tap.preview_inputs(&inputs, room)
                     }
                 }
-                Ok(Ok(Event::SteerVerdict(armed))) => {
-                    if let Some(req) = &p.steer {
-                        req.set_verdict(armed);
+                Ok(Ok(Event::SteerVerdict(verdict))) => {
+                    if let Some(st) = &self.steer {
+                        crate::engine::direct_steer::record_prompt_verdict(
+                            st,
+                            p.steer.as_ref(),
+                            p.insight.as_ref(),
+                            verdict,
+                        );
+                    } else if let Some(req) = &p.steer {
+                        req.set_verdict(verdict.armed);
                     }
                 }
                 Ok(Ok(Event::Done(report, vs, prefix))) => {
