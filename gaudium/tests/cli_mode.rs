@@ -2,7 +2,11 @@
 //! names another command. Stop at an unknown option before any model load.
 //! A command is named where its own parser reads an option, so options may
 //! stand before it. Help reads no input, writes no file and sets nothing up.
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
@@ -421,4 +425,301 @@ fn cache_maintenance_accepts_options_before_the_command() {
     ]);
     std::fs::remove_dir(&dir).unwrap();
     assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn task_help_is_focused_and_keeps_the_operator_reference_discoverable() {
+    let top = output(&["--help"]);
+    assert_usage(&top, &["--help"]);
+    let overview = String::from_utf8(top.stdout).unwrap();
+    assert!(overview.contains("--help-all") && !overview.contains("--flight-recorder"));
+    for (task, legacy, own, unrelated) in [
+        ("run", "--generate", "--temperature", "--port"),
+        ("serve", "--serve", "--model-ctx", "--sampling"),
+        ("embed", "--embed", "--pooling", "--port"),
+        ("inspect", "--inspect-model", "GGUF", "--precision"),
+    ] {
+        let args = [task, "--help"];
+        let page = output(&args);
+        assert_usage(&page, &args);
+        assert_eq!(page.stdout, output(&[legacy, "--help"]).stdout);
+        let text = String::from_utf8(page.stdout).unwrap();
+        assert!(text.starts_with(&format!("Usage: gaudium {task}")));
+        assert!(text.contains(own) && !text.contains(unrelated), "{text}");
+    }
+    let full = output(&["--help-all"]);
+    assert_usage(&full, &["--help-all"]);
+    let full = String::from_utf8(full.stdout).unwrap();
+    assert!(full.contains("--make-cert") && full.contains("--flight-recorder"));
+}
+
+#[test]
+fn explicit_tasks_refuse_malformed_options_before_model_access() {
+    for (args, error) in [
+        (
+            &["run", "--max-new", "--chat"][..],
+            "missing value for --max-new",
+        ),
+        (&["run", "--prompt"], "missing value for --prompt"),
+        (&["run", "--model=x", "--model", "y"], "duplicate --model"),
+        (&["run", "-v", "--verbose"], "duplicate --verbose"),
+        (&["run", "--chat=yes"], "--chat does not take a value"),
+        (
+            &["run", "--prompt", "--serve", "--unknown"],
+            "unknown argument '--unknown'",
+        ),
+        (
+            &["run", "--system", "--help", "--unknown"],
+            "unknown argument '--unknown'",
+        ),
+        (
+            &["run", "--sampling=0.7:x", "--help"],
+            "invalid --sampling '0.7:x'",
+        ),
+        (
+            &["serve", "--model", "a=x", "--model", "a=y"],
+            "duplicate --model for alias 'a'",
+        ),
+        (
+            &["serve", "--model", "a="],
+            "--model expects <dir> or <id>=<dir>",
+        ),
+        (
+            &["serve", "--model-ctx", "a=4096", "--model-ctx=a=8192"],
+            "duplicate --model-ctx for alias 'a'",
+        ),
+        (
+            &["serve", "--model", "a=x", "--model-ctx", "b=4096"],
+            "unknown model alias 'b'",
+        ),
+        (
+            &["serve", "--parallel", "1", "--parallel", "2"],
+            "duplicate --parallel",
+        ),
+        (
+            &["embed", "--pooling", "mean", "--pooling", "last"],
+            "duplicate --pooling",
+        ),
+        (&["inspect"], "inspect requires one checkpoint path"),
+        (
+            &["inspect", "x", "y"],
+            "inspect requires one checkpoint path",
+        ),
+    ] {
+        assert_refused(args, error);
+    }
+    assert_refused(
+        &[
+            "--no-comm-layer",
+            "--generate",
+            "--prompt-file",
+            "--q4-direct",
+        ],
+        "read --prompt-file",
+    );
+}
+
+struct Checkpoint(PathBuf);
+
+impl Checkpoint {
+    fn qwen3(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("gaudium-cli-{label}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let checkpoint = Self(root);
+        checkpoint.write(
+            "config.json",
+            br#"{
+            "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+            "hidden_size": 1024, "intermediate_size": 2048, "vocab_size": 512,
+            "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 2,
+            "head_dim": 128, "max_position_embeddings": 32768
+        }"#,
+        );
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"fixture":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 4]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn write(&self, name: &str, value: &[u8]) {
+        std::fs::write(self.0.join(name), value).unwrap();
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn run_uses_the_generation_tokenizer_and_keeps_the_family_assertion() {
+    let model = Checkpoint::qwen3("run");
+    let args = [
+        "--model",
+        model.path(),
+        "--kernels",
+        "absent",
+        "--prompt",
+        "two words",
+        "--dump-prompt-ids",
+        "--q3-direct",
+        "absent",
+        "--kv-scales",
+        "absent",
+    ];
+    for mode in ["run", "--generate"] {
+        let result = output(&[&[mode], args.as_slice()].concat());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("PROMPT_IDS: [116, 119, 111, 32, 119, 111, 114, 100, 115]"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("reads no K/V scale table"), "{stderr}");
+    }
+    assert_refused(
+        &[
+            "run",
+            "--model",
+            model.path(),
+            "--kernels",
+            "absent",
+            "--q4-direct",
+            "absent",
+        ],
+        "require Qwen4-35B-A3B",
+    );
+}
+
+#[test]
+fn inspect_and_embed_use_the_existing_checkpoint_routes() {
+    let model = Checkpoint::qwen3("checkpoint with spaces");
+    let modern = output(&["inspect", model.path()]);
+    assert!(modern.status.success(), "{modern:?}");
+    assert!(String::from_utf8_lossy(&modern.stdout).contains("tensors=1"));
+    assert_eq!(
+        modern.stdout,
+        output(&["--inspect-model", model.path()]).stdout
+    );
+
+    let modern = output(&[
+        "embed",
+        "--model",
+        model.path(),
+        "--mock-engine",
+        "--prompt",
+        "two words",
+        "--prompt",
+        "--serve",
+    ]);
+    let legacy = output(&[
+        "--embed",
+        "two words",
+        "--model",
+        model.path(),
+        "--mock-engine",
+        "--prompt",
+        "--serve",
+    ]);
+    assert!(
+        modern.status.success() && legacy.status.success(),
+        "{modern:?}\n{legacy:?}"
+    );
+    assert_eq!(modern.stdout, legacy.stdout);
+    let json = String::from_utf8(modern.stdout).unwrap();
+    assert!(
+        json.contains("\"index\":1") && json.contains("\"prompt_tokens\":16"),
+        "{json}"
+    );
+}
+
+struct MockServer(Child);
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serve_registers_two_aliases_and_applies_each_context_override() {
+    let model = Checkpoint::qwen3("serve");
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let port = addr.port().to_string();
+    let a = format!("a={}", model.path());
+    let b = format!("b={}", model.path());
+    let mut server = MockServer(
+        command(&[
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--mock-engine",
+            "--lazy",
+            "--model",
+            &a,
+            "--model",
+            &b,
+            "--model-ctx",
+            "a=4096",
+            "--model-ctx=b=8192",
+            "--parallel",
+            "1",
+            "--parallel",
+            "b=1",
+        ])
+        .current_dir(&model.0)
+        .env_remove("GAUDIUM_API_KEY")
+        .env_remove("GAUDIUM_QUEUE_CONFIG")
+        .env_remove("GAUDI_LIVE_DIR")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let start = Instant::now();
+    let mut stream = loop {
+        if let Ok(stream) = TcpStream::connect(addr) {
+            break stream;
+        }
+        assert!(server.0.try_wait().unwrap().is_none(), "mock server exited");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "mock server did not listen"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
+    let parsed = gaudium::json::parse_json(body).unwrap();
+    let models = parsed.get("data").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(models.len(), 2);
+    for (entry, (id, ctx)) in models.iter().zip([("a", 4096), ("b", 8192)]) {
+        assert_eq!(entry.get("id").and_then(|v| v.as_str()), Some(id));
+        assert_eq!(
+            entry.get("context_length").and_then(|v| v.as_u64()),
+            Some(ctx)
+        );
+    }
 }

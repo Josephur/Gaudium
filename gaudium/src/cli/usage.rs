@@ -1,6 +1,105 @@
-//! CLI help text (overview, global flags, and `--serve` options).
+//! CLI task help and the full operator reference.
 
 pub(super) fn print_usage() {
+    print!(
+        "Gaudium — Intel Gaudi 2 inference\n\
+         \n\
+         Usage: gaudium [global options] <command> [options]\n\
+         \x20 run      Generate text from a local checkpoint\n\
+         \x20 serve    Start the HTTP API and Web UI\n\
+         \x20 embed    Compute embeddings and print JSON\n\
+         \x20 inspect  Inspect a checkpoint on the host\n\
+         \n\
+         Run gaudium <command> --help for options and defaults.\n\
+         Use --help-all for all flags, environment variables and operator tools.\n\
+         Use --version to print the version. With no arguments, run the core self-check.\n"
+    );
+}
+
+pub(super) fn command_help(selector: &str) -> fn() {
+    match selector {
+        "--generate" => print_run,
+        "--serve" => print_serve,
+        "--embed" => print_embed,
+        "--inspect-model" => print_inspect,
+        _ => print_operator_reference,
+    }
+}
+
+fn print_run() {
+    print!(
+        "Usage: gaudium run --model <checkpoint> [options]\n\
+         \n\
+         \x20 --model <path>      Checkpoint directory or supported GGUF (GAUDIUM_MODEL)\n\
+         \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --prompt <text>     Text input (default: \"The capital of France is\")\n\
+         \x20 --prompt-file <file>  Read prompt text from a file\n\
+         \x20 --chat              Apply the checkpoint's chat format\n\
+         \x20 --system <text>     System message with --chat\n\
+         \x20 --max-new <N>       Reply limit (default: 64 tokens)\n\
+         \x20 --max-ctx <N>       Context capacity (default: 4096 tokens)\n\
+         \x20 --temperature <F>   Sampling temperature (default: 0, greedy)\n\
+         \x20 --precision <p>     Model-specific weight format (default: auto)\n\
+         \n\
+         Legacy spelling: --generate. See gaudium --help-all for backend and model options.\n"
+    );
+}
+
+fn print_serve() {
+    print!(
+        "Usage: gaudium serve --model <id>=<checkpoint> [options]\n\
+         \n\
+         \x20 --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)\n\
+         \x20 --kernels <dir>         Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)\n\
+         \x20 --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)\n\
+         \x20 --max-ctx <N>           Default context capacity (4096 tokens)\n\
+         \x20 --model-ctx <id>=<N>    Override context for one alias\n\
+         \x20 --parallel <N|id=N>     Lanes globally or per alias (default: 1)\n\
+         \x20 --precision <id>=<p>    Weight format for one alias (default: auto)\n\
+         \x20 --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)\n\
+         \n\
+         Legacy spelling: --serve. See gaudium --help-all for backend and operator options.\n"
+    );
+}
+
+fn print_embed() {
+    print!(
+        "Usage: gaudium embed --model <checkpoint> --prompt <text> [options]\n\
+         \n\
+         \x20 --model <path>      Embedding checkpoint (GAUDIUM_MODEL)\n\
+         \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --prompt <text>     Input text (repeat to batch several inputs)\n\
+         \x20 --max-ctx <N>       Context capacity (default: 4096 tokens)\n\
+         \x20 --embed-batch <N>   Packed token budget (default: 512)\n\
+         \x20 --pooling <p>       last, mean or cls (default: checkpoint setting)\n\
+         \n\
+         Legacy spelling: --embed [<text>]. See gaudium --help-all for backend options.\n"
+    );
+}
+
+fn print_inspect() {
+    print!(
+        "Usage: gaudium inspect <checkpoint>\n\
+         \n\
+         Print checkpoint metadata and tensor details on the host. Accepts a Safetensors\n\
+         checkpoint directory, a GGUF file or a shard of a split GGUF checkpoint.\n\
+         \n\
+         Legacy spelling: --inspect-model <checkpoint>.\n"
+    );
+}
+
+pub(super) fn print_reference() {
+    print_usage();
+    for print_help in [print_run, print_serve, print_embed, print_inspect] {
+        println!();
+        print_help();
+    }
+    println!();
+    print_operator_reference();
+}
+
+pub(super) fn print_operator_reference() {
     let store_n = gaudium::server::DEFAULT_RESPONSE_STORE_ENTRIES;
     let store_mb = gaudium::server::DEFAULT_RESPONSE_STORE_MIB;
     print!(
@@ -159,7 +258,8 @@ pub(super) fn print_usage() {
          \x20 gaudium --fp8-pack --model <dir> --fp8-cache <dir>\n\
          \x20                                           Quantise a Gemma 4 or Qwen4-MoE BF16 checkpoint's\n\
          \x20                                           matrices into an FP8 cache directory (host only, no card)\n\
-         \x20 gaudium --help | -h                       Print this text\n\
+         \x20 gaudium --help | -h                       Print the command overview\n\
+         \x20 gaudium --help-all                        Print this full reference\n\
          \x20 gaudium --version | -V                    Print the version (and the commit of a release build)\n\
          \n\
          Options for every mode (first, before the mode, in any order:\n\

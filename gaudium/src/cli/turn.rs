@@ -7,17 +7,47 @@
 //! stays a prompt. A parser only reads the line. What a value names is opened, created or set
 //! up after [`Turn::begin`], which a line that asks for help never reaches.
 
-use super::usage::print_usage;
+use super::usage;
+
+#[derive(Clone, Copy)]
+pub(super) enum Task {
+    Run,
+    Serve,
+    Embed,
+    Inspect,
+}
+
+impl Task {
+    pub(super) fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "run" => Self::Run,
+            "serve" => Self::Serve,
+            "embed" => Self::Embed,
+            "inspect" => Self::Inspect,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn selector(self) -> &'static str {
+        match self {
+            Self::Run => "--generate",
+            Self::Serve => "--serve",
+            Self::Embed => "--embed",
+            Self::Inspect => "--inspect-model",
+        }
+    }
+}
 
 fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
 }
 
 /// What takes effect once a command is known: the global options, told the command's name.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>) -> bool + 'a>;
+type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str]) -> bool + 'a>;
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
+    task: Option<Task>,
     names: &'static [&'static str],
     named: Option<&'static str>,
     help: bool,
@@ -29,8 +59,8 @@ pub(super) struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(setup: impl FnOnce(Option<&str>) -> bool + 'a) -> Self {
-        Self { names: &[], named: None, help: false, asked: false, ended: false, setup: Some(Box::new(setup)) }
+    pub(super) fn new(task: Option<Task>, setup: impl FnOnce(Option<&str>, &[&str]) -> bool + 'a) -> Self {
+        Self { task, names: &[], named: None, help: false, asked: false, ended: false, setup: Some(Box::new(setup)) }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -40,6 +70,9 @@ impl<'a> Turn<'a> {
         names: &'static [&'static str],
         parser: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Option<Result<T, String>> {
+        if self.task.is_some_and(|task| !names.contains(&task.selector())) {
+            return None;
+        }
         (self.names, self.named, self.help, self.ended) = (names, None, false, false);
         let result = parser(self);
         self.named.map(|_| result)
@@ -56,22 +89,30 @@ impl<'a> Turn<'a> {
             // (a name that takes a value has none of this spelling: `--make-cert --help`)
             self.help |= args.get(i + 1).is_some_and(|next| is_help(next));
         }
-        let asked = self.named.is_some() && self.help;
-        if asked {
-            print_usage();
+        if let Some(name) = self.named.filter(|_| self.help) {
+            usage::command_help(name)();
+            return true;
         }
-        asked
+        false
+    }
+
+    pub(super) fn explicit_task(&self) -> bool {
+        self.task.is_some()
     }
 
     /// For a parser after its last option: the global options take effect, and from here the
     /// command may read, write and set up. An error when the line is another command's.
     pub(super) fn begin(&mut self) -> Result<bool, String> {
+        self.begin_with_flags(&[])
+    }
+
+    pub(super) fn begin_with_flags(&mut self, flags: &[&str]) -> Result<bool, String> {
         let Some(name) = self.named else {
             self.ended = true;
             self.asked |= self.help;
             return Err("the arguments do not name this command".into());
         };
-        Ok(self.set_up(Some(name)))
+        Ok(self.set_up(Some(name), flags))
     }
 
     /// Reads the options another command hands on to `parser`'s command, which stand without
@@ -79,12 +120,12 @@ impl<'a> Turn<'a> {
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, setup: None };
+        let mut turn = Turn { task: None, names: &[], named: None, help: false, asked: false, ended: false, setup: None };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
             // (read as an option before anything the parser refused, as in a line of its own)
-            print_usage();
+            usage::print_operator_reference();
             return Ok(true);
         }
         match result {
@@ -102,12 +143,12 @@ impl<'a> Turn<'a> {
 
     /// The same for a command that reads its arguments by place: `word` is the first one.
     pub(super) fn begin_by_place(&mut self, word: Option<&str>) -> bool {
-        self.set_up(word)
+        self.set_up(word, &[])
     }
 
-    fn set_up(&mut self, mode: Option<&str>) -> bool {
+    fn set_up(&mut self, mode: Option<&str>, flags: &[&str]) -> bool {
         // (one command begins in a process; a second one finds the options in effect)
-        self.setup.take().is_some_and(|setup| setup(mode))
+        self.setup.take().is_some_and(|setup| setup(mode, flags))
     }
 }
 
