@@ -849,22 +849,7 @@ pub(super) fn prompt_params(base: &Qwen3GenParams, idx: usize) -> Qwen3GenParams
     p
 }
 
-/// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one
-/// too large for a token id, refuses the file; the engine refuses an id past the model's
-/// vocabulary before it generates anything.
-pub(super) fn parse_force_tokens(text: &str) -> Result<Vec<i32>, String> {
-    text.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<u32>()
-                .ok()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| {
-                    format!("invalid forced token id '{s}' (expected 0..={})", i32::MAX)
-                })
-        })
-        .collect()
-}
+pub(super) use super::tokens::parse_force_tokens;
 
 pub(super) fn parse_switch(v: &str, flag: &str) -> Result<bool, String> {
     match v {

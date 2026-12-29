@@ -23,6 +23,26 @@ pub(crate) struct Census {
     key: [u8; 32],
 }
 
+impl crate::model_spec::nemochonk::SpecAttachment for Census {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn eq_attachment(&self, other: &dyn crate::model_spec::nemochonk::SpecAttachment) -> bool {
+        other.as_any().downcast_ref::<Self>().is_some_and(|o| self == o)
+    }
+}
+
+impl NemoChonkSpec {
+    pub(crate) fn v2_census(&self) -> Option<&Census> {
+        self.v2_census_attachment::<Census>()
+    }
+
+    pub(crate) fn set_v2_census(&mut self, census: Option<Arc<Census>>) {
+        self.set_v2_census_attachment(census);
+    }
+}
+
 fn identity(
     spec: &NemoChonkSpec,
     dir: &Path,
@@ -501,11 +521,11 @@ mod tests {
             };
             let mut missing = census.clone();
             missing.plans.remove(&plans[0].block_idx);
-            spec.v2_census = Some(missing.into());
+            spec.set_v2_census(Some(missing.into()));
             assert!(request(&spec, &formats).is_err());
-            spec.v2_census = Some(census.into());
+            spec.set_v2_census(Some(census.into()));
             assert!(request(&spec, &StageFormats::BF16).is_err());
-            let census = spec.v2_census.as_ref().unwrap();
+            let census = spec.v2_census().unwrap();
             let req = request(&spec, &formats).unwrap();
             let placement = plan_placement(&req).unwrap();
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

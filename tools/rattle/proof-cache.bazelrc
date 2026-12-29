@@ -1,0 +1,9 @@
+# One disk cache per output user root. Collect it while the Bazel server is idle.
+build --experimental_disk_cache_gc_max_size=12G
+build --experimental_disk_cache_gc_idle_delay=30s
+
+# The theorem is an intermediate input to typing. Keep both files and their
+# action events available to the proof checks on a fresh workspace cache hit.
+build --remote_download_outputs=all
+build --remote_verify_downloads
+build --build_event_publish_all_actions

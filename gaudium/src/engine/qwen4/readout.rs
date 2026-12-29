@@ -16,7 +16,7 @@ use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
 use crate::engine::shared::kv::KV_CHUNK;
 use crate::live_profile::{Kind, Traffic, TrafficRules};
 use crate::model_spec::ModelSpec;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 /// The data kind of a tensor, by where the engine plans it. The per-layer prefill recipes name a
 /// layer's tensors generically (`L_<suffix>`, bound to every layer): they are classed as layer

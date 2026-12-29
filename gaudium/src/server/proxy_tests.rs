@@ -4,6 +4,7 @@
 //! resolver of the test, and addresses that stand for "public" ones are refused before any
 //! connection is made.
 
+use std::cell::RefCell;
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -266,6 +267,15 @@ fn parse_reply(raw: &[u8]) -> Reply {
 /// Sends `raw` (a whole HTTP request) to the proxy's route handler through the server's own
 /// request parser and returns the client's end of the connection.
 fn open(p: &Arc<McpProxy>, raw: String, key_ok: bool) -> TcpStream {
+    open_with(p, raw, key_ok, McpProxy::handle)
+}
+
+fn open_with(
+    p: &Arc<McpProxy>,
+    raw: String,
+    key_ok: bool,
+    handle: impl FnOnce(&McpProxy, &HttpRequest, bool, &mut Conn) + Send + 'static,
+) -> TcpStream {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let p = Arc::clone(p);
@@ -276,7 +286,7 @@ fn open(p: &Arc<McpProxy>, raw: String, key_ok: bool) -> TcpStream {
         let req = super::super::read_http_request(&mut conn, super::super::HeadLimits::default())
             .unwrap()
             .expect("a request");
-        p.handle(&req, key_ok, &mut conn);
+        handle(&p, &req, key_ok, &mut conn);
     });
     let mut c = TcpStream::connect(addr).unwrap();
     c.write_all(raw.as_bytes()).unwrap();
@@ -295,8 +305,7 @@ fn query(url: &str) -> String {
     out
 }
 
-/// One request through the proxy: `method` to `url`, with `headers` (whole lines) and `body`.
-fn send(p: &Arc<McpProxy>, method: &str, url: &str, headers: &[&str], body: &str) -> Reply {
+fn request(method: &str, url: &str, headers: &[&str], body: &str) -> String {
     let mut raw = format!(
         "{method} /cors-proxy?url={} HTTP/1.1\r\nHost: localhost:8090\r\n",
         query(url)
@@ -306,7 +315,12 @@ fn send(p: &Arc<McpProxy>, method: &str, url: &str, headers: &[&str], body: &str
         raw.push_str("\r\n");
     }
     raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    let mut c = open(p, raw, true);
+    raw
+}
+
+/// One request through the proxy: `method` to `url`, with `headers` (whole lines) and `body`.
+fn send(p: &Arc<McpProxy>, method: &str, url: &str, headers: &[&str], body: &str) -> Reply {
+    let mut c = open(p, request(method, url, headers, body), true);
     let mut out = Vec::new();
     let _ = c.read_to_end(&mut out);
     parse_reply(&out)
@@ -1761,55 +1775,152 @@ fn bodies_over_the_caps_are_refused_or_cut() {
     );
 }
 
+struct TimeoutClock {
+    now: Instant,
+    ready: Option<mpsc::Receiver<TcpStream>>,
+    target: Option<TcpStream>,
+    next_chunk: Option<&'static [u8]>,
+    read_wait_ms: u64,
+}
+
+thread_local! {
+    static TIMEOUT_CLOCK: RefCell<Option<TimeoutClock>> = const { RefCell::new(None) };
+}
+
+/// The deadline fixture counts completed socket waits so scheduler delays during setup,
+/// relay and page reads cannot spend the exchange's budget.
+#[derive(Clone, Copy)]
+pub(super) struct ProxyTestInstant(Instant);
+
+impl ProxyTestInstant {
+    pub(super) fn now() -> Self {
+        Self(
+            TIMEOUT_CLOCK
+                .with_borrow(|clock| clock.as_ref().map_or_else(Instant::now, |clock| clock.now)),
+        )
+    }
+
+    pub(super) fn elapsed(self) -> Duration {
+        Self::now().0.duration_since(self.0)
+    }
+}
+
+pub(super) fn wait_for_target() {
+    TIMEOUT_CLOCK.with_borrow_mut(|clock| {
+        let Some(clock) = clock else { return };
+        if let Some(ready) = clock.ready.take() {
+            clock.target = Some(
+                ready
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the target received the request and sent its initial bytes"),
+            );
+        }
+    });
+}
+
+pub(super) fn record_read_wait(ms: u64) {
+    TIMEOUT_CLOCK.with_borrow_mut(|clock| {
+        if let Some(clock) = clock {
+            clock.read_wait_ms = ms;
+        }
+    });
+}
+
+pub(super) fn advance_proxy_clock() {
+    TIMEOUT_CLOCK.with_borrow_mut(|clock| {
+        if let Some(clock) = clock {
+            clock.now += Duration::from_millis(clock.read_wait_ms);
+            if let Some(chunk) = clock.next_chunk.take() {
+                clock.target.as_mut().unwrap().write_all(chunk).unwrap();
+            }
+        }
+    });
+}
+
+fn get_at_deadline(
+    p: &Arc<McpProxy>,
+    initial: &'static [u8],
+    next_chunk: Option<&'static [u8]>,
+    deadline_ms: u64,
+) -> Reply {
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let raw = request(
+        "GET",
+        &format!("http://{}/", listener.local_addr().unwrap()),
+        &[],
+        "",
+    );
+    thread::spawn(move || {
+        let (mut target, _) = listener.accept().unwrap();
+        read_request(&mut target).expect("a request at the target");
+        target.write_all(initial).unwrap();
+        // EOF has to come from the proxy, even after the target sent a partial answer.
+        ready_tx.send(target).unwrap();
+    });
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut page = open_with(p, raw, true, move |p, req, key_ok, conn| {
+        let start = Instant::now();
+        TIMEOUT_CLOCK.set(Some(TimeoutClock {
+            now: start,
+            ready: Some(ready_rx),
+            target: None,
+            next_chunk,
+            read_wait_ms: 0,
+        }));
+        p.handle(req, key_ok, conn);
+        done_tx.send(ProxyTestInstant::now().0 - start).unwrap();
+    });
+    page.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut out = Vec::new();
+    page.read_to_end(&mut out)
+        .expect("the proxy ends the request");
+    assert_eq!(
+        done_rx.recv().expect("the proxy finished"),
+        Duration::from_millis(deadline_ms)
+    );
+    parse_reply(&out)
+}
+
 #[test]
 fn a_target_that_stalls_or_is_down_ends_the_request() {
-    // one target per case: a stalled one answers nobody else meanwhile
-    let stalling = || {
-        target(None, |req, s| match req.path.as_str() {
-            "/silent" => thread::sleep(Duration::from_millis(1500)),
-            "/half" => {
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf");
-                let _ = s.flush();
-                thread::sleep(Duration::from_millis(1500));
-            }
-            "/short" => {
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort");
-            }
-            _ => {
-                let _ = s.write_all(b"not http at all\r\n\r\n");
-            }
-        })
-    };
     let mut p = proxy(&[], &["127.0.0.1"]);
     p.limits.idle_ms = 150;
     let p = Arc::new(p);
 
-    let t0 = Instant::now();
-    let r = get(&p, &stalling().url("/silent"));
+    let r = get_at_deadline(&p, b"", None, 150);
     assert_eq!(r.status, 502);
     assert!(
-        r.error().starts_with("proxy error: ") && r.error().contains("no answer within"),
+        r.error().starts_with("proxy error: ") && r.error().contains("no answer within 0 s"),
         "{}",
         r.error()
     );
-    assert!(
-        t0.elapsed() < Duration::from_millis(1200),
-        "{:?}",
-        t0.elapsed()
+    let r = get_at_deadline(
+        &p,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",
+        None,
+        150,
+    );
+    assert_eq!(
+        (r.status, r.text().as_str(), r.complete),
+        (200, "half", false)
     );
 
-    // silent in the middle of its body, or closing before the body is whole: the page gets what
-    // arrived and sees that the answer was cut
-    for (path, part) in [("/half", "half"), ("/short", "short")] {
-        let r = get(&p, &stalling().url(path));
-        assert_eq!(
-            (r.status, r.text().as_str(), r.complete),
-            (200, part, false),
-            "{path}"
-        );
-    }
-
-    let t = stalling();
+    let p = Arc::new(proxy(&[], &["127.0.0.1"]));
+    let t = target(None, |req, s| {
+        let answer: &[u8] = if req.path == "/short" {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort"
+        } else {
+            b"not http at all\r\n\r\n"
+        };
+        s.write_all(answer).unwrap();
+    });
+    let r = get(&p, &t.url("/short"));
+    assert_eq!(
+        (r.status, r.text().as_str(), r.complete),
+        (200, "short", false)
+    );
     let r = get(&p, &t.url("/garbage"));
     assert_eq!(r.status, 502);
     assert!(
@@ -1818,11 +1929,11 @@ fn a_target_that_stalls_or_is_down_ends_the_request() {
         r.error()
     );
 
-    // nothing listens there
-    let closed = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // The connected socket holds its local TCP port without listening on it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reservation = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _peer = listener.accept().unwrap();
+    let closed = reservation.local_addr().unwrap().port();
     let r = get(&p, &format!("http://127.0.0.1:{closed}/"));
     assert_eq!(r.status, 502);
     assert!(
@@ -1832,31 +1943,20 @@ fn a_target_that_stalls_or_is_down_ends_the_request() {
         r.error()
     );
 
-    // the total limit ends a stream that never goes silent
-    let chatty = target(None, |_, s| {
-        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
-        for _ in 0..200 {
-            if s.write_all(b"data: tick\n\n")
-                .and_then(|()| s.flush())
-                .is_err()
-            {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    });
+    // Deliver fresh data at the intermediate keepalive deadline. Progress must leave the
+    // original total budget in force even though it resets the idle clock.
     let mut p = proxy(&[], &["127.0.0.1"]);
     p.limits.total_ms = 200;
+    p.limits.keepalive_ms = 100;
     let p = Arc::new(p);
-    let t0 = Instant::now();
-    let r = get(&p, &chatty.url("/"));
-    assert_eq!((r.status, r.complete), (200, false));
-    assert!(r.text().starts_with("data: tick\n\n"));
-    assert!(
-        t0.elapsed() < Duration::from_millis(2000),
-        "{:?}",
-        t0.elapsed()
+    let r = get_at_deadline(
+        &p,
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: tick\n\n",
+        Some(b"data: again\n\n"),
+        200,
     );
+    assert_eq!((r.status, r.complete), (200, false));
+    assert_eq!(r.text(), "data: tick\n\n: keep-alive\ndata: again\n\n");
 }
 
 /// A page that sends its request and then never reads its answer. The target sends without
