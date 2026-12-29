@@ -1021,9 +1021,13 @@ impl Client {
         w.tag((p.ghost.is_some() && pin != 0) as u8)?;
         let suppress_insight = !self.tapped && self.steer.is_some();
         if suppress_insight {
-            if let Some(tap) = &p.insight {
-                tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
-            }
+            crate::engine::direct_steer::note_untapped_insight(
+                p.insight.as_ref(),
+                steer_state.as_ref().map(|s| crate::engine::direct_steer::ResolvedStart {
+                    start: s.2,
+                    prior_verdict: s.4,
+                }),
+            );
         }
         w.tag((p.insight.is_some() && !suppress_insight) as u8)?;
         w.send(base)?;
@@ -1060,8 +1064,16 @@ impl Client {
                     }
                 }
                 STEER_VERDICT => {
-                    let armed = w.flag()?;
-                    if let Some(req) = &p.steer {
+                    let verdict = crate::engine::direct_steer::read_steer_verdict(&mut w.read)?;
+                    let armed = verdict.armed;
+                    if let Some(st) = &self.steer {
+                        crate::engine::direct_steer::record_prompt_verdict(
+                            st,
+                            p.steer.as_ref(),
+                            p.insight.as_ref(),
+                            verdict,
+                        );
+                    } else if let Some(req) = &p.steer {
                         req.set_verdict(armed);
                     }
                     let mut restart = false;

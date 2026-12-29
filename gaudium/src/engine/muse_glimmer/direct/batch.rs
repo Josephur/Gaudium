@@ -2902,9 +2902,13 @@ impl LaneEngine for BatchEngine {
     fn auto_probe_row(&self, lane: usize) -> Option<usize> {
         self.steer.as_ref().and_then(|(_, st)| st.auto_probe_row(lane))
     }
-    fn resolve_auto_verdict(&mut self, lane: usize, from_tile: Option<(usize, usize)>) -> Result<bool> {
+    fn resolve_auto_verdict(
+        &mut self,
+        lane: usize,
+        from_tile: Option<(usize, usize)>,
+    ) -> Result<Option<crate::engine::direct_steer::AutoVerdict>> {
         let Some((reading, vrow)) = self.steer.as_mut().and_then(|(_, st)| st.take_auto_probe(lane)) else {
-            return Ok(false);
+            return Ok(None);
         };
         let row_bytes = u64::from(HIDDEN) * 2;
         let off = match from_tile {
@@ -2932,10 +2936,8 @@ impl LaneEngine for BatchEngine {
         let (verdict, mark) = rt.eval_auto_verdict(&mut self.session, lane, reading, &raw)?;
         if verdict.armed && verdict.dose != 0.0 {
             st.set_started(lane, rt.current_dose(lane), mark);
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(Some(verdict))
     }
     fn lanes_cleared(&mut self) {
         self.owner.clear();

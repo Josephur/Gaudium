@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { weightBody, steerOffered, steerUnavailable, activeSteerProps, resolveChatSteer, updateChatSteer, steerChipState, steerRequest, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
-  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS, mapRowH, doseMark } from '../js/lib/steer.js';
+  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, emptySteerNote, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS, mapRowH, doseMark } from '../js/lib/steer.js';
 import { buildBody } from '../js/lib/api.js';
 import { insightOffered, insightWanted, anyInsight, applyInsight } from '../js/lib/insight.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
@@ -413,6 +413,56 @@ test('the prompt frame is the tripwire reading and gives the verdict', () => {
   const h = {};
   applySteer(h, { steer: [frame(0, [[1, 7, 1]])] });
   assert.equal(verdict(h.insight.steer, info).at, 'reply');
+});
+
+test('a Direct prompt-only steering frame sets statusWord and survives steerSnapshot without token rows', () => {
+  const info = steerOffered(props({ apply: { wired: true, why: '' } }));
+  const seg = {};
+  const armedFrame = {
+    step: 0, from: 0, dot: [[0, 9, 0]], norm: [[0, 30, 0]],
+    alpha_in: 0, alpha: [1], armed: true, fired: 1, fired_all: 1, rows_all: 1,
+    mode: 'auto', sat: 0, core_us: 0, applied: 1, prompt: true,
+  };
+  assert.equal(applySteer(seg, { steer: [armedFrame] }), true);
+  const st = seg.insight.steer;
+  assert.equal(st.rows, 0);
+  assert.equal(st.armed, true);
+  assert.equal(statusWord({ enabled: true, mode: 'auto', alpha: 1 }, st), 'auto-dim (armed)');
+
+  // Snapshot persists a prompt-only reply (rows === 0) so VerdictCard keeps showing it after streaming ends.
+  const snap = steerSnapshot(st, info);
+  assert.ok(snap, 'prompt-only steering snapshot must not be dropped');
+  assert.equal(snap.rows, 0);
+  assert.equal(snap.armed, true);
+  assert.deepEqual(snap.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 0, reading: null });
+  const shown = steerView(null, snap, null);
+  const v = verdict(shown.st, shown.info);
+  assert.equal(v.at, 'prompt');
+  assert.equal(v.armed, true);
+  assert.equal(v.dose, 1);
+  near(v.pre.x, 9);
+
+  // Unarmed prompt-only reply also persists cleanly with dose 0 and unarmed status.
+  const segOff = {};
+  applySteer(segOff, { steer: [{ ...armedFrame, dot: [[0, 2, 0]], alpha: [0], armed: false, fired: 0, fired_all: 0, applied: 0 }] });
+  assert.equal(segOff.insight.steer.armed, false);
+  assert.equal(statusWord({ enabled: true, mode: 'auto', alpha: 1 }, segOff.insight.steer), 'auto-dim');
+  const snapOff = steerSnapshot(segOff.insight.steer, info);
+  assert.ok(snapOff);
+  assert.equal(verdict(snapOff, snapOff.info).armed, false);
+  assert.equal(verdict(snapOff, snapOff.info).dose, 0);
+
+  // Prompt-only replies explain that only the prompt reading is reported (both live and after finish).
+  for (const live of [true, false]) {
+    for (const kind of ['map', 'tension']) {
+      assert.equal(emptySteerNote(st, live, kind), 'This model reports only the reading of the prompt.');
+      assert.equal(emptySteerNote(snap, live, kind), 'This model reports only the reading of the prompt.');
+    }
+  }
+  assert.equal(emptySteerNote(null, true, 'map'), 'Waiting for the first readings.');
+  assert.equal(emptySteerNote(null, false, 'map'), 'The next reply fills the map.');
+  assert.equal(emptySteerNote(null, true, 'tension'), 'Waiting for the first tokens.');
+  assert.equal(emptySteerNote(null, false, 'tension'), 'The next reply is shaded token by token.');
 });
 
 test('live weight changes are model-wide and never turn on token readouts', () => {
