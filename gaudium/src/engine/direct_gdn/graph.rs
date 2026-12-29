@@ -1,12 +1,12 @@
 //! The graph nodes of the recurrence, for the families whose Direct graphs keep a chunk state.
 use super::Tile;
 use crate::{
-    model_spec::ModelSpec,
-    synapse::{
-        ffi::SynDataType::{Float, Int32},
-        graph::{GraphBuilder, TensorId},
+    graph::{
         ops::u32_params,
+        DataType::{Float, Int32},
+        GraphBuilder, TensorId,
     },
+    model_spec::ModelSpec,
 };
 
 /// How many rows of a padded prompt step are the prompt's, in bits 24 to 30 of a word, 0: all.

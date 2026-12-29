@@ -12,9 +12,11 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
 
-/// Parses global front options before the mode flag and configures single-threaded runtime
-/// settings. Returns `None` if `--help` or `--version` was already handled, else `Some(direct_front)`.
-pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> {
+/// Reads the global options without reading a file, creating one or staging firmware. They take
+/// effect in the returned setup, which the command calls with its name once it has read its own
+/// options (`turn.rs`): only its parser tells a request for help from a value. It is told the
+/// options that parser read as well, so that the value of one never passes for another.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&str>, &[&str]) -> bool> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -155,48 +157,12 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             }
         }
     }
-    // Direct taps use only the independently authenticated deployment.
-    // Reject any other front option before staging a Wave image or controls.
-    // Direct steering supports standalone `--g4-direct`, `--mg-direct` and `--q3-direct`.
-    let direct_steer_ok = args.iter().any(|a| matches!(a.as_str(), "--g4-direct" | "--mg-direct" | "--q3-direct"));
-    let direct_front = args.len()
-        + direct_tap_args
-        + direct_store_args
-        + if direct_steer_ok { direct_steer_args } else { 0 }
-        // (a Direct load under --generate reads the edited weights itself)
-        + if args.get(1).is_some_and(|a| a == "--generate") { edit_args } else { 0 }
-        == original_count;
-    let mode = args.get(1).map(String::as_str);
-    // Only an explicitly routed service owns Wave controls as well. Its
-    // Direct workers have an independent environment and fresh loader.
-    let routed = mode == Some("--serve")
-        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
-    if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
-        && args.windows(2).any(|pair| {
-            matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
-                && !(mode != Some("--serve") && matches!(pair[0].as_str(), "--prompt" | "--system"))
-        })
-    {
-        if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate, --embed or --serve without global runtime options except Direct NIC taps and --prompt-store");
-            process::exit(2);
-        }
-        if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
-            if args.iter().any(|a| a == "--q4-direct") {
-                eprintln!("FAIL: Direct NIC taps require --q4-direct-nic <dir> and --q4-direct-plan token; or leave out --context-radar, --mind-reader and --observatory");
-            } else {
-                eprintln!("FAIL: Direct NIC taps require --direct-nic <dir>; or leave out --context-radar, --mind-reader and --observatory");
-            }
-            process::exit(2);
-        }
-    }
-    if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-        && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || !args.get(1).is_some_and(|a| a == "--generate"))
-    {
-        eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
+    if original_count > 1 && args.len() == 1 {
+        eprintln!("FAIL: unknown or incomplete command after global options. See --help");
         process::exit(2);
     }
+    let front_count = original_count - args.len();
+    let generation_first = args.get(1).is_some_and(|a| a == "--generate");
     let park = match park.finish() {
         Ok(p) => p,
         Err(e) => {
@@ -218,125 +184,157 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             process::exit(2);
         }
     };
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        super::usage::print_usage();
-        return None;
-    }
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    if let Err(e) = patches.install(args.get(1).map(String::as_str)) {
-        eprintln!("FAIL: {e}");
-        process::exit(2);
-    }
-    if comm_layer_off {
-        // before any mode loads the runtime library, while the process is single-threaded
-        gaudium::synapse::comm_layer::switch_off();
-    }
-    if let Some(cfg) = flight {
-        gaudium::synapse::flight_recorder::configure(cfg);
-    }
-    if let Some(asked) = busy_wait {
-        let budget = gaudium::synapse::wait_poll::configure(asked);
-        eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
-    }
-    if let Some(dir) = placement_dir {
-        // before any mode loads the runtime library, while the process is single-threaded
-        if let Err(e) = gaudium::synapse::placement::configure(dir) {
-            eprintln!("FAIL: {e}");
+    Some(move |mode: Option<&str>, flags: &[&str]| {
+        if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
+            && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
+        {
+            eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
             process::exit(2);
         }
-    }
-    let breaker = match breaker.finish() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("FAIL: {e}");
-            process::exit(2);
-        }
-    };
-    if breaker.as_ref().is_some_and(|c| c.nic) && nic_firmware.is_none() {
-        eprintln!(
-            "FAIL: {} needs {} <image> (and --no-comm-layer)",
-            gaudium::circuit_breaker::NIC_FLAG,
-            gaudium::nic::start::FLAG
-        );
-        process::exit(2);
-    }
-    match nic_options.finish() {
-        Ok(mut o) => {
-            if o.observatory && !matches!((mode, o.trace.is_some()), (Some("--serve"), false) | (Some("--generate"), true)) {
-                eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+        // Direct taps use only the independently authenticated deployment. Each supported
+        // steering backend reads the selected file and a standalone run owns its weight edits.
+        let direct_steer_ok = flags.iter().any(|&flag| matches!(flag, "--g4-direct" | "--mg-direct" | "--q3-direct"));
+        let direct_args = direct_tap_args
+            + direct_store_args
+            + if direct_steer_ok { direct_steer_args } else { 0 }
+            + if generation_first { edit_args } else { 0 };
+        let direct_front = front_count == direct_args;
+        // Only an explicitly routed service owns Wave controls as well. Its
+        // Direct workers have an independent environment and fresh loader.
+        let routed = mode == Some("--serve")
+            && flags.iter().any(|&flag| matches!(flag, "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
+        if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
+            && flags.iter().any(|&flag| matches!(flag, "--q4-direct" | "--q3-direct" | "--mg-direct"))
+        {
+            if !direct_front {
+                eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps and --prompt-store");
                 process::exit(2);
             }
-            if o.recorder && nic_firmware.is_none() {
-                eprintln!(
-                    "FAIL: {} needs {} <image> (and --no-comm-layer)",
-                    gaudium::nic::options::RECORDER_FLAG,
-                    gaudium::nic::start::FLAG
-                );
-                process::exit(2);
-            }
-            o.watchdog = breaker.as_ref().is_some_and(|c| c.nic);
-            gaudium::nic::options::configure(o)
-        }
-        Err(e) => {
-            eprintln!("FAIL: {e}");
-            process::exit(2);
-        }
-    }
-    if let Some(cfg) = breaker {
-        gaudium::circuit_breaker::configure(cfg);
-    }
-    {
-        // every probes file is read at the start: a file the firmware cannot take ends the start,
-        // not a model's load, and a server says which probes each model has before it is loaded
-        let o = gaudium::nic::options::get();
-        for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
-            // (probes a model calibrates itself are made and read at its load)
-            if gaudium::nic::options::probes_auto(file) {
-                continue;
-            }
-            if let Err(e) = gaudium::nic::probes::load(file) {
-                eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+            if direct_tap_args > 0 && !flags.iter().any(|&flag| matches!(flag, "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
+                if flags.contains(&"--q4-direct") {
+                    eprintln!("FAIL: Direct NIC taps require --q4-direct-nic <dir> and --q4-direct-plan token; or leave out --context-radar, --mind-reader and --observatory");
+                } else {
+                    eprintln!("FAIL: Direct NIC taps require --direct-nic <dir>; or leave out --context-radar, --mind-reader and --observatory");
+                }
                 process::exit(2);
             }
         }
-        // and every steering patch, for the same reasons
-        for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
-            if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
-                eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
+        if let Err(e) = patches.install(mode) {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+        if comm_layer_off {
+            // before any mode loads the runtime library, while the process is single-threaded
+            gaudium::synapse::comm_layer::switch_off();
+        }
+        if let Some(cfg) = flight {
+            gaudium::synapse::flight_recorder::configure(cfg);
+        }
+        if let Some(asked) = busy_wait {
+            let budget = gaudium::synapse::wait_poll::configure(asked);
+            eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
+        }
+        if let Some(dir) = placement_dir {
+            // before any mode loads the runtime library, while the process is single-threaded
+            if let Err(e) = gaudium::synapse::placement::configure(dir) {
+                eprintln!("FAIL: {e}");
                 process::exit(2);
             }
         }
-    }
-    if let Some(image) = nic_firmware {
-        // after `--no-comm-layer` took effect, before any mode loads the runtime library
-        if let Err(e) = gaudium::nic::start::prepare(&image) {
-            eprintln!("FAIL: {e}");
+        let breaker = match breaker.finish() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        };
+        if breaker.as_ref().is_some_and(|c| c.nic) && nic_firmware.is_none() {
+            eprintln!(
+                "FAIL: {} needs {} <image> (and --no-comm-layer)",
+                gaudium::circuit_breaker::NIC_FLAG,
+                gaudium::nic::start::FLAG
+            );
             process::exit(2);
         }
-    }
-    if mme_buckets_v2 && mme_firmware.is_none() {
-        eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
-        process::exit(2);
-    }
-    if let Some(image) = mme_firmware {
-        // SAFETY: called during single-threaded startup before any worker thread or
-        // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-        if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
-            eprintln!("FAIL: {e}");
+        match nic_options.finish() {
+            Ok(mut o) => {
+                if o.observatory && !matches!((mode, o.trace.is_some()), (Some("--serve"), false) | (Some("--generate"), true)) {
+                    eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+                    process::exit(2);
+                }
+                if o.recorder && nic_firmware.is_none() {
+                    eprintln!(
+                        "FAIL: {} needs {} <image> (and --no-comm-layer)",
+                        gaudium::nic::options::RECORDER_FLAG,
+                        gaudium::nic::start::FLAG
+                    );
+                    process::exit(2);
+                }
+                o.watchdog = breaker.as_ref().is_some_and(|c| c.nic);
+                gaudium::nic::options::configure(o)
+            }
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        if let Some(cfg) = breaker {
+            gaudium::circuit_breaker::configure(cfg);
+        }
+        {
+            // every probes file is read at the start: a file the firmware cannot take ends the start,
+            // not a model's load, and a server says which probes each model has before it is loaded
+            let o = gaudium::nic::options::get();
+            for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
+                // (probes a model calibrates itself are made and read at its load)
+                if gaudium::nic::options::probes_auto(file) {
+                    continue;
+                }
+                if let Err(e) = gaudium::nic::probes::load(file) {
+                    eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+                    process::exit(2);
+                }
+            }
+            // and every steering patch, for the same reasons
+            for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
+                if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
+                    eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
+                    process::exit(2);
+                }
+            }
+        }
+        if let Some(image) = nic_firmware {
+            // after `--no-comm-layer` took effect, before any mode loads the runtime library
+            if let Err(e) = gaudium::nic::start::prepare(&image) {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        if mme_buckets_v2 && mme_firmware.is_none() {
+            eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
             process::exit(2);
         }
-    }
-    if let Some(opts) = park {
-        gaudium::prefix_park::configure(opts);
-    }
-    if let Some(mut cfg) = prompts {
-        cfg.ends = !args.iter().any(|a| a == "--serve");
-        gaudium::prompt_store::configure(cfg);
-    }
-    Some(direct_front)
+        if let Some(image) = mme_firmware {
+            // SAFETY: called during single-threaded startup before any worker thread or
+            // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
+            if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        if let Some(opts) = park {
+            gaudium::prefix_park::configure(opts);
+        }
+        if let Some(mut cfg) = prompts {
+            cfg.ends = mode != Some("--serve");
+            gaudium::prompt_store::configure(cfg);
+        }
+        direct_front
+    })
 }
 
 /// The families whose `--generate --chat` prompt has a built-in form (the others render the
@@ -741,6 +739,32 @@ pub(super) fn direct_cli_engine(
     }
 }
 
+
+/// Text an option gives: itself, or a file. A parser only notes the file, and the command
+/// reads it after the whole line, so a line that asks for help reads none.
+pub(super) enum Text {
+    Given(String),
+    File(&'static str, String),
+}
+
+impl Text {
+    pub(super) fn read(self) -> Result<String, String> {
+        match self {
+            Self::Given(text) => Ok(text),
+            Self::File(flag, path) => std::fs::read_to_string(&path).map_err(|e| format!("read {flag} {path}: {e}")),
+        }
+    }
+}
+
+/// `--stop-limit`, as often as it is given: every value is checked, and the first one holds,
+/// as it did when each was set at once and the limit could be set one time.
+pub(super) fn note_stop_limit(held: &mut Option<std::time::Duration>, raw: &str) -> Result<(), String> {
+    use gaudium::engine::direct_left::STOP_RANGE;
+    let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
+    let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
+    held.get_or_insert(std::time::Duration::from_secs(secs));
+    Ok(())
+}
 
 /// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the
 /// n-th belongs to the n-th request.

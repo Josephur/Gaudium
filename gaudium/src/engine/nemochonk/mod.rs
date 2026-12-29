@@ -19,7 +19,7 @@ pub mod recurrent;
 pub mod reference;
 pub mod runtime;
 pub mod sparse;
-pub mod spec;
+pub use crate::model_spec::nemochonk as spec;
 pub mod state;
 pub mod vision;
 

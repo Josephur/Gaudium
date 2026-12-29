@@ -5,7 +5,7 @@ use crate::{
         graphs,
         tests::spec_35b,
     },
-    synapse::{ffi::SynDataType, graph::TensorId, ops::u32_params},
+    graph::{ops::u32_params, DataType as SynDataType, TensorId},
 };
 use g2cf_exec::{
     arena::Arena,

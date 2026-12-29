@@ -8,7 +8,7 @@ use super::{
     planner::{Attention, DecodePlan, Tile},
     sha256_hex, EXPERTS, HEADER, POISON,
 };
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use std::{
     collections::{BTreeMap, BTreeSet},

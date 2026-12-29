@@ -21,8 +21,7 @@ use crate::engine::direct_dense;
 use crate::engine::direct_pages::{grid::part, joint::{Attend, PAGE}};
 use crate::engine::inkling2::value_rows;
 use crate::engine::direct_steer::{DOSE_CELL_BYTES, DOSE_ELEMS};
-use crate::synapse::ffi::SynDataType as Ty;
-use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView};
+use crate::graph::{DataType as Ty, GraphBuilder, NodeId, NodeIoView, TensorView};
 use g2cf_exec::{arena::Span, packets::dag::Operation};
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,7 +159,7 @@ pub(crate) struct Experts {
 impl Experts {
     fn of(n: &NodeIoView<'_>, caps: &[u32]) -> Result<Self, String> {
         let bad = |what: &str| format!("{}: {what}", n.name);
-        let dims = |v: &crate::synapse::graph::TensorView<'_>| v.dims.iter().map(|&d| u32of(d, "dim")).collect::<Result<Vec<_>, _>>();
+        let dims = |v: &TensorView<'_>| v.dims.iter().map(|&d| u32of(d, "dim")).collect::<Result<Vec<_>, _>>();
         let ([x, rid, rw, w12, w3, scales @ ..], [out, own], &[gate, up]) = (&n.inputs[..], &n.outputs[..], caps) else {
             return Err(bad("signature of the experts"));
         };
@@ -267,7 +266,7 @@ impl Views {
 
 /// Whether a node only names other parts of a buffer. Rows put together from tensors another graph
 /// knows are copied.
-fn is_view(n: &crate::synapse::graph::NodeIoView<'_>) -> bool {
+fn is_view(n: &NodeIoView<'_>) -> bool {
     match n.guid {
         "reshape" | "split" => true,
         "concat" => n.inputs.iter().all(|v| !v.persistent),
@@ -324,7 +323,7 @@ fn matrix(n: &NodeIoView<'_>, attrs: &[u8]) -> Result<(Matrix, bool), String> {
     };
     let batch = n.guid == "batch_gemm";
     let rank = if batch { 3 } else { 2 };
-    let d = |v: &crate::synapse::graph::TensorView<'_>, i: usize| v.dims.get(i).copied().unwrap_or(1);
+    let d = |v: &TensorView<'_>, i: usize| v.dims.get(i).copied().unwrap_or(1);
     if ta || x.dims.len() != rank || w.dims.len() != rank || y.dims.len() != rank {
         return Err(format!("{}: product dims {:?} {:?} {:?}", n.name, x.dims, w.dims, y.dims));
     }
@@ -429,7 +428,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
         let attrs = g.node_attributes(NodeId(j));
         // Some texts take their tensors as one row each, whatever the dims.
         let flat = kernels::flat(n.guid, &words(attrs));
-        let dims = |v: &crate::synapse::graph::TensorView<'_>| if flat { vec![v.dims.iter().product()] } else { v.dims.to_vec() };
+        let dims = |v: &TensorView<'_>| if flat { vec![v.dims.iter().product()] } else { v.dims.to_vec() };
         let work = match n.guid {
             "gemm" | "batch_gemm" => {
                 let (m, transpose) = matrix(n, attrs)?;
@@ -441,13 +440,13 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             crate::engine::inkling2::IK_VALUES => Work::Values(Values::of(n, &words(attrs))?),
             crate::engine::inkling2::IK_EXPERTS => Work::Experts(Experts::of(n, &words(attrs))?),
             guid => {
-                let view = |v: &crate::synapse::graph::TensorView<'_>| View { dims: dims(v), dtype: v.dtype };
+                let view = |v: &TensorView<'_>| View { dims: dims(v), dtype: v.dtype };
                 let ins: Vec<View> = n.inputs.iter().map(view).collect();
                 let outs: Vec<View> = n.outputs.iter().map(view).collect();
                 Work::Tpc(kernels::lower(guid, &ins, &outs, &words(attrs)).map_err(|e| format!("{}: {e}", n.name))?)
             }
         };
-        let mut operand = |v: &crate::synapse::graph::TensorView<'_>| {
+        let mut operand = |v: &TensorView<'_>| {
             let (buffer, offset) = buffer(v.id, &mut out);
             Operand { buffer, offset, dims: dims(v), bytes: v.bytes, dtype: v.dtype }
         };

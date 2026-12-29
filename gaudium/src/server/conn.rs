@@ -294,7 +294,7 @@ const POLLERR: i16 = 0x8;
 const POLLHUP: i16 = 0x10;
 const POLLRDHUP: i16 = 0x2000;
 
-extern "C" {
+unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 }
 
