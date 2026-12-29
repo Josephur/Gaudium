@@ -745,7 +745,7 @@ mod cases {
                     wait_until("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
                     stops_replies(&h, ago, || {
                         if ago > 0 {
-                            wait_until(&what, || ended(&h));
+                            wait_until(&what, || h.state.cancels.lock().unwrap().values().any(|e| stop_finished(e)));
                         } else {
                             thread::sleep(Duration::from_millis(100));
                             assert!(!ended(&h), "{what}");
@@ -809,7 +809,7 @@ mod cases {
                         let op = h.state.card_op.lock().unwrap();
                         let waits = send_raw(&h.state, path, &body);
                         wait_until(&what, || entries(&h) == 1 && (lanes == 1 || h.state.lanes.oldest(0).is_some()));
-                        stops_replies(&h, 0, || wait_until(&what, || h.state.cancels.lock().unwrap().values().all(|e| e.ended_by_stop())));
+                        stops_replies(&h, 0, || wait_until(&what, || h.state.cancels.lock().unwrap().values().all(|e| stop_finished(e))));
                         let mut op = Some(op);
                         if frees {
                             op.take();

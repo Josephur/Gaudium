@@ -27,6 +27,12 @@ pub(crate) fn limit_of(card: u64) -> u64 {
     card.saturating_sub(SCAL_OVERHEAD)
 }
 
+/// Usable HBM on a card of this size, tightened by the load's cap when present.
+pub(crate) fn limit_with_cap(card: u64, user_cap: Option<u64>) -> u64 {
+    let usable = limit_of(card);
+    user_cap.map_or(usable, |cap| usable.min(cap))
+}
+
 /// How a load or served alias selects its physical card(s) for capacity resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placement<'a> {
@@ -185,13 +191,6 @@ pub(crate) fn snapshot_test_probes() -> Option<TestFixture> {
     TEST_PROBES.with(|cell| cell.borrow().clone())
 }
 
-fn apply_cap(usable: u64, user_cap: Option<u64>) -> u64 {
-    match user_cap {
-        Some(cap) => usable.min(cap),
-        None => usable,
-    }
-}
-
 /// Resolves every requested PCI address in `requested`, probing its stated user DRAM (bytes)
 /// on its own control node and refusing any duplicate, missing, or unreadable card.
 // TODO(rusty-bends-overhaul): output length equals requested length in exact requested order,
@@ -272,7 +271,7 @@ pub(crate) fn resolve_limit_opt_with(
     probes: &Probes<'_>,
 ) -> Result<Option<u64>, String> {
     match resolve_card_dram_with(placement, probes)? {
-        Some(dram) => Ok(Some(apply_cap(limit_of(dram), user_cap))),
+        Some(dram) => Ok(Some(limit_with_cap(dram, user_cap))),
         None => Ok(user_cap),
     }
 }
@@ -289,7 +288,7 @@ pub(crate) fn resolve_limit_with(
 ) -> Result<u64, String> {
     let dram = resolve_card_dram_with(placement, probes)?
         .ok_or(NO_CARD)?;
-    Ok(apply_cap(limit_of(dram), user_cap))
+    Ok(limit_with_cap(dram, user_cap))
 }
 
 /// Resolves every requested PCI card and its stated DRAM size (bytes) on the active host
@@ -431,7 +430,7 @@ pub(crate) fn limit_opt_for(cfg: &EngineConfig) -> Result<Option<u64>, String> {
         if let Placement::Pci(list) = placement {
             let _ = pci::parse_pci_list(list)?;
         }
-        Ok(Some(apply_cap(limit_of(TEST_CARD_BYTES), cfg.hbm_limit_bytes)))
+        Ok(Some(limit_with_cap(TEST_CARD_BYTES, cfg.hbm_limit_bytes)))
     }
     #[cfg(not(test))]
     {
@@ -439,7 +438,7 @@ pub(crate) fn limit_opt_for(cfg: &EngineConfig) -> Result<Option<u64>, String> {
             if let Placement::Pci(list) = placement {
                 let _ = pci::parse_pci_list(list)?;
             }
-            return Ok(Some(apply_cap(limit_of(bytes), cfg.hbm_limit_bytes)));
+            return Ok(Some(limit_with_cap(bytes, cfg.hbm_limit_bytes)));
         }
         resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, &live_probes())
     }
@@ -464,7 +463,7 @@ pub(crate) fn limit_for_placement(
         if let Placement::Pci(list) = placement {
             let _ = pci::parse_pci_list(list)?;
         }
-        Ok(apply_cap(limit_of(TEST_CARD_BYTES), user_cap))
+        Ok(limit_with_cap(TEST_CARD_BYTES, user_cap))
     }
     #[cfg(not(test))]
     {
@@ -472,7 +471,7 @@ pub(crate) fn limit_for_placement(
             if let Placement::Pci(list) = placement {
                 let _ = pci::parse_pci_list(list)?;
             }
-            return Ok(apply_cap(limit_of(bytes), user_cap));
+            return Ok(limit_with_cap(bytes, user_cap));
         }
         resolve_limit_with(placement, user_cap, &live_probes())
     }
