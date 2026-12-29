@@ -622,7 +622,6 @@ impl SpecRuntime {
         driver_version: &str,
         verbose: bool,
         sampler_on: bool,
-        compile_all: bool,
         opts: &crate::engine::step_opts::StepOpts,
         streams: u64,
     ) -> Result<Self, String> {
@@ -1060,7 +1059,6 @@ impl SpecRuntime {
                 &rt.widths,
                 max_ctx,
                 max_chunks,
-                compile_all,
                 rt.sampled_steps,
                 &rt.elf_hashes,
                 &rt.samp_elf_hashes,
@@ -1225,8 +1223,7 @@ impl SpecRuntime {
         // short prompts) and the top chunk (to measure the largest workspace before the HBM
         // seal), leaving intermediate chunks on disk for first use (`ensure_step_as`). Each
         // deserialized 64-layer step recipe plus its prepared launches occupies ~11 MiB of
-        // host RAM, so keeping 2..top-1 on disk avoids multi-GiB host-RAM overhead at startup
-        // (`--build-cache` still compiles all of them to disk via `compile_all`).
+        // host RAM, so keeping 2..top-1 on disk avoids multi-GiB host-RAM overhead at startup.
         let t_steps = Instant::now();
         let (mut hits, mut built, mut left) = (0u64, 0u64, 0u64);
         // `(rows, chunk count, sampled family)`: the greedy steps, then the sampled ones.
@@ -1254,7 +1251,7 @@ impl SpecRuntime {
                     if nch > top {
                         break;
                     }
-                    if crate::verified::step_chunk_eager(nch, top, compile_all, small_all) {
+                    if crate::verified::step_chunk_eager(nch, top, false, small_all) {
                         jobs.push((t, nch, sampled));
                     } else {
                         left += 1;
@@ -1319,13 +1316,11 @@ impl SpecRuntime {
                     t0.elapsed().as_secs_f64()
                 );
             }
-            if crate::verified::step_chunk_eager(nch, top_chunks(t), false, top_chunks(t) == max_chunks) {
-                rt.max_ws = rt.max_ws.max(r.ws_size);
-                if sampled {
-                    rt.pending_ssteps.insert((t, nch), r);
-                } else {
-                    rt.pending_steps.insert((t, nch), r);
-                }
+            rt.max_ws = rt.max_ws.max(r.ws_size);
+            if sampled {
+                rt.pending_ssteps.insert((t, nch), r);
+            } else {
+                rt.pending_steps.insert((t, nch), r);
             }
         }
         if verbose {

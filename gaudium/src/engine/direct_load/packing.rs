@@ -1697,7 +1697,7 @@ mod tests {
             );
             assert_eq!(env_of(&calib), want_os);
 
-            let suite_row = crate::vision::suite::child_command(
+            let suite_row = crate::vision::suite::row_process(
                 Path::new("/bin/gaudium"),
                 &["--generate".to_string()],
             );

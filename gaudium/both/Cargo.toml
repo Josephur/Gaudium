@@ -17,3 +17,8 @@ rattle-trial = ["rattle", "dep:gaudium-rattle", "gaudium-rattle/trial"]
 
 [dependencies]
 gaudium-rattle = { path = "../rattle", optional = true }
+
+# The environment contract must run in its own single-threaded process.
+[[test]]
+name = "environment_contract"
+harness = false

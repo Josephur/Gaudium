@@ -418,6 +418,10 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let _ = Coefficients::verify(H6_VERSION, &launch.h6_bytes)
         .map_err(|e| format!("verify H6: {e}"))?;
     let requested = parse_pci_list(&launch.raw_pcis)?;
+    // TODO(rusty-bends-overhaul): never forward a single-card queue lease to multiple rank workers.
+    if requested.len() > 1 && grant.is_some() {
+        return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
+    }
     let resolved = resolve_pci_cards(&requested)?;
     let n = resolved.len();
 

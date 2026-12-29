@@ -240,77 +240,6 @@ impl VisionServe {
     }
 }
 
-/// Picture sizes `(width, height)` that screens, cameras and phones produce. The tower compiles
-/// its recipes per patch count; `VisionServe::common_patch_counts` turns these into the counts
-/// worth compiling ahead (`--build-cache`), so the first image of a usual shape waits for no
-/// compile. Any other size still works: it compiles on first use.
-const COMMON_SIZES: &[(usize, usize)] = &[
-    (1920, 1080),
-    (2560, 1440),
-    (3840, 2160),
-    (1280, 720),
-    (1366, 768),
-    (1440, 900),
-    (1536, 864),
-    (1600, 900),
-    (1280, 800),
-    (1680, 1050),
-    (1920, 1200),
-    (2560, 1600),
-    (2880, 1800),
-    (3024, 1964),
-    (3456, 2234),
-    (1024, 768),
-    (800, 600),
-    (640, 480),
-    (2048, 1536),
-    (4032, 3024),
-    (4000, 3000),
-    (6000, 4000),
-    (3000, 2000),
-    (5472, 3648),
-    (1024, 1024),
-    (768, 768),
-    (512, 512),
-    (256, 256),
-    (1080, 1080),
-    (1080, 1350),
-    (1200, 630),
-    (1200, 675),
-    (1170, 2532),
-    (1179, 2556),
-    (1290, 2796),
-    (1080, 2400),
-    (1080, 2340),
-    (1440, 3120),
-    (720, 1280),
-    (640, 360),
-    (854, 480),
-    (320, 240),
-];
-
-impl VisionServe {
-    /// Patch counts of the common picture sizes (both orientations) under this tower, sorted.
-    pub fn common_patch_counts(&self) -> Vec<u64> {
-        let mut out: Vec<u64> = Vec::new();
-        for &(w, h) in COMMON_SIZES {
-            for (w, h) in [(w, h), (h, w)] {
-                if let Ok((rh, rw)) = image_target_size(w, h, &self.spec) {
-                    let p = self.spec.patch as usize;
-                    let (gh, gw) = (rh / p, rw / p);
-                    if grid_fits(gh, gw, self.max_patches) {
-                        out.push((gh * gw) as u64);
-                    }
-                }
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-}
-
-
 pub use crate::base64::{decode as base64_decode, encode as base64_encode};
 
 
@@ -1601,19 +1530,14 @@ mod tests {
     }
 
     #[test]
-    fn common_sizes_give_patch_counts_inside_the_tower() {
-        let sv = serve(4096, 4096);
-        let n = sv.common_patch_counts();
-        assert!(n.len() > 10 && n.len() < 80, "{}", n.len());
-        assert!(n.windows(2).all(|w| w[0] < w[1]));
-        assert!(n.iter().all(|&c| c <= 4096 && c % 4 == 0 && c >= 256));
-        // 1024 x 1024 is the tower's largest image; 1920 x 1080 comes down to 48 x 84 patches
-        assert!(n.contains(&4096) && n.contains(&4032));
-        // a small tower holds every size at or under its cap
-        assert!(serve(256, 4096)
-            .common_patch_counts()
-            .iter()
-            .all(|&c| c <= 256));
+    fn common_images_resize_inside_the_tower() {
+        for (width, height, expected) in [(1024, 1024, 4096), (1920, 1080, 4032), (1080, 1920, 4032)] {
+            let sv = serve(4096, 4096);
+            let (h, w) = image_target_size(width, height, &sv.spec).unwrap();
+            let p = sv.spec.patch as usize;
+            assert_eq!((h / p) * (w / p), expected);
+            assert!(grid_fits(h / p, w / p, sv.max_patches));
+        }
     }
 
     /// A file is read once for all copies of its part, and its size is checked every time.

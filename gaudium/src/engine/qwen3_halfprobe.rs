@@ -252,41 +252,6 @@ fn case_graph(
     gb
 }
 
-/// Compiles every probe recipe WITHOUT the card and without the recipe cache (so the compiler
-/// really runs and writes whatever its own dump and log settings ask for), and prints each one's
-/// node count and workspace. Used by `--build-cache --prefill halfprobe=<n>`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compile_only(
-    spec: &ModelSpec,
-    t: u64,
-    max_ctx: u64,
-    form: &TileForm,
-    elf_hashes: &[(String, String)],
-    elf_tile: &[(String, String)],
-    api: &Arc<SynapseApi>,
-    driver_version: &str,
-) -> Result<(), String> {
-    let (all, _) = cases(spec, form);
-    let cache = RecipeCache::disabled();
-    eprintln!("[halfprobe] compile only: tile {t} rows, {} recipes, recipe cache off", all.len());
-    for case in &all {
-        let gb = case_graph(case, spec, t, max_ctx, form, elf_hashes, elf_tile);
-        let nodes = gb.node_count();
-        let t0 = Instant::now();
-        let r = gb
-            .compile(Arc::clone(api), &cache, driver_version)
-            .map_err(|e| format!("halfprobe: compile {}: {e}", gb.recipe_name()))?;
-        eprintln!(
-            "[halfprobe] compiled {} ({}): {nodes} nodes, workspace {:.2} MiB, {:.2}s",
-            r.name,
-            case.0,
-            r.ws_size as f64 / (1024.0 * 1024.0),
-            t0.elapsed().as_secs_f64()
-        );
-    }
-    Ok(())
-}
-
 /// The probe reuses the last tile's live attention position. Its independent scratch
 /// layouts require V to be prepared from chunk zero in every probe recipe.
 fn probe_cursor(live_position: [u8; 4]) -> [u8; 8] {

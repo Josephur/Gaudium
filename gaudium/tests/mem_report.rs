@@ -188,48 +188,7 @@ fn qwen35_moe_spec() -> ModelSpec {
 }
 
 fn qwen4_moe_spec() -> ModelSpec {
-    let mut s = ModelSpec::from_config_json(
-        r#"{
-            "model_type": "qwen4_moe",
-            "text_config": {
-                "model_type": "qwen4_moe_text",
-                "hidden_size": 2048,
-                "moe_intermediate_size": 512,
-                "shared_expert_intermediate_size": 512,
-                "num_experts": 16,
-                "num_experts_per_tok": 4,
-                "num_hidden_layers": 4,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 2,
-                "head_dim": 256,
-                "vocab_size": 248320,
-                "rms_norm_eps": 1e-6,
-                "linear_num_key_heads": 16,
-                "linear_num_value_heads": 32,
-                "linear_key_head_dim": 128,
-                "linear_value_head_dim": 128,
-                "linear_conv_kernel_dim": 4,
-                "full_attention_interval": 4,
-                "hc_count": 4,
-                "hc_lowrank": 64,
-                "ple_embed_dim": 512,
-                "ple_ngram_size": 2,
-                "ple_heads_per_ngram": 4,
-                "ple_vocab_size": 65536,
-                "ple_conv_kernel_size": 2,
-                "ple_conv_dilation": 1,
-                "ple_layer_ids": [1, 3],
-                "indexer_n_heads": 4,
-                "indexer_kv_heads": 1,
-                "indexer_head_dim": 128,
-                "indexer_compress_ratio": 16,
-                "indexer_top_k": 32,
-                "mtp_num_hidden_layers": 1,
-                "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 }
-            }
-        }"#,
-    )
-    .unwrap();
+    let mut s = ModelSpec::from_config_json(include_str!("data/qwen4-moe.json")).unwrap();
     if let Some(q) = s.qwen4.as_mut() {
         q.mtp_num_hidden_layers = 1;
         q.mtp_rope_theta = s.rope_theta;
