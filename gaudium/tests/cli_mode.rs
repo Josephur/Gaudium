@@ -523,10 +523,23 @@ fn task_help_is_focused_and_keeps_the_operator_reference_discoverable() {
         let page = output(&args);
         assert_usage(&page, &args);
         assert_eq!(page.stdout, output(&[legacy, "--help"]).stdout);
+        for front in [
+            &["--mind-reader"][..],
+            &["--mind-reader", "auto"],
+            &["--mind-reader", "./serve"],
+            &["--mind-reader", "first=run"],
+        ] {
+            let with_front = [front, &args].concat();
+            let help = output(&with_front);
+            assert_usage(&help, &with_front);
+            assert_eq!(page.stdout, help.stdout, "{with_front:?}");
+        }
         let text = String::from_utf8(page.stdout).unwrap();
         assert!(text.starts_with(&format!("Usage: gaudium {task}")));
         assert!(text.contains(own) && !text.contains(unrelated), "{text}");
     }
+    assert_eq!(output(&["--mind-reader", "-h"]).stdout, overview.as_bytes());
+    assert_refused(&["--mind-reader", "serve", "--invalid-test-argument"], "unknown --serve flag");
     let full = output(&["--help-all"]);
     assert_usage(&full, &["--help-all"]);
     let full = String::from_utf8(full.stdout).unwrap();

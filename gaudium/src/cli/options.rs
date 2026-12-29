@@ -68,7 +68,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
-        match patches.take_one(args).and_then(|taken| if taken { Ok(true) } else { nic_options.take_one(args) }) {
+        match patches.take_one(args).and_then(|taken| {
+            if taken {
+                Ok(true)
+            } else {
+                nic_options.take_one_before(args, |word| word == "-h" || super::Task::parse(word).is_some())
+            }
+        }) {
             Ok(true) => {
                 if direct_tap {
                     direct_tap_args += before - args.len();
