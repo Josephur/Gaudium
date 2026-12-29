@@ -1,57 +1,15 @@
 //! Compile-time and source-level boundary checks for the device-independent neutral graph owner
 //! (`gaudium_base::graph`) vs Synapse recipe compilation (`gaudium_card::synapse::graph`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Strip Rust line/block comments and string literals so source boundary scans inspect only code.
-fn strip_comments_and_strings(src: &str) -> String {
-    let b = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < b.len() {
-        let rest = &b[i..];
-        if rest.starts_with(b"//") {
-            i += rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
-        } else if rest.starts_with(b"/*") {
-            let mut depth = 1usize;
-            i += 2;
-            while depth > 0 && i < b.len() {
-                if b[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if b[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if b[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-        } else if b[i] == b'"' {
-            out.push(' ');
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' {
-                    i += 2;
-                } else {
-                    if b[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            if i < b.len() {
-                i += 1;
-            }
-        } else {
-            out.push(b[i] as char);
-            i += 1;
-        }
-    }
-    out
-}
+#[path = "support/ownership_paths.rs"]
+mod ownership_paths;
+use ownership_paths::{
+    disk_tree, fixture, function_body, has_prefix, neutral_builder, segments, starts, tokens, Tok,
+    Tree,
+};
 
 fn collect_rs(path: &Path, out: &mut Vec<PathBuf>) {
     if path.is_file() {
@@ -68,6 +26,83 @@ fn collect_rs(path: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+const WAVE_HELPERS: [&str; 5] = [
+    "set_mme_wave",
+    "mme_wave",
+    "uses_mme_wave_rtr",
+    "mme_wave_sections",
+    "mme_wave_rtr_pair",
+];
+
+/// Count bodies with the five reserved helper names, regardless of receiver.
+fn wave_definitions(source: &str) -> Vec<(&'static str, usize)> {
+    let code = tokens(source);
+    code.windows(2)
+        .enumerate()
+        .filter_map(|(i, pair)| match pair {
+            [(Tok::Word(keyword), _), (Tok::Word(name), line)] if keyword == "fn" => {
+                let helper = WAVE_HELPERS.into_iter().find(|helper| *helper == name)?;
+                function_body(&code[i + 2..]).map(|_| (helper, *line))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn wave_helpers_have_one_neutral_owner_across_workspace_sources() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    collect_rs(&root.join("src"), &mut files);
+    for entry in std::fs::read_dir(root).unwrap() {
+        let crate_root = entry.unwrap().path();
+        if crate_root.join("Cargo.toml").is_file() {
+            collect_rs(&crate_root.join("src"), &mut files);
+        }
+    }
+    files.sort();
+
+    let mut owners = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        let path = file.strip_prefix(root).unwrap();
+        for (name, line) in wave_definitions(&source) {
+            owners
+                .entry(name)
+                .or_default()
+                .push((path.to_path_buf(), line));
+        }
+    }
+    for name in WAVE_HELPERS {
+        let definitions = owners.get(name).map_or(&[][..], Vec::as_slice);
+        assert!(
+            matches!(definitions, [(file, _)] if file.starts_with("base/src/graph")),
+            "`{name}` must have one definition under base/src/graph, found {definitions:?}"
+        );
+    }
+}
+
+#[test]
+fn wave_owner_scan_counts_definitions_instead_of_wrapper_uses() {
+    let source = r##"
+pub use base::mme_wave_rtr_pair;
+fn build(builder: &mut GraphBuilder) { builder.mme_wave_rtr_pair(); }
+// fn mme_wave_rtr_pair() {}
+const EXAMPLE: &str = r#"fn mme_wave_rtr_pair() {}"#;
+trait Wave {
+    fn mme_wave_rtr_pair(&self);
+    fn mme_wave(&self) -> bool { true }
+}
+impl Wrapper {
+    fn /* a second implementation */ r#mme_wave_rtr_pair() {}
+}
+"##;
+    assert_eq!(
+        wave_definitions(source),
+        vec![("mme_wave", 8), ("mme_wave_rtr_pair", 11)]
+    );
 }
 
 #[test]
@@ -213,20 +248,25 @@ fn base_graph_owner_and_direct_planners_respect_compile_time_boundary() {
         "libSynapse",
     ];
     for file in &base_files {
-        let code = strip_comments_and_strings(&std::fs::read_to_string(file).unwrap());
-        for sym in forbidden_in_base {
-            assert!(
-                !code.contains(sym),
-                "{} must not reference runtime symbol {sym}",
-                file.display()
-            );
+        let src = std::fs::read_to_string(file).unwrap();
+        for (token, line) in tokens(&src) {
+            let Tok::Word(word) = token else { continue };
+            for sym in forbidden_in_base {
+                assert!(
+                    !word.contains(sym),
+                    "{}:{line} must not reference runtime symbol {sym}",
+                    file.display()
+                );
+            }
         }
     }
 
     // 4. Direct planners/lowerings and pure shared graph builders must import neutral `crate::graph`
     //    instead of `synapse::graph`, `synapse::ops`, or `synapse::ffi::SynDataType`.
     let direct_targets = [
+        "src/engine/gemma4/direct",
         "src/engine/inkling2/direct",
+        "src/engine/muse_glimmer/direct",
         "src/engine/qwen3/direct.rs",
         "src/engine/qwen3/direct",
         "src/engine/qwen4/direct",
@@ -248,35 +288,207 @@ fn base_graph_owner_and_direct_planners_respect_compile_time_boundary() {
         "expected Direct planner/lowering files, found {}",
         direct_files.len()
     );
-    let forbidden_in_direct = [
-        "synapse::graph",
-        "synapse::ops",
-        "synapse::ffi::SynDataType",
-        "synapse::ffi::SynDeviceType",
-        "synapse::ffi::SynTensorType",
-        "synapse::ffi::SynGraphAttribute",
-    ];
-    let mut violations = Vec::new();
-    for file in &direct_files {
-        let code = strip_comments_and_strings(&std::fs::read_to_string(file).unwrap());
-        for pat in forbidden_in_direct {
-            if code.contains(pat) {
-                violations.push(format!("{} references {pat}", file.display()));
-            }
-        }
-        // Also catch grouped imports like `use crate::synapse::{ffi::SynDataType, graph::...}`.
-        if code.contains("synapse::{")
-            && (code.contains("SynDataType") || code.contains("graph::") || code.contains("ops::"))
-        {
-            violations.push(format!(
-                "{} imports graph/dtype/ops through grouped synapse::{{...}}",
-                file.display()
-            ));
-        }
+    let tree = disk_tree("src/lib.rs");
+    for module in ["engine::shared::wave_graph", "engine::direct_gdn::graph"] {
+        assert!(tree.modules.contains(&segments(module)), "missing {module}");
     }
+    let files = direct_files
+        .iter()
+        .map(|file| file.strip_prefix(manifest_dir).unwrap().to_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    for file in &files {
+        assert!(tree.files.contains(*file), "unscanned Direct source {file}");
+    }
+    let violations = graph_violations(&tree, &files);
     assert!(
         violations.is_empty(),
         "Direct / neutral modules must use crate::graph instead of synapse graph/ops/dtype:\n{}",
-        violations.join("\n")
+        violations.into_iter().collect::<Vec<_>>().join("\n")
     );
+}
+
+/// Direct execution can use device services such as uploads, but graph data
+/// and operations must come from the neutral owner, even through a facade.
+fn graph_violations(tree: &Tree, files: &BTreeSet<&str>) -> BTreeSet<String> {
+    let mut bad = BTreeSet::new();
+    // Remove these three one-use exceptions when SpecInfo::drafter_matrix
+    // and its worker metadata test use the neutral DataType spelling.
+    let mut metadata = BTreeSet::from(
+        [
+            ("engine::muse_glimmer::direct::fusion", "Bf16"),
+            ("engine::muse_glimmer::direct::fusion", "Fp8_143"),
+            ("engine::muse_glimmer::direct::worker::tests", "Fp8_143"),
+        ]
+        .map(|(module, variant)| (module.to_owned(), variant.to_owned())),
+    );
+    for (index, reference) in tree.references.iter().enumerate() {
+        let site = &reference.site;
+        let direct = matches!(&site.module[..], [root, _, kind, ..]
+            if root == "engine" && kind == "direct");
+        if !direct && !files.contains(site.file.as_str()) && !neutral_builder(&site.module) {
+            continue;
+        }
+        if reference.import.is_none()
+            && reference.path.len() == 5
+            && starts(&reference.path, "crate::synapse::ffi::SynDataType")
+            && metadata.remove(&(site.module.join("::"), reference.path[4].clone()))
+        {
+            continue;
+        }
+        for target in tree.targets(index) {
+            let path = if starts(&target, "gaudium_card") {
+                &target[1..]
+            } else {
+                &target
+            };
+            let glob = reference
+                .import
+                .as_ref()
+                .is_some_and(|(name, _)| name == "*");
+            let graph_type = has_prefix(
+                path,
+                &[
+                    "synapse::ffi::SynDataType",
+                    "synapse::ffi::SynDeviceType",
+                    "synapse::ffi::SynTensorType",
+                    "synapse::ffi::SynGraphAttribute",
+                ],
+            );
+            if has_prefix(path, &["synapse::graph", "synapse::ops"])
+                || graph_type
+                || (glob && (path == ["synapse"] || path == ["synapse", "ffi"]))
+            {
+                bad.insert(
+                    site.diagnostic(&path.join("::"), "use neutral graph data and operations"),
+                );
+            }
+        }
+    }
+    if !files.is_empty() {
+        for (module, variant) in metadata {
+            bad.insert(format!(
+                "{module}: remove stale SynDataType::{variant} exception"
+            ));
+        }
+    }
+    bad
+}
+
+#[test]
+fn graph_imports_follow_aliases_without_rejecting_neutral_data_or_execution_services() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        pub use gaudium_base::graph;
+        pub use gaudium_card::synapse;
+        mod facade {
+            pub use crate::synapse::{ops as parameters, ffi as types};
+        }
+        mod engine {
+            mod shared {
+                mod wave_graph {
+                    use crate::graph::{DataType as SynDataType, GraphBuilder, ops::u32_params};
+                    use crate::synapse as backend;
+                    use backend::graph::GraphBuilder as DeviceBuilder;
+                }
+            }
+            mod qwen3 {
+                mod direct {
+                    use crate::synapse::upload::ChunkHeads;
+                    use crate::facade::{parameters::u32_params, types::SynDataType as Ty};
+                    fn build() { gaudium_card::synapse::graph::GraphBuilder::new(); }
+                }
+            }
+        }
+    "#,
+        )],
+    );
+    let bad = graph_violations(&tree, &BTreeSet::new());
+    assert_eq!(bad.len(), 4, "{bad:#?}");
+    for (module, target) in [
+        ("engine::shared::wave_graph", "graph::GraphBuilder"),
+        ("engine::qwen3::direct", "ops::u32_params"),
+        ("engine::qwen3::direct", "ffi::SynDataType"),
+        ("engine::qwen3::direct", "graph::GraphBuilder::new"),
+    ] {
+        let expected = format!("[{module}] -> synapse::{target}:");
+        assert!(bad.iter().any(|edge| edge.contains(&expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn direct_graph_checks_follow_external_globs_and_type_aliases() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod facade {
+            pub use gaudium_card::synapse::graph::*;
+            pub type Builder = gaudium_card::synapse::graph::GraphBuilder;
+            pub type Data = gaudium_base::graph::DataType;
+        }
+        mod engine {
+            mod shared { mod wave_graph { use crate::facade::GraphBuilder; } }
+            mod gemma4 { mod direct { mod runtime {
+                use crate::facade::{Builder, Data};
+                use gaudium_card::synapse::graph::GraphBuilder;
+            } } }
+            mod other { mod direct { use crate::facade::Builder; } }
+        }
+    "#,
+        )],
+    );
+    let bad = graph_violations(&tree, &BTreeSet::new());
+    assert_eq!(bad.len(), 4, "{bad:#?}");
+    for (line, module) in [
+        (8, "shared::wave_graph"),
+        (10, "gemma4::direct::runtime"),
+        (11, "gemma4::direct::runtime"),
+        (13, "other::direct"),
+    ] {
+        let expected =
+            format!("src/lib.rs:{line} [engine::{module}] -> synapse::graph::GraphBuilder:");
+        assert!(bad.iter().any(|e| e.starts_with(&expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn direct_ffi_types_are_checked_outside_the_original_planners() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        pub use gaudium_card::synapse;
+        mod engine {
+            mod muse_glimmer { mod direct { mod fusion {
+                use crate::synapse::ffi::SynDataType as Type;
+                fn another() {
+                    let _ = crate::synapse::ffi::SynDataType::Float;
+                    let _ = crate::synapse::ffi::SynDataType::Bf16;
+                    let _ = crate::synapse::ffi::SynDataType::Bf16;
+                }
+            } } }
+            mod other { mod direct {
+                use crate::synapse::ffi::SynGraphAttribute;
+                use gaudium_base::graph::DataType;
+            } }
+        }
+    "#,
+        )],
+    );
+    let bad = graph_violations(&tree, &BTreeSet::new());
+    assert_eq!(bad.len(), 4, "{bad:#?}");
+    for name in [
+        "SynDataType",
+        "SynDataType::Float",
+        "SynDataType::Bf16",
+        "SynGraphAttribute",
+    ] {
+        let edge = format!(" -> synapse::ffi::{name}: ");
+        assert!(bad.iter().any(|e| e.contains(&edge)), "{bad:#?}");
+    }
 }
