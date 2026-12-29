@@ -135,6 +135,40 @@ pub fn child_command(
     let engine = detect_row_engine(&model_path, row, &parsed_flags)?;
     let plan = plan_for_engine(engine, suite, &parsed_flags)?;
 
+    if let Some(parse) = opts.parse_generate_flags {
+        let family_count = FAMILIES
+            .iter()
+            .filter(|t| parsed_flags.iter().any(|f| f == t.flag))
+            .count();
+        if family_count > 1 || (opts.h6.is_some() && family_count > 0) {
+            return Err("select only one Direct backend and H6 file for this checkpoint".into());
+        }
+        if family_count > 0 {
+            let mut probe = row_extra.clone();
+            probe.extend(["--h6".into(), "probe".into()]);
+            if parse(&probe).is_err_and(|e| e.contains("duplicate --h6")) {
+                return Err("select only one Direct backend and H6 file for this checkpoint".into());
+            }
+        }
+        if parsed_flags.iter().any(|f| f == "--model") {
+            return Err("duplicate --model: vision-suite sets --model per row".into());
+        }
+        if opts.kernels.is_some() && parsed_flags.iter().any(|f| f == "--kernels") {
+            return Err("duplicate --kernels: given both to --vision-suite and in row/forwarded options".into());
+        }
+        if plan.supports_cache_dir
+            && opts.cache_dir.is_some()
+            && parsed_flags.iter().any(|f| f == "--cache-dir")
+        {
+            return Err("duplicate --cache-dir: given both to --vision-suite and in row/forwarded options".into());
+        }
+        if plan.after_request_index.is_none()
+            && parsed_flags.iter().any(|f| f == "--after-ids-file")
+        {
+            return Err("give --after-ids-file or --after-prompt-file, not both".into());
+        }
+    }
+
     let mut a = vec!["--generate".to_string(), "--model".into(), model];
     if let Some(k) = &opts.kernels {
         a.extend(["--kernels".into(), k.display().to_string()]);
@@ -169,6 +203,12 @@ pub fn child_command(
     a.push("--dump-tokens".into());
     for s in &suite.samplings {
         a.extend(["--sampling".into(), s.clone()]);
+    }
+    // Validate the full assembled child option list (suite flags, manifest args,
+    // forwarded args, and manifest samplings together) before creating `--out`
+    // or spawning any child.
+    if let Some(parse) = opts.parse_generate_flags {
+        parse(&a[1..])?;
     }
     Ok(ChildCommand {
         model_path,

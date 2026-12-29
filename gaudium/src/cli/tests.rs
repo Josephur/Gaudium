@@ -813,8 +813,38 @@ fn vision_suite_qwen4_planning_uses_shared_generate_parser_and_never_treats_valu
     assert!(err.contains("--q4-direct-nic"), "{err}");
 
     // A real `--dfusion-file` flag activates verification (`compare_k0: true`).
-    let mut dfusion = base_opts;
+    let mut dfusion = base_opts.clone();
     dfusion.extra = vec!["--dfusion-file".into(), "seed.dfusion".into()];
     let c_df = child_command(&suite, &dfusion, q4, k0, Path::new("/out/q4-df")).unwrap();
     assert!(c_df.plan.compare_k0 && c_df.args.contains(&"--compare-k0".to_string()));
+
+    // Cross-source duplicates and conflicts are rejected before spawning any child.
+    let mut dup_h6 = base_opts.clone();
+    dup_h6.extra = vec!["--h6".into(), "/other/h6.bin".into()];
+    let err = child_command(&suite, &dup_h6, q4, k0, Path::new("/out/dup-h6")).unwrap_err();
+    assert!(err.contains("duplicate --h6"), "{err}");
+
+    let mut conflict_selector = base_opts.clone();
+    conflict_selector.extra = vec!["--q4-direct".into(), "/other/h6.bin".into()];
+    let err = child_command(&suite, &conflict_selector, q4, k0, Path::new("/out/conflict")).unwrap_err();
+    assert!(err.contains("only one Direct backend"), "{err}");
+
+    let mut manifest_and_extra_conflict = base_opts.clone();
+    manifest_and_extra_conflict.h6 = None;
+    let mut suite_with_h6 = suite.clone();
+    suite_with_h6.args.extend(["--h6".into(), "/manifest/h6.bin".into()]);
+    manifest_and_extra_conflict.extra = vec!["--q4-direct".into(), "/extra/h6.bin".into()];
+    let err = child_command(&suite_with_h6, &manifest_and_extra_conflict, q4, k0, Path::new("/out/m-conflict")).unwrap_err();
+    assert!(err.contains("only one Direct backend"), "{err}");
+
+    let mut dup_kernels = base_opts.clone();
+    dup_kernels.extra = vec!["--kernels".into(), "/other-k".into()];
+    let err = child_command(&suite, &dup_kernels, q4, k0, Path::new("/out/dup-k")).unwrap_err();
+    assert!(err.contains("duplicate --kernels"), "{err}");
+
+    // Malformed manifest `samplings` are rejected during row planning before `--out` creation.
+    let mut bad_sampling_suite = suite.clone();
+    bad_sampling_suite.samplings.push("0.7:oops".into());
+    let err = child_command(&bad_sampling_suite, &base_opts, q4, k0, Path::new("/out/bad-samp")).unwrap_err();
+    assert!(err.contains("invalid --sampling '0.7:oops'"), "{err}");
 }

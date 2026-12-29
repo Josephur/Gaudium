@@ -319,7 +319,7 @@ Usage:
                                             --generate process per row, one after another
                                             (this process never opens the card). Pass --h6
                                             or set GAUDIUM_H6 for Direct execution.
-  gaudium --trim-cache                      Retired. Direct engines compile no Synapse recipe cache.
+  gaudium --trim-cache [--dry-run]          Retired. Direct engines compile no Synapse recipe cache.
   gaudium --make-cert <dir> [options]       Make the server's HTTPS certificate (host only): a
                                             local certificate authority, made once and trusted
                                             once on each device, and a server certificate

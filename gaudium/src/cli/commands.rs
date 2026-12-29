@@ -56,7 +56,9 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
                 if path.is_empty() {
                     return Err("--h6 requires an H6 file".into());
                 }
-                o.h6 = Some(PathBuf::from(path));
+                if o.h6.replace(PathBuf::from(path)).is_some() {
+                    return Err("duplicate --h6".into());
+                }
             }
             "--cache-dir" => o.cache_dir = Some(PathBuf::from(next(&mut i, "--cache-dir")?)),
             "--out" => out = Some(PathBuf::from(next(&mut i, "--out")?)),
@@ -75,11 +77,30 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
     // The options for `--generate` are read before anything starts. A request for help among
     // them is one for the suite, and no row could run with what their parser refuses.
     let handed_on = super::turn::Turn::forwarded_flags(|turn| super::generate::run_generate(&o.extra, turn));
-    if matches!(handed_on.map_err(|e| format!("after --: {e}"))?, super::turn::Forwarded::Help) {
-        return Ok(true);
-    }
+    let extra_flags = match handed_on.map_err(|e| format!("after --: {e}"))? {
+        super::turn::Forwarded::Help => return Ok(true),
+        super::turn::Forwarded::Flags(flags) => flags,
+    };
     if let Some(msg) = retired {
         return Err(msg.into());
+    }
+    if let Some(h6) = &o.h6 {
+        if gaudium::engine::direct_target::FAMILIES
+            .iter()
+            .any(|t| extra_flags.iter().any(|f| f == t.flag))
+        {
+            return Err("after --: select only one Direct backend and H6 file for this checkpoint".into());
+        }
+        let mut combined = vec!["--h6".to_string(), h6.display().to_string()];
+        combined.extend(o.extra.iter().cloned());
+        super::generate::parse_forwarded_flags(&combined)
+            .map_err(|e| format!("after --: {e}"))?;
+    }
+    if extra_flags.iter().any(|f| f == "--model") {
+        return Err("after --: duplicate --model: vision-suite sets --model per row".into());
+    }
+    if o.kernels.is_some() && extra_flags.iter().any(|f| f == "--kernels") {
+        return Err("after --: duplicate --kernels: given both to --vision-suite and after --".into());
     }
     o.suite = suite
         .filter(|path| !path.as_os_str().is_empty())
@@ -595,7 +616,7 @@ pub(super) fn run_trim_cache(args: &[String], turn: &mut super::turn::Turn) -> R
             return Ok(true);
         }
         match args[i].as_str() {
-            "--help" | "-h" | "--trim-cache" => {}
+            "--help" | "-h" | "--trim-cache" | "--dry-run" => {}
             flag @ ("--cache-dir" | "--cache-max-gb" | "--cache-keep-days") => {
                 let _ = next_val(&mut i, flag)?;
             }
