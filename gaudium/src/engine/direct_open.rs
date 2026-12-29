@@ -797,7 +797,8 @@ impl DirectPlan {
         {
             // Minutes of card time follow; re-check owner admission before calibration starts.
             self.admit()?;
-            super::first_scales::ensure(&cfg, &self.h6, false)?;
+            self.check_room_to_measure()?;
+            super::first_scales::ensure(&cfg, &self.h6, self.nic.as_deref(), false)?;
         }
         let (cfg, view) = if self.engine != DirectEngine::NemoChonk {
             crate::weight_patch::view::direct(&cfg, &Default::default(), None)?
@@ -811,6 +812,22 @@ impl DirectPlan {
         })
     }
 
+    /// Refuses a load that is larger than its card, or whose scales cannot be measured there, by the
+    /// checks a server start makes. The kept prompt positions of the plan have given way by then.
+    // TODO(rusty-bends-overhaul): no scale is measured for a load that the card does not hold.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_room_to_measure(&self) -> Result<(), String> {
+        use super::{direct_hbm, first_scales, fp8_pack};
+        let cfg = &self.cfg;
+        let (what, usable) = (cfg.model_dir.display().to_string(), direct_hbm::limit_for(cfg)?);
+        let tables = first_scales::table_to_make(cfg);
+        // (the load itself says how many prompt positions it keeps)
+        let bytes = super::quietly(|| fp8_pack::with_tables_to_come(tables, || self.serving_bytes()))?;
+        direct_hbm::check_plan(&what, bytes, Some(usable))?;
+        let card = direct_hbm::card_dram_for(direct_hbm::placement_of(cfg))?;
+        first_scales::check_calibration_plan(cfg, &what, card).map_err(direct_hbm::Refusal::text)
+    }
+
     fn open_calibrator(self) -> Result<Box<dyn MeasuresScales>, String> {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -819,19 +836,24 @@ impl DirectPlan {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let h6 = self.h6.as_path();
+            // (a start hands its worker's profile to the process that measures, as its environment)
+            let nic = super::first_scales::own_nic_profile();
             match self.engine {
-                DirectEngine::MuseGlimmer => {
-                    Ok(Box::new(super::muse_glimmer::direct::load(&self.cfg, h6, None)?))
-                }
-                DirectEngine::Gemma4 => super::gemma4::direct::calibrate(&self.cfg, h6),
+                DirectEngine::MuseGlimmer => Ok(Box::new(super::muse_glimmer::direct::load(
+                    &self.cfg,
+                    h6,
+                    nic.as_deref(),
+                )?)),
+                DirectEngine::Gemma4 => super::gemma4::direct::calibrate(&self.cfg, h6, nic.as_deref()),
                 DirectEngine::Qwen4 => {
                     let options = self.calibrator_qwen4_options();
-                    Ok(Box::new(super::qwen4::direct::load_with_options(
-                        &self.cfg, h6, None, options,
-                    )?))
+                    Ok(Box::new(super::qwen4::direct::load_calibrator(&self.cfg, h6, options, nic)?))
                 }
                 DirectEngine::Qwen3 => Ok(Box::new(super::qwen3::direct::load(
-                    &self.cfg, h6, None, false,
+                    &self.cfg,
+                    h6,
+                    nic.as_deref(),
+                    false,
                 )?)),
                 _ => Err(NO_CALIBRATOR.into()),
             }

@@ -48,6 +48,17 @@ use super::host_pick as pick;
 
 pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 
+/// Adaptive DFlash2 draft widths announced by Direct Qwen4 loads (widest first).
+pub(crate) const DIRECT_DFLASH2_WIDTHS: [u64; 3] = [7, 3, 1];
+
+/// Family-owned Direct drafting facts shared between loaded workers and pre-load server planning.
+pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
+    crate::engine::shared::spec::DirectDrafting {
+        samples: true,
+        multi_lane_width: None,
+        fixed_widths: &[("dflash2", &DIRECT_DFLASH2_WIDTHS)],
+    };
+
 use graphs::{
     validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
 };

@@ -153,7 +153,7 @@ impl CardDeviceInfo {
         probe::dram_usage_at(&self.control_node)
     }
 
-    /// Usable Direct-SCAL HBM budget for this specific card (total DRAM minus SCAL fixed pools).
+    /// Combined Direct-SCAL global and shared budget for this specific card.
     pub fn direct_hbm_limit(&self) -> Result<u64, String> {
         let dram = self
             .probe_hw()

@@ -318,6 +318,17 @@ pub fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDtype) -> 
 #[path = "spec.rs"]
 pub mod spec;
 
+/// Draft width verified when several Direct Qwen3 lanes share a step.
+pub(crate) const DIRECT_LANE_WIDTH: u64 = 7;
+
+/// Family-owned Direct drafting facts shared between loaded workers and pre-load server planning.
+pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
+    crate::engine::shared::spec::DirectDrafting {
+        samples: true,
+        multi_lane_width: Some(DIRECT_LANE_WIDTH),
+        fixed_widths: &[],
+    };
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
 #[cfg(all(feature = "rapid-family", target_os = "linux", target_arch = "x86_64"))]

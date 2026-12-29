@@ -251,6 +251,14 @@ pub enum G4Drafter {
     DFlash(dflash::G4DFlash),
 }
 
+/// Family-owned Direct drafting facts shared between loaded workers and pre-load server planning.
+pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
+    crate::engine::shared::spec::DirectDrafting {
+        samples: true,
+        multi_lane_width: None,
+        fixed_widths: &[],
+    };
+
 /// A validated speculative configuration of a Gemma 4 load.
 #[derive(Debug, Clone)]
 pub struct G4SpecCfg {
@@ -351,7 +359,7 @@ impl G4SpecCfg {
                 G4Drafter::DFlash(_) => "dflash2",
             },
             draft_k,
-            samples: true,
+            samples: DIRECT_DRAFTING.samples,
             tree: None,
             drafter_matrix: None,
         }
