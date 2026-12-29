@@ -116,6 +116,14 @@ pub(super) fn serve_open_in(
     };
     let teardown = Teardown::default();
     cfg.teardown_err = Some(teardown.clone());
+    // Verify a physical card is visible to this worker before device acquisition so an inherited
+    // `hbm_limit_bytes` cap never masks a missing or ambiguous card after `cfg.cards = None`.
+    if let Err(e) = super::super::direct_hbm::verify_worker_card(&mut cfg) {
+        let _ = link.tag(ERROR);
+        let _ = link.send_text(&e);
+        let _ = link.flush();
+        return direct_owner::end_of_failed_load(e, &teardown);
+    }
     // TODO(rusty-bends-overhaul): a failure before the server is handed over is the load's, which
     // the parent is told of; one after it is not told twice.
     let mut loaded = false;

@@ -1249,6 +1249,14 @@ fn serve(link: &mut Link) -> Reply<()> {
 
     let teardown = Teardown::default();
     cfg.teardown_err = Some(teardown.clone());
+    // Verify a physical card is visible to this worker before device acquisition so an inherited
+    // `hbm_limit_bytes` cap never masks a missing or ambiguous card after `cfg.cards = None`.
+    if let Err(e) = crate::engine::direct_hbm::verify_worker_card(&mut cfg) {
+        let _ = link.tag(ERROR);
+        let _ = link.send_text(&e);
+        let _ = link.flush();
+        return direct_owner::end_of_failed_load(e, &teardown);
+    }
     let mut engine = match super::engine::load_owner(&cfg, &h6, nic.as_deref(), parent) {
         Ok(engine) => engine,
         Err(e) => {
@@ -2495,5 +2503,32 @@ mod tests {
             assert_eq!(got.hbm_limit_bytes, cap);
             assert_eq!(got.cards, None);
         }
+
+        // Missing physical card in worker: inherited cap must fail closed before load_owner.
+        let cardless = crate::engine::direct_hbm::TestFixture::from_cards(&[], Ok(None));
+        crate::engine::direct_hbm::with_test_probes(cardless, || {
+            let (mut parent, mut child) = pair();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.max_ctx = 65_536;
+            cfg.cards = Some("02:00.0".into());
+            cfg.hbm_limit_bytes = Some(40u64 << 30);
+            send_one_lane_open(
+                &mut parent,
+                direct_owner::OPEN,
+                &cfg,
+                (0, 0),
+                Mode::Plain,
+                Drafter::Absent,
+                None,
+                None,
+                &taps::Ask::default(),
+                &spec,
+            )
+            .unwrap();
+            serve(&mut child).unwrap();
+            assert_eq!(parent.code().unwrap(), ERROR);
+            let err = parent.recv_text().unwrap();
+            assert!(err.contains("no card is on this machine"), "{err}");
+        });
     }
 }

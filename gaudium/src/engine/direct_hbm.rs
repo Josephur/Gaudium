@@ -59,37 +59,24 @@ pub(crate) struct Probes<'a> {
 #[cfg_attr(test, allow(dead_code))]
 static ASSUMED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
-/// The sizes once read, by the control node of the card.
-#[cfg_attr(test, allow(dead_code))]
-static CARDS: Sizes = Sizes::new(Vec::new());
-type Sizes = std::sync::Mutex<Vec<(PathBuf, u64)>>;
-
 /// Plans for a card of `bytes` in this process, without asking the driver (the mock engine).
 pub(crate) fn assume(bytes: u64) {
     let _ = ASSUMED.set(bytes);
 }
 
 #[cfg(not(test))]
-fn live_pci_dram_at(node: &Path) -> Option<u64> {
-    // Never cache PCI lookups by dynamic `/dev/accel/accel_controlDN` path:
+fn live_dram_at(node: &Path) -> Option<u64> {
+    // Never cache card DRAM by dynamic `/dev/accel/accel_controlDN` path:
     // accel numbering can shift across driver reloads (`multi_card::pci`).
     probe::probe_hw_media_at(node).map(|p| p.dram_size_bytes)
 }
 
 #[cfg(not(test))]
-fn live_default_dram_at(node: &Path) -> Option<u64> {
-    card_bytes(&CARDS, node, || probe::probe_hw_media_at(node).map(|p| p.dram_size_bytes)).ok()
-}
-
-#[cfg(not(test))]
-fn live_probes(placement: Placement<'_>) -> Probes<'static> {
+fn live_probes() -> Probes<'static> {
     Probes {
         discover: &pci::discover_accel_cards,
         default_control: &probe::control_node,
-        dram_at: match placement {
-            Placement::Pci(_) => &live_pci_dram_at,
-            Placement::Default => &live_default_dram_at,
-        },
+        dram_at: &live_dram_at,
     }
 }
 
@@ -263,8 +250,10 @@ pub(crate) fn resolve_card_dram_with(
     }
 }
 
-/// Usable Direct-SCAL HBM budget (bytes) for `placement`, tightened by `user_cap` when set.
-/// Returns `Ok(None)` only for `Placement::Default` on a cardless host when `user_cap` is `None`.
+/// Optional usable Direct-SCAL HBM budget (bytes) for offline planning of `placement`, tightened
+/// by `user_cap` when set. On a cardless host (`Placement::Default` with no control node), returns
+/// `Ok(user_cap)` (`Ok(None)` when unconfigured) so offline planning stays possible; live worker
+/// startup and required physical checks must use [`resolve_limit_with`] / [`verify_worker_card`].
 // TODO(rusty-bends-overhaul): a user cap only tightens the resolved physical card limit
 // (never raises it above `limit_of(dram)`) and never masks a missing or ambiguous card error.
 pub(crate) fn resolve_limit_opt_with(
@@ -279,15 +268,18 @@ pub(crate) fn resolve_limit_opt_with(
 }
 
 /// Required usable Direct-SCAL HBM budget (bytes) for `placement`, tightened by `user_cap`.
+/// Always requires a physical card reporting nonzero DRAM; `user_cap` can only tighten a real
+/// card's budget and can never mask a missing card.
+// TODO(rusty-bends-overhaul): returns Ok only when a physical card reported nonzero DRAM, and
+// the returned budget never exceeds `limit_of(dram)` or `user_cap`.
 pub(crate) fn resolve_limit_with(
     placement: Placement<'_>,
     user_cap: Option<u64>,
     probes: &Probes<'_>,
 ) -> Result<u64, String> {
-    match resolve_limit_opt_with(placement, user_cap, probes)? {
-        Some(limit) => Ok(limit),
-        None => Err(format!("{UNKNOWN}: no card is on this machine, or it is resetting")),
-    }
+    let dram = resolve_card_dram_with(placement, probes)?
+        .ok_or_else(|| format!("{UNKNOWN}: no card is on this machine, or it is resetting"))?;
+    Ok(apply_cap(limit_of(dram), user_cap))
 }
 
 /// Resolves every requested PCI card and its stated DRAM size (bytes) on the active host
@@ -299,7 +291,7 @@ pub(crate) fn resolve_pci_cards_dram(requested: &[PciAddr]) -> Result<Vec<(CardD
     }
     #[cfg(not(test))]
     {
-        resolve_pci_cards_dram_with(requested, &live_probes(Placement::Pci("")))
+        resolve_pci_cards_dram_with(requested, &live_probes())
     }
     #[cfg(test)]
     {
@@ -334,7 +326,7 @@ pub(crate) fn card_dram_for(placement: Placement<'_>) -> Result<Option<u64>, Str
             }
             return Ok(Some(bytes));
         }
-        resolve_card_dram_with(placement, &live_probes(placement))
+        resolve_card_dram_with(placement, &live_probes())
     }
 }
 
@@ -361,7 +353,7 @@ pub(crate) fn limit_opt_for(cfg: &EngineConfig) -> Result<Option<u64>, String> {
             }
             return Ok(Some(apply_cap(limit_of(bytes), cfg.hbm_limit_bytes)));
         }
-        resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, &live_probes(placement))
+        resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, &live_probes())
     }
 }
 
@@ -388,7 +380,7 @@ pub(crate) fn limit_for_placement(
             }
             return Ok(apply_cap(limit_of(bytes), user_cap));
         }
-        resolve_limit_with(placement, user_cap, &live_probes(placement))
+        resolve_limit_with(placement, user_cap, &live_probes())
     }
 }
 
@@ -399,28 +391,27 @@ pub(crate) fn limit_for(cfg: &EngineConfig) -> Result<u64, String> {
     limit_for_placement(placement_of(cfg), cfg.hbm_limit_bytes)
 }
 
+/// Verifies during live worker startup (before engine load or device acquisition) that this
+/// worker sees a physical card reporting nonzero HBM, and tightens any inherited parent
+/// `hbm_limit_bytes` cap against that physical card's budget. Never lets an inherited cap mask a
+/// missing, unreadable, or ambiguous card after open-frame decoding clears `cfg.cards`.
+// TODO(rusty-bends-overhaul): live worker startup fails closed before device open if no physical
+// card is visible, and any retained cap is <= `limit_of(physical_dram)`.
+pub(crate) fn verify_worker_card(cfg: &mut EngineConfig) -> Result<u64, String> {
+    let limit = limit_for(cfg)?;
+    if cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = Some(limit);
+    }
+    Ok(limit)
+}
+
 /// The most a session may plan on this process's card ([`probe::control_node`]), or why it is not
-/// known. A size once read is kept; a failed read (the device resetting, its node missing for a
-/// moment) is not, so the next load reads again.
+/// known. Reads fresh from the driver on every call so driver reloads never reuse a stale size.
 pub(crate) fn limit() -> Result<u64, String> {
     limit_for_placement(Placement::Default, None)
 }
 
 const UNKNOWN: &str = "the card's HBM size is unknown";
-
-// TODO(rusty-bends-overhaul): only a nonzero size is ever kept, a kept size is never read again, and
-// one card never gets the size of another.
-fn card_bytes(kept: &Sizes, node: &Path, read: impl FnOnce() -> Option<u64>) -> Result<u64, String> {
-    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, bytes)) = kept.iter().find(|(n, _)| n == node) {
-        return Ok(*bytes);
-    }
-    let bytes = read()
-        .filter(|&b| b > 0)
-        .ok_or_else(|| format!("{UNKNOWN}: the driver did not answer on {} (no card, or it is resetting)", node.display()))?;
-    kept.push((node.to_path_buf(), bytes));
-    Ok(bytes)
-}
 
 /// `session`, just opened, if it is on the card whose memory [`check_free`] asked for. The driver's
 /// library opens the first card that is free, which on a machine with several need not be the one
@@ -581,16 +572,26 @@ mod tests {
 
     #[test]
     fn a_failed_size_read_is_reported_and_read_again() {
-        let kept = Sizes::new(Vec::new());
-        let [a, b] = ["/dev/accel/accel_controlD0", "/dev/accel/accel_controlD5"].map(Path::new);
+        let node = PathBuf::from("/dev/accel/accel_controlD5");
+        let answer = std::cell::Cell::new(None::<u64>);
+        let discover = || Ok(BTreeMap::new());
+        let default_control = || Ok(Some(node.clone()));
+        let dram_at = |_: &Path| answer.get();
+        let probes = Probes {
+            discover: &discover,
+            default_control: &default_control,
+            dram_at: &dram_at,
+        };
         for failed in [None, Some(0)] {
-            let why = card_bytes(&kept, b, || failed).unwrap_err();
+            answer.set(failed);
+            let why = resolve_card_dram_with(Placement::Default, &probes).unwrap_err();
             assert!(why.contains("size is unknown") && why.contains("accel_controlD5"), "{why}");
-            assert!(kept.lock().unwrap().is_empty());
         }
-        assert_eq!(card_bytes(&kept, a, || Some(TEST_CARD_BYTES)), Ok(TEST_CARD_BYTES));
-        assert_eq!(card_bytes(&kept, a, || panic!("a kept size is not read again")), Ok(TEST_CARD_BYTES));
-        assert_eq!(card_bytes(&kept, b, || Some(1 << 30)), Ok(1 << 30), "each card has its own size");
+        answer.set(Some(TEST_CARD_BYTES));
+        assert_eq!(resolve_card_dram_with(Placement::Default, &probes), Ok(Some(TEST_CARD_BYTES)));
+        // Dynamic control node size changes after a driver reorder are observed immediately.
+        answer.set(Some(48u64 << 30));
+        assert_eq!(resolve_card_dram_with(Placement::Default, &probes), Ok(Some(48u64 << 30)));
     }
 
     #[test]
@@ -671,7 +672,9 @@ mod tests {
             assert_eq!(limit_for(&cfg), Ok(limit_of(card96)));
         });
 
-        // 2. Cardless host: default optional capacity is Ok(None), required limit fails unless user cap set.
+        // 2. Cardless host: default optional capacity retains offline planning behavior
+        //    (`Ok(None)` or explicit offline cap), while required physical limits (`limit_for`,
+        //    `verify_worker_card`) always fail closed even when a cap is set.
         let cardless = TestFixture::from_cards(&[], Ok(None));
         with_test_probes(cardless, || {
             let mut cfg = EngineConfig::new("m".into(), "k".into());
@@ -679,9 +682,30 @@ mod tests {
             assert_eq!(card_dram_for(Placement::Default), Ok(None));
             assert_eq!(limit_opt_for(&cfg), Ok(None));
             assert!(limit_for(&cfg).unwrap_err().contains("no card is on this machine"));
+            assert!(verify_worker_card(&mut cfg).unwrap_err().contains("no card is on this machine"));
             cfg.hbm_limit_bytes = Some(40 * G);
             assert_eq!(limit_opt_for(&cfg), Ok(Some(40 * G)));
-            assert_eq!(limit_for(&cfg), Ok(40 * G));
+            assert!(
+                limit_for(&cfg).unwrap_err().contains("no card is on this machine"),
+                "required limit must fail closed on cardless host even with inherited cap"
+            );
+            assert!(
+                verify_worker_card(&mut cfg).unwrap_err().contains("no card is on this machine"),
+                "worker startup check must fail closed on cardless host even with inherited cap"
+            );
+        });
+
+        // 2b. Worker startup check tightens a looser parent cap to the worker's physical card.
+        let small_worker = TestFixture::from_cards(
+            &[("02:00.0", 0, Some(card48))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(small_worker, || {
+            let mut cfg = EngineConfig::new("m".into(), "k".into());
+            cfg.cards = None;
+            cfg.hbm_limit_bytes = Some(80 * G);
+            assert_eq!(verify_worker_card(&mut cfg), Ok(limit_of(card48)));
+            assert_eq!(cfg.hbm_limit_bytes, Some(limit_of(card48)));
         });
 
         // 3. Multi-card host without GAUDIUM_CARD_CONTROL:
@@ -762,13 +786,14 @@ mod tests {
     }
 
     #[test]
-    fn pci_resolution_does_not_cache_by_dynamic_control_node_across_swaps() {
+    fn pci_and_default_resolution_do_not_cache_by_dynamic_control_node_across_swaps() {
         const G: u64 = 1 << 30;
         let card96 = TEST_CARD_BYTES;
         let card48 = 48 * G;
+        let ctrl0 = PathBuf::from("/dev/accel/accel_controlD0");
         let state = std::cell::RefCell::new(TestFixture::from_cards(
             &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
-            Err("ambiguous".into()),
+            Ok(Some(ctrl0.clone())),
         ));
         let dram_reads = std::cell::Cell::new(0usize);
         let discover = || Ok(state.borrow().cards.clone());
@@ -783,17 +808,19 @@ mod tests {
             dram_at: &dram_at,
         };
 
+        assert_eq!(resolve_card_dram_with(Placement::Default, &probes), Ok(Some(card96)));
         assert_eq!(resolve_card_dram_with(Placement::Pci("01:00.0"), &probes), Ok(Some(card96)));
         assert_eq!(resolve_card_dram_with(Placement::Pci("02:00.0"), &probes), Ok(Some(card48)));
-        assert_eq!(dram_reads.get(), 2);
+        assert_eq!(dram_reads.get(), 3);
 
-        // Simulate a driver reload swapping accel0 and accel1 between the two PCI addresses.
+        // Simulate a driver reload swapping accel0 (now 48 GiB) and accel1 (now 96 GiB).
         *state.borrow_mut() = TestFixture::from_cards(
             &[("01:00.0", 1, Some(card96)), ("02:00.0", 0, Some(card48))],
-            Err("ambiguous".into()),
+            Ok(Some(ctrl0)),
         );
+        assert_eq!(resolve_card_dram_with(Placement::Default, &probes), Ok(Some(card48)));
         assert_eq!(resolve_card_dram_with(Placement::Pci("01:00.0"), &probes), Ok(Some(card96)));
         assert_eq!(resolve_card_dram_with(Placement::Pci("02:00.0"), &probes), Ok(Some(card48)));
-        assert_eq!(dram_reads.get(), 4, "PCI lookups must re-read fresh DRAM size after node swap");
+        assert_eq!(dram_reads.get(), 6, "default and PCI lookups must re-read fresh DRAM after node swap");
     }
 }

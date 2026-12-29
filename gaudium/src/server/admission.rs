@@ -1011,7 +1011,8 @@ pub(super) fn launch_checks_with(
         if entry.dir.join("model_index.json").is_file() {
             continue;
         }
-        let card_hbm = cap_of(cfg, &entry.id)?;
+        let card_hbm = cap_of(cfg, &entry.id)
+            .map_err(|e| format!("model '{}': {e}", entry.id))?;
         if let Some(direct::Comparison::Aliases(routes)) = selection {
             if let Some(owner) = routes.get(&entry.id) {
                 if let Err(why) = owner.check_memory(&entry.id, card_hbm) {

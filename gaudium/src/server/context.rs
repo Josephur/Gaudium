@@ -355,18 +355,22 @@ mod capacity_tests {
             assert_eq!(refused.keys().collect::<Vec<_>>(), vec!["small"]);
             assert!(!refused.contains_key("big"));
 
-            // A missing card on one alias fails closed before any device open.
+            // A missing card on one alias fails closed before any device open and names the alias.
             let broken = server_cfg(&[("big", Some("01:00.0")), ("missing", Some("09:00.0"))]);
             let broken_routes = direct::Comparison::Aliases(std::collections::BTreeMap::from([
                 ("big".into(), direct::Route::Qwen4 { h6: "h6".into(), profile: None, bytes: 1 }),
                 ("missing".into(), direct::Route::Qwen4 { h6: "h6".into(), profile: None, bytes: 1 }),
             ]));
             let err = launch_checks_with(&broken, Some(&broken_routes), &capacity_for).unwrap_err();
-            assert!(err.contains(&p_miss) && err.contains("not found"), "{err}");
+            assert!(
+                err.contains("missing") && err.contains(&p_miss) && err.contains("not found"),
+                "expected alias name and missing PCI error, got: {err}"
+            );
         });
 
         // Existing single-card route (no --cards): resolves the host's single card cleanly,
-        // while an explicit missing --cards still fails instead of borrowing the default card.
+        // reflects driver-reordered sizes on the same control node, and refuses an explicit
+        // missing --cards instead of borrowing the default card.
         let single = TestFixture::from_cards(
             &[("01:00.0", 0, Some(64 * G + SCAL_POOLS))],
             Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
@@ -376,6 +380,14 @@ mod capacity_tests {
             let cfg = server_cfg(&[("plain", None), ("missing", Some("09:00.0"))]);
             assert_eq!(capacity_for(&cfg, "plain"), Ok(Some(64 * G + SCAL_POOLS)));
             assert!(capacity_for(&cfg, "missing").unwrap_err().contains(&p_miss));
+        });
+        let reordered = TestFixture::from_cards(
+            &[("02:00.0", 0, Some(card48))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(reordered, || {
+            let cfg = server_cfg(&[("plain", None)]);
+            assert_eq!(capacity_for(&cfg, "plain"), Ok(Some(card48)));
         });
 
         // Missing default control node fails closed before any device open.
