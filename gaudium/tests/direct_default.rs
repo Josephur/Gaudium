@@ -472,3 +472,92 @@ fn serve_registry_rejects_two_card_embedding_and_invalid_cards_before_calibratio
     assert!(bad_cards.contains("q3-reg"), "{bad_cards}");
     assert!(!pending.exists() && reg.join("trial").exists());
 }
+
+#[test]
+fn serve_image_only_cli_startup_evaluates_registry_and_binds_direct_text_aliases() {
+    let c = Checkpoint::new("reg-img-only");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let img = models.join("img");
+    let q3 = models.join("q3");
+    std::fs::create_dir_all(&img).unwrap();
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(img.join("model_index.json"), "{}").unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    std::fs::copy(c.0.join("config.json"), q3.join("config.json")).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    std::fs::write(q3.join("tokenizer.json"), &tok).unwrap();
+    std::fs::write(q3.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+
+    let reject_img_cli = |args: &[&str], env: &[(&str, &str)]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env_remove("GAUDIUM_H6")
+            .env_remove("GAUDIUM_MODEL")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_QUEUE_CONFIG")
+            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
+            .env("GAUDIUM_MODEL_REGISTRY", &reg)
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    let img_arg = format!("pic={}", img.display());
+    let q3_line = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":4096}}"#,
+        q3.display()
+    );
+    let pending = reg.join("pending");
+
+    // 1. Image-only CLI startup under a managed registry must evaluate pending trials
+    // instead of returning early through `images::serve`.
+    std::fs::write(&pending, format!("{q3_line}\n")).unwrap();
+    let no_h6 = reject_img_cli(&["--serve", "--lazy", "--model", &img_arg], &[]);
+    assert!(
+        no_h6.contains("Direct needs an H6 file") && no_h6.contains("--q3-direct"),
+        "{no_h6}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // 2. Common --h6 override reaches the persisted text alias on image-only CLI startup.
+    let missing_h6 = c.0.join("missing-common.h6");
+    std::fs::write(&pending, format!("{q3_line}\n")).unwrap();
+    let by_flag = reject_img_cli(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &img_arg,
+            "--h6",
+            missing_h6.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(by_flag.contains("--q3-direct-model needs an H6 file"), "{by_flag}");
+
+    // 3. With a valid H6 file, Direct admission evaluates the persisted text alias
+    // (rejecting non-multiple-of-4096 context before any card open).
+    let valid_h6 = c.0.join("valid.h6");
+    std::fs::write(&valid_h6, b"h6").unwrap();
+    let bad_ctx_line = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":2048}}"#,
+        q3.display()
+    );
+    std::fs::write(&pending, format!("{bad_ctx_line}\n")).unwrap();
+    let bad_ctx = reject_img_cli(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &img_arg,
+            "--h6",
+            valid_h6.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(bad_ctx.contains("multiple of 4096"), "{bad_ctx}");
+}

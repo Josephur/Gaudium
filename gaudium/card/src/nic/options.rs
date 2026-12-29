@@ -121,19 +121,20 @@ fn own_probes() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Str
 struct ApartState {
     probes: std::collections::BTreeMap<String, bool>,
     several_models: Option<bool>,
+    notes: Vec<Unavailable>,
 }
 
 thread_local! {
-    /// Per-thread planning state inside [`planned_apart`]: keeps speculative probe and
-    /// several-model decisions off the running server's process-wide globals.
+    /// Per-thread planning state inside [`planned_apart`]: keeps speculative probe,
+    /// several-model, and availability-note decisions off the running server's globals.
     static APART: std::cell::RefCell<Option<ApartState>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `plan` with what it says about probes and model count kept to itself: a speculative plan that
-/// nobody loads, for the model screen or registration preflight, leaves the running server's
-/// globals untouched.
+/// `plan` with what it says about probes, model count, and availability notes kept to itself: a
+/// speculative plan that nobody loads, for the model screen or registration preflight, leaves the
+/// running server's globals untouched.
 // TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had
-// before and `several_models()` equals its prior value without mutating the process-wide flag.
+// before, `several_models()` equals its prior value, and global `LOAD_NOTES` is never mutated.
 pub fn planned_apart<T>(plan: impl FnOnce() -> T) -> T {
     struct Back(Option<ApartState>);
     impl Drop for Back {
@@ -381,18 +382,22 @@ pub fn several_models() -> bool {
 }
 
 #[test]
-fn planned_apart_scopes_several_models_across_return_and_panic() {
+fn planned_apart_scopes_several_models_and_load_notes_across_return_and_panic() {
+    let before = load_notes();
     planned_apart(|| {
         set_several_models(false);
         assert!(!several_models());
         planned_apart(|| {
             set_several_models(true);
             assert!(several_models());
+            note_off("--speculative-flag", "speculative reason".into());
+            leave_off("spec-model", &["--speculative-leave"], "speculative leave").unwrap();
         });
         assert!(!several_models());
         let panicked = std::panic::catch_unwind(|| {
             planned_apart(|| {
                 set_several_models(true);
+                note_off("--panic-flag", "panic reason".into());
                 assert!(several_models());
                 panic!("simulated speculative planner failure");
             });
@@ -400,6 +405,7 @@ fn planned_apart_scopes_several_models_across_return_and_panic() {
         assert!(panicked.is_err());
         assert!(!several_models());
     });
+    assert_eq!(load_notes(), before);
 }
 
 /// Records that the load running now serves its model without `flag`, which was asked for
@@ -413,15 +419,26 @@ pub fn note_off(flag: &'static str, why: String) {
 /// serves this model alone ends the load with it.
 pub fn leave_off(model: &str, flags: &[&'static str], why: &str) -> Result<(), String> {
     let off = left_off(several_models(), flags, why)?;
-    let mut notes = LOAD_NOTES.lock().unwrap();
-    let before = notes.len();
-    for u in off {
-        if !notes.iter().any(|n| n.flag == u.flag) {
-            notes.push(u);
+    let scoped = APART.with_borrow_mut(|a| {
+        let Some(state) = a.as_mut() else { return false };
+        for u in &off {
+            if !state.notes.iter().any(|n| n.flag == u.flag) {
+                state.notes.push(u.clone());
+            }
         }
-    }
-    if notes.len() > before {
-        eprintln!("[nic] {model} is served without what was asked for: {why}");
+        true
+    });
+    if !scoped {
+        let mut notes = LOAD_NOTES.lock().unwrap();
+        let before = notes.len();
+        for u in off {
+            if !notes.iter().any(|n| n.flag == u.flag) {
+                notes.push(u);
+            }
+        }
+        if notes.len() > before {
+            eprintln!("[nic] {model} is served without what was asked for: {why}");
+        }
     }
     Ok(())
 }
@@ -459,14 +476,14 @@ pub fn load_notes() -> Vec<Unavailable> {
 /// load. `fit`: the answer of `nc_feature`; `shape_ok`: the model fits the feature; `why`: the
 /// reason it cannot run, used when it does not.
 pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<bool, String> {
-    note(decide_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, fit, shape_ok, why))
+    note(decide_with(several_models(), flag, fit, shape_ok, why))
 }
 
 /// The load's decision for one feature an engine with step taps was asked for
 /// (`verified::it_use`): it runs where its core answers and the model's shape fits; otherwise
 /// [`decide`]'s rule. `cores`: the feature's core answers; `shape_ok`: the model fits it.
 pub fn decide_tapped(flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<bool, String> {
-    note(decide_tapped_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, cores, shape_ok, why))
+    note(decide_tapped_with(several_models(), flag, cores, shape_ok, why))
 }
 
 fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<Option<Unavailable>, String> {
@@ -476,11 +493,20 @@ fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: 
 fn note(d: Result<Option<Unavailable>, String>) -> Result<bool, String> {
     match d {
         Ok(Some(u)) => {
-            // (a load may plan more than once; the first reason stands)
-            let mut notes = LOAD_NOTES.lock().unwrap();
-            if !notes.iter().any(|n| n.flag == u.flag) {
-                eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
-                notes.push(u);
+            let scoped = APART.with_borrow_mut(|a| {
+                let Some(state) = a.as_mut() else { return false };
+                if !state.notes.iter().any(|n| n.flag == u.flag) {
+                    state.notes.push(u.clone());
+                }
+                true
+            });
+            if !scoped {
+                // (a load may plan more than once; the first reason stands)
+                let mut notes = LOAD_NOTES.lock().unwrap();
+                if !notes.iter().any(|n| n.flag == u.flag) {
+                    eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
+                    notes.push(u);
+                }
             }
             Ok(false)
         }

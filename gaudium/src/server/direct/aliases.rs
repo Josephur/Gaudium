@@ -1032,7 +1032,7 @@ impl Selection {
     /// never mutates the running server's process-wide policy.
     // TODO(rusty-bends-overhaul): a registered live text alias is admitted by its Direct
     // planner and shared card/embedding rules inside `planned_apart`, never leaving
-    // process-wide `several_models` or probe state mutated on return or failure.
+    // process-wide `several_models`, probes, or `LOAD_NOTES` mutated on return or failure.
     pub(in crate::server) fn admit_added(
         &self,
         cfg: &ServerConfig,
@@ -1040,10 +1040,24 @@ impl Selection {
         dir: &std::path::Path,
         capacity: Option<u64>,
     ) -> Result<(), String> {
+        self.admit_added_with_preflight(cfg, id, dir, capacity, None)
+    }
+
+    /// [`Self::admit_added`] with an optional firmware/profile preflight callback (used by
+    /// live management registration so Qwen4 lane firmware and staged profile checks run
+    /// before publishing `pending`).
+    pub(in crate::server) fn admit_added_with_preflight(
+        &self,
+        cfg: &ServerConfig,
+        id: &str,
+        dir: &std::path::Path,
+        capacity: Option<u64>,
+        lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+    ) -> Result<(), String> {
         crate::nic::options::planned_apart(|| {
             let mut check = cfg.clone();
             crate::nic::options::set_several_models(super::super::serves_several_models(&check));
-            match plan_as_set_with(self, &mut check, id, capacity)
+            match plan_as_set_with(self, &mut check, id, capacity, lanes_ready)
                 .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
             {
                 Ok(_) => {}
@@ -1180,14 +1194,20 @@ pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option
 
 fn plan_as_set(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
     let sel = selection_snapshot()?;
-    plan_as_set_with(&sel, cfg, id, capacity)
+    plan_as_set_with(&sel, cfg, id, capacity, None)
 }
 
-fn plan_as_set_with(sel: &Selection, cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
+fn plan_as_set_with(
+    sel: &Selection,
+    cfg: &mut ServerConfig,
+    id: &str,
+    capacity: Option<u64>,
+    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+) -> Option<Result<Plan, Refusal>> {
     let one = owner_of(sel, id)?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
-        let _ = (cfg, capacity, &sel.reader, &sel.schedule);
+        let _ = (cfg, capacity, &sel.reader, &sel.schedule, lanes_ready);
         Some(Err(Refusal::Other("Direct workers require Linux x86-64".into())))
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1199,7 +1219,7 @@ fn plan_as_set_with(sel: &Selection, cfg: &mut ServerConfig, id: &str, capacity:
         super::super::check_draft_format_of(cfg, id).map_err(Refusal::Other)?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
-        let routes = planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], None, capacity).map_err(Refusal::Other)?;
+        let routes = planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], lanes_ready, capacity).map_err(Refusal::Other)?;
         let route = routes.get(id).ok_or_else(|| Refusal::Other(format!("{id} has no owner")))?;
         let bytes = route.fits(id, capacity).map_err(Refusal::Room)?;
         let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
@@ -1773,7 +1793,7 @@ pub(in crate::server) fn routes_of(
             } else {
                 crate::engine::nemochonk::runtime::drafter::DrafterKind::None
             };
-            let explicit_budgets = if cfg.mock_engine.is_some() {
+            let explicit_budgets = if cfg!(test) || cfg.mock_engine.is_some() {
                 let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 Some(
@@ -1902,23 +1922,26 @@ pub fn run_routed_server_with_defaults(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
-    run_routed_server_inner(cfg, owners, defaults, reader, schedule, false)
+    run_routed_server_inner(cfg, owners, defaults, reader, schedule, false, None)
 }
 
 /// Entry point for registry-only or image-plus-registry startup where a managed
-/// registry may add text models after CLI parsing.
+/// registry may add text models after CLI parsing. `image_flags`: CLI flags for
+/// falling back to `images::serve` if the registry adds no text models to an
+/// image-only startup.
 pub fn run_managed_server_with_defaults(
     cfg: ServerConfig,
     defaults: DirectDefaults,
+    image_flags: Option<&[&str]>,
 ) -> Result<(), String> {
-    run_routed_server_inner(cfg, Default::default(), defaults, None, None, true)
+    run_routed_server_inner(cfg, Default::default(), defaults, None, None, true, image_flags)
 }
 
 /// Entry point for `run_server` when a managed registry may add text models to a
 /// server that started without any text aliases on the command line (e.g. image-only
 /// or registry-only startup).
 pub(in crate::server) fn run_managed_server(cfg: ServerConfig) -> Result<(), String> {
-    run_managed_server_with_defaults(cfg, DirectDefaults::from_env())
+    run_managed_server_with_defaults(cfg, DirectDefaults::from_env(), None)
 }
 
 fn run_routed_server_inner(
@@ -1928,6 +1951,7 @@ fn run_routed_server_inner(
     reader: Option<&str>,
     schedule: Option<&str>,
     allow_unrouted: bool,
+    image_flags: Option<&[&str]>,
 ) -> Result<(), String> {
     let managed = super::super::registry::managed();
     let mut selection = Selection::from_owners(&initial_owners, defaults, reader, schedule);
@@ -1949,7 +1973,21 @@ fn run_routed_server_inner(
     }
     super::super::registry::restore_with(&mut cfg, Some(&mut selection))?;
     if allow_unrouted && !selection.has_any() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(flags) = image_flags {
+            if !cfg.models.is_empty()
+                && cfg.models.iter().all(|m| m.dir.join("model_index.json").is_file())
+            {
+                super::super::registry::commit()?;
+                return super::super::images::serve(cfg, flags);
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let _ = image_flags;
         return super::super::run_server_with(cfg, None);
+    }
+    if cfg.mock_engine.is_none() && cfg.kernels_dir.as_os_str().is_empty() {
+        return Err("missing --kernels <dir> (or GAUDIUM_KERNELS)".into());
     }
     install_selection(selection.clone());
     let owners = selection.as_owners();
