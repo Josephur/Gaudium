@@ -155,6 +155,11 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         crate::nic::options::set_several_models(serves_several_models(&cfg));
         let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
+        if let Ok(spec) = ModelText::open(&dir).and_then(|t| t.spec()) {
+            if !embed_settings_of(&cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
+                ctx_budget::CtxBudget::of(&cfg, id).per_slot()?;
+            }
+        }
         let ctx = served_max_ctx(&cfg, id, &dir);
         vision_serve_of(&cfg, id, &dir, ctx)?;
         if direct || cfg.mock_engine.is_some() {
