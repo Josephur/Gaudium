@@ -440,7 +440,7 @@ mod native {
             }
             #[cfg(any(test, feature = "test-support"))]
             if asked {
-                crate::panic_guard::before_sleep(1);
+                crate::panic_guard::comes_to(1);
             }
             if asked && !worker.tracker.sleep_while_it_works(worker.slot, seen) {
                 return Err(SendError(value));

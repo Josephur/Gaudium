@@ -608,31 +608,45 @@ fn role_startup(dir: &Path, kind: &str) {
             std::thread::sleep(Duration::from_millis(50));
             assert!(!RAN.load(SeqCst), "it ran behind its owner's wait");
         }
-        // Two threads wait for the slots of one tracker, whose places and entries are used again meanwhile.
-        "two-waiters" => {
-            park_a_stranger();
-            panic_guard::set_startup_grace_for_test(Duration::from_secs(60));
-            let tracker = panic_guard::ParkTracker::new();
-            let (ran, over) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
-            let (other, over_c) = (Arc::clone(&tracker), Arc::clone(&over));
-            let second = threads::spawn(move || {
-                let mut parked = false;
-                while !over_c.load(SeqCst) {
-                    parked |= other.wait_all();
+        // Two threads wait for one tracker. The first has loaded the pointer to an entry when the second wants
+        // to free that entry and use it again: the first may not take the new, late thread for a lost one.
+        "stale-look" => {
+            static LOADED: AtomicBool = AtomicBool::new(false);
+            static USED_AGAIN: AtomicBool = AtomicBool::new(false);
+            static OLD: AtomicI32 = AtomicI32::new(0);
+            fn loaded() {
+                LOADED.store(true, SeqCst);
+                let start = Instant::now();
+                while !USED_AGAIN.load(SeqCst) && start.elapsed() < Duration::from_millis(100) {
+                    std::thread::yield_now();
                 }
-                parked
-            });
-            for _ in 0..500 {
-                for _ in 0..3 {
-                    let ran = Arc::clone(&ran);
-                    // SAFETY: this work borrows nothing.
-                    unsafe { tracker.spawn(move || drop(ran.fetch_add(1, SeqCst))) }.unwrap();
-                }
-                assert!(!tracker.wait_all(), "a healthy thread counts as parked");
             }
-            over.store(true, SeqCst);
-            assert_eq!(threads::wait(second), Ok(false));
-            assert_eq!(ran.load(SeqCst), 1500);
+            park_a_stranger();
+            let tracker = panic_guard::ParkTracker::new();
+            let ran = Arc::new(AtomicBool::new(false));
+            let (other, ran_c) = (Arc::clone(&tracker), Arc::clone(&ran));
+            let second = threads::spawn(move || {
+                spin_until("the first waiter", || LOADED.load(SeqCst));
+                other.wait_all();
+                panic_guard::set_before_tid_hook_for_test(late);
+                // SAFETY: this work borrows nothing.
+                unsafe { other.spawn(move || ran_c.store(true, SeqCst)) }.unwrap();
+                spin_until("a late thread", || LATE.load(SeqCst));
+                USED_AGAIN.store(true, SeqCst);
+            });
+            // SAFETY: this work borrows nothing.
+            let slot = unsafe { tracker.spawn(|| OLD.store(gettid(), SeqCst)) }.unwrap();
+            spin_until("the old thread's end", || {
+                let old = OLD.load(SeqCst);
+                old != 0 && !Path::new(&format!("/proc/self/task/{old}")).exists()
+            });
+            panic_guard::set_startup_grace_for_test(Duration::ZERO);
+            panic_guard::set_hook_at_for_test(3, loaded);
+            assert!(!tracker.wait_slots(&[slot]), "the old thread ended well");
+            spin_until("the entry's new use", || USED_AGAIN.load(SeqCst));
+            GO.store(true, SeqCst);
+            spin_until("the new thread's work", || ran.load(SeqCst));
+            assert_eq!(threads::wait(second), Ok(()));
         }
         other => panic!("unknown startup case: {other}"),
     }
@@ -668,9 +682,9 @@ fn role_sender(dir: &Path, kind: &str) {
     let (what, when) = kind.split_once('-').unwrap();
     let asleep_first = when == "asleep";
     match when {
-        "looked" => panic_guard::set_before_sleep_hook_for_test(1, between),
-        "between" => panic_guard::set_before_sleep_hook_for_test(2, between),
-        _ => panic_guard::set_before_sleep_hook_for_test(2, asleep),
+        "looked" => panic_guard::set_hook_at_for_test(1, between),
+        "between" => panic_guard::set_hook_at_for_test(2, between),
+        _ => panic_guard::set_hook_at_for_test(2, asleep),
     }
 
     let (commands, queue) = threads::sync_channel(1);
@@ -1961,7 +1975,7 @@ fn test_parked_waits_let_card_owners_drain() {
 }
 
 fn test_threads_that_begin_late_or_never() {
-    for kind in ["fault-is-finished", "fault-full-queue", "late-runs", "late-is-given-up", "two-waiters"] {
+    for kind in ["fault-is-finished", "fault-full-queue", "late-runs", "late-is-given-up", "stale-look"] {
         let dir = CaseDir::new(kind);
         let (code, err, took) = run_case("startup", kind, dir.path());
         assert_eq!(code, Some(EXIT_CODE), "{kind}: code={code:?} took={took:?}\n{err}");

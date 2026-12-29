@@ -840,9 +840,9 @@ static BEFORE_TID_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 static BEFORE_TID_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
-static BEFORE_SLEEP_AT: AtomicU8 = AtomicU8::new(0);
+static COMES_TO: AtomicU8 = AtomicU8::new(0);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
-static BEFORE_SLEEP_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+static COMES_TO_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 static WAIT_ALL_AFTER_LIMIT_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
@@ -867,18 +867,19 @@ pub fn set_before_tid_hook_for_test(hook: fn()) {
     BEFORE_TID_ARMED.store(true, SeqCst);
 }
 
-/// For host tests only: the next `threads::send_to` that is about to sleep calls `hook` once it has
-/// seen its queue full (`at` 1), or once it has also looked at its worker (2).
+/// For host tests only: the next thread that comes to `at` calls `hook`. A `threads::send_to` that is
+/// about to sleep has seen its queue full at 1, and has also looked at its worker at 2. At 3 a waiter
+/// has loaded the pointer to a slot's entry and not read the entry yet.
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
-pub fn set_before_sleep_hook_for_test(at: u8, hook: fn()) {
-    *BEFORE_SLEEP_HOOK.lock().unwrap() = Some(hook);
-    BEFORE_SLEEP_AT.store(at, SeqCst);
+pub fn set_hook_at_for_test(at: u8, hook: fn()) {
+    *COMES_TO_HOOK.lock().unwrap() = Some(hook);
+    COMES_TO.store(at, SeqCst);
 }
 
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
-pub(crate) fn before_sleep(at: u8) {
-    if BEFORE_SLEEP_AT.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
-        let hook = BEFORE_SLEEP_HOOK.lock().unwrap().take();
+pub(crate) fn comes_to(at: u8) {
+    if COMES_TO.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
+        let hook = COMES_TO_HOOK.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
         }
@@ -1123,6 +1124,8 @@ impl ParkTracker {
         if p == SLOT_RESERVING_SENTINEL {
             return Progress::Starting;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        comes_to(3);
         // SAFETY: `p` points to a process-lifetime `ActiveEntry` pinned by this claimed slot's reference.
         let state = unsafe { &(*p).state };
         let mut unstarted = std::ptr::null_mut();
@@ -1339,7 +1342,7 @@ impl ParkTracker {
     pub(crate) fn sleep_while_it_works(&self, idx: usize, seen: u32) -> bool {
         let progress = self.slot_at(idx).map_or(Progress::Ended, |slot| Self::look(slot, false));
         #[cfg(any(test, feature = "test-support"))]
-        before_sleep(2);
+        comes_to(2);
         match progress {
             Progress::Ended | Progress::Parked => return false,
             // (as in `wait_slots`: a fault before the start tells nobody)
