@@ -40,6 +40,12 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     match arguments.get(1).map(String::as_str) {
         Some(process::ARGUMENT) => process::serve(),
+        Some("--engine") => {
+            assert_eq!(arguments.len(), 3, "expected --engine /path/to/gaudium");
+            trial::linked_decoder(&arguments[2]);
+            println!("engine decoder passed H.264, HEVC and child teardown");
+            return;
+        }
         Some(trial::ARGUMENT) => trial::serve(arguments.get(2).map_or("", String::as_str)),
         _ => {}
     }
