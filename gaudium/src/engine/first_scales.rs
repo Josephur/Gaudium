@@ -3,8 +3,9 @@
 //! published FP8 file brings no such scales, so whoever has only that file gets a table made from it.
 use super::{direct_left::tell, fp8_graph::WeightPrecision, fp8_pack, EngineConfig, ModelSpec};
 use crate::model_spec::ModelFamily;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// The texts, each read as one conversation: prose, code in two languages, a question, and the short
 /// requests of the probe calibration in five languages. They stay as they are: the task scores in
@@ -65,18 +66,32 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&probe, "")).and_then(|()| std::fs::remove_file(&probe)).map_err(|e| {
         format!("FP8 weights need a table of activation scales and {} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act", dir.display())
     })?;
-    eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
+    tell(format_args!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once"));
     let start = std::time::Instant::now();
     let mut run = Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?);
     run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(&table);
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;
-    let status = run.status().map_err(|e| format!("start the FP8 calibration: {e}"))?;
+    run_calibration(run, &table, &cfg.model_dir, &by_hand)?;
+    tell(format_args!("[gaudium] activation scales of {model} measured in {:.0} s, kept in {}", start.elapsed().as_secs_f64(), table.display()));
+    Ok(())
+}
+
+fn run_calibration(mut run: Command, table: &Path, model: &Path, by_hand: &str) -> Result<(), String> {
+    // Ordinary loaders use eprintln! before measurement. Give them a live reader even if our
+    // log goes away, and drain as they run so a full pipe cannot stall calibration.
+    let mut child = run.stderr(Stdio::piped()).spawn().map_err(|e| format!("start the FP8 calibration: {e}"))?;
+    if let Some(mut log) = child.stderr.take() {
+        if io::copy(&mut log, &mut io::stderr()).is_err() {
+            let _ = io::copy(&mut log, &mut io::sink());
+        }
+    }
+    let status = child.wait().map_err(|e| format!("wait for the FP8 calibration: {e}"))?;
     if !status.success() || !table.is_file() {
+        let model = model.display();
         return Err(format!("the FP8 calibration of {model} did not finish ({status}); its messages are above. By hand: `{by_hand}`"));
     }
-    tell(format_args!("[gaudium] activation scales of {model} measured in {:.0} s, kept in {}", start.elapsed().as_secs_f64(), table.display()));
     Ok(())
 }
 
@@ -90,26 +105,71 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn calibration_diagnostics_are_best_effort_when_stderr_breaks() {
-        use std::io::{self, Write};
+        use std::io::Write;
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        use std::process::Stdio;
 
         const CHILD: &str = "GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST";
-        if std::env::var_os(CHILD).is_some() {
-            let error = io::stderr().write_all(b"check stderr").unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-            tell(format_args!("[gaudium] first-start calibration diagnostic"));
-            return;
+        let subprocess = |mode: &str| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.env(CHILD, mode).args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+            cmd
+        };
+        match std::env::var(CHILD).as_deref() {
+            Ok(mode @ ("fail" | "missing" | "success")) => {
+                // Exercise the actual plan diagnostic without opening a card.
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                crate::engine::qwen4::direct::decode::note_engine(None, &Default::default());
+                if mode == "fail" {
+                    std::process::exit(23);
+                }
+                if mode == "success" {
+                    eprintln!("{}", "x".repeat(256 * 1024));
+                    eprintln!("[loader] done");
+                    std::fs::File::create_new("scales").unwrap().write_all(b"measured").unwrap();
+                    println!("calibration output");
+                }
+                return;
+            }
+            Ok(mode @ ("open" | "broken")) => {
+                if mode == "broken" {
+                    let error = io::stderr().write_all(b"check stderr").unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                }
+                tell(format_args!("[gaudium] first-start calibration diagnostic"));
+                let dir = std::env::temp_dir().join(format!("gaudium-calibration-{}", std::process::id()));
+                std::fs::create_dir(&dir).unwrap();
+                let table = dir.join("scales");
+                let attempt = |mode| {
+                    let mut cmd = subprocess(mode);
+                    cmd.current_dir(&dir);
+                    run_calibration(cmd, &table, &dir, "calibrate")
+                };
+                let failure = attempt("fail").unwrap_err();
+                assert!(failure.contains("exit status: 23"), "{failure}");
+                assert!(!table.exists());
+                let missing = attempt("missing").unwrap_err();
+                assert!(missing.contains("exit status: 0"), "{missing}");
+                attempt("success").unwrap();
+                assert_eq!(std::fs::read_to_string(table).unwrap(), "measured");
+                std::fs::remove_dir_all(dir).unwrap();
+                return;
+            }
+            _ => {}
         }
 
+        let normal = subprocess("open").output().unwrap();
+        assert!(normal.status.success(), "{}", String::from_utf8_lossy(&normal.stdout));
+        let log = String::from_utf8(normal.stderr).unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(log.contains("Qwen4 Direct engine"));
+        assert!(log.contains("[loader] done"));
         let (writer, reader) = UnixStream::pair().unwrap();
         drop(reader);
-        let child = Command::new(std::env::current_exe().unwrap())
-            .env(CHILD, "1")
-            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-            .stderr(Stdio::from(OwnedFd::from(writer)))
-            .output().unwrap();
-        assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"), "{child:?}");
+        let broken = subprocess("broken").stderr(Stdio::from(OwnedFd::from(writer))).output().unwrap();
+        assert!(broken.status.success(), "{broken:?}");
+        for output in [normal.stdout, broken.stdout] {
+            assert!(String::from_utf8_lossy(&output).contains("calibration output"));
+        }
     }
 
     /// Another text gives another table, and the task scores of the FP8 formats have to be measured again.
