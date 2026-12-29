@@ -4,6 +4,7 @@
 use crate::json::parse_json;
 use crate::json::JsonValue;
 
+use super::declared::{declared_weights, DeclaredWeights};
 use super::families::{detect_family, parse_gemma4, parse_inkling2, parse_muse_glimmer, parse_qwen4};
 use super::helpers::{bool_field, checked_layers, f64_field, own_yarn, str_field, u64_field};
 use super::types::{ModelFamily, ModelSpec, MoeSlots, PoolingType, SpecError, INKLING2_PREFIX};
@@ -197,14 +198,10 @@ impl ModelSpec {
             .is_some();
         let autoround = crate::engine::moe_autoround::AutoRoundConfig::from_config_root(&root)
             .map_err(SpecError::Unsupported)?;
-        // (an Inkling 2 or AutoRound/GPTQ checkpoint declares its sub-byte / integer expert
-        // matrices here; those are not block-FP8 checkpoints in this sense)
-        let fp8_quantized = family != ModelFamily::Inkling2
-            && autoround.is_none()
-            && root
-                .get("quantization_config")
-                .and_then(JsonValue::as_object)
-                .is_some();
+        let declared = match autoround {
+            Some(_) => DeclaredWeights::Plain,
+            None => declared_weights(family, &root),
+        };
 
         let gemma4 = matches!(family, ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant)
             .then(|| parse_gemma4(&root, tc, &architecture, head_dim, n_kv_heads));
@@ -253,7 +250,8 @@ impl ModelSpec {
             shared_expert_intermediate,
             norm_topk_prob,
             has_vision,
-            fp8_quantized,
+            fp8_quantized: declared == DeclaredWeights::Fp8,
+            unread_weights: declared.unread(),
             fp8_weights: false,
             lbf16_weights: false,
             bf16_sites: Default::default(),

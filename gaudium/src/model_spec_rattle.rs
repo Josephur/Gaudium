@@ -1,4 +1,5 @@
 //! [`ModelSpec::from_config_json`], read by the library in Rattle.
+use super::declared::{declared_weights, DeclaredWeights};
 use super::*;
 use crate::json::JsonError;
 use gaudium_base::both::SameBits;
@@ -55,9 +56,15 @@ pub fn from_config_json(text: &str) -> Result<ModelSpec, SpecError> {
         checked_layers("num_hidden_layers", s.muse_glimmer.v_num_hidden_layers).map_err(SpecError::InvalidDims)?;
     }
     // (the settings of a mixed-precision checkpoint are read in Rust)
-    let autoround = match t.has_quantization {
-        true => crate::engine::moe_autoround::AutoRoundConfig::from_config_root(&parse_json(text)?).map_err(SpecError::Unsupported)?,
-        false => None,
+    let (autoround, declared) = match t.has_quantization {
+        true => {
+            let root = parse_json(text)?;
+            match crate::engine::moe_autoround::AutoRoundConfig::from_config_root(&root).map_err(SpecError::Unsupported)? {
+                None => (None, declared_weights(family, &root)),
+                own => (own, DeclaredWeights::Plain),
+            }
+        }
+        false => (None, DeclaredWeights::Plain),
     };
     let gemma = matches!(family, ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant);
     Ok(ModelSpec {
@@ -99,7 +106,8 @@ pub fn from_config_json(text: &str) -> Result<ModelSpec, SpecError> {
         norm_plus1: matches!(family, ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer),
         eos_token_ids: s.numbers(t.eos).map(|id| id as i32).collect(),
         layer_types: s.strings(t.layers),
-        fp8_quantized: family != ModelFamily::Inkling2 && autoround.is_none() && t.has_quantization,
+        fp8_quantized: declared == DeclaredWeights::Fp8,
+        unread_weights: declared.unread(),
         fp8_weights: false,
         lbf16_weights: false,
         bf16_sites: Default::default(),
