@@ -1477,69 +1477,79 @@ fn calibration_ctx(model_dir: &std::path::Path) -> u64 {
 }
 
 /// Checks the actual one-lane BF16 calibration load that `first_scales::ensure` spawns for `engine`
-/// against `capacity`, before accepting a first load or launching a calibration child.
-// TODO(rusty-bends-overhaul): a first-load FP8 alias whose BF16 calibration load does not fit `capacity`
-// is refused before calibration starts or a trial is accepted.
+/// against `capacity`, before accepting a first load or launching a calibration child. Runs under
+/// standalone child NIC options (`nic::options::without_options`, `several_models = false`) because
+/// the calibration child inherits neither `--observatory`/`--direct-nic` nor other serving taps.
+// TODO(rusty-bends-overhaul): a first-load FP8 alias whose standalone BF16 calibration load does
+// not fit `capacity` is refused before calibration starts or a trial is accepted, without leaking
+// serving NIC options into calibration preflight.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn check_calibration_plan(engine: &Qwen3Config, id: &str, capacity: Option<u64>) -> Result<(), Refusal> {
-    let spec = crate::engine::model_spec(&engine.model_dir).map_err(Refusal::Other)?;
-    let mut cal = Qwen3Config::new(engine.model_dir.clone(), engine.kernels_dir.clone());
-    cal.max_ctx = calibration_ctx(&engine.model_dir);
-    cal.precision = crate::engine::fp8_graph::WeightPrecision::Bf16;
-    cal.fp8_calibrate = true;
-    cal.prefix_slots = 0;
-    cal.prompt_store = None;
-    cal.park = None;
-    cal.probes_file = None;
-    cal.steer_file = None;
-    cal.weight_patch = None;
-    cal.vision_max_patches = 0;
-    cal.spec = None;
-    cal.lanes = 1;
-    cal.kv_dtype = crate::verified::KvDtype::KvBf16;
-    cal.kv_fp8_values = None;
-    cal.cards = engine.cards.clone();
-    cal.card_at = engine.card_at.clone();
-    let usable = capacity.map(crate::engine::direct_hbm::limit_of);
-    let map_err = |e: String| {
-        if crate::engine::direct_hbm::is_no_room(&e) {
-            Refusal::Room(format!("Direct alias {id}: first-load FP8 calibration in BF16 does not fit: {e}"))
-        } else {
-            Refusal::Other(format!("Direct alias {id}: first-load FP8 calibration: {e}"))
-        }
-    };
-    let bytes = match spec.family {
-        ModelFamily::Gemma4 => crate::engine::gemma4::direct::calibration_bytes(&cal, usable).map_err(map_err)?,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            crate::engine::qwen3::direct::serving_bytes(&cal, false).map_err(map_err)?
-        }
-        ModelFamily::MuseGlimmer => crate::engine::muse_glimmer::direct::serving_bytes_for(&cal, false).map_err(map_err)?,
-        ModelFamily::Qwen4Moe => {
-            let measured = Qwen3Config {
-                precision: crate::engine::fp8_graph::WeightPrecision::Bf16,
-                fp8_calibrate: false,
-                prefix_slots: 0,
-                ..cal
+    crate::nic::options::planned_apart(|| {
+        crate::nic::options::without_options(|| {
+            crate::nic::options::set_several_models(false);
+            let spec = crate::engine::model_spec(&engine.model_dir).map_err(Refusal::Other)?;
+            let mut cal = Qwen3Config::new(engine.model_dir.clone(), engine.kernels_dir.clone());
+            cal.max_ctx = calibration_ctx(&engine.model_dir);
+            cal.precision = crate::engine::fp8_graph::WeightPrecision::Bf16;
+            cal.fp8_calibrate = true;
+            cal.prefix_slots = 0;
+            cal.prompt_store = None;
+            cal.park = None;
+            cal.probes_file = None;
+            cal.steer_file = None;
+            cal.weight_patch = None;
+            cal.vision_max_patches = 0;
+            cal.audio_max_tokens = 0;
+            cal.spec = None;
+            cal.draft_beside = None;
+            cal.lanes = 1;
+            cal.kv_dtype = crate::verified::KvDtype::KvBf16;
+            cal.kv_fp8_values = None;
+            cal.cards = engine.cards.clone();
+            cal.card_at = engine.card_at.clone();
+            let usable = capacity.map(crate::engine::direct_hbm::limit_of);
+            let map_err = |e: String| {
+                if crate::engine::direct_hbm::is_no_room(&e) {
+                    Refusal::Room(format!("Direct alias {id}: first-load FP8 calibration in BF16 does not fit: {e}"))
+                } else {
+                    Refusal::Other(format!("Direct alias {id}: first-load FP8 calibration: {e}"))
+                }
             };
-            let mut q4_spec = spec;
-            q4_spec.moe_routed = true;
-            crate::engine::qwen4::direct::resolve_formats(&measured, &mut q4_spec).map_err(map_err)?;
-            crate::engine::qwen4::direct::Options::TOKEN
-                .verifier_bytes(&q4_spec, &measured, false)
-                .map_err(map_err)?
-        }
-        _ => return Ok(()),
-    };
-    if let Some(usable) = usable.filter(|&n| n < bytes) {
-        use crate::engine::direct_hbm::gib;
-        return Err(Refusal::Room(format!(
-            "{id} needs {:.2} GiB of card memory to measure its FP8 activation scales in BF16 (first load), {:.0} MiB more than the {:.2} GiB a load may use. Measure the table once with `gaudium --fp8-calibrate` on a larger card and name it with --fp8-act, or load in BF16.",
-            gib(bytes),
-            ((bytes - usable) as f64 / (1u64 << 20) as f64).ceil(),
-            gib(usable),
-        )));
-    }
-    Ok(())
+            let bytes = match spec.family {
+                ModelFamily::Gemma4 => crate::engine::gemma4::direct::calibration_bytes(&cal, usable).map_err(map_err)?,
+                ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
+                    crate::engine::qwen3::direct::serving_bytes(&cal, false).map_err(map_err)?
+                }
+                ModelFamily::MuseGlimmer => crate::engine::muse_glimmer::direct::serving_bytes_for(&cal, false).map_err(map_err)?,
+                ModelFamily::Qwen4Moe => {
+                    let measured = Qwen3Config {
+                        precision: crate::engine::fp8_graph::WeightPrecision::Bf16,
+                        fp8_calibrate: false,
+                        prefix_slots: 0,
+                        ..cal
+                    };
+                    let mut q4_spec = spec;
+                    q4_spec.moe_routed = true;
+                    crate::engine::qwen4::direct::resolve_formats(&measured, &mut q4_spec).map_err(map_err)?;
+                    crate::engine::qwen4::direct::Options::TOKEN
+                        .verifier_bytes(&q4_spec, &measured, false)
+                        .map_err(map_err)?
+                }
+                _ => return Ok(()),
+            };
+            if let Some(usable) = usable.filter(|&n| n < bytes) {
+                use crate::engine::direct_hbm::gib;
+                return Err(Refusal::Room(format!(
+                    "{id} needs {:.2} GiB of card memory to measure its FP8 activation scales in BF16 (first load), {:.0} MiB more than the {:.2} GiB a load may use. Measure the table once with `gaudium --fp8-calibrate` on a larger card and name it with --fp8-act, or load in BF16.",
+                    gib(bytes),
+                    ((bytes - usable) as f64 / (1u64 << 20) as f64).ceil(),
+                    gib(usable),
+                )));
+            }
+            Ok(())
+        })
+    })
 }
 
 /// Measures the missing scale tables of a start. Before the first one is measured the whole start is planned
@@ -1555,6 +1565,29 @@ pub(in crate::server) fn measure_first(
     owners: &PerFamily<Option<DirectAliases<'_>>>,
     choices: [Option<&str>; 2],
     lanes_ready: &dyn Fn() -> Result<(), String>,
+    capacity_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    measure_first_with(cfg, owners, choices, Some(lanes_ready), capacity_of, measure)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::server) fn measure_first_unpreflighted(
+    cfg: &ServerConfig,
+    owners: &PerFamily<Option<DirectAliases<'_>>>,
+    choices: [Option<&str>; 2],
+    capacity_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+    measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    measure_first_with(cfg, owners, choices, None, capacity_of, measure)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn measure_first_with(
+    cfg: &ServerConfig,
+    owners: &PerFamily<Option<DirectAliases<'_>>>,
+    choices: [Option<&str>; 2],
+    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
     capacity_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
     measure: &dyn Fn(&Qwen3Config, &std::path::Path, bool) -> Result<(), String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
@@ -1582,7 +1615,7 @@ pub(in crate::server) fn measure_first(
     let capacity = capacity_of(cfg);
     let tables = due.iter().map(|d| d.3.clone());
     let routes = crate::nic::options::planned_apart(|| crate::engine::quietly(|| crate::engine::fp8_pack::with_tables_to_come(tables, || {
-        planned_routes(&mut cfg.clone(), owners.clone(), choices, Some(lanes_ready), capacity.clone().ok().flatten())
+        planned_routes(&mut cfg.clone(), owners.clone(), choices, lanes_ready, capacity.clone().ok().flatten())
     })))?;
     // (a wrong option is told first: it needs no card)
     let capacity = capacity?;

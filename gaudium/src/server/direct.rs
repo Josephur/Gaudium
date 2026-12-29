@@ -15,7 +15,9 @@ pub(super) use aliases::{
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use aliases::{leave_out_images, measure_first, planned_routes, prepare, routes_of};
+pub(super) use aliases::{
+    leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
+};
 pub use aliases::{
     complete_direct_selection, run_alias_server, run_managed_server_with_defaults,
     run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
