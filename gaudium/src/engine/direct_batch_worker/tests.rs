@@ -1742,7 +1742,7 @@ fn batch_worker_process_receives_each_alias_load() {
         dense_conversion: true,
     };
 
-    let settings = |alias| {
+    let settings = |alias: &str| {
         let mut cfg = EngineConfig::new("shared-checkpoint".into(), "kernels".into());
         if alias == "compressed" {
             (cfg.max_ctx, cfg.lanes, cfg.prefix_slots) = (16384, 4, 8);
