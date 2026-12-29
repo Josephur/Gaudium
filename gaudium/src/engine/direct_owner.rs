@@ -761,17 +761,42 @@ pub(super) fn acquire(parent: Option<u32>) -> Result<(Exclusive, Lease), String>
 /// One borrow of the batch counters and the reporter owned by the worker or its session.
 pub(super) type LaneProgress<'a> = (&'a mut LaneViews, &'a LiveReporter);
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LaneReportEvent {
+    ReadersEnded(usize),
+    ViewRetired(usize),
+    StateReleased(usize),
+    StepReleased,
+    StepPublished,
+}
+
 /// What each lane of a batch does, for the live report.
 pub(super) struct LaneViews {
     lanes: Vec<LaneView>,
     /// Of the running step: the tokens it made, the drafts it tried and those it took.
     pending: [u64; 3],
     active: bool,
+    #[cfg(test)]
+    pub(super) trace: Option<Vec<LaneReportEvent>>,
 }
 
 impl LaneViews {
     pub fn new(lanes: u32) -> Self {
-        Self { lanes: vec![LaneView::default(); lanes as usize], pending: [0; 3], active: false }
+        Self {
+            lanes: vec![LaneView::default(); lanes as usize],
+            pending: [0; 3],
+            active: false,
+            #[cfg(test)]
+            trace: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record(&mut self, event: LaneReportEvent) {
+        if let Some(trace) = &mut self.trace {
+            trace.push(event);
+        }
     }
 
     pub fn admit(&mut self, live: &LiveReporter, lane: usize, prompt: usize) {
@@ -824,6 +849,8 @@ impl LaneViews {
     pub fn retire(&mut self, live: &LiveReporter, lane: usize) {
         self.lanes[lane] = LaneView::default();
         live.lane_view(&self.lanes);
+        #[cfg(test)]
+        self.record(LaneReportEvent::ViewRetired(lane));
     }
 
     fn report_step(&mut self, live: &LiveReporter) {
@@ -842,6 +869,8 @@ impl LaneViews {
             live.end_request();
             self.active = false;
         }
+        #[cfg(test)]
+        self.record(LaneReportEvent::StepPublished);
     }
 
     pub fn clear(&mut self, live: &LiveReporter) {
