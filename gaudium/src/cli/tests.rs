@@ -226,6 +226,80 @@ fn q4_direct_checks_effective_sample_check_for_repeat_and_verification() {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
+    use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::engine::qwen4::direct::Options;
+    use gaudium::model_spec::ModelSpec;
+    use gaudium::verified::KvDtype::KvBf16;
+    use std::path::Path;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    type Sample = (f32, u64, f32, f32, u64, bool);
+    struct Recorder {
+        spec: ModelSpec,
+        calls: Arc<Mutex<Vec<Sample>>>,
+        teardown: Arc<Mutex<Option<String>>>,
+    }
+
+    impl GenEngine for Recorder {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[i32],
+            params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            _emit: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            assert_eq!(prompt, [17, 19]);
+            self.calls.lock().unwrap().push((
+                params.temperature, params.top_k, params.top_p, params.min_p, params.seed, params.coupled,
+            ));
+            Ok(GenReport { prompt_tokens: prompt.len(), ..GenReport::default() })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-q4-cli-dispatch-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), include_str!("../../tests/data/qwen4-moe.json")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), gaudium_text::tokenizer::test_tokenizer_json(&[])).unwrap();
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let first = (0.7, 40, 0.95, 0.1, 7, false);
+    let second = (0.8, 20, 0.9, 0.0, 13, true);
+    for (selector, kv, mixed) in [("--q4-direct", "bf16", false), ("--h6", "bf16-fp8", true)] {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            selector, "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--kv-cache", kv, "--repeat", "2", "--top-p", "2", "--seed", "13",
+            "--sampling", "0.7:40:0.95:0.1:7:0", "--sampling", "0.8:20:0.9",
+        ].map(str::to_owned);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        super::generate::run_generate_with(&args, true, |cfg, h6, options, readout, nic| {
+            assert_eq!(h6, Path::new("unused-h6"));
+            assert_eq!(options, Options::TOKEN);
+            assert!(readout.is_none() && nic.is_none());
+            assert_eq!(cfg.kv_dtype, KvBf16);
+            assert_eq!(cfg.kv_fp8_values, Some(mixed));
+            Ok(Box::new(Recorder { spec: spec.clone(), calls: calls.clone(), teardown: Arc::default() }))
+        }).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [first, second, first]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 use gaudium::engine::qwen3::Qwen3GenParams;
 use gaudium::logprobs::{LogprobTap, TokenLogprob};
 

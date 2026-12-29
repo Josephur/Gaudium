@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use gaudium::engine::fp8_graph::WeightPrecision;
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
 use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use gaudium::engine::qwen4::direct::{self as qwen4_direct, Options as Qwen4Options};
 use gaudium::engine::{direct_target::DirectTarget, option_support::DirectEngine, GenEngine};
 use gaudium::tokenizer::{
     format_gemma4_chat, format_qwen3_chat, gemma4_template_closes_thought, StreamDecoder,
@@ -20,6 +22,20 @@ use super::options::{
 };
 
 pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
+    run_generate_with(
+        args,
+        direct_front,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        |cfg, h6, options, readout, nic| qwen4_direct::load_with_profile(cfg, h6, None, options, readout, nic),
+    )
+}
+
+pub(super) fn run_generate_with(
+    args: &[String],
+    direct_front: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    load_qwen4: impl FnOnce(&Qwen3Config, &Path, Qwen4Options, Option<&Path>, Option<&Path>) -> Result<Box<dyn GenEngine>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut prompt: Option<String> = None;
@@ -133,7 +149,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
-    let mut score_rows: Option<gaudium::logprobs::RowFile> = None;
+    let mut score_rows_path = None;
     let mut scored_rows = 0u64;
 
     let mut i = 0usize;
@@ -680,10 +696,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                 let forced = Forced::parse(&next_val(&mut i, "--force-tokens-file")?)?;
                 force_list.push(forced);
             }
-            "--score-rows" => {
-                let v = next_val(&mut i, "--score-rows")?;
-                score_rows = Some(gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))?);
-            }
+            "--score-rows" => score_rows_path = Some(next_val(&mut i, "--score-rows")?),
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -694,7 +707,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
     direct.check_front(direct_front, q4_profile, stock_profile);
     super::options::check_tap_files();
-    if score_rows.is_some() && force_list.is_empty() {
+    if score_rows_path.is_some() && force_list.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
     if let [Forced::Ids(ids)] = &force_list[..] {
@@ -823,12 +836,11 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (direct_options, diagnostic) = {
-        use gaudium::engine::qwen4::direct::Options;
-        let diagnostic = |options: Options| options.diagnostic(
+        let diagnostic = |options: Qwen4Options| options.diagnostic(
             &cfg, save_readout.is_some(), cfg.q4_resume_prefill.is_some(), direct_nic.is_some(),
         );
-        let options = Options::choose(
-            direct_g2r1.as_deref(), direct_plan.as_deref(), diagnostic(Options::TOKEN).is_some(),
+        let options = Qwen4Options::choose(
+            direct_g2r1.as_deref(), direct_plan.as_deref(), diagnostic(Qwen4Options::TOKEN).is_some(),
         )?;
         (options, diagnostic(options))
     };
@@ -855,7 +867,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             vision_host = true;
         }
         let sample_check = settings.iter().any(|p| p.sample_check);
-        check_direct_options(&generation_flags, params.temperature, precision, max_ctx, diagnostic, sample_check)?;
+        check_direct_options(&generation_flags, settings[0].temperature, precision, max_ctx, diagnostic, sample_check)?;
         let bf16_keys = kv_dtype == gaudium::verified::KvDtype::KvBf16;
         if let Some(name) = diagnostic.filter(|_| !bf16_keys || kv_fp8_values == Some(true)) {
             return Err(format!("{name} runs the diagnostic engine that requires --kv-cache bf16"));
@@ -867,12 +879,8 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             return Err("--repeat must be at least 1".into());
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            use gaudium::engine::qwen4::direct::validate_sampler;
-            validate_sampler(&params)?;
-            for setting in &settings {
-                validate_sampler(setting)?;
-            }
+        for setting in &settings {
+            qwen4_direct::validate_sampler(setting)?;
         }
     }
 
@@ -1454,6 +1462,9 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
+    let score_rows = score_rows_path.map(|path| {
+        gaudium::logprobs::RowFile::create(Path::new(&path)).map_err(|e| format!("--score-rows {path}: {e}"))
+    }).transpose()?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if selection.target.measures_scales() {
         gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
@@ -1492,8 +1503,8 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)?,
         DirectEngine::NemoChonk =>
             gaudium::engine::nemochonk::runtime::engine::open_live_with_nic(&cfg, h6, None, nc_nic.as_deref())?,
-        DirectEngine::Qwen4 => gaudium::engine::qwen4::direct::load_with_profile(
-            &cfg, h6, None, direct_options, save_readout.as_deref(), direct_nic.as_deref(),
+        DirectEngine::Qwen4 => load_qwen4(
+            &cfg, h6, direct_options, save_readout.as_deref(), direct_nic.as_deref(),
         )?,
     };
     if let Some(v) = vision_in {

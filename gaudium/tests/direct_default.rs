@@ -278,9 +278,42 @@ fn qwen4_repeat_and_verification_check_the_resolved_samplers() {
         }
         assert_eq!(message(&["--sample-check"]), plain);
         assert_eq!(message(&["--sampling", on]), plain);
+        assert_eq!(message(&[
+            "--repeat", "2", "--temperature", "-1", "--top-p", "2", "--min-p", "2",
+            "--sampling", "0.7:40:0.95:0:7",
+        ]), plain);
+        for flags in [
+            &["--top-p", "2"][..],
+            &["--sampling", "0.7:40:0.95:0:7", "--sampling", "0.7:40:2:0:7"],
+        ] {
+            let error = message(&[&["--repeat", "2"][..], flags].concat());
+            assert!(error.contains("invalid Direct sampler"), "{error}");
+        }
         let error = message(&[&draft[..], &["--repeat", "2"]].concat());
         assert!(error.contains("does not support --repeat"), "{error}");
         let error = message(&[&draft[..], &["--q4-direct-plan", "fused"]].concat());
         assert!(error.contains("needs a run without a drafter or DFusion seed"), "{error}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_refused_repeat_leaves_the_score_path_available() {
+    let c = Checkpoint::new("q4-repeat-score-rows");
+    std::fs::write(c.0.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    let forced = c.0.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let scores = c.0.join("new.bin");
+    for selector in ["--h6", "--q4-direct"] {
+        let args = [
+            "--generate", selector, "missing", "--prompt", "sample",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        ];
+        let error = c.reject(&[&args[..], &["--repeat", "2"]].concat(), &[]);
+        assert!(error.contains("does not support --repeat"), "{error}");
+        assert!(!scores.exists());
+        let retry = c.reject(&args, &[]);
+        assert!(retry.contains("no tokenizer"), "{retry}");
+        assert!(!scores.exists());
     }
 }
