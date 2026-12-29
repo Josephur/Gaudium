@@ -256,6 +256,7 @@ impl SharedView {
 /// lets it look into no process outside. False where the kernel has none.
 #[cfg(test)]
 pub(crate) fn sandboxed(cmd: &mut Command) -> bool {
+    use std::os::unix::process::CommandExt;
     use std::ffi::c_long;
     unsafe extern "C" {
         fn syscall(n: c_long, ...) -> c_long;
