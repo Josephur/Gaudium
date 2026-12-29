@@ -41,7 +41,7 @@ use crate::engine::inkling2::{
     try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK,
 };
 use crate::engine::direct_lanes::LaneKeep;
-use crate::engine::{direct_close::{Failed, Left}, direct_owner::Owner};
+use crate::engine::{direct_close::{both, Failed, Left}, direct_owner::Owner};
 use crate::engine::direct_prefix::Kept;
 use crate::engine::shared::lease::Lease;
 use crate::engine::shared::spec::WidthPolicy;
@@ -2326,22 +2326,40 @@ impl Engine {
         }
         let looked = reports::last_look(&mut session);
         // The readers settle before a program or the session is released.
-        let mut first = self.readers.close().and(self.lane_taps.take().map_or(Ok(()), LaneTaps::close)).err();
-        if let Some(vision) = self.vision.take().filter(|_| left == Left::Whole) {
-            vision.release(&mut session);
-        }
+        let readers = self.readers.close();
+        let lanes = self.lane_taps.take().map_or(Ok(()), LaneTaps::close);
+        let vision = self.vision.take();
         let steps = std::mem::take(&mut self.steps).into_values().chain(std::mem::take(&mut self.prompt).into_values());
-        for step in steps.filter(|_| left == Left::Whole) {
-            if let Err(e) = step.release(&mut session, &mut self.routes) {
-                first.get_or_insert(e);
-            }
-        }
-        if let Err(e) = reports::end(session, looked) {
-            first.get_or_insert(e.to_string());
-        }
+        let closed = close_lanes(
+            session,
+            left,
+            readers,
+            lanes,
+            |session| {
+                if let Some(vision) = vision {
+                    vision.release(session);
+                }
+                steps.fold(Ok(()), |released, step| both(released, step.release(session, &mut self.routes))).map_err(s)
+            },
+            |session| reports::end(session, looked).map_err(s),
+        );
         self.owner.live.set_phase("idle", "closed");
-        first.map_or(Ok(()), Err)
+        closed
     }
+}
+
+// TODO(rusty-bends-overhaul): the session always closes after the readers and after any allowed releases.
+fn close_lanes<S>(
+    mut session: S,
+    left: Left,
+    readers: Result<()>,
+    lanes: Result<()>,
+    release: impl FnOnce(&mut S) -> Result<()>,
+    close: impl FnOnce(S) -> Result<()>,
+) -> Result<()> {
+    let readers = both(readers, lanes);
+    let released = left.verified(|| release(&mut session));
+    both(both(readers, released), close(session)).map_err(s)
 }
 
 // TODO(rusty-bends-overhaul): both initial load and replay clear every mutable buffer and no weight.
@@ -2360,6 +2378,35 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_errors_from_inkling_readers_releases_and_session() {
+        for left in [Left::Whole, Left::Refused] {
+            let names = ["reader close failed", "lane tap close failed", "step release failed", "session close failed"];
+            for failures in 0..1 << names.len() {
+                let error = |i: usize| {
+                    if failures & (1 << i) == 0 { Ok(()) } else { Err(names[i].to_string()) }
+                };
+                let mut calls = Vec::new();
+                let closed = close_lanes(&mut calls, left, error(0), error(1), |calls| {
+                    calls.push("release");
+                    error(2)
+                }, |calls| {
+                    calls.push("close");
+                    error(3)
+                });
+                match left {
+                    Left::Whole => assert_eq!(calls, ["release", "close"]),
+                    Left::Refused => assert_eq!(calls, ["close"]),
+                }
+                let errors: Vec<_> = names.iter().enumerate()
+                    .filter(|&(i, _)| (i != 2 || left == Left::Whole) && error(i).is_err())
+                    .map(|(_, &name)| name)
+                    .collect();
+                assert_eq!(closed, if errors.is_empty() { Ok(()) } else { Err(errors.join("; then ")) });
+            }
+        }
+    }
 
     /// A folder with the mini checkpoint's description, the headers of its two weight files, and a load of it.
     fn mini_checkpoint(name: &str) -> (Options, String, String) {

@@ -18,7 +18,7 @@ use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_pick::NO_PICK;
 use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_row_list;
-use crate::engine::direct_close::{keep_closed, Failed, Left};
+use crate::engine::direct_close::{both, keep_closed, Failed, Left};
 use crate::engine::direct_experts::reports::{self, Counters};
 use crate::engine::direct_refusal::settled_or_noted;
 use crate::engine::direct_load::check_stop;
@@ -2636,7 +2636,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let work = work.map_err(|e| if serving { e } else { settled_or_noted(e.to_string(), &mut s, &load.teardown).into() });
     // No command or readout may outlive any of its tensor bindings.
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
-    let retired = hooks.map(nic::Hooks::close).transpose().and(readers.map(|r| Ok(r.close()?)).transpose());
+    let retired = retire_readers(hooks.map_or(Ok(()), nic::Hooks::close), readers.map(|r| r.close()));
     live.set_phase("closing", format!("releasing Direct {source}"));
     if let Some(encoder) = encoder.filter(|_| !matches!(work, Ok(Left::Refused))) {
         encoder.release(&mut s);
@@ -2647,6 +2647,25 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         crate::engine::rapid_family::drained(work.is_err(), retired.is_ok() && close.is_ok());
     }
     ended(source, retired, close, work, &load.teardown)
+}
+
+fn retire_readers(hooks: Result<()>, readers: Option<std::result::Result<(), String>>) -> Result<Option<()>> {
+    let had_readers = readers.is_some();
+    both(hooks, readers.unwrap_or(Ok(()))).map(|()| had_readers.then_some(()))
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_errors_from_qwen3_nic_and_reader_close() {
+    assert!(matches!(retire_readers(Ok(()), None), Ok(None)));
+    assert!(matches!(retire_readers(Ok(()), Some(Ok(()))), Ok(Some(()))));
+    for (hooks, readers, want) in [
+        (Err("NIC close failed".into()), Some(Ok(())), "NIC close failed"),
+        (Ok(()), Some(Err("reader close failed".into())), "reader close failed"),
+        (Err("NIC close failed".into()), Some(Err("reader close failed".into())), "NIC close failed; then reader close failed"),
+    ] {
+        assert_eq!(retire_readers(hooks, readers).unwrap_err().to_string(), want);
+    }
 }
 
 /// How an owner ends: where its readers or its session did not close, the card stays closed, whatever

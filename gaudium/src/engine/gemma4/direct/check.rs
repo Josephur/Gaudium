@@ -9,6 +9,7 @@ use super::plan::{prompt_layers, Layout, CHUNK, TILE};
 use super::{kernels::Bind, program::Emit};
 use super::program::{groups, units, Prog, Unit};
 use super::runtime::{Beside, Builder, Probe, Resident};
+use crate::engine::direct_close::both;
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
 use crate::engine::shared::lease::Lease;
@@ -286,9 +287,13 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.beside_bytes(), fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
     let ran = run(&mut res, &owner, (cfg, &files.model), &adm.spec, &d, &ids, rows, &layers, prompt, max_new, &adm.eos);
-    let closed = res.close().map_err(|e| format!("close: {e}"));
+    let closed = res.close();
     owner.live.set_phase("idle", "closed");
-    ran.and(closed)
+    finish_check(ran, closed)
+}
+
+fn finish_check(ran: Reply<()>, closed: super::runtime::Result<()>) -> Reply<()> {
+    both(ran, closed.map_err(|e| format!("close: {e}"))).map_err(|e| e.to_string())
 }
 
 /// The layers the check runs alone: a sliding and a global one with keys of their own, and on a model
@@ -620,6 +625,17 @@ fn run(res: &mut Resident, owner: &Owner, (cfg, store): (&EngineConfig, &Safeten
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_errors_from_running_and_closing_the_gemma_check() {
+        assert_eq!(finish_check(Ok(()), Ok(())), Ok(()));
+        assert_eq!(finish_check(Err("layer mismatch".into()), Ok(())), Err("layer mismatch".into()));
+        assert_eq!(finish_check(Ok(()), Err("DMA did not drain".into())), Err("close: DMA did not drain".into()));
+        assert_eq!(
+            finish_check(Err("layer mismatch".into()), Err("DMA did not drain".into())),
+            Err("layer mismatch; then close: DMA did not drain".into())
+        );
+    }
 
     #[test]
     fn rope_turns_only_the_leading_pairs() {
