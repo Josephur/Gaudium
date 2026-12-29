@@ -346,7 +346,9 @@ mod native {
         }
 
         fn made(&self) {
-            self.0.lock().unwrap().drain(..).for_each(|t| t.notify_change());
+            // (not under the lock: the last tracker of a worker may drop work of its caller)
+            let asked = std::mem::take(&mut *self.0.lock().unwrap());
+            asked.iter().for_each(|t| t.notify_change());
         }
     }
 

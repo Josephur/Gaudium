@@ -661,6 +661,7 @@ fn role_sender(dir: &Path, kind: &str) {
     static WORKER: AtomicI32 = AtomicI32::new(0);
     static LOOKED: AtomicBool = AtomicBool::new(false);
     static HAPPENED: AtomicBool = AtomicBool::new(false);
+    static KEPT: Mutex<Option<threads::Receiver<u32>>> = Mutex::new(None);
     fn between() {
         LOOKED.store(true, SeqCst);
         spin_until("the change", || HAPPENED.load(SeqCst));
@@ -711,6 +712,12 @@ fn role_sender(dir: &Path, kind: &str) {
                 HAPPENED.store(true, SeqCst);
                 return 0;
             }
+            // Its thread ends, but somebody else keeps the queue: only the end can tell the owner.
+            "returns" => {
+                *KEPT.lock().unwrap() = Some(queue);
+                HAPPENED.store(true, SeqCst);
+                return 0;
+            }
             // The queue goes, but its thread works on until the owner has heard of it.
             "leaves" => {
                 drop(queue);
@@ -744,9 +751,9 @@ fn role_sender(dir: &Path, kind: &str) {
             assert_eq!(sent, Err(std::sync::mpsc::SendError(2)));
             assert_eq!(threads::wait(worker), Err(threads::Parked));
         }
-        "ends" | "leaves" => {
+        "ends" | "returns" | "leaves" => {
             assert_eq!(sent, Err(std::sync::mpsc::SendError(2)));
-            assert!(what == "ends" || !worker.is_finished(), "only the worker's end woke its owner");
+            assert!(what != "leaves" || !worker.is_finished(), "only the worker's end woke its owner");
             worker.thread().unpark();
             assert_eq!(threads::wait(worker), Ok(0));
         }
@@ -1986,7 +1993,7 @@ fn test_threads_that_begin_late_or_never() {
 }
 
 fn test_a_full_queue_loses_no_wake() {
-    for (what, expect) in [("room", 0), ("stop", 0), ("stranger", EXIT_CODE), ("ends", 0), ("leaves", 0), ("parks", EXIT_CODE)] {
+    for (what, expect) in [("room", 0), ("stop", 0), ("stranger", EXIT_CODE), ("ends", 0), ("returns", 0), ("leaves", 0), ("parks", EXIT_CODE)] {
         for when in ["looked", "between", "asleep"] {
             let kind = format!("{what}-{when}");
             let dir = CaseDir::new(&kind);
