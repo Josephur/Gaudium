@@ -22,6 +22,22 @@ pub(super) struct Selection {
 
 pub const RETIRED_STEP: &str =
     "--q4-step-prefill has been retired. Use Qwen4 Direct generation or serving";
+pub const RETIRED_BUILD_CACHE: &str =
+    "--build-cache has been retired: Direct engines compile no Synapse recipes. Run --generate, --serve, --embed or --vision-suite directly with --h6 FILE (or GAUDIUM_H6), or inspect checkpoints offline with --inspect-model";
+pub const RETIRED_BUILD_CACHE_CHUNKS: &str =
+    "--build-cache-chunks has been retired: Direct engines compile no Synapse recipes. Run --generate directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_BUILD_CACHE_ONLY: &str =
+    "--build-cache-only has been retired: Direct serving compiles no Synapse recipes. Start --serve directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_PREPARE_RECIPES: &str =
+    "--prepare-recipes has been retired: Direct serving compiles no deferred Synapse decode recipes. Omit --prepare-recipes";
+pub const RETIRED_TRIM_CACHE: &str =
+    "--trim-cache has been retired: Direct engines compile no Synapse recipe cache. Remove any obsolete *.recipe files manually if an old cache directory remains";
+pub const RETIRED_CACHE_TRIM: &str =
+    "--cache-max-gb, --cache-keep-days and --cache-trim-every have been retired: Direct serving compiles no Synapse recipe cache. Omit them";
+pub const RETIRED_CHECK_PLACEMENT: &str =
+    "--check-placement has been retired: Direct engines compile no Synapse graph recipes. Direct memory layout is validated automatically before opening the card";
+pub const RETIRED_MME_BUCKETS_V2: &str =
+    "--mme-buckets-v2 has been retired: Qwen4 runs on Direct without Wave MME bucket graphs. Pass --h6 FILE or set GAUDIUM_H6";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -132,7 +148,7 @@ impl DirectArgs {
     // option it does not take, and such an option creates or changes nothing first.
     pub fn check_inferred_front(&self, front: &DirectFront) {
         if !self.has_override() && self.ids.iter().all(Vec::is_empty) && !front.standalone() {
-            refuse_front();
+            refuse_front(front);
         }
     }
 
@@ -231,7 +247,7 @@ impl DirectArgs {
 /// decides them, so an explicit selector is refused before any global option takes effect.
 pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     if !front.standalone() || !takes_steering(engine, front) {
-        refuse_front();
+        refuse_front(front);
     }
     check_tap_profile(engine, front, q4_profile, stock_profile);
 }
@@ -249,7 +265,7 @@ pub fn check_routed_controls(
         check_tap_profile(engine, front, q4_profile, stock_profile);
     }
     if !front.routed() || (model_count <= 1 && !takes_steering(engine, front)) {
-        refuse_front();
+        refuse_front(front);
     }
 }
 
@@ -258,7 +274,8 @@ fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
     !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)
 }
 
-fn refuse_front() -> ! {
+fn refuse_front(front: &DirectFront) -> ! {
+    front.refuse_retired();
     eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
     std::process::exit(2);
 }

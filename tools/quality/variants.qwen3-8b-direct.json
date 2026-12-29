@@ -1,5 +1,5 @@
 {
- "about": "Quality suite variants for Qwen3-8B on its Direct-SCAL engine (tools/quality/quality.py --config ..., docs/quality.md): FP8 against BF16 weights. Run it with a --gaudium wrapper that appends `--q3-direct <H6>` to every --generate command. FP8 weights need the activation table `--fp8-calibrate --q3-direct` writes.",
+ "about": "Quality suite variants for Qwen3-8B on its Direct-SCAL engine (tools/quality/quality.py --config ... --h6 <H6>, docs/quality.md): FP8 against BF16 weights. Pass --h6 <H6> (or set GAUDIUM_H6). FP8 weights need the activation table `gaudium --fp8-calibrate` writes.",
  "model": "Qwen3-8B",
  "variants": [
   {"name": "bf16", "args": ["--precision", "bf16"]},

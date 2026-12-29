@@ -494,14 +494,12 @@ Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding. The
 A sampled request on the greedy-only path uses `0`. Constraints and penalties
 and log probabilities keep the Direct DFlash2 label (section 7.3); forced
 tokens on the Direct DFlash2 worker select `0`.
-When `--mme-buckets-v2` is active, the server limits the automatic draft widths
-to the [Wave row budget](g2cfirm.md#wave-mme-and-nic) for the configured lane count.
-With BF16 experts and `--parallel 16`, a three-token draft uses four rows
-per lane, filling all 64 rows when all sixteen lanes are active.
+(The legacy `--mme-buckets-v2` Wave MME bucket control is retired on Direct;
+see [g2cfirm.md](g2cfirm.md#wave-mme-and-nic) for the historical Wave row budget.)
 
 Under `--serve`, `--draft-k` sets the widths of DSpine drafters. Omit it
-when serving only MTP, DFlash2 or assistant models. Both startup and
-`--serve --build-cache` reject a width list if no served model uses DSpine.
+when serving only MTP, DFlash2 or assistant models. Server startup rejects
+a width list if no served model uses DSpine or a DFusion seed.
 On a mixed server the other drafters keep their engine defaults. To compare
 explicit MTP widths on a model that supports them, use
 `--generate --spec mtp --draft-k` with `--compare-k0`.
