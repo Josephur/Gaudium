@@ -3,6 +3,7 @@
 mod open;
 mod run;
 mod prefix;
+use crate::engine::direct_close::both;
 use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 
 use super::*;
@@ -661,14 +662,14 @@ impl CardStageBackend for DirectStageBackend {
             );
             write_stage_stderr_line(&line);
         }
-        let closed = self.observations.take().map(|o| o.close()).transpose();
+        let mut closed = self.observations.take().map_or(Ok(()), |o| o.close().map_err(Into::into));
         if let Some(tw) = self.tap_writer.as_mut() {
             let _ = tw.flush();
         }
         let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
         if let Some(mut live) = guard.take() {
             if let Some(vision) = self.vision.take() {
-                vision.release(&mut live.session);
+                closed = both(closed, vision.release(&mut live.session));
             }
             // Count actual owner releases so shared prompt DAGs are charged just once.
             let before = live.session.free_command_pages();
@@ -699,10 +700,9 @@ impl CardStageBackend for DirectStageBackend {
             self.mtp_cache
                 .release_all(|prog| prog.release(&mut live.session));
             live.sram_guard.mark_all_drained();
-            live.session
-                .close()
-                .map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank))?;
+            let ended = live.session.close();
+            closed = both(closed, ended.map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank)));
         }
-        closed.map(|_| ())
+        closed.map_err(|e| e.to_string())
     }
 }

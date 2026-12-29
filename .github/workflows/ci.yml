@@ -47,10 +47,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Two short checks in one job, because a hosted job can wait an hour for a runner to do seconds of work.
+  # Short checks in one job, because a hosted job can wait an hour for a runner to do seconds of work.
   # Each is a step of its own, and a failure of one does not keep the others from running.
   quick:
-    name: Repository hygiene and terminal harness
+    name: Repository hygiene, terminal harness and native source check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -71,6 +71,9 @@ jobs:
           "$RUNNER_TEMP/gaudium-chat/bin/pip" install ./cli
           "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
           "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
+      - name: Native OpenRattle source check
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: tools/check-native --source-only
 
   # Every target of every crate, as it is served by default and with the features the other builds use. (Not with `rattle`, which needs its own compiler.)
   warnings:
@@ -92,7 +95,7 @@ jobs:
         run: cargo check --locked --all-targets
       - name: Optional features
         working-directory: gaudium
-        run: cargo check --locked --all-targets --features q4-direct-single,q4-direct-t64-trim,rapid-family,rapid-stage
+        run: cargo check --locked --all-targets --features release,rapid-family,rapid-stage
 
   # The whole of `cargo test --locked`, in three parts at the same time, apart from the packaging: on a runner
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
@@ -229,7 +232,7 @@ jobs:
       - name: Release binary
         working-directory: gaudium
         run: |
-          GAUDIUM_BUILD_COMMIT=${GITHUB_SHA::12} cargo build --release --locked
+          GAUDIUM_BUILD_COMMIT=${GITHUB_SHA::12} cargo build --release --locked --features release
           target/release/gaudium --version
 
       # Fork pull requests cannot receive repository secrets. Keep the remaining checks running,

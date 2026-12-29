@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use gaudium::core::lifecycle::{DeviceGuard, ExpertSlotGuard, RecipeGuard, Reques
 use gaudium::core::shapes::{validate_gdn, validate_gqa, validate_hidden};
 use gaudium::engine::fp8_graph::{MeasuresScales, WeightPrecision};
 use gaudium::engine::fp8_pack::{default_fp8_dir, ACT_TABLE_FILE};
-use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
-use gaudium::engine::{load_engine, GenEngine};
+use gaudium::engine::qwen3::{Qwen3Config, KV_CHUNK};
+use gaudium::engine::{direct_target::DirectTarget, option_support::DirectEngine, GenEngine};
 use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, load_act_sites, store_act_scales};
 use gaudium::model_spec::ModelSpec;
 use gaudium::safetensors::SafetensorsStore;
@@ -22,10 +23,7 @@ use gaudium::synapse::device::HpuDevice;
 use gaudium::synapse::ffi::{SynDataType, SynapseApi};
 use gaudium::synapse::graph::GraphBuilder;
 use gaudium::synapse::recipe_cache::RecipeCache;
-use gaudium::synapse::recipe_trim;
 use gaudium::verified::{DevEvent, HbmCat, ReqEvent};
-
-use super::options::parse_amount;
 
 /// `gaudium --vision-suite <suite.json> [options] [-- <generate options>]`.
 pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
@@ -33,6 +31,7 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
     let mut o = SuiteOptions::default();
     let mut suite = None;
     let mut out: Option<PathBuf> = None;
+    let mut retired: Option<&'static str> = None;
     let mut i = 0usize;
     while i < args.len() {
         let next = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -53,10 +52,21 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
             }
             "--models" => o.models_dir = Some(PathBuf::from(next(&mut i, "--models")?)),
             "--kernels" => o.kernels = Some(PathBuf::from(next(&mut i, "--kernels")?)),
+            "--h6" => {
+                let path = next(&mut i, "--h6")?;
+                if path.is_empty() {
+                    return Err("--h6 requires an H6 file".into());
+                }
+                if o.h6.replace(PathBuf::from(path)).is_some() {
+                    return Err("duplicate --h6".into());
+                }
+            }
             "--cache-dir" => o.cache_dir = Some(PathBuf::from(next(&mut i, "--cache-dir")?)),
             "--out" => out = Some(PathBuf::from(next(&mut i, "--out")?)),
             "--only" => o.only.push(next(&mut i, "--only")?),
-            "--build-cache" => o.build_cache = true,
+            "--build-cache" => {
+                retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE);
+            }
             "--" => {
                 o.extra = args[i + 1..].to_vec();
                 break;
@@ -67,13 +77,37 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
     }
     // The options for `--generate` are read before anything starts. A request for help among
     // them is one for the suite, and no row could run with what their parser refuses.
-    let handed_on = super::turn::Turn::forwarded(|turn| super::generate::run_generate(&o.extra, turn));
-    if handed_on.map_err(|e| format!("after --: {e}"))? {
-        return Ok(true);
+    let handed_on = super::turn::Turn::forwarded_flags(|turn| super::generate::run_generate(&o.extra, turn));
+    let extra_flags = match handed_on.map_err(|e| format!("after --: {e}"))? {
+        super::turn::Forwarded::Help => return Ok(true),
+        super::turn::Forwarded::Flags(flags) => flags,
+    };
+    if let Some(msg) = retired {
+        return Err(msg.into());
+    }
+    if let Some(h6) = &o.h6 {
+        if gaudium::engine::direct_target::FAMILIES
+            .iter()
+            .any(|t| extra_flags.iter().any(|f| f == t.flag))
+        {
+            return Err("after --: select only one Direct backend and H6 file for this checkpoint".into());
+        }
+        let mut combined = vec!["--h6".to_string(), h6.display().to_string()];
+        combined.extend(o.extra.iter().cloned());
+        super::generate::parse_forwarded_flags(&combined)
+            .map_err(|e| format!("after --: {e}"))?;
+    }
+    if extra_flags.iter().any(|f| f == "--model") {
+        return Err("after --: duplicate --model: vision-suite sets --model per row".into());
+    }
+    if o.kernels.is_some() && extra_flags.iter().any(|f| f == "--kernels") {
+        return Err("after --: duplicate --kernels: given both to --vision-suite and after --".into());
     }
     o.suite = suite
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| "--vision-suite <suite.json>".to_string())?;
+    o.parse_generate_flags = Some(super::generate::parse_forwarded_flags);
+    o.validate_child_command = Some(super::generate::validate_complete_generate_flags);
     turn.begin()?;
     o.out_dir = out.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("gaudium-vision-suite-{}", process::id()))
@@ -144,6 +178,34 @@ pub(super) fn run_tokenize(dir: &Path, text: &str) -> Result<(), String> {
 /// FP8 calibration pass: prefill of every given prompt on the BF16 graphs, recording the amax of
 /// each GEMM input site, then one table of static power-of-two activation scales.
 pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
+    run_fp8_calibrate_with(
+        args,
+        turn,
+        (&mut std::io::stdout(), &mut std::io::stderr()),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        |cfg, selected| {
+            let h6 = selected.h6.as_path();
+            Ok(match selected.target.engine {
+                DirectEngine::MuseGlimmer => Box::new(gaudium::engine::muse_glimmer::direct::load(cfg, h6, None)?),
+                DirectEngine::Gemma4 => gaudium::engine::gemma4::direct::calibrate(cfg, h6)?,
+                DirectEngine::Qwen4 => {
+                    use gaudium::engine::qwen4::direct::{load_with_options, Options};
+                    Box::new(load_with_options(cfg, h6, None, Options::TOKEN)?)
+                }
+                DirectEngine::Qwen3 => Box::new(gaudium::engine::qwen3::direct::load(cfg, h6, None, false)?),
+                _ => return Err("Direct FP8 calibration supports Qwen3, Qwen4, Gemma 4 and Muse Glimmer".into()),
+            })
+        },
+    )
+}
+
+pub(super) fn run_fp8_calibrate_with(
+    args: &[String],
+    turn: &mut super::turn::Turn,
+    (stdout, stderr): (&mut impl Write, &mut impl Write),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    load_direct: impl FnOnce(&Qwen3Config, &super::direct::Selection) -> Result<Box<dyn MeasuresScales>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut id_files: Vec<String> = Vec::new();
@@ -154,7 +216,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     let mut no_cache = false;
     let mut verbose = false;
     // the Direct engine that measures, and its coefficients
-    let mut direct: Option<(String, PathBuf)> = None;
+    let mut direct = super::direct::DirectArgs::default();
     let mut check: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -169,14 +231,13 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         if turn.reads(args, i) {
             return Ok(());
         }
+        if direct.parse(flag, false, || next_val(&mut i, flag))? {
+            i += 1;
+            continue;
+        }
         match flag {
             "--help" | "-h" => {}
             "--fp8-calibrate" => {}
-            "--mg-direct" | "--q3-direct" | "--g4-direct" | "--q4-direct" => {
-                if direct.replace((flag.to_string(), next_val(&mut i, flag)?.into())).is_some() {
-                    return Err("name one Direct engine, once".into());
-                }
-            }
             "--check" => check = Some(next_val(&mut i, "--check")?.into()),
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -196,28 +257,37 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         i += 1;
     }
     turn.command()?;
+    direct.check_single()?;
+    if check.is_some() && out.is_some() {
+        return Err("--check measures a table and writes none: leave --out away".into());
+    }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
+    let text = gaudium::model_text::ModelText::open(&model_dir)?;
+    let detected = DirectTarget::checkpoint(&text);
+    let selected = direct.single(|| detected.clone())?;
+    if !selected.target.measures_scales() {
+        return Err(format!("{} has no FP8 activation scale collector", selected.target.engine.label()));
+    }
+    if let Ok(actual) = &detected {
+        selected.check(*actual)?;
+    }
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
-    let kernels_dir = match (kernels_dir, &direct) {
+    let kernels_dir = match (kernels_dir, selected.target.engine) {
         (Some(d), _) => d,
-        (None, Some((f, _))) if f == "--mg-direct" => PathBuf::new(),
+        (None, DirectEngine::MuseGlimmer) => PathBuf::new(),
         (None, _) => {
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
     };
-    if check.is_some() && out.is_some() {
-        return Err("--check measures a table and writes none: leave --out away".into());
-    }
-    turn.begin()?;
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
-    let q3_direct = direct.as_ref().is_some_and(|(flag, _)| flag == "--q3-direct");
+    let q3_direct = selected.target.engine == DirectEngine::Qwen3;
     let source = (q3_direct && check.is_none())
         .then(|| gaudium::engine::fp8_pack::Q3Source::of(&model_dir))
         .transpose().map_err(|e| format!("identify calibration checkpoint: {e}"))?;
     // the table the new measurement is held against: read before any card time
     let read = |path: &Path| {
-        if q3_direct || direct.is_none() {
+        if q3_direct {
             gaudium::engine::fp8_pack::read_q3_sites(path, &model_dir)
         } else {
             load_act_sites(path)
@@ -231,6 +301,9 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         return Err("the --check table has no scales".into());
     }
 
+    detected?;
+    // The selector, the checkpoint and the table agree: only now the global options take effect.
+    turn.begin()?;
     // (without texts of the caller: our own)
     let own = if id_files.is_empty() && text_files.is_empty() { gaudium::engine::first_scales::texts() } else { vec![] };
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
@@ -244,219 +317,115 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let mut engine: Box<dyn MeasuresScales> = match &direct {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some((flag, h6)) => match flag.as_str() {
-            "--mg-direct" => Box::new(gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?),
-            "--g4-direct" => gaudium::engine::gemma4::direct::calibrate(&cfg, h6)?,
-            "--q4-direct" => {
-                use gaudium::engine::qwen4::direct::{load_with_options, Options};
-                Box::new(load_with_options(&cfg, h6, None, Options::TOKEN)?)
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let engine = load_direct(&cfg, &selected)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let engine: Box<dyn MeasuresScales> = return Err("Direct requires Linux x86-64".into());
+    let (measured, table, rows, fit) = super::generate::run_and_close(engine, |engine| engine.teardown_status(), |engine| {
+        let mut rows = 0usize;
+        for (name, ids) in &prompts {
+            if gaudium::signals::term_requested() {
+                return Err("cancelled before every prompt was measured: no table written".into());
             }
-            _ => Box::new(gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?),
-        },
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Some(_) => return Err("the Direct engines require Linux x86-64".into()),
-        None => Box::new(load_engine(&cfg)?),
-    };
-    let mut rows = 0usize;
-    for (name, ids) in &prompts {
-        if gaudium::signals::term_requested() {
-            return Err("cancelled before every prompt was measured: no table written".into());
+            let report = engine.measure(ids, gaudium::signals::term_flag())?;
+            if report.stopped_by_cancel {
+                return Err("cancelled before every prompt was measured: no table written".into());
+            }
+            rows += ids.len();
+            report_fp8_calibration_progress(name, ids.len(), report.ttft_ms);
         }
-        let report = engine.measure(ids, gaudium::signals::term_flag())?;
-        if report.stopped_by_cancel {
-            return Err("cancelled before every prompt was measured: no table written".into());
+        let measured = engine
+            .measured()
+            .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
+        let table = measured.table();
+        if table.is_empty() {
+            return Err("calibration measured no site (prompts of one token run no prefill)".into());
         }
-        rows += ids.len();
-        report_fp8_calibration_progress(name, ids.len(), report.ttft_ms);
-    }
-    let measured = engine
-        .measured()
-        .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
-    let table = measured.table();
-    if table.is_empty() {
-        return Err("calibration measured no site (prompts of one token run no prefill)".into());
-    }
-    if let Some((path, (known, in_bf16))) = &known {
-        let (mut clips, missing) = measured.against(known);
-        // a site that stays in BF16 has no scale to clip at
-        clips.retain(|c| !in_bf16.contains(&c.site));
-        let lost = clips.iter().filter(|c| c.any()).count();
-        for c in clips.iter().filter(|c| verbose || c.any()) {
-            println!("[calibrate] {}: {} of {} values clip at k={} (largest {}, table {})", c.site, c.clipped, c.values, c.scale.k, c.amax, c.scale.amax);
+        let mut fit = String::new();
+        if let Some((path, (known, in_bf16))) = &known {
+            let (mut clips, missing) = measured.against(known);
+            // a site that stays in BF16 has no scale to clip at
+            clips.retain(|c| !in_bf16.contains(&c.site));
+            let lost = clips.iter().filter(|c| c.any()).count();
+            for c in clips.iter().filter(|c| verbose || c.any()) {
+                fit += &format!("[calibrate] {}: {} of {} values clip at k={} (largest {}, table {})\n", c.site, c.clipped, c.values, c.scale.k, c.amax, c.scale.amax);
+            }
+            fit += &format!("[calibrate] {}: {lost} of {} sites clip on these texts, {} measured sites have no scale\n", path.display(), clips.len(), missing.len());
+            if check.is_some() && (lost > 0 || !missing.is_empty()) {
+                // (the misfit is the result, whether or not its lines could be written)
+                let _ = tell(stdout, &fit);
+                return Err("the table does not fit these texts: calibrate again with texts like them".into());
+            }
         }
-        println!("[calibrate] {}: {lost} of {} sites clip on these texts, {} measured sites have no scale", path.display(), clips.len(), missing.len());
-        if check.is_some() {
-            return if lost == 0 && missing.is_empty() { Ok(()) } else { Err("the table does not fit these texts: calibrate again with texts like them".into()) };
-        }
-    }
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        Ok((measured, table, rows, fit))
+    })?;
+    // TODO(rusty-bends-overhaul): write a table or report success only after a clean Direct close.
+    tell(stdout, &fit).map_err(|e| format!("write the calibration report: {e}"))?;
+    if check.is_some() {
+        return Ok(());
     }
     let kept = measured.kept();
-    match source {
-        Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
-        None => store_act_scales(&out, &table, &kept, &framing),
-    }.map_err(|e| format!("write {}: {e}", out.display()))?;
-    if verbose {
-        for (site, a) in &table {
-            gaudium::engine::direct_left::tell(format_args!("[calibrate] {site} k={} amax={} rms={} lost={:.4}", a.k, a.amax, a.rms, measured.lost(site)));
-        }
+    let mut sites = String::new();
+    for (site, a) in table.iter().filter(|_| verbose) {
+        sites += &format!("[calibrate] {site} k={} amax={} rms={} lost={:.4}\n", a.k, a.amax, a.rms, measured.lost(site));
     }
+    let mut report = String::new();
     for site in &kept {
-        println!("[calibrate] {site}: the scale for its largest value ({}) turns {:.0} % of the others into zero: the layer's feed-forward block stays in BF16", table[site].amax, 100.0 * measured.lost(site));
+        report += &format!("[calibrate] {site}: the scale for its largest value ({}) turns {:.0} % of the others into zero: the layer's feed-forward block stays in BF16\n", table[site].amax, 100.0 * measured.lost(site));
     }
     let (kmin, kmax) = table.values().fold((i32::MAX, i32::MIN), |(lo, hi), a| {
         (lo.min(a.k), hi.max(a.k))
     });
-    println!(
-        "FP8 CALIBRATION OK: {} sites from {} prompts ({} rows), k in [{kmin}, {kmax}] -> {}",
+    report += &format!(
+        "FP8 CALIBRATION OK: {} sites from {} prompts ({rows} rows), k in [{kmin}, {kmax}] -> {}\n",
         table.len(),
         prompts.len(),
-        rows,
         out.display()
     );
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    match source {
+        Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
+        None => store_act_scales(&out, &table, &kept, &framing),
+    }.map_err(|e| format!("write {}: {e}", out.display()))?;
+    // TODO(rusty-bends-overhaul): no step behind the written table makes the run fail.
+    let _ = tell(stderr, &sites);
+    if let Err(e) = tell(stdout, &report) {
+        let _ = tell(stderr, &format!("[calibrate] {} is written, but not all of its report: {e}\n", out.display()));
+    }
     Ok(())
 }
 
-/// K/V calibration pass: a cold prefill of every given prompt on BF16 caches, after each of which
-/// the trunk's caches are read back for their per-head maxima (`core/kv_cache.rs`); writes the
-/// table an `--kv-cache fp8` load builds its scale tables from.
-pub(super) fn run_kv_calibrate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
-    let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
-    let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
-    let mut id_files: Vec<String> = Vec::new();
-    let mut text_files: Vec<String> = Vec::new();
-    let mut out: Option<PathBuf> = None;
-    let mut max_ctx: Option<u64> = None;
-    let mut precision = WeightPrecision::Auto;
-    let mut fp8_act: Option<PathBuf> = None;
-    let mut fp8_cache: Option<PathBuf> = None;
-    let mut cache_dir: Option<PathBuf> = None;
-    let mut no_cache = false;
-    let mut verbose = false;
+/// Writes `text` through to the end of `out`, past its buffer.
+fn tell(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
 
+/// Keep the command discoverable until Direct can produce and reload these tables. Its options
+/// are still read, so a request for help is told from a value, and nothing is set up.
+pub(super) fn run_kv_calibrate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
         if turn.reads(args, i) {
             return Ok(());
         }
-        match flag {
-            "--help" | "-h" => {}
-            "--kv-calibrate" => {}
-            "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
-            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
-            "--prompt-ids-file" => id_files.push(next_val(&mut i, "--prompt-ids-file")?),
-            "--prompt-file" => text_files.push(next_val(&mut i, "--prompt-file")?),
-            "--out" => out = Some(PathBuf::from(next_val(&mut i, "--out")?)),
-            "--max-ctx" => {
-                max_ctx = Some(
-                    next_val(&mut i, "--max-ctx")?
-                        .parse()
-                        .map_err(|_| "invalid --max-ctx".to_string())?,
-                );
+        match args[i].as_str() {
+            "--help" | "-h" | "--kv-calibrate" | "--no-cache" | "--verbose" | "-v" => {}
+            flag @ ("--model" | "--kernels" | "--prompt-ids-file" | "--prompt-file" | "--out" | "--max-ctx"
+            | "--precision" | "--fp8-act" | "--fp8-cache" | "--cache-dir") => {
+                i += 1;
+                if i == args.len() {
+                    return Err(format!("missing value for {flag}"));
+                }
             }
-            "--precision" => {
-                let s = next_val(&mut i, "--precision")?;
-                precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
-                })?;
-            }
-            "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
-            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
-            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
-            "--no-cache" => no_cache = true,
-            "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown --kv-calibrate argument '{other}'")),
         }
         i += 1;
     }
-    turn.begin()?;
-    let model_dir =
-        model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    let kernels_dir = kernels_dir
-        .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
-    let out = out.unwrap_or_else(|| gaudium::core::kv_cache::default_table_path(&model_dir));
-    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, vec![])?;
-    if prompts.is_empty() {
-        return Err("--kv-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
-    }
-
-    let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
-    cfg.max_ctx = calibration_ctx(max_ctx.unwrap_or(0), &prompts);
-    cfg.cache_dir = cache_dir;
-    cfg.no_cache = no_cache;
-    cfg.verbose = verbose;
-    cfg.precision = precision;
-    cfg.fp8_act = fp8_act;
-    cfg.fp8_cache = fp8_cache;
-    cfg.kv_calibrate = true;
-
-    gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = load_engine(&cfg)?;
-    let params = Qwen3GenParams {
-        max_new: 1,
-        stop_on_eos: false,
-        cache_prompt: false,
-        ..Qwen3GenParams::default()
-    };
-    let mut rows = 0usize;
-    for (name, ids) in &prompts {
-        if gaudium::signals::term_requested() {
-            return Err("cancelled before every prompt was measured: no table written".into());
-        }
-        let report = engine.generate_cancellable(
-            ids,
-            &params,
-            Some(gaudium::signals::term_flag()),
-            &mut |_| {},
-        )?;
-        if report.stopped_by_cancel {
-            return Err("cancelled before every prompt was measured: no table written".into());
-        }
-        engine.kv_measure(ids.len() as u64)?;
-        rows += ids.len();
-        eprintln!(
-            "[kv-calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
-            ids.len(),
-            report.ttft_ms
-        );
-    }
-    let mut table = engine
-        .kv_calibration()
-        .ok_or_else(|| "this model's engine has no K/V calibration pass".to_string())?;
-    let model_name = model_dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    table.notes.push(format!(
-        "model {model_name}, {} prompts, {rows} rows, weights {:?}",
-        prompts.len(),
-        precision
-    ));
-    table.note_texts(&framing);
-    table.store(&out)?;
-    if verbose {
-        for (l, a) in &table.layers {
-            eprintln!("[kv-calibrate] layer {l}: K {:?} V {:?}", a.k, a.v);
-        }
-    }
-    println!(
-        "KV CALIBRATION OK: {} layers from {} prompts ({} rows) -> {}",
-        table.layers.len(),
-        prompts.len(),
-        rows,
-        out.display()
-    );
-    Ok(())
+    turn.command()?;
+    Err("Direct K/V scale calibration and reload are pending (#785). No scale table was written".into())
 }
 
 /// The context of a calibration run: `asked` positions, or as many as its longest prompt needs, with
@@ -668,13 +637,10 @@ pub(super) fn hpu_smoke() -> Result<(), String> {
 }
 
 
-/// `gaudium --trim-cache --cache-max-gb <N> [--cache-dir <dir>] [--cache-keep-days <D>] [--dry-run]`:
-/// `Ok(false)` when a removal failed.
+/// Retired Synapse recipe-cache trim command.
+/// Parses its legacy flags so `--help` works and `--trim-cache` is only matched as a real flag,
+/// then refuses without running global front-option setup.
 pub(super) fn run_trim_cache(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
-    let mut dir: Option<PathBuf> = None;
-    let mut max_gb: Option<f64> = None;
-    let mut keep_days = recipe_trim::DEFAULT_KEEP_DAYS;
-    let mut dry_run = false;
     let mut i = 0usize;
     while i < args.len() {
         let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
@@ -687,32 +653,16 @@ pub(super) fn run_trim_cache(args: &[String], turn: &mut super::turn::Turn) -> R
             return Ok(true);
         }
         match args[i].as_str() {
-            "--help" | "-h" => {}
-            "--trim-cache" => {}
-            "--cache-dir" => dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
-            "--cache-max-gb" => {
-                max_gb = Some(parse_amount(&next_val(&mut i, "--cache-max-gb")?, "--cache-max-gb")?)
+            "--help" | "-h" | "--trim-cache" | "--dry-run" => {}
+            flag @ ("--cache-dir" | "--cache-max-gb" | "--cache-keep-days") => {
+                let _ = next_val(&mut i, flag)?;
             }
-            "--cache-keep-days" => {
-                keep_days = parse_amount(&next_val(&mut i, "--cache-keep-days")?, "--cache-keep-days")?
-            }
-            "--dry-run" => dry_run = true,
             other => return Err(format!("unknown --trim-cache flag '{other}'")),
         }
         i += 1;
     }
-    turn.begin()?;
-    let dir = dir
-        .or_else(|| RecipeCache::from_env().root().map(Path::to_path_buf))
-        .ok_or("missing --cache-dir <dir> (or GAUDIUM_RECIPE_CACHE)")?;
-    let max_gb = max_gb.ok_or("missing --cache-max-gb <N>")?;
-    let opts = recipe_trim::TrimOptions::from_gib_days(max_gb, keep_days, dry_run)?;
-    let rep = recipe_trim::trim(&dir, &opts).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for e in &rep.errors {
-        eprintln!("{e}");
-    }
-    println!("{}", rep.summary(&dir, &opts));
-    Ok(rep.errors.is_empty())
+    turn.command()?;
+    Err(super::direct::RETIRED_TRIM_CACHE.into())
 }
 
 /// `gaudium --make-cert <dir> [--cert-names <list>] [--cert-days <N>] [--cert-overwrite]`.
@@ -842,6 +792,23 @@ pub(super) fn run_make_cert(args: &[String], turn: &mut super::turn::Turn) -> Re
 
 
 pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
+    let mut stdout = std::io::stdout();
+    run_embed_with(
+        args,
+        turn,
+        &mut stdout,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        |cfg, h6| gaudium::engine::qwen3::direct::load(cfg, h6, None, false),
+    )
+}
+
+pub(super) fn run_embed_with(
+    args: &[String],
+    turn: &mut super::turn::Turn,
+    out: &mut impl Write,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    load_direct: impl FnOnce(&Qwen3Config, &Path) -> Result<Box<dyn GenEngine>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -855,43 +822,38 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut pooling: Option<gaudium::model_spec::PoolingType> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
-    let mut build_cache = false;
     let mut mock_engine = false;
     let mut verbose = false;
     let mut texts: Vec<String> = Vec::new();
-    let mut q3_h6: Option<PathBuf> = None;
+    let mut direct = super::direct::DirectArgs::default();
     let mut precision = WeightPrecision::Auto;
     let (mut fp8_act, mut fp8_cache) = (None, None);
-    let mut embed_flags = Vec::new();
+    let mut retired: Option<&'static str> = None;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
+    let mut options = super::arguments::Arguments::new(args, turn.explicit_task());
+    while let Some((flag, i)) = options.next() {
         if turn.reads(args, i) {
             return Ok(());
         }
-        embed_flags.push(flag);
+        if direct.read(&mut options, flag, false)? {
+            continue;
+        }
         match flag {
             "--help" | "-h" => {}
             "--embed" => {
-                if let Some(next) = args.get(i + 1) {
-                    if !next.starts_with('-') {
-                        texts.push(next.clone());
-                        i += 1;
-                    }
+                options.repeatable();
+                if let Some(text) = options.optional_text() {
+                    texts.push(text);
                 }
             }
-            "--prompt" => texts.push(next_val(&mut i, "--prompt")?),
-            "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
-            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
+            "--prompt" => {
+                options.repeatable();
+                texts.push(options.text()?);
+            }
+            "--model" => model_dir = Some(options.path()?),
+            "--kernels" => kernels_dir = Some(options.path()?),
             "--max-ctx" => {
-                let s = next_val(&mut i, "--max-ctx")?;
+                let s = options.value()?;
                 max_ctx = s
                     .parse::<u64>()
                     .ok()
@@ -899,7 +861,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --max-ctx '{s}'"))?;
             }
             "--embed-batch" => {
-                let s = next_val(&mut i, "--embed-batch")?;
+                let s = options.value()?;
                 let raw = s
                     .parse::<u64>()
                     .ok()
@@ -908,33 +870,51 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
                 embed_batch = gaudium::engine::embed::normalize_embed_batch(raw)?;
             }
             "--pooling" => {
-                let s = next_val(&mut i, "--pooling")?;
+                let s = options.value()?;
                 pooling = Some(gaudium::model_spec::PoolingType::parse(&s).ok_or_else(|| {
                     format!("invalid --pooling '{s}' (last, mean, cls)")
                 })?);
             }
-            "--q3-direct" => {
-                if q3_h6.replace(PathBuf::from(next_val(&mut i, "--q3-direct")?)).is_some() {
-                    return Err("duplicate --q3-direct".into());
-                }
-            }
             "--precision" => {
-                let s = next_val(&mut i, "--precision")?;
+                let s = options.value()?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
             }
-            "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
-            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
-            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
+            "--fp8-act" => fp8_act = Some(options.path()?),
+            "--fp8-cache" => fp8_cache = Some(options.path()?),
+            "--cache-dir" => cache_dir = Some(options.path()?),
             "--no-cache" => no_cache = true,
-            "--build-cache" => build_cache = true,
+            "--build-cache" => {
+                options.repeatable();
+                retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE);
+            }
             "--mock-engine" => mock_engine = true,
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown --embed flag '{other}'")),
         }
-        i += 1;
+        options.finish_option()?;
     }
-    turn.begin_with_flags(&embed_flags)?;
+    turn.command()?;
+    if let Some(msg) = retired {
+        return Err(msg.into());
+    }
+    direct.check_single()?;
+    if direct.configured() && mock_engine {
+        return Err("Direct embeddings have no mock engine".into());
+    }
+    if mock_engine && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
+        return Err("FP8 embedding weights require a Direct load".into());
+    }
+    if precision == WeightPrecision::Lbf16 {
+        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
+    }
+    let (task, live) = (turn.explicit_task(), !mock_engine);
+    if !task {
+        turn.begin_as(live)?;
+    }
 
+    if texts.is_empty() {
+        return Err("provide at least one --prompt <text> or --embed <text> input".into());
+    }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let kernels_dir = match kernels_dir {
@@ -945,6 +925,20 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
+    let selected = if mock_engine {
+        None
+    } else {
+        let target = DirectTarget::from_spec(&text, &spec)?;
+        let selected = direct.single(|| Ok(target))?;
+        selected.check(target)?;
+        if spec.family != gaudium::model_spec::ModelFamily::Qwen3 {
+            return Err("Direct embeddings require a dense Qwen3 checkpoint".into());
+        }
+        Some(selected)
+    };
+    if task {
+        turn.begin_as(live)?;
+    }
     let tok = text.tokenizer_for(&spec)?;
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
     cfg.max_ctx = max_ctx;
@@ -954,30 +948,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     cfg.embed_mode = true;
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = pooling;
-
-    if q3_h6.is_some() && (build_cache || mock_engine) {
-        return Err("--q3-direct has no recipes to build and no mock engine".into());
-    }
-    if q3_h6.is_some() {
-        gaudium::engine::option_support::check_direct_load(
-            &cfg,
-            gaudium::engine::option_support::DirectEngine::Qwen3Embed,
-        )?;
-    }
-    if q3_h6.is_none() && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
-        return Err("FP8 weights of an embedding model need --q3-direct".into());
-    }
-    if precision == WeightPrecision::Lbf16 {
-        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
-    }
     (cfg.precision, cfg.fp8_act, cfg.fp8_cache) = (precision, fp8_act, fp8_cache);
-    if build_cache {
-        return gaudium::engine::build_cache(&cfg, &[]);
-    }
-    if texts.is_empty() {
-        return Err("provide at least one --embed <text> input (or --build-cache)".into());
-    }
-
     let items: Vec<Vec<i32>> = texts
         .iter()
         .map(|t| text.encode_embedding_text(&tok, t))
@@ -992,25 +963,27 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     }
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if mock_engine {
+    let engine: Box<dyn GenEngine> = if mock_engine {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
-    } else if let Some(h6) = q3_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--q3-direct requires Linux x86-64".into()); }
     } else {
-        load_engine(&cfg)?
+        let selected = selected.ok_or("missing Direct embedding target")?;
+        gaudium::engine::option_support::check_direct_load(&cfg, selected.target.load_kind(true, false)?)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { load_direct(&cfg, &selected.h6)? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { return Err("Direct requires Linux x86-64".into()); }
     };
-    let report = engine.embed_batch(
-        &items,
-        &gaudium::engine::EmbedOpts {
-            pooling,
-            dimensions: None,
-            normalize: true,
-        },
-        None,
-    )?;
+    let report = super::generate::run_loaded_generation(engine, |engine| {
+        engine.embed_batch(
+            &items,
+            &gaudium::engine::EmbedOpts {
+                pooling,
+                dimensions: None,
+                normalize: true,
+            },
+            None,
+        )
+    })?;
     let model_id = model_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -1022,7 +995,8 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         report.prompt_tokens,
         false,
     );
-    println!("{json}");
+    // TODO(rusty-bends-overhaul): print embedding JSON only after engine drop and clean teardown.
+    writeln!(out, "{json}").map_err(|e| format!("write embeddings: {e}"))?;
     Ok(())
 }
 

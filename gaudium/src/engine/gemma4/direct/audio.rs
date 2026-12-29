@@ -693,11 +693,9 @@ impl DirectAudio {
         Ok(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect())
     }
 
-    /// Releases the programs, before the session closes.
-    pub(super) fn release(self, session: &mut DagSession) {
-        for program in self.sizes.into_iter().flat_map(|s| s.programs).chain(self.fetch) {
-            let _ = session.release(program);
-        }
+    /// Every program, to be released.
+    pub(super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        self.sizes.into_iter().flat_map(|s| s.programs).chain(self.fetch)
     }
 }
 
@@ -914,7 +912,7 @@ mod tests {
                 }
                 lowest = lowest.min(c[0]);
             }
-            encoder.release(session);
+            crate::engine::direct_prefix::release(session, encoder.all()).unwrap();
         });
         assert!(lowest > 0.99, "{lowest}");
     }
