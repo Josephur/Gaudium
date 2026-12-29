@@ -273,6 +273,33 @@ fn main() {
         }
         return;
     }
+    if arg.as_deref() == Some("fixture-list-fds-stderr") {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        let mut fds = open_fds();
+        fds.sort_unstable();
+        eprintln!("IN={input}");
+        for fd in fds {
+            eprintln!("{fd}");
+        }
+        return;
+    }
+    if arg.as_deref() == Some("fixture-closed-dup") {
+        closed_slot_dup_containment();
+        return;
+    }
+    if arg.as_deref() == Some("fixture-clone3-einval") {
+        clone3_fallback(22);
+        return;
+    }
+    if arg.as_deref() == Some("fixture-clone3-enosys") {
+        clone3_fallback(38);
+        return;
+    }
+    if arg.as_deref() == Some("fixture-clone3-eperm") {
+        clone3_fallback(1);
+        return;
+    }
     if arg.as_deref() == Some("fixture-old") {
         // Everything again on a kernel without PIDFD_GET_INFO (before Linux 6.13).
         // Direct clone3 returns both the PID and pidfd atomically in one step.
@@ -413,12 +440,16 @@ fn main() {
         .success());
     for case in [
         "fixture-closed",
+        "fixture-closed-dup",
         "fixture-reaped",
         "fixture-descriptors",
         "fixture-first",
         "fixture-signals",
         "fixture-concurrent",
         "fixture-old",
+        "fixture-clone3-einval",
+        "fixture-clone3-enosys",
+        "fixture-clone3-eperm",
     ] {
         assert!(Command::new("/proc/self/exe")
             .arg(case)
@@ -426,6 +457,7 @@ fn main() {
             .unwrap()
             .success());
     }
+    owned_stdio_containment();
     graceful();
     parent_death("fixture-parent");
     parent_death("fixture-parent-blocked");
@@ -537,6 +569,7 @@ fn main() {
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
+    fn dup(fd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
@@ -660,6 +693,197 @@ fn refuse(call: u32, second: Option<u32>, error: u32) {
         );
         assert_eq!(prctl(PR_SET_SECCOMP, FILTER, &program as *const Program), 0);
     }
+}
+
+#[cfg(not(test))]
+fn parse_fd_list(bytes: &[u8]) -> Vec<i32> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|l| l.trim().parse::<i32>().unwrap())
+        .collect()
+}
+
+/// Regression for P2: a non-CLOEXEC OwnedFd (such as one created with dup())
+/// redirected to stdin, stdout or stderr must not survive exec at its original
+/// descriptor number unless explicitly granted with inherit_fd(). Parent flags
+/// remain untouched across repeated launches.
+#[cfg(not(test))]
+fn owned_stdio_containment() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const F_GETFD: i32 = 1;
+    const FD_CLOEXEC: i32 = 1;
+
+    // 1. Non-CLOEXEC dup() redirected to stdin must not survive at source fd.
+    let dev_null = std::fs::File::open("/dev/null").unwrap();
+    let dup_in = unsafe { dup(dev_null.as_raw_fd()) };
+    assert!(dup_in >= 3);
+    assert_eq!(unsafe { fcntl(dup_in, F_GETFD) } & FD_CLOEXEC, 0);
+    // SAFETY: dup() returned a fresh owned descriptor.
+    let owned_in = unsafe { OwnedFd::from_raw_fd(dup_in) };
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("fixture-list-fds")
+        .stdin(Stdio::from(owned_in))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for _ in 0..2 {
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        let fds = parse_fd_list(&out.stdout);
+        assert!(fds.contains(&0));
+        assert!(!fds.contains(&dup_in));
+        // Parent's descriptor keeps its original non-CLOEXEC flag.
+        assert_eq!(unsafe { fcntl(dup_in, F_GETFD) } & FD_CLOEXEC, 0);
+    }
+    drop(cmd);
+
+    // 2. Explicit inherit_fd() grant on the same owned source survives once,
+    // then is contained again on a subsequent launch without a fresh grant.
+    let granted_fd = unsafe { dup(dev_null.as_raw_fd()) };
+    assert!(granted_fd >= 3);
+    assert_eq!(unsafe { fcntl(granted_fd, F_GETFD) } & FD_CLOEXEC, 0);
+    // SAFETY: dup() returned a fresh owned descriptor kept live inside `cmd`.
+    let granted_owned = unsafe { OwnedFd::from_raw_fd(granted_fd) };
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("fixture-list-fds")
+        .stdin(Stdio::from(granted_owned))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: granted_fd lives inside `cmd` through the spawn call.
+    unsafe { cmd.inherit_fd(granted_fd) };
+    let first = cmd.output().unwrap();
+    assert!(first.status.success());
+    let first_fds = parse_fd_list(&first.stdout);
+    assert!(first_fds.contains(&0));
+    assert!(first_fds.contains(&granted_fd));
+    let second = cmd.output().unwrap();
+    assert!(second.status.success());
+    let second_fds = parse_fd_list(&second.stdout);
+    assert!(second_fds.contains(&0));
+    assert!(!second_fds.contains(&granted_fd));
+    drop(cmd);
+
+    // 3. Non-CLOEXEC dup() redirected to stdout does not survive at source fd.
+    let (mut read_out, write_out) = std::io::pipe().unwrap();
+    let dup_out = unsafe { dup(write_out.as_raw_fd()) };
+    assert!(dup_out >= 3);
+    assert_eq!(unsafe { fcntl(dup_out, F_GETFD) } & FD_CLOEXEC, 0);
+    drop(write_out);
+    // SAFETY: dup() returned a fresh owned descriptor.
+    let owned_out = unsafe { OwnedFd::from_raw_fd(dup_out) };
+    let mut child = Command::new("/proc/self/exe")
+        .arg("fixture-list-fds")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(owned_out))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut captured = Vec::new();
+    read_out.read_to_end(&mut captured).unwrap();
+    assert!(child.wait().unwrap().success());
+    let out_fds = parse_fd_list(&captured);
+    assert!(out_fds.contains(&1));
+    assert!(!out_fds.contains(&dup_out));
+
+    // 4. Non-CLOEXEC dup() redirected to stderr does not survive at source fd.
+    let dup_err = unsafe { dup(dev_null.as_raw_fd()) };
+    assert!(dup_err >= 3);
+    assert_eq!(unsafe { fcntl(dup_err, F_GETFD) } & FD_CLOEXEC, 0);
+    // SAFETY: dup() returned a fresh owned descriptor.
+    let owned_err = unsafe { OwnedFd::from_raw_fd(dup_err) };
+    let out = Command::new("/proc/self/exe")
+        .arg("fixture-list-fds")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(owned_err))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err_fds = parse_fd_list(&out.stdout);
+    assert!(err_fds.contains(&2));
+    assert!(!err_fds.contains(&dup_err));
+}
+
+/// Regression for P2 when a non-CLOEXEC dup() lands on a vacant stdio slot (FD 1)
+/// and is redirected to stdin while stdout is left as Inherit.
+#[cfg(not(test))]
+fn closed_slot_dup_containment() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const F_GETFD: i32 = 1;
+    const FD_CLOEXEC: i32 = 1;
+    let (read_end, mut write_end) = std::io::pipe().unwrap();
+    write_end.write_all(b"ping").unwrap();
+    drop(write_end);
+    // SAFETY: isolated fixture that owns its standard output slot.
+    let _ = unsafe { close(1) };
+    let dup_on_1 = unsafe { dup(read_end.as_raw_fd()) };
+    assert_eq!(dup_on_1, 1);
+    assert_eq!(unsafe { fcntl(1, F_GETFD) } & FD_CLOEXEC, 0);
+    drop(read_end);
+    // SAFETY: dup() returned a fresh owned descriptor at slot 1.
+    let owned_1 = unsafe { OwnedFd::from_raw_fd(1) };
+    let out = Command::new("/proc/self/exe")
+        .arg("fixture-list-fds-stderr")
+        .stdin(Stdio::from(owned_1))
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("IN=ping"));
+    let fds: Vec<i32> = lines.map(|l| l.trim().parse::<i32>().unwrap()).collect();
+    assert!(fds.contains(&0));
+    assert!(fds.contains(&2));
+    assert!(!fds.contains(&1));
+}
+
+/// Regression for P1: when clone3 fails with EINVAL (Linux 5.4 without
+/// CLONE_CLEAR_SIGHAND), ENOSYS, or EPERM (seccomp environments blocking clone3),
+/// the legacy SYS_clone + CLONE_PIDFD fallback preserves atomic PID/pidfd
+/// identity, signal masks/dispositions, waiter behavior, zero-leak descriptor
+/// accounting, and concurrent safety.
+#[cfg(not(test))]
+fn clone3_fallback(error: u32) {
+    const CLONE3: u32 = 435;
+    unsafe { alarm(30) };
+    refuse(CLONE3, None, error);
+    // Confirm the seccomp filter actually injects the requested clone3 error.
+    let rc = unsafe { syscall(CLONE3 as i64, 0usize, 0usize) };
+    assert_eq!(rc, -1);
+    assert_eq!(
+        gaudium_both::c_error::last().raw_os_error(),
+        Some(error as i32)
+    );
+    assert!(Command::new("/bin/true").status().unwrap().success());
+    process_contract();
+    graceful();
+    owned_stdio_containment();
+    descriptors();
+    for case in [
+        "fixture-closed",
+        "fixture-closed-dup",
+        "fixture-reaped",
+        "fixture-first",
+        "fixture-signals",
+    ] {
+        assert!(Command::new("/proc/self/exe")
+            .arg(case)
+            .status()
+            .unwrap()
+            .success());
+    }
+    // Under ENOSYS, thread creation itself also falls back from clone3 to clone,
+    // so run the full concurrent multi-thread stress fixture on the fallback path.
+    if error == 38 {
+        assert!(Command::new("/proc/self/exe")
+            .arg("fixture-concurrent")
+            .status()
+            .unwrap()
+            .success());
+    }
+    parent_death("fixture-parent");
+    parent_death("fixture-parent-blocked");
 }
 
 /// Direct clone3 returns both the child's PID and its O_CLOEXEC pidfd without

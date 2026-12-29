@@ -1,8 +1,10 @@
 //! The Linux x86-64 process boundary. Launches go directly through `clone3`
-//! (`CLONE_VM | CLONE_VFORK | CLONE_PIDFD | CLONE_CLEAR_SIGHAND`) in
-//! `spawn_x86_64.S` so the kernel returns the child PID and its `O_CLOEXEC`
-//! process descriptor atomically without glibc `pidfd_spawn` descriptor leaks
-//! on failed execve.
+//! (`CLONE_VM | CLONE_VFORK | CLONE_PIDFD | CLONE_CLEAR_SIGHAND`), with an
+//! atomic fallback to legacy `clone` (`CLONE_VM | CLONE_VFORK | CLONE_PIDFD |
+//! SIGCHLD`) plus child-side caught-handler reset when `clone3` returns
+//! `ENOSYS`, `EINVAL` (Linux 5.4), or `EPERM`. Both paths return the child PID
+//! and its `O_CLOEXEC` process descriptor atomically without glibc `pidfd_spawn`
+//! descriptor leaks on failed execve.
 use super::bad_input;
 use crate::c_error::last as errno;
 use std::ffi::{c_char, CString};
@@ -28,15 +30,17 @@ struct SpawnPlan {
     stack_size: usize,
     dev_null: *const c_char,
     stdio: [i32; 3],
+    cloexec: [i32; 3],
     flags: u32,
     pidfd: i32,
     child_err: i32,
+    _pad: i32,
 }
 
 // TODO(rusty-bends-overhaul): SpawnPlan size, alignment and field offsets match spawn_x86_64.S.
 const _: () = {
     use std::mem::{align_of, offset_of, size_of};
-    assert!(size_of::<SpawnPlan>() == 96);
+    assert!(size_of::<SpawnPlan>() == 112);
     assert!(align_of::<SpawnPlan>() == 8);
     assert!(offset_of!(SpawnPlan, candidates) == 0);
     assert!(offset_of!(SpawnPlan, candidate_count) == 8);
@@ -48,9 +52,11 @@ const _: () = {
     assert!(offset_of!(SpawnPlan, stack_size) == 56);
     assert!(offset_of!(SpawnPlan, dev_null) == 64);
     assert!(offset_of!(SpawnPlan, stdio) == 72);
-    assert!(offset_of!(SpawnPlan, flags) == 84);
-    assert!(offset_of!(SpawnPlan, pidfd) == 88);
-    assert!(offset_of!(SpawnPlan, child_err) == 92);
+    assert!(offset_of!(SpawnPlan, cloexec) == 84);
+    assert!(offset_of!(SpawnPlan, flags) == 96);
+    assert!(offset_of!(SpawnPlan, pidfd) == 100);
+    assert!(offset_of!(SpawnPlan, child_err) == 104);
+    assert!(offset_of!(SpawnPlan, _pad) == 108);
 };
 
 #[repr(C, align(16))]
@@ -143,7 +149,18 @@ pub(super) fn start(
             return Err(bad_input());
         }
     }
-    let mut stdio = *stdio;
+    let orig_stdio = *stdio;
+    // Mark every original owned stdio source FD_CLOEXEC in the child unless
+    // that descriptor slot is itself a redirected stdio target (0..3). Runs
+    // before `pass` so an explicit `inherit_fd()` grant still survives exec.
+    // TODO(rusty-bends-overhaul): no ungranted owned stdio source survives exec at its original fd.
+    let mut cloexec = [-1i32; 3];
+    for (i, &orig) in orig_stdio.iter().enumerate() {
+        if orig >= 3 || ((0..3).contains(&orig) && orig_stdio[orig as usize] == -1) {
+            cloexec[i] = orig;
+        }
+    }
+    let mut stdio = orig_stdio;
     let mut copies = Vec::new();
     for source in &mut stdio {
         if (0..3).contains(source) {
@@ -175,9 +192,11 @@ pub(super) fn start(
         stack_size: std::mem::size_of::<ChildStack>(),
         dev_null: c"/dev/null".as_ptr(),
         stdio,
+        cloexec,
         flags,
         pidfd: -1,
         child_err: 0,
+        _pad: 0,
     };
     // SAFETY: all slices, strings, descriptor copies and child stack stay live
     // and pinned on this thread while CLONE_VFORK suspends it.

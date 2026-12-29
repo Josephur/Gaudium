@@ -1,10 +1,11 @@
-/* Direct Linux x86-64 clone3 + vfork + pidfd spawn boundary.
+/* Direct Linux x86-64 clone3 / clone + vfork + pidfd spawn boundary.
  *
  * Replaces glibc pidfd_spawn (which leaks the child pidfd on exec failure in
- * glibc 2.39) while retaining atomic child identity (PID + O_CLOEXEC pidfd from
- * one clone3 syscall), per-thread signal masking, CLONE_CLEAR_SIGHAND, stdio
- * and descriptor inheritance, PATH search, and zero libc/PLT/TLS/heap activity
- * in the CLONE_VM child.
+ * glibc 2.39) while retaining atomic child identity (PID + O_CLOEXEC pidfd),
+ * Linux 5.4 compatibility (fallback from clone3+CLONE_CLEAR_SIGHAND to legacy
+ * SYS_clone+CLONE_PIDFD when clone3 returns ENOSYS/EINVAL/EPERM), per-thread
+ * signal masking, owned stdio source CLOEXEC containment, explicit descriptor
+ * grants, PATH search, and zero libc/PLT/TLS/heap activity in the CLONE_VM child.
  *
  * System V AMD64 ABI:
  *   int64_t gaudium_linux_spawn(struct SpawnPlan *plan);
@@ -12,22 +13,24 @@
  * Returns:
  *   > 0 : child PID (plan->pidfd holds an O_CLOEXEC pidfd; plan->child_err is
  *         0 on successful execve or positive errno if child setup/exec failed).
- *   < 0 : -errno from rt_sigprocmask or clone3 (no child or pidfd created).
+ *   < 0 : -errno from rt_sigprocmask, clone3, or clone (no child or pidfd created).
  *
  * struct SpawnPlan offsets (checked in linux.rs and tools/rattle/native):
- *   0  : const char *const *candidates
- *   8  : size_t             candidate_count
- *   16 : const char *const *argv
- *   24 : const char *const *envp
- *   32 : const int32_t     *pass
- *   40 : size_t             pass_len
- *   48 : uint8_t           *stack        (lowest address, 16-byte aligned)
- *   56 : size_t             stack_size   (multiple of 16)
- *   64 : const char        *dev_null
- *   72 : int32_t            stdio[3]     (-1 inherit, -2 /dev/null, >=3 dup2 src)
- *   84 : uint32_t           flags        (bit 0: PATH search, bit 1: waiter SIGTERM)
- *   88 : int32_t            pidfd        (out, initialized to -1)
- *   92 : int32_t            child_err    (out, initialized to 0)
+ *   0   : const char *const *candidates
+ *   8   : size_t             candidate_count
+ *   16  : const char *const *argv
+ *   24  : const char *const *envp
+ *   32  : const int32_t     *pass
+ *   40  : size_t             pass_len
+ *   48  : uint8_t           *stack        (lowest address, 16-byte aligned)
+ *   56  : size_t             stack_size   (multiple of 16)
+ *   64  : const char        *dev_null
+ *   72  : int32_t            stdio[3]     (-1 inherit, -2 /dev/null, >=3 dup2 src)
+ *   84  : int32_t            cloexec[3]   (>=0: mark FD_CLOEXEC in child before pass)
+ *   96  : uint32_t           flags        (bit 0: PATH search, bit 1: waiter SIGTERM)
+ *   100 : int32_t            pidfd        (out, initialized to -1)
+ *   104 : int32_t            child_err    (out, initialized to 0)
+ *   108 : int32_t            _pad
  */
 .text
 .p2align 4
@@ -56,18 +59,19 @@ gaudium_linux_spawn:
     js    .Lreturn
 
     movq  72(%rsp), %r13            /* child_mask = saved_mask */
-    testl $2, 84(%r12)              /* FLAG_WAITER */
+    testl $2, 96(%r12)              /* FLAG_WAITER */
     jz    .Lmask_ready
     andq  $~(1 << 14), %r13         /* unblock SIGTERM (signal 15 -> bit 14) */
 .Lmask_ready:
 
-    /* Populate struct clone_args (64 bytes, CLONE_ARGS_SIZE_VER0).
+    /* Fast path (Linux >= 5.5): clone3 with CLONE_CLEAR_SIGHAND.
      * flags = CLONE_VM (0x100) | CLONE_PIDFD (0x1000) | CLONE_VFORK (0x4000)
      *       | CLONE_CLEAR_SIGHAND (1ULL << 32)
      */
+    xorl  %r14d, %r14d              /* 0 = kernel cleared caught handlers */
     movabsq $0x0000000100005100, %rax
     movq  %rax, 0(%rsp)             /* flags */
-    leaq  88(%r12), %rax            /* &plan->pidfd */
+    leaq  100(%r12), %rax           /* &plan->pidfd */
     movq  %rax, 8(%rsp)             /* pidfd */
     xorl  %eax, %eax
     movq  %rax, 16(%rsp)            /* child_tid = 0 */
@@ -85,7 +89,35 @@ gaudium_linux_spawn:
     syscall
     testq %rax, %rax
     jz    .Lchild
+    jns   .Lparent_done
 
+    /* Linux 5.4 (CLONE_CLEAR_SIGHAND -> EINVAL) or environments blocking
+     * clone3 (ENOSYS / EPERM): fall back to legacy SYS_clone with CLONE_PIDFD
+     * (Linux 5.2+) and clear caught handlers in the child before unmasking.
+     */
+    cmpq  $-38, %rax                /* -ENOSYS */
+    je    .Lclone_fallback
+    cmpq  $-22, %rax                /* -EINVAL */
+    je    .Lclone_fallback
+    cmpq  $-1, %rax                 /* -EPERM */
+    jne   .Lparent_done
+
+.Lclone_fallback:
+    movl  $-1, 100(%r12)            /* keep plan->pidfd reset before retry */
+    movl  $1, %r14d                 /* 1 = child resets caught handlers */
+    movl  $56, %eax                 /* SYS_clone */
+    /* CLONE_VM (0x100) | CLONE_PIDFD (0x1000) | CLONE_VFORK (0x4000) | SIGCHLD (17) */
+    movl  $0x5111, %edi
+    movq  48(%r12), %rsi            /* plan->stack */
+    addq  56(%r12), %rsi            /* child stack top (x86-64 grows down) */
+    leaq  100(%r12), %rdx           /* ptid = &plan->pidfd (CLONE_PIDFD) */
+    xorl  %r10d, %r10d              /* ctid = 0 */
+    xorl  %r8d, %r8d                /* tls = 0 */
+    syscall
+    testq %rax, %rax
+    jz    .Lchild
+
+.Lparent_done:
     /* Parent path: restore this thread's signal mask unconditionally. */
     movq  %rax, %rbx
     movl  $14, %eax                 /* SYS_rt_sigprocmask */
@@ -105,19 +137,62 @@ gaudium_linux_spawn:
     popq  %rbx
     ret
 
-    /* Child path: runs on child_stack with all signals blocked and caught
-     * handlers already cleared to SIG_DFL by CLONE_CLEAR_SIGHAND. Only raw
-     * Linux syscalls execute here: no libc, no PLT, no TLS, no allocator.
+    /* Child path: runs on child_stack with all signals blocked. Only raw Linux
+     * syscalls execute here: no libc, no PLT, no TLS, no allocator.
+     * Stack layout (80 bytes, 16-byte aligned):
+     *   0..32  : kernel_sigaction dfl_act (all zeros = SIG_DFL)
+     *   32..40 : child_mask
+     *   48..80 : kernel_sigaction old_act (used on SYS_clone fallback)
      */
 .Lchild:
-    subq  $48, %rsp
+    subq  $80, %rsp
     xorl  %eax, %eax
-    movq  %rax, 0(%rsp)             /* kernel_sigaction.sa_handler = SIG_DFL */
-    movq  %rax, 8(%rsp)             /* sa_flags = 0 */
-    movq  %rax, 16(%rsp)            /* sa_restorer = 0 */
-    movq  %rax, 24(%rsp)            /* sa_mask = 0 */
+    movq  %rax, 0(%rsp)             /* dfl_act.sa_handler = SIG_DFL */
+    movq  %rax, 8(%rsp)             /* dfl_act.sa_flags = 0 */
+    movq  %rax, 16(%rsp)            /* dfl_act.sa_restorer = 0 */
+    movq  %rax, 24(%rsp)            /* dfl_act.sa_mask = 0 */
     movq  %r13, 32(%rsp)            /* child_mask */
 
+    /* Without CLONE_CLEAR_SIGHAND, reset every caught handler (1..=64) to
+     * SIG_DFL while signals remain blocked, preserving SIG_IGN dispositions.
+     */
+    testl %r14d, %r14d
+    jz    .Lsig_fixed
+    movl  $1, %ebx
+.Lclear_sighand_loop:
+    cmpl  $9, %ebx                  /* SIGKILL */
+    je    .Lclear_sighand_next
+    cmpl  $19, %ebx                 /* SIGSTOP */
+    je    .Lclear_sighand_next
+    cmpl  $13, %ebx                 /* SIGPIPE (reset unconditionally below) */
+    je    .Lclear_sighand_next
+    movl  $13, %eax                 /* SYS_rt_sigaction */
+    movl  %ebx, %edi
+    xorl  %esi, %esi                /* act = NULL (query) */
+    leaq  48(%rsp), %rdx            /* oldact */
+    movl  $8, %r10d                 /* sigsetsize = 8 */
+    syscall
+    cmpq  $-22, %rax                /* -EINVAL */
+    je    .Lclear_sighand_next
+    testq %rax, %rax
+    js    .Lchild_err_rax
+    movq  48(%rsp), %rax            /* oldact.sa_handler */
+    cmpq  $1, %rax                  /* SIG_DFL (0) or SIG_IGN (1) -> keep */
+    jbe   .Lclear_sighand_next
+    movl  $13, %eax                 /* SYS_rt_sigaction */
+    movl  %ebx, %edi
+    movq  %rsp, %rsi                /* &dfl_act */
+    xorl  %edx, %edx                /* oldact = NULL */
+    movl  $8, %r10d                 /* sigsetsize = 8 */
+    syscall
+    testq %rax, %rax
+    js    .Lchild_err_rax
+.Lclear_sighand_next:
+    incl  %ebx
+    cmpl  $64, %ebx
+    jbe   .Lclear_sighand_loop
+
+.Lsig_fixed:
     /* Reset SIGPIPE (13) to SIG_DFL even when ignored by the parent. */
     movl  $13, %eax                 /* SYS_rt_sigaction */
     movl  $13, %edi                 /* SIGPIPE */
@@ -129,7 +204,7 @@ gaudium_linux_spawn:
     js    .Lchild_err_rax
 
     /* For queue waiters (FLAG_WAITER), also reset SIGTERM (15) to SIG_DFL. */
-    testl $2, 84(%r12)
+    testl $2, 96(%r12)
     jz    .Lstdio_start
     movl  $13, %eax                 /* SYS_rt_sigaction */
     movl  $15, %edi                 /* SIGTERM */
@@ -196,6 +271,44 @@ gaudium_linux_spawn:
     cmpl  $3, %ebx
     jb    .Lstdio_loop
 
+    /* Mark original owned stdio sources FD_CLOEXEC in the child only so a
+     * non-CLOEXEC OwnedFd (e.g. from dup()) cannot survive exec at its source
+     * slot. Runs before pass so explicit inherit_fd() grants remain open.
+     */
+    xorl  %ebx, %ebx
+.Lcloexec_loop:
+    movl  84(%r12,%rbx,4), %r13d    /* plan->cloexec[i] */
+    testl %r13d, %r13d
+    js    .Lcloexec_next
+.Lcloexec_getfd:
+    movl  $72, %eax                 /* SYS_fcntl */
+    movl  %r13d, %edi
+    movl  $1, %esi                  /* F_GETFD */
+    xorl  %edx, %edx
+    syscall
+    cmpq  $-4, %rax                 /* -EINTR */
+    je    .Lcloexec_getfd
+    testq %rax, %rax
+    js    .Lchild_err_rax
+    testq $1, %rax                  /* already FD_CLOEXEC? */
+    jnz   .Lcloexec_next
+    orq   $1, %rax                  /* set FD_CLOEXEC */
+    movq  %rax, %r8
+.Lcloexec_setfd:
+    movl  $72, %eax                 /* SYS_fcntl */
+    movl  %r13d, %edi
+    movl  $2, %esi                  /* F_SETFD */
+    movq  %r8, %rdx
+    syscall
+    cmpq  $-4, %rax                 /* -EINTR */
+    je    .Lcloexec_setfd
+    testq %rax, %rax
+    js    .Lchild_err_rax
+.Lcloexec_next:
+    incl  %ebx
+    cmpl  $3, %ebx
+    jb    .Lcloexec_loop
+
     /* Clear FD_CLOEXEC on explicitly granted descriptors in the child only. */
     movq  32(%r12), %r14            /* plan->pass */
     movq  40(%r12), %r15            /* plan->pass_len */
@@ -248,7 +361,7 @@ gaudium_linux_spawn:
     movq  8(%r12), %r15             /* plan->candidate_count */
     xorl  %ebx, %ebx
     movl  $2, %r13d                 /* default ENOENT */
-    movl  84(%r12), %r8d            /* plan->flags */
+    movl  96(%r12), %r8d            /* plan->flags */
 .Lexec_loop:
     cmpq  %r15, %rbx
     jae   .Lchild_err_r13
@@ -290,7 +403,7 @@ gaudium_linux_spawn:
     jnz   .Lchild_store_err
     movl  $5, %r13d                 /* EIO fallback */
 .Lchild_store_err:
-    movl  %r13d, 92(%r12)
+    movl  %r13d, 104(%r12)          /* plan->child_err */
     movl  $60, %eax                 /* SYS_exit */
     movl  $127, %edi
     syscall
