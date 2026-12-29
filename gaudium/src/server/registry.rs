@@ -554,6 +554,13 @@ fn restore_lines(
                 Load::Formats(_) => slot.1 = true,
             }
         }
+        // A CLI alias has no registration line. If its last override disappeared,
+        // check its defaults with the other loads once all owners have been bound.
+        for model in &cfg.models {
+            if accepted_loads.contains_key(&model.id) && !models.iter().any(|(id, ..)| id == &model.id) {
+                models.push((model.id.clone(), None, None));
+            }
+        }
     }
     let removed_load_for = |id: &str, has_ctx: bool, has_fmt: bool| -> (bool, bool) {
         if !trial {

@@ -263,7 +263,7 @@
     "--parallel",
     "4",
     "--max-ctx",
-    "8192",
+    "16384",
     "--draft-model",
     "Qwen3-8B={models}/Qwen3-8B-DSpine-b16"
    ],
