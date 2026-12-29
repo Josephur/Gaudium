@@ -492,16 +492,15 @@ fn decide_direct(
     Ok(off)
 }
 
-/// Pre-card load-option check for a standalone Direct engine (`--*-direct` CLI loads): refuses
-/// unsupported Wave/graph-only options upfront before acquiring the card, or records them off when
-/// serving several models.
-// TODO(rusty-bends-overhaul): standalone Direct CLI loads never open the card with an unsupported
-// LoadOption silently ignored.
+/// Pre-card load-option check for a standalone Direct engine (`--*-direct` CLI / `DirectLoad`
+/// loads): always refuses unsupported Wave/graph-only options upfront before acquiring the card
+/// (multi-model server routes use [`check_direct_served`]).
+// TODO(rusty-bends-overhaul): standalone Direct loads never open the card with an unsupported
+// LoadOption silently ignored, regardless of process-global multi-model server state.
 pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(), String> {
     let asked = asked(cfg)?;
-    for (o, why) in decide_direct(engine, cfg, &asked, crate::nic::options::several_models())? {
-        crate::nic::options::note_off(o.flag(), why.to_string());
-    }
+    let _ = decide_direct(engine, cfg, &asked, false)?;
+    cfg.step.check_direct_step_flags(engine.label())?;
     Ok(())
 }
 

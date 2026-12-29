@@ -26,6 +26,31 @@ fn profile(moe: bool) -> WorkerProfile {
     WorkerProfile { environment: if moe { Environment::Routed } else { Environment::Stock }, ..PROFILE }
 }
 
+/// The options several lanes of the Qwen3 family take. They also keep an FP8 K/V. An FP8 checkpoint takes
+/// its scales without `--precision`, as it does on one lane. They draft with the block drafters of one lane
+/// and read images.
+// TODO(rusty-bends-overhaul): every format and drafter that passes reaches the worker.
+pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
+    use crate::{engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod}, verified::KvDtype};
+    if !cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DSpine { .. } | SpecMethod::DFlash2 { .. })) {
+        return Err("the Direct Qwen3 batch drafts with DSpine or DFlash2 only".into());
+    }
+    let kv_dtype = if cfg.kv_dtype == KvDtype::KvFp8 { KvDtype::KvBf16 } else { cfg.kv_dtype };
+    let scales = cfg.fp8_act.is_some() || cfg.fp8_cache.is_some();
+    let native = cfg.precision == WeightPrecision::Auto && scales && crate::engine::model_spec(&cfg.model_dir)?.fp8_quantized;
+    let precision = if native { WeightPrecision::Fp8 } else { cfg.precision };
+    // (the owner of the lanes refuses FP8 values that its model does not take)
+    direct_batch_worker::lanes_options(&EngineConfig { kv_dtype, kv_fp8_values: None, precision, spec: None, vision_max_patches: 0, ..cfg.clone() }, false, true)
+}
+
+/// What a start of several lanes is refused for before its worker is started: the options its worker is
+/// not told ([`options`]) and what the owner admits ([`engine::admit_load`]). `nic`: whether it is given a
+/// staged NIC profile.
+pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool) -> Reply<()> {
+    options(cfg)?;
+    engine::admit_load(cfg, nic)
+}
+
 /// Starts the worker of several lanes, on the staged NIC profile `nic` if one is given.
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
@@ -34,6 +59,7 @@ pub(crate) fn start_with_grant(
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
+    options(cfg)?;
     let vision = engine::vision(cfg)?;
     let images = vision.is_some();
     // (the worker keeps the positions and has the shelves it is told, and the resolved HBM cap when placed by PCI)

@@ -86,7 +86,7 @@ decoder=$(tools/rattle/native decoder-check)
 
 This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
 
-The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
+The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete. `packaging/engine.py` holds the choice of the release executable and the way back ([releasing](releasing.md#the-choice-of-the-release-executable)).
 
 ## Native checkpoint tool
 
@@ -490,6 +490,10 @@ Usage:
   gaudium --help | -h                       Print the command overview
   gaudium --help-all                        Print this full reference
   gaudium --version | -V                    Print the version (and the commit of a release build)
+  gaudium --child-contract                  Print the contract of this build's worker and
+                                            calibration entries. A program that links Gaudium
+                                            asks the gaudium program it names with this
+                                            (GAUDIUM_CHILD_PROGRAM) before it starts a worker
 
 Options for every mode (first, before the mode, in any order:
 gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
@@ -1588,6 +1592,15 @@ Engine environment variables:
   GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for
                         --cards: {pci} and {module} in it stand for the card's address
                         and module number, and the program follows it (no default)
+  GAUDIUM_CHILD_PROGRAM  For a program that links Gaudium as a library: the absolute path
+                        of the gaudium program of the same build, which runs that
+                        program's workers, FP8 calibration and video decoder in processes
+                        of their own. A load that needs one and has no such program is
+                        refused before anything starts. gaudium itself runs them and
+                        reads no such variable (no default)
+  GAUDIUM_CHILD_CONTRACT_PROBE  Not a setting: Gaudium sets it for the one process it
+                        asks with --child-contract, so a program that is not gaudium and
+                        loads a model there is refused instead of asking itself again
   GAUDIUM_CARD_BOARD    A file in host memory, new for every start, over which 2 to 8
                         processes on a card each read the prompt of --generate
                         --q4-direct together, block by block in turn. All get the same
@@ -1713,7 +1726,8 @@ Engine environment variables:
                         prints the tensor shapes of a node it refuses
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
-                        version (release builds set it; unset = the version alone)
+                        version (release builds set it; unset = the version alone).
+                        A native OpenRattle build also names OpenRattle there
 SDK environment variables the engine reads and completes:
   GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries
                         already there and adds the SDK's TPC kernel library
@@ -3189,6 +3203,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
+| `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
 | `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
 | `GAUDIUM_FIRST_SCALES_OUTPUT_TEST` | `engine::first_scales::tests::a_measured_table_gets_its_name_only_after_a_run_that_ended_well` | Set by the test for the processes that stand for a calibration: how each ends, and the table's place. |

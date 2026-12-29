@@ -93,9 +93,59 @@ pub fn clear_left_if(place: &Path, prefix: &str, remove: impl Fn(&Path) -> bool)
     }
 }
 
+/// Verifies that `probe`'s folder supports hard links by linking `src` to `probe` and removing
+/// `probe`. On failure, returns an error that names the folder.
+// TODO(rusty-bends-overhaul): no probe link remains after success, and failure names the folder.
+pub fn check_hard_links(src: &Path, probe: &Path) -> io::Result<()> {
+    check_hard_links_with(src, probe, |from, to| fs::hard_link(from, to))
+}
+
+/// [`check_hard_links`] with an injected link operation for host tests.
+pub fn check_hard_links_with(
+    src: &Path,
+    probe: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    link(src, probe).map_err(|e| {
+        let dir = probe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        io::Error::new(
+            e.kind(),
+            format!("folder {} does not support hard links: {e}", dir.display()),
+        )
+    })?;
+    let _ = fs::remove_file(probe);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_hard_links_reports_folder_and_cleans_probe() {
+        let place = std::env::temp_dir().join(format!("gaudium-hardlink-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&place);
+        fs::create_dir_all(&place).unwrap();
+        let src = place.join("src");
+        let probe = place.join("probe");
+        fs::write(&src, "ok").unwrap();
+
+        check_hard_links(&src, &probe).unwrap();
+        assert!(!probe.exists(), "probe link must be removed after check");
+
+        let err = check_hard_links_with(&src, &probe, |_, _| {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "operation not supported"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains(&place.display().to_string()), "{err}");
+        assert!(err.to_string().contains("hard links"), "{err}");
+
+        fs::remove_dir_all(&place).unwrap();
+    }
 
     #[test]
     fn folders_made_while_others_clear_up_stay_until_they_are_dropped() {

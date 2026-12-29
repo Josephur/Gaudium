@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -519,7 +520,11 @@ sys.stdin.readline()
             ("print('place order 1,0,2 refused: invalid issue at 0, source 1')",
              "The Direct planner disagrees and reports an unmet dependency of operation 1"),
             # In one piece with the reply or after it.
-            ("good(); print('extra')", "extra\\n'"),
+            ("good(); print('extra')",
+             re.compile(r"(?:extra Direct planner output: b'extra\\n'|unexpected Direct planner reply: b'place order 1,0,2 at 1,0,2\\nextra(?:\\n)?')")),
+            # Split extra output after the reply is still collected whole by finish().
+            ("good(); time.sleep(0.02); os.write(1, b'ex'); time.sleep(0.02); os.write(1, b'tra\\n')",
+             "extra Direct planner output: b'extra\\n'"),
             ("good(); sys.exit(1)", "Direct planner exited with status 1"),
             # The command's own pipes would stay open if this descendant outlived it.
             ("descendant(); print('bad request')", "unexpected Direct planner reply: b'bad request\\n'"),
@@ -529,7 +534,10 @@ sys.stdin.readline()
                 if action is None:
                     (self.temp/"peer").unlink()
                 err = run("order", cap, TOOLS/"rapid_lib/example_order.py", "--out", dest, success=False)
-                self.assertIn(error, err)
+                if isinstance(error, re.Pattern):
+                    self.assertRegex(err, error)
+                else:
+                    self.assertIn(error, err)
                 self.assertFalse(dest.exists())
 
     def test_a_failed_planner_preserves_the_first_unmet_dependency(self):

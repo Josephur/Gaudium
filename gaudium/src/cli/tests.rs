@@ -190,7 +190,7 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
         let (mut stdout, mut stderr) = (told(stdout), told(stderr));
         let mut turn = super::Turn::new(None, Default::default(), |_, _| {});
         let result = turn.offer(&["--fp8-calibrate"], |turn| {
-            super::commands::run_fp8_calibrate_with(&args, turn, (&mut stdout, &mut stderr), |cfg, _| {
+            super::commands::run_fp8_calibrate_with(&args, turn, (&mut stdout, &mut stderr), |_, cfg| {
                 assert!(cfg.fp8_calibrate);
                 let engine: Box<dyn GenEngine> = Box::new(Measurer {
                     spec: spec.clone(), work, close_error, teardown: teardown.clone(), closed: closed.clone(),
@@ -541,12 +541,12 @@ fn q4_cli_checkpoint(label: &str) -> std::path::PathBuf {
 fn generate_with(
     task: Option<super::Task>,
     args: &[String],
-    load: impl FnOnce(
-        &Qwen3Config, &Path, Qwen4Options, Option<&Path>, Option<&Path>,
-    ) -> Result<Box<dyn GenEngine>, String>,
+    load: impl FnOnce(&gaudium::engine::DirectLoad, &Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
 ) -> Result<(), String> {
     let mut turn = super::Turn::new(task, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
-    turn.offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, load))
+    turn.offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, |direct, cfg, _, _, _| {
+        load(direct, cfg).map(gaudium::engine::DirectOpened::Engine)
+    }))
         .expect("the line names --generate")
 }
 
@@ -573,7 +573,7 @@ fn q4_direct_checks_the_score_parent_before_the_model_loader() {
             "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
         ].map(str::to_owned);
         for task in GENERATE_FORMS {
-            let error = generate_with(task, &args, |_, _, _, _, _| Err("model loader reached".into())).unwrap_err();
+            let error = generate_with(task, &args, |_, _| Err("model loader reached".into())).unwrap_err();
             assert!(error.contains(expected), "{}: {error}", scores.display());
             if expected != "model loader reached" {
                 assert!(error.contains("--score-rows") && error.contains("parent"), "{error}");
@@ -581,6 +581,40 @@ fn q4_direct_checks_the_score_parent_before_the_model_loader() {
             assert!(!scores.exists());
         }
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q4_direct_refuses_unwritable_score_rows_folder_before_loading() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = q4_cli_checkpoint("score-ro-parent");
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let ro = dir.join("readonly");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let scores = ro.join("rows.bin");
+
+    // Root bypasses 0555 DAC bits, so only assert when unprivileged.
+    let probe = ro.join(".probe");
+    let unwritable = std::fs::File::create_new(&probe).is_err();
+    let _ = std::fs::remove_file(&probe);
+    if unwritable {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--h6", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        ].map(str::to_owned);
+        for task in GENERATE_FORMS {
+            let error = generate_with(task, &args, |_, _| {
+                panic!("model loader reached with unwritable --score-rows folder");
+            }).unwrap_err();
+            assert!(error.contains("--score-rows"), "{error}");
+            assert!(!scores.exists());
+        }
+    }
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -603,7 +637,7 @@ fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
             "--sampling", sampling, "--max-new", "1",
         ].map(str::to_owned);
         for task in GENERATE_FORMS {
-            let error = generate_with(task, &args, |_, _, _, _, _| {
+            let error = generate_with(task, &args, |_, _| {
                 panic!("model loader reached for {expected}");
             }).unwrap_err();
             assert!(error.contains("--score-rows") && error.contains(expected), "{error}");
@@ -708,7 +742,7 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
             "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
             "--temperature", "0.7", "--sampling", "0", "--max-new", "2", "--max-ctx", ctx,
         ].map(str::to_owned);
-        generate_with(task, &args, |cfg, _, _, _, _| {
+        generate_with(task, &args, |_, cfg| {
             Ok(Box::new(Scorer {
                 spec: spec.clone(),
                 destination: scores.clone(),
@@ -878,7 +912,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
     };
     let run = |task, more: &[&str], fault| {
         let replies = Arc::new(Mutex::new(Vec::new()));
-        let done = generate_with(task, &command(more), |_, _, _, _, _| {
+        let done = generate_with(task, &command(more), |_, _| {
             Ok(Box::new(Runner { spec: spec.clone(), fault, replies: replies.clone(), teardown: Arc::default() }))
         });
         let replies = replies.lock().unwrap().clone();
@@ -960,7 +994,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
             (&over, &[], 64, 65),
         ] {
             let args = command(&[&["--force-tokens-file", reference.as_str()][..], more].concat());
-            let error = generate_with(task, &args, |_, _, _, _, _| {
+            let error = generate_with(task, &args, |_, _| {
                 panic!("model loader reached with a budget of {budget}");
             }).unwrap_err();
             let expected = format!("--score-rows: --max-new {budget} ends inside the reference of {need} tokens");
@@ -982,7 +1016,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
         // Without a score file a short budget still runs, and cuts the reference short.
         let (at, args) = (Arc::new(Mutex::new(Vec::new())), command(&["--force-tokens-file", &two, "--max-new", "1"]));
         let unscored: Vec<String> = args.iter().filter(|a| *a != "--score-rows" && *a != scores.to_str().unwrap()).cloned().collect();
-        generate_with(task, &unscored, |_, _, _, _, _| {
+        generate_with(task, &unscored, |_, _| {
             Ok(Box::new(Runner { spec: spec.clone(), fault: Fault::None, replies: at.clone(), teardown: Arc::default() }))
         }).unwrap();
         assert_eq!(*at.lock().unwrap(), [[7]]);
@@ -1059,10 +1093,10 @@ fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
                 args[5] = format!("{selector}={value}");
             }
             let calls = Arc::new(Mutex::new(Vec::new()));
-            generate_with(task, &args, |cfg, h6, options, readout, nic| {
-                assert_eq!(h6, Path::new("unused-h6"));
-                assert_eq!(options, Qwen4Options::TOKEN);
-                assert!(readout.is_none() && nic.is_none());
+            generate_with(task, &args, |load, cfg| {
+                assert_eq!(load.h6.as_deref(), Some(Path::new("unused-h6")));
+                assert_eq!(load.specializations.qwen4_options, Some(Qwen4Options::TOKEN));
+                assert!(load.specializations.qwen4_save_readout.is_none() && load.nic.is_none());
                 assert_eq!(cfg.kv_dtype, KvBf16);
                 assert_eq!(cfg.kv_fp8_values, Some(mixed));
                 Ok(Box::new(Recorder { spec: spec.clone(), calls: calls.clone(), teardown: Arc::default() }))
@@ -1124,7 +1158,7 @@ fn q4_save_readout_and_g4_check_reject_unsupported_combinations_before_loading()
         ];
         args.extend(extra.into_iter().map(str::to_owned));
         for task in GENERATE_FORMS {
-            let error = generate_with(task, &args, |_, _, _, _, _| {
+            let error = generate_with(task, &args, |_, _| {
                 panic!("model loader reached for {expected}");
             }).unwrap_err();
             assert!(error.contains(expected), "{error}");
@@ -1981,7 +2015,7 @@ fn qwen4_direct_refuses_repeat_with_force_tokens_before_loading() {
         ];
         args.extend(extra.into_iter().map(str::to_owned));
         for task in GENERATE_FORMS {
-            let err = generate_with(task, &args, |_, _, _, _, _| {
+            let err = generate_with(task, &args, |_, _| {
                 panic!("Qwen4 Direct must refuse --repeat with --force-tokens-file before loading");
             })
             .unwrap_err();

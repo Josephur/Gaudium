@@ -74,7 +74,7 @@ fn beside(table: &Path) -> io::Result<OwnFolder> {
     clear_calibration_scratch(table);
     let own = OwnFolder::new(dir, MEASURING)?;
     // (the finished table gets its name as a link, so a place without links is told before any card time)
-    std::fs::hard_link(own.path().join(LOCK), own.path().join("link"))?;
+    crate::own_files::check_hard_links(&own.path().join(LOCK), &own.path().join("link"))?;
     Ok(own)
 }
 
@@ -94,6 +94,12 @@ pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &s
         .arg(h6)
         .arg("--out")
         .arg(table);
+    // The calibration runs the target in BF16 without a drafter, so the drafter settings of this process
+    // stay here.
+    // TODO(rusty-bends-overhaul): the calibration child never inherits parent drafter env vars.
+    for var in super::step_opts::DRAFTER_ENV_VARS {
+        run.env_remove(var);
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     run.envs(super::direct_load::packing::child_env());
     run
@@ -117,7 +123,6 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     if shared {
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
     }
-    // (before minutes of card time: the place takes a file)
     if table.is_symlink() {
         return Err(format!("FP8 weights need a table of activation scales, and {} is a link to a file that is not there: bring the file back or remove the link", table.display()));
     }
@@ -139,13 +144,16 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
             super::direct_hbm::limit_for(cfg)?;
         }
     }
+    // (before minutes of card time: the program that measures is one that runs the calibration, and the
+    // place takes a file)
+    let program = program()?;
     let own = beside(&table).map_err(|e| {
         let dir = table.parent().unwrap_or(&table).display();
         format!("FP8 weights need a table of activation scales and {dir} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act")
     })?;
     tell(format_args!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once"));
     let start = std::time::Instant::now();
-    let mut run = calibration_command(program()?, cfg, flag, h6, &output(&own));
+    let mut run = calibration_command(program, cfg, flag, h6, &output(&own));
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;
@@ -154,46 +162,33 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     Ok(())
 }
 
-/// The program that measures the scales of `cfg`. When `cfg.cards` names a PCI placement, it is started
-/// through `multi_card::seat::program_with`, so the calibration runs on the alias's own selected card and
-/// does not inherit the parent's default card.
+/// The program that measures the scales of `cfg`: the one its worker is started from, shown the same card.
 fn program(cfg: &EngineConfig) -> Result<Command, String> {
-    let own = || std::env::current_exe().map_err(|e| format!("this program's path: {e}"));
     #[cfg(target_os = "linux")]
     {
-        program_with(
-            cfg,
-            std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
-            own,
-            &super::multi_card::pci::resolve_pci_cards,
-        )
+        super::multi_card::seat::program(&on_its_card(cfg)?)
     }
     #[cfg(not(target_os = "linux"))]
     {
         if cfg.cards.is_some() {
             return Err("--cards needs Linux".into());
         }
-        own().map(Command::new)
+        crate::child_program::command()
     }
 }
 
+/// `cfg` on the one card its scales are measured on: that of its seat, or the first of an alias that runs a
+/// copy on each of several (the card `aliases.rs` checks the BF16 load of the calibration for).
 #[cfg(target_os = "linux")]
-fn program_with(
-    cfg: &EngineConfig,
-    launch: Option<&str>,
-    own_exe: impl FnOnce() -> Result<PathBuf, String>,
-    resolve: &dyn Fn(&[super::multi_card::pci::PciAddr]) -> Result<Vec<super::multi_card::pci::CardDeviceInfo>, String>,
-) -> Result<Command, String> {
-    let Some(list) = cfg.cards.as_deref() else { return own_exe().map(Command::new) };
-    // FP8 calibration intentionally runs one BF16 child on the first selected card of a
-    // multi-replica server alias (matching `aliases.rs` BF16 calibration capacity checks).
-    let parsed = super::multi_card::pci::parse_pci_list(list)?;
-    let idx = cfg.card_at.as_ref().map_or(0, |s| s.at);
-    let card = parsed.get(idx).ok_or_else(|| format!("no calibration card {idx} of {}", parsed.len()))?;
+fn on_its_card(cfg: &EngineConfig) -> Result<EngineConfig, String> {
     let mut one = cfg.clone();
-    one.cards = Some(card.canonical());
-    one.card_at = None;
-    super::multi_card::seat::program_with(&one, launch, own_exe, resolve)
+    if let Some(list) = cfg.cards.as_deref() {
+        let cards = super::multi_card::pci::parse_pci_list(list)?;
+        let at = cfg.card_at.as_ref().map_or(0, |s| s.at);
+        let card = cards.get(at).ok_or_else(|| format!("no calibration card {at} of {}", cards.len()))?;
+        (one.cards, one.card_at) = (Some(card.canonical()), None);
+    }
+    Ok(one)
 }
 
 /// Runs the calibration `run`, whose `--out` is the [`output`] of `own`, and gives a table that this model's load
@@ -804,7 +799,8 @@ mod tests {
                 .collect())
         };
         let command = |cfg: &EngineConfig| {
-            let program = program_with(cfg, Some("card-launcher --only {pci} --"), own, &resolve).unwrap();
+            let one = on_its_card(cfg).unwrap();
+            let program = super::super::multi_card::seat::program_with(&one, Some("card-launcher --only {pci} --"), own, &resolve).unwrap();
             calibration_command(program, cfg, "--g4-direct", Path::new("h6"), Path::new("scales.txt"))
         };
         let cmd = command(&cfg);
@@ -812,11 +808,8 @@ mod tests {
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args.iter().any(|a| a == &card_b), "expected {card_b} in {args:?}");
         assert!(args.iter().any(|a| a == "--fp8-calibrate"), "{args:?}");
-        for key in [
-            "GAUDIUM_CARDS",
-            crate::media::probe::CARD_CONTROL_ENV,
-            crate::media::probe::ACCEL_INDEX_ENV,
-        ] {
+        let cards = ["GAUDIUM_CARDS", crate::media::probe::CARD_CONTROL_ENV, crate::media::probe::ACCEL_INDEX_ENV];
+        for &key in cards.iter().chain(super::super::step_opts::DRAFTER_ENV_VARS) {
             assert!(
                 cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
                 "expected {key} removed from calibration command"
