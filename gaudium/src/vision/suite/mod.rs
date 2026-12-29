@@ -32,11 +32,11 @@ mod manifest;
 mod parse;
 mod runner;
 #[cfg(test)]
+pub(crate) use runner::row_process;
+#[cfg(test)]
 mod tests;
 
 pub use judge::{judge, RowResult};
-#[cfg(test)]
-pub(crate) use runner::row_process;
 pub use manifest::{Expect, ImageCase, Method, ModelRow, Suite};
 pub use parse::{
     answer_ok, bf16_ulp, classify, near_tie, parse_child_stderr, ChildReport, IdentityLine,

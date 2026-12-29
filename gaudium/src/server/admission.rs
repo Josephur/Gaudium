@@ -963,7 +963,6 @@ pub(super) fn launch_checks(
 ) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
     let mut refused = Refusals::new();
-    let mut cached = Vec::new();
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
@@ -977,52 +976,36 @@ pub(super) fn launch_checks(
         }
         let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
         let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
-        // Reading cached workspaces initializes Synapse. First check the
-        // minimum plan without installing anything in the process.
-        let check_cache = card_hbm.is_some() && crate::engine::graph_recipe_cache(&qcfg, false).is_enabled();
-        let verdict = crate::engine::launch_check(&qcfg, card_hbm);
-        if check_cache && matches!(verdict, Ok(Some(LaunchCheck::Passed(_)))) {
-            cached.push((&entry.id, qcfg));
-        } else {
-            record_launch(&mut refused, &entry.id, verdict);
-        }
-    }
-
-    // Even a lazy graph load needs its environment before service threads.
-    // TODO(rusty-bends-overhaul): only a graph alias still eligible for a load requires glue.
-    if cfg.models.iter().any(|entry| {
-        !refused.contains_key(&entry.id) && !selection.is_some_and(|c| c.direct_alias(&entry.id))
-    }) {
-        prepare_graph()?;
-        for (id, qcfg) in cached {
-            record_launch(&mut refused, id, crate::engine::launch_check(&qcfg, card_hbm));
+        match crate::engine::launch_check(&qcfg, card_hbm) {
+            Ok(Some(LaunchCheck::Passed(line))) => {
+                eprintln!("[server] model '{}': {line}", entry.id)
+            }
+            Ok(Some(LaunchCheck::Refused(why))) => {
+                refused.insert(entry.id.clone(), format!("model '{}' cannot be served as configured: {why}", entry.id));
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "[server] model '{}': its context could not be checked at the start ({e}); its load reports it",
+                entry.id
+            ),
         }
     }
     if refused.len() == cfg.models.len() {
         return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
     }
+    // The minimum plan is read-only. Cached workspace sizes need Synapse
+    // and are checked by the load, after admission has finished.
+    registry::check_refusals(&refused)?;
+    // TODO(rusty-bends-overhaul): only a graph alias still eligible for a load requires glue.
+    if cfg.models.iter().any(|entry| {
+        !refused.contains_key(&entry.id) && !selection.is_some_and(|c| c.direct_alias(&entry.id))
+    }) {
+        prepare_graph()?;
+    }
     for (id, why) in &refused {
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
     }
     Ok(refused)
-}
-
-fn record_launch(
-    refused: &mut Refusals,
-    id: &str,
-    verdict: Result<Option<crate::engine::LaunchCheck>, String>,
-) {
-    use crate::engine::LaunchCheck;
-    match verdict {
-        Ok(Some(LaunchCheck::Passed(line))) => eprintln!("[server] model '{id}': {line}"),
-        Ok(Some(LaunchCheck::Refused(why))) => {
-            refused.insert(id.to_owned(), format!("model '{id}' cannot be served as configured: {why}"));
-        }
-        Ok(None) => {}
-        Err(e) => eprintln!(
-            "[server] model '{id}': its context could not be checked at the start ({e}); its load reports it"
-        ),
-    }
 }
 
 /// Models that are not served, by id, and why.

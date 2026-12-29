@@ -92,7 +92,7 @@ fn every_direct_setting_is_forwarded_or_explained() {
 
 #[test]
 fn mixed_server_preserves_inherited_and_staged_worker_settings() {
-    use crate::engine::{direct_owner, multi_card::seat, qwen3::Qwen3Config};
+    use crate::engine::{direct_load::packing, direct_owner, first_scales, multi_card::seat, qwen3::Qwen3Config};
     const TEST: &str = "engine::direct_worker::environment_tests::mixed_server_preserves_inherited_and_staged_worker_settings";
     const KEY: &str = "HABANA_SCAL_BIN_PATH";
     if !crate::kernels::mixed_server_child(TEST) {
@@ -100,8 +100,17 @@ fn mixed_server_preserves_inherited_and_staged_worker_settings() {
     }
     let original = std::env::var(KEY).ok();
     let cfg = Qwen3Config::new("model".into(), "kernels".into());
-    let inherited = seat::program(&cfg).unwrap();
-    assert_eq!(inherited.get_envs().any(|(k, v)| k == KEY && v.is_none()), original.is_none());
+    packing::configure(7).unwrap();
+    let exe = Path::new("/proc/self/exe");
+    for worker in [
+        seat::program(&cfg).unwrap(),
+        seat::launcher_command("run {pci}", "card", None, exe).unwrap(),
+        first_scales::calibration_command(exe, &cfg, "--q3-direct", Path::new("h6"), Path::new("table")),
+    ] {
+        assert_eq!(worker.get_envs().any(|(k, v)| k == KEY && v.is_none()), original.is_none());
+        assert!(worker.get_envs().any(|(k, v)| k == packing::ENV && v == Some(std::ffi::OsStr::new("7"))));
+    }
+    assert!(std::env::var_os(packing::ENV).is_none());
     for route in ["inherited", "stock", "routed", "staged"] {
         for filtered in [false, true] {
             let mut child = Command::new("/usr/bin/env");

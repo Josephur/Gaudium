@@ -406,29 +406,48 @@ fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> 
     Ok(())
 }
 
-pub(super) fn commit(refused: &Refusals) -> Result<(), String> {
-    if TRIAL.swap(false, Ordering::AcqRel) {
+/// Check the trial before installing any graph defaults. Publication still
+/// waits for the listener and the other services to be ready.
+pub(super) fn check_refusals(refused: &Refusals) -> Result<(), String> {
+    if TRIAL.load(Ordering::Acquire) && !refused.is_empty() {
         let dir = root().ok_or("Missing registry")?;
-        commit_trial(&dir, refused)?;
+        let trial = fs::read_to_string(dir.join("trial")).map_err(|e| e.to_string())?;
+        check_changes(&active(&dir)?, &trial, refused)?;
     }
     Ok(())
 }
 
-// Cached workspace sizes are known only after graph setup. An old entry
-// may stay refused while another model changes, just as in restore_from.
-// TODO(rusty-bends-overhaul): a newly refused registry change never replaces the accepted configuration.
-pub(super) fn commit_trial(dir: &Path, refused: &Refusals) -> Result<(), String> {
-    if !refused.is_empty() {
-        let accepted = active(dir)?;
-        let trial = fs::read_to_string(dir.join("trial")).map_err(|e| e.to_string())?;
-        for line in trial.lines().filter(|line| !accepted.lines().any(|old| old == *line)) {
-            let entry = json::parse_json(line).map_err(|_| "Invalid server registry")?;
-            if let Some(why) = refused.get(field(&entry, "id")) {
-                return Err(format!("model registry: {why}"));
+// TODO(rusty-bends-overhaul): no edit to a refused alias, including removal of a saved setting, is accepted.
+pub(super) fn check_changes(accepted: &str, trial: &str, refused: &Refusals) -> Result<(), String> {
+    // The last setting of each kind wins. Compare each alias in order,
+    // ignoring unrelated edits and unreadable stale registrations.
+    fn rows<'a>(lines: &'a str, refused: &Refusals) -> HashMap<String, Vec<&'a str>> {
+        let mut rows = HashMap::<String, Vec<&str>>::new();
+        for line in lines.lines() {
+            let Ok(entry) = json::parse_json(line) else { continue };
+            let id = field(&entry, "id");
+            if refused.contains_key(id) {
+                rows.entry(id.to_owned()).or_default().push(line);
             }
         }
+        rows
     }
-    rename(dir, "trial", "active").map_err(|e| e.to_string())
+    let old = rows(accepted, refused);
+    let new = rows(trial, refused);
+    for (id, why) in refused {
+        if old.get(id) != new.get(id) {
+            return Err(format!("model registry: {why}"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn commit() -> Result<(), String> {
+    if TRIAL.swap(false, Ordering::AcqRel) {
+        let dir = root().ok_or("Missing registry")?;
+        rename(&dir, "trial", "active").map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The saved DFusion files of a model, held against the formats it is set to.

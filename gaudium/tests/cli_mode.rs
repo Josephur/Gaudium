@@ -373,8 +373,8 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
-    // and a whole line of DFusion's options that is in order passes: the global option takes
-    // effect, and the run ends at what it lacks next
+    // A complete set of DFusion options passes. Serving still needs its
+    // kernels before setup, while generation proceeds to read the prompt.
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
     for (mode, rest, by) in [
         ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
@@ -384,9 +384,26 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
         let result = output(&args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
-        assert!(!stderr.contains("DFusion") && dir.is_dir(), "{args:?}: {stderr}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!stderr.contains("DFusion"), "{args:?}: {stderr}");
+        if mode == "--serve" {
+            assert!(!dir.exists());
+        } else {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
+}
+
+#[test]
+fn serve_checks_kernels_and_queue_before_profile_and_global_setup() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-preflight-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let args = ["--check-placement", path, "--serve", "--model", "m=absent", "--profile-steps", "0-1"];
+    assert_refused(&args, "missing --kernels");
+    assert!(!dir.exists());
+    let mut queued = args.to_vec();
+    queued.extend(["--kernels", "absent", "--card-queue", "unused", "--idle-park", "1"]);
+    assert_refused(&queued, "--idle-park and --card-queue do not go together");
+    assert!(!dir.exists());
 }
 
 #[test]
@@ -396,9 +413,9 @@ fn the_direct_guard_reads_options_and_never_their_values() {
     // a Direct engine under a global option that is not its own is refused before that option
     // takes effect, whatever the values of the other options spell
     for args in [
-        &["--check-placement", path, "--serve", "--q3-direct", "absent", "--model", "local=absent", "--api-key", "--q3-direct-model"][..],
-        &["--check-placement", path, "--serve", "--q3-direct", "absent", "--host", "--q4-direct-model"],
-        &["--check-placement", path, "--serve", "--q3-direct", "absent", "--model", "local=absent"],
+        &["--check-placement", path, "--serve", "--kernels", "absent", "--q3-direct", "absent", "--model", "local=absent", "--api-key", "--q3-direct-model"][..],
+        &["--check-placement", path, "--serve", "--kernels", "absent", "--q3-direct", "absent", "--host", "--q4-direct-model"],
+        &["--check-placement", path, "--serve", "--kernels", "absent", "--q3-direct", "absent", "--model", "local=absent"],
         &["--check-placement", path, "--generate", "--q3-direct", "absent", "--system", "--q3-direct-model"],
         &["--check-placement", path, "--embed", "--q3-direct", "absent", "--prompt", "hello"],
         &["--check-placement", path, "--model", "absent", "--embed", "--q3-direct", "absent"],

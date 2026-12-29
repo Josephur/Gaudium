@@ -492,6 +492,20 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                 assert_eq!(packing::configured(), None);
                 assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
 
+                for (extra, reason) in [
+                    (&[][..], "missing --kernels"),
+                    (&["--kernels", "absent", "--card-queue", "unused", "--idle-park", "1"], "--idle-park and --card-queue"),
+                ] {
+                    let mut args = vec_args(&["gaudium", "--load-threads", "4", "--serve", "--model", "m=absent", "--profile-steps", "0-1"]);
+                    args.extend(vec_args(extra));
+                    let setup = super::options::parse_front(&mut args).unwrap();
+                    let mut turn = super::Turn::new(setup);
+                    let err = turn.offer(&["--serve"], |turn| super::run_serve(&args[1..], turn)).unwrap().unwrap_err();
+                    assert!(err.contains(reason), "{err}");
+                    assert_eq!(packing::configured(), None);
+                    assert_eq!(std::env::var_os("HABANA_PROFILE"), None);
+                }
+
                 let mut calibration = vec_args(&[
                     "gaudium", "--load-threads", "4", "--fp8-calibrate",
                     "--model", "unused-model", "--kernels", "unused-kernels",

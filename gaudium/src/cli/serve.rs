@@ -988,10 +988,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if dfusion.is_some() && (build_cache || mock_engine) {
         return Err("DFusion needs a live generation engine".into());
     }
-    let direct_front = turn.begin_with_flags(&serve_flags)?;
-    if let Some(limit) = stop_limit {
-        gaudium::engine::direct_left::set_stop_limit(limit);
-    }
+    turn.command()?;
 
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
@@ -1107,11 +1104,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             .map_or(gaudium::server::file_store::DEFAULT_MIN_RATE_BYTES, |k| k << 10),
     };
 
-    if !profile.is_empty() {
-        // as for --generate: the template before the device opens (the batched lane recipes
-        // compile in the process, the others load from the recipe cache)
-        gaudium::synapse::profiler::setup_env()?;
-    }
     if card_queue_tool.is_some() && idle_park_given {
         return Err("--idle-park and --card-queue do not go together: with --card-queue the card is given back by --idle-yield and --idle-release".into());
     }
@@ -1129,6 +1121,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         (Some(tool), None) => Some(gaudium::server::CardQueueConfig::default_dir(tool)?),
         (_, dir) => dir,
     };
+    // TODO(rusty-bends-overhaul): reject missing kernels and incompatible queue options
+    // before applying global settings or installing the profiler template.
+    let direct_front = turn.begin_with_flags(&serve_flags)?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
+
+    if !profile.is_empty() {
+        // as for --generate: the template before the device opens (the batched lane recipes
+        // compile in the process, the others load from the recipe cache)
+        gaudium::synapse::profiler::setup_env()?;
+    }
     let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
         dir: card_queue_dir.clone().unwrap_or_default(),
         owner: card_owner

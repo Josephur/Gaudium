@@ -4,6 +4,7 @@ use gaudium_both::{environment, process::Command};
 use std::ffi::{c_char, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 
+const THREADS: &str = "GAUDIUM_LOAD_THREADS";
 const CONFIG: &str = "SCAL_CFG_OVERRIDE_PATH";
 const IMAGES: &str = "HABANA_SCAL_BIN_PATH";
 const DEBUG: &str = "HABANA_SCAL_DEBUG_BIN_PATH";
@@ -147,6 +148,14 @@ fn mixed_server(stock_in_process: bool) {
         check("GC_KERNEL_PATH", Some(b"graph"));
         check("HABANA_PLUGINS_LIB_PATH", Some(b"plugins"));
     }
+    // The CLI override belongs to a worker. A subsequent ordinary child
+    // still inherits the original setting, in both runtime environments.
+    let mut worker = environment::child(Command::new("/proc/self/exe"));
+    worker.env(THREADS, "7").arg("threads").arg("7");
+    assert!(worker.status().unwrap().success());
+    check(THREADS, Some(b"3"));
+    let mut ordinary = Command::new("/proc/self/exe");
+    assert!(ordinary.arg("threads").arg("3").status().unwrap().success());
     let mut staged = environment::child(Command::new("/proc/self/exe"));
     staged
         .env(CONFIG, "profile/config.json")
@@ -158,6 +167,7 @@ fn mixed_server(stock_in_process: bool) {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("threads") => check(THREADS, Some(std::env::args().nth(2).unwrap().as_bytes())),
         Some("direct") => {
             environment::finish_server_startup().unwrap();
             assert!(install(&[("GC_KERNEL_PATH", OsStr::new("graph"))]).is_err());
@@ -202,6 +212,7 @@ fn main() {
                     parent
                         .arg(mode)
                         .env_clear()
+                        .env(THREADS, "3")
                         .env(CONFIG, "stock.json")
                         .env("GC_KERNEL_PATH", OsStr::from_bytes(b"original\xff"))
                         .env("HABANA_PLUGINS_LIB_PATH", "");

@@ -42,10 +42,13 @@ fn registry_and_context_checks_leave_direct_workers_the_original_environment() {
     // Run without inherited ELF overrides or the enclosing test process's other workers.
     if std::env::var_os("REGISTRY_GRAPH_CHILD").is_none() {
         let test = "server::http_tests::registry_tests::registry_and_context_checks_leave_direct_workers_the_original_environment";
+        let registry = Dir(std::env::temp_dir().join(format!("gaudium-refused-{}", std::process::id())));
+        fs::create_dir(&registry.0).unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env_clear()
             .env("REGISTRY_GRAPH_CHILD", "1")
+            .env("GAUDIUM_MODEL_REGISTRY", &registry.0)
             .env("GC_KERNEL_PATH", "/original")
             .output().unwrap();
         assert!(child.status.success(), "{child:?}");
@@ -57,6 +60,36 @@ fn registry_and_context_checks_leave_direct_workers_the_original_environment() {
     cfg.no_cache = false;
     cfg.cache_dir = Some(base.0.join("cache"));
     cfg.kernels_dir = model.0.clone();
+    let environment = || std::env::vars_os().collect::<BTreeMap<_, _>>();
+    let before = environment();
+    let card = context::capacity(&cfg).unwrap();
+    let registry = PathBuf::from(std::env::var_os("GAUDIUM_MODEL_REGISTRY").unwrap());
+    let h6 = base.0.join("h6");
+    fs::write(&h6, b"h6").unwrap();
+    cfg.models[0].dir = base.0.clone();
+    fs::write(cfg.models[0].dir.join("config.json"), holo4_tests::config(false)).unwrap();
+    cfg.per_model = vec![("first".into(), ModelRunOptions { parallel: Some(1), ..Default::default() })];
+    cfg.vision = false;
+    cfg.prefix_slots = 0;
+    direct::select_for_tests(std::array::from_fn(|i| if i == 0 { vec!["first".into()] } else { vec![] }), h6.clone());
+    let route = |bytes| Comparison::Aliases([("first".into(), Route::Q3Batch {
+        h6: h6.clone(), profile: None, bytes, beside: None,
+    })].into());
+    let direct = route(1);
+    let saved = r#"{"id":"first","context":2048}"#;
+    publish(&registry, "active", saved).unwrap();
+    let mut restored = cfg.clone();
+    assert_eq!(restore_from(&mut restored, &registry), Ok(false));
+    // A saved context is rounded to whole cache chunks.
+    assert_eq!(restored.per_model[0].1.max_ctx, Some(KV_CHUNK));
+    assert!(launch_checks(&restored, card, Some(&direct), || panic!("Direct needs no glue")).unwrap().is_empty());
+    assert_eq!(environment(), before);
+
+    // A removal-only trial reverts to the command line settings.
+    publish(&registry, "pending", "").unwrap();
+    crate::server::registry::restore(&mut cfg).unwrap();
+    assert_eq!(cfg.per_model[0].1.max_ctx, None);
+
     // Synthetic Qwen4 metadata without a PLE table. The graph planner
     // reads the headers and fingerprints the kernels without executing them.
     crate::engine::qwen4::direct::fp8_request(&model.0);
@@ -66,34 +99,22 @@ fn registry_and_context_checks_leave_direct_workers_the_original_environment() {
     fs::write(model.0.join("model.safetensors"), b"\x02\0\0\0\0\0\0\0{}").unwrap();
     fs::write(model.0.join("libgaudium_tpc.so"), []).unwrap();
     let mappings = all_elf_mappings();
-    let environment = || std::env::vars_os().collect::<BTreeMap<_, _>>();
-    let before = environment();
-    let graph = entry("graph", &model.0);
-    let card = context::capacity(&cfg).unwrap();
-    assert!(card.is_some());
-    let route = Route::Q3Batch { h6: "unused".into(), profile: None, bytes: 1, beside: None };
-    let direct = Comparison::Aliases([("first".into(), route)].into());
-
-    // Fail after resolving glue. A bad trial is rejected and a stale
-    // accepted entry is skipped before the Direct owner can calibrate.
-    publish(&base.0, "pending", &graph).unwrap();
-    let why = restore_from(&mut cfg.clone(), &base.0).unwrap_err();
-    assert!(why.contains("required kernel ELF"), "{why}");
-    publish(&base.0, "active", &graph).unwrap();
-    assert_eq!(restore_from(&mut cfg, &base.0), Ok(false));
-    assert_eq!(ids(&cfg), ["first"]);
-    assert!(launch_checks(&cfg, card, Some(&direct), || panic!("Direct needs no glue")).unwrap().is_empty());
+    cfg.models.push(ModelSpecEntry { id: "graph".into(), dir: model.0.clone() });
+    cfg.per_model.push(("graph".into(), ModelRunOptions { max_ctx: Some(4096), ..Default::default() }));
+    let (engine, _) = engine_config_of(&cfg, "graph", &model.0, 4096);
+    let error = crate::engine::launch_check(&engine, card).err().unwrap();
+    assert!(error.contains("required kernel ELF"), "{error}");
     assert_eq!(environment(), before);
-
     for (_, file) in &mappings {
         fs::write(model.0.join(file), []).unwrap();
     }
-    publish(&base.0, "active", &format!("{graph}\n{{\"id\":\"graph\",\"context\":4096}}")).unwrap();
-    assert_eq!(restore_from(&mut cfg, &base.0), Ok(false));
-    assert_eq!(ids(&cfg), ["first", "graph"]);
-    assert_eq!(cfg.per_model.iter().find(|(id, _)| id == "graph").unwrap().1.max_ctx, Some(4096));
     assert_eq!(context::check(&cfg, "graph"), Ok(None));
     assert!(!KernelEnv::server_configured_for(&model.0));
+    assert_eq!(environment(), before);
+
+    let why = launch_checks(&cfg, card, Some(&route(u64::MAX)), || panic!("a refused trial cannot install graph defaults")).unwrap_err();
+    assert!(why.contains("model registry: first needs"), "{why}");
+    assert_eq!(fs::read_to_string(registry.join("active")).unwrap(), saved);
     assert_eq!(environment(), before);
 
     // The HBM check still runs before setup. A graph that fits must reach
@@ -106,24 +127,19 @@ fn registry_and_context_checks_leave_direct_workers_the_original_environment() {
 }
 
 #[test]
-fn final_workspace_refusal_blocks_only_a_new_registry_change() {
-    use crate::server::registry::commit_trial;
-    let (base, model, _) = setup("registry-workspace");
-    let graph = entry("graph", &model.0);
-    let refused = Refusals::from([("graph".into(), "cached workspace does not fit".into())]);
-    let commit = |trial: &str| {
-        publish(&base.0, "trial", trial).unwrap();
-        commit_trial(&base.0, &refused)
-    };
-    assert!(commit(&graph).unwrap_err().contains("cached workspace"));
-    assert!(!base.0.join("active").exists());
-
-    publish(&base.0, "active", &graph).unwrap();
-    assert!(commit(&format!("{graph}\n{{\"id\":\"graph\",\"context\":8192}}")).is_err());
-    assert_eq!(fs::read_to_string(base.0.join("active")).unwrap(), graph);
-    let other = format!("{graph}\n{{\"id\":\"first\",\"context\":4096}}");
-    commit(&other).unwrap();
-    assert_eq!(fs::read_to_string(base.0.join("active")).unwrap(), other);
+fn a_refused_alias_blocks_additions_removals_and_reordered_overrides_only_for_that_alias() {
+    use crate::server::registry::check_changes;
+    let refused = Refusals::from([("first".into(), "does not fit".into())]);
+    let first = r#"{"id":"first","context":2048}"#;
+    let second = r#"{"id":"first","context":4096}"#;
+    let other = r#"{"id":"other","context":4096}"#;
+    let check = |old: &str, trial: &str| check_changes(old, trial, &refused);
+    assert!(check("", first).unwrap_err().contains("does not fit"));
+    assert!(check(first, "").is_err());
+    assert!(check(&format!("{first}\n{second}"), first).is_err());
+    assert!(check(&format!("{first}\n{second}"), &format!("{second}\n{first}")).is_err());
+    assert_eq!(check(&format!("stale\n{first}"), &format!("{other}\n{first}")), Ok(()));
+    assert_eq!(check(&format!("{first}\n{other}"), first), Ok(()));
 }
 
 #[test]
