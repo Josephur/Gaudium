@@ -30,7 +30,7 @@ const LEAVES: Duration = Duration::from_secs(30);
 // TODO(rusty-bends-overhaul): the packaged service gives a stop at least 30 s more than this.
 pub const STOP: Duration = Duration::from_secs(320);
 /// How much longer than the stop itself the guard of a panic in Rattle waits for the way out behind it.
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const BEHIND_STOP: Duration = Duration::from_secs(30);
 /// The seconds `--stop-limit` takes.
 pub const STOP_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
@@ -49,7 +49,7 @@ static STOPS_BY: OnceLock<(Instant, usize)> = OnceLock::new();
 /// `--stop-limit`, before the server starts.
 // TODO(rusty-bends-overhaul): the guard of a panic never ends a server before the server's own stop is over.
 pub fn set_stop_limit(longest: Duration) {
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::set_limit(longest + BEHIND_STOP);
     let _ = LIMIT.set(longest);
 }
@@ -92,19 +92,41 @@ pub(super) fn gone(seen: &io::Result<Option<ExitStatus>>) -> bool {
 /// The one [`Child`] of a worker. Whoever has it alone may wait for the worker.
 struct Held {
     child: Child,
+    /// `std::process::Child` does not remember `ECHILD`. Once the kernel says no such child exists,
+    /// remembering it avoids waiting a second time on a PID that may have been reused for another child.
+    reaped_elsewhere: bool,
     /// The error that every wait ends with, 0 for none.
     #[cfg(test)]
     refuses: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    /// Counts actual calls to `self.child.try_wait()`.
+    #[cfg(test)]
+    waits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Held {
+    // TODO(rusty-bends-overhaul): once `try_wait` observes ECHILD, `self.child.try_wait()` is never called again.
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        const ECHILD: i32 = 10;
+        if self.reaped_elsewhere {
+            return Err(io::Error::from_raw_os_error(ECHILD));
+        }
         #[cfg(test)]
         match self.refuses.load(Ordering::SeqCst) {
             0 => {}
-            code => return Err(io::Error::from_raw_os_error(code)),
+            code => {
+                if code == ECHILD {
+                    self.reaped_elsewhere = true;
+                }
+                return Err(io::Error::from_raw_os_error(code));
+            }
         }
-        self.child.try_wait()
+        #[cfg(test)]
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        let res = self.child.try_wait();
+        if res.as_ref().is_err_and(|e| e.raw_os_error() == Some(ECHILD)) {
+            self.reaped_elsewhere = true;
+        }
+        res
     }
 }
 
@@ -116,7 +138,7 @@ pub struct Launched {
     /// This start alone, unlike the number of the process, which is used again.
     id: u64,
     held: Option<Held>,
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     note: Option<crate::panic_guard::Note>,
 }
 
@@ -125,13 +147,16 @@ impl Launched {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let held = Held {
             child,
+            reaped_elsewhere: false,
             #[cfg(test)]
             refuses: Default::default(),
+            #[cfg(test)]
+            waits: Default::default(),
         };
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             held: Some(held),
-            #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
             note: None,
         }
     }
@@ -148,7 +173,7 @@ impl Launched {
     }
 
     fn unnote(&mut self) {
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
         if let Some(note) = self.note.take() {
             crate::panic_guard::worker_ended(note);
         }
@@ -156,7 +181,7 @@ impl Launched {
 
     /// Notes for the guard of a panic that the worker ends when `connection` does.
     fn note(&mut self, connection: BorrowedFd<'_>) {
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
         {
             let pid = self.id();
             self.unnote();
@@ -373,7 +398,7 @@ fn wait_with(
         // (its number may be another worker's by now)
         unlist(id);
     }
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     if left.is_err() {
         crate::panic_guard::close_failed();
     }
@@ -537,6 +562,44 @@ mod tests {
         assert!([4, 5, 12, 22, 24].into_iter().all(|code| !gone(&error(code))));
         assert!(!gone(&Err(io::Error::other("no word"))) && !gone(&Ok(None)));
         assert!(gone(&worker("exit 3").wait().map(Some)));
+    }
+
+    /// Once something else has reaped a worker (returning ECHILD), `wait` and `Launched::drop`
+    /// never invoke `try_wait` on the underlying `Child` a second time.
+    #[test]
+    fn a_worker_reaped_elsewhere_is_never_waited_on_twice() {
+        unsafe extern "C" {
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        }
+        let mut w = waits_for_its_owner(0);
+        let (id, pid, waits) = (w.id, w.id(), std::sync::Arc::clone(&w.held().waits));
+        drop(w.stdin.take());
+        let mut status = 0;
+        // SAFETY: `pid` is our own unreaped child; `status` is a valid out pointer.
+        assert_eq!(unsafe { waitpid(pid as i32, &mut status, 0) }, pid as i32);
+        let err = wait(&mut w, Instant::now()).unwrap_err();
+        assert!(err.contains("exit=Err"), "{err}");
+        assert_eq!(waits.load(Ordering::SeqCst), 1, "wait called try_wait more than once after ECHILD");
+        drop(w);
+        assert_eq!(waits.load(Ordering::SeqCst), 1, "drop called try_wait again after ECHILD");
+        assert_eq!(failed(id), None);
+
+        // Also verify injected ECHILD caches without ever calling `self.child.try_wait()`.
+        const ECHILD: i32 = 10;
+        let mut w2 = waits_for_its_owner(0);
+        let (refuses2, waits2) = (
+            std::sync::Arc::clone(&w2.held().refuses),
+            std::sync::Arc::clone(&w2.held().waits),
+        );
+        refuses2.store(ECHILD, Ordering::SeqCst);
+        assert!(wait(&mut w2, Instant::now()).unwrap_err().contains("exit=Err"));
+        refuses2.store(0, Ordering::SeqCst);
+        assert_eq!(w2.held().try_wait().unwrap_err().raw_os_error(), Some(ECHILD));
+        // Clean up the real child process directly before dropping the cached handle.
+        drop(w2.stdin.take());
+        let _ = w2.wait();
+        drop(w2);
+        assert_eq!(waits2.load(Ordering::SeqCst), 0);
     }
 
     /// Its owner gives it up and lets go of it. It is kept while the kernel says nothing about it, and collected by

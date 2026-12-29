@@ -93,7 +93,7 @@ def check_native(args):
                                    label="Build gaudium without crate cache")
 
         run("Run gaudium --version", [engine, "--version"], env, timeout=60)
-        for program in ("host-check", "environment-check", "process-check", "stream-check", "checkpoint", "decoder-check"):
+        for program in ("host-check", "environment-check", "process-check", "panic-check", "stream-check", "checkpoint", "decoder-check"):
             binary = build_program(program, env, *cache_options)
             if program == "checkpoint":
                 command = [RATTLE / "check-checkpoint", binary, engine]
@@ -102,7 +102,7 @@ def check_native(args):
             run(f"Run {program}", command, env, timeout=180)
             if program == "decoder-check":
                 run("Run the linked engine decoder check", [binary, "--engine", engine], env, timeout=180)
-    print("Native OpenRattle host check passed (six contracts and engine smoke checks)", flush=True)
+    print("Native OpenRattle host check passed (seven contracts and engine smoke checks)", flush=True)
 
 
 def main():
