@@ -47,10 +47,55 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let mut turn = super::Turn::new(None, Default::default(), |_| {});
+    let mut turn = super::Turn::new(None, Default::default(), |_| {
+        panic!("turn.begin() ran on a foreign --check table");
+    });
     let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
     fs::remove_dir_all(dir).unwrap();
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
+}
+
+#[test]
+fn fp8_calibration_conflicts_return_before_turn_begin() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("gaudium-cal-conflict-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":1024,"intermediate_size":2048,"vocab_size":512,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("model.safetensors"), b"test").unwrap();
+    let dir_s = dir.to_str().unwrap();
+    for (args, expected) in [
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--q4-direct", "h6"],
+            "conflicts with the checkpoint",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--ik2-direct", "h6"],
+            "has no FP8 activation scale collector",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--h6", "a", "--q3-direct", "b"],
+            "only one Direct backend",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", dir_s, "--kernels", "k", "--check", "a", "--out", "b"],
+            "--check measures a table and writes none",
+        ),
+    ] {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut turn = super::Turn::new(None, Default::default(), |_| {
+            panic!("turn.begin() ran on calibration conflict {args:?}");
+        });
+        let error = turn
+            .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&owned, turn))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -986,6 +986,619 @@ fn tasks_select_the_direct_engine_of_the_checkpoint() {
     );
 }
 
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn task_run_applies_weight_patch_probes_steering_and_prompt_store_after_preflight() {
+    let q3 = Checkpoint::qwen3_bf16("run-globals-q3");
+    let q4 = Checkpoint::qwen4("run-globals-q4");
+    let edit = q3.0.join("edit.json");
+    let bad_tensor = q3.0.join("bad-tensor.json");
+    let probes = q3.0.join("probes.json");
+    let steer = q3.0.join("steer.json");
+    let store_dir = q3.0.join("prompt-store");
+    let placement = q3.0.join("placement");
+    let absent = q3.0.join("absent.json");
+    std::fs::create_dir(&store_dir).unwrap();
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_tensor,
+        r#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"no_such.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &probes,
+        r#"{"format":"gaudium-probes-1","layer":0,"hidden":4,"x_base":128,"probes":[{"name":"p","applies_to":"token","unit":0.01,"bias":0.0,"weights":"AQAAAA==","held_out":{"rows":10,"accuracy":0.9,"baseline":0.5,"auc":0.9}}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &steer,
+        r#"{"format":"gaudium-patch-1","name":"dimmer","title":"Refusal dimmer","model":"m","hidden":4,"x_base":128,"steer":{"layers":[{"layer":0,"direction":"AACAPwAAAAAAAAAAAAAAAA==","mean_base":2.0,"std_base":1.5,"mean_target":10.0}]}}"#,
+    )
+    .unwrap();
+
+    // 1. `--weight-patch` installs cleanly on `run` (never "already configured") and reaches
+    //    both `weight_patch::view::direct` and `--build-cache` weight-load admission.
+    for selector in ["--h6", "--q3-direct"] {
+        let args = [
+            "--weight-patch",
+            bad_tensor.to_str().unwrap(),
+            "run",
+            "--model",
+            q3.path(),
+            "--kernels",
+            "absent",
+            selector,
+            "absent",
+            "--prompt",
+            "text",
+        ];
+        let run_err = String::from_utf8(output(&args).stderr).unwrap();
+        assert!(!run_err.contains("already configured"), "{selector}: {run_err}");
+        assert!(
+            run_err.contains("the checkpoint has no tensor 'no_such.weight'"),
+            "{selector}: {run_err}"
+        );
+        let mut legacy = args;
+        legacy[2] = "--generate";
+        assert_eq!(run_err, String::from_utf8(output(&legacy).stderr).unwrap(), "{selector}");
+    }
+    for mode in ["run", "--generate"] {
+        assert_refused(
+            &[
+                "--weight-patch",
+                edit.to_str().unwrap(),
+                mode,
+                "--model",
+                q3.path(),
+                "--kernels",
+                "absent",
+                "--build-cache",
+                "--prompt",
+                "text",
+            ],
+            "--weight-patch requires a weight load",
+        );
+    }
+
+    // 2. `--prompt-store` reaches `Qwen3Config` on `run` (refused for embedding loads and checked
+    //    on ordinary generation just like `--generate`).
+    for mode in ["run", "--generate"] {
+        assert_refused(
+            &[
+                "--prompt-store",
+                store_dir.to_str().unwrap(),
+                mode,
+                "--model",
+                q3.path(),
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+                "--embeddings",
+                "--prompt",
+                "text",
+            ],
+            "--prompt-store is not honoured for Direct Qwen3 embeddings",
+        );
+        assert_refused(
+            &[
+                "--prompt-store",
+                edit.to_str().unwrap(),
+                mode,
+                "--model",
+                q3.path(),
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+                "--prompt",
+                "text",
+            ],
+            "--prompt-store",
+        );
+    }
+
+    // 3. `--steer` reaches `Qwen3Config` on `run` (hidden-width check fires before card access).
+    for selector in ["--h6", "--q3-direct"] {
+        for mode in ["run", "--generate"] {
+            assert_refused(
+                &[
+                    "--steer",
+                    steer.to_str().unwrap(),
+                    mode,
+                    "--model",
+                    q3.path(),
+                    "--kernels",
+                    "absent",
+                    selector,
+                    "absent",
+                    "--prompt",
+                    "text",
+                ],
+                "--steer: patch 'dimmer' is for hidden=4 at layer 0",
+            );
+        }
+    }
+
+    // 4. `--mind-reader` reaches `Qwen3Config` on `run` (probe hidden-width check fires before card access).
+    let nic_dir = q4.path();
+    for selector in ["--h6", "--q4-direct"] {
+        let mut args = [
+            "--mind-reader",
+            probes.to_str().unwrap(),
+            "run",
+            "--model",
+            q4.path(),
+            "--kernels",
+            "absent",
+            selector,
+            "absent",
+            "--q4-direct-g2r1",
+            "reports",
+            "--q4-direct-plan",
+            "token",
+            "--q4-direct-nic",
+            nic_dir,
+            "--prompt",
+            "text",
+        ];
+        let run_err = String::from_utf8(output(&args).stderr).unwrap();
+        assert!(
+            run_err.contains("--mind-reader")
+                && run_err.contains("hidden states of 4 values")
+                && run_err.contains("this model has 4 layers and 8192"),
+            "{selector}: {run_err}"
+        );
+        args[2] = "--generate";
+        assert_eq!(run_err, String::from_utf8(output(&args).stderr).unwrap(), "{selector}");
+    }
+
+    // 5. Invalid `run` options still fail before global setup (no patch file read, no placement dir created).
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "run",
+            "--model",
+            q3.path(),
+            "--kernels",
+            "absent",
+            "--q4-direct",
+            "absent",
+            "--prompt",
+            "text",
+        ],
+        "conflicts with the checkpoint",
+    );
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "run",
+            "--model",
+            q4.path(),
+            "--kernels",
+            "absent",
+            "--h6",
+            "absent",
+            "--q4-direct-plan",
+            "token",
+            "--prompt",
+            "text",
+        ],
+        "--q4-direct-plan token needs --q4-direct-g2r1 reports",
+    );
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "--check-placement",
+            placement.to_str().unwrap(),
+            "run",
+            "--model",
+            q3.path(),
+            "--kernels",
+            "absent",
+            "--build-cache",
+            "--q4-direct-plan",
+            "token",
+            "--prompt",
+            "text",
+        ],
+        "--q4-direct-g2r1 and --q4-direct-plan require --q4-direct",
+    );
+    assert!(!placement.exists(), "invalid run option applied global setup");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() {
+    let q3 = Checkpoint::qwen3_bf16("serve-patch-q3");
+    let q4 = Checkpoint::qwen4("serve-patch-q4");
+    let edit = q3.0.join("edit.json");
+    let bad_tensor = q3.0.join("bad-tensor.json");
+    let placement = q3.0.join("placement");
+    let absent = q3.0.join("absent.json");
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_tensor,
+        r#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"no_such.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    let named_q3 = format!("a={}", q3.path());
+    let named_q4 = format!("a={}", q4.path());
+    let edit_s = edit.to_str().unwrap();
+    let edit_for_a = format!("a={edit_s}");
+
+    // 1. Automatic single-model routed serving (`--h6` and `GAUDIUM_H6`, `serve` and `--serve`)
+    //    accepts `--weight-patch` and `--allow-runtime-patch` and reaches routed H6 validation,
+    //    matching an explicit routed alias.
+    for flag in ["--weight-patch", "--allow-runtime-patch"] {
+        for value in [edit_s, edit_for_a.as_str()] {
+            let explicit = output(&[
+                flag,
+                value,
+                "serve",
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--q3-direct",
+                "absent",
+                "--q3-direct-model",
+                "a",
+            ]);
+            let want = String::from_utf8(explicit.stderr).unwrap();
+            assert!(!explicit.status.success() && want.contains("--q3-direct-model needs an H6 file"), "{flag} {value}: {want}");
+
+            for mode in ["serve", "--serve"] {
+                let via_flag = output(&[
+                    flag,
+                    value,
+                    mode,
+                    "--model",
+                    &named_q3,
+                    "--kernels",
+                    "absent",
+                    "--h6",
+                    "absent",
+                ]);
+                let via_flag_err = String::from_utf8(via_flag.stderr).unwrap();
+                assert_eq!(via_flag_err, want, "{flag} {value} {mode} --h6");
+
+                let via_env = command(&[flag, value, mode, "--model", &named_q3, "--kernels", "absent"])
+                    .env("GAUDIUM_H6", "absent")
+                    .output()
+                    .unwrap();
+                let via_env_err = String::from_utf8(via_env.stderr).unwrap();
+                assert_eq!(via_env_err, want, "{flag} {value} {mode} GAUDIUM_H6");
+            }
+        }
+    }
+
+    // 2. Routed `weight_patch::validate_server` actually validates automatic single-model aliases.
+    for mode in ["serve", "--serve"] {
+        assert_refused(
+            &[
+                "--weight-patch",
+                bad_tensor.to_str().unwrap(),
+                mode,
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+            ],
+            "the checkpoint has no tensor 'no_such.weight'",
+        );
+        assert_refused(
+            &[
+                "--allow-runtime-patch",
+                &format!("other={edit_s}"),
+                mode,
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+            ],
+            "weight patches: unknown model 'other'",
+        );
+        assert_refused(
+            &[
+                "--weight-patch",
+                edit_s,
+                mode,
+                "--model",
+                &named_q3,
+                "--mock-engine",
+                "--h6",
+                "absent",
+            ],
+            "weight patches require a real weight load",
+        );
+    }
+
+    // 3. Inferred routed serving with taps still enforces a parsed NIC profile before setup,
+    //    and accepts weight edits once the profile is given.
+    let no_profile = output(&[
+        "--weight-patch",
+        absent.to_str().unwrap(),
+        "--context-radar",
+        "serve",
+        "--model",
+        &named_q3,
+        "--kernels",
+        "absent",
+        "--h6",
+        "absent",
+    ]);
+    assert_eq!(no_profile.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&no_profile.stderr).contains("Direct NIC taps require --direct-nic"),
+        "{}",
+        String::from_utf8_lossy(&no_profile.stderr)
+    );
+    assert_refused(
+        &[
+            "--weight-patch",
+            edit_s,
+            "--context-radar",
+            "serve",
+            "--model",
+            &named_q3,
+            "--kernels",
+            "absent",
+            "--h6",
+            "absent",
+            "--direct-nic",
+            q3.path(),
+        ],
+        "--q3-direct-model needs an H6 file",
+    );
+
+    // 4. Actual standalone server routes (inferred diagnostic Qwen4 and explicit standalone Qwen3)
+    //    still refuse weight edits and global overrides before global setup.
+    for front in [
+        &["--weight-patch", absent.to_str().unwrap()][..],
+        &["--allow-runtime-patch", absent.to_str().unwrap()],
+        &["--check-placement", placement.to_str().unwrap()],
+    ] {
+        let diag_q4 = output(&[
+            front,
+            &[
+                "serve",
+                "--model",
+                &named_q4,
+                "--kernels",
+                "absent",
+                "--h6",
+                "absent",
+                "--q4-direct-plan",
+                "windowed",
+            ],
+        ].concat());
+        assert_eq!(diag_q4.status.code(), Some(2), "{front:?}");
+        assert!(
+            String::from_utf8_lossy(&diag_q4.stderr).contains("without global runtime options"),
+            "{front:?}: {}",
+            String::from_utf8_lossy(&diag_q4.stderr)
+        );
+        assert!(!placement.exists(), "{front:?} created placement dir");
+
+        let standalone_q3 = output(&[
+            front,
+            &[
+                "serve",
+                "--model",
+                &named_q3,
+                "--kernels",
+                "absent",
+                "--q3-direct",
+                "absent",
+            ],
+        ].concat());
+        assert_eq!(standalone_q3.status.code(), Some(2), "{front:?}");
+        assert!(
+            String::from_utf8_lossy(&standalone_q3.stderr).contains("without global runtime options"),
+            "{front:?}: {}",
+            String::from_utf8_lossy(&standalone_q3.stderr)
+        );
+        assert!(!placement.exists(), "{front:?} created placement dir");
+    }
+
+    // 5. Invalid automatic `serve` (missing H6) fails before global setup (no placement dir, no patch read).
+    assert_refused(
+        &[
+            "--weight-patch",
+            absent.to_str().unwrap(),
+            "--check-placement",
+            placement.to_str().unwrap(),
+            "serve",
+            "--model",
+            &named_q3,
+            "--kernels",
+            "absent",
+        ],
+        "Direct needs an H6 file",
+    );
+    assert!(!placement.exists(), "invalid serve option applied global setup");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_stay_refused() {
+    let q3 = Checkpoint::qwen3_bf16("load-threads-q3");
+    let q3_no_tok = Checkpoint::empty("load-threads-q3-notok");
+    q3_no_tok.write(
+        "config.json",
+        br#"{
+        "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+        "hidden_size": 1024, "intermediate_size": 2048, "vocab_size": 512,
+        "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 2,
+        "head_dim": 128, "max_position_embeddings": 32768
+    }"#,
+    );
+    let q4 = Checkpoint::qwen4("load-threads-q4");
+    let edit = q3.0.join("edit.json");
+    let placement = q3.0.join("placement");
+    std::fs::write(
+        &edit,
+        r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#,
+    )
+    .unwrap();
+    let named_q3 = format!("a={}", q3.path());
+    let named_q4 = format!("a={}", q4.path());
+    let edit_s = edit.to_str().unwrap();
+    let place_s = placement.to_str().unwrap();
+
+    // 1. `--load-threads` is accepted on explicit Direct generation, standalone serving,
+    //    routed serving, embedding and FP8 calibration, matching the plain command.
+    for (args, expected) in [
+        (
+            vec!["run", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text", "--kv-scales", "absent"],
+            "reads no K/V scale table",
+        ),
+        (
+            vec!["--generate", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text", "--kv-scales", "absent"],
+            "reads no K/V scale table",
+        ),
+        (
+            vec!["--generate", "--model", q4.path(), "--kernels", "absent", "--q4-direct", "absent", "--prompt", "text", "--q4-direct-plan", "token"],
+            "--q4-direct-plan token needs --q4-direct-g2r1 reports",
+        ),
+        (
+            vec!["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent", "--parallel", "2"],
+            "--serve --q3-direct requires an external lease",
+        ),
+        (
+            vec!["serve", "--model", &named_q4, "--kernels", "absent", "--h6", "absent", "--q4-direct-plan", "windowed"],
+            "--serve --q4-direct needs an H6 file",
+        ),
+        (
+            vec!["serve", "--model", &named_q3, "--kernels", "absent", "--h6", "absent"],
+            "--q3-direct-model needs an H6 file",
+        ),
+        (
+            vec!["embed", "--model", q3_no_tok.path(), "--kernels", "absent", "--h6", "absent", "--prompt", "hello"],
+            "no tokenizer",
+        ),
+        (
+            vec!["--embed", "hello", "--model", q3_no_tok.path(), "--kernels", "absent", "--q3-direct", "absent"],
+            "no tokenizer",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt-file", "absent"],
+            "read --prompt-file absent",
+        ),
+        (
+            vec!["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--h6", "absent", "--prompt-file", "absent"],
+            "read --prompt-file absent",
+        ),
+    ] {
+        let plain = String::from_utf8(output(&args).stderr).unwrap();
+        let with_threads = String::from_utf8(output(&[&["--load-threads", "4"][..], &args].concat()).stderr).unwrap();
+        assert!(!with_threads.contains("without global runtime options"), "{args:?}: {with_threads}");
+        assert!(with_threads.contains(expected), "{args:?}: {with_threads}");
+        assert_eq!(with_threads, plain, "{args:?}");
+    }
+    // Also allowed alongside valid standalone controls like `--weight-patch` on `run`, and with mock embed.
+    let mock_embed = output(&[
+        "--load-threads", "4", "embed", "--model", q3.path(), "--mock-engine", "--prompt", "two words",
+    ]);
+    assert!(mock_embed.status.success(), "{}", String::from_utf8_lossy(&mock_embed.stderr));
+    assert_refused(
+        &[
+            "--load-threads", "4", "--weight-patch", edit_s, "run", "--model", q3.path(),
+            "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text", "--kv-scales", "absent",
+        ],
+        "reads no K/V scale table",
+    );
+
+    // 2. Unsupported global options remain refused (even beside `--load-threads`) without creating placement state.
+    for (front, cmd) in [
+        (
+            &["--load-threads", "4", "--check-placement", place_s][..],
+            &["run", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text"][..],
+        ),
+        (
+            &["--load-threads", "4", "--no-comm-layer"],
+            &["--generate", "--model", q4.path(), "--kernels", "absent", "--q4-direct", "absent", "--prompt", "text"],
+        ),
+        (
+            &["--load-threads", "4", "--check-placement", place_s],
+            &["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--weight-patch", edit_s],
+            &["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--check-placement", place_s],
+            &["embed", "--model", q3.path(), "--kernels", "absent", "--h6", "absent", "--prompt", "hello"],
+        ),
+        (
+            &["--load-threads", "4", "--weight-patch", edit_s],
+            &["--embed", "hello", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--context-radar"],
+            &["embed", "--model", q3.path(), "--kernels", "absent", "--h6", "absent", "--prompt", "hello"],
+        ),
+        (
+            &["--load-threads", "4", "--check-placement", place_s],
+            &["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--context-radar"],
+            &["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--h6", "absent"],
+        ),
+        (
+            &["--load-threads", "4", "--mme-firmware", "missing"],
+            &["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--h6", "absent"],
+        ),
+    ] {
+        let out = output(&[front, cmd].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{front:?} {cmd:?}: {stderr}");
+        assert!(stderr.contains("without global runtime options"), "{front:?} {cmd:?}: {stderr}");
+        assert!(!placement.exists(), "{front:?} {cmd:?} created placement dir");
+    }
+
+    // 3. Calibration conflicts fail before process state install (never creating placement state).
+    for (args, expected) in [
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q4-direct", "absent"],
+            "conflicts with the checkpoint",
+        ),
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--ik2-direct", "absent"],
+            "has no FP8 activation scale collector",
+        ),
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--check", "a", "--out", "b"],
+            "--check measures a table and writes none",
+        ),
+        (
+            vec!["--check-placement", place_s, "--fp8-calibrate", "--h6", "a", "--q3-direct", "b"],
+            "only one Direct backend",
+        ),
+    ] {
+        assert_refused(&args, expected);
+        assert!(!placement.exists(), "{args:?} created placement dir");
+    }
+}
+
 struct Checkpoint(PathBuf);
 
 impl Checkpoint {
@@ -1014,6 +1627,44 @@ impl Checkpoint {
         let mut weights = (header.len() as u64).to_le_bytes().to_vec();
         weights.extend(header);
         weights.extend([0; 4]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn qwen3_bf16(label: &str) -> Self {
+        let checkpoint = Self::empty(label);
+        checkpoint.write(
+            "config.json",
+            br#"{
+            "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+            "hidden_size": 4096, "intermediate_size": 12288, "vocab_size": 512,
+            "num_hidden_layers": 2, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "head_dim": 128, "max_position_embeddings": 32768
+        }"#,
+        );
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 8]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn qwen4(label: &str) -> Self {
+        let checkpoint = Self::empty(label);
+        checkpoint.write("config.json", include_bytes!("data/qwen4-moe.json"));
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 8]);
         checkpoint.write("model.safetensors", &weights);
         checkpoint
     }

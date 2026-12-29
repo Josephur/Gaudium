@@ -1096,10 +1096,22 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if !build_cache && (mock_engine.is_none() || direct.configured()) {
         let inferred = models.len() == 1 && !direct.has_override();
         direct.serve(&models, dfusion.is_none(), diagnostic)?;
-        if inferred {
-            for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
-                if file.is_some() {
+        // Apply the standalone front-option guard only to routes that actually open a standalone
+        // Direct server (`ids` empty). Inferred routed aliases run `run_routed_server`, where
+        // server-wide weight patches and other routed options are validated per alias, while a
+        // single inferred alias with NIC taps still requires its parsed profile before setup.
+        // TODO(rusty-bends-overhaul): every standalone Direct server route checks standalone front
+        // controls before global setup, and routed aliases skip the standalone-only exclusion.
+        for ((target, file), ids) in gaudium::engine::direct_target::FAMILIES
+            .into_iter()
+            .zip(&direct.h6)
+            .zip(&direct.ids)
+        {
+            if file.is_some() {
+                if ids.is_empty() {
                     super::direct::check_controls(target.engine, turn.front(), q4_profile, stock_profile);
+                } else if inferred {
+                    super::direct::check_tap_profile(target.engine, turn.front(), q4_profile, stock_profile);
                 }
             }
         }

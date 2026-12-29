@@ -954,15 +954,15 @@ pub(super) fn run_generate_with(
     if q3 && (build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0)) {
         return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
     }
-    let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
-    cfg.q4_save_prefill = save_prefill;
-    cfg.q4_resume_prefill = resume_prefill;
-    cfg.step.profile = profile_windows;
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (direct_options, diagnostic) = {
-        let diagnostic = |options: Qwen4Options| options.diagnostic(
-            &cfg, save_readout.is_some(), cfg.q4_resume_prefill.is_some(), direct_nic.is_some(),
+        let diagnostic = |options: Qwen4Options| options.diagnostic_flags(
+            save_readout.is_some(),
+            save_prefill.is_some(),
+            resume_prefill.is_some(),
+            !profile_windows.is_empty(),
+            direct_nic.is_some(),
         );
         let options = Qwen4Options::choose(
             direct_g2r1.as_deref(), direct_plan.as_deref(), diagnostic(Qwen4Options::TOKEN).is_some(),
@@ -982,7 +982,7 @@ pub(super) fn run_generate_with(
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err("Qwen4 direct comparisons require Linux x86-64".into());
         }
-        if cfg.q4_resume_prefill.is_some() && cfg.step.profile.iter().any(|w| w.prefill) {
+        if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
         }
         if spec_method.as_deref().is_some_and(|m| !matches!(m, "dflash2" | "dfusion")) {
@@ -1025,6 +1025,13 @@ pub(super) fn run_generate_with(
             read_inputs()?
         }
     };
+    // TODO(rusty-bends-overhaul): construct Qwen3Config only after `turn.begin()` so global
+    // options (weight patches, probes, steering, prefix park and prompt store) are installed
+    // before their OnceLocks are read.
+    let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
+    cfg.q4_save_prefill = save_prefill;
+    cfg.q4_resume_prefill = resume_prefill;
+    cfg.step.profile = profile_windows;
     let (prompt, prompt_ids_raw, extra_prompt_ids_raw, extra_prompt_texts, after_prompt, oracle_streams, mut force_list) = inputs;
     if let [Forced::Ids(ids)] = &force_list[..] {
         params.force_tokens = Some(ids.clone());

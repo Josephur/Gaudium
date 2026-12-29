@@ -184,8 +184,14 @@ pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: boo
         eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls");
         std::process::exit(2);
     }
+    check_tap_profile(engine, front, q4_profile, stock_profile);
+}
+
+/// Single-model Direct loads with NIC taps require the engine's parsed profile flag before
+/// global setup or model loading.
+pub fn check_tap_profile(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     if front.taps() {
-        let (profile, flag) = if engine == Qwen4 {
+        let (profile, flag) = if engine == DirectEngine::Qwen4 {
             (q4_profile, "--q4-direct-nic")
         } else {
             (stock_profile, "--direct-nic")
