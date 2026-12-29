@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn the_nvfp4_codes_of_inkling2_are_its_own() {
-        let config = crate::engine::inkling2_vision::tests::CONFIG;
+        let config = crate::engine::inkling2::vision::tests::CONFIG;
         accepted(config, r#"{"quant_method": "modelopt", "quant_algo": "NVFP4"}"#, Inkling2, false);
         for declared in [r#"{"quant_method": "modelopt", "quant_algo": "INT4_AWQ"}"#, FP8] {
             assert!(check_weights(&declaring(config, declared)).is_err(), "{declared}");
