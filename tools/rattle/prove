@@ -4,6 +4,7 @@
 # Usage:
 #   RATTLE_HOME=/path/to/openrattle/rattle RATTLE_PROOFS=/path/to/bazel-root \
 #     tools/rattle/prove [--mode library|program|test] [LOG]
+#   Keeps each run's log under RATTLE_PROOFS/logs and optionally copies it to LOG.
 #
 # Optional environment variables:
 #   BAZEL               Path to Bazelisk/Bazel binary
@@ -38,8 +39,13 @@ expected_compiler_label="@rattle//:bootstrapped"
 die() { echo "tools/rattle/prove: $*" >&2; exit 2; }
 
 # Never leave a stale passing report from an earlier run if this invocation fails early.
+prove_report=""
 if [ -n "${RATTLE_PROVE_REPORT:-}" ]; then
-  rm -f "$RATTLE_PROVE_REPORT"
+  case "$RATTLE_PROVE_REPORT" in
+    /*) prove_report=$RATTLE_PROVE_REPORT ;;
+    *) prove_report="$PWD/$RATTLE_PROVE_REPORT" ;;
+  esac
+  rm -f -- "$prove_report"
 fi
 
 log_arg=""
@@ -55,7 +61,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     --)
@@ -75,6 +81,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+case "$log_arg" in
+  "") log_dest="" ;;
+  /*) log_dest=$log_arg ;;
+  *) log_dest="$PWD/$log_arg" ;;
+esac
+
 case "$prove_mode" in
   library|program) bazel_cmd="build" ;;
   test) bazel_cmd="test" ;;
@@ -86,6 +98,8 @@ identity_env=$("$here/identity.py" --mode prove --format shell) || exit $?
 eval "$identity_env"
 
 [ -n "${RATTLE_PROOFS:-}" ] || die "RATTLE_PROOFS must be set to a Bazel output_user_root directory"
+# Resolve once, before changing workspaces, so relative roots also share actions.
+RATTLE_PROOFS=$(realpath -m -- "$RATTLE_PROOFS") || die "cannot resolve RATTLE_PROOFS"
 cd "$prove_dir" || die "cannot cd to $prove_dir"
 prove_dir_abs=$(pwd)
 
@@ -99,18 +113,20 @@ fi
 
 jobs=${JOBS:-3}
 mem_mb=${BAZEL_MEMORY_MB:-16000}
-log=${log_arg:-$RATTLE_PROOFS/last.log}
-mkdir -p "$RATTLE_PROOFS/tmp" "$(dirname "$log")"
 export TMPDIR=$RATTLE_PROOFS/tmp
-bep_file=$(mktemp "$RATTLE_PROOFS/tmp/prove-bep.XXXXXX.json") || die "failed to create temporary BEP file"
+mkdir -p -- "$TMPDIR" "$RATTLE_PROOFS/logs" || die "cannot create proof directories"
+bep_file=$(mktemp -- "$TMPDIR/prove-bep.XXXXXXXXXX.json") || die "cannot create build event file"
 cleanup() {
-  [ -n "${bep_file:-}" ] && rm -f "$bep_file"
+  [ -n "${bep_file:-}" ] && rm -f -- "$bep_file"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# The log determines the open-goal count. Never read a caller-shared destination.
+log=$(mktemp -- "$RATTLE_PROOFS/logs/prove.XXXXXXXXXX.log") || die "cannot create proof log"
 
 bazel_args=(
+  "--disk_cache=$RATTLE_PROOFS/proof-actions"
   "--override_module=rattle=$RATTLE_HOME"
   "--@rattle//bazel:rattle=$expected_compiler_label"
   "--build_event_json_file=$bep_file"
@@ -132,6 +148,7 @@ fi
 
 s=$(date +%s%N)
 nice -n 10 "$bazel_bin" \
+  --bazelrc="$here/proof-cache.bazelrc" \
   --output_user_root="$RATTLE_PROOFS" \
   --host_jvm_args=-Xmx3g \
   --max_idle_secs=900 \
@@ -143,6 +160,22 @@ echo "exit $r in ${elapsed_ms} ms, log $log"
 python3 "$here/verdict.py" \
   "$prove_mode" "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
   "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
-  "${RATTLE_PROVE_REPORT:-}" "$RATTLE_COMPILER_STAMP"
-verdict_rc=$?
-exit "$verdict_rc"
+  "$prove_report" "$RATTLE_COMPILER_STAMP"
+result=$?
+
+# Publish only complete logs, including failed builds. Concurrent copies to one
+# regular file leave the last copy there and preserve both private originals.
+if [ -n "$log_dest" ]; then
+  dest_dir=$(dirname -- "$log_dest")
+  mkdir -p -- "$dest_dir" || die "cannot create log directory $dest_dir"
+  if [ -L "$log_dest" ] || { [ -e "$log_dest" ] && [ ! -f "$log_dest" ]; }; then
+    cat -- "$log" > "$log_dest" || die "cannot write log to $log_dest"
+  else
+    copy=$(mktemp -- "$dest_dir/.prove.XXXXXXXXXX") || die "cannot stage log in $dest_dir"
+    if ! cp -- "$log" "$copy" || ! mv -fT -- "$copy" "$log_dest"; then
+      rm -f -- "$copy"
+      die "cannot publish log to $log_dest"
+    fi
+  fi
+fi
+exit "$result"
