@@ -84,7 +84,7 @@ fn an_edited_checkpoint_reads_like_the_checkpoint_but_for_its_edits() {
         assert_eq!(store.tensor_bytes("model.layers.0.f.weight").unwrap().unwrap(), [1, 2, 3, 4]);
         assert_eq!(fs::read_to_string(default_fp8_dir(&v.dir).join("act_scales_lc.txt")).unwrap(), "table");
         // the checkpoint and what lies beside it stay as they were
-        let root = v.root.clone();
+        let root = v._root.path().to_path_buf();
         drop((store, v));
         assert!(!root.exists());
         for (name, bytes) in before {
@@ -142,7 +142,7 @@ fn a_folder_left_by_a_process_that_ended_goes_and_one_in_use_stays() {
     let used = m.view(&p).unwrap().unwrap();
     let left = m.0.join("place").join(format!("{PREFIX}1-0"));
     fs::create_dir_all(left.join("M")).unwrap();
-    fs::write(left.join(LOCK), "").unwrap();
+    fs::write(left.join(own_files::LOCK), "").unwrap();
     let other = m.0.join("place/other");
     fs::create_dir(&other).unwrap();
     let again = m.view(&p).unwrap().unwrap();

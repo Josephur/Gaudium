@@ -204,6 +204,20 @@ The catalog combines matching graph shapes across workers. It does not record ra
 
 Copy [the example](../tools/rapid_lib/example_order.py) to edit. A trusted local Python script defines `order(nodes)` or a `planners` dictionary of named functions. Each node has `engine`, `bytes` and `after`. Return original indices with every parent before its children, or `None` to keep a graph unchanged. The runner receives checked permutations and validates them again against the bound graphs. Explicit orders use the control's program, so the capture and the session need the same baseline and the same engine settings. Do not combine them with priority, tile, pipeline, chain or time settings.
 
+To check dependencies with the engine's [Direct planner](direct-planner.md), set `GAUDIUM_DIRECT_PLANNER` to the path of a trusted local build. For example, with the [pinned OpenRattle checkout](rattle.md) selected in `RATTLE_HOME`, run these commands before `order` and keep the variable set when preparing the variants.
+
+```sh
+tools/rattle/planner build "$work/direct_planner"
+export GAUDIUM_DIRECT_PLANNER="$work/direct_planner"
+python3 -B -m unittest tools/tests/test_rapid.py
+```
+
+Rapid sends one `place` request per returned order through one local process per command, including both phases. It checks the list, the indices and the dependencies itself first, so an error reads the same with and without the planner. A reply names the order but not the dependencies it was held to, so Rapid also requires the planner to accept or refuse exactly as it does. A failed process, a malformed or disagreeing reply or a timeout (10 seconds per request and for the end) stops preparation before publication, and the error repeats up to 200 bytes of a rejected reply or gives the exit status.
+
+The program runs in its own process group, which Rapid ends with the session. Do not name a wrapper that leaves a process behind: one that still holds the connection stops preparation, and one that moved to a process group of its own is not ended.
+
+With the variable unset, or for a graph outside the protocol's 8,192 operations or 65,536 dependencies, Rapid checks the dependencies alone. The planner is a second opinion and takes longer than the check in Python. It stays on the client.
+
 ## Check a long context quickly
 
 A timed screen covers one tile. `--replay` runs candidates over a long real text on one load, up to the model's rated context. It answers one question: does a changed program still give the control's tokens and scores at every depth?
