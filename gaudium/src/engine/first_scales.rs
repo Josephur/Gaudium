@@ -3,6 +3,7 @@
 //! published FP8 file brings no such scales, so whoever has only that file gets a table made from it.
 use super::{direct_left::tell, fp8_graph::WeightPrecision, fp8_pack, EngineConfig, ModelSpec};
 use crate::model_spec::ModelFamily;
+use crate::own_files::{clear_left, OwnFolder, LOCK};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -47,8 +48,29 @@ pub fn needed(cfg: &EngineConfig) -> bool {
     super::model_spec(&cfg.model_dir).is_ok_and(|spec| missing(cfg, &spec).is_some())
 }
 
-pub(crate) fn calibration_command(exe: &Path, cfg: &EngineConfig, flag: &str, h6: &Path, table: &Path) -> Command {
-    let mut run = Command::new(exe);
+/// How the folder starts that a calibration writes its table into, beside the table's own place.
+const MEASURING: &str = ".measuring-scales-";
+
+/// The folder for the output of one calibration, on the file system of `table`. It goes with everything in it
+/// when the value does, and with a later call when the process was stopped and its calibration has ended.
+// TODO(rusty-bends-overhaul): a load never finds what is in this folder.
+fn beside(table: &Path) -> io::Result<OwnFolder> {
+    let dir = table.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    clear_left(dir, MEASURING);
+    let own = OwnFolder::new(dir, MEASURING)?;
+    // (the finished table gets its name as a link, so a place without links is told before any card time)
+    std::fs::hard_link(own.path().join(LOCK), own.path().join("link"))?;
+    Ok(own)
+}
+
+/// Where the calibration of `own` writes.
+fn output(own: &OwnFolder) -> PathBuf {
+    own.path().join(fp8_pack::ACT_TABLE_FILE)
+}
+
+/// The calibration of `cfg` by the program `run`, which writes `table`.
+pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &str, h6: &Path, table: &Path) -> Command {
     run.arg("--fp8-calibrate")
         .arg("--model")
         .arg(&cfg.model_dir)
@@ -66,8 +88,13 @@ pub(crate) fn calibration_command(exe: &Path, cfg: &EngineConfig, flag: &str, h6
 /// Makes the table a Direct load of `cfg` is missing, on the card, in a process of its own that has released
 /// the card when this returns. Nothing in this process may have the card open. `shared`: the card is handed
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
-// TODO(rusty-bends-overhaul): no card is opened while `shared`, and a table that a run did not finish is not left behind.
+// TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
 pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String> {
+    ensure_by(cfg, h6, shared, || std::env::current_exe().map(Command::new))
+}
+
+/// [`ensure`] with the program that measures; the arguments of the calibration are added to it.
+fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce() -> io::Result<Command>) -> Result<(), String> {
     // (a model that cannot be read is refused by the checks of the start, in their order and words)
     let Ok(spec) = super::model_spec(&cfg.model_dir) else { return Ok(()) };
     let Some(table) = missing(cfg, &spec) else { return Ok(()) };
@@ -77,36 +104,64 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
     }
     // (before minutes of card time: the place takes a file)
-    let dir = table.parent().ok_or("a table without a folder")?;
-    let probe = dir.join(format!(".writable-{}", std::process::id()));
-    std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&probe, "")).and_then(|()| std::fs::remove_file(&probe)).map_err(|e| {
-        format!("FP8 weights need a table of activation scales and {} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act", dir.display())
+    if table.is_symlink() {
+        return Err(format!("FP8 weights need a table of activation scales, and {} is a link to a file that is not there: bring the file back or remove the link", table.display()));
+    }
+    let own = beside(&table).map_err(|e| {
+        let dir = table.parent().unwrap_or(&table).display();
+        format!("FP8 weights need a table of activation scales and {dir} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act")
     })?;
     tell(format_args!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once"));
     let start = std::time::Instant::now();
-    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
-    let mut run = calibration_command(&exe, cfg, flag, h6, &table);
+    let program = program().map_err(|e| format!("this program's path: {e}"))?;
+    let mut run = calibration_command(program, cfg, flag, h6, &output(&own));
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;
-    run_calibration(run, &table, &cfg.model_dir, &by_hand)?;
+    run_calibration(run, own, &table, &cfg.model_dir, &spec, &by_hand)?;
     tell(format_args!("[gaudium] activation scales of {model} measured in {:.0} s, kept in {}", start.elapsed().as_secs_f64(), table.display()));
     Ok(())
 }
 
-fn run_calibration(mut run: Command, table: &Path, model: &Path, by_hand: &str) -> Result<(), String> {
+/// Runs the calibration `run`, whose `--out` is the [`output`] of `own`, and gives a table that this model's load
+/// takes the name `table`. One that another start put there meanwhile stays, and this load uses that.
+// TODO(rusty-bends-overhaul): `table` appears only after an exit with success and the check of its load, and a
+// file that has the name is never replaced.
+fn run_calibration(mut run: Command, own: OwnFolder, table: &Path, model: &Path, spec: &ModelSpec, by_hand: &str) -> Result<(), String> {
     // Ordinary loaders use eprintln! before measurement. Give them a live reader even if our
     // log goes away, and drain as they run so a full pipe cannot stall calibration.
-    let mut child = run.stderr(Stdio::piped()).spawn().map_err(|e| format!("start the FP8 calibration: {e}"))?;
+    run.stderr(Stdio::piped());
+    let mut child = own.spawn(run).map_err(|e| format!("start the FP8 calibration: {e}"))?;
     if let Some(mut log) = child.stderr.take() {
         if io::copy(&mut log, &mut io::stderr()).is_err() {
             let _ = io::copy(&mut log, &mut io::sink());
         }
     }
-    let status = child.wait().map_err(|e| format!("wait for the FP8 calibration: {e}"))?;
-    if !status.success() || !table.is_file() {
-        let model = model.display();
-        return Err(format!("the FP8 calibration of {model} did not finish ({status}); its messages are above. By hand: `{by_hand}`"));
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(e) => {
+            // (it may still write, so its folder is left to a later start)
+            std::mem::forget(own);
+            return Err(format!("wait for the FP8 calibration: {e}"));
+        }
+    };
+    let (name, made) = (model.display(), output(&own));
+    if !status.success() || !made.is_file() {
+        return Err(format!("the FP8 calibration of {name} did not finish ({status}); its messages are above. By hand: `{by_hand}`"));
+    }
+    let usable = |file: &Path| fp8_pack::check_direct_table(file, model, spec);
+    usable(&made).map_err(|e| format!("the FP8 calibration of {name} gave a table that is not kept: {e}. By hand: `{by_hand}`"))?;
+    // (what is left of the folder does not matter to the table, whatever becomes of its other name)
+    match std::fs::hard_link(&made, table) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            usable(table).map_err(|e| format!("a table of activation scales appeared during the FP8 calibration of {name} and stays as it is: {e}"))?;
+            tell(format_args!("[gaudium] another start made {} meanwhile: this one uses it", table.display()));
+        }
+        done => done.map_err(|e| format!("keep the activation scales of {name} as {}: {e}", table.display()))?,
+    }
+    // (a calibration that outlived its start may have ended since this one began, and no later start looks)
+    if let Some(dir) = table.parent() {
+        clear_left(dir, MEASURING);
     }
     Ok(())
 }
@@ -118,6 +173,235 @@ mod tests {
     /// Characters of one text: a request of a few thousand tokens, with several prompt steps in it.
     const LONGEST: usize = 12_000;
 
+    /// The running test in a process of its own, as `mode`. What is added to it is not read as an option.
+    fn this_test(variable: &str, mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.env(variable, mode).args(["--exact", std::thread::current().name().unwrap(), "--nocapture", "--"]);
+        cmd
+    }
+
+    /// Where a calibration that this process stands for was told to write.
+    fn out() -> PathBuf {
+        let args: Vec<_> = std::env::args_os().collect();
+        assert_eq!(args.iter().filter(|a| *a == "--out").count(), 1);
+        let [.., flag, out] = &args[..] else { panic!("no output named") };
+        assert_eq!(flag, "--out");
+        assert!(!Path::new(out).exists(), "a calibration compares with a table that is there");
+        out.into()
+    }
+
+    /// Waits for `what`, for a minute at most.
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed().as_secs() < 60, "not in time: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A table of the 42 layers of [`super::super::gemma4::tests::e4b`]; `rms` tells one from another.
+    fn scales(rms: f32) -> String {
+        let sites = (0..42).flat_map(|l| fp8_pack::LAYER_SITES.map(|s| format!("L{l}_{s} 2 30 {rms}\n")));
+        std::iter::once("# texts: raw\n".to_string()).chain(sites).collect()
+    }
+
+    /// A Gemma 4 checkpoint without weights that loads as FP8 and has no table, in a folder `name` of its own.
+    fn without_a_table(name: &str) -> (PathBuf, EngineConfig) {
+        let dir = std::env::temp_dir().join(format!("gaudium-first-scales-{name}-{}", std::process::id()));
+        let model = dir.join("M");
+        std::fs::create_dir_all(&model).unwrap();
+        let text = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
+            "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
+            "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18"#;
+        std::fs::write(model.join("config.json"), super::super::gemma4::tests::spec_json(text, 42, 6)).unwrap();
+        let mut cfg = EngineConfig::new(model, "kernels".into());
+        cfg.precision = WeightPrecision::Fp8;
+        (dir, cfg)
+    }
+
+    /// The names beside the table of `cfg`, its own among them.
+    fn names_beside(table: &Path) -> Vec<String> {
+        let mut all: Vec<_> = std::fs::read_dir(table.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    /// A process of this test stands for each calibration: none opens a card.
+    #[test]
+    fn a_measured_table_gets_its_name_only_after_a_run_that_ended_well() {
+        const CHILD: &str = "GAUDIUM_FIRST_SCALES_OUTPUT_TEST";
+        const TABLE: &str = fp8_pack::ACT_TABLE_FILE;
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(mode) = std::env::var(CHILD) {
+            let (what, table) = mode.split_once(": ").unwrap();
+            let table = Path::new(table);
+            if what == "start" {
+                // (a start that is stopped while its calibration runs)
+                let (own, model) = (beside(table).unwrap(), table.with_file_name("M"));
+                let mut run = this_test(CHILD, &format!("outlives: {}", table.display()));
+                run.arg("--out").arg(output(&own));
+                let _ = run_calibration(run, own, table, &model, &super::super::gemma4::tests::e4b(), "by hand");
+                panic!("it was not stopped");
+            }
+            let out = out();
+            match what {
+                "fails" => {
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                    std::fs::write(out.with_extension("tmp"), "half").unwrap();
+                    std::process::exit(23);
+                }
+                "nothing" => {}
+                "good" => std::fs::write(&out, scales(1.0)).unwrap(),
+                "asked" => {
+                    let args: Vec<_> = std::env::args().skip_while(|a| a != "--fp8-calibrate").collect();
+                    let model = table.parent().unwrap().with_file_name("M");
+                    assert_eq!(args[..8], ["--fp8-calibrate", "--model", model.to_str().unwrap(), "--kernels", "kernels", "--g4-direct", "h6", "--out"]);
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                }
+                "foreign" => std::fs::write(&out, scales(1.0).replace("L41_m ", "L42_m ")).unwrap(),
+                "late" => {
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                    std::fs::write(table, scales(2.0)).unwrap();
+                }
+                "spoiled" => {
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                    std::fs::write(table, "of someone else").unwrap();
+                }
+                // (its folder cannot be removed any more)
+                "stuck" => {
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                    std::fs::set_permissions(out.parent().unwrap(), std::fs::Permissions::from_mode(0o555)).unwrap();
+                }
+                // (meanwhile the calibration of a start that was stopped ends, which leaves its folder)
+                "beside another" => {
+                    std::mem::forget(OwnFolder::new(table.parent().unwrap(), MEASURING).unwrap());
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                }
+                // (each of two calibrations has written before either ends)
+                "3.0" | "4.0" => {
+                    std::fs::write(&out, scales(what.parse().unwrap())).unwrap();
+                    let written = || std::fs::read_dir(table.parent().unwrap()).unwrap().filter(|e| e.as_ref().unwrap().path().join(TABLE).exists()).count();
+                    until("the other calibration has written", || written() == 2 || table.exists());
+                }
+                "outlives" => {
+                    let folder = out.parent().unwrap();
+                    std::fs::write(folder.join("started"), "").unwrap();
+                    until("the start is over", || folder.join("go on").exists());
+                    // (what the calibration does with its output)
+                    std::fs::create_dir_all(folder).unwrap();
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                }
+                other => panic!("{other}"),
+            }
+            return;
+        }
+
+        let (dir, cfg) = without_a_table("output");
+        if fp8_pack::configured_act(&cfg).is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // (this machine names a table for every load)
+        }
+        let spec = super::super::model_spec(&cfg.model_dir).unwrap();
+        let table = missing(&cfg, &spec).unwrap();
+        let child = |what: &str| {
+            let mut cmd = this_test(CHILD, &format!("{what}: {}", table.display()));
+            // Keep nested test summaries out of the outer harness's result count.
+            cmd.stdout(Stdio::null());
+            cmd
+        };
+        let measure = |mut child: Command| {
+            let own = beside(&table).unwrap();
+            child.arg("--out").arg(output(&own));
+            run_calibration(child, own, &table, &cfg.model_dir, &spec, "by hand")
+        };
+        let run = |what: &str| measure(child(what));
+        let read = || std::fs::read_to_string(&table).unwrap();
+
+        for (what, why) in [("fails", "exit status: 23"), ("nothing", "exit status: 0"), ("foreign", "L41_m is missing")] {
+            let e = run(what).unwrap_err();
+            assert!(e.contains(why) && e.contains("by hand"), "{what}: {e}");
+            assert!(needed(&cfg) && names_beside(&table).is_empty(), "{what}: {:?}", names_beside(&table));
+        }
+        // the whole way, from the arguments of the calibration to the table
+        let whole = |what: &str| ensure_by(&cfg, Path::new("h6"), false, || Ok(child(what)));
+        let e = whole("fails").unwrap_err();
+        assert!(e.contains("exit status: 23"), "{e}");
+        assert!(needed(&cfg) && names_beside(&table).is_empty());
+        whole("asked").unwrap();
+        assert_eq!((read(), names_beside(&table)), (scales(1.0), vec![TABLE.to_string()]));
+        whole("fails").expect("nothing is measured twice");
+        std::fs::remove_file(&table).unwrap();
+
+        // a start is stopped and its calibration goes on: other starts leave its folder alone until it has ended
+        let mut start = child("start").spawn().unwrap();
+        let mut left = PathBuf::new();
+        until("the calibration runs", || {
+            left = names_beside(&table).first().map(|name| table.with_file_name(name)).unwrap_or_default();
+            left.join("started").exists()
+        });
+        start.kill().unwrap();
+        start.wait().unwrap();
+        let used = beside(&table).unwrap();
+        assert!(left.join("started").exists() && used.path() != left);
+        std::fs::write(left.join("go on"), "").unwrap();
+        until("the calibration has ended and its folder is gone", || {
+            clear_left(table.parent().unwrap(), MEASURING);
+            !left.exists()
+        });
+        assert!(needed(&cfg) && names_beside(&table).len() == 1, "{:?}", names_beside(&table));
+
+        // two first starts at once: both end well, with one whole table
+        let (both, measure) = (["3.0", "4.0"].map(child), &measure);
+        std::thread::scope(|s| {
+            let both = both.map(|child| s.spawn(move || measure(child)));
+            both.into_iter().for_each(|t| t.join().unwrap().unwrap());
+        });
+        assert!([3.0, 4.0].map(scales).contains(&read()));
+        assert_eq!(names_beside(&table), [used.path().file_name().unwrap().to_str().unwrap(), TABLE]);
+        drop(used);
+
+        // a table that appears meanwhile stays, good or not
+        for (what, kept) in [("late", Ok(scales(2.0))), ("spoiled", Err("of someone else".to_string()))] {
+            std::fs::remove_file(&table).unwrap();
+            assert_eq!(run(what).is_ok(), kept.is_ok(), "{what}");
+            assert_eq!(read(), kept.unwrap_or_else(|text| text), "{what}");
+            assert_eq!(names_beside(&table), [TABLE]);
+        }
+
+        // a published table is a success, whatever becomes of the folder it was written in
+        std::fs::remove_file(&table).unwrap();
+        run("stuck").unwrap();
+        assert_eq!(read(), scales(1.0));
+        for name in names_beside(&table).iter().filter(|name| *name != TABLE) {
+            std::fs::set_permissions(table.with_file_name(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        clear_left(table.parent().unwrap(), MEASURING);
+        assert_eq!(names_beside(&table), [TABLE]);
+        // no later start measures, so this one also removes what was left while it ran
+        std::fs::remove_file(&table).unwrap();
+        run("beside another").unwrap();
+        assert_eq!((read(), names_beside(&table)), (scales(1.0), vec![TABLE.to_string()]));
+
+        // the next load finds the table of a good run and measures nothing
+        std::fs::remove_file(&table).unwrap();
+        run("good").unwrap();
+        assert_eq!((read(), names_beside(&table)), (scales(1.0), vec![TABLE.to_string()]));
+        assert!(!needed(&cfg));
+        ensure(&cfg, Path::new("h6"), false).unwrap();
+        assert_eq!(fp8_pack::load_act_table(&table, &spec).unwrap().len(), 4 * 42);
+        // each family's own rule for a table that keeps a block in BF16
+        std::fs::write(&table, scales(1.0).replace("L2_m 2 ", "L2_m bf16 ")).unwrap();
+        let takes = |family| fp8_pack::check_direct_table(&table, &cfg.model_dir, &ModelSpec { family, ..spec.clone() }).is_ok();
+        use ModelFamily::*;
+        assert_eq!([Gemma4, Qwen35Dense, MuseGlimmer].map(takes), [true, true, false]);
+        // a link that leads nowhere is not taken for a free name after minutes of work
+        std::fs::remove_file(&table).unwrap();
+        std::os::unix::fs::symlink(dir.join("absent"), &table).unwrap();
+        assert!(ensure(&cfg, Path::new("h6"), false).unwrap_err().contains("link"));
+        assert_eq!(names_beside(&table), [TABLE]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn calibration_diagnostics_are_best_effort_when_stderr_breaks() {
@@ -125,13 +409,9 @@ mod tests {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
         const CHILD: &str = "GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST";
-        let subprocess = |mode: &str| {
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.env(CHILD, mode).args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
-            cmd
-        };
+        let subprocess = |mode: &str| this_test(CHILD, mode);
         match std::env::var(CHILD).as_deref() {
-            Ok(mode @ ("fail" | "missing" | "success")) => {
+            Ok(mode @ ("fail" | "missing" | "success" | "malformed" | "legacy")) => {
                 // Exercise the actual plan diagnostic without opening a card.
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 crate::engine::qwen4::direct::decode::note_engine(None, &Default::default());
@@ -141,8 +421,18 @@ mod tests {
                 if mode == "success" {
                     eprintln!("{}", "x".repeat(256 * 1024));
                     eprintln!("[loader] done");
-                    std::fs::File::create_new("scales").unwrap().write_all(b"measured").unwrap();
+                    std::fs::write(out(), scales(1.5)).unwrap();
                     println!("calibration output");
+                }
+                // (neither says how its texts were framed, which the check of the table tells the log)
+                let unmarked = scales(2.5).replace("# texts: raw\n", "");
+                if mode == "malformed" {
+                    std::fs::write(out(), unmarked.replace("L41_m ", "L42_m ")).unwrap();
+                }
+                if mode == "legacy" {
+                    let out = out();
+                    std::fs::write(&out, scales(1.5)).unwrap();
+                    std::fs::write(out.parent().unwrap().with_file_name("scales"), unmarked).unwrap();
                 }
                 return;
             }
@@ -153,20 +443,29 @@ mod tests {
                 }
                 tell(format_args!("[gaudium] first-start calibration diagnostic"));
                 let dir = std::env::temp_dir().join(format!("gaudium-calibration-{}", std::process::id()));
-                std::fs::create_dir(&dir).unwrap();
                 let table = dir.join("scales");
+                let spec = super::super::gemma4::tests::e4b();
                 let attempt = |mode| {
-                    let mut cmd = subprocess(mode);
-                    cmd.current_dir(&dir);
-                    run_calibration(cmd, &table, &dir, "calibrate")
+                    let (own, mut child) = (beside(&table).unwrap(), subprocess(mode));
+                    child.arg("--out").arg(output(&own));
+                    run_calibration(child, own, &table, &dir, &spec, "calibrate")
                 };
                 let failure = attempt("fail").unwrap_err();
                 assert!(failure.contains("exit status: 23"), "{failure}");
                 assert!(!table.exists());
                 let missing = attempt("missing").unwrap_err();
                 assert!(missing.contains("exit status: 0"), "{missing}");
+                assert!(attempt("malformed").unwrap_err().contains("L41_m is missing"));
                 attempt("success").unwrap();
-                assert_eq!(std::fs::read_to_string(table).unwrap(), "measured");
+                assert_eq!(std::fs::read_to_string(&table).unwrap(), scales(1.5));
+                std::fs::remove_file(&table).unwrap();
+                attempt("legacy").unwrap();
+                assert!(std::fs::read_to_string(&table).unwrap().starts_with("L0_h 2 30 2.5"));
+                std::fs::remove_dir_all(dir).unwrap();
+                // the whole way, with the notices before and after the measuring
+                let (dir, cfg) = without_a_table("log");
+                ensure_by(&cfg, Path::new("h6"), false, || Ok(subprocess("success"))).unwrap();
+                assert!(!needed(&cfg));
                 std::fs::remove_dir_all(dir).unwrap();
                 return;
             }
@@ -179,6 +478,7 @@ mod tests {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert!(log.contains("Qwen4 Direct engine"));
         assert!(log.contains("[loader] done"));
+        assert_eq!(log.matches("does not say how its texts were framed").count(), 2);
         let (writer, reader) = UnixStream::pair().unwrap();
         drop(reader);
         let broken = subprocess("broken").stderr(Stdio::from(OwnedFd::from(writer))).output().unwrap();
@@ -246,16 +546,8 @@ mod tests {
 
     #[test]
     fn a_server_with_a_card_queue_is_told_the_command_and_opens_nothing() {
-        let dir = std::env::temp_dir().join(format!("gaudium-first-scales-shared-{}", std::process::id()));
-        let model = dir.join("M");
-        std::fs::create_dir_all(&model).unwrap();
-        let text = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
-            "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
-            "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
-            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18"#;
-        std::fs::write(model.join("config.json"), super::super::gemma4::tests::spec_json(text, 42, 6)).unwrap();
-        let mut cfg = EngineConfig::new(dir.join("absent"), "kernels".into());
-        cfg.precision = WeightPrecision::Fp8;
+        let (dir, mut cfg) = without_a_table("shared");
+        let model = std::mem::replace(&mut cfg.model_dir, dir.join("absent"));
         ensure(&cfg, Path::new("h6"), true).expect("the load names the missing model");
         cfg = EngineConfig::new(model, "kernels".into());
         ensure(&cfg, Path::new("h6"), true).unwrap();

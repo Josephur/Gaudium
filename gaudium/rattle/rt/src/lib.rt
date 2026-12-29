@@ -8,6 +8,7 @@ use std::alloc::Heap;
 static HEAP: Heap = Heap;
 
 mod bounds;
+mod direct_prefix;
 mod files;
 mod gguf;
 mod grammar;

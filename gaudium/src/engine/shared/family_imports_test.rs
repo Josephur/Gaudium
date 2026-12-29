@@ -133,6 +133,7 @@ fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
                 "gaudium_rattle::nemochonk_spec"
             }
             "engine::direct_lanes::retention::rattle" => "gaudium_rattle::retention",
+            "engine::direct_prefix::rattle" => "gaudium_rattle::direct_prefix",
             "server::jinja::rattle" => "gaudium_rattle::server_text::jinja",
             "server::outparse::rattle" => "gaudium_rattle::server_text::outparse",
             _ => return Some("raw OpenRattle dependency outside its host bridge"),
@@ -402,6 +403,7 @@ fn openrattle_imports_and_bindings_follow_module_ownership() {
     let rattle = disk_tree("rattle/rt/src/lib.rt");
     for owner in [
         "bounds",
+        "direct_prefix",
         "files",
         "gguf",
         "grammar",
@@ -691,6 +693,50 @@ fn host_imports_openrattle_only_through_the_matching_bridge() {
         "[other] -> gaudium_rattle::model_spec: raw OpenRattle dependency outside its host bridge",
     ] {
         assert!(bad.iter().any(|e| e.ends_with(expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn direct_prefix_reaches_openrattle_only_through_its_own_bridge() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod engine {
+            mod direct_prefix {
+                mod rattle {
+                    use gaudium_rattle::direct_prefix as rt;
+                    use gaudium_rattle::model_spec::Spec;
+                    pub use gaudium_rattle::direct_prefix::PlanError as Raw;
+                    pub fn plan(_: rt::Region) { rt::plan(); }
+                }
+                use rattle::plan;
+                use rattle::Raw;
+                use gaudium_rattle::direct_prefix::Region;
+            }
+            mod direct_lanes {
+                mod staging {
+                    use gaudium_rattle::direct_prefix::plan;
+                }
+            }
+            mod gemma4 { use gaudium_rattle::direct_prefix::plan; }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    let raw = "raw OpenRattle dependency outside its host bridge";
+    let expected = [
+        "[engine::direct_prefix::rattle] -> gaudium_rattle::model_spec::Spec: OpenRattle bridge depends on a different topic".to_string(),
+        format!("[engine::direct_prefix] -> gaudium_rattle::direct_prefix::PlanError: {raw}"),
+        format!("[engine::direct_prefix] -> gaudium_rattle::direct_prefix::Region: {raw}"),
+        format!("[engine::direct_lanes::staging] -> gaudium_rattle::direct_prefix::plan: {raw}"),
+        format!("[engine::gemma4] -> gaudium_rattle::direct_prefix::plan: {raw}"),
+    ];
+    assert_eq!(bad.len(), expected.len(), "{bad:#?}");
+    for expected in &expected {
+        assert!(bad.iter().any(|e| e.ends_with(expected.as_str())), "{expected}: {bad:#?}");
     }
 }
 

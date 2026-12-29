@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 pub mod bounds;
+pub mod direct_prefix;
 pub mod files;
 pub mod gguf;
 pub mod grammar;

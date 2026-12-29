@@ -265,7 +265,9 @@ pub fn texts_line(framing: &str) -> String {
 pub fn note_unmarked_table(path: &Path, table: &str) {
     static SAID: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
     if texts_of(table).is_none() && SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned()) {
-        eprintln!(
+        // (a load goes on where nobody reads the log any more, which `eprintln!` would end)
+        let _ = writeln!(
+            io::stderr(),
             "[calibration] {}: the table does not say how its texts were framed; if they had no begin token or turn markers, its scales can clip on them (calibrate again to be sure)",
             path.display()
         );
