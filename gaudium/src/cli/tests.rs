@@ -60,8 +60,15 @@ fn a_calibration_makes_room_for_its_longest_prompt() {
 
 #[test]
 fn q4_direct_requires_the_qualified_text_path() {
-    use check_direct_options as check;
     use WeightPrecision::{Bf16, Fp8};
+    let check = |flags: &[&str], temperature, precision, ctx| {
+        let diagnostic = flags.iter().copied().find(|name| {
+            flags.contains(&"--q4-direct") && matches!(*name,
+                "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
+                | "--q4-save-readout" | "--profile-steps")
+        });
+        check_direct_options(flags, temperature, precision, ctx, diagnostic, flags.contains(&"--sample-check"))
+    };
     assert!(check(
         &[
             "--generate",
@@ -200,6 +207,24 @@ fn q4_direct_requires_the_qualified_text_path() {
         assert!(check(&incompatible, 0., Bf16, 4096).is_err());
     }
     assert!(check(&[], 0., Bf16, 8192).is_err());
+}
+
+#[test]
+fn q4_direct_checks_effective_sample_check_for_repeat_and_verification() {
+    use super::options::parse_sampling;
+    let base = Qwen3GenParams { sample_check: true, ..Default::default() };
+    let off = parse_sampling("0.7:40:0.95:0:1:0:0", &base).unwrap();
+    let inherited = parse_sampling("0.7", &base).unwrap();
+    let on = parse_sampling("0.7:40:0.95:0:1:0:1", &off).unwrap();
+    for flags in [
+        &["--q4-direct", "--repeat", "--sampling"][..],
+        &["--q4-direct", "--spec", "--draft-model", "--sampling"],
+    ] {
+        for (params, allowed) in [(&off, true), (&inherited, false), (&on, false)] {
+            let result = check_direct_options(flags, params.temperature, WeightPrecision::Bf16, 4096, None, params.sample_check);
+            assert_eq!(result.is_ok(), allowed, "{flags:?} {result:?}");
+        }
+    }
 }
 use gaudium::engine::qwen3::Qwen3GenParams;
 use gaudium::logprobs::{LogprobTap, TokenLogprob};

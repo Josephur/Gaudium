@@ -588,37 +588,32 @@ pub(super) fn check_direct_options(
     temperature: f32,
     precision: WeightPrecision,
     ctx: u64,
+    diagnostic: Option<&str>,
+    sample_check: bool,
 ) -> Result<(), String> {
     let direct = flags.contains(&"--q4-direct");
     let fusion = direct && flags.contains(&"--dfusion-file");
     let verify = direct && (fusion || flags.contains(&"--spec"));
-    // Without a drafter these keep the engine that reads one row a step (`Options::diagnostic`).
-    let diagnostic = flags.iter().find(|f| {
-        direct && !verify && matches!(**f, "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
-            | "--q4-save-readout" | "--profile-steps")
-    });
+    if verify {
+        if !fusion && !flags.contains(&"--draft-model") {
+            return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
+        }
+        if let Some(name) = diagnostic {
+            return Err(format!("{name} needs a run without a drafter or DFusion seed"));
+        }
+        if sample_check {
+            return Err("Standalone Direct block verification does not support sample checks".into());
+        }
+        if flags.contains(&"--prefix-cache") {
+            return Err("Standalone Direct block verification requires generation without captures, taps or a prefix cache".into());
+        }
+    }
     let images = ["--image", "--image-raw", "--vision-max-patches"];
     let fp8 = precision.converts();
     if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
     }
     let blocks = direct && diagnostic.is_none();
-    if verify {
-        if !fusion && !flags.contains(&"--draft-model") {
-            return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
-        }
-        let incompatible = flags.iter().any(|f| {
-            matches!(
-                *f,
-                "--q4-direct-nic" | "--prefix-cache" | "--q4-save-prefill"
-                    | "--q4-resume-prefill" | "--q4-save-readout" | "--profile-steps"
-                    | "--sample-check"
-            )
-        });
-        if incompatible {
-            return Err("Standalone Direct block verification requires generation without captures, taps or a prefix cache".into());
-        }
-    }
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
     let steps = flags.contains(&"--q4-step-prefill");
@@ -638,12 +633,12 @@ pub(super) fn check_direct_options(
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
-            "--fp8-act" | "--fp8-cache" | "--kv-cache" if blocks => {}
+            "--fp8-act" | "--fp8-cache" if blocks => {}
+            "--kv-cache" if direct => {}
             // A repeat replays the first prompt and sampler. The separate
             // capture, forced-token and verification paths have their own state.
-            "--repeat" if blocks && !verify && !flags.iter().any(|name| {
-                matches!(*name, "--force-tokens-file" | "--score-rows" | "--sample-check")
-            }) => {}
+            "--repeat" if blocks && !verify && !sample_check
+                && !flags.contains(&"--force-tokens-file") && !flags.contains(&"--score-rows") => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}

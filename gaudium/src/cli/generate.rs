@@ -816,11 +816,36 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
         }
     }
+    let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
+    cfg.q4_save_prefill = save_prefill;
+    cfg.q4_resume_prefill = resume_prefill;
+    cfg.step.profile = profile_windows;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let (direct_options, diagnostic) = {
+        use gaudium::engine::qwen4::direct::Options;
+        let diagnostic = |options: Options| options.diagnostic(
+            &cfg, save_readout.is_some(), cfg.q4_resume_prefill.is_some(), direct_nic.is_some(),
+        );
+        let options = Options::choose(
+            direct_g2r1.as_deref(), direct_plan.as_deref(), diagnostic(Options::TOKEN).is_some(),
+        )?;
+        (options, diagnostic(options))
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let diagnostic = None;
+
+    // Admission and generation use the same resolved sampler settings.
+    let mut settings = if samplings.is_empty() {
+        vec![params.clone()]
+    } else {
+        samplings.iter().map(|raw| parse_sampling(raw, &params)).collect::<Result<Vec<_>, _>>()?
+    };
     if q4 {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err("Qwen4 direct comparisons require Linux x86-64".into());
         }
-        if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
+        if cfg.q4_resume_prefill.is_some() && cfg.step.profile.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
         }
         if spec_method.as_deref().is_some_and(|m| !matches!(m, "dflash2" | "dfusion")) {
@@ -829,8 +854,13 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         if !image_args.is_empty() || vision_max_patches > 0 {
             vision_host = true;
         }
-        check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
-        if kv_dtype != gaudium::verified::KvDtype::KvBf16 {
+        let sample_check = settings.iter().any(|p| p.sample_check);
+        check_direct_options(&generation_flags, params.temperature, precision, max_ctx, diagnostic, sample_check)?;
+        let bf16_keys = kv_dtype == gaudium::verified::KvDtype::KvBf16;
+        if let Some(name) = diagnostic.filter(|_| !bf16_keys || kv_fp8_values == Some(true)) {
+            return Err(format!("{name} runs the diagnostic engine that requires --kv-cache bf16"));
+        }
+        if !bf16_keys {
             return Err("Qwen4 Direct accepts --kv-cache bf16 or bf16-fp8".into());
         }
         if repeat == 0 {
@@ -840,19 +870,11 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         {
             use gaudium::engine::qwen4::direct::validate_sampler;
             validate_sampler(&params)?;
-            for raw in &samplings {
-                validate_sampler(&parse_sampling(raw, &params)?)?;
+            for setting in &settings {
+                validate_sampler(setting)?;
             }
         }
     }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let direct_options = gaudium::engine::qwen4::direct::Options::choose(
-        direct_g2r1.as_deref(),
-        direct_plan.as_deref(),
-        save_readout.is_some() || save_prefill.is_some() || resume_prefill.is_some()
-            || !profile_windows.is_empty() || direct_nic.is_some(),
-    )?;
 
     let spec = spec?;
     if (spec.is_embedding || embed_mode) && spec.family != gaudium::model_spec::ModelFamily::Qwen3 {
@@ -905,6 +927,10 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             params.extra_eos_ids.push(id);
         }
     }
+    for setting in &mut settings {
+        setting.penalties = params.penalties.clone();
+        setting.extra_eos_ids.clone_from(&params.extra_eos_ids);
+    }
     // Image input: prepare on the host first, so the tower is planned for these image sizes.
     // `request_images[r]`: the images of request r (request 0, the further token-ID requests in
     // order, then the further text requests in order: the order of `all_prompts` below).
@@ -921,7 +947,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             .map(|(_, raw, a)| (*raw, a.clone()))
             .collect();
         request_images.push(gaudium::vision::cli::prepare_cli_images(
-            &model_dir,
+            &cfg.model_dir,
             &args,
             vision_max_patches,
         )?);
@@ -945,7 +971,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut audio_clips: Vec<gaudium::audio::ClipFeatures> = Vec::new();
     if !audio_args.is_empty() {
         let tokens = audio_max_tokens.unwrap_or(gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS);
-        let (dims, budget) = gaudium::engine::gemma4::audio::audio_model(&model_dir, tokens)?
+        let (dims, budget) = gaudium::engine::gemma4::audio::audio_model(&cfg.model_dir, tokens)?
             .ok_or("--audio: this model has no audio input")?;
         for path in &audio_args {
             let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
@@ -1069,10 +1095,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         );
     }
 
-    let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
-    cfg.q4_save_prefill = save_prefill;
-    cfg.q4_resume_prefill = resume_prefill;
     // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
     cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
         0
@@ -1210,14 +1233,11 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         cfg.step.draft_vocab = Some(draft_vocab);
         draft_vocab = 0;
     }
-    if !profile_windows.is_empty() {
+    if !cfg.step.profile.is_empty() && !direct_generation {
         // The profiler template must be in the environment before the device opens, and node
         // names reach the trace only from recipes compiled in this process.
-        if !direct_generation {
-            gaudium::synapse::profiler::setup_env();
-            cfg.no_cache = true;
-        }
-        cfg.step.profile = profile_windows;
+        gaudium::synapse::profiler::setup_env();
+        cfg.no_cache = true;
     }
     cfg.prefill = prefill_opts;
     let with_images: Vec<&gaudium::vision::cli::CliImages> = request_images.iter().flatten().collect();
@@ -1481,14 +1501,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     }
     engine.set_request_audio(audio_clips.clone())?;
 
-    // Sampler settings every request runs under (`--sampling`, else the single base setting).
-    let mut settings: Vec<Qwen3GenParams> = Vec::new();
-    for raw in &samplings {
-        settings.push(parse_sampling(raw, &params)?);
-    }
-    if settings.is_empty() {
-        settings.push(params.clone());
-    }
     // `--sweep-draft-k`: every setting once per listed width (fixed), then with the width policy
     if sweep_draft_k {
         let widths: Vec<u64> = cfg.spec.as_ref().map_or(Vec::new(), |s| s.draft_k.clone());
