@@ -686,18 +686,18 @@ mod cases {
         assert_eq!(ask(r#"{"role":"user","content":"Hi"}"#, "").0, 200);
         assert!(h.state.turn.pending());
         let ran = || h.prompts.lock().unwrap().len();
-        h.hold_after(1);
         h.state.idle_work();
         assert_eq!(ran(), 1, "the pause is not over");
         end_the_pause(&h.state);
         thread::scope(|s| {
+            let held = h.hold_until_dropped(1);
             s.spawn(|| h.state.idle_work());
             wait_until("the read is held", || ran() == 2 && h.tier.lock().unwrap().paused);
             assert!(!h.state.turn.cancel.load(Ordering::SeqCst));
             let next = s.spawn(|| ask(r#"{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello there."},{"role":"user","content":"More"}"#, r#","cache_prompt":false"#));
             wait_until("the request stops it", || h.state.turn.cancel.load(Ordering::SeqCst));
             assert_eq!(ran(), 2);
-            h.release();
+            drop(held);
             let (status, body) = next.join().unwrap();
             assert!(status == 200 && body.contains("Yes."), "{body}");
         });
