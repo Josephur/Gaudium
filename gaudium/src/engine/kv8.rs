@@ -401,8 +401,8 @@ mod tests {
         }
     }
 
-    /// Positions that lengthen q and k take room from the scales: the bound stays below the format's
-    /// largest value, here with a step to the next power of two.
+    /// Positions that lengthen q and k take room from the scales: norm weights that still fit without
+    /// the gain are refused with it, never saturated.
     #[test]
     fn longer_rotated_pairs_take_room_from_the_scales() {
         use crate::core::kv_cache::{ROWS_GAIN, SCORE_UNIT};
