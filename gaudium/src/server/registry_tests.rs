@@ -3627,4 +3627,510 @@ mod direct_binding {
             assert_eq!(own_other.draft_beside, None);
         }
     }
+
+    /// Finding 1: a base registration line with 4096 context must not be rejected in Stage 1A
+    /// when a saved Phase 2 context override (8192) satisfies `--parallel alias=2`, while an
+    /// unoverridden or invalid saved context still rejects or rolls back cleanly under real
+    /// Direct preflight (Qwen3 and Gemma 4).
+    #[test]
+    fn saved_context_override_satisfies_cli_parallel_override_over_smaller_base_context() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, base_cfg) = direct_site("ctx-override-par");
+        let gemma_dir = root.0.join("models/gemma-par");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+
+        for (alias, dir) in [("q3-par", &q3_dir), ("g4-par", &gemma_dir)] {
+            let mut cfg = base_cfg.clone();
+            cfg.per_model.push((
+                alias.into(),
+                ModelRunOptions {
+                    parallel: Some(2),
+                    ..Default::default()
+                },
+            ));
+            let base_line = add_line(alias, dir, 4096);
+            let ctx_8192 = format!(r#"{{"context":8192,"id":"{alias}"}}"#);
+            let ctx_4096 = format!(r#"{{"context":4096,"id":"{alias}"}}"#);
+            let ctx_0 = format!(r#"{{"context":0,"id":"{alias}"}}"#);
+
+            // Active restore with base 4096 + saved 8192 succeeds and passes real Direct 2-lane preflight.
+            publish(&reg, "active", &format!("{base_line}\n{ctx_8192}\n")).unwrap();
+            let mut restored = cfg.clone();
+            let mut sel = of();
+            assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false), "{alias}");
+            assert!(restored.models.iter().any(|m| m.id == alias), "{alias}");
+            assert!(sel.owner_for(alias).is_some(), "{alias}");
+            assert_eq!(ctx_of(&restored, alias), Some(8192), "{alias}");
+            let own = &restored.per_model.iter().find(|(k, _)| k == alias).unwrap().1;
+            assert_eq!(own.parallel, Some(2), "{alias}");
+            assert_eq!(crate::server::ctx_budget::CtxBudget::of(&restored, alias).per_slot(), Ok(4096));
+            let owners = sel.as_owners();
+            crate::server::direct::prepare(&mut restored, owners.each_ref().map(Option::as_ref)).unwrap();
+            let routes = crate::server::direct::routes_of(&restored, owners, None, None, false).unwrap();
+            assert!(routes.contains_key(alias), "{alias}");
+
+            // Pending trial with base 4096 + saved 8192 also succeeds.
+            publish(&reg, "active", "").unwrap();
+            publish(&reg, "pending", &format!("{base_line}\n{ctx_8192}\n")).unwrap();
+            let mut trial_ok = cfg.clone();
+            let mut trial_sel = of();
+            assert_eq!(restore_from_with(&mut trial_ok, &reg, Some(&mut trial_sel)), Ok(true), "{alias}");
+            assert_eq!(ctx_of(&trial_ok, alias), Some(8192), "{alias}");
+
+            // Base 4096 alone (no saved context override) is still skipped when accepted.
+            publish(&reg, "active", &format!("{base_line}\n")).unwrap();
+            let mut skipped = cfg.clone();
+            let mut skipped_sel = of();
+            assert_eq!(restore_from_with(&mut skipped, &reg, Some(&mut skipped_sel)), Ok(false), "{alias}");
+            assert_eq!(ids_of(&skipped), ["first"], "{alias}");
+            assert!(skipped_sel.owner_for(alias).is_none(), "{alias}");
+
+            // Pending trial overriding context back to 4096 for 2 lanes fails and rolls back.
+            publish(&reg, "active", &format!("{base_line}\n{ctx_8192}\n")).unwrap();
+            publish(&reg, "pending", &format!("{base_line}\n{ctx_8192}\n{ctx_4096}\n")).unwrap();
+            let mut bad_trial = cfg.clone();
+            let mut bad_sel = of();
+            let err = restore_from_with(&mut bad_trial, &reg, Some(&mut bad_sel)).unwrap_err();
+            assert!(err.contains("at least 8192") || err.contains("4096"), "{alias}: {err}");
+            assert_eq!(ids_of(&bad_trial), ["first"], "{alias}");
+            assert!(bad_sel.owner_for(alias).is_none(), "{alias}");
+
+            // Accepted base 4096 + broken saved context 0 falls back, rejects 4096/2, and rolls back.
+            publish(&reg, "active", &format!("{base_line}\n{ctx_0}\n")).unwrap();
+            let mut bad_active = cfg;
+            let mut bad_active_sel = of();
+            assert_eq!(restore_from_with(&mut bad_active, &reg, Some(&mut bad_active_sel)), Ok(false), "{alias}");
+            assert_eq!(ids_of(&bad_active), ["first"], "{alias}");
+            assert!(bad_active_sel.owner_for(alias).is_none(), "{alias}");
+        }
+    }
+
+    /// Finding 2: removing an old base drafter A after saving formats with drafter B or `none`
+    /// must not drop the alias during restore, must keep `formats::changed` so re-saving `none`
+    /// never exposes stale A, and must still reject/skip if the replacement formats also fail.
+    #[test]
+    fn removed_base_drafter_superseded_by_saved_formats_keeps_alias_and_rejects_broken_fallback() {
+        use crate::engine::load_formats::{Cache, Weights};
+        use crate::server::formats::{self, Choice, Drafter};
+        use crate::server::registry::register;
+        if alone_with(&[(ALONE_KEY, "stale-drafter-formats")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("stale-drafter-formats");
+        let models_dir = root.0.join("models");
+        let drafter_a = models_dir.join("q3-dspine-a");
+        let drafter_b = models_dir.join("q3-dspine-b");
+        write_checkpoint(&drafter_a, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_checkpoint(&drafter_b, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
+
+        // Register base alias with drafter A while A still exists.
+        let base_line = add_line("q3-b", &q3_dir, 8192)
+            .replace(r#""draft":"""#, &format!(r#""draft":"{}""#, drafter_a.display()));
+        let req_a = json::parse_json(&base_line).unwrap();
+        let mut with_a = cfg.clone();
+        let mut sel_a = of();
+        add_with(&mut with_a, &reg, &req_a, Some(&mut sel_a), true).unwrap();
+
+        let fmt_b_line = {
+            let _scope = crate::server::direct::scope_selection(&sel_a);
+            let choice_b = Choice {
+                weights: Weights::Bf16,
+                cache: Cache::Bf16,
+                drafter: Drafter::File(drafter_b.clone()),
+                draft_fp8: Some(false),
+            };
+            formats::record(&with_a, "q3-b", &choice_b).unwrap().0.unwrap()
+        };
+        let bf16_none = Choice {
+            weights: Weights::Bf16,
+            cache: Cache::Bf16,
+            drafter: Drafter::None,
+            draft_fp8: None,
+        };
+        let fmt_none_line = {
+            let _scope = crate::server::direct::scope_selection(&sel_a);
+            formats::record(&with_a, "q3-b", &bf16_none).unwrap().0.unwrap()
+        };
+
+        // Remove superseded drafter A from disk.
+        fs::remove_dir_all(&drafter_a).unwrap();
+
+        // 1. Saved formats with drafter B keeps `q3-b`, binds it, and passes real Direct preflight.
+        publish(&reg, "active", &format!("{base_line}\n{fmt_b_line}\n")).unwrap();
+        let mut restored_b = cfg.clone();
+        let mut sel_b = of();
+        assert_eq!(restore_from_with(&mut restored_b, &reg, Some(&mut sel_b)), Ok(false));
+        assert_eq!(ids_of(&restored_b), ["first", "q3-b"]);
+        assert!(sel_b.owner_for("q3-b").is_some());
+        let own_b = &restored_b.per_model.iter().find(|(k, _)| k == "q3-b").unwrap().1;
+        assert_eq!(own_b.draft_model.as_deref(), Some(drafter_b.as_path()));
+        assert_eq!(own_b.formats_lost, None);
+        assert!(formats::changed(&restored_b, "q3-b"));
+        let owners_b = sel_b.as_owners();
+        let mut prep_b = restored_b.clone();
+        crate::server::direct::prepare(&mut prep_b, owners_b.each_ref().map(Option::as_ref)).unwrap();
+        let routes_b = crate::server::direct::routes_of(&prep_b, owners_b, None, None, false).unwrap();
+        assert!(matches!(routes_b.get("q3-b"), Some(crate::server::direct::Route::DSpine { .. })));
+
+        // 2. Saved formats with `none` keeps `q3-b` at K=0, keeps `formats::changed`, re-recording
+        // `bf16 + none` preserves the override line, and `describe` omits deleted drafter A.
+        publish(&reg, "active", &format!("{base_line}\n{fmt_none_line}\n")).unwrap();
+        let mut restored_none = cfg.clone();
+        let mut sel_none = of();
+        assert_eq!(restore_from_with(&mut restored_none, &reg, Some(&mut sel_none)), Ok(false));
+        assert_eq!(ids_of(&restored_none), ["first", "q3-b"]);
+        assert!(sel_none.owner_for("q3-b").is_some());
+        let own_none = &restored_none.per_model.iter().find(|(k, _)| k == "q3-b").unwrap().1;
+        assert_eq!(own_none.draft_model, None);
+        assert_eq!(own_none.formats_lost, None);
+        assert!(formats::changed(&restored_none, "q3-b"));
+        {
+            let _scope = crate::server::direct::scope_selection(&sel_none);
+            let (re_line, _) = formats::record(&restored_none, "q3-b", &bf16_none).unwrap();
+            assert!(
+                re_line.as_deref().is_some_and(|l| l.contains(r#""drafter":"none""#)),
+                "re-saving none must keep the formats override instead of exposing stale draft A: {re_line:?}"
+            );
+            let screen = formats::describe(
+                &restored_none,
+                "q3-b",
+                &json::parse_json("{}").unwrap(),
+                Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+                &[models_dir.clone()],
+            )
+            .unwrap();
+            assert!(!screen.contains("q3-dspine-a"), "deleted base drafter A must not appear in UI options: {screen}");
+        }
+
+        // 3. Pending trial adding a new context on top of accepted stale-A + formats-B succeeds.
+        publish(&reg, "active", &format!("{base_line}\n{fmt_b_line}\n")).unwrap();
+        publish(&reg, "pending", &format!("{base_line}\n{fmt_b_line}\n{{\"context\":16384,\"id\":\"q3-b\"}}\n")).unwrap();
+        let mut trial_ctx = cfg.clone();
+        let mut sel_ctx = of();
+        assert_eq!(restore_from_with(&mut trial_ctx, &reg, Some(&mut sel_ctx)), Ok(true));
+        assert_eq!(ctx_of(&trial_ctx, "q3-b"), Some(16384));
+        assert_eq!(
+            trial_ctx.per_model.iter().find(|(k, _)| k == "q3-b").unwrap().1.draft_model.as_deref(),
+            Some(drafter_b.as_path())
+        );
+
+        // 4. Live registration (`asked == true`) still rejects a missing base drafter A even with `formats: none`.
+        let live_req = json::parse_json(&base_line.replace(
+            '}',
+            r#","formats":{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none","draft":null}}"#,
+        ))
+        .unwrap();
+        let live_err = register(&cfg, &reg, &live_req, Some(&mut of()), live_req.get("formats"), &[models_dir.clone()], &|| Ok(())).unwrap_err();
+        assert!(live_err.contains("does not exist"), "{live_err}");
+
+        // 5. Saved formats still naming removed drafter A (not superseding A) skips accepted / fails trial.
+        let fmt_a_line = fmt_b_line.replace("q3-dspine-b", "q3-dspine-a");
+        publish(&reg, "active", &format!("{base_line}\n{fmt_a_line}\n")).unwrap();
+        let mut still_a = cfg.clone();
+        let mut sel_still_a = of();
+        assert_eq!(restore_from_with(&mut still_a, &reg, Some(&mut sel_still_a)), Ok(false));
+        assert_eq!(ids_of(&still_a), ["first"]);
+        assert!(sel_still_a.owner_for("q3-b").is_none());
+
+        // 6. Removing drafter B too (both A and B gone) must NOT keep `context_only` at K=0:
+        // accepted alias is cleanly skipped, and a pending trial fails and rolls back.
+        fs::remove_dir_all(&drafter_b).unwrap();
+        publish(&reg, "active", &format!("{base_line}\n{{\"context\":16384,\"id\":\"q3-b\"}}\n{fmt_b_line}\n")).unwrap();
+        let mut both_gone = cfg.clone();
+        let mut sel_gone = of();
+        assert_eq!(restore_from_with(&mut both_gone, &reg, Some(&mut sel_gone)), Ok(false));
+        assert_eq!(ids_of(&both_gone), ["first"], "must not silently fall back to context_only K=0 when base drafter A is gone");
+        assert!(sel_gone.owner_for("q3-b").is_none());
+
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{base_line}\n{fmt_b_line}\n")).unwrap();
+        let mut trial_gone = cfg;
+        let mut sel_trial_gone = of();
+        assert!(restore_from_with(&mut trial_gone, &reg, Some(&mut sel_trial_gone)).is_err());
+        assert_eq!(ids_of(&trial_gone), ["first"]);
+        assert!(sel_trial_gone.owner_for("q3-b").is_none());
+    }
+
+    /// Finding 3: on NemoChonk Nano (which ships a built-in MTP block), an explicit `formats`
+    /// choice of `drafter: "none", draft: null` must preserve K=0 across `formats::with`, live
+    /// registration, registry reload, `direct::prepare` (including re-admission), `formats::current`,
+    /// and real Direct `routes_of` planning without auto-enabling MTP again.
+    #[test]
+    fn nemochonk_nano_preserves_explicit_k0_formats_none_across_reload_and_prepare() {
+        use crate::engine::load_formats::{Cache, Weights};
+        use crate::server::formats::{self, Choice, Drafter};
+        use crate::server::registry::register;
+        if alone_with(&[(ALONE_KEY, "nano-k0-formats")]).is_some() {
+            return;
+        }
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("nano-k0-formats");
+        let nano_dir = root.0.join("models/nano");
+        write_nano_checkpoint(&nano_dir);
+        cfg.per_model.push((
+            "nano".into(),
+            ModelRunOptions {
+                cards: Some("01:00.0".into()),
+                nemochonk_transport: Some(crate::engine::nemochonk::cards::transport::TransportConfig::default()),
+                ..Default::default()
+            },
+        ));
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults {
+            h6: Some(common_h6),
+            nemochonk_transport: Some(crate::engine::nemochonk::cards::transport::TransportConfig::default()),
+            ..Default::default()
+        };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+
+        // Sanity check: default Nano without formats auto-enables built-in MTP.
+        let base_line = add_line("nano", &nano_dir, 8192);
+        publish(&reg, "active", &format!("{base_line}\n")).unwrap();
+        let mut default_cfg = cfg.clone();
+        let mut default_sel = of();
+        assert_eq!(restore_from_with(&mut default_cfg, &reg, Some(&mut default_sel)), Ok(false));
+        {
+            let _scope = crate::server::direct::scope_selection(&default_sel);
+            let (cur, _) = formats::current(&default_cfg, "nano").unwrap();
+            assert_eq!(cur.drafter, Drafter::Own, "default Nano must auto-enable built-in MTP");
+        }
+
+        // 1. Live registration with explicit `drafter: "none", draft: null` persists both lines
+        // and passes real NemoChonk Direct preflight at K=0.
+        for expected_weights in [Weights::Bf16, Weights::Fp8Experts] {
+            let weights_word = expected_weights.word();
+            let fmt_json = format!(
+                r#"{{"weights":"{weights_word}","keys":"bf16","values":"bf16","drafter":"none","draft":null}}"#
+            );
+            let req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{fmt_json}}}"))).unwrap();
+            let lines = register(&cfg, &reg, &req, Some(&mut of()), req.get("formats"), &[], &|| Ok(())).unwrap();
+            assert_eq!(lines.lines().count(), 2, "{weights_word}: {lines}");
+            assert!(lines.contains(r#""drafter":"none""#) && lines.contains(r#""draft":null"#), "{lines}");
+
+            // 2. Reload (both pending trial and active) preserves K=0 through `prepare`,
+            // repeated `prepare`, `formats::current`, and real Direct `routes_of`.
+            for (file, expected_trial) in [("pending", true), ("active", false)] {
+                publish(&reg, "active", "").unwrap();
+                publish(&reg, file, &format!("{lines}\n")).unwrap();
+                let mut restored = cfg.clone();
+                let mut sel = of();
+                assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(expected_trial));
+                assert!(formats::changed(&restored, "nano"));
+
+                // Pre-prepare BASE (used by the model screen) reports K=0 and returns to default on `Own`.
+                {
+                    let _scope = crate::server::direct::scope_selection(&sel);
+                    let screen = formats::describe(
+                        &restored,
+                        "nano",
+                        &json::parse_json("{}").unwrap(),
+                        Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+                        &[],
+                    )
+                    .unwrap();
+                    let parsed = json::parse_json(&screen).unwrap();
+                    assert_eq!(parsed.get("set").unwrap().get("drafter").unwrap().as_str(), Some("none"));
+                    assert!(matches!(parsed.get("set").unwrap().get("draft"), Some(json::JsonValue::Null)));
+                    if expected_weights == Weights::Bf16 {
+                        let back_own = Choice {
+                            weights: Weights::Bf16,
+                            cache: Cache::Bf16,
+                            drafter: Drafter::Own,
+                            draft_fp8: Some(false),
+                        };
+                        assert_eq!(formats::record(&restored, "nano", &back_own).unwrap().0, None);
+                    }
+                }
+
+                // Startup `direct::prepare` (and re-admission) must keep `own_mtp == false`.
+                let owners = sel.as_owners();
+                for pass in 0..2 {
+                    crate::server::direct::prepare(&mut restored, owners.each_ref().map(Option::as_ref)).unwrap();
+                    let own = &restored.per_model.iter().find(|(k, _)| k == "nano").unwrap().1;
+                    assert!(!own.own_mtp, "{weights_word} {file} pass {pass}: prepare re-enabled MTP");
+                    assert_eq!(own.draft_model, None, "{weights_word} {file} pass {pass}: off sentinel must be cleared");
+                }
+                {
+                    let _scope = crate::server::direct::scope_selection(&sel);
+                    let (served, kind) = formats::current(&restored, "nano").unwrap();
+                    assert_eq!(served.weights, expected_weights);
+                    assert_eq!(served.drafter, Drafter::None);
+                    assert_eq!(served.draft_fp8, None);
+                    assert_eq!(kind, None);
+                }
+                let (engine, _) = crate::server::engine_config_of(&restored, "nano", &nano_dir, 8192);
+                assert!(engine.spec.is_none(), "{weights_word} {file}: engine config must stay K=0");
+                let routes = crate::server::direct::routes_of(&restored, owners, None, None, false).unwrap();
+                assert!(
+                    matches!(routes.get("nano"), Some(crate::server::direct::Route::NemoChonk { .. })),
+                    "{weights_word} {file}: expected admitted NemoChonk route"
+                );
+            }
+        }
+    }
+
+    /// Resetting saved formats (or context) back to defaults removes lines from `pending` without
+    /// adding any new line. A valid reset restores the alias's default precision/drafter cleanly,
+    /// while a reset whose resulting default is refused must fail the trial and roll back to
+    /// `active`, preserving the effective alias and precision on subsequent restart.
+    #[test]
+    fn reset_to_defaults_preserves_valid_alias_and_rolls_back_unusable_default_trial() {
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::engine::load_formats::{Cache, Weights};
+        use crate::server::formats::{self, Choice, Drafter};
+        if alone_with(&[(ALONE_KEY, "reset-defaults-rollback")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, cfg) = direct_site("reset-defaults-rollback");
+        let models_dir = root.0.join("models");
+        let q38_dir = models_dir.join("q38-reset");
+        write_checkpoint(&q38_dir, &super::super::holo4_tests::config(false));
+        let nano_dir = models_dir.join("nano-reset");
+        write_nano_checkpoint(&nano_dir);
+        let drafter_a = models_dir.join("q3-dspine-a");
+        let drafter_b = models_dir.join("q3-dspine-b");
+        write_checkpoint(&drafter_a, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_checkpoint(&drafter_b, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults {
+            h6: Some(common_h6),
+            nemochonk_transport: Some(crate::engine::nemochonk::cards::transport::TransportConfig::default()),
+            ..Default::default()
+        };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+
+        // 1. Valid reset to defaults (Qwen3 with saved FP8 reset back to CLI/default BF16,
+        // and Nano with saved K=0 `none` reset back to default built-in MTP).
+        let q3_base = add_line("q3-reset", &q3_dir, 8192);
+        let q3_fp8_fmt = r#"{"formats":{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"none","draft":null},"id":"q3-reset"}"#;
+        let mut q3_cli = cfg.clone();
+        q3_cli.per_model.push((
+            "q3-reset".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Bf16),
+                ..Default::default()
+            },
+        ));
+        publish(&reg, "active", &format!("{q3_base}\n{q3_fp8_fmt}\n")).unwrap();
+        publish(&reg, "pending", &format!("{q3_base}\n")).unwrap();
+        let mut reset_q3 = q3_cli;
+        let mut sel_q3 = of();
+        assert_eq!(restore_from_with(&mut reset_q3, &reg, Some(&mut sel_q3)), Ok(true));
+        assert_eq!(ids_of(&reset_q3), ["first", "q3-reset"]);
+        assert!(sel_q3.owner_for("q3-reset").is_some());
+        assert!(!formats::changed(&reset_q3, "q3-reset"));
+        let own_q3 = &reset_q3.per_model.iter().find(|(k, _)| k == "q3-reset").unwrap().1;
+        assert_eq!(own_q3.precision, Some(WeightPrecision::Bf16));
+        {
+            let _scope = crate::server::direct::scope_selection(&sel_q3);
+            let (cur, _) = formats::current(&reset_q3, "q3-reset").unwrap();
+            assert_eq!(cur, Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
+        }
+
+        let nano_base = add_line("nano-reset", &nano_dir, 8192);
+        let nano_k0_fmt = r#"{"formats":{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none","draft":null},"id":"nano-reset"}"#;
+        let mut nano_cli = cfg.clone();
+        nano_cli.per_model.push((
+            "nano-reset".into(),
+            ModelRunOptions {
+                cards: Some("01:00.0".into()),
+                nemochonk_transport: Some(crate::engine::nemochonk::cards::transport::TransportConfig::default()),
+                ..Default::default()
+            },
+        ));
+        publish(&reg, "active", &format!("{nano_base}\n{nano_k0_fmt}\n")).unwrap();
+        publish(&reg, "pending", &format!("{nano_base}\n")).unwrap();
+        let mut reset_nano = nano_cli;
+        let mut sel_nano = of();
+        assert_eq!(restore_from_with(&mut reset_nano, &reg, Some(&mut sel_nano)), Ok(true));
+        assert!(!formats::changed(&reset_nano, "nano-reset"));
+        let nano_owners = sel_nano.as_owners();
+        crate::server::direct::prepare(&mut reset_nano, nano_owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(reset_nano.per_model.iter().find(|(k, _)| k == "nano-reset").unwrap().1.own_mtp);
+        let nano_routes = crate::server::direct::routes_of(&reset_nano, nano_owners, None, None, false).unwrap();
+        assert!(matches!(nano_routes.get("nano-reset"), Some(crate::server::direct::Route::NemoChonk { .. })));
+
+        // 2. Unusable default reset in Stage 1B (no context line) and Phase 2 (with context line):
+        // CLI `--precision q38=fp8-all` without scale table under card queue, while `active` keeps
+        // a working BF16 override. Removing `formats` in `pending` must fail the trial and roll back
+        // so the next start preserves `q38` and its BF16 precision.
+        let mut queued = cfg.clone();
+        queued.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
+        first_fp8(&mut queued, "q38");
+        let q38_base = add_line("q38", &q38_dir, 8192);
+        let q38_bf16 = r#"{"formats":{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none","draft":null},"id":"q38"}"#;
+        let q38_ctx = r#"{"context":16384,"id":"q38"}"#;
+        for (label, active_text, pending_text, want_ctx) in [
+            ("stage1b-reset", format!("{q38_base}\n{q38_bf16}\n"), format!("{q38_base}\n"), 8192),
+            ("phase2-reset", format!("{q38_base}\n{q38_ctx}\n{q38_bf16}\n"), format!("{q38_base}\n{q38_ctx}\n"), 16384),
+        ] {
+            publish(&reg, "active", &active_text).unwrap();
+            publish(&reg, "pending", &pending_text).unwrap();
+            let mut trial_cfg = queued.clone();
+            let mut trial_sel = of();
+            let err = restore_from_with(&mut trial_cfg, &reg, Some(&mut trial_sel)).unwrap_err();
+            assert!(err.contains("activation-scale table"), "{label}: {err}");
+            assert_eq!(ids_of(&trial_cfg), ["first"], "{label}: failed reset trial must roll back");
+            assert!(trial_sel.owner_for("q38").is_none(), "{label}");
+            // Next start without `pending` recovers `active` with effective BF16 precision intact.
+            let mut recovered = queued.clone();
+            let mut rec_sel = of();
+            assert_eq!(restore_from_with(&mut recovered, &reg, Some(&mut rec_sel)), Ok(false), "{label}");
+            assert_eq!(ids_of(&recovered), ["first", "q38"], "{label}");
+            assert!(rec_sel.owner_for("q38").is_some(), "{label}");
+            assert_eq!(ctx_of(&recovered, "q38"), Some(want_ctx), "{label}");
+            let own = &recovered.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
+            assert_eq!(own.precision, Some(WeightPrecision::Bf16), "{label}");
+            assert_eq!(own.formats_lost, None, "{label}");
+        }
+
+        // 3. Stage 1A failing reset: removing `formats(B)` exposes deleted base drafter A,
+        // and removing `context(8192)` exposes base 4096 under `--parallel alias=2`. Both trials
+        // must fail and roll back rather than dropping the accepted alias.
+        let base_a = add_line("q3-b", &q3_dir, 8192)
+            .replace(r#""draft":"""#, &format!(r#""draft":"{}""#, drafter_a.display()));
+        let fmt_b = format!(
+            r#"{{"formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}},"id":"q3-b"}}"#,
+            drafter_b.display()
+        );
+        fs::remove_dir_all(&drafter_a).unwrap();
+        publish(&reg, "active", &format!("{base_a}\n{fmt_b}\n")).unwrap();
+        publish(&reg, "pending", &format!("{base_a}\n")).unwrap();
+        let mut stale_trial = cfg.clone();
+        let mut stale_sel = of();
+        assert!(restore_from_with(&mut stale_trial, &reg, Some(&mut stale_sel)).is_err());
+        assert_eq!(ids_of(&stale_trial), ["first"]);
+        let mut rec_b = cfg.clone();
+        let mut rec_b_sel = of();
+        assert_eq!(restore_from_with(&mut rec_b, &reg, Some(&mut rec_b_sel)), Ok(false));
+        assert_eq!(ids_of(&rec_b), ["first", "q3-b"]);
+        assert_eq!(
+            rec_b.per_model.iter().find(|(k, _)| k == "q3-b").unwrap().1.draft_model.as_deref(),
+            Some(drafter_b.as_path())
+        );
+
+        let mut par_cfg = cfg;
+        par_cfg.per_model.push(("q3-par".into(), ModelRunOptions { parallel: Some(2), ..Default::default() }));
+        let par_base = add_line("q3-par", &q3_dir, 4096);
+        let par_ctx = r#"{"context":8192,"id":"q3-par"}"#;
+        publish(&reg, "active", &format!("{par_base}\n{par_ctx}\n")).unwrap();
+        publish(&reg, "pending", &format!("{par_base}\n")).unwrap();
+        let mut par_trial = par_cfg.clone();
+        let mut par_sel = of();
+        assert!(restore_from_with(&mut par_trial, &reg, Some(&mut par_sel)).is_err());
+        assert_eq!(ids_of(&par_trial), ["first"]);
+        let mut rec_par = par_cfg;
+        let mut rec_par_sel = of();
+        assert_eq!(restore_from_with(&mut rec_par, &reg, Some(&mut rec_par_sel)), Ok(false));
+        assert_eq!(ids_of(&rec_par), ["first", "q3-par"]);
+        assert_eq!(ctx_of(&rec_par, "q3-par"), Some(8192));
+    }
 }

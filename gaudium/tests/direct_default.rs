@@ -630,6 +630,246 @@ fn serve_image_only_cli_startup_evaluates_registry_and_binds_direct_text_aliases
     );
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn serve_qwen4_diagnostic_plan_rejects_managed_registry_without_dropping_pending() {
+    let c = Checkpoint::new("reg-q4-diag");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let q4 = models.join("q4");
+    let q3 = models.join("q3");
+    std::fs::create_dir_all(&q4).unwrap();
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    std::fs::write(q4.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    std::fs::copy(c.0.join("config.json"), q3.join("config.json")).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    for dir in [&q4, &q3] {
+        std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let h6 = c.0.join("common.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+
+    let pending = reg.join("pending");
+    let q3_bad_ctx = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":2048}}"#,
+        q3.display()
+    );
+    let q4_arg = format!("q4={}", q4.display());
+    let h6_str = h6.to_str().unwrap();
+    let reg_str = reg.to_str().unwrap();
+
+    // 1. Diagnostic `--q4-direct-plan windowed` / `--q4-direct-g2r1 parallel` with a managed
+    // registry rejects early without bypassing restoration or consuming `pending`.
+    for extra in [
+        &["--h6", h6_str, "--q4-direct-plan", "windowed"][..],
+        &["--q4-direct", h6_str, "--q4-direct-plan", "windowed"][..],
+        &["--h6", h6_str, "--q4-direct-g2r1", "parallel"][..],
+    ] {
+        std::fs::write(&pending, format!("{q3_bad_ctx}\n")).unwrap();
+        let mut args = vec!["--serve", "--lazy", "--model", &q4_arg, "--max-ctx", "4096"];
+        args.extend_from_slice(extra);
+        let msg = c.reject(&args, &[("GAUDIUM_MODEL_REGISTRY", reg_str)]);
+        assert!(msg.contains("GAUDIUM_MODEL_REGISTRY"), "{extra:?}: {msg}");
+        assert!(pending.exists(), "{extra:?} must not consume pending trial on early refusal");
+    }
+
+    // 2. Non-diagnostic `--q4-direct-g2r1 reports --q4-direct-plan token` routes through
+    // managed restoration and runs real Direct preflight on the pending Qwen3 addition.
+    std::fs::write(&pending, format!("{q3_bad_ctx}\n")).unwrap();
+    let token_msg = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &q4_arg,
+            "--h6",
+            h6_str,
+            "--max-ctx",
+            "4096",
+            "--q4-direct-g2r1",
+            "reports",
+            "--q4-direct-plan",
+            "token",
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg_str)],
+    );
+    assert!(token_msg.contains("multiple of 4096"), "{token_msg}");
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // 3. Without a managed registry, `--q4-direct-plan windowed` still reaches standalone
+    // diagnostic Qwen4 admission (never failing with the managed-registry guard).
+    let unmanaged = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &q4_arg,
+            "--h6",
+            h6_str,
+            "--max-ctx",
+            "4096",
+            "--q4-direct-plan",
+            "windowed",
+        ],
+        &[],
+    );
+    assert!(!unmanaged.contains("GAUDIUM_MODEL_REGISTRY"), "{unmanaged}");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn serve_qwen4_cli_with_common_h6_and_direct_nic_binds_registry_qwen3() {
+    let c = Checkpoint::new("reg-q4-direct-nic");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let q4 = models.join("q4");
+    let q3 = models.join("q3");
+    let stock_nic = c.0.join("stock-nic");
+    let q4_nic = c.0.join("q4-nic");
+    std::fs::create_dir_all(&q4).unwrap();
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::create_dir_all(&stock_nic).unwrap();
+    std::fs::create_dir_all(&q4_nic).unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    std::fs::write(q4.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    std::fs::copy(c.0.join("config.json"), q3.join("config.json")).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    for dir in [&q4, &q3] {
+        std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let h6 = c.0.join("common.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+
+    let pending = reg.join("pending");
+    let q4_arg = format!("q4={}", q4.display());
+    let h6_str = h6.to_str().unwrap();
+    let reg_str = reg.to_str().unwrap();
+    let stock_nic_str = stock_nic.to_str().unwrap();
+    let q4_nic_str = q4_nic.to_str().unwrap();
+    let missing_nic = c.0.join("missing-stock-nic");
+
+    // 1. Qwen4 on CLI + common H6 + `--direct-nic` must NOT reject `--direct-nic` before
+    // binding saved Qwen3 from the managed registry; an absent profile directory is caught
+    // when binding the saved Qwen3 alias with `defaults.stock_nic`.
+    let q3_ok = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":4096}}"#,
+        q3.display()
+    );
+    std::fs::write(&pending, format!("{q3_ok}\n")).unwrap();
+    let missing_dir_err = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &q4_arg,
+            "--h6",
+            h6_str,
+            "--direct-nic",
+            missing_nic.to_str().unwrap(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg_str)],
+    );
+    assert!(
+        !missing_dir_err.contains("--direct-nic requires"),
+        "must not reject --direct-nic before binding saved Qwen3: {missing_dir_err}"
+    );
+    assert!(
+        missing_dir_err.contains("Direct NIC profile must be an absolute directory"),
+        "{missing_dir_err}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // 2. With a real `--direct-nic` directory and `GAUDIUM_H6`, saved Qwen3 binds with
+    // `--direct-nic` and reaches real Direct preflight (rejecting 2048 context).
+    let q3_bad_ctx = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":2048}}"#,
+        q3.display()
+    );
+    std::fs::write(&pending, format!("{q3_bad_ctx}\n")).unwrap();
+    let preflight_err = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &q4_arg,
+            "--direct-nic",
+            stock_nic_str,
+        ],
+        &[
+            ("GAUDIUM_MODEL_REGISTRY", reg_str),
+            ("GAUDIUM_H6", h6_str),
+        ],
+    );
+    assert!(
+        !preflight_err.contains("--direct-nic requires") && preflight_err.contains("multiple of 4096"),
+        "{preflight_err}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // 3. With `--observatory` + `--q4-direct-nic` + `--direct-nic` and valid saved Qwen3,
+    // both Qwen4 and restored Qwen3 pass observatory target validation and reach Direct preflight.
+    std::fs::write(&pending, format!("{q3_ok}\n")).unwrap();
+    let obs_err = c.reject(
+        &[
+            "--observatory",
+            "--serve",
+            "--lazy",
+            "--model",
+            &q4_arg,
+            "--h6",
+            h6_str,
+            "--q4-direct-nic",
+            q4_nic_str,
+            "--direct-nic",
+            stock_nic_str,
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg_str)],
+    );
+    assert!(
+        !obs_err.contains("--direct-nic requires") && !obs_err.contains("Observatory requires Direct"),
+        "both Qwen4 and restored Qwen3 must satisfy observatory profile validation: {obs_err}"
+    );
+
+    // 4. Without a managed registry (or without common H6 when only `--q4-direct` is given),
+    // `--direct-nic` is still rejected early as before.
+    let unmanaged = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &q4_arg,
+            "--h6",
+            h6_str,
+            "--direct-nic",
+            stock_nic_str,
+        ],
+        &[],
+    );
+    assert!(unmanaged.contains("--direct-nic requires"), "{unmanaged}");
+
+    std::fs::write(&pending, format!("{q3_ok}\n")).unwrap();
+    let no_common_h6 = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &q4_arg,
+            "--q4-direct",
+            h6_str,
+            "--direct-nic",
+            stock_nic_str,
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg_str)],
+    );
+    assert!(no_common_h6.contains("--direct-nic requires"), "{no_common_h6}");
+    assert!(pending.exists(), "early --direct-nic refusal without common H6 must not consume pending");
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload() {

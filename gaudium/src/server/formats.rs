@@ -295,10 +295,15 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     } else {
         Drafter::None
     };
+    // Explicit K=0 on NemoChonk must record `"off"` so `direct::prepare` does not auto-enable
+    // built-in MTP again across pre-`prepare` checks and reload.
+    // TODO(rusty-bends-overhaul): an explicit NemoChonk `Drafter::None` choice preserves K=0
+    // across `formats::with`, `direct::prepare`, and registry reload.
+    let none_drafter = (shape.family == ModelFamily::NemoChonk).then(|| PathBuf::from("off"));
     let unchanged_drafter = same_drafter(from.as_ref().map_or(&start_drafter, |f| &f.drafter), &choice.drafter);
     if !unchanged_drafter {
         (o.draft_model, o.own_mtp) = match &choice.drafter {
-            Drafter::None => (None, false),
+            Drafter::None => (none_drafter, false),
             Drafter::Own => (None, true),
             Drafter::File(path) => (Some(path.clone()), false),
         };
@@ -306,7 +311,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         // (the second drafter was asked for beside the first one)
         o.draft_beside = None;
     } else if from.is_none() && choice.drafter == Drafter::None {
-        o.draft_model = None;
+        o.draft_model = none_drafter;
         o.own_mtp = false;
     }
     let mut probe = cfg.clone();
@@ -497,7 +502,11 @@ fn drafters(cfg: &ServerConfig, id: &str, folders: &[PathBuf]) -> Vec<Drafter> {
     }
     let same = |other: &str| other == id || alike(cfg, id, other);
     for (_, o) in cfg.per_model.iter().filter(|(k, _)| same(k)) {
-        let first = o.started.as_ref().and_then(|s| s.drafter.0.clone());
+        let first = o
+            .started
+            .as_ref()
+            .and_then(|s| s.drafter.0.clone())
+            .filter(|d| d.exists());
         first
             .into_iter()
             .chain(o.draft_model.clone())
@@ -709,6 +718,7 @@ impl Screen<'_> {
         (o.precision, o.kv_dtype, o.kv_fp8_values, o.draft_fp8) = (weights.precision(), None, None, None);
         (o.fp8_act, o.fp8_cache) = files;
         (o.draft_model, o.own_mtp) = match drafter {
+            Drafter::None if self.shape.family == ModelFamily::NemoChonk => (Some(PathBuf::from("off")), false),
             Drafter::None => (None, false),
             Drafter::Own => (None, true),
             Drafter::File(p) => (Some(p.clone()), false),
