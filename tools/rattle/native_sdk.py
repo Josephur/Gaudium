@@ -15,11 +15,11 @@ INPUTS += (Path(ADAPTER),)
 REPOSITORY = "https://github.com/Josephur/G2CFirm-SDK"
 # The commit of gaudium/Cargo.toml. SOURCE is the digest that the SDK's
 # scripts/openrattle_sdk.py computes for it. Change all three together.
-COMMIT = "d12a6f04f8ef96d1d6a089a3a9692354bc4be8de"
+COMMIT = "e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339"
 # Only the engine-independent host libraries and adapter enter the link. Bind
 # their bytes separately from the manifest supplied by the build directory.
-SOURCE = "c5635951f130fe45a9817b4700ef3c0896623345846dc59b0267b64dfd42569b"
-ARTIFACTS = "0df788bbd52b492676ad804bf536b7713bf2d140b858e7587b80e442972e0a5e"
+SOURCE = "1cc6222c5a043c1fe32cf8714cc88cd5c079b8ea3039d5a02e6f068250f2288a"
+ARTIFACTS = "aafbc9a0bb1a2a22f0fa5711f7ea69571877ea72c41313e3c3e7f5c4a63f051b"
 
 
 def check_commit(manifest):
