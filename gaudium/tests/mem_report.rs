@@ -572,6 +572,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert_complete_report("Qwen4Moe dense", &report_dense, total_dense);
             }
             ModelFamily::Gemma4 => {
+                let mut weights = Vec::new();
                 for (label, ple, fp8) in [
                     ("Gemma4 E2B PLE", true, false),
                     ("Gemma4 12B BF16", false, false),
@@ -584,7 +585,10 @@ fn every_model_family_has_an_itemised_mem_report() {
                     for part in ["target weights", "RoPE tables", "target KV", "step workspace"] {
                         assert!(report.part_bytes(part) > 0, "{label}: {part}");
                     }
+                    weights.push(report.part_bytes("target weights"));
                 }
+                // FP8 codes and their scales take less than BF16, and more than half of it
+                assert!(weights[2] < weights[1] && 2 * weights[2] > weights[1], "{weights:?}");
             }
             ModelFamily::Gemma4Assistant => {
                 // Drafter-only checkpoint (loaded beside a Gemma 4 model as its drafter, not a
