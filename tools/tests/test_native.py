@@ -44,6 +44,7 @@ class DriverCli(unittest.TestCase):
         "host-check": [],
         "environment-check": [],
         "process-check": [],
+        "panic-check": [],
         "stream-check": [],
         "decoder-check": [],
     }
@@ -325,12 +326,12 @@ class ClientBuild(unittest.TestCase):
             for command in steps:
                 name = crate_of(command)
                 self.assertNotIn(name + "/test-support", command)
-                if name in {"gaudium", "gaudium_cli", "gaudium_both", "gaudium_card", "gaudium_base"}:
+                if name in {"gaudium", "gaudium_cli", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_base"}:
                     self.assertIn(name + "/openrattle-native", command)
                 self.assertFalse(Path(command[-1]).is_absolute())
             host = next(cmd for cmd in calls if "-pie" in cmd)
             leaves = [arg for arg in host if arg.endswith((".S", ".s"))]
-            self.assertEqual(len(leaves), 7)
+            self.assertEqual(len(leaves), 8)
             self.assertEqual(sorted(leaves), sorted({
                 "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)
@@ -350,8 +351,10 @@ class ClientBuild(unittest.TestCase):
         tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
                 "RATTLE_LIBRARY": "lib",
                 "RATTLE_DEFAULT_PROCESSOR": identity.load_pin()["default_processor"]}
-        leaves = dict.fromkeys(("environment-check", "process-check", "host-check", "decoder-check"),
-                               [native.PROCESS_ASM])
+        leaves = dict.fromkeys(
+            ("environment-check", "process-check", "panic-check", "host-check", "decoder-check"),
+            [native.PROCESS_ASM, native.PANIC_PARK_ASM],
+        )
         leaves |= {"stream-check": [native.STREAM_ASM], "checkpoint": []}
         self.assertEqual(set(leaves), set(native.PROGRAMS) - {"gaudium"})
         for program, required in leaves.items():
@@ -416,6 +419,7 @@ class ClientBuild(unittest.TestCase):
                  if path.suffix in {".S", ".s"}}
         linked = native.assembly_inputs(crates)
         self.assertIn(native.PROCESS_ASM, found)
+        self.assertIn(native.PANIC_PARK_ASM, found)
         self.assertIn(native.STREAM_ASM, found)
         self.assertLessEqual(found, set(linked))
         self.assertEqual(len(linked), len(set(linked)))

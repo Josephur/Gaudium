@@ -33,7 +33,73 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// A buffer whose first bytes are a piece, or why it could not be made.
-type Filled = std::result::Result<Buffer, String>;
+type Filled = std::result::Result<WorkBuf, String>;
+
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+type WorkBuf = Buffer;
+
+/// Native OpenRattle packing handle: keeps `Buffer` (including `Buffer::Pinned(UploadBuffer)`)
+/// on the card-owner thread so a parked packing worker never strands a pinned upload buffer and
+/// blocks `DagSession::drop()` from freeing DMA mappings and closing the card.
+// TODO(rusty-bends-overhaul): each `idx` is held exclusively by at most one thread at a time,
+// and its backing `Buffer` lives in `run_with`'s `slots` until every spawned thread has exited
+// or is confirmed permanently parked (`panic_guard::is_parked`).
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+struct WorkBuf {
+    idx: usize,
+    ptr: *mut u8,
+    len: usize,
+    long: Option<Vec<u8>>,
+}
+
+// SAFETY: see `WorkBuf` invariant above; each `idx` has a single exclusive holder at any instant.
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+unsafe impl Send for WorkBuf {}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+impl WorkBuf {
+    fn bytes_len(&self) -> usize {
+        self.long.as_ref().map_or(self.len, Vec::len)
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        if let Some(v) = &mut self.long {
+            v
+        } else {
+            // SAFETY: exclusive ownership of slot `self.idx` while `run_with` keeps `slots` live.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+enum RecvStop {
+    Disconnected,
+    Stopped(String),
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+fn recv_or_stop<T>(rx: &Receiver<T>) -> std::result::Result<T, RecvStop> {
+    use std::sync::mpsc::RecvTimeoutError;
+    match rx.try_recv() {
+        Ok(v) => return Ok(v),
+        Err(TryRecvError::Disconnected) => return Err(RecvStop::Disconnected),
+        Err(TryRecvError::Empty) => {}
+    }
+    loop {
+        if let Err(e) = check_stop() {
+            return Err(RecvStop::Stopped(e));
+        }
+        if crate::panic_guard::hit().is_some() {
+            return Err(RecvStop::Stopped(super::STOPPED.into()));
+        }
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(v) => return Ok(v),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(RecvStop::Disconnected),
+        }
+    }
+}
 
 /// Host memory for one piece.
 pub(crate) enum Buffer {
@@ -384,7 +450,7 @@ type Task<'env> = Box<dyn FnOnce() + Send + 'env>;
 struct Job<'env> {
     fill: Fill<'env>,
     bytes: usize,
-    buffer: Buffer,
+    buffer: WorkBuf,
     done: Sender<Filled>,
 }
 
@@ -465,12 +531,14 @@ impl<'env> SharedQueue<'env> {
 /// RAII unwind-safe shutdown guard installed inside [`thread::scope`] BEFORE the first worker
 /// thread is spawned. Guarantees parked workers are always woken and queued closures dropped
 /// even if a subsequent worker spawn fails or the producer panics inside `f(&pool)`.
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 struct PoolCloseGuard<'a, 'env> {
     queue: &'a SharedQueue<'env>,
     /// `Some(drop_queued_tasks)` on normal return of `f(&pool)`; `None` on unwind or spawn error.
     normal_drop_tasks: Option<bool>,
 }
 
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 impl Drop for PoolCloseGuard<'_, '_> {
     fn drop(&mut self) {
         match self.normal_drop_tasks {
@@ -492,15 +560,19 @@ impl<T> TaskGroup<T> {
     pub(crate) fn join(mut self) -> std::result::Result<Vec<T>, String> {
         let mut out = Vec::with_capacity(self.receivers.len());
         for rx in &self.receivers {
-            match rx.recv() {
+            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            let got = rx.recv().map_err(|_| "a worker task ended before returning its result".to_string());
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            let got = match recv_or_stop(rx) {
+                Ok(v) => Ok(v),
+                Err(RecvStop::Stopped(e)) => Err(e),
+                Err(RecvStop::Disconnected) => Err("a worker task ended before returning its result".into()),
+            };
+            match got {
                 Ok(Ok(val)) => out.push(val),
-                Ok(Err(e)) => {
+                Ok(Err(e)) | Err(e) => {
                     self.cancelled.store(true, Ordering::Release);
                     return Err(e);
-                }
-                Err(_) => {
-                    self.cancelled.store(true, Ordering::Release);
-                    return Err("a worker task ended before returning its result".into());
                 }
             }
         }
@@ -528,10 +600,12 @@ pub(crate) struct Piece {
 /// The producer's end: where it names pieces, and the buffers for them.
 pub(crate) struct Link {
     pieces: Sender<Piece>,
-    free: Receiver<Buffer>,
+    free: Receiver<WorkBuf>,
     /// Bytes of a buffer.
     chunk: usize,
     threads: usize,
+    #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+    tracker: Arc<crate::panic_guard::ParkTracker>,
 }
 
 const GONE: &str = "the weight upload ended early";
@@ -543,17 +617,60 @@ impl Link {
     // tasks simultaneously, every queued job/task closure drops before `pool` returns, and an
     // unwind or partial worker spawn failure always closes the queue before `thread::scope` joins.
     pub(crate) fn pool<'env, R>(&self, f: impl FnOnce(&Pool<'_, 'env>) -> Result<R>) -> Result<R> {
-        self.pool_with_spawner(
-            |_idx, scope, task| {
-                thread::Builder::new()
-                    .spawn_scoped(scope, task)
-                    .map(|_| ())
-                    .map_err(|e| format!("failed to start weight packing worker: {e}").into())
-            },
-            f,
-        )
+        #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+        {
+            self.pool_with_spawner(
+                |_idx, scope, task| {
+                    thread::Builder::new()
+                        .spawn_scoped(scope, task)
+                        .map(|_| ())
+                        .map_err(|e| format!("failed to start weight packing worker: {e}").into())
+                },
+                f,
+            )
+        }
+        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        {
+            let queue = SharedQueue::<'env>::new();
+            let mut spawned = Vec::with_capacity(self.threads);
+            let mut spawn_err: Option<Box<dyn std::error::Error>> = None;
+            for _ in 0..self.threads {
+                let q = &queue;
+                // SAFETY: `self.tracker.wait_slots(&spawned)` below waits for every spawned worker
+                // to exit or confirm `is_parked`; if this producer thread itself panics and parks,
+                // `run_with` calls `wait_all()` on the same `ParkTracker` before releasing `'env`.
+                match unsafe { self.tracker.spawn(move || work(q)) } {
+                    Ok(slot) => spawned.push(slot),
+                    Err(e) => {
+                        spawn_err = Some(format!("failed to start weight packing worker: {e}").into());
+                        break;
+                    }
+                }
+            }
+            let res = match spawn_err {
+                Some(e) => {
+                    queue.close(true, true);
+                    Err(e)
+                }
+                None => {
+                    let pool = Pool { link: self, queue: &queue };
+                    let res = f(&pool);
+                    queue.close(res.is_err(), false);
+                    res
+                }
+            };
+            let any_parked = self.tracker.wait_slots(&spawned);
+            if any_parked && res.is_ok() {
+                return Err(check_stop()
+                    .err()
+                    .unwrap_or_else(|| "a thread that makes weights panicked".into())
+                    .into());
+            }
+            res
+        }
     }
 
+    #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
     fn pool_with_spawner<'env, R>(
         &self,
         mut spawn_worker: impl for<'scope, 'q> FnMut(
@@ -592,6 +709,10 @@ fn work(shared: &SharedQueue<'_>) {
                 Err(_) => return,
             };
             loop {
+                #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+                if crate::signals::term_requested() || crate::panic_guard::hit().is_some() {
+                    return;
+                }
                 // Piece fills always run ahead of background compute tasks so PCIe DMA never
                 // starves behind CPU lookahead work.
                 if let Some(job) = q.pieces.pop_front() {
@@ -603,10 +724,20 @@ fn work(shared: &SharedQueue<'_>) {
                 if q.closed {
                     return;
                 }
-                q = match shared.cv.wait(q) {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
+                #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+                {
+                    q = match shared.cv.wait(q) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+                {
+                    q = match shared.cv.wait_timeout(q, Duration::from_millis(20)) {
+                        Ok((g, _)) => g,
+                        Err(_) => return,
+                    };
+                }
             }
         };
         match item {
@@ -737,12 +868,28 @@ impl<'env> Pool<'_, 'env> {
         Ok(out)
     }
 
-    fn piece(&self, name: &Arc<str>, whole: Span, at: u64, bytes: usize) -> Result<(Buffer, Sender<Filled>)> {
+    fn piece(&self, name: &Arc<str>, whole: Span, at: u64, bytes: usize) -> Result<(WorkBuf, Sender<Filled>)> {
         self.check_alive()?;
-        let mut buffer = self.link.free.recv().map_err(|_| GONE)?;
-        if bytes > buffer.bytes().len() {
-            buffer = Buffer::Long(vec![0; bytes], Box::new(buffer));
-        }
+        #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+        let buffer = {
+            let mut buffer = self.link.free.recv().map_err(|_| GONE)?;
+            if bytes > buffer.bytes().len() {
+                buffer = Buffer::Long(vec![0; bytes], Box::new(buffer));
+            }
+            buffer
+        };
+        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        let buffer = {
+            let mut buffer = match recv_or_stop(&self.link.free) {
+                Ok(b) => b,
+                Err(RecvStop::Stopped(e)) => return Err(e.into()),
+                Err(RecvStop::Disconnected) => return Err(GONE.into()),
+            };
+            if bytes > buffer.bytes_len() {
+                buffer.long = Some(vec![0; bytes]);
+            }
+            buffer
+        };
         let (done, data) = channel();
         let part = whole.subspan(at, bytes as u64)?;
         self.link.pieces.send(Piece { name: name.clone(), whole, part, data }).map_err(|_| GONE)?;
@@ -881,6 +1028,7 @@ fn heap(threads: usize) -> Vec<Buffer> {
 // TODO(rusty-bends-overhaul): every buffer is free, held by one named piece or under way, and this
 // thread waits for a name only while none is under way, so it and the producer never wait for each
 // other.
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 fn run_with<R: Send>(
     threads: usize,
     buffers: Vec<Buffer>,
@@ -935,6 +1083,110 @@ fn run_with<R: Send>(
         sent?;
         Ok((made?, times))
     })
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+fn run_with<R: Send>(
+    threads: usize,
+    buffers: Vec<Buffer>,
+    produce: impl FnOnce(&Link) -> Result<R> + Send,
+    sink: &mut impl Sink,
+) -> Result<(R, Times)> {
+    let start = Instant::now();
+    let mut times = Times { threads, ..Default::default() };
+    let chunk = buffers.first().ok_or("a load without buffers")?.bytes().len();
+    let mut slots: Vec<Option<Buffer>> = buffers.into_iter().map(Some).collect();
+    let mut sent_idx: VecDeque<usize> = VecDeque::new();
+    let (pieces, named) = channel::<Piece>();
+    let (back, free) = channel::<WorkBuf>();
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        let buf = slot.as_mut().expect("initial buffer slot");
+        let ptr = buf.bytes_mut().as_mut_ptr();
+        let len = buf.bytes().len();
+        back.send(WorkBuf { idx, ptr, len, long: None })?;
+    }
+    let tracker = crate::panic_guard::ParkTracker::new();
+    let link = Link { pieces, free, chunk, threads, tracker: Arc::clone(&tracker) };
+    let (res_tx, res_rx) = channel::<std::result::Result<R, String>>();
+    // SAFETY: `tracker.wait_all()` below waits until the producer and every pool worker have
+    // either exited or confirmed `panic_guard::is_parked` before `slots` or borrowed state drop.
+    let spawn_res = unsafe {
+        tracker.spawn(move || {
+            let _ = res_tx.send(produce(&link).map_err(|e| e.to_string()));
+        })
+    };
+    if let Err(e) = spawn_res {
+        return Err(format!("failed to start weight packing producer: {e}").into());
+    }
+    let sent = (|| -> Result<()> {
+        loop {
+            let piece = match named.try_recv() {
+                Ok(piece) => piece,
+                Err(e) => match sink.back(true)? {
+                    Some(buffer) => {
+                        let idx = sent_idx.pop_front().ok_or("upload buffer index missing")?;
+                        let mut again = buffer.again();
+                        let ptr = again.bytes_mut().as_mut_ptr();
+                        let len = again.bytes().len();
+                        slots[idx] = Some(again);
+                        let _ = back.send(WorkBuf { idx, ptr, len, long: None });
+                        continue;
+                    }
+                    None if e == TryRecvError::Disconnected => return Ok(()),
+                    None => {
+                        let t = Instant::now();
+                        let piece = match recv_or_stop(&named) {
+                            Ok(piece) => piece,
+                            Err(RecvStop::Disconnected) => return Ok(()),
+                            Err(RecvStop::Stopped(e)) => return Err(e.into()),
+                        };
+                        times.waited += t.elapsed();
+                        piece
+                    }
+                },
+            };
+            let t = Instant::now();
+            let wbuf = match recv_or_stop(&piece.data) {
+                Ok(filled) => filled?,
+                Err(RecvStop::Stopped(e)) => return Err(e.into()),
+                Err(RecvStop::Disconnected) => return Err("a thread that makes weights ended".into()),
+            };
+            times.waited += t.elapsed();
+            check_stop()?;
+            times.bytes += piece.part.bytes();
+            let mut buffer = slots[wbuf.idx].take().ok_or("upload buffer slot missing")?;
+            if let Some(long) = wbuf.long {
+                buffer = Buffer::Long(long, Box::new(buffer));
+            }
+            sent_idx.push_back(wbuf.idx);
+            sink.send(piece, buffer)?;
+            while let Some(buffer) = sink.back(false)? {
+                let idx = sent_idx.pop_front().ok_or("upload buffer index missing")?;
+                let mut again = buffer.again();
+                let ptr = again.bytes_mut().as_mut_ptr();
+                let len = again.bytes().len();
+                slots[idx] = Some(again);
+                let _ = back.send(WorkBuf { idx, ptr, len, long: None });
+            }
+        }
+    })();
+    // Stop waiting for buffers/pieces, then wait until every spawned thread has exited or parked
+    // before dropping `slots` (reclaiming all non-in-flight `UploadBuffer`s for `DagSession`).
+    drop((named, back));
+    let any_parked = tracker.wait_all();
+    drop(slots);
+    times.all = start.elapsed();
+    sent?;
+    if any_parked {
+        return Err(check_stop()
+            .err()
+            .unwrap_or_else(|| "a thread that makes weights panicked".into())
+            .into());
+    }
+    let made = res_rx
+        .try_recv()
+        .map_err(|_| "the thread that reads the weights panicked")?;
+    Ok((made?, times))
 }
 
 /// The card a load fills.

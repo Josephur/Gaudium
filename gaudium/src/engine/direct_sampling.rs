@@ -3,6 +3,7 @@
 
 use super::{direct_row_list, GenParams};
 use crate::sampler::{sample_row, SampleParams};
+#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub(super) struct Draw {
@@ -125,12 +126,56 @@ pub(super) fn sample_from(
     };
     // This thread draws as well: a draw is over before a thread has started on an idle core.
     // TODO(rusty-bends-overhaul): a draw that panics, on any thread, is an error of this call alone.
+    #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
     let drawn: Vec<_> = std::thread::scope(|scope| {
         let others: Vec<_> = (1..requests.len()).map(|r| scope.spawn(move || pick(r))).collect();
         let own = (!requests.is_empty()).then(|| catch_unwind(AssertUnwindSafe(|| pick(0))).map_err(|_| ()));
         // (all are joined before the first error is looked at: one left panicked would end the scope)
         own.into_iter().chain(others.into_iter().map(|h| h.join().map_err(|_| ()))).collect()
     });
+    #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+    let drawn: Vec<_> = if requests.len() <= 1 {
+        requests.first().map(|_| Ok(pick(0))).into_iter().collect()
+    } else {
+        use std::cell::UnsafeCell;
+        struct Slot<T>(UnsafeCell<Option<T>>);
+        // SAFETY: each slot `r` is written exclusively by thread `r` before `wait_all` returns.
+        unsafe impl<T: Send> Sync for Slot<T> {}
+        let results: Vec<_> = (0..requests.len()).map(|_| Slot(UnsafeCell::new(None))).collect();
+        let tracker = crate::panic_guard::ParkTracker::new();
+        let mut spawn_ok = true;
+        for r in 1..requests.len() {
+            let pick_ref = &pick;
+            let slot_ref = &results[r];
+            // SAFETY: `tracker.wait_all()` completes before `pick_ref` or `results` leave scope,
+            // and slot `r` is written exclusively by this thread.
+            if unsafe {
+                tracker.spawn(move || {
+                    let slot = slot_ref;
+                    let val = pick_ref(r);
+                    // SAFETY: exclusive write to slot `r`.
+                    *slot.0.get() = Some(val);
+                })
+            }
+            .is_err()
+            {
+                spawn_ok = false;
+            }
+        }
+        // SAFETY: slot 0 is written exclusively by this thread.
+        unsafe { *results[0].0.get() = Some(pick(0)) };
+        let any_parked = tracker.wait_all();
+        results
+            .into_iter()
+            .map(|s| {
+                if spawn_ok && !any_parked {
+                    s.0.into_inner().ok_or(())
+                } else {
+                    Err(())
+                }
+            })
+            .collect()
+    };
     drawn.into_iter().map(|d| d.map_err(|_| "Direct sample thread failed".to_string())).collect()
 }
 
