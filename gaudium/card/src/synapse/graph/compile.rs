@@ -152,7 +152,7 @@ impl GraphBuilder {
         self.refuse_failed_build()?;
         let recipe_name = self.recipe_name();
         let fp = self.fingerprint(driver_version);
-        if let Some(recipe) = self.load_cached_fp(&api, cache, &fp, true)? {
+        if let Some(recipe) = self.load_cached_fp(&api, cache, &fp)? {
             return Ok(recipe);
         }
         let writer = if cache.is_enabled() {
@@ -169,15 +169,14 @@ impl GraphBuilder {
         // Another writer may have published between the two observations. On contention
         // the foreground compiles immediately and uses its handle without publishing.
         if cache.is_enabled() {
-            if let Some(recipe) = self.load_cached_fp(&api, cache, &fp, true)? {
+            if let Some(recipe) = self.load_cached_fp(&api, cache, &fp)? {
                 return Ok(recipe);
             }
         }
         let recipe = self.compile_graph(api, fp)?;
         if let Some(writer) = writer {
-            match self.save_recipe(cache, &writer, &recipe) {
-                Ok(()) => cache.mark_in_use(recipe_name, &recipe.fingerprint),
-                Err(e) => eprintln!("[gaudium] save recipe {recipe_name}: {e}"),
+            if let Err(e) = self.save_recipe(cache, &writer, &recipe) {
+                eprintln!("[gaudium] save recipe {recipe_name}: {e}");
             }
         }
         Ok(recipe)
@@ -331,18 +330,8 @@ impl GraphBuilder {
         cache: &RecipeCache,
         driver_version: &str,
     ) -> Result<Option<CompiledRecipe>, SynapseError> {
-        self.load_cached_with_hold(api, cache, driver_version, true)
-    }
-
-    pub fn load_cached_with_hold(
-        &self,
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        hold: bool,
-    ) -> Result<Option<CompiledRecipe>, SynapseError> {
         self.refuse_failed_build()?;
-        self.load_cached_fp(api, cache, &self.fingerprint(driver_version), hold)
+        self.load_cached_fp(api, cache, &self.fingerprint(driver_version))
     }
 
     fn load_cached_fp(
@@ -350,24 +339,18 @@ impl GraphBuilder {
         api: &Arc<SynapseApi>,
         cache: &RecipeCache,
         fp: &str,
-        hold: bool,
     ) -> Result<Option<CompiledRecipe>, SynapseError> {
         if placement::dir().is_some() {
             return Ok(None);
         }
         let recipe_name = self.recipe_name();
-        let Some(cached_path) = (if hold {
-            cache.lookup_verified(recipe_name, fp)
-        } else {
-            cache.lookup_verified_readonly(recipe_name, fp)
-        }) else {
+        let Some(cached_path) = cache.lookup_verified(recipe_name, fp) else {
             return Ok(None);
         };
         let cpath = CString::new(cached_path.to_string_lossy().as_bytes())
             .map_err(|e| SynapseError::InvalidArg(e.to_string()))?;
         let mut handle: SynRecipeHandle = std::ptr::null_mut();
-        // A trim in another process may remove the file after `lookup_verified` checked it: the
-        // load then fails and this is a cache miss (the caller compiles), never a partial read.
+        // Treat a deserialization failure as a cache miss, including if the file vanished after lookup.
         let st = unsafe { (api.syn_recipe_deserialize)(&mut handle, cpath.as_ptr()) };
         if st != 0 || handle.is_null() {
             return Ok(None);

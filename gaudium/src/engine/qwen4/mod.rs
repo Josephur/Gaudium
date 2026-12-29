@@ -2703,7 +2703,7 @@ fn cached_workspace_bytes<'a>(
     };
     graphs
         .filter_map(|g| {
-            g.load_cached_with_hold(&api, &cache, &driver_version, false)
+            g.load_cached(&api, &cache, &driver_version)
                 .ok()
                 .flatten()
         })
