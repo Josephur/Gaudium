@@ -219,7 +219,7 @@ impl CardCluster {
         let mut first_err: Option<String> = None;
 
         let rings = &self.rings;
-        let replies: Vec<Result<WorkerReply, String>> = std::thread::scope(|scope| {
+        let replies = crate::threads::scope(|scope| {
             let mut joins = Vec::with_capacity(n);
             for m in &mut self.members {
                 let rank = m.spec.rank;
@@ -240,9 +240,18 @@ impl CardCluster {
             }
             joins
                 .into_iter()
-                .map(|j| j.join().unwrap_or_else(|_| Err("collector thread panicked".into())))
-                .collect()
+                .map(|j| crate::threads::wait(j).unwrap_or_else(|_| {
+                    for ring in rings {
+                        ring.abort();
+                    }
+                    Err("collector thread panicked".into())
+                }))
+                .collect::<Vec<_>>()
         });
+        let replies = match replies {
+            Ok(replies) => replies,
+            Err(e) => return self.fail_and_close(e.to_string()),
+        };
 
         for (idx, rep) in replies.into_iter().enumerate() {
             match rep {
@@ -325,7 +334,7 @@ impl CardCluster {
         let mut first_err: Option<String> = None;
 
         let rings = &self.rings;
-        let replies: Vec<Result<WorkerReply, String>> = std::thread::scope(|scope| {
+        let replies = crate::threads::scope(|scope| {
             let mut joins = Vec::with_capacity(n);
             for m in &mut self.members {
                 let rank = m.spec.rank;
@@ -346,9 +355,18 @@ impl CardCluster {
             }
             joins
                 .into_iter()
-                .map(|j| j.join().unwrap_or_else(|_| Err("collector thread panicked".into())))
-                .collect()
+                .map(|j| crate::threads::wait(j).unwrap_or_else(|_| {
+                    for ring in rings {
+                        ring.abort();
+                    }
+                    Err("collector thread panicked".into())
+                }))
+                .collect::<Vec<_>>()
         });
+        let replies = match replies {
+            Ok(replies) => replies,
+            Err(e) => return self.fail_and_close(e.to_string()),
+        };
 
         for (idx, rep) in replies.into_iter().enumerate() {
             match rep {

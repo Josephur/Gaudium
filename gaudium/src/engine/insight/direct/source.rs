@@ -303,14 +303,13 @@ impl Taps {
             return Ok(program());
         }
         let active = &mut self.active;
-        std::thread::scope(|scope| {
-            let reader = std::thread::Builder::new()
-                .name("direct-readouts".into())
-                .spawn_scoped(scope, move || active.settle_held())
+        crate::threads::scope_result(|scope| {
+            let reader = crate::threads::spawn_scoped_on(
+                std::thread::Builder::new().name("direct-readouts".into()), scope, move || active.settle_held(),
+            )
                 .map_err(|e| format!("start the Direct readout thread: {e}"))?;
             let ran = program();
-            reader
-                .join()
+            crate::threads::wait(reader)
                 .map_err(|_| "Direct readout thread panicked".to_string())??;
             Ok(ran)
         })

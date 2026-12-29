@@ -40,7 +40,7 @@ static LEFT: AtomicBool = AtomicBool::new(false);
 /// start the next server beside it.
 // TODO(rusty-bends-overhaul): no exit code asks for a new server beside a living worker.
 pub fn end_code(failed: bool) -> i32 {
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     if crate::panic_guard::hit().is_some() {
         behind_a_panic(Restarts::across_starts());
     }
@@ -51,7 +51,7 @@ pub fn end_code(failed: bool) -> i32 {
 /// the card faults: the input that caused the panic may come again with the next start.
 // TODO(rusty-bends-overhaul): behind a panic no code asks for a new server that is not noted on disk, and none past
 // TIMES within WINDOW.
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 fn behind_a_panic(kept: Option<Restarts>) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| match kept.map(|k| k.note()) {
@@ -341,7 +341,7 @@ fn end_now(code: i32) -> ! {
     unsafe extern "C" {
         fn _exit(code: i32) -> !;
     }
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     let code = crate::panic_guard::before_the_end(code);
     // SAFETY: `_exit` takes a plain number and never returns.
     unsafe { _exit(code) }

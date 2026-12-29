@@ -494,9 +494,9 @@ impl Inbox {
         }
     }
 
-    /// Blocks until something arrives.
+    /// Wait until a command arrives, the reader ends, or a native panic stops it.
     fn wait(&mut self) {
-        match self.rx.recv() {
+        match crate::threads::recv(&self.rx) {
             Ok(cmd) => self.file(cmd),
             Err(_) => self.gone = Some("control socket reader ended".into()),
         }
@@ -907,7 +907,7 @@ fn run_tile_cmd<B: CardStageBackend, T: CardTransport>(
 /// Writing steps go before prompt tiles, also in the middle of a tile ([`TileBreak`]).
 ///
 /// Teardown invariant (card safety §6):
-/// On ANY exit — normal `WorkerCmd::Close`, step/transport error, socket EOF, or stop signal —
+/// On ANY exit — normal `WorkerCmd::Close`, step/transport error, socket EOF, or worker panic —
 /// this function ALWAYS aborts transport waits, drains and closes the card backend, and closes
 /// the transport BEFORE returning.
 // TODO(rusty-bends-overhaul): every exit from `serve_card_worker` calls `backend.drain_and_close()`
@@ -971,6 +971,14 @@ pub fn serve_card_worker_with<B: CardStageBackend, T: CardTransport>(
         // Parent disconnected or crashed: exit cleanly after draining!
         if let Some(why) = inbox.gone.take() {
             return Err(format!("card {} {why}", spec.pci));
+        }
+        // Behind a panic inside this worker, stop taking new work immediately so
+        // the card drains and closes cleanly even if the parent socket stays open.
+        // Do NOT stop on an ordinary SIGTERM service stop: the parent finishes
+        // in-flight replies and sends `WorkerCmd::Close`.
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+        if crate::panic_guard::hit().is_some() {
+            return Err(format!("card {} panic guard triggered", spec.pci));
         }
         // A prefetched tile owns its receive token already. Poll it instead of
         // asking the transport about a transfer that may have left the queue.

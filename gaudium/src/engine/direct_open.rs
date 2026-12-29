@@ -558,9 +558,8 @@ impl DirectPlan {
         self.serving_bytes_inner(None)
     }
 
-    /// Like [`Self::serving_bytes`], sizing multi-card NemoChonk stages against an explicit
-    /// per-card HBM capacity (`card_dram_bytes`, e.g. `96 << 30` for HL-225) instead of probing
-    /// host sysfs PCI topology.
+    /// Like [`Self::serving_bytes`], sizing Inkling 2 and multi-card NemoChonk stages against
+    /// an explicit per-card DRAM capacity instead of probing the local card.
     pub fn serving_bytes_for_dram(&self, card_dram_bytes: u64) -> Result<u64, String> {
         self.serving_bytes_inner(Some(card_dram_bytes))
     }

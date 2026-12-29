@@ -191,7 +191,7 @@ impl Device<'_> {
         key: &str,
         rows: usize,
         width: usize,
-        pack: impl Fn(usize, usize, usize) -> Vec<u8>,
+        pack: impl Fn(usize, usize, usize) -> Result<Vec<u8>>,
     ) -> Result<Vec<f32>> {
         let key = format!("{key}.weight");
         let m = *self
@@ -204,7 +204,7 @@ impl Device<'_> {
             return Err(format!("invalid BF16 patch shape for {key}"));
         }
         self.linear_tiles(&key, m, rows, |first, count| {
-            Ok((pack(first, count, m.pitch()), vec![]))
+            Ok((pack(first, count, m.pitch())?, vec![]))
         })
     }
 
@@ -347,7 +347,7 @@ fn plan(
         report.add(HbmCat::CatScratch, "vision", "workspace", scratch);
     }
     let arena = report.total_bytes().next_multiple_of(4096);
-    Ok((direct_owner::stock_report(report, arena)?.0, arena))
+    Ok((crate::engine::shared::session_size::stock_report(report, arena)?.0, arena))
 }
 
 impl Model {
@@ -874,7 +874,7 @@ fn projection_dag() {
             let (report, arena) =
                 plan(&BTreeMap::from([("img_in.weight".into(), m)]), None, 0, 1).unwrap();
             assert_eq!(arena, m.bytes() + 2 * PANEL);
-            assert_eq!(report.total_bytes(), arena + direct_owner::STOCK_RESERVE);
+            assert_eq!(report.total_bytes(), arena + crate::engine::shared::session_size::STOCK_RESERVE);
             assert!(product(m, 1025, [i, w, o]).is_err());
         }
     }

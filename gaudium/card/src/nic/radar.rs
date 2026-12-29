@@ -27,7 +27,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use gaudium_base::threads::{self, JoinHandle};
 
 use super::cores::CoreLink;
 use super::insight::{InsightTap, Item, RadarFrame};
@@ -182,9 +182,9 @@ impl Radar {
         let counters = || -> Arc<Vec<AtomicU64>> { Arc::new((0..geo.kcaches.len()).map(|_| AtomicU64::new(0)).collect()) };
         let (summarised, epochs, handed) = (counters(), counters(), Arc::new(AtomicU64::new(0)));
         let (g2, s2, e2, h2) = (geo.clone(), Arc::clone(&summarised), Arc::clone(&epochs), Arc::clone(&handed));
-        let thread = std::thread::Builder::new()
-            .name("gdm-radar".into())
-            .spawn(move || run(g2, core, rx, launched, s2, e2, h2))
+        let builder = std::thread::Builder::new()
+            .name("gdm-radar".into());
+        let thread = threads::spawn_on(builder, move || run(g2, core, rx, launched, s2, e2, h2))
             .map_err(|e| format!("start the radar thread: {e}"))?;
         Ok(Self { geo, tx, thread: Some(thread), summarised, epochs, handed })
     }
@@ -229,7 +229,7 @@ impl Drop for Radar {
     fn drop(&mut self) {
         let _ = self.tx.send(Job::Quit);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let _ = threads::wait(t);
         }
     }
 }
@@ -300,7 +300,7 @@ fn run(
         // every queued report; of several steps of a lane only the newest is scored
         let next_of = |lanes: &[LaneState], j: usize, staged| lanes.get(j).and_then(|l| l.next(&geo, staged_of(staged, j)));
         let busy = !dead && (0..lanes.len()).any(|j| lanes[j].step.is_some() || next_of(&lanes, j, staged).is_some());
-        let mut next = if busy { rx.try_recv() } else { rx.recv().map_err(|_| TryRecvError::Disconnected) };
+        let mut next = if busy { rx.try_recv() } else { threads::recv(&rx).map_err(|_| TryRecvError::Disconnected) };
         loop {
             match next {
                 Ok(Job::Begin { lane, keep, valid }) => {
