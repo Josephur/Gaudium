@@ -31,7 +31,7 @@ pub fn missing_h6_message(target: DirectTarget) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct DirectTarget {
     /// The representative used by the routed server for this group of models.
     pub family: ModelFamily,
@@ -41,6 +41,14 @@ pub struct DirectTarget {
     /// Family-owned drafting facts shared by loaded workers and pre-load server planning.
     pub drafting: super::shared::spec::DirectDrafting,
 }
+
+impl PartialEq for DirectTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.family == other.family && self.engine == other.engine
+    }
+}
+
+impl Eq for DirectTarget {}
 
 macro_rules! target {
     ($family:ident, $engine:ident, $flag:literal, $alias:literal, $drafting:expr) => {
@@ -181,9 +189,10 @@ impl DirectTarget {
         family: ModelFamily,
         kind: &str,
         lanes: usize,
+        beside: Option<&Path>,
         ks: &mut Vec<u64>,
     ) -> bool {
-        Self::for_model(family).is_ok_and(|target| target.drafting.apply(kind, lanes, ks))
+        Self::for_model(family).is_ok_and(|target| target.drafting.apply(kind, lanes, beside, ks))
     }
 }
 

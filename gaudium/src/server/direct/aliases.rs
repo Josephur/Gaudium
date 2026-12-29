@@ -799,7 +799,7 @@ fn configure_block(cfg: &mut Qwen3Config) {
 /// Leaves of the draft widths `ks`, planned for one lane of Direct Qwen3, the one that several lanes
 /// have: they verify the drafts of all in one step. Without it a load refuses the list.
 pub(in crate::server) fn lanes_widths(ks: &mut Vec<u64>) {
-    let _ = crate::engine::qwen3::DIRECT_DRAFTING.apply("", 2, ks);
+    let _ = crate::engine::qwen3::DIRECT_DRAFTING.apply("", 2, None, ks);
 }
 
 /// Refuses the drafter steering and decode step options no Direct engine takes, the server's and the
