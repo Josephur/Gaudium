@@ -53,6 +53,11 @@ const STATE_RUNNING: i32 = 0;
 #[cfg_attr(not(feature = "openrattle-native"), allow(dead_code))]
 const STATE_DONE: i32 = 1;
 const STATE_PARKED: i32 = 2;
+/// Slot reserved by `ParkTracker::spawn`, before the child thread stores its kernel tid and
+/// transitions `STATE_STARTING -> STATE_RUNNING`. If a panic occurs first, `poll_slot` can
+/// atomically cancel `STATE_STARTING -> STATE_PARKED` and drop the unstarted task synchronously.
+#[cfg(feature = "openrattle-native")]
+const STATE_STARTING: i32 = 3;
 
 const SYS_RT_SIGPROCMASK: std::ffi::c_long = 14;
 const SYS_FUTEX: std::ffi::c_long = 202;
@@ -85,7 +90,7 @@ impl ActivePage {
             entries: [const {
                 ActiveEntry {
                     tid: AtomicI32::new(0),
-                    state: AtomicI32::new(STATE_RUNNING),
+                    state: AtomicI32::new(STATE_DONE),
                     wake: AtomicPtr::new(std::ptr::null_mut()),
                     refs: AtomicU32::new(0),
                     _pad: 0,
@@ -368,33 +373,35 @@ pub(crate) fn is_own(info: *const Info) -> bool {
     !info.is_null() && unsafe { (*info).code <= 0 && (*info).pid == getpid() }
 }
 
-// TODO(rusty-bends-overhaul): a thread that enters never leaves unless it is the guard thread receiving an
-// asynchronous signal; a genuine second panic in the guard exits immediately only when `safe_to_exit == 1`,
-// `open_cards == 0`, and `waitid` confirms no child exists, otherwise it parks and holds the process.
+// TODO(rusty-bends-overhaul): a genuine synchronous fault parks the faulting thread forever;
+// an asynchronous signal (`si_code <= 0`, excluding in-process SIGABRT) records the first hit,
+// rings the bell, and returns cleanly without parking; a genuine second panic in the guard exits
+// immediately only when `safe_to_exit == 1`, `open_cards == 0`, and `waitid` confirms no child
+// exists, otherwise it parks and holds the process.
 #[cfg(not(feature = "openrattle-native"))]
 #[allow(unsafe_code)]
 extern "C" fn park(signal: i32, info: *const Info, _: *mut c_void) {
     // SAFETY: atomics and async-signal-safe calls only. `info`: as in `is_own`.
     unsafe {
         let tid = gettid();
-        let watcher = STATE.watcher_tid.load(SeqCst);
-        let leaving = STATE.leaving_tid.load(SeqCst);
         let is_async = !info.is_null()
             && (*info).code <= 0
             && (signal != SIGABRT || (*info).pid != getpid());
-        if (watcher > 0 && tid == watcher) || (leaving > 0 && tid == leaving) {
-            if is_async {
-                if STATE.taken.swap(1, SeqCst) == 0 {
-                    STATE.thread.store(tid, SeqCst);
-                    STATE.own.store(i32::from(is_own(info)), SeqCst);
-                    STATE.hit.store(signal, SeqCst);
-                    let bell = STATE.bell.load(SeqCst);
-                    if bell >= 0 {
-                        let _ = write(bell, [1u8].as_ptr().cast(), 1);
-                    }
+        if is_async {
+            if STATE.taken.swap(1, SeqCst) == 0 {
+                STATE.thread.store(tid, SeqCst);
+                STATE.own.store(i32::from(is_own(info)), SeqCst);
+                STATE.hit.store(signal, SeqCst);
+                let bell = STATE.bell.load(SeqCst);
+                if bell >= 0 {
+                    let _ = write(bell, [1u8].as_ptr().cast(), 1);
                 }
-                return;
             }
+            return;
+        }
+        let watcher = STATE.watcher_tid.load(SeqCst);
+        let leaving = STATE.leaving_tid.load(SeqCst);
+        if (watcher > 0 && tid == watcher) || (leaving > 0 && tid == leaving) {
             STATE.guard_failed.store(1, SeqCst);
             const P_ALL: i32 = 0;
             const WAITID_LOOK: i32 = 1 | 4 | 0x0100_0000 | 0x4000_0000;
@@ -431,8 +438,6 @@ extern "C" fn park(signal: i32, info: *const Info, _: *mut c_void) {
             if bell >= 0 {
                 write(bell, [1u8].as_ptr().cast(), 1);
             }
-        } else if is_async {
-            return;
         }
         let idx = STATE.parked_len.fetch_add(1, SeqCst);
         if (0..PARKED_TIDS_CAP as i32).contains(&idx) {
@@ -591,6 +596,13 @@ pub fn is_parked(tid: i32) -> bool {
 }
 
 #[cfg(feature = "openrattle-native")]
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(feature = "openrattle-native")]
 #[allow(unsafe_code)]
 fn futex_wait(word: &AtomicU32, expected: u32) {
     // SAFETY: `word` is an aligned 32-bit atomic in this process; NULL timeout waits until
@@ -602,6 +614,28 @@ fn futex_wait(word: &AtomicU32, expected: u32) {
             FUTEX_WAIT_PRIVATE,
             expected,
             std::ptr::null::<c_void>(),
+            std::ptr::null::<c_void>(),
+            0i32,
+        );
+    }
+}
+
+#[cfg(feature = "openrattle-native")]
+#[allow(unsafe_code)]
+fn futex_wait_timeout(word: &AtomicU32, expected: u32, timeout_ns: i64) {
+    let ts = Timespec {
+        tv_sec: timeout_ns / 1_000_000_000,
+        tv_nsec: timeout_ns % 1_000_000_000,
+    };
+    // SAFETY: `word` is an aligned 32-bit atomic and `ts` is a valid relative `struct timespec`
+    // for the duration of this `FUTEX_WAIT_PRIVATE` syscall.
+    unsafe {
+        syscall(
+            SYS_FUTEX,
+            word as *const AtomicU32,
+            FUTEX_WAIT_PRIVATE,
+            expected,
+            (&ts as *const Timespec).cast::<c_void>(),
             std::ptr::null::<c_void>(),
             0i32,
         );
@@ -626,7 +660,7 @@ fn futex_wake_all(word: &AtomicU32) {
 }
 
 /// Acquires a reusable `ActiveEntry` from the unbounded lock-free `STATE.active_pages` slab.
-/// Returned entry has `tid == -1`, `state == STATE_RUNNING`, `wake == wake`, and `refs == 2`
+/// Returned entry has `tid == -1`, `state == STATE_STARTING`, `wake == wake`, and `refs == 2`
 /// (one reference for the spawned thread and one for the `ParkTracker` slot).
 // TODO(rusty-bends-overhaul): `ActivePage` nodes are only prepended and never freed, so the signal
 // handler can traverse `STATE.active_pages` lock-free; an entry returns to `tid == 0` only after
@@ -640,9 +674,9 @@ fn acquire_entry(wake: *mut AtomicU32) -> *mut ActiveEntry {
         let p = unsafe { &*page };
         for entry in &p.entries {
             if entry.tid.compare_exchange(0, -1, SeqCst, SeqCst).is_ok() {
-                entry.state.store(STATE_RUNNING, SeqCst);
                 entry.wake.store(wake, SeqCst);
                 entry.refs.store(2, SeqCst);
+                entry.state.store(STATE_STARTING, SeqCst);
                 return (entry as *const ActiveEntry).cast_mut();
             }
         }
@@ -654,9 +688,9 @@ fn acquire_entry(wake: *mut AtomicU32) -> *mut ActiveEntry {
         let p = &*new_page;
         let e = &p.entries[0];
         e.tid.store(-1, SeqCst);
-        e.state.store(STATE_RUNNING, SeqCst);
         e.wake.store(wake, SeqCst);
         e.refs.store(2, SeqCst);
+        e.state.store(STATE_STARTING, SeqCst);
         (e as *const ActiveEntry).cast_mut()
     };
     loop {
@@ -678,7 +712,7 @@ fn release_entry(entry: *mut ActiveEntry) {
     let e = unsafe { &*entry };
     if e.refs.fetch_sub(1, SeqCst) == 1 {
         e.wake.store(std::ptr::null_mut(), SeqCst);
-        e.state.store(STATE_RUNNING, SeqCst);
+        e.state.store(STATE_DONE, SeqCst);
         e.tid.store(0, SeqCst);
     }
 }
@@ -690,21 +724,45 @@ struct EntryHandle(*mut ActiveEntry);
 #[cfg(feature = "openrattle-native")]
 unsafe impl Send for EntryHandle {}
 
+/// One slot in a [`ParkTracker`], holding the process-lifetime `ActiveEntry` pointer alongside
+/// the unstarted `ErasedTask` pointer until either the child thread transitions
+/// `STATE_STARTING -> STATE_RUNNING` or `poll_slot` cancels it during panic teardown.
+#[cfg(feature = "openrattle-native")]
+struct TrackerSlot {
+    entry: AtomicPtr<ActiveEntry>,
+    task: AtomicPtr<ErasedTask>,
+}
+
+#[cfg(feature = "openrattle-native")]
+impl TrackerSlot {
+    const fn new() -> Self {
+        Self {
+            entry: AtomicPtr::new(std::ptr::null_mut()),
+            task: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+}
+
 /// Lock-free, unbounded, futex-backed scoped-thread tracker for native OpenRattle: behaves like
 /// `std::thread::scope`, except that any number of spawned threads permanently parked by
 /// `gaudium_panic_park` count as quiescent once `entry.state == STATE_PARKED`, waking waiters
 /// immediately via futex so the owning thread finishes draining and closing its card without
 /// deadlocking on `join`, without fixed thread-count caps, and without 1 ms polling overhead.
 // TODO(rusty-bends-overhaul): `wait_slots` and `wait_all` return only once every tracked thread
-// has either finished its closure (dropping all borrowed references) or entered `gaudium_panic_park`
-// with all signals blocked (`STATE_PARKED`), with zero lost futex wakeups and no fixed thread cap.
+// (including any spawned concurrently into new or reused slots before the last producer ended or
+// parked) has finished its closure, entered `gaudium_panic_park` (`STATE_PARKED`), or been
+// atomically cancelled before running (`STATE_STARTING -> STATE_PARKED` with task dropped on the
+// waiter thread).
 #[cfg(feature = "openrattle-native")]
 pub struct ParkTracker {
-    inline: [AtomicPtr<ActiveEntry>; TRACKER_INLINE],
-    buckets: [AtomicPtr<Vec<AtomicPtr<ActiveEntry>>>; TRACKER_BUCKETS],
+    inline: [TrackerSlot; TRACKER_INLINE],
+    buckets: [AtomicPtr<Vec<TrackerSlot>>; TRACKER_BUCKETS],
     used_len: AtomicUsize,
+    spawn_seq: AtomicUsize,
     wake_seq: AtomicU32,
     waiters: AtomicU32,
+    #[cfg(any(test, feature = "test-support"))]
+    futex_wakes: AtomicU32,
 }
 
 #[cfg(feature = "openrattle-native")]
@@ -717,6 +775,43 @@ const TRACKER_BUCKETS: usize = 20;
 /// so both `wait_slots` and a later `wait_all` observe `any_parked == true` without double-releasing.
 #[cfg(feature = "openrattle-native")]
 const SLOT_PARKED_SENTINEL: *mut ActiveEntry = 1 as *mut ActiveEntry;
+/// Transient sentinel held while `claim_slot` installs `slot.task` and `slot.entry` (never panics).
+#[cfg(feature = "openrattle-native")]
+const SLOT_RESERVING_SENTINEL: *mut ActiveEntry = 2 as *mut ActiveEntry;
+
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static INJECT_PRE_TID_FAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static WAIT_ALL_AFTER_LIMIT_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static WAIT_ALL_AFTER_LIMIT_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static WAIT_ALL_AFTER_SLOT0_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+static WAIT_ALL_AFTER_SLOT0_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// For host tests only: forces the next `ParkTracker::spawn` child thread to panic synchronously
+/// before storing its kernel tid into `ActiveEntry`.
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+pub fn inject_pre_tid_fault_for_test() {
+    INJECT_PRE_TID_FAULT.store(true, SeqCst);
+}
+
+/// For host tests only: installs a one-shot callback invoked inside `ParkTracker::wait_all`
+/// immediately after reading `used_len`, forcing a concurrent producer spawn + panic order.
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+pub fn set_wait_all_after_limit_hook_for_test(hook: Option<fn()>) {
+    *WAIT_ALL_AFTER_LIMIT_HOOK.lock().unwrap() = hook;
+    WAIT_ALL_AFTER_LIMIT_ARMED.store(hook.is_some(), SeqCst);
+}
+
+/// For host tests only: installs a one-shot callback invoked inside `ParkTracker::wait_all`
+/// immediately after scanning slot 0, forcing a concurrent producer reuse of slot 0 + panic order.
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+pub fn set_wait_all_after_slot0_hook_for_test(hook: Option<fn()>) {
+    *WAIT_ALL_AFTER_SLOT0_HOOK.lock().unwrap() = hook;
+    WAIT_ALL_AFTER_SLOT0_ARMED.store(hook.is_some(), SeqCst);
+}
 
 #[cfg(feature = "openrattle-native")]
 struct ErasedTask {
@@ -749,7 +844,8 @@ impl Drop for ErasedTask {
         if !self.data.is_null() {
             let data = self.data;
             self.data = std::ptr::null_mut();
-            // SAFETY: `run` did not execute (e.g. thread spawn failed), so reclaim `Box<F>` once.
+            // SAFETY: `run` did not execute (e.g. spawn failed or slot was cancelled before start),
+            // so reclaim `Box<F>` once.
             unsafe { (self.drop_fn)(data) };
         }
     }
@@ -759,11 +855,19 @@ impl Drop for ErasedTask {
 impl Drop for ParkTracker {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        for slot in &self.inline {
-            let p = slot.swap(std::ptr::null_mut(), SeqCst);
-            if !p.is_null() && p != SLOT_PARKED_SENTINEL {
+        let drop_slot = |slot: &TrackerSlot| {
+            let raw = slot.task.swap(std::ptr::null_mut(), SeqCst);
+            if !raw.is_null() {
+                // SAFETY: `ParkTracker` is exclusively owned in `Drop`, so no child can claim `raw`.
+                unsafe { drop(Box::from_raw(raw)) };
+            }
+            let p = slot.entry.swap(std::ptr::null_mut(), SeqCst);
+            if !p.is_null() && p != SLOT_PARKED_SENTINEL && p != SLOT_RESERVING_SENTINEL {
                 release_entry(p);
             }
+        };
+        for slot in &self.inline {
+            drop_slot(slot);
         }
         for bucket in &self.buckets {
             let raw = bucket.swap(std::ptr::null_mut(), SeqCst);
@@ -773,10 +877,7 @@ impl Drop for ParkTracker {
             // SAFETY: `raw` was produced by `Box::into_raw(Box::new(slots))` in `ensure_bucket`.
             let slots = unsafe { Box::from_raw(raw) };
             for slot in slots.iter() {
-                let p = slot.swap(std::ptr::null_mut(), SeqCst);
-                if !p.is_null() && p != SLOT_PARKED_SENTINEL {
-                    release_entry(p);
-                }
+                drop_slot(slot);
             }
         }
     }
@@ -786,23 +887,40 @@ impl Drop for ParkTracker {
 impl ParkTracker {
     pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            inline: [const { AtomicPtr::new(std::ptr::null_mut()) }; TRACKER_INLINE],
+            inline: [const { TrackerSlot::new() }; TRACKER_INLINE],
             buckets: [const { AtomicPtr::new(std::ptr::null_mut()) }; TRACKER_BUCKETS],
             used_len: AtomicUsize::new(0),
+            spawn_seq: AtomicUsize::new(0),
             wake_seq: AtomicU32::new(0),
             waiters: AtomicU32::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            futex_wakes: AtomicU32::new(0),
         })
+    }
+
+    /// For host tests only: current number of threads blocked in `wait_until_changed*`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn waiters_for_test(&self) -> u32 {
+        self.waiters.load(SeqCst)
+    }
+
+    /// For host tests only: total futex wakes issued by `notify_change`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn futex_wakes_for_test(&self) -> u32 {
+        self.futex_wakes.load(SeqCst)
     }
 
     fn notify_change(&self) {
         self.wake_seq.fetch_add(1, SeqCst);
         if self.waiters.load(SeqCst) > 0 {
+            #[cfg(any(test, feature = "test-support"))]
+            self.futex_wakes.fetch_add(1, SeqCst);
             futex_wake_all(&self.wake_seq);
         }
     }
 
     #[allow(unsafe_code)]
-    fn slot_at(&self, idx: usize) -> Option<&AtomicPtr<ActiveEntry>> {
+    fn slot_at(&self, idx: usize) -> Option<&TrackerSlot> {
         if idx < TRACKER_INLINE {
             return Some(&self.inline[idx]);
         }
@@ -821,7 +939,7 @@ impl ParkTracker {
     }
 
     #[allow(unsafe_code)]
-    fn ensure_bucket(&self, b: usize) -> Option<*const Vec<AtomicPtr<ActiveEntry>>> {
+    fn ensure_bucket(&self, b: usize) -> Option<*const Vec<TrackerSlot>> {
         if b >= TRACKER_BUCKETS {
             return None;
         }
@@ -832,7 +950,7 @@ impl ParkTracker {
         let len = TRACKER_INLINE << b;
         let mut slots = Vec::with_capacity(len);
         for _ in 0..len {
-            slots.push(AtomicPtr::new(std::ptr::null_mut()));
+            slots.push(TrackerSlot::new());
         }
         let raw = Box::into_raw(Box::new(slots));
         match self.buckets[b].compare_exchange(std::ptr::null_mut(), raw, SeqCst, SeqCst) {
@@ -846,10 +964,20 @@ impl ParkTracker {
     }
 
     #[allow(unsafe_code)]
-    fn claim_slot(&self, entry: *mut ActiveEntry) -> std::io::Result<usize> {
+    fn claim_slot(&self, entry: *mut ActiveEntry, raw_task: *mut ErasedTask) -> std::io::Result<usize> {
+        let publish = |slot: &TrackerSlot, idx: usize| {
+            self.used_len.fetch_max(idx + 1, SeqCst);
+            self.spawn_seq.fetch_add(1, SeqCst);
+            slot.task.store(raw_task, SeqCst);
+            slot.entry.store(entry, SeqCst);
+        };
         for (idx, slot) in self.inline.iter().enumerate() {
-            if slot.compare_exchange(std::ptr::null_mut(), entry, SeqCst, SeqCst).is_ok() {
-                self.used_len.fetch_max(idx + 1, SeqCst);
+            if slot
+                .entry
+                .compare_exchange(std::ptr::null_mut(), SLOT_RESERVING_SENTINEL, SeqCst, SeqCst)
+                .is_ok()
+            {
+                publish(slot, idx);
                 return Ok(idx);
             }
         }
@@ -861,9 +989,13 @@ impl ParkTracker {
             // SAFETY: `raw` points to a live immutable `Vec` owned by `self`.
             let slots = unsafe { &*raw };
             for (off, slot) in slots.iter().enumerate() {
-                if slot.compare_exchange(std::ptr::null_mut(), entry, SeqCst, SeqCst).is_ok() {
+                if slot
+                    .entry
+                    .compare_exchange(std::ptr::null_mut(), SLOT_RESERVING_SENTINEL, SeqCst, SeqCst)
+                    .is_ok()
+                {
                     let idx = base + off;
-                    self.used_len.fetch_max(idx + 1, SeqCst);
+                    publish(slot, idx);
                     return Ok(idx);
                 }
             }
@@ -871,31 +1003,61 @@ impl ParkTracker {
         Err(std::io::Error::other("panic-guard park tracker slots exhausted"))
     }
 
-    /// Inspects one slot, returning `(still_pending, saw_parked)`.
+    fn take_task(&self, idx: usize) -> Option<*mut ErasedTask> {
+        let raw = self.slot_at(idx)?.task.swap(std::ptr::null_mut(), SeqCst);
+        (!raw.is_null()).then_some(raw)
+    }
+
+    /// Inspects one slot, returning `(still_pending, saw_parked, still_starting)`.
     #[allow(unsafe_code)]
-    fn poll_slot(slot: &AtomicPtr<ActiveEntry>) -> (bool, bool) {
-        let p = slot.load(SeqCst);
+    fn poll_slot(slot: &TrackerSlot) -> (bool, bool, bool) {
+        let p = slot.entry.load(SeqCst);
         if p.is_null() {
-            return (false, false);
+            return (false, false, false);
         }
         if p == SLOT_PARKED_SENTINEL {
-            return (false, true);
+            return (false, true, false);
+        }
+        if p == SLOT_RESERVING_SENTINEL {
+            return (true, false, true);
         }
         // SAFETY: `p` points to a process-lifetime `ActiveEntry` pinned by this slot's reference.
-        match unsafe { (*p).state.load(SeqCst) } {
+        let state = unsafe { (*p).state.load(SeqCst) };
+        match state {
             STATE_DONE => {
-                if slot.compare_exchange(p, std::ptr::null_mut(), SeqCst, SeqCst).is_ok() {
+                if slot.entry.compare_exchange(p, std::ptr::null_mut(), SeqCst, SeqCst).is_ok() {
                     release_entry(p);
                 }
-                (false, false)
+                (false, false, false)
             }
             STATE_PARKED => {
-                if slot.compare_exchange(p, SLOT_PARKED_SENTINEL, SeqCst, SeqCst).is_ok() {
+                if slot.entry.compare_exchange(p, SLOT_PARKED_SENTINEL, SeqCst, SeqCst).is_ok() {
                     release_entry(p);
                 }
-                (false, true)
+                (false, true, false)
             }
-            _ => (true, false),
+            STATE_STARTING => {
+                // Once a panic/signal hit is recorded, cancel any thread that has not yet
+                // published its tid and entered `STATE_RUNNING`: if it faulted before storing
+                // `tid` it will never run, and if it was merely delayed in the scheduler its
+                // `STATE_STARTING -> STATE_RUNNING` CAS will fail so it returns without touching
+                // any borrowed `'env` reference. Drop the unstarted task synchronously here.
+                if hit().is_some()
+                    && unsafe { (*p).state.compare_exchange(STATE_STARTING, STATE_PARKED, SeqCst, SeqCst).is_ok() }
+                {
+                    let raw = slot.task.swap(std::ptr::null_mut(), SeqCst);
+                    if !raw.is_null() {
+                        // SAFETY: `STATE_STARTING -> STATE_PARKED` won exclusively against the child.
+                        unsafe { drop(Box::from_raw(raw)) };
+                    }
+                    if slot.entry.compare_exchange(p, SLOT_PARKED_SENTINEL, SeqCst, SeqCst).is_ok() {
+                        release_entry(p);
+                    }
+                    return (false, true, false);
+                }
+                (true, false, true)
+            }
+            _ => (true, false, false),
         }
     }
 
@@ -903,6 +1065,14 @@ impl ParkTracker {
         self.waiters.fetch_add(1, SeqCst);
         if self.wake_seq.load(SeqCst) == observed_seq {
             futex_wait(&self.wake_seq, observed_seq);
+        }
+        self.waiters.fetch_sub(1, SeqCst);
+    }
+
+    fn wait_until_changed_timeout(&self, observed_seq: u32, timeout_ns: i64) {
+        self.waiters.fetch_add(1, SeqCst);
+        if self.wake_seq.load(SeqCst) == observed_seq {
+            futex_wait_timeout(&self.wake_seq, observed_seq, timeout_ns);
         }
         self.waiters.fetch_sub(1, SeqCst);
     }
@@ -926,16 +1096,18 @@ impl ParkTracker {
             // SAFETY: `ptr` came from `Box::into_raw(Box::new(f))` in `spawn`.
             let _ = unsafe { Box::from_raw(ptr.cast::<F>()) };
         }
-        let erased = ErasedTask {
+        let raw_task = Box::into_raw(Box::new(ErasedTask {
             data: Box::into_raw(Box::new(f)).cast::<c_void>(),
             call: run::<F>,
             drop_fn: drop_only::<F>,
-        };
+        }));
         let wake_ptr = (&self.wake_seq as *const AtomicU32).cast_mut();
         let entry = acquire_entry(wake_ptr);
-        let idx = match self.claim_slot(entry) {
+        let idx = match self.claim_slot(entry, raw_task) {
             Ok(i) => i,
             Err(e) => {
+                // SAFETY: `raw_task` was never published to a slot.
+                unsafe { drop(Box::from_raw(raw_task)) };
                 release_entry(entry);
                 release_entry(entry);
                 return Err(e);
@@ -948,17 +1120,34 @@ impl ParkTracker {
             let entry_ptr = handle.0;
             // SAFETY: `entry_ptr` is owned by this thread (1 ref) inside a process-lifetime `ActivePage`.
             let e = unsafe { &*entry_ptr };
+            #[cfg(any(test, feature = "test-support"))]
+            if INJECT_PRE_TID_FAULT.swap(false, SeqCst) {
+                panic!("injected pre-tid synchronous fault");
+            }
             e.tid.store(current_tid(), SeqCst);
-            erased.run();
-            e.state.store(STATE_DONE, SeqCst);
-            tracker.notify_change();
+            if e.state.compare_exchange(STATE_STARTING, STATE_RUNNING, SeqCst, SeqCst).is_ok() {
+                if let Some(raw) = tracker.take_task(idx) {
+                    // SAFETY: `STATE_STARTING -> STATE_RUNNING` won exclusively against `poll_slot`.
+                    unsafe { Box::from_raw(raw) }.run();
+                }
+                e.state.store(STATE_DONE, SeqCst);
+                tracker.notify_change();
+            }
             e.tid.store(-1, SeqCst);
             release_entry(entry_ptr);
         }) {
             Ok(_) => Ok(idx),
             Err(e) => {
+                // SAFETY: `entry` is alive (we hold the child's ref).
+                let e_ref = unsafe { &*entry };
+                if e_ref.state.compare_exchange(STATE_STARTING, STATE_DONE, SeqCst, SeqCst).is_ok() {
+                    if let Some(raw) = self.take_task(idx) {
+                        // SAFETY: child never started and we won `STATE_STARTING -> STATE_DONE`.
+                        unsafe { drop(Box::from_raw(raw)) };
+                    }
+                }
                 if let Some(slot) = self.slot_at(idx) {
-                    if slot.compare_exchange(entry, std::ptr::null_mut(), SeqCst, SeqCst).is_ok() {
+                    if slot.entry.compare_exchange(entry, std::ptr::null_mut(), SeqCst, SeqCst).is_ok() {
                         release_entry(entry);
                     }
                 }
@@ -976,47 +1165,78 @@ impl ParkTracker {
         loop {
             let seq = self.wake_seq.load(SeqCst);
             let mut pending = false;
+            let mut any_starting = false;
             for &idx in indices {
                 if let Some(slot) = self.slot_at(idx) {
-                    let (p, parked) = Self::poll_slot(slot);
+                    let (p, parked, starting) = Self::poll_slot(slot);
                     pending |= p;
                     any_parked |= parked;
+                    any_starting |= starting;
                 }
             }
             if !pending {
                 return any_parked;
             }
-            self.wait_until_changed(seq);
+            if any_starting {
+                self.wait_until_changed_timeout(seq, 1_000_000);
+            } else {
+                self.wait_until_changed(seq);
+            }
         }
     }
 
     /// Waits until every slot ever started on this tracker has either exited cleanly or is
-    /// confirmed permanently parked (`STATE_PARKED`). Returns `true` if any thread was parked.
+    /// confirmed permanently parked (`STATE_PARKED`), re-checking `used_len` and `spawn_seq`
+    /// before returning so workers spawned by a producer into new or reused slots right before
+    /// the producer exits or panics are never missed. Returns `true` if any thread was parked.
     pub fn wait_all(&self) -> bool {
         let mut any_parked = false;
         loop {
+            let spawns_before = self.spawn_seq.load(SeqCst);
             let seq = self.wake_seq.load(SeqCst);
             let limit = self.used_len.load(SeqCst);
+            #[cfg(any(test, feature = "test-support"))]
+            if WAIT_ALL_AFTER_LIMIT_ARMED.swap(false, SeqCst) {
+                if let Some(f) = WAIT_ALL_AFTER_LIMIT_HOOK.lock().unwrap().take() {
+                    f();
+                }
+            }
             let mut pending = false;
+            let mut any_starting = false;
             let inline_end = limit.min(TRACKER_INLINE);
-            for slot in &self.inline[..inline_end] {
-                let (p, parked) = Self::poll_slot(slot);
+            for (_idx, slot) in self.inline[..inline_end].iter().enumerate() {
+                let (p, parked, starting) = Self::poll_slot(slot);
                 pending |= p;
                 any_parked |= parked;
+                any_starting |= starting;
+                #[cfg(any(test, feature = "test-support"))]
+                if _idx == 0 && WAIT_ALL_AFTER_SLOT0_ARMED.swap(false, SeqCst) {
+                    if let Some(f) = WAIT_ALL_AFTER_SLOT0_HOOK.lock().unwrap().take() {
+                        f();
+                    }
+                }
             }
             if limit > TRACKER_INLINE {
                 for idx in TRACKER_INLINE..limit {
                     if let Some(slot) = self.slot_at(idx) {
-                        let (p, parked) = Self::poll_slot(slot);
+                        let (p, parked, starting) = Self::poll_slot(slot);
                         pending |= p;
                         any_parked |= parked;
+                        any_starting |= starting;
                     }
                 }
             }
             if !pending {
+                if self.used_len.load(SeqCst) != limit || self.spawn_seq.load(SeqCst) != spawns_before {
+                    continue;
+                }
                 return any_parked;
             }
-            self.wait_until_changed(seq);
+            if any_starting {
+                self.wait_until_changed_timeout(seq, 1_000_000);
+            } else {
+                self.wait_until_changed(seq);
+            }
         }
     }
 }

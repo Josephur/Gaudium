@@ -194,38 +194,24 @@ gaudium_panic_park:
     testq %rbx, %rbx
     jz    .Lpark_forever            /* unarmed: never terminate while a card may be open */
 
-    movl  .LOFF_WATCHER_TID(%rbx), %eax
-    testl %eax, %eax
-    jle   .Lcheck_leaving
-    cmpl  %eax, %r14d
-    je    .Lin_guard
-.Lcheck_leaving:
-    movl  .LOFF_LEAVING_TID(%rbx), %eax
-    testl %eax, %eax
-    jle   .Lfirst_claim
-    cmpl  %eax, %r14d
-    jne   .Lfirst_claim
-
-.Lin_guard:
-    /* Signal reached the guard's own watcher or exit thread.
-     * Asynchronous signals (kill/tgkill/sigqueue with si_code <= 0, except
-     * in-process SIGABRT from abort()) do not represent a fault in the guard
-     * thread: record first hit if needed, ring bell, and return cleanly so
-     * repeated kill -ILL or tgkill to the guard never kills an open card or
-     * parks the guard. */
+    /* Asynchronous signals (kill/tgkill/sigqueue with si_code <= 0, except
+     * in-process SIGABRT from abort()) do not represent a CPU fault inside
+     * the receiving thread. Whether first or repeated, and whether delivered
+     * to a guard thread, card owner, or newly spawned worker, record the
+     * first hit, ring the bell, and return cleanly instead of parking. */
     testq %r13, %r13
-    jz    .Lguard_fault
+    jz    .Lsync_fault
     movl  .LOFF_SI_CODE(%r13), %eax
     testl %eax, %eax
-    jg    .Lguard_fault             /* si_code > 0: genuine fault in guard */
+    jg    .Lsync_fault              /* si_code > 0: genuine fault in this thread */
     cmpl  $.LSIGABRT, %r12d
-    jne   .Lguard_async             /* async SIGILL/SIGTRAP */
+    jne   .Lasync_signal            /* async SIGILL/SIGTRAP */
     movl  $.LSYS_getpid, %eax
     syscall
     cmpl  .LOFF_SI_PID(%r13), %eax
-    je    .Lguard_fault             /* in-process SIGABRT (abort()) in guard */
+    je    .Lsync_fault              /* in-process SIGABRT (abort()) */
 
-.Lguard_async:
+.Lasync_signal:
     movl  $1, %eax
     xchgl %eax, .LOFF_TAKEN(%rbx)
     testl %eax, %eax
@@ -235,22 +221,22 @@ gaudium_panic_park:
     movl  $.LSYS_getpid, %eax
     syscall
     cmpl  .LOFF_SI_PID(%r13), %eax
-    jne   .Lguard_async_store
+    jne   .Lasync_store_own
     movl  $1, %r15d
-.Lguard_async_store:
+.Lasync_store_own:
     movl  %r15d, .LOFF_OWN(%rbx)
     movl  %r12d, %eax
     xchgl %eax, .LOFF_HIT(%rbx)
     movl  .LOFF_BELL(%rbx), %edi
     testl %edi, %edi
     js    .Lreturn_clean
-.Lguard_async_bell:
+.Lasync_bell:
     movl  $.LSYS_write, %eax
     leaq  .Lbell_byte(%rip), %rsi
     movl  $1, %edx
     syscall
     cmpq  $.LNEG_EINTR, %rax
-    je    .Lguard_async_bell
+    je    .Lasync_bell
 .Lreturn_clean:
     popq  %r15
     popq  %r14
@@ -258,6 +244,22 @@ gaudium_panic_park:
     popq  %r12
     popq  %rbx
     ret
+
+.Lsync_fault:
+    /* Genuine synchronous fault (si_code > 0, info == NULL, or in-process
+     * SIGABRT). Check whether this thread is the guard's watcher or exit
+     * thread first. */
+    movl  .LOFF_WATCHER_TID(%rbx), %eax
+    testl %eax, %eax
+    jle   .Lcheck_leaving
+    cmpl  %eax, %r14d
+    je    .Lguard_fault
+.Lcheck_leaving:
+    movl  .LOFF_LEAVING_TID(%rbx), %eax
+    testl %eax, %eax
+    jle   .Lfirst_claim
+    cmpl  %eax, %r14d
+    jne   .Lfirst_claim
 
 .Lguard_fault:
     /* Genuine second panic inside watch/leave: record failure so leave() never
@@ -319,25 +321,7 @@ gaudium_panic_park:
     movl  $1, %eax
     xchgl %eax, .LOFF_TAKEN(%rbx)   /* taken.swap(1, SeqCst) */
     testl %eax, %eax
-    jz    .Lclaim_first
-
-    /* A panic/stop is already claimed (`taken` was 1). If this signal is an
-     * asynchronous signal (e.g. repeated `kill -ILL <pid>` arriving on the
-     * draining card owner), return cleanly instead of parking a live drainer.
-     * Genuine synchronous faults (`si_code > 0`, `info == NULL`, or in-process
-     * `SIGABRT` from `abort()`) still record parked and enter `.Lpark_forever`. */
-    testq %r13, %r13
-    jz    .Lrecord_parked
-    movl  .LOFF_SI_CODE(%r13), %eax
-    testl %eax, %eax
-    jg    .Lrecord_parked
-    cmpl  $.LSIGABRT, %r12d
-    jne   .Lreturn_clean
-    movl  $.LSYS_getpid, %eax
-    syscall
-    cmpl  .LOFF_SI_PID(%r13), %eax
-    jne   .Lreturn_clean
-    jmp   .Lrecord_parked
+    jnz   .Lrecord_parked
 
 .Lclaim_first:
     movl  %r14d, .LOFF_THREAD(%rbx) /* thread = tid */

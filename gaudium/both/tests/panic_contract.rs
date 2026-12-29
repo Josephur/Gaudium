@@ -746,8 +746,32 @@ fn role_resilience(dir: &Path, kind: &str) {
             assert_eq!(signals::stops_from_outside(), 0);
         }
         "tracker-fast-wake" => {
+            // 1. Deterministic state/count check: prove `wait_all()` actually blocks in
+            //    `FUTEX_WAIT_PRIVATE` (`waiters_for_test() > 0`) and wakes via `FUTEX_WAKE_PRIVATE`
+            //    (`futex_wakes_for_test() >= 1`), rather than polling with sleep.
+            let det = panic_guard::ParkTracker::new();
+            let det_w = Arc::clone(&det);
+            let woke_from_wait = Arc::new(AtomicBool::new(false));
+            let woke_w = Arc::clone(&woke_from_wait);
+            // SAFETY: `det.wait_all()` completes below before any captured value drops.
+            unsafe {
+                det.spawn(move || {
+                    let start = Instant::now();
+                    while det_w.waiters_for_test() == 0 && start.elapsed() < Duration::from_secs(2) {
+                        std::thread::yield_now();
+                    }
+                    woke_w.store(det_w.waiters_for_test() > 0, SeqCst);
+                })
+                .unwrap();
+            }
+            assert!(!det.wait_all());
+            assert!(woke_from_wait.load(SeqCst), "wait_all never entered futex wait");
+            assert!(det.futex_wakes_for_test() >= 1, "expected at least one futex wake");
+
+            // 2. Generous timing sanity check across 8 lanes (no tight 500 us margin that can
+            //    flake on a busy VM).
             let lanes = 8usize;
-            let rounds = 200usize;
+            let rounds = 100usize;
             let t_scope = Instant::now();
             for _ in 0..rounds {
                 let done = AtomicU32::new(0);
@@ -781,13 +805,264 @@ fn role_resilience(dir: &Path, kind: &str) {
                 assert_eq!(done.load(SeqCst), (lanes - 1) as u32);
             }
             let tracker_us = t0.elapsed().as_micros() as u64 / rounds as u64;
-            // With 1 ms polling sleep each round added ~1,000+ us over std::thread::scope;
-            // futex wake stays close to std::thread::scope even on loaded VMs.
+            let ceiling = scope_us.saturating_mul(5).max(5_000);
             assert!(
-                tracker_us < scope_us + 500,
-                "ParkTracker average round took {tracker_us} us vs scope {scope_us} us (expected futex wake)"
+                tracker_us < ceiling,
+                "ParkTracker average round took {tracker_us} us vs scope {scope_us} us (ceiling {ceiling} us)"
             );
-            append_trace(dir, &format!("SCOPE_US {scope_us} TRACKER_US {tracker_us}"));
+            append_trace(
+                dir,
+                &format!(
+                    "FUTEX_WAKES {} SCOPE_US {scope_us} TRACKER_US {tracker_us}",
+                    det.futex_wakes_for_test()
+                ),
+            );
+        }
+        "birth-sigill-race" => {
+            // Finding A (async SIGILL at thread birth): hammer newly spawned ParkTracker threads
+            // with SIGILL while spawning; external/async SIGILL must record the hit and return
+            // cleanly rather than parking a newborn thread before tid publication.
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let tracker = panic_guard::ParkTracker::new();
+            let done = AtomicU32::new(0);
+            let done_ref = &done;
+            let stop_hammer = Arc::new(AtomicBool::new(false));
+            let stop_h = Arc::clone(&stop_hammer);
+            let hammer_started = Arc::new(AtomicBool::new(false));
+            let started_h = Arc::clone(&hammer_started);
+            let hammer = std::thread::spawn(move || {
+                const SYS_TGKILL: std::ffi::c_long = 234;
+                // SAFETY: `getpid` takes no arguments.
+                let pid = unsafe { getpid() };
+                started_h.store(true, SeqCst);
+                while !stop_h.load(SeqCst) {
+                    // SAFETY: sends asynchronous SIGILL to our own process/threads;
+                    // ignore ESRCH as short-lived worker threads exit normally.
+                    unsafe { kill(pid, 4) };
+                    for (tid, _) in process_tids() {
+                        unsafe {
+                            let _ = syscall(SYS_TGKILL, pid, tid, 4);
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            while !hammer_started.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            for _ in 0..32 {
+                // SAFETY: `tracker.wait_all()` finishes before `done` drops.
+                unsafe {
+                    tracker
+                        .spawn(move || {
+                            done_ref.fetch_add(1, SeqCst);
+                        })
+                        .unwrap();
+                }
+            }
+            let _ = tracker.wait_all();
+            let hstart = Instant::now();
+            while panic_guard::hit().is_none() && hstart.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            stop_hammer.store(true, SeqCst);
+            let _ = hammer.join();
+            assert!(panic_guard::hit().is_some(), "expected async SIGILL hit");
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "pre-tid-sync-fault" => {
+            // Finding A (genuine synchronous fault before tid is stored in ActiveEntry):
+            // inject a real `panic!` before `e.tid.store(current_tid())` and confirm `wait_all()`
+            // cancels `STATE_STARTING -> STATE_PARKED`, drops the unstarted task synchronously,
+            // and lets the owner drain and close the card without hanging.
+            struct DropMark(Arc<AtomicBool>);
+            impl Drop for DropMark {
+                fn drop(&mut self) {
+                    self.0.store(true, SeqCst);
+                }
+            }
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let tracker = panic_guard::ParkTracker::new();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let ran = Arc::new(AtomicBool::new(false));
+            let mark = DropMark(Arc::clone(&dropped));
+            let ran_c = Arc::clone(&ran);
+            panic_guard::inject_pre_tid_fault_for_test();
+            // SAFETY: `tracker.wait_all()` finishes below before any borrowed state drops.
+            unsafe {
+                tracker
+                    .spawn(move || {
+                        let _keep = mark;
+                        ran_c.store(true, SeqCst);
+                    })
+                    .unwrap();
+            }
+            assert!(tracker.wait_all(), "expected pre-tid faulted thread to count as parked");
+            assert!(!ran.load(SeqCst), "unstarted task must not run after pre-tid fault");
+            assert!(dropped.load(SeqCst), "unstarted task must be dropped before wait_all returns");
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "wait-all-grew-used-len" => {
+            // Finding B: force the exact interleaving where `wait_all()` reads `used_len == 1`,
+            // then producer (slot 0) spawns a delayed buffer-writing worker into slot 1 and
+            // panics. `wait_all()` must re-read `used_len`, loop around, and wait for slot 1 to
+            // finish writing BEFORE returning and freeing the owner's buffer.
+            static READ_LIMIT: AtomicBool = AtomicBool::new(false);
+            static PRODUCER_SPAWNED: AtomicBool = AtomicBool::new(false);
+            fn after_limit_hook() {
+                READ_LIMIT.store(true, SeqCst);
+                let start = Instant::now();
+                while !PRODUCER_SPAWNED.load(SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                // Give the producer a brief moment to hit `panic!` and park at slot 0 so slot 0
+                // reads `STATE_PARKED` on the very first scan with `limit == 1`.
+                let pstart = Instant::now();
+                while panic_guard::hit().is_none() && pstart.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+            }
+
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let tracker = panic_guard::ParkTracker::new();
+            let t_prod = Arc::clone(&tracker);
+            let buf_alive = Arc::new(AtomicBool::new(true));
+            let worker_started = Arc::new(AtomicBool::new(false));
+            let worker_wrote = Arc::new(AtomicBool::new(false));
+            let saw_freed = Arc::new(AtomicBool::new(false));
+            let alive_w = Arc::clone(&buf_alive);
+            let started_w = Arc::clone(&worker_started);
+            let started_p = Arc::clone(&worker_started);
+            let wrote_w = Arc::clone(&worker_wrote);
+            let freed_w = Arc::clone(&saw_freed);
+            // SAFETY: `tracker.wait_all()` finishes below before owner marks `buf_alive = false`.
+            unsafe {
+                let s0 = tracker
+                    .spawn(move || {
+                        while !READ_LIMIT.load(SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        let s1 = t_prod
+                            .spawn(move || {
+                                started_w.store(true, SeqCst);
+                                std::thread::sleep(Duration::from_millis(60));
+                                if !alive_w.load(SeqCst) {
+                                    freed_w.store(true, SeqCst);
+                                }
+                                wrote_w.store(true, SeqCst);
+                            })
+                            .unwrap();
+                        assert!(s1 >= 1, "expected worker in slot >= 1, got {s1}");
+                        while !started_p.load(SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        PRODUCER_SPAWNED.store(true, SeqCst);
+                        panic!("producer panic after wait_all read used_len");
+                    })
+                    .unwrap();
+                assert_eq!(s0, 0);
+            }
+            panic_guard::set_wait_all_after_limit_hook_for_test(Some(after_limit_hook));
+            assert!(tracker.wait_all(), "expected parked producer in wait-all-grew-used-len");
+            buf_alive.store(false, SeqCst);
+            assert!(worker_wrote.load(SeqCst), "wait_all returned before slot-1 worker finished");
+            assert!(!saw_freed.load(SeqCst), "slot-1 worker observed freed buffer (UAF)");
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "wait-all-reused-slot" => {
+            // Finding B (reused lower slot): slot 0 finishes and clears to null while producer sits
+            // in slot 1 (`used_len == 2`). `wait_all()` scans slot 0 (null), then producer spawns a
+            // delayed worker into reused slot 0 (`used_len` stays 2, `spawn_seq` grows!) and panics.
+            // `wait_all()` must re-read `spawn_seq` and wait for the reused slot-0 worker.
+            static SCANNED_SLOT0: AtomicBool = AtomicBool::new(false);
+            static REUSE_SPAWNED: AtomicBool = AtomicBool::new(false);
+            fn after_slot0_hook() {
+                SCANNED_SLOT0.store(true, SeqCst);
+                let start = Instant::now();
+                while !REUSE_SPAWNED.load(SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                let pstart = Instant::now();
+                while panic_guard::hit().is_none() && pstart.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+            }
+
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let tracker = panic_guard::ParkTracker::new();
+            // Fill slot 0 and finish it cleanly so slot 0 returns to null (`used_len == 1`).
+            // SAFETY: `wait_slots(&[s0])` completes immediately below.
+            let s0 = unsafe { tracker.spawn(|| {}).unwrap() };
+            assert_eq!(s0, 0);
+            assert!(!tracker.wait_slots(&[s0]));
+
+            // Put producer in slot 1 (`used_len == 2`) by temporarily holding slot 0, then freeing it.
+            let hold = Arc::new(AtomicBool::new(false));
+            let hold_c = Arc::clone(&hold);
+            // SAFETY: waited on below before `hold` drops.
+            let s0_temp = unsafe {
+                tracker
+                    .spawn(move || {
+                        while !hold_c.load(SeqCst) {
+                            std::thread::yield_now();
+                        }
+                    })
+                    .unwrap()
+            };
+            assert_eq!(s0_temp, 0);
+
+            let t_prod = Arc::clone(&tracker);
+            let buf_alive = Arc::new(AtomicBool::new(true));
+            let worker_started = Arc::new(AtomicBool::new(false));
+            let worker_wrote = Arc::new(AtomicBool::new(false));
+            let saw_freed = Arc::new(AtomicBool::new(false));
+            let alive_w = Arc::clone(&buf_alive);
+            let started_w = Arc::clone(&worker_started);
+            let started_p = Arc::clone(&worker_started);
+            let wrote_w = Arc::clone(&worker_wrote);
+            let freed_w = Arc::clone(&saw_freed);
+            // SAFETY: `tracker.wait_all()` completes below before owner marks `buf_alive = false`.
+            let s1 = unsafe {
+                tracker
+                    .spawn(move || {
+                        while !SCANNED_SLOT0.load(SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        let reused = t_prod
+                            .spawn(move || {
+                                started_w.store(true, SeqCst);
+                                std::thread::sleep(Duration::from_millis(60));
+                                if !alive_w.load(SeqCst) {
+                                    freed_w.store(true, SeqCst);
+                                }
+                                wrote_w.store(true, SeqCst);
+                            })
+                            .unwrap();
+                        assert_eq!(reused, 0, "expected worker to reuse slot 0");
+                        while !started_p.load(SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        REUSE_SPAWNED.store(true, SeqCst);
+                        panic!("producer panic after wait_all scanned slot 0");
+                    })
+                    .unwrap()
+            };
+            assert_eq!(s1, 1);
+
+            // Release temporary slot 0 holder so slot 0 is null while slot 1 holds the producer.
+            hold.store(true, SeqCst);
+            assert!(!tracker.wait_slots(&[s0_temp]));
+
+            panic_guard::set_wait_all_after_slot0_hook_for_test(Some(after_slot0_hook));
+            assert!(tracker.wait_all(), "expected parked producer in wait-all-reused-slot");
+            buf_alive.store(false, SeqCst);
+            assert!(worker_wrote.load(SeqCst), "wait_all returned before reused slot-0 worker finished");
+            assert!(!saw_freed.load(SeqCst), "reused slot-0 worker observed freed buffer (UAF)");
+            card.drain_unmap_close(Duration::from_millis(10));
         }
         other => panic!("unknown resilience kind: {other}"),
     }
@@ -1082,10 +1357,13 @@ fn test_guard_resilience_and_scale() {
     for (kind, expect_code) in [
         ("watcher-first", EXIT_CODE),
         ("watcher-later", EXIT_CODE),
-        ("process-twice", EXIT_NOT_IN_ORDER),
+        ("process-twice", EXIT_CODE),
         ("many-80", EXIT_CODE),
         ("foreign-ill", EXIT_CODE),
         ("foreign-term", 0),
+        ("pre-tid-sync-fault", EXIT_CODE),
+        ("wait-all-grew-used-len", EXIT_CODE),
+        ("wait-all-reused-slot", EXIT_CODE),
     ] {
         let dir = CaseDir::new(kind);
         let (code, err, took) = run_case("resilience", kind, dir.path());
@@ -1093,6 +1371,24 @@ fn test_guard_resilience_and_scale() {
         assert_clean_card_trace(kind, dir.path());
         println!("  ok resilience {kind} (code {expect_code}, {took:?})");
     }
+
+    // Run `birth-sigill-race` across 15 fresh processes so the VERY FIRST async SIGILL races
+    // thread birth repeatedly (previously hung 49/60 when SIGILL parked a pre-tid thread).
+    let birth_start = Instant::now();
+    for round in 0..15 {
+        let dir = CaseDir::new(&format!("birth-sigill-race-{round}"));
+        let (code, err, took) = run_case("resilience", "birth-sigill-race", dir.path());
+        assert_eq!(
+            code,
+            Some(EXIT_CODE),
+            "birth-sigill-race round {round}: code={code:?} took={took:?}\n{err}"
+        );
+        assert_clean_card_trace("birth-sigill-race", dir.path());
+    }
+    println!(
+        "  ok resilience birth-sigill-race x15 (code {EXIT_CODE}, {:?})",
+        birth_start.elapsed()
+    );
 
     // `leave-hold`: tgkill(leaving, SIGILL) while card is unconfirmed must keep holding.
     let dir = CaseDir::new("leave-hold");
@@ -1156,6 +1452,7 @@ fn test_external_signals() {
     for (kind, sig, expect_code, expect_status) in [
         ("ext-term", 15, 0, "hit=None outside=1 asked=false"),
         ("ext-ill", 4, EXIT_CODE, "hit=Some((4, false)) outside=0 asked=true"),
+        ("ext-ill-pid", 4, EXIT_CODE, "hit=Some((4, false)) outside=0 asked=true"),
         ("ext-term-during-panic", 15, EXIT_NOT_IN_ORDER, "outside=1"),
     ] {
         let dir = CaseDir::new(kind);

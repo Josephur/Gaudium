@@ -261,8 +261,8 @@ fn a_way_out_that_goes_wrong_has_a_code_of_its_own() {
 #[test]
 fn signals_from_outside_are_not_the_guards() {
     for (how, signal, hit, stops, code) in [
-        // (it parks whichever thread got it, here the one that would end the program)
-        ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
+        // external SIGILL records the hit, rings the bell, and returns without parking the owner
+        ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_CODE),
         ("sent-term", "TERM", "hit: none", "guard false outside 1", 0),
         // behind every look at the stops, while the card closes
         ("late-term", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
