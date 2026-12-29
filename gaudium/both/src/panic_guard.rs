@@ -840,7 +840,7 @@ static BEFORE_TID_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 static BEFORE_TID_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
-static BEFORE_SLEEP_ARMED: AtomicBool = AtomicBool::new(false);
+static BEFORE_SLEEP_AT: AtomicU8 = AtomicU8::new(0);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
 static BEFORE_SLEEP_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
@@ -867,12 +867,22 @@ pub fn set_before_tid_hook_for_test(hook: fn()) {
     BEFORE_TID_ARMED.store(true, SeqCst);
 }
 
-/// For host tests only: the next `threads::send_to` that found its queue full and its worker running
-/// calls `hook` before it sleeps.
+/// For host tests only: the next `threads::send_to` that is about to sleep calls `hook` once it has
+/// seen its queue full (`at` 1), or once it has also looked at its worker (2).
 #[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
-pub fn set_before_sleep_hook_for_test(hook: fn()) {
+pub fn set_before_sleep_hook_for_test(at: u8, hook: fn()) {
     *BEFORE_SLEEP_HOOK.lock().unwrap() = Some(hook);
-    BEFORE_SLEEP_ARMED.store(true, SeqCst);
+    BEFORE_SLEEP_AT.store(at, SeqCst);
+}
+
+#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+fn before_sleep(at: u8) {
+    if BEFORE_SLEEP_AT.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
+        let hook = BEFORE_SLEEP_HOOK.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// For host tests only: another [`STARTUP_GRACE`].
@@ -1327,14 +1337,11 @@ impl ParkTracker {
     /// Sleeps until [`Self::changes`] is no longer `seen`, but not beside a thread that does nothing
     /// more, which it says with `false`. The caller read `seen` before it looked at what it waits for.
     pub(crate) fn sleep_while_it_works(&self, idx: usize, seen: u32) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        before_sleep(1);
         let progress = self.slot_at(idx).map_or(Progress::Ended, |slot| Self::look(slot, false));
         #[cfg(any(test, feature = "test-support"))]
-        if BEFORE_SLEEP_ARMED.swap(false, SeqCst) {
-            let hook = BEFORE_SLEEP_HOOK.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        before_sleep(2);
         match progress {
             Progress::Ended | Progress::Parked => return false,
             // (as in `wait_slots`: a fault before the start tells nobody)

@@ -639,9 +639,9 @@ fn role_startup(dir: &Path, kind: &str) {
     card.drain_unmap_close(Duration::ZERO);
 }
 
-/// Child role: `threads::send_to` before a full queue. What ends its wait comes either between its last look
-/// and its sleep (`-between`) or while it sleeps (`-asleep`). Its sleep has no time limit, so a lost
-/// wake-up hangs and the case fails.
+/// Child role: `threads::send_to` before a full queue. What ends its wait comes once it has seen the queue full
+/// (`-looked`), once it has also seen its worker run (`-between`), or while it sleeps (`-asleep`). Beside a
+/// running worker its sleep has no time limit, so a lost wake-up hangs and the case fails.
 fn role_sender(dir: &Path, kind: &str) {
     static OWNER: AtomicI32 = AtomicI32::new(0);
     static WORKER: AtomicI32 = AtomicI32::new(0);
@@ -667,7 +667,11 @@ fn role_sender(dir: &Path, kind: &str) {
     OWNER.store(unsafe { gettid() }, SeqCst);
     let (what, when) = kind.split_once('-').unwrap();
     let asleep_first = when == "asleep";
-    panic_guard::set_before_sleep_hook_for_test(if asleep_first { asleep } else { between });
+    match when {
+        "looked" => panic_guard::set_before_sleep_hook_for_test(1, between),
+        "between" => panic_guard::set_before_sleep_hook_for_test(2, between),
+        _ => panic_guard::set_before_sleep_hook_for_test(2, asleep),
+    }
 
     let (commands, queue) = threads::sync_channel(1);
     commands.try_send(1u32).unwrap();
@@ -717,6 +721,8 @@ fn role_sender(dir: &Path, kind: &str) {
         }
         first + queue.iter().sum::<u32>()
     });
+    // (beside one that still starts, the owner looks again by itself)
+    spin_until("the worker's start", || WORKER.load(SeqCst) != 0);
     let sent = threads::send_to(&worker, &commands, 2);
     assert!(LOOKED.load(SeqCst), "the owner never came to sleep");
     match what {
@@ -1967,7 +1973,7 @@ fn test_threads_that_begin_late_or_never() {
 
 fn test_a_full_queue_loses_no_wake() {
     for (what, expect) in [("room", 0), ("stop", 0), ("stranger", EXIT_CODE), ("ends", 0), ("leaves", 0), ("parks", EXIT_CODE)] {
-        for when in ["between", "asleep"] {
+        for when in ["looked", "between", "asleep"] {
             let kind = format!("{what}-{when}");
             let dir = CaseDir::new(&kind);
             let (code, err, took) = run_case("sender", &kind, dir.path());
