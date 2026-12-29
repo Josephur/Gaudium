@@ -253,7 +253,7 @@ fn linspace_f32(n: usize, side: usize) -> Vec<f32> {
 /// Position rows of an image grid: the learned `side x side` table bilinearly interpolated to
 /// `grid_h x grid_w` (4 BF16 rows x F32 weights summed in F32, rounded to BF16), rows in merge
 /// order. Returns `[n_patches][hidden]` BF16.
-pub fn pos_embed(vs: &VisionSpec, table: &[u16], grid_h: usize, grid_w: usize) -> Vec<u16> {
+pub fn pos_embed(vs: &VisionSpec, table: &[u16], grid_h: usize, grid_w: usize) -> Result<Vec<u16>, crate::threads::Parked> {
     let side = vs.pos_side() as usize;
     let hid = vs.hidden as usize;
     debug_assert_eq!(table.len(), side * side * hid);
@@ -291,8 +291,8 @@ pub fn pos_embed(vs: &VisionSpec, table: &[u16], grid_h: usize, grid_w: usize) -
             }
             *to = f32_to_bf16_rne(s);
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// The tower's rotary tables for one grid, `[n_patches][hidden]` F32 each, rows in merge order,
@@ -394,7 +394,7 @@ mod tests {
         let table: Vec<u16> = (0..16)
             .flat_map(|r| std::iter::repeat_n(f32_to_bf16_rne(r as f32), 16))
             .collect();
-        let out = pos_embed(&vs, &table, 4, 4);
+        let out = pos_embed(&vs, &table, 4, 4).unwrap();
         let got: Vec<f32> = (0..16).map(|r| bf16_to_f32(out[r * 16])).collect();
         let want: Vec<f32> = merge_order(4, 4, 2)
             .iter()
@@ -402,7 +402,7 @@ mod tests {
             .collect();
         assert_eq!(got, want);
         // a 2 x 2 grid samples the four corners
-        let out2 = pos_embed(&vs, &table, 2, 2);
+        let out2 = pos_embed(&vs, &table, 2, 2).unwrap();
         let got2: Vec<f32> = (0..4).map(|r| bf16_to_f32(out2[r * 16])).collect();
         assert_eq!(got2, vec![0.0, 3.0, 12.0, 15.0]);
     }

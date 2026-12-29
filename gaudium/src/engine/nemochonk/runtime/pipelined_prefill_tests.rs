@@ -172,9 +172,9 @@ impl CardStageBackend for HashStage {
     fn exec_tile(&mut self, toks: &[i32], t: TileArgs) -> Result<Option<i32>, String> {
         Ok(self.run(true, t.lane, t.start_pos, t.active_rows, toks)?.last().copied())
     }
-    fn prepare_ahead(&mut self, cmd: &WorkerCmd) {
+    fn prepare_ahead(&mut self, cmd: &WorkerCmd) -> Result<(), String> {
         if !self.prepares {
-            return;
+            return Ok(());
         }
         let (program, lane, start) = match cmd {
             WorkerCmd::RunTile { tile: t, .. } => (Self::program(true, t.start_pos, t.active_rows), t.lane, t.start_pos),
@@ -182,13 +182,14 @@ impl CardStageBackend for HashStage {
                 let s = slices[0];
                 (Self::program(false, s.start_pos, s.row_count), s.lane, s.start_pos)
             }
-            _ => return,
+            _ => return Ok(()),
         };
         assert_eq!(self.lanes[lane].1, start, "an earlier command of the lane is still open");
         if self.programs.insert(program) {
             self.shared.seen.lock().unwrap().ahead.insert((self.rank, program));
             self.shared.changed.notify_all();
         }
+        Ok(())
     }
     fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
         self.lanes[lane] = (0, 0);

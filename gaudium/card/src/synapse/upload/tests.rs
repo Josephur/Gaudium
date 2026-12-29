@@ -70,7 +70,7 @@ fn a_mapped_file_slice_is_found_with_its_offset_and_read_back_in_parallel() {
     let file = std::fs::File::open(&path).unwrap();
     for threads in [1usize, 3, 4] {
         let mut out = vec![0u8; PAR_MIN_BYTES];
-        assert!(read_file_parallel(&file, BLOCK as u64, &mut out, threads));
+        assert!(read_file_parallel(&file, BLOCK as u64, &mut out, threads).unwrap());
         assert!(
             out == data[BLOCK..BLOCK + PAR_MIN_BYTES],
             "threads {threads}"
@@ -78,7 +78,7 @@ fn a_mapped_file_slice_is_found_with_its_offset_and_read_back_in_parallel() {
     }
     // a read past the end of the file reports failure instead of leaving a hole
     let mut past = vec![0u8; 2 * BLOCK];
-    assert!(!read_file_parallel(&file, (n - BLOCK) as u64, &mut past, 1));
+    assert!(!read_file_parallel(&file, (n - BLOCK) as u64, &mut past, 1).unwrap());
     std::fs::rename(&other, &path).unwrap();
     assert!(mapped_backing(bytes).is_none());
     assert!(!backing.covers(&std::fs::File::open(&path).unwrap(), 0, bytes.len()));
@@ -92,12 +92,12 @@ fn parallel_copy_equals_a_plain_copy_for_every_split() {
     let src: Vec<u8> = (0..n).map(|i| (i * 31 % 251) as u8).collect();
     for threads in [1usize, 2, 3, 4, 7] {
         let mut dst = vec![0u8; n];
-        copy_parallel(&src, &mut dst, threads);
+        copy_parallel(&src, &mut dst, threads).unwrap();
         assert!(dst == src, "threads {threads}");
     }
     // small pieces take the single-thread path
     let mut small = vec![0u8; 100];
-    copy_parallel(&src[..100], &mut small, 4);
+    copy_parallel(&src[..100], &mut small, 4).unwrap();
     assert_eq!(small, &src[..100]);
 }
 

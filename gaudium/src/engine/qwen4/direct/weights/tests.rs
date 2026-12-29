@@ -130,7 +130,7 @@ fn full_checkpoint() -> Result<()> {
     let ext = ExtPacker::new(&store, &spec, Default::default(), None);
     let mut packer = Qwen4Packer::new(&store, &spec);
     packer.base.ext = Some(&ext);
-    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
+    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize).unwrap();
     run(8, |link| stream(&plan, false, &store, &spec, [hbm, sram], link), |piece, data| {
         let (name, part) = (&*piece.name, piece.part);
         let bank = bindings.tensor(name, false)?;

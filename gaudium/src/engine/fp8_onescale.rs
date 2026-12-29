@@ -198,22 +198,22 @@ pub(crate) fn quantize_pow2(src: &[u8]) -> Result<(Vec<u8>, i32), String> {
     let src = src.as_chunks::<2>().0;
     let threads = std::thread::available_parallelism().map_or(8, |t| t.get()).clamp(1, 32);
     let per = src.len().div_ceil(threads).max(1 << 16);
-    let top = std::thread::scope(|s| {
+    let top = crate::threads::scope(|s| {
         let parts: Vec<_> = src.chunks(per).map(|part| s.spawn(move || amax_bf16(part))).collect();
         // (a NaN of one part has to survive the others)
-        parts.into_iter().map(|h| h.join().unwrap_or(f32::NAN)).fold(0f32, |m, v| if m.is_nan() || v <= m { m } else { v })
-    });
+        parts.into_iter().map(|h| crate::threads::wait(h).unwrap_or(f32::NAN)).fold(0f32, |m, v| if m.is_nan() || v <= m { m } else { v })
+    })?;
     if !top.is_finite() {
         return Err("BF16 tensor holds a NaN or infinity".into());
     }
     let kb = pow2_exponent(top);
     let scale = 2f32.powi(kb);
     let mut out = vec![0u8; src.len()];
-    std::thread::scope(|s| {
+    crate::threads::scope(|s| {
         for (part, out) in src.chunks(per).zip(out.chunks_mut(per)) {
             s.spawn(move || encode_bf16(part, scale, out));
         }
-    });
+    })?;
     Ok((out, kb))
 }
 

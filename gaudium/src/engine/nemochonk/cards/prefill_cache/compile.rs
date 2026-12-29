@@ -8,7 +8,8 @@ use super::options::{PrefillOptions, Reordered};
 use super::plan::plan_cached_stage_prefill;
 use super::plan_dsa::emit_index_scan;
 use super::record::{fingerprint, launches_in, touches, Recorded, Recorder};
-use super::super::window_fit::PrepareError;
+use super::super::window_fit::{undone, PrepareError};
+use crate::engine::{direct_close::all as every, direct_prefix::release, direct_refusal::left_something};
 use crate::engine::direct_abi::Pinned;
 use crate::engine::nemochonk::cards::decode_cache::{ctx_bucket_for, PinnedLauncher};
 use crate::engine::nemochonk::cards::direct_stage::{
@@ -300,11 +301,11 @@ pub(crate) enum PrefillDonor {
 }
 
 impl PrefillDonor {
-    pub(crate) fn release_if_unique(self, session: &mut DagSession) {
+    pub(crate) fn release_if_unique(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
         match self {
             Self::Exact(a) | Self::CrossTier(a) => release_fixed_if_unique(a, session),
-            Self::CrossLane(all) => all.into_iter().for_each(|a| release_fixed_if_unique(a, session)),
-            Self::SameUser { own, others } => own.into_iter().chain(others).for_each(|a| release_fixed_if_unique(a, session)),
+            Self::CrossLane(all) => every(all.into_iter().map(|a| release_fixed_if_unique(a, session))),
+            Self::SameUser { own, others } => every(own.into_iter().chain(others).map(|a| release_fixed_if_unique(a, session))),
         }
     }
 
@@ -468,14 +469,8 @@ impl Builder<'_> {
         Ok((cached, template))
     }
 
-    fn release(self) -> Result<(), String> {
-        let mut result = Ok(());
-        for dag in self.dags.into_iter().filter_map(Arc::into_inner).chain(self.ctx_dags) {
-            if let Err(e) = self.session.release(dag) {
-                result = Err(format!("release partial prefill program: {e}"));
-            }
-        }
-        result
+    fn release(self) -> Result<(), Box<dyn std::error::Error>> {
+        release(self.session, self.dags.into_iter().filter_map(Arc::into_inner).chain(self.ctx_dags))
     }
 
     fn log_orders(&self, rank: usize, key: PrefillProgramKey) {
@@ -530,7 +525,7 @@ impl PrefillProgramKey {
     fn unbuilt<T>(self, options: PrefillOptions, checked: bool, error: String) -> Result<Option<T>, String> {
         // TODO(rusty-bends-overhaul): a full pool reaches the caller's reclaim and retry
         // path, including the final idle flush, even for optional prompt programs.
-        if checked || !self.mask_slab(options) || matches!(PrepareError::released(error.clone()), PrepareError::Full(_)) {
+        if checked || left_something(&error) || !self.mask_slab(options) || matches!(PrepareError::released(error.clone()), PrepareError::Full(_)) {
             return Err(error);
         }
         write_stage_stderr_line(&format!(
@@ -556,6 +551,8 @@ fn masked_prefill_build_failure_returns_to_plain_rows() {
     let refusal = key.unbuilt::<()>(opts, false, full.clone()).unwrap_err();
     assert_eq!(refusal, full);
     assert!(matches!(PrepareError::released(refusal), PrepareError::Full(_)));
+    let left = undone("failed bind".into(), Err("program 3 busy".into()));
+    assert_eq!(key.unbuilt::<()>(opts, false, left.clone()), Err(left), "a build that left a program behind has no fallback");
     assert!(fail(key, PrefillOptions::default(), false).is_err());
     assert!(fail(key, opts, true).is_err());
     assert!(fail(PrefillProgramKey { expert_class: ExpertClass::Writing, ..key }, opts, false).is_err());
@@ -682,8 +679,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         n => Err(format!("internal: {n} recorded launches belong to no prompt program")),
     });
     if let Err(e) = placed {
-        b.release()?;
-        return key.unbuilt(options, checked, e);
+        return key.unbuilt(options, checked, undone(e, b.release()));
     }
     b.log_orders(arena.rank, key);
     let Builder { dags, dag_keys, lane_invariant, ctx_dags, scan_sites, fixed_nodes, reach, .. } = b;
