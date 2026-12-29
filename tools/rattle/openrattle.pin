@@ -5,13 +5,18 @@
 # The library pin covers the seven matching interface, body, export and
 # object sets in the canonical order enforced by identity.py.
 #
+# compiler_stamp is what that compiler writes into the header of each file it
+# makes (`rattle <stamp> <kind>`). Proof artifacts with another stamp are refused.
+#
 # To test a candidate OpenRattle checkout before updating this pin, pass:
 #   GAUDIUM_OPENRATTLE_COMMIT=<40-hex-commit[,...]>
 #   GAUDIUM_OPENRATTLE_COMPILER_SHA256=<64-hex-sha256[,...]>
+#   GAUDIUM_OPENRATTLE_COMPILER_STAMP=<16-hex-stamp>
 #   GAUDIUM_OPENRATTLE_STDLIB_SHA256=<64-hex-sha256[,...]>
 fork_repo=https://github.com/openrattleorg/rattle
 source_commit=3d22193931f0e99a0a9a245365735cbd0e3807e6
 compiler_sha256=56431b9348f10d2917dfc0c80005c7b9ef1e30dbfaa1401a9e655662d837ad07
+compiler_stamp=6748f09237550c7e
 stdlib_sha256=fb672be57440f920e3402428d3b071bf1eba957669a773c091933094309678cf
 std_crates=core,os,access,heap,global,alloc,std
 default_processor=x86-64-v3

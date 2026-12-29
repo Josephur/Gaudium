@@ -125,8 +125,9 @@ PY
     echo "    Compiled the OpenRattle library ($feature, unproved O3) in $((($(date +%s%N) - t) / 1000000)) ms" >&2
 
     # Re-join existing binaries whose Rust side cargo will consider up to date.
-    # If an existing binary lost its `.unjoined` sibling, remove the stale binary and
-    # force cargo to relink it rather than silently skipping it.
+    # join-cc reuses a host image only when it still matches the record of its previous join.
+    # When it refuses (status 3), remove the binary with its siblings and force cargo to link it
+    # again, so that neither a changed host image nor a binary without evidence stays in use.
     if [ "$border_changed" -eq 0 ] && [ -f "$out/programs" ]; then
       : > "$out/programs.next"
       forced_relink=0
@@ -135,21 +136,28 @@ PY
         if [ ! -f "$image" ]; then
           continue
         fi
-        if [ -f "$image.unjoined" ]; then
-          GAUDIUM_RATTLE_OUT=$out \
-          RATTLE_COMPILER=$compiler \
-          RATTLE_OBJECTS_FILE=$objects_manifest \
-          RATTLE_CRATE_NAME=gaudium_rt \
-          RATTLE_TABLE_SPACE=$tables \
-          RATTLE_SOURCE_COMMIT=$RATTLE_SOURCE_COMMIT \
-          RATTLE_STDLIB_SHA256=$RATTLE_STDLIB_SHA256 \
-            "$here/join-cc" --again "$image"
-          printf '%s\n' "$image" >> "$out/programs.next"
-        else
-          echo "tools/rattle/cargo: removing stale binary missing .unjoined sibling to force relink: $image" >&2
-          rm -f "$image" "$image.rattle-link.json"
-          forced_relink=1
-        fi
+        join_status=0
+        GAUDIUM_RATTLE_OUT=$out \
+        RATTLE_COMPILER=$compiler \
+        RATTLE_OBJECTS_FILE=$objects_manifest \
+        RATTLE_CRATE_NAME=gaudium_rt \
+        RATTLE_TABLE_SPACE=$tables \
+        RATTLE_SOURCE_COMMIT=$RATTLE_SOURCE_COMMIT \
+        RATTLE_STDLIB_SHA256=$RATTLE_STDLIB_SHA256 \
+          "$here/join-cc" --again "$image" || join_status=$?
+        case "$join_status" in
+          0)
+            printf '%s\n' "$image" >> "$out/programs.next"
+            ;;
+          3)
+            echo "tools/rattle/cargo: removing stale binary to force relink: $image" >&2
+            rm -f "$image" "$image.unjoined" "$image.rattle-link.json"
+            forced_relink=1
+            ;;
+          *)
+            exit "$join_status"
+            ;;
+        esac
       done < <(sort -u "$out/programs")
       mv -f "$out/programs.next" "$out/programs"
       if [ "$forced_relink" -eq 1 ]; then
