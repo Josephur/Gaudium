@@ -2178,17 +2178,17 @@ pub(super) fn run_loaded_generation<T>(
     engine: Box<dyn GenEngine>,
     generate: impl FnOnce(&mut dyn GenEngine) -> Result<T, String>,
 ) -> Result<T, String> {
-    run_and_close(engine, |engine| engine.teardown_status(), |engine| generate(engine))
+    run_and_close(engine, |engine| engine.teardown_status(), |engine| generate(engine.as_mut()))
 }
 
 /// Runs `work` on a load and closes it, however the work ended. The output is returned only after a
 /// clean close, and an error of the work stays first. `status`: where the load's drop tells its failure.
-pub(super) fn run_and_close<E: ?Sized, T>(
-    mut engine: Box<E>,
+pub(super) fn run_and_close<E, T>(
+    mut engine: E,
     status: impl FnOnce(&E) -> Option<Arc<Mutex<Option<String>>>>,
     work: impl FnOnce(&mut E) -> Result<T, String>,
 ) -> Result<T, String> {
-    let done = work(engine.as_mut());
+    let done = work(&mut engine);
     // TODO(rusty-bends-overhaul): read teardown status only after the engine finishes dropping.
     let status = status(&engine);
     drop(engine);

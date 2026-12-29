@@ -296,15 +296,21 @@ pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
 pub(super) fn restore_with(cfg: &mut ServerConfig, selection: Option<&mut direct::Selection>) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
-    // Per-alias command options can target entries supplied by this registry. A miss must still
-    // fail before calibration or opening a device. Only the command line's names count: the restore
-    // notes a saved record of a model that is no longer registered under a name of its own.
-    // TODO(rusty-bends-overhaul): every alias the command line names is served, no saved record
-    // alone fails a start, and a start refused here arms no trial for `commit`.
+    // Per-alias command options can target entries supplied by this registry. A name that nothing
+    // registers must still fail before calibration or opening a device. Only the command line's
+    // names count: the restore notes a saved record of a model that is no longer registered under
+    // a name of its own. An accepted model that was skipped takes no other model down with it.
+    // TODO(rusty-bends-overhaul): every alias the command line names is served or was skipped as
+    // an accepted registration, no saved record alone fails a start, and a start refused here arms
+    // no trial for `commit`.
     let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
-    let trial = restore_from_with(cfg, &base, selection)?;
+    let Restored { trial, skipped } = restore_from_with(cfg, &base, selection)?;
     for id in &named {
-        require_model_alias(&cfg.models, id)?;
+        if skipped.contains(id) {
+            eprintln!("[server] WARNING: the options of model '{id}' are not used: its registry entry was skipped");
+        } else {
+            require_model_alias(&cfg.models, id)?;
+        }
     }
     TRIAL.store(trial, Ordering::Release);
     // (changes are judged against this for as long as the server runs)
@@ -315,12 +321,20 @@ pub(super) fn restore_with(cfg: &mut ServerConfig, selection: Option<&mut direct
     Ok(())
 }
 
+/// What a restore found.
+pub(super) struct Restored {
+    /// It is a trial that [`commit`] must confirm.
+    trial: bool,
+    /// The names of the accepted registrations that no longer load and are not served.
+    skipped: Vec<String>,
+}
+
 /// Applies the registry to `cfg`; `true` when it is a trial that [`commit`] must confirm.
 // TODO(rusty-bends-overhaul): `pending` is tried once (it becomes `trial` before it is read),
 // and only a new entry can fail a start: an accepted one that no longer loads is skipped.
 #[cfg(test)]
 pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, String> {
-    restore_from_with(cfg, base, None)
+    restore_from_with(cfg, base, None).map(|r| r.trial)
 }
 
 /// [`restore_from`] that also binds every added text model to its Direct owner in `selection`.
@@ -328,7 +342,7 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
 // accepted one that no owner takes has left nothing in `cfg` or `selection`.
 pub(super) fn restore_from_with(
     cfg: &mut ServerConfig, base: &Path, selection: Option<&mut direct::Selection>,
-) -> Result<bool, String> {
+) -> Result<Restored, String> {
     let accepted = active(base)?;
     let trial = base.join("pending").exists();
     let lines = if trial {
@@ -350,8 +364,16 @@ pub(super) fn restore_from_with(
         if let (Some(selection), Some(bound)) = (selection, bound) {
             *selection = bound;
         }
-        return Ok(trial);
+        // (a new registration that does not load has ended the restore)
+        let skipped = lines.lines().filter_map(registered).filter(|id| !cfg.models.iter().any(|m| m.id == *id)).collect();
+        return Ok(Restored { trial, skipped });
     }
+}
+
+/// The model that an entry registers. `None`: the entry only changes a load or names a DFusion file.
+fn registered(line: &str) -> Option<String> {
+    let v = json::parse_json(line).ok()?;
+    (v.get("path").is_some() && v.get("head").is_none()).then(|| field(&v, "id").to_string())
 }
 
 /// Applies `lines` without those `left_out`. `Some`: the accepted line of a model that no Direct owner takes.
