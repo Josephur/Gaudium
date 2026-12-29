@@ -3173,6 +3173,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
+| `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
 | `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
 | `GAUDIUM_FIRST_SCALES_OUTPUT_TEST` | `engine::first_scales::tests::a_measured_table_gets_its_name_only_after_a_run_that_ended_well` | Set by the test for the processes that stand for a calibration: how each ends, and the table's place. |
@@ -3208,7 +3209,6 @@ or reads it to rewrite a file.
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
-| `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
 <!-- test-variables:end -->
 
 ## Variables read by the tools
