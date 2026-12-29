@@ -69,6 +69,8 @@ pub mod describe;
 pub mod lane_spread;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod live_bench;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod worker_sockets;
 pub mod nic_policy;
 pub mod pci;
 pub mod placement;

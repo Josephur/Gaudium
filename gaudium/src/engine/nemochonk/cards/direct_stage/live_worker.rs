@@ -381,7 +381,7 @@ pub fn validate_live_transport_launch(
 /// parallel, and guarantees clean teardown of all workers if any card fails.
 pub fn spawn_live_cluster(
     launch: &LiveClusterLaunch,
-) -> Result<(CardCluster, PlacementPlan, PathBuf), String> {
+) -> Result<(CardCluster, PlacementPlan), String> {
     PrefillOptions::from_env()?;
     let spec = NemoChonkSpec::from_dir(&launch.model_dir).map_err(|e| e.to_string())?;
     let formats = StageFormats::resolve(&spec, launch.settings.vars())?;
@@ -401,7 +401,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     ask: Option<&crate::engine::insight::direct::link::Ask>,
     workspace: Option<BlockWorkspace>,
     grant: direct_owner::Grant<'_>,
-) -> Result<(CardCluster, PlacementPlan, PathBuf), String> {
+) -> Result<(CardCluster, PlacementPlan), String> {
     // TODO(rusty-bends-overhaul): reuse only the sizing index for the selected checkpoint.
     if spec.checkpoint_dir.as_ref() != Some(&launch.model_dir) {
         return Err("NemoChonk launch checkpoint changed".into());
@@ -588,19 +588,12 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     }
 
     let exe = crate::child_program::path()?;
-    let sock_dir = std::env::temp_dir().join(format!(
-        "nc-cluster-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&sock_dir);
-    std::fs::create_dir_all(&sock_dir).map_err(|e| e.to_string())?;
+    let sockets = crate::engine::multi_card::worker_sockets::WorkerSockets::new()?;
 
     let mut listeners = Vec::with_capacity(n);
     let mut children = Vec::with_capacity(n);
     for (rank, info) in resolved.iter().enumerate() {
-        let spath = sock_dir.join(format!("w{rank}.sock"));
-        let listener = UnixListener::bind(&spath).map_err(|e| e.to_string())?;
+        let (listener, spath) = sockets.bind(rank)?;
         let child = crate::engine::multi_card::live_bench::spawn_with_grant(
             &exe,
             CARD_WORKER_FLAG,
@@ -701,7 +694,6 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
                 let _ = crate::engine::direct_left::wait(&mut child, Instant::now());
             }
         }
-        let _ = std::fs::remove_dir_all(&sock_dir);
         return Err(err);
     }
 
@@ -802,13 +794,12 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     };
     if let Some(err) = first_err {
         let close_res = cluster.close_all();
-        let _ = std::fs::remove_dir_all(&sock_dir);
         return Err(match close_res {
             Ok(()) => err,
             Err(ce) => format!("{err} (cleanup: {ce})"),
         });
     }
-    Ok((cluster, placement, sock_dir))
+    Ok((cluster, placement))
 }
 
 #[cfg(test)]

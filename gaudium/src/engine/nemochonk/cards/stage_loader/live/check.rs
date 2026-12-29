@@ -161,18 +161,13 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
     }
 
     let exe = crate::child_program::path()?;
-    let sock_dir = std::env::temp_dir().join(format!("nc-load-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&sock_dir);
-    std::fs::create_dir_all(&sock_dir)
-        .map_err(|e| format!("mkdir {}: {e}", sock_dir.display()))?;
+    let sockets = crate::engine::multi_card::worker_sockets::WorkerSockets::new()?;
 
     let wall_t0 = Instant::now();
     let mut listeners = Vec::with_capacity(n);
     let mut children = Vec::with_capacity(n);
     for (rank, info) in resolved.iter().enumerate() {
-        let spath = sock_dir.join(format!("w{rank}.sock"));
-        let listener = UnixListener::bind(&spath)
-            .map_err(|e| format!("bind {}: {e}", spath.display()))?;
+        let (listener, spath) = sockets.bind(rank)?;
         let child = spawn_scoped_card_process(
             &exe,
             LOAD_WORKER_FLAG,
@@ -370,7 +365,6 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
             close_errs.push(format!("stage {rank} [{}]: {e}", resolved[rank].pci));
         }
     }
-    let _ = std::fs::remove_dir_all(&sock_dir);
 
     match (run_res, close_errs.is_empty()) {
         (Ok(()), true) => {
