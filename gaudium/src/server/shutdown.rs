@@ -150,9 +150,7 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (cfg, images) = images::split(cfg)?;
-    check_draft_k_target(&cfg)?;
-    check_draft_format(&cfg)?;
-    check_second_drafter(&cfg)?;
+    check_startup_drafters(&cfg)?;
     check_bucket_targets(&cfg)?;
     fault_exit::check(&cfg)?;
     if let Some(dir) = &cfg.exit_on_card_fault {
