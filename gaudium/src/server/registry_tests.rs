@@ -528,6 +528,36 @@ mod direct_binding {
         cfg.models.iter().map(|m| m.id.as_str()).collect()
     }
 
+    #[test]
+    fn registration_refuses_weight_patch_for_missing_tensor() {
+        if alone_with(&[(ALONE_KEY, "register-default-weight-patch")]).is_some() {
+            return;
+        }
+        let patches = Dir(std::env::temp_dir().join(format!("gaudium-register-patch-{}", std::process::id())));
+        fs::create_dir(&patches.0).unwrap();
+        let file = patches.0.join("default.json");
+        fs::write(&file, br#"{"format":"gaudium-patch-1","name":"inherited","weights":[{"tensor":"missing.weight","op":"zero"}]}"#).unwrap();
+        let mut args = vec!["gaudium".into(), crate::weight_patch::FLAG.into(), file.to_str().unwrap().into()];
+        let mut options = crate::weight_patch::Options::default();
+        assert!(options.take_one(&mut args).unwrap());
+        options.install(Some("--serve")).unwrap();
+
+        let (_root, reg, q3_dir, _, h6, _, cfg) = direct_site("invalid-register-patch");
+        let ids = ["first".into()];
+        let owners = [Some(DirectAliases { ids: &ids, h6, profile: None }), None, None, None, None, None];
+        let selection = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let request = json::parse_json(&add_line("new", &q3_dir, 8192)).unwrap();
+        let formats = json::parse_json(r#"{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none"}"#).unwrap();
+        for formats in [None, Some(&formats)] {
+            let result = crate::server::registry::register_with_capacity(
+                &cfg, &reg, &request, Some(&mut selection.clone()), formats, &[], &|| Ok(()),
+                &|_| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
+            );
+            let err = result.unwrap_err();
+            assert!(err.contains("new: weight patch 'inherited': the checkpoint has no tensor 'missing.weight'"), "{err}");
+        }
+    }
+
     /// Management preflight (`add_with(..., admit_now = true)`) rejects duplicates, image models,
     /// drafter-only checkpoints, invalid Direct contexts, missing H6, and non-Direct live servers,
     /// while preserving prior per-model CLI options when merging an alias.

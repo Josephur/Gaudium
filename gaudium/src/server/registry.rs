@@ -336,7 +336,12 @@ fn bind(
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
     if let Some(sel) = selection {
-        sel.bind_added(cfg, id, &dir)?;
+        let family = sel.bind_added(cfg, id, &dir)?;
+        // TODO(rusty-bends-overhaul): registration validates effective patches against the new
+        // checkpoint before the request can write pending and restart the server.
+        if asked && cfg.mock_engine.is_none() {
+            crate::weight_patch::options().validate_alias(id, &dir, family != ModelFamily::NemoChonk)?;
+        }
     } else if cfg.mock_engine.is_none() {
         crate::engine::direct_target::DirectTarget::from_spec(&text, &spec)
             .map_err(|e| format!("model '{id}': {e}"))?;
