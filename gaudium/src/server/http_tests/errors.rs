@@ -1170,6 +1170,56 @@ mod cases {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The start and the model screen take a Qwen4 alias by the plan of its Direct owner. Neither
+    /// needs a kernel, a weight or the recipe cache, and one alias that is too large leaves the other.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_qwen4_start_is_admitted_by_its_direct_plan_without_a_recipe_cache() {
+        use crate::engine::direct_hbm::{SCAL_POOLS, TEST_CARD_BYTES};
+        use direct::{Comparison, DirectAliases, DirectDefaults, Route, Selection};
+        let dir = std::env::temp_dir().join(format!("gaudium-q4-start-{}", std::process::id()));
+        let request = crate::engine::qwen4::direct::fp8_request(&dir);
+        let h6 = dir.join("h6");
+        fs::write(&h6, b"h6").unwrap();
+        let recipes = dir.join("recipes");
+        let ids = ["fits", "large"].map(String::from);
+        let mut cfg = harness().state.cfg.clone();
+        (cfg.mock_engine, cfg.vision, cfg.prefix_slots) = (None, false, 0);
+        (cfg.no_cache, cfg.cache_dir, cfg.kernels_dir) = (false, Some(recipes.clone()), dir.join("no-kernels"));
+        cfg.models = ids.iter().map(|id| ModelSpecEntry { id: id.clone(), dir: dir.clone() }).collect();
+        let own = |lanes: u64, ctx: u64| ModelRunOptions { parallel: Some(lanes), max_ctx: Some(lanes * ctx), precision: Some(request.precision), fp8_act: request.fp8_act.clone(), ..Default::default() };
+        cfg.per_model = vec![(ids[0].clone(), own(2, 4096)), (ids[1].clone(), own(2, 65_536))];
+        let owners = || [None, Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None];
+
+        let mut started = cfg.clone();
+        direct::prepare(&mut started, owners().each_ref().map(Option::as_ref)).unwrap();
+        let routes = direct::planned_routes(&mut started, owners(), [None, None], None, Some(TEST_CARD_BYTES)).unwrap();
+        let bytes = |id| if let Route::Q4Batch { bytes, .. } = routes[id] { bytes } else { panic!("another owner") };
+        let [small, large] = ids.each_ref().map(|id| bytes(id.as_str()));
+        assert!(small < large);
+        // to the byte the plan of the Direct owner, and what a load leaves to SCAL
+        let routes = Comparison::Aliases(routes);
+        let of = |card| launch_checks(&started, Some(card), Some(&routes));
+        for card in [TEST_CARD_BYTES, large + SCAL_POOLS] {
+            assert!(of(card).unwrap().is_empty());
+        }
+        let refused = of(small + SCAL_POOLS).unwrap();
+        assert_eq!(refused.keys().collect::<Vec<_>>(), ["large"]);
+        assert!(refused["large"].starts_with("large needs"), "{refused:?}");
+        let e = of(small + SCAL_POOLS - 1).unwrap_err();
+        assert!(e.contains("fits needs") && e.lines().count() == 2, "{e}");
+
+        // the model screen asks the same owner
+        let selection = Selection::from_owners(&owners(), DirectDefaults::default(), None, None);
+        let scope = direct::scope_selection(&selection);
+        let screen = |id| context::check_with(&cfg, id, Ok(Some(small + SCAL_POOLS)));
+        assert_eq!(screen("fits"), Ok(None));
+        assert_eq!(screen("large").unwrap_err(), refused["large"]);
+        drop(scope);
+        assert!(!recipes.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Images that are only the server's default give way to the context, the lanes and the drafter: a command
     /// line that loaded before its model read images still loads, and tells the firmware check of its lanes.
     /// Those the model asks for itself do not.

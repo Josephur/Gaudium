@@ -36,9 +36,7 @@ pub struct DirectDefaults {
 impl DirectDefaults {
     pub fn from_env() -> Self {
         Self {
-            h6: std::env::var_os("GAUDIUM_H6")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from),
+            h6: crate::engine::direct_target::default_h6(),
             ..Self::default()
         }
     }
@@ -533,64 +531,29 @@ fn configure_verifier(cfg: &mut Qwen3Config) {
     cfg.prefix_ram_reservation = Some(0);
 }
 
-// The fixed K=0 batch workers open a fresh configuration from paths,
-// context and lane count. Reject options they cannot transmit before spawn.
-// The lanes convert weights to FP8, beside a BF16 KV and head.
-fn validate_batch_common(cfg: &Qwen3Config, allow_ple: bool, allow_steer: bool) -> Result<(), String> {
-    crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct batch")?;
-    if allow_ple && cfg.ple_tier.is_some_and(|t| t.requests_hbm()) {
-        return Err("--ple-tier HBM placement is not supported on Direct Qwen4 (use auto, ram, ram:<size>,nvme or nvme)".into());
-    }
-    let ple_tier = cfg.ple_tier.filter(|_| !allow_ple);
-    let steer_file = cfg.steer_file.clone().filter(|_| !allow_steer);
-    crate::engine::direct_batch_worker::text_only(&Qwen3Config { ple_tier, steer_file, ..cfg.clone() }, "Direct batch")
-}
-
-/// The lanes of the Qwen3 family read images too.
+/// The options the worker of several lanes can be told (`direct_batch_worker::lanes_options`), for lanes
+/// that read images too.
+#[cfg(test)]
 fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
-    validate_batch_common(&Qwen3Config { vision_max_patches: 0, ..cfg.clone() }, false, true)
+    crate::engine::direct_batch_worker::lanes_options(&Qwen3Config { vision_max_patches: 0, ..cfg.clone() }, false, true)
 }
 
 /// The lanes a Qwen4 alias can have, and the options they take.
 fn q4_lanes(lanes: u64, ctx: u64, own: Option<&super::super::ModelRunOptions>) -> Result<(), String> {
     let other = own.is_some_and(|o| o.own_mtp || o.pooling.is_some() || o.embed_batch.is_some());
-    if !(2..=64).contains(&lanes) || !(KV_CHUNK..=1_048_576).contains(&ctx) || ctx % KV_CHUNK != 0 || other {
-        return Err(format!(
-            "batched mode (--parallel {lanes}, {ctx} positions per lane) requires 2..=64 lanes, context 4096..=1048576 (mult 4096) per lane, and no MTP/embedding options"
-        ));
-    }
-    Ok(())
+    crate::engine::qwen4::direct::batch_worker::shape(lanes, ctx, other)
 }
 
 /// The lanes of Qwen4 have one form of positions, read images and may draft with DFlash2.
 fn validate_q4_batch(cfg: &Qwen3Config) -> Result<(), String> {
-    use crate::engine::qwen3::spec::SpecMethod;
-    let drafter = cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
-    if !drafter {
-        return Err("the Qwen4 Direct batch drafts with DFlash2 only".into());
-    }
-    // (their loads take FP8 values with every format of the weights)
-    validate_batch_common(&Qwen3Config { spec: None, vision_max_patches: 0, kv_fp8_values: None, ..cfg.clone() }, true, true)?;
-    if matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_)) {
-        return Err("the Qwen4 Direct batch has no YaRN for every request".into());
-    }
-    Ok(())
+    crate::engine::qwen4::direct::batch_worker::options(cfg)
 }
 
 /// The lanes of Qwen3 also keep an FP8 KV. An FP8 checkpoint takes its scales without `--precision`,
 /// as it does on one lane. They draft with the block drafters of one lane.
 // TODO(rusty-bends-overhaul): every format and drafter that passes reaches the worker.
 fn validate_q3_batch(cfg: &Qwen3Config) -> Result<(), String> {
-    use crate::{engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod}, verified::KvDtype};
-    if !cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DSpine { .. } | SpecMethod::DFlash2 { .. })) {
-        return Err("the Direct Qwen3 batch drafts with DSpine or DFlash2 only".into());
-    }
-    let kv_dtype = if cfg.kv_dtype == KvDtype::KvFp8 { KvDtype::KvBf16 } else { cfg.kv_dtype };
-    let scales = cfg.fp8_act.is_some() || cfg.fp8_cache.is_some();
-    let native = cfg.precision == WeightPrecision::Auto && scales && crate::engine::model_spec(&cfg.model_dir)?.fp8_quantized;
-    let precision = if native { WeightPrecision::Fp8 } else { cfg.precision };
-    // (the owner of the lanes refuses FP8 values that its model does not take)
-    validate_batch(&Qwen3Config { kv_dtype, kv_fp8_values: None, precision, spec: None, ..cfg.clone() })
+    crate::engine::qwen3::direct::batch_worker::options(cfg)
 }
 
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
@@ -816,19 +779,13 @@ fn configure_dspine(cfg: &mut Qwen3Config) {
     configure_block(cfg);
 }
 
-/// The block drafter of a Direct Qwen3 load, of one lane or several.
+/// The block drafter of a Direct Qwen3 load, of one lane or several. It verifies its own block: the
+/// lookup rows and drafter steering no Direct engine takes are refused before
+/// ([`check_direct_server_step`]).
 fn configure_block(cfg: &mut Qwen3Config) {
     // (the format of a DSpine drafter follows its files, that of DFlash2 the alias)
     if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. })) {
         cfg.step.draft_fp8 = None;
-    }
-    // DFlash2 verifies its own block here. Lookup rows the server set for its other models would
-    // need a wider step (`own_lookup` refuses the model's own).
-    if let Some(crate::engine::qwen3::spec::SpecConfig { method: crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. }, draft_k }) = &mut cfg.spec {
-        let rows = cfg.step.draft_lookup.take().unwrap_or(0);
-        if rows > 0 {
-            draft_k.retain(|&k| k < DFLASH2_ROWS);
-        }
     }
     if let Some(spec) = cfg.spec.as_mut().filter(|_| cfg.lanes > 1) {
         lanes_widths(&mut spec.draft_k);
@@ -843,19 +800,14 @@ pub(in crate::server) fn lanes_widths(ks: &mut Vec<u64>) {
     }
 }
 
-/// Rows of a verify step of a DFlash2 block on Direct Qwen3.
-const DFLASH2_ROWS: u64 = 8;
-
-/// Refuses lookup rows asked of a Direct Qwen3 model that drafts with DFlash2 or on several lanes.
-fn own_lookup(cfg: &Qwen3Config, own: Option<u64>) -> Result<(), String> {
-    let dflash2 = cfg.spec.as_ref().is_some_and(|s| matches!(s.method, crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. }));
-    if dflash2 && own.is_some_and(|rows| rows > 0) {
-        return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
-    }
-    if cfg.lanes > 1 && own.is_some_and(|rows| rows > 0) {
-        return Err("Direct Qwen3 does not support prompt-lookup rows on several lanes yet".into());
-    }
-    Ok(())
+/// Refuses the drafter steering and decode step options no Direct engine takes, the server's and the
+/// alias's own (`--draft-lookup <id=L>`, where 0 opts out of the server's), before a calibration or a
+/// load can take the card. Every text model of a server has a Direct owner, so there is no other
+/// model beside this one that such an option could be meant for.
+// TODO(rusty-bends-overhaul): no server drops a draft option of a Direct alias without a refusal.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_direct_server_step(cfg: &ServerConfig, id: &str, engine: &str) -> Result<(), String> {
+    super::super::admission::draft_step_of(cfg, id).check_direct_step_flags(engine)
 }
 
 fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
@@ -1358,6 +1310,9 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
             }
             // Gemma 4's admission decides its drafter, and its images and audio.
             if family == ModelFamily::Gemma4 {
+                if !(1..=64).contains(&parallel) {
+                    return Err(format!("Direct alias {id} serves 1 to 64 lanes (--parallel <id>=<n>)"));
+                }
                 if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() || selected {
                     return Err(format!("Direct alias {id} drafts with an -assistant checkpoint alone, and takes no embedding options"));
                 }
@@ -1871,6 +1826,111 @@ fn validate_q4_options(
     Ok(resolved)
 }
 
+/// The load of the Direct Qwen3 alias `id`, as its owner gets it: its lanes and context, drafter and
+/// lookup rows are checked. It reads no table of activation scales.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen3Config, String> {
+    let told = |e: String| format!("Direct alias {id}: {e}");
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let par = alias_parallel(cfg, id);
+    // one lane's share of the model's context (the total of its lanes)
+    let budget = super::super::ctx_budget::CtxBudget::of(cfg, id);
+    let req_ctx = budget.per_slot().map_err(told)?;
+    if par > 1 {
+        if par > 64 || !crate::engine::qwen3::direct_context_supported(req_ctx) {
+            return Err(format!(
+                "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and a context that is a multiple of 4096 up to {} per lane, got {req_ctx} per lane ({} in total)",
+                crate::engine::qwen3::DIRECT_REACH, budget.total
+            ));
+        }
+    } else if par != 1 || !crate::engine::qwen3::direct_context_supported(own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx)) {
+        return Err(format!(
+            "Direct alias {id} requires a context that is a multiple of 4096 up to {} and one lane",
+            crate::engine::qwen3::DIRECT_REACH
+        ));
+    }
+    let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
+    if par > 1 {
+        configure_block(&mut plan);
+        validate_q3_batch(&plan).map_err(told)?;
+    } else {
+        configure_dspine(&mut plan);
+        validate_dspine(&plan).map_err(told)?;
+    }
+    Ok(plan)
+}
+
+/// The load of the Direct Qwen4 alias `id`, as its owner gets it, and its model with routed experts: the
+/// lanes, context, options and per-layer table are checked, its reader and schedule by
+/// [`validate_q4_options`]. The weight formats are resolved behind it,
+/// from the table of activation scales where they need one.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn q4_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<(Qwen3Config, crate::model_spec::ModelSpec), String> {
+    let told = |e: String| format!("Direct alias {id}: {e}");
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let par = alias_parallel(cfg, id);
+    // one lane's share of the model's context (the total of its lanes)
+    let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id).per_slot().map_err(told)?;
+    let ple_reserve = Some(if cfg.prefix_slots == 0 { 0 } else { cfg.cache_ram_bytes.unwrap_or(0) });
+    let plan = if par > 1 {
+        q4_lanes(par, req_ctx, own).map_err(|e| format!("Direct alias {id} {e}"))?;
+        let (mut plan, _) = engine_config_of(cfg, id, dir, req_ctx);
+        own_format(&mut plan);
+        validate_q4_batch(&plan).map_err(told)?;
+        Qwen3Config { lanes: par, max_ctx: req_ctx, ..plan }
+    } else {
+        if !(KV_CHUNK..=1_048_576).contains(&req_ctx) || !req_ctx.is_multiple_of(KV_CHUNK)
+            || own.is_some_and(|o| o.own_mtp || o.pooling.is_some() || o.embed_batch.is_some())
+        {
+            return Err(format!("Direct alias {id} requires one lane at multiples of 4096 up to 1048576, and no MTP or embeddings"));
+        }
+        let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
+        own_format(&mut plan);
+        validate_options(&plan).map_err(told)?;
+        let requested = super::super::fusion::selected(cfg, id) || own.is_some_and(|o| o.draft_model.is_some());
+        if requested != plan.spec.is_some() {
+            return Err(format!("Direct alias {id} has inconsistent Direct verifier settings"));
+        }
+        plan
+    };
+    crate::engine::qwen4_ple::plan_direct_ple_dir(dir, plan.ple_tier, ple_reserve).map_err(told)?;
+    let mut spec = crate::engine::model_spec(dir)?;
+    if !crate::engine::mme_moe::v2_model(&spec) {
+        return Err(format!("Direct alias {id} requires Qwen4-35B-A3B"));
+    }
+    spec.moe_routed = true;
+    let mut plan = plan;
+    if par <= 1 {
+        configure_verifier(&mut plan);
+    }
+    Ok((plan, spec))
+}
+
+/// The load of the Direct Muse Glimmer alias `id`, as its owner gets it. It reads no table of activation
+/// scales.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn mg_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen3Config, String> {
+    let told = |e: String| format!("Direct alias {id}: {e}");
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let par = alias_parallel(cfg, id);
+    // one lane's share of the model's context (the total of its lanes)
+    let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id).per_slot().map_err(told)?;
+    let bad_common = own.is_some_and(|o| o.own_mtp || o.ple_tier.is_some() || o.pooling.is_some() || o.embed_batch.is_some());
+    if par == 0 || par > 64 || bad_common {
+        return Err(format!("Direct alias {id} requires 1..=64 lanes, no MTP, expert cache or embedding options"));
+    }
+    if par == 1 && req_ctx > 1_048_576 {
+        return Err(format!("Direct alias {id} requires context at most 1048576 for 1 lane"));
+    }
+    if par > 1 {
+        crate::engine::muse_glimmer::direct::batch::lane_context(par as u32, req_ctx)
+            .map_err(|e| format!("Direct alias {id} batched mode (--parallel {par}): {e}"))?;
+    }
+    let (plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
+    crate::engine::muse_glimmer::direct::descriptor(&plan).map_err(told)?;
+    Ok(plan)
+}
+
 /// The owner of every alias, planned from `cfg`. `preflight` also opens the shared NIC profiles.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::server) fn routes_of(
@@ -1884,77 +1944,51 @@ pub(in crate::server) fn routes_of(
     let q4_options = validate_q4_options(cfg, q4.as_ref(), reader, schedule)?;
     let mut routes = Routes::new();
     crate::nic::options::set_several_models(cfg.models.len() > 1);
-    for id in [&q3, &q4, &mg, &g4, &ik2, &nc].into_iter().flatten().flat_map(|a| a.ids) {
-        // (no taps, so no probes)
-        if !takes_taps(cfg, id) {
-            continue;
+    let owner_refs: PerFamily<Option<&DirectAliases<'_>>> = [
+        q3.as_ref(),
+        q4.as_ref(),
+        mg.as_ref(),
+        g4.as_ref(),
+        ik2.as_ref(),
+        nc.as_ref(),
+    ];
+    for (target, aliases) in FAMILIES.iter().zip(owner_refs) {
+        let Some(aliases) = aliases else { continue };
+        for id in aliases.ids {
+            check_direct_server_step(cfg, id, target.engine.label())
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            // (no taps, so no probes)
+            if !takes_taps(cfg, id) {
+                continue;
+            }
+            choose_probes(cfg, id).map_err(|e| format!("Direct alias {id}: {e}"))?;
         }
-        choose_probes(cfg, id).map_err(|e| format!("Direct alias {id}: {e}"))?;
     }
-    if let Some(DirectAliases { ids, h6, profile }) = q3 {
+    if let Some(DirectAliases { ids, h6, profile }) = &q3 {
         if !h6.is_file() {
             return Err("--q3-direct-model needs an H6 file".into());
         }
         let mut profiles = std::collections::BTreeSet::new();
-        for id in ids {
+        for id in *ids {
             let entry = cfg
                 .models
                 .iter()
                 .find(|m| m.id == *id)
                 .ok_or("missing Direct alias")?;
-            let par = cfg
-                .per_model
-                .iter()
-                .find(|(k, _)| k == id)
-                .and_then(|(_, o)| o.parallel)
-                .unwrap_or(cfg.parallel);
-            // one lane's share of the model's context (the total of its lanes)
-            let budget = super::super::ctx_budget::CtxBudget::of(cfg, id);
-            let req_ctx = budget.per_slot().map_err(|e| format!("Direct alias {id}: {e}"))?;
-            if par > 1 {
-                if par > 64 || !crate::engine::qwen3::direct_context_supported(req_ctx) {
-                    return Err(format!(
-                        "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and a context that is a multiple of 4096 up to {} per lane, got {req_ctx} per lane ({} in total)",
-                        crate::engine::qwen3::DIRECT_REACH, budget.total
-                    ));
-                }
-                let ctx = served_max_ctx(cfg, id, &entry.dir);
-                let (mut plan, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-                own_lookup(&plan, cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_lookup)).map_err(|e| format!("Direct alias {id}: {e}"))?;
-                configure_block(&mut plan);
-                validate_q3_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let profile = nic_profile_of(cfg, id, profile.clone());
-                let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
-                profiles.extend(profile.clone().map(|p| (p, routed)));
-                if routed {
-                    crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
-                }
+            let plan = q3_config(cfg, id, &entry.dir)?;
+            let profile = nic_profile_of(cfg, id, profile.clone());
+            let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
+            profiles.extend(profile.clone().map(|p| (p, routed)));
+            if routed {
+                crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
+            }
+            if plan.lanes > 1 {
                 let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
                 routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
                 continue;
             }
-            let profile = nic_profile_of(cfg, id, profile.clone());
-            let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
-            profiles.extend(profile.clone().map(|p| (p, routed)));
-            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            if !crate::engine::qwen3::direct_context_supported(own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx))
-                || own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) != 1
-            {
-                return Err(format!(
-                    "Direct alias {id} requires a context that is a multiple of 4096 up to {} and one lane",
-                    crate::engine::qwen3::DIRECT_REACH
-                ));
-            }
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (mut qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            own_lookup(&qcfg, own.and_then(|o| o.draft_lookup)).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            configure_dspine(&mut qcfg);
-            validate_dspine(&qcfg).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let bytes = crate::engine::qwen3::direct::serving_bytes(&qcfg, profile.is_some());
-            if routed {
-                crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
-            }
-            let images = qcfg.vision_max_patches > 0;
+            let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some());
+            let images = plan.vision_max_patches > 0;
             routes.insert(
                 id.clone(),
                 Route::planned(id, bytes, |bytes| Route::DSpine {
@@ -1966,7 +2000,7 @@ pub(in crate::server) fn routes_of(
             );
         }
         for (p, routed) in profiles.iter().filter(|_| preflight) {
-            direct::worker::preflight_dspine(&h6, p, *routed)?;
+            direct::worker::preflight_dspine(h6, p, *routed)?;
         }
     }
     if let Some(DirectAliases { ids, h6, profile }) = q4 {
@@ -1980,39 +2014,16 @@ pub(in crate::server) fn routes_of(
                 .iter()
                 .find(|m| m.id == *id)
                 .ok_or("missing Direct alias")?;
-            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let par = alias_parallel(cfg, id);
-            // one lane's share of the model's context (the total of its lanes)
-            let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id)
-                .per_slot()
-                .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let fusion = super::super::fusion::selected(cfg, id);
-            let requested = fusion || own.is_some_and(|o| o.draft_model.is_some());
             need_preflight = true;
-            let ple_reserve = Some(if cfg.prefix_slots == 0 {
-                0
-            } else {
-                cfg.cache_ram_bytes.unwrap_or(0)
-            });
-            if par > 1 {
-                q4_lanes(par, req_ctx, own).map_err(|e| format!("Direct alias {id} {e}"))?;
-                let (mut plan, _) = engine_config_of(cfg, id, &entry.dir, req_ctx);
-                own_format(&mut plan);
-                validate_q4_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
-                crate::engine::qwen4_ple::plan_direct_ple_dir(&entry.dir, plan.ple_tier, ple_reserve)
-                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let mut spec = crate::engine::model_spec(&entry.dir)?;
-                if !crate::engine::mme_moe::v2_model(&spec) {
-                    return Err(format!("Direct alias {id} requires Qwen4-35B-A3B"));
-                }
-                spec.moe_routed = true;
-                let plan = Qwen3Config { lanes: par, max_ctx: req_ctx, ..plan };
-                direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
+            let (plan, mut spec) = q4_config(cfg, id, &entry.dir)?;
+            direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
+            let profile = profile.clone();
+            if plan.lanes > 1 {
                 routes.insert(
                     id.clone(),
                     Route::planned(id, direct::batch_worker::serving_lanes(&plan, &spec, profile.is_some()), |(bytes, beside)| Route::Q4Batch {
                         h6: h6.clone(),
-                        profile: profile.clone(),
+                        profile,
                         bytes,
                         beside: Some(beside),
                     })?,
@@ -2023,33 +2034,7 @@ pub(in crate::server) fn routes_of(
                 .get(id)
                 .and_then(|o| *o)
                 .ok_or_else(|| format!("Direct alias {id}: missing resolved Qwen4 Direct options"))?;
-            let profile = profile.clone();
-            if !(KV_CHUNK..=1_048_576).contains(&req_ctx) || !req_ctx.is_multiple_of(KV_CHUNK)
-                || own.is_some_and(|o| {
-                    o.own_mtp
-                        || o.pooling.is_some()
-                        || o.embed_batch.is_some()
-                })
-            {
-                return Err(format!("Direct alias {id} requires one lane at multiples of 4096 up to 1048576, and no MTP or embeddings"));
-            }
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let mut spec = crate::engine::model_spec(&entry.dir)?;
-            if !crate::engine::mme_moe::v2_model(&spec) {
-                return Err(format!("Direct alias {id} requires Qwen4-35B-A3B"));
-            }
-            let (mut qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            own_format(&mut qcfg);
-            validate_options(&qcfg).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            crate::engine::qwen4_ple::plan_direct_ple_dir(&entry.dir, qcfg.ple_tier, ple_reserve)
-                .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            spec.moe_routed = true;
-            if requested != qcfg.spec.is_some() {
-                return Err(format!("Direct alias {id} has inconsistent Direct verifier settings"));
-            }
-            configure_verifier(&mut qcfg);
-            direct::resolve_formats(&qcfg, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let bytes = options.verifier_bytes(&spec, &qcfg, profile.is_some());
+            let bytes = options.verifier_bytes(&spec, &plan, profile.is_some());
             routes.insert(
                 id.clone(),
                 Route::planned(id, bytes, |bytes| Route::Qwen4 { h6: h6.clone(), profile, bytes })?,
@@ -2072,34 +2057,9 @@ pub(in crate::server) fn routes_of(
                 .iter()
                 .find(|m| m.id == *id)
                 .ok_or("missing Direct alias")?;
-            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let par = alias_parallel(cfg, id);
-            // one lane's share of the model's context (the total of its lanes)
-            let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id)
-                .per_slot()
-                .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let bad_common = own.is_some_and(|o| {
-                o.own_mtp
-                    || o.ple_tier.is_some()
-                    || o.pooling.is_some()
-                    || o.embed_batch.is_some()
-            });
-            if par == 0 || par > 64 || bad_common {
-                return Err(format!("Direct alias {id} requires 1..=64 lanes, no MTP, expert cache or embedding options"));
-            }
-            if par == 1 && req_ctx > 1_048_576 {
-                return Err(format!("Direct alias {id} requires context at most 1048576 for 1 lane"));
-            }
-            if par > 1 {
-                crate::engine::muse_glimmer::direct::batch::lane_context(par as u32, req_ctx)
-                    .map_err(|e| format!("Direct alias {id} batched mode (--parallel {par}): {e}"))?;
-            }
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            crate::engine::muse_glimmer::direct::descriptor(&qcfg)
-                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            let qcfg = mg_config(cfg, id, &entry.dir)?;
             use crate::engine::muse_glimmer::direct::{serving_bytes_for, serving_lanes};
-            let plan = if par > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) };
+            let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) };
             routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
@@ -2140,45 +2100,27 @@ pub(in crate::server) fn routes_of(
         if !h6.is_file() {
             return Err("--nemochonk-direct-model needs an H6 file".into());
         }
+        use crate::engine::nemochonk::runtime::engine as nc_engine;
         for id in ids {
             let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
             let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            let pci_list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(
-                qcfg.cards.as_deref(),
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let nc_spec = crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&entry.dir)
-                .map_err(|e| format!("Direct alias {id}: {e}"))?;
             if qcfg.vision_max_patches == 0 && own.is_some_and(|o| {
                 o.vision_patches != Some(0) && (o.vision_patches.is_some() || o.vision_device.is_some())
             }) {
                 return Err(format!("Direct alias {id}: requested vision tower is unavailable"));
             }
-            let kv_format = crate::engine::nemochonk::runtime::engine::resolve_kv_format(
-                qcfg.kv_dtype,
-                qcfg.kv_fp8_values == Some(true),
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let indexer_format = crate::engine::nemochonk::runtime::engine::resolve_indexer_format(
-                qcfg.indexer_kv_dtype,
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let drafter = if own.is_some_and(|o| o.own_mtp) {
-                crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
-                    depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
-                }
-            } else if own.and_then(|o| o.draft_model.as_deref()).is_some() {
+            if !own.is_some_and(|o| o.own_mtp) && own.and_then(|o| o.draft_model.as_deref()).is_some() {
                 return Err(format!(
                     "Direct alias {id}: NemoChonk Direct takes --draft-model {id}=mtp or {id}=off"
                 ));
-            } else {
-                crate::engine::nemochonk::runtime::drafter::DrafterKind::None
-            };
+            }
             let explicit_budgets = if cfg.mock_engine.is_some()
                 || (cfg!(test) && !crate::engine::direct_hbm::has_test_probes())
             {
+                let pci_list = nc_engine::resolve_cards_list(qcfg.cards.as_deref())
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 Some(
@@ -2201,89 +2143,39 @@ pub(in crate::server) fn routes_of(
             for u in &unhonoured {
                 eprintln!("[server] model '{id}' is served without {} ({})", u.flag, u.why);
             }
-            // The load's weight formats and prompt tile, as its own start resolves them: an alias whose
-            // --precision, GAUDIUM_NEMO_PREFILL_TILE or GAUDIUM_NEMO_PREFILL_SLOT_H the engine would
-            // not run is refused here, with the engine's reason.
-            use crate::engine::nemochonk::runtime::engine as nc_engine;
-            // Check network exclusivity before probing budgets or selecting any reader.
-            let plan = (|| -> Result<_, String> {
-                let cards = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)?.len();
-                let decision = crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
-                    cards, qcfg.nemochonk_transport.kind, id, profile.is_some(), false, false,
-                )?;
-                for u in &decision.options_off {
-                    eprintln!("[server] model '{id}' ({cards}-card): disabling {} ({})", u.flag, u.why);
-                }
-                if decision.nic_cores_available_for_tools && qcfg.steer_file.is_some() {
-                    return Err("NemoChonk Direct does not run steering".into());
-                }
-                let (_, readers) = crate::engine::nemochonk::cards::direct_stage::insight::select(
-                    &nc_spec, qcfg.max_ctx, qcfg.lanes as usize, decision.nic_cores_available_for_tools,
-                    qcfg.probes_file.as_deref(), profile.as_deref(),
-                )?;
-                let (formats, settings) = nc_engine::admitted_formats(&qcfg, &nc_spec)?;
-                let mtp_layout = matches!(drafter, crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp { .. })
-                    .then_some((cards, qcfg.lanes));
-                // (as the launch plans it: in the command area the parent would choose, and with the
-                // width it would run, where a wide one the engine chose gives way to 1,024 rows)
-                let (p, formats) = nc_engine::plan_commands(
-                    &qcfg, &nc_spec, cards, readers.is_some(), mtp_layout.is_some(), kv_format,
-                    (formats, settings), false, |formats, settings| {
-                        let policy = nc_engine::resolve_prefill_tile_policy()?;
-                        let slot_h = nc_engine::prefill_slot_h()?;
-                        let tile_rows = nc_engine::resolve_arena_tile_rows_for_spec(
-                            policy, &nc_spec, cards, qcfg.max_ctx, qcfg.lanes as usize, slot_h,
-                        )?;
-                        let ((_, p), formats, _) = formats.place_with_draft(
-                            &nc_spec, settings, mtp_layout, false, |formats| nc_engine::with_admitted_tiles(policy, tile_rows, false, |tile_rows| nc_engine::plan_with_readers(
-                                &nc_spec.clone().with_scan(formats, true)?,
-                                &pci_list,
-                                qcfg.max_ctx,
-                                qcfg.lanes as usize,
-                                tile_rows,
-                                slot_h,
-                                (qcfg.vision_max_patches > 0).then_some(qcfg.vision_max_patches),
-                                // Even K=0 on multiple ranks stages the checkpoint's MTP weights.
-                                if cards > 1 && nc_spec.mtp.is_some() {
-                                    crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
-                                        depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
-                                    }
-                                } else { drafter },
-                                Some(kv_format),
-                                indexer_format,
-                                &qcfg.nemochonk_transport,
-                                explicit_budgets.clone(), readers, formats,
-                            )))?;
-                        Ok((p, formats))
-                    },
-                )?.plan;
-                Ok((p, decision, formats))
-            })();
+            // Share the exact admission and placement inputs used by standalone Rust, CLI, and
+            // live launch (`nc_engine::place_load`), so registry admission and server routes never
+            // diverge on verify width, MTP staging, formats, or per-card budgets.
+            let plan = nc_engine::place_load(&qcfg, profile.as_deref(), id, false, explicit_budgets);
             routes.insert(
                 id.clone(),
-                Route::planned(id, plan, |(p, decision, formats)| {
-                    let per_card_bytes: Vec<u64> =
-                        p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect();
-                    let per_card_usable: Vec<u64> =
-                        p.placement.stages.iter().map(|s| s.usable_hbm_bytes).collect();
-                    let bytes = per_card_bytes.iter().copied().max().unwrap_or(0);
-                    let route_profile = if decision.nic_cores_available_for_tools {
+                Route::planned(id, plan, |placed| {
+                    for u in &placed.nic_policy.options_off {
+                        eprintln!(
+                            "[server] model '{id}' ({}-card): disabling {} ({})",
+                            placed.cards, u.flag, u.why
+                        );
+                    }
+                    let per_card_bytes = placed.per_card_bytes();
+                    let per_card_usable = placed.per_card_usable();
+                    let bytes = placed.card_bytes();
+                    let route_profile = if placed.nic_policy.nic_cores_available_for_tools {
                         profile.clone()
                     } else {
                         None
                     };
                     Route::NemoChonk {
-                        formats,
+                        formats: placed.formats,
                         alias: id.clone(),
                         h6: h6.clone(),
                         profile: route_profile,
                         bytes,
                         per_card_bytes,
                         per_card_usable,
-                        cards: p.cards,
-                        transport: p.transport,
+                        cards: placed.plan.cards,
+                        transport: placed.plan.transport,
                         options_off: {
-                            unhonoured.extend(decision.options_off);
+                            unhonoured.extend(placed.nic_policy.options_off);
                             unhonoured
                         },
                     }
@@ -2511,20 +2403,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_dflash2_drafter_keeps_its_own_width_beside_lookup_rows_of_the_server() {
+    fn a_block_drafter_keeps_its_widths_and_an_option_no_direct_engine_takes() {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-        let with = |method| {
-            let mut cfg = Qwen3Config::new("missing".into(), "missing".into());
-            cfg.spec = Some(SpecConfig { method, draft_k: vec![7, 15] });
-            cfg.step.draft_lookup = Some(8);
-            configure_dspine(&mut cfg);
-            (cfg.spec.as_ref().unwrap().draft_k.clone(), cfg.step.draft_lookup, own_lookup(&cfg, Some(8)).is_ok(), own_lookup(&cfg, Some(0)).is_ok())
-        };
-        assert_eq!(with(SpecMethod::DFlash2 { draft_model: "d".into() }), (vec![7], None, false, true));
-        assert_eq!(with(SpecMethod::DSpine { draft_model: "d".into() }), (vec![7, 15], Some(8), true, true));
-        let mut lanes = Qwen3Config::new("missing".into(), "missing".into());
-        lanes.lanes = 2;
-        assert!(own_lookup(&lanes, Some(8)).is_err() && own_lookup(&lanes, Some(0)).is_ok() && own_lookup(&lanes, None).is_ok());
+        for method in [SpecMethod::DFlash2 { draft_model: "d".into() }, SpecMethod::DSpine { draft_model: "d".into() }] {
+            for (lanes, widths) in [(1, vec![7, 15]), (2, vec![7])] {
+                let mut cfg = Qwen3Config::new("missing".into(), "missing".into());
+                cfg.lanes = lanes;
+                cfg.spec = Some(SpecConfig { method: method.clone(), draft_k: vec![7, 15] });
+                cfg.step.draft_block = Some(8);
+                configure_dspine(&mut cfg);
+                assert_eq!(cfg.spec.as_ref().unwrap().draft_k, widths);
+                // (left for the engine's own admission to refuse, never dropped in silence)
+                assert!(cfg.step.check_direct_step_flags("Direct Qwen3").unwrap_err().contains("--draft-block"));
+            }
+        }
     }
 
     #[test]
