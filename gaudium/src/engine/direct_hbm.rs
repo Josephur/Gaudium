@@ -394,32 +394,6 @@ pub(crate) fn check_single_worker_placement(cfg: &EngineConfig) -> Result<(), St
     Ok(())
 }
 
-/// Refuses unsupported PCI card selections (`--cards` / `GAUDIUM_CARDS`) on standalone Direct
-/// loads before first-use FP8 calibration or device open can run:
-/// - in-process engines (`Qwen3`, `Qwen3Embed`, `Gemma4Check`, `MuseGlimmer`, `Qwen4`) refuse
-///   any named PCI placement because they open only this process's default card;
-/// - single-worker standalone engines (`Gemma4`, `Inkling2`) honor at most one PCI card when
-///   no replica seat (`card_at`) is assigned, refusing multi-card lists that would otherwise
-///   drop extra cards;
-/// - multi-card stage engines (`NemoChonk`) honor every selected card.
-// TODO(rusty-bends-overhaul): no standalone Direct load calibrates or opens a card when
-// `cfg.cards` names a placement that load would ignore or truncate.
-pub fn check_standalone_placement(
-    cfg: &EngineConfig,
-    engine: super::option_support::DirectEngine,
-) -> Result<(), String> {
-    match engine {
-        super::option_support::DirectEngine::Qwen3
-        | super::option_support::DirectEngine::Qwen3Embed
-        | super::option_support::DirectEngine::Gemma4Check
-        | super::option_support::DirectEngine::MuseGlimmer
-        | super::option_support::DirectEngine::Qwen4 => check_in_process_placement(cfg),
-        super::option_support::DirectEngine::Gemma4
-        | super::option_support::DirectEngine::Inkling2 => check_single_worker_placement(cfg),
-        super::option_support::DirectEngine::NemoChonk => Ok(()),
-    }
-}
-
 /// Stated user DRAM size (bytes, before [`SCAL_POOLS`]) for `placement` on the active host
 /// (or scoped [`TestFixture`] in tests).
 pub(crate) fn card_dram_for(placement: Placement<'_>) -> Result<Option<u64>, String> {
@@ -470,6 +444,12 @@ pub(crate) fn limit_opt_for(cfg: &EngineConfig) -> Result<Option<u64>, String> {
         }
         resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, &live_probes())
     }
+}
+
+/// [`limit_opt_for`] for a check that opens no card and starts nothing: a card that does not tell its size
+/// refuses nothing here, because the load and the calibration ahead of it ask [`limit_for`] themselves.
+pub(crate) fn limit_if_told(cfg: &EngineConfig) -> Option<u64> {
+    limit_opt_for(cfg).unwrap_or(cfg.hbm_limit_bytes)
 }
 
 /// Required usable Direct-SCAL HBM budget (bytes) for `placement`, tightened by `user_cap`.
@@ -940,63 +920,28 @@ mod tests {
         assert_eq!(dram_reads.get(), 6, "default and PCI lookups must re-read fresh DRAM after node swap");
     }
 
+    /// A check that opens no card refuses nothing for a card that does not tell its size; the load does.
     #[test]
-    fn standalone_placement_matches_each_engines_card_support() {
-        use super::super::multi_card::Seat;
-        use super::super::option_support::DirectEngine;
-
-        let in_process = [
-            DirectEngine::Qwen3,
-            DirectEngine::Qwen3Embed,
-            DirectEngine::Gemma4Check,
-            DirectEngine::MuseGlimmer,
-            DirectEngine::Qwen4,
-        ];
-        let single_worker = [DirectEngine::Gemma4, DirectEngine::Inkling2];
-
-        // 1. Single PCI card: refused by in-process engines, accepted by single-worker & multi-card.
-        let mut one = EngineConfig::new("m".into(), "k".into());
-        one.cards = Some("02:00.0".into());
-        for engine in in_process {
-            let err = check_standalone_placement(&one, engine).unwrap_err();
-            assert!(err.contains("GAUDIUM_CARDS") && err.contains("02:00.0"), "{engine:?}: {err}");
-        }
-        for engine in single_worker {
-            assert_eq!(check_standalone_placement(&one, engine), Ok(()), "{engine:?}");
-        }
-        assert_eq!(check_standalone_placement(&one, DirectEngine::NemoChonk), Ok(()));
-
-        // 2. Multi-card PCI list without a replica seat: refused by in-process AND single-worker
-        //    engines (preventing silent truncation to cards[0]), accepted by NemoChonk.
-        let mut two = EngineConfig::new("m".into(), "k".into());
-        two.cards = Some("01:00.0,02:00.0".into());
-        for engine in in_process {
-            let err = check_standalone_placement(&two, engine).unwrap_err();
-            assert!(err.contains("GAUDIUM_CARDS"), "{engine:?}: {err}");
-        }
-        for engine in single_worker {
-            let err = check_standalone_placement(&two, engine).unwrap_err();
-            assert!(
-                err.contains("single-worker") && err.contains("2 cards") && err.contains("01:00.0,02:00.0"),
-                "{engine:?}: {err}"
-            );
-        }
-        assert_eq!(check_standalone_placement(&two, DirectEngine::NemoChonk), Ok(()));
-
-        // 3. Multi-card PCI list WITH an assigned replica seat: accepted by single-worker check.
-        let mut seated = two.clone();
-        seated.card_at = Some(Seat {
-            at: 1,
-            board: PathBuf::new(),
-            host: Default::default(),
+    fn a_check_without_a_card_leaves_an_untold_size_to_the_load() {
+        const G: u64 = 1 << 30;
+        let cards = || [("01:00.0", 0, Some(48 * G)), ("02:00.0", 1, None)];
+        let load = |cards: Option<&str>, cap: Option<u64>| EngineConfig {
+            cards: cards.map(str::to_owned),
+            hbm_limit_bytes: cap,
+            ..EngineConfig::new("m".into(), "k".into())
+        };
+        with_test_probes(TestFixture::from_cards(&cards(), Err("this machine has 8 cards".into())), || {
+            assert_eq!(limit_if_told(&load(Some("01:00.0"), None)), Some(limit_of(48 * G)));
+            assert_eq!(limit_if_told(&load(Some("01:00.0"), Some(40 * G))), Some(40 * G));
+            for untold in [None, Some("02:00.0"), Some("09:00.0")] {
+                assert_eq!(limit_if_told(&load(untold, None)), None, "{untold:?}");
+                assert_eq!(limit_if_told(&load(untold, Some(40 * G))), Some(40 * G), "{untold:?}");
+                assert!(limit_for(&load(untold, Some(40 * G))).is_err(), "{untold:?}");
+            }
         });
-        assert_eq!(check_single_worker_placement(&seated), Ok(()));
-
-        // 4. Default card (no PCI list): accepted by every engine.
-        let mut none = EngineConfig::new("m".into(), "k".into());
-        none.cards = None;
-        for engine in in_process.into_iter().chain(single_worker).chain([DirectEngine::NemoChonk]) {
-            assert_eq!(check_standalone_placement(&none, engine), Ok(()), "{engine:?}");
-        }
+        with_test_probes(TestFixture::from_cards(&[], Ok(None)), || {
+            assert_eq!(limit_if_told(&load(None, None)), None);
+            assert!(limit_for(&load(None, None)).unwrap_err().contains("no card is on this machine"));
+        });
     }
 }

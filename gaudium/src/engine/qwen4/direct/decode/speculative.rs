@@ -40,15 +40,50 @@ impl Config {
             drafter_matrix: self.root().map(|_| crate::graph::DataType::Bf16),
         })
     }
-    fn root(&self) -> Option<&Path> {
+    pub(super) fn root(&self) -> Option<&Path> {
         match &self.source {
             Source::DFlash2(root) => Some(root),
             Source::Seed | Source::Alone => None,
         }
     }
+    pub(super) fn is_pinned(&self) -> bool {
+        self.pinned.is_some()
+    }
     pub(super) fn max_k(&self) -> usize {
         self.pinned.unwrap_or(7)
     }
+}
+
+/// Refuses drafter precision options that Direct Qwen4 does not run (its DFlash2 drafter runs in
+/// BF16 only, and a load without a DFlash2 drafter takes no drafter precision setting).
+// TODO(rusty-bends-overhaul): no explicit drafter precision setting is silently dropped on either
+// 1-lane or multi-lane Direct Qwen4.
+pub(in crate::engine::qwen4::direct) fn check_drafter_options(cfg: &EngineConfig) -> Reply<()> {
+    let has_drafter = cfg
+        .spec
+        .as_ref()
+        .is_some_and(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
+    if !has_drafter {
+        if cfg.step.draft_fp8.is_some()
+            || cfg.step.draft_head_fp8.is_some()
+            || cfg.step.draft_fp8_act.is_some()
+            || cfg.step.draft_fp8_calibrate.is_some()
+        {
+            return Err("a drafter precision needs a drafter".into());
+        }
+        return Ok(());
+    }
+    if cfg.step.draft_fp8 == Some(true)
+        || cfg.step.draft_head_fp8 == Some(true)
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
+        return Err(
+            "Direct Qwen4 runs its DFlash2 drafter in BF16 only: --draft-fp8 on, --draft-head fp8, --draft-fp8-act and --draft-fp8-calibrate are not supported"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn pinned_width(widths: &[u64]) -> Reply<Option<usize>> {
@@ -57,6 +92,16 @@ fn pinned_width(widths: &[u64]) -> Reply<Option<usize>> {
         [n @ (1 | 3 | 7)] => Ok(Some(*n as usize)),
         _ => Err("Direct Qwen4 takes one --draft-k of 1, 3 or 7".into()),
     }
+}
+
+/// The cards that read the prompts of this load together, if there are several; refused for what they
+/// cannot do yet. `tapped`, `steered`: whether the load has readers and a steering patch.
+pub(super) fn group_of(cfg: &Config, tapped: bool, steered: bool) -> Result<Option<Group>> {
+    let group = Group::of_environment()?;
+    if let Some(group) = &group {
+        group.check(&[(matches!(cfg.source, Source::Seed), "a DFusion seed"), (tapped, "readouts"), (steered, "steering")])?;
+    }
+    Ok(group)
 }
 
 /// The block verifier a load of `cfg` runs, or `None` for the one-row engine, which `diagnostic`
@@ -68,6 +113,7 @@ pub(super) fn validate(cfg: &EngineConfig, diagnostic: Option<&str>) -> Reply<Op
         Some((SpecMethod::DFusion, k)) => (Source::Seed, Some(pinned_width(k)?.unwrap_or(7))),
         Some(_) => return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into()),
     };
+    check_drafter_options(cfg)?;
     match (diagnostic, &source) {
         (None, _) => {}
         (Some(_), Source::Alone) if cfg.max_ctx == KV_CHUNK && cfg.vision_max_patches == 0 => return Ok(None),
@@ -94,12 +140,18 @@ pub(super) struct Planner<'a> {
     options: super::super::Options,
     spec: &'a ModelSpec,
     taps: Option<&'a DirectPlan>,
+    serving: bool,
     built: std::cell::RefCell<[Option<(Option<PathBuf>, Setup)>; 2]>,
 }
 
 impl<'a> Planner<'a> {
-    pub(super) fn new(options: super::super::Options, spec: &'a ModelSpec, taps: Option<&'a DirectPlan>) -> Self {
-        Self { options, spec, taps, built: Default::default() }
+    pub(super) fn new(
+        options: super::super::Options,
+        spec: &'a ModelSpec,
+        taps: Option<&'a DirectPlan>,
+        serving: bool,
+    ) -> Self {
+        Self { options, spec, taps, serving, built: Default::default() }
     }
 
     // TODO(rusty-bends-overhaul): what is read is the plan of `cfg`, never that of an earlier one.
@@ -108,9 +160,9 @@ impl<'a> Planner<'a> {
         let own = &mut built[usize::from(prefix_slots(cfg) > 0)];
         // (one that fails to count again is not kept)
         let made = match own.take() {
-            None => verifier_setup(self.options, cfg, self.spec, self.taps)?,
+            None => verifier_setup(self.options, cfg, self.spec, self.taps, self.serving)?,
             Some((root, mut setup)) => {
-                let plan = verifier_config(self.options, cfg)?;
+                let plan = verifier_config(self.options, cfg, self.serving)?;
                 let site = vision_site(cfg, self.spec)?;
                 setup
                     .recount(self.spec, &cfg.kernels_dir, plan.root(), self.taps, site.as_ref().map(|(_, site)| site), plan.slots, plan.parked)
@@ -136,16 +188,27 @@ impl<'a> Planner<'a> {
     }
 }
 
-pub(super) fn verifier_config(options: super::super::Options, cfg: &EngineConfig) -> Reply<Config> {
-    let plan = validate(cfg, options.diagnostic(cfg, false, false, false))?.ok_or("a diagnostic run has no block verifier")?;
-    if plan.root().is_some() && plan.pinned.is_some() {
+pub(super) fn verifier_config(
+    options: super::super::Options,
+    cfg: &EngineConfig,
+    serving: bool,
+) -> Reply<Config> {
+    let plan = validate(cfg, options.diagnostic(cfg, false, false, false))?
+        .ok_or("a diagnostic run has no block verifier")?;
+    if serving && plan.root().is_some() && plan.pinned.is_some() {
         return Err("Direct serving chooses DFlash2 width per request".into());
     }
     Ok(plan)
 }
 
-fn verifier_setup(options: super::super::Options, cfg: &EngineConfig, spec: &ModelSpec, taps: Option<&DirectPlan>) -> Reply<(Option<PathBuf>, Setup)> {
-    let plan = verifier_config(options, cfg)?;
+fn verifier_setup(
+    options: super::super::Options,
+    cfg: &EngineConfig,
+    spec: &ModelSpec,
+    taps: Option<&DirectPlan>,
+    serving: bool,
+) -> Reply<(Option<PathBuf>, Setup)> {
+    let plan = verifier_config(options, cfg, serving)?;
     let steer = validate_steer(cfg, spec, false)?;
     let limit = super::super::multi::hbm_limit_for(cfg)?;
     // The parent validates the very same graphs and reservations as the child.
@@ -236,10 +299,7 @@ pub(super) fn run(
     #[cfg(feature = "rapid-family")] rapid: Option<&crate::engine::rapid_family::Config>,
 ) -> Result<()> {
     let root = &load.model;
-    let group = Group::of_environment()?;
-    if let Some(group) = &group {
-        group.check(&[(matches!(cfg.source, Source::Seed), "a DFusion seed"), (load.taps.is_some(), "readouts"), (load.steer.is_some(), "steering")])?;
-    }
+    let group = group_of(&cfg, load.taps.is_some(), load.steer.is_some())?;
     let limit = match load.hbm_limit {
         Some(limit) => limit,
         None => crate::engine::direct_hbm::limit()?,

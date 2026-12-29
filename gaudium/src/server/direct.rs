@@ -305,6 +305,7 @@ pub fn run_direct_server(
         return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
     }
     check_server(&cfg, flags, "--q4-direct", allowed)?;
+    cfg.draft_step.check_direct_step_flags("Direct Qwen4")?;
     let model = &cfg.models[0];
     let qcfg = super::engine_config_of(&cfg, &model.id, &model.dir, cfg.max_ctx).0;
     crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
@@ -556,6 +557,7 @@ pub fn run_dspine_server(
         }){
         return Err("--serve --q3-direct requires an external lease, a context that is a multiple of 4096 up to 262144, and one lane".into())
     }
+    cfg.draft_step.check_direct_step_flags("Direct Qwen3")?;
     cfg.audio_max_tokens=0;
     // The vendor's decoder library would load libSynapse beside a Direct owner.
     cfg.vdec.library=false;

@@ -20,7 +20,7 @@ A release is a git tag `vX.Y.Z` on a commit of `main`. Pushing the tag makes the
    followed by the version in `gaudium/Cargo.toml`
    (`packaging/crate-version.sh --check-tag <tag>`), or when the tagged commit is not on
    `main`. Otherwise it runs the same checks as for a pull request, builds the release binary
-   (`cargo build --release --locked --features release`),
+   (`packaging/engine.py build`, today `cargo build --release --locked --features release`),
    and creates the release with two files:
 
    - `gaudium-<version>-linux-x86_64.tar.gz`: the archive;
@@ -36,8 +36,73 @@ If the run fails, fix the cause on `main` through a pull request, delete the tag
 `packaging/package-release.sh` builds it: `bin/gaudium`, `ui/` without its tests, the
 **sources** of the kernels (`kernels/`: `Makefile`, `tpc/`, `glue/`), `docs/`, `README.md`,
 `LICENSE`, `THIRD_PARTY_NOTICES.md`, `INSTALL.md` (from `packaging/INSTALL.md.in`),
-`BUILD-INFO.txt` (commit and tool versions) and `SHA256SUMS`. Only files tracked by git go in,
-plus the binary.
+`BUILD-INFO.txt` (commit, builder, processor and tool versions), the licence files that the notices
+name under `third_party/`, and `SHA256SUMS`. Only files tracked by git go in, plus the binary.
+The archive names the commit of the checkout, so the script refuses changes that are not committed (also new
+files) in what it packs or what the binary is built from, and a binary whose `--version` names another commit or
+none. Build with `GAUDIUM_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)`.
+
+### An archive of a native OpenRattle build
+
+The ordinary release is made with Cargo. The same scripts pack a native build when
+`--builder native` says so. Build and pack with `RATTLE_HOME` set
+([prerequisites](reference.md#native-openrattle-prerequisites)):
+
+```bash
+GAUDIUM_BUILD_COMMIT=$(git rev-parse --short=12 HEAD) \
+  packaging/engine.py build --builder native --sdk <G2CFirm SDK build> --no-cache
+packaging/package-release.sh --builder native --sdk-version 1.24.2-481   # writes dist/native/
+packaging/build-packages.sh --archive dist/native/<archive>.tar.gz
+```
+
+The archive and package names and the layout are those of the ordinary release. A native archive
+adds `BUILD-RECORD.json` and the licence texts of OpenRattle under `third_party/openrattle/`.
+`packaging/native-record.py` refuses a build whose record does not fit the executable, this commit,
+its sources, the release features, the SDK or the pinned toolchain. The script also refuses a
+native executable under `--builder cargo` and the reverse.
+
+A native executable needs an **x86-64-v3** processor, which `BUILD-INFO.txt`, `INSTALL.md`, the
+release notes and the package description say. `gaudium --version` and the web page name OpenRattle.
+**The link is unproved:** proofs of selected decisions cover neither the linked executable nor its
+assembly, the device or firmware. Do not publish a native archive as the release before the card
+qualification in issue #974.
+
+## The choice of the release executable
+
+`DEFAULT_BUILDER` in `packaging/engine.py` is the one place that says what a release is built with.
+It is `cargo` until the card qualification in issue #974 is complete. CI and the packaging script ask
+that tool, so the switch is a change of this line (and needs the compiler on the runner, issue #973).
+
+A release folder can hold both executables of one commit. `DIR/gaudium` is the one that runs:
+
+```bash
+packaging/engine.py stage DIR --cargo <gaudium> --native <gaudium> --use native
+packaging/engine.py status DIR        # which one it is, checked against the files
+packaging/engine.py use DIR cargo     # the way back
+```
+
+- A native executable is staged only together with the Cargo executable of the same commit. Both use
+  the same kernels, models, settings, prompt store and caches, so the way back needs no migration.
+- Before anything is replaced, the tool checks both files against their digests, starts each with
+  `--version`, compares the native one with its build record and compares the processor with the
+  level the record names. A refusal leaves the running choice as it was.
+- `engine.json` is written before `DIR/gaudium` is, and `use DIR cargo` also works when that file is lost or
+  damaged: it takes `DIR/engine/cargo/gaudium`, which it starts with `--version`, but cannot compare the digest.
+  `status` compares the running and the staged Cargo executable with their digests.
+- The tool never falls back by itself. A native executable that fails stays the choice until someone
+  runs `use DIR cargo` and starts the server again.
+- `use` replaces the file in one step. A running server keeps its own executable until it is
+  restarted.
+- The server's log, before anything is loaded, and the engine dialog of the web page name the version, the
+  commit and, for a native build, `OpenRattle, unproved link`.
+
+## Cargo features of a release
+
+The feature `release` in `gaudium/Cargo.toml` is the only list of the features a release is built
+with. CI builds with `--features release`, and `tools/rattle/native gaudium` reads the same list
+and records the result by package under `features` in its JSON build record. A feature that the
+native build cannot take, for example one that adds an optional package, stops that build with the
+feature's name. `tools/tests/test_native.py` compares the native set with the one Cargo resolves.
 
 ## Cargo features of a release
 
