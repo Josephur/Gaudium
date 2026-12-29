@@ -907,6 +907,7 @@ fn lane_progress_trace_through_reuse_and_failed_verification() {
     lanes.clear(&mut card);
     assert_eq!(card.steer.active_doses(), &[0.0, 0.0]);
     assert_eq!(card.readers.reading, [false, false]);
+    card.live.flush_for_test();
     let record = crate::json::parse_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(record.get("requests_running").and_then(|v| v.as_u64()), Some(0));
     assert_eq!(record.get("outcome").and_then(|v| v.as_str()), Some("error"));
@@ -983,6 +984,7 @@ fn concurrent_client_cancellation_and_slot_reuse_reach_the_live_record() {
         assert!(result.refused.is_empty());
         assert_eq!(result.dones.len(), cancel.len());
         assert!(result.dones.iter().all(|(i, r)| cancel.contains(i) && r.stopped_by_cancel));
+        card.live.flush_for_test();
         let record = crate::json::parse_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(expected));
     };
