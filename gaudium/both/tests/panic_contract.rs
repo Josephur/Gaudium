@@ -243,9 +243,10 @@ fn trigger_panic(kind: &str) -> ! {
     }
 }
 
+/// Waits for a file with content: the other process creates it a moment before it writes the text.
 fn until(path: &Path, timeout: Duration) {
     let start = Instant::now();
-    while !path.exists() {
+    while !path.metadata().is_ok_and(|m| m.len() > 0) {
         assert!(start.elapsed() < timeout, "timed out waiting for {}", path.display());
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1380,7 +1381,7 @@ fn test_unconfirmed_drain_holds_process() {
         "process exited while mock card was still open"
     );
     // Release the mock card and verify the process exits promptly with EXIT_NOT_IN_ORDER.
-    fs::write(dir.path().join("freed"), "").unwrap();
+    fs::write(dir.path().join("freed"), "1").unwrap();
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
