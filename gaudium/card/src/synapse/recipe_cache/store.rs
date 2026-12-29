@@ -3,9 +3,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
-use crate::synapse::placement;
 use super::sha256::Sha256;
 
 // ============================================================================
@@ -67,7 +66,6 @@ pub(super) fn file_sha256(path: &Path) -> io::Result<String> {
 #[derive(Debug, Clone)]
 pub struct RecipeCache {
     root: Option<PathBuf>,
-    required_writes: bool,
 }
 
 impl RecipeCache {
@@ -76,7 +74,6 @@ impl RecipeCache {
             Ok(v) if v.eq_ignore_ascii_case("off") || v.trim().is_empty() => Self::disabled(),
             Ok(v) => Self {
                 root: Some(PathBuf::from(v)),
-                required_writes: false,
             },
             Err(_) => Self::disabled(),
         }
@@ -85,22 +82,11 @@ impl RecipeCache {
     pub fn at_dir(dir: impl AsRef<Path>) -> Self {
         Self {
             root: Some(dir.as_ref().to_path_buf()),
-            required_writes: false,
         }
     }
 
     pub fn disabled() -> Self {
-        Self { root: None, required_writes: false }
-    }
-
-    /// The explicit off-card build must report a recipe it could not publish.
-    pub fn for_offcard_build(mut self, build: bool) -> Self {
-        self.required_writes = build && self.is_enabled() && placement::dir().is_none();
-        self
-    }
-
-    pub(in crate::synapse) fn requires_writes(&self) -> bool {
-        self.required_writes
+        Self { root: None }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -189,32 +175,16 @@ impl RecipeCache {
         Self::try_shard(&dir, shard)
     }
 
-    /// The off-card builder can give another writer a short head start.
-    /// Each attempt is nonblocking and the deadline bounds its total lock wait.
-    pub(in crate::synapse) fn compile_lock_until(
-        &self,
-        fp: &str,
-        deadline: Instant,
-        stopping: impl Fn() -> bool,
-    ) -> io::Result<Option<CompileLock>> {
-        while !stopping() {
-            if let Some(writer) = self.try_compile_lock(fp)? {
-                return Ok(Some(writer));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(25)));
-        }
-        Ok(None)
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub(in crate::synapse) fn test_compile_lock(&self, fp: &str) -> CompileLock {
-        self.compile_lock_until(fp, Instant::now() + Duration::from_secs(5), || false)
-            .expect("writer lock I/O")
-            .expect("writer shard should become available")
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(writer) = self.try_compile_lock(fp).expect("writer lock I/O") {
+                return writer;
+            }
+            assert!(std::time::Instant::now() < deadline, "writer shard should become available");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 
     fn try_shard(dir: &Path, shard: u8) -> io::Result<Option<CompileLock>> {

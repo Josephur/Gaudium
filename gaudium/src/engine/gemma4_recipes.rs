@@ -1,20 +1,14 @@
-//! The decoder's prefill recipes a request launches, and `--build-cache` (child module of
-//! `gemma4`).
+//! The decoder's prefill recipes a request launches (child module of `gemma4`).
 //!
 //! A load compiles the recipes every request needs (the readout head, the first decode step, the
 //! drafter's first steps, the image path at its largest size). Other recipes depend on a
 //! request: the rows of its last prefill tile, the tiles that hold image rows, the units of
 //! two-way image blocks, the chunk count its context reaches, the patch count of each image.
-//! They compile on first use. The prefill picks them through the functions below, and so does
-//! `--build-cache`, which compiles them for the requests on its command line without the card.
+//! They compile on first use. The prefill picks them through the functions below.
 
-use std::collections::BTreeSet;
-
-use super::units::{plan_unit, split_tiles, text_tile_at, Tile, VisLoad, VisRecipe};
+use super::units::{Tile, VisRecipe};
 use super::vision::graphs::build_embed_vis_graph;
-use super::vision::run::G4Vision;
 use super::*;
-use crate::engine::BuildRequest;
 use crate::verified::{g4u_embed_image, g4u_layer_plain, ikv_feat_row};
 
 /// A recipe of the decoder's prefill, by kind and tile rows.
@@ -35,19 +29,6 @@ pub(super) enum PfRecipe {
 /// recipe serves every chunk count.
 pub(super) fn layer_key(kind: G4LayerKind, t: u64, nch: u64) -> (G4LayerKind, u64, u64) {
     (kind, t, if kind.is_global() { nch } else { 0 })
-}
-
-impl PfRecipe {
-    /// The key a load keeps the recipe under (`layer_key` for a layer).
-    fn key(self) -> Self {
-        match self {
-            Self::Layer(kind, t, nch) => {
-                let (k, t, n) = layer_key(kind, t, nch);
-                Self::Layer(k, t, n)
-            }
-            r => r,
-        }
-    }
 }
 
 /// Chunks of the global caches a prefill tile that ends at row `end` reads (the verified
@@ -123,257 +104,34 @@ pub(super) fn pf_graph(
 
 pub(in crate::engine) use crate::engine::graph_shared::step_buckets;
 
-/// Every `(tile width, chunks)` a text prefill of a prompt of up to `max_ctx` rows runs, by the
-/// prefill's own tile picker (`text_tile_at`, `tile_chunks`).
-pub(super) fn text_tile_keys(max_ctx: u64, tile: u64, max_chunks: u64) -> BTreeSet<(u64, u64)> {
-    crate::engine::prefill_shapes::every_prompt(
-        max_ctx,
-        crate::engine::prefill_shapes::Starts::Zero { cap: tile },
-        |pos, left| {
-            let (rows, t) = text_tile_at(pos, left, tile, max_ctx, true);
-            (rows, (t, tile_chunks(pos + t, max_chunks)))
-        },
-    )
-}
-
-/// A text prompt's tiles as the prefill runs them: each tile's first row and width (a padded tail
-/// is wider than the rows it takes).
-fn text_tiles(len: u64, tile: u64, max_ctx: u64) -> Vec<Tile> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < len {
-        let (rows, t) = text_tile_at(pos, len - pos, tile, max_ctx, true);
-        out.push(Tile { pos, t });
-        pos += rows;
-    }
-    out
-}
-
-/// What the decoder's prefill planning of a request needs to know.
-pub(super) struct PrefillShape<'a> {
-    pub kinds: &'a [G4LayerKind],
-    pub tile: u64,
-    /// The context (a text prompt's last tile is padded when the padding fits in it).
-    pub max_ctx: u64,
-    pub max_chunks: u64,
-    /// The image path's decoder side and the pad id of image rows (`None`: text only).
-    pub vis: Option<(&'a VisLoad, i32)>,
-}
-
-/// The prefill recipes of one request: every tile's embedding and layer recipes, the units of
-/// its two-way image blocks, and the final norm over its last tile. Added to `out`; the tile
-/// rows go to `rows` (a block drafter's context pass covers each tile).
-pub(super) fn request_recipes(
-    s: &PrefillShape,
-    prompt: &[i32],
-    has_images: bool,
-    out: &mut BTreeSet<PfRecipe>,
-    rows: &mut BTreeSet<u64>,
-) -> Result<(), String> {
-    let tiles = if has_images {
-        split_tiles(prompt.len() as u64, s.tile)
-    } else {
-        text_tiles(prompt.len() as u64, s.tile, s.max_ctx)
-    };
-    let Some(last) = tiles.last() else {
-        return Ok(());
-    };
-    out.insert(PfRecipe::Final(last.t));
-    match (has_images, s.vis) {
-        (false, _) => {
-            for tl in &tiles {
-                out.insert(embed_recipe(false, tl.t));
-                out.extend(layer_recipes(s.kinds, tl.t, tile_chunks(tl.end(), s.max_chunks), false));
-                rows.insert(tl.t);
-            }
-        }
-        (true, Some((vl, pad))) => {
-            let blocks = super::vision::run::pad_runs(prompt, pad);
-            let fidx = super::vision::run::feature_rows(prompt.len(), &blocks);
-            let mut i = 0usize;
-            while i < tiles.len() {
-                let u = plan_unit(&tiles, &blocks, i, vl.bidir, vl.unit_tiles)?;
-                for &j in &u.tiles {
-                    let tl = tiles[j];
-                    out.insert(embed_recipe(tile_has_image(&fidx, tl), tl.t));
-                    out.extend(layer_recipes(s.kinds, tl.t, tile_chunks(tl.end(), s.max_chunks), u.two_way));
-                }
-                i = u.next;
-            }
-        }
-        (true, None) => return Err("a request with images for a load without image input".into()),
-    }
-    Ok(())
-}
-
-/// What a `--build-cache` run compiles beside the load's own recipes.
-pub(super) struct BuildCtx<'a> {
-    pub api: &'a Arc<SynapseApi>,
-    pub cache: &'a RecipeCache,
-    pub driver: &'a str,
-    pub dims: &'a G4Dims,
-    pub max_ctx: u64,
-    pub max_chunks: u64,
-    pub tile: u64,
-    pub elf: &'a [(String, String)],
-    /// Sampler kernel fingerprints when the on-card sampler is available (`None`: host sampler).
-    pub samp_elf: Option<&'a [(String, String)]>,
-    pub vision: Option<(&'a G4Vision, &'a VisLoad)>,
-    pub specrt: Option<&'a spec::G4SpecRt>,
-    pub lane_plan: Option<&'a lanes_rt::G4LanePlan>,
-    pub spec_cfg: Option<&'a spec::G4SpecCfg>,
-    /// The shared workspace the load plans (a further recipe that needs more is reported).
-    pub ws_bytes: u64,
-    pub verbose: bool,
-}
-
-/// `--build-cache`: compiles into the recipe cache the recipes a load of this configuration
-/// compiles on first use, without the card:
-/// - the decode steps of every chunk bucket (the plain step, and a drafter's steps and first
-///   blocks);
-/// - the full-tile prefill recipes of every chunk count (and the two-way image recipes of a full
-///   tile);
-/// - the recipes of the given requests: their last tiles, their image tiles and units, the image
-///   path at their images' sizes.
-pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(), String> {
-    let t0 = Instant::now();
-    let d = c.dims;
-    let kinds = d.kinds();
-    let shape = PrefillShape {
-        kinds: &kinds,
-        tile: c.tile,
-        max_ctx: c.max_ctx,
-        max_chunks: c.max_chunks,
-        vis: c.vision.map(|(v, vl)| (vl, v.spec().image_token_id)),
-    };
-    let mut pf: BTreeSet<PfRecipe> = BTreeSet::new();
-    let mut rows: BTreeSet<u64> = BTreeSet::new();
-    // the configuration: full tiles at every chunk count
-    pf.insert(PfRecipe::Final(c.tile));
-    pf.insert(embed_recipe(false, c.tile));
-    rows.insert(c.tile);
-    for nch in 1..=c.max_chunks {
-        pf.extend(layer_recipes(&kinds, c.tile, nch, false));
-        if let Some((_, vl)) = c.vision {
-            pf.insert(embed_recipe(true, c.tile));
-            if vl.bidir {
-                pf.extend(layer_recipes(&kinds, c.tile, nch, true));
-            }
-        }
-    }
-    // the requests
-    let mut sizes: BTreeSet<u64> = BTreeSet::new();
-    for r in requests {
-        request_recipes(&shape, r.prompt, !r.images.is_empty(), &mut pf, &mut rows)?;
-        if let Some((v, _)) = c.vision {
-            sizes.extend(r.images.iter().map(|im| v.image_rows(im)));
-        }
-    }
-    // every text tile a prompt runs: the ladder widths at each chunk count, and the smaller
-    // ladder tiles a tail at the context's end splits into (`text_tile_at`)
-    let ready = text_tile_keys(c.max_ctx, c.tile, c.max_chunks);
-    for &(t, nch) in &ready {
-        pf.insert(embed_recipe(false, t));
-        pf.insert(PfRecipe::Final(t));
-        pf.extend(layer_recipes(&kinds, t, nch, false));
-        rows.insert(t);
-    }
-    let (mut hits, mut built, mut ws) = (0u64, 0u64, 0u64);
-    let mut note = |r: &CompiledRecipe| {
-        if r.from_cache {
-            hits += 1;
-        } else {
-            built += 1;
-        }
-        ws = ws.max(r.ws_size);
-        if c.verbose {
-            eprintln!("[gaudium] recipe {} cache_hit={} ws={:.2} MiB", r.name, r.from_cache, mib(r.ws_size));
-        }
-    };
-    let compile = |gb: GraphBuilder, what: &str| -> Result<CompiledRecipe, String> {
-        gb.compile(Arc::clone(c.api), c.cache, c.driver)
-            .map_err(|e| format!("compile {what}: {e}"))
-    };
-    let vis_elf = c.vision.map(|(v, _)| (v.geo.feat_cols, v.elf()));
-    let mut seen: BTreeSet<PfRecipe> = BTreeSet::new();
-    for &r in &pf {
-        if seen.insert(r.key()) {
-            note(&compile(pf_graph(d, c.max_ctx, c.elf, vis_elf, r)?, &format!("{r:?}"))?);
-        }
-    }
-    let buckets = step_buckets(c.max_chunks);
-    for &b in &buckets {
-        note(&compile(build_step_graph(d, c.max_ctx, b, c.elf), &format!("decode step ({b} chunks)"))?);
-    }
-    if let Some(self_elf) = c.samp_elf {
-        note(&compile(build_head_samp_graph(d, self_elf), "sampled head")?);
-        for &b in &buckets {
-            note(&compile(
-                build_step_samp_graph(d, c.max_ctx, b, self_elf),
-                &format!("sampled decode step ({b} chunks)"),
-            )?);
-        }
-    }
-    if let Some(rt) = c.specrt {
-        let rows: Vec<u64> = rows.iter().copied().collect();
-        spec::build_cache_recipes(rt, d, c.max_ctx, &buckets, &rows, c.api, c.cache, c.driver, &mut note)?;
-    }
-    if let Some(lp) = c.lane_plan {
-        lanes_rt::G4LaneRt::build_cache_recipes(
-            lp,
-            d,
-            c.spec_cfg,
-            c.max_ctx,
-            c.max_chunks,
-            c.api,
-            c.cache,
-            c.driver,
-            &mut note,
-        )?;
-    }
-    if let Some((v, _)) = c.vision {
-        for &n in &sizes {
-            for gb in v.geo.graphs(n, v.elf()) {
-                note(&compile(gb, &format!("vision recipe for {n}"))?);
-            }
-        }
-    }
-    eprintln!(
-        "[gaudium] build-cache: {} further recipes ({} prefill, {} decode buckets{}, {} image sizes): {hits} from the cache, {built} compiled ({:.1}s); largest workspace {:.2} MiB (the load plans {:.2} MiB)",
-        hits + built,
-        seen.len(),
-        buckets.len(),
-        if c.specrt.is_some() { " with the drafter's" } else { "" },
-        sizes.len(),
-        t0.elapsed().as_secs_f64(),
-        mib(ws),
-        mib(c.ws_bytes)
-    );
-    // (an image prompt's units are keyed by the image blocks they hold: the requests above)
-    crate::engine::prefill_shapes::report("gemma4 text", c.max_ctx, ready.len(), &[]);
-    if ws > c.ws_bytes {
-        eprintln!(
-            "[gaudium] build-cache: a further recipe needs a workspace of {ws} bytes, more than the {} bytes the load plans: a request that launches it is refused",
-            c.ws_bytes
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::units::text_tile_at;
     use super::*;
+    use std::collections::BTreeSet;
 
-    /// The key set is every `(width, chunks)` a text prefill runs: each prompt's tiles, for every
-    /// length up to the context. Every width is a ladder width or a smaller ladder piece of a tail
-    /// at the context's end (the build compiles them all); a padded tile takes exactly the
-    /// prompt's rows, ends inside the context, and is the narrowest ladder width that holds them.
+    /// A text prompt's tiles as the prefill runs them: each tile's first row and width (a padded
+    /// tail is wider than the rows it takes).
+    fn text_tiles(len: u64, tile: u64, max_ctx: u64) -> Vec<Tile> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < len {
+            let (rows, t) = text_tile_at(pos, len - pos, tile, max_ctx, true);
+            out.push(Tile { pos, t });
+            pos += rows;
+        }
+        out
+    }
+
+    /// The tiles of a text prompt, for every length up to the context. Every width is a ladder
+    /// width or a smaller ladder piece of a tail at the context's end; a padded tile takes exactly
+    /// the prompt's rows, ends inside the context, and is the narrowest ladder width that holds
+    /// them.
     #[test]
-    fn text_tile_keys_are_every_tile_a_prompt_runs() {
-        for (max_ctx, tile, max_chunks) in [(2 * G4_CHUNK, 256u64, 2u64), (3 * G4_CHUNK, 128, 3), (G4_CHUNK, 200, 1)] {
-            let keys = text_tile_keys(max_ctx, tile, max_chunks);
+    fn a_text_prompt_runs_a_handful_of_ladder_widths() {
+        for (max_ctx, tile) in [(2 * G4_CHUNK, 256u64), (3 * G4_CHUNK, 128), (G4_CHUNK, 200)] {
             let ladder = |t: u64| crate::engine::prefill_shapes::padded_width(t, tile, u64::MAX) == t;
-            let mut run = BTreeSet::new();
+            let mut widths = BTreeSet::new();
             for len in 1..=max_ctx {
                 let mut pos = 0;
                 for tl in text_tiles(len, tile, max_ctx) {
@@ -389,18 +147,13 @@ mod tests {
                         assert!(pos + crate::engine::prefill_shapes::padded_width(left, tile, u64::MAX) > max_ctx);
                         assert!(crate::engine::prefill_shapes::is_ladder_width(tl.t, tile), "len {len}: {tl:?}");
                     }
-                    let k = (tl.t, tile_chunks(tl.end(), max_chunks));
-                    assert!(keys.contains(&k), "len {len}: {k:?}");
-                    run.insert(k);
+                    widths.insert(tl.t);
                     pos += rows;
                 }
                 assert_eq!(pos, len);
             }
-            assert_eq!(keys, run);
             // a prompt's tails are a handful of widths, not one per row count
-            let widths: BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
             assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64 + 3, "{widths:?}");
-            assert!(widths.iter().all(|&t| crate::engine::prefill_shapes::is_ladder_width(t, tile)));
         }
     }
 
@@ -455,47 +208,17 @@ mod tests {
     }
 
     #[test]
-    fn a_text_request_takes_its_tiles_and_its_last_tile_s_final_norm() {
-        let kinds = [G4LayerKind::Sliding, G4LayerKind::Global];
-        let s = PrefillShape {
-            kinds: &kinds,
-            tile: 256,
-            max_ctx: 2 * G4_CHUNK,
-            max_chunks: 2,
-            vis: None,
-        };
-        let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());
-        request_recipes(&s, &vec![7; 300], false, &mut out, &mut rows).unwrap();
+    fn a_text_tail_pads_up_the_ladder_or_splits_at_the_contexts_end() {
+        let widths = |len, max_ctx| text_tiles(len, 256, max_ctx).iter().map(|tl| tl.t).collect::<Vec<_>>();
         // the 44-row tail runs at the ladder's 64
-        let want: BTreeSet<PfRecipe> = [
-            PfRecipe::Embed(256),
-            PfRecipe::Embed(64),
-            PfRecipe::Layer(G4LayerKind::Sliding, 256, 1),
-            PfRecipe::Layer(G4LayerKind::Global, 256, 1),
-            PfRecipe::Layer(G4LayerKind::Sliding, 64, 1),
-            PfRecipe::Layer(G4LayerKind::Global, 64, 1),
-            PfRecipe::Final(64),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(out, want);
-        assert_eq!(rows, [64, 256].into_iter().collect());
+        assert_eq!(widths(300, 2 * G4_CHUNK), [256, 64]);
         // a tile past the first chunk reads two
-        let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());
-        request_recipes(&s, &vec![7; 4097], false, &mut out, &mut rows).unwrap();
-        assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 8, 2)));
-        assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 256, 1)));
-        assert!(out.contains(&PfRecipe::Final(8)));
+        let tiles = text_tiles(4097, 256, 2 * G4_CHUNK);
+        assert_eq!(tiles.iter().map(|tl| tile_chunks(tl.end(), 2)).collect::<Vec<_>>(), [vec![1; 16], vec![2]].concat());
+        assert_eq!(tiles.last().unwrap().t, 8);
         // a tail whose padding would pass the context splits into smaller ladder tiles (31 tiles,
         // then 153 rows with 156 rows of room: 128, 16, 8 and 1 rows)
-        let s = PrefillShape { max_ctx: 2 * G4_CHUNK - 100, ..s };
-        let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());
-        request_recipes(&s, &vec![7; 2 * G4_CHUNK as usize - 103], false, &mut out, &mut rows).unwrap();
-        assert!(out.contains(&PfRecipe::Final(1)));
-        for t in [128, 16, 8, 1] {
-            assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, t, 2)), "{t}");
-        }
-        assert!(!out.iter().any(|r| matches!(r, PfRecipe::Final(t) if *t != 1)));
+        assert_eq!(widths(2 * G4_CHUNK - 103, 2 * G4_CHUNK - 100), [vec![256; 31], vec![128, 16, 8, 1]].concat());
     }
 
     #[test]
@@ -511,8 +234,8 @@ mod tests {
         );
         assert_eq!(layer_recipes(&kinds, 64, 3, false).len(), 2);
         // a sliding layer is kept under one key whatever the chunk count
-        assert_eq!(PfRecipe::Layer(G4LayerKind::Sliding, 8, 5).key(), PfRecipe::Layer(G4LayerKind::Sliding, 8, 0));
-        assert_eq!(PfRecipe::Layer(G4LayerKind::Global, 8, 5).key(), PfRecipe::Layer(G4LayerKind::Global, 8, 5));
+        assert_eq!(layer_key(G4LayerKind::Sliding, 8, 5), layer_key(G4LayerKind::Sliding, 8, 0));
+        assert_eq!(layer_key(G4LayerKind::Global, 8, 5), (G4LayerKind::Global, 8, 5));
     }
 
     #[test]

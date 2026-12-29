@@ -1534,61 +1534,6 @@ impl IkVision {
         Ok(ws)
     }
 
-    /// Compiles additional off-card cache buckets (`cache_sizes` in patch counts) and vision-aware
-    /// text embedding graphs (`build_text_embed_graph`) for `--build-cache`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile_offcard(
-        &self,
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver: &str,
-        cache_sizes: &[u64],
-        req_token_counts: &[u64],
-        text: &IkDims,
-        tiles: &[u64],
-        elf_hashes: &[(String, String)],
-        verbose: bool,
-    ) -> Result<u64, String> {
-        let d = &self.plan.d;
-        let mut ws = 0u64;
-        let mut buckets: Vec<u64> = self.precompile.clone();
-        for &p in cache_sizes {
-            let need = p / d.ppt();
-            if let Some(rung) = ikv_round(need) {
-                let b = ikv_bucket(need, rung, self.plan.cap);
-                if b > 0 {
-                    buckets.push(b);
-                }
-            }
-        }
-        for &need in req_token_counts {
-            if let Some(rung) = ikv_round(need) {
-                let b = ikv_bucket(need, rung, self.plan.cap);
-                if b > 0 {
-                    buckets.push(b);
-                }
-            }
-        }
-        buckets.sort_unstable();
-        buckets.dedup();
-        for b in buckets {
-            if !self.sets.contains_key(&b) {
-                let (e, k, m) = self.compile_bucket(api, cache, driver, b, verbose)?;
-                ws = ws.max(e.ws_size).max(k.ws_size).max(m.ws_size);
-            }
-        }
-        for &t in tiles {
-            if t > 0 {
-                let gb = build_text_embed_graph(text, self.plan.feat_cols, t, elf_hashes);
-                let r = gb
-                    .compile(Arc::clone(api), cache, driver)
-                    .map_err(|e| format!("compile image embed T={t}: {e}"))?;
-                ws = ws.max(r.ws_size);
-            }
-        }
-        Ok(ws)
-    }
-
     fn compile_bucket(
         &self,
         api: &Arc<SynapseApi>,
