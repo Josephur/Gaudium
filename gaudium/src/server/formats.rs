@@ -182,6 +182,30 @@ fn choice_of(cfg: &ServerConfig, id: &str, l: &Loaded) -> Choice {
     Choice { weights: l.weights, cache: l.cache, drafter, draft_fp8: l.draft_fp8 }
 }
 
+/// Whether two drafter selections refer to the same drafter, resolving symlinks and relative
+/// spellings only when raw path equality differs (so equal paths incur no filesystem I/O).
+// TODO(rusty-bends-overhaul): equivalent canonical drafter paths compare equal everywhere in
+// format resolution and admission, while distinct files or missing paths never conflate.
+fn same_drafter(a: &Drafter, b: &Drafter) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Drafter::File(pa), Drafter::File(pb)) => {
+            pa.canonicalize().ok().is_some_and(|ca| pb.canonicalize().ok() == Some(ca))
+        }
+        _ => false,
+    }
+}
+
+/// Whether two complete format choices match, comparing drafter paths by [`same_drafter`].
+fn choices_match(a: &Choice, b: &Choice) -> bool {
+    a.weights == b.weights
+        && a.cache == b.cache
+        && a.draft_fp8 == b.draft_fp8
+        && same_drafter(&a.drafter, &b.drafter)
+}
+
 /// `cfg` with model `id` in the formats of `choice`. Only what differs from the start's own options is
 /// changed, so the formats of the start leave them exactly as they were. When the start's own options are
 /// not loadable on their own (for example FP8 without a scale table under a card queue), `choice` is still
@@ -207,7 +231,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
             }
         })
         .ok();
-    if from.as_ref() == Some(choice) {
+    if from.as_ref().is_some_and(|f| choices_match(f, choice)) {
         return Ok(cfg);
     }
     let (_, shape) = shape_of(&cfg, id)?;
@@ -246,17 +270,8 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     } else {
         Drafter::None
     };
-    let same_drafter = {
-        let base = from.as_ref().map_or(&start_drafter, |f| &f.drafter);
-        *base == choice.drafter
-            || match (base, &choice.drafter) {
-                (Drafter::File(a), Drafter::File(b)) => {
-                    a.canonicalize().ok().is_some_and(|ca| b.canonicalize().ok() == Some(ca))
-                }
-                _ => false,
-            }
-    };
-    if !same_drafter {
+    let unchanged_drafter = same_drafter(from.as_ref().map_or(&start_drafter, |f| &f.drafter), &choice.drafter);
+    if !unchanged_drafter {
         (o.draft_model, o.own_mtp) = match &choice.drafter {
             Drafter::None => (None, false),
             Drafter::Own => (None, true),
@@ -278,7 +293,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     let o = options_of(&mut cfg, id);
     if !chosen {
         o.draft_fp8 = None;
-    } else if from.as_ref().is_none_or(|f| (f.weights, &f.drafter, f.draft_fp8) != (choice.weights, &choice.drafter, choice.draft_fp8)) {
+    } else if from.as_ref().is_none_or(|f| (f.weights, f.draft_fp8) != (choice.weights, choice.draft_fp8) || !same_drafter(&f.drafter, &choice.drafter)) {
         o.draft_fp8 = choice.draft_fp8;
     }
     Ok(cfg)
@@ -341,7 +356,7 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
 }
 
 fn same_choice(got: &Choice, kind: Option<Kind>, choice: &Choice) -> Result<(), Refusal> {
-    if *got == *choice {
+    if choices_match(got, choice) {
         Ok(())
     } else {
         Err(Refusal::Other(format!("The engine would load {} instead.", label(got, kind))))
@@ -875,7 +890,11 @@ fn option_json(o: &Opt, part: Part, screen: &Screen) -> String {
 /// `choice`, when its drafter is one of `drafters`: a path of the client's is read only when this server found
 /// that folder itself.
 fn offered(choice: Choice, drafters: &[Drafter]) -> Result<Choice, String> {
-    if drafters.contains(&choice.drafter) { Ok(choice) } else { Err("This drafter is not one of this model's. Choose one of the drafters shown.".into()) }
+    if let Some(found) = drafters.iter().find(|d| same_drafter(d, &choice.drafter)) {
+        Ok(Choice { drafter: found.clone(), ..choice })
+    } else {
+        Err("This drafter is not one of this model's. Choose one of the drafters shown.".into())
+    }
 }
 
 /// The formats nearest to `now` (without: those model `id` is set to) that a DFusion file with `needs` was

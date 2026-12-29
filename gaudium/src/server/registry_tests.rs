@@ -2335,5 +2335,132 @@ mod direct_binding {
             assert_eq!(own.draft_model.as_deref(), expected_model);
             assert_eq!(own.draft_beside, None, "changing primary drafter must clear draft_beside");
         }
+
+        // Canonical path equivalence: `--draft-model` via symlink while saved/requested BF16 choice
+        // names the real assistant directory (and vice versa) must admit and preserve `draft_beside`,
+        // while a genuinely different assistant directory must switch `draft_model` and clear `draft_beside`.
+        #[cfg(unix)]
+        {
+            let link_assistant = root.0.join("models/current-assistant");
+            std::os::unix::fs::symlink(&assistant, &link_assistant).unwrap();
+            let other_assistant = root.0.join("models/other-assistant");
+            write_checkpoint(&other_assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+
+            let mut link_cfg = cfg.clone();
+            link_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.draft_model =
+                Some(link_assistant.clone());
+
+            // 1. Restore saved BF16 naming the real directory when `--draft-model` is a symlink.
+            let saved_real = format!(
+                "{base_line}\n{{\"formats\":{same_primary},\"id\":\"gemma\"}}\n"
+            );
+            publish(&reg, "active", &saved_real).unwrap();
+            let mut restored_link = link_cfg.clone();
+            let mut sel_link = of();
+            assert_eq!(restore_from_with(&mut restored_link, &reg, Some(&mut sel_link)), Ok(false));
+            let own = &restored_link.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+            assert_eq!(own.draft_model.as_deref(), Some(link_assistant.as_path()));
+            assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+            assert_eq!(own.formats_lost, None);
+
+            // 2. Live registration naming the real directory when `--draft-model` is a symlink.
+            let link_lines = register_with_capacity(
+                &link_cfg,
+                &reg,
+                &req,
+                Some(&mut of()),
+                req.get("formats"),
+                &[root.0.join("models")],
+                &|| Ok(()),
+                &|seen| {
+                    let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+                    assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+                    assert_eq!(own.draft_model.as_deref(), Some(link_assistant.as_path()));
+                    assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+                    Ok(Some(TEST_CARD_BYTES))
+                },
+            )
+            .unwrap();
+            assert_eq!(link_lines.lines().count(), 2, "{link_lines}");
+
+            // 3. Reverse direction: `--draft-model` is the real directory, saved BF16 names the symlink.
+            let saved_link = format!(
+                "{base_line}\n{{\"formats\":{{\"weights\":\"bf16\",\"keys\":\"bf16\",\"values\":\"bf16\",\"drafter\":\"{}\",\"draft\":\"bf16\"}},\"id\":\"gemma\"}}\n",
+                link_assistant.display()
+            );
+            publish(&reg, "active", &saved_link).unwrap();
+            let mut restored_real = cfg.clone();
+            let mut sel_real = of();
+            assert_eq!(restore_from_with(&mut restored_real, &reg, Some(&mut sel_real)), Ok(false));
+            let own = &restored_real.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+            assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
+            assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+            assert_eq!(own.formats_lost, None);
+
+            // 4. Usable BF16 default with symlink `--draft-model`: choosing the real directory leaves
+            // the start options untouched (`changed == false`) and preserves `draft_beside`.
+            let mut usable_link_cfg = link_cfg.clone();
+            usable_link_cfg.card_queue = None;
+            usable_link_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.precision =
+                Some(WeightPrecision::Bf16);
+            let same_lines = register_with_capacity(
+                &usable_link_cfg,
+                &reg,
+                &req,
+                Some(&mut of()),
+                req.get("formats"),
+                &[root.0.join("models")],
+                &|| Ok(()),
+                &|seen| {
+                    let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+                    assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+                    Ok(Some(TEST_CARD_BYTES))
+                },
+            )
+            .unwrap();
+            assert_eq!(same_lines.lines().count(), 1, "equivalent default path needs no extra format line: {same_lines}");
+
+            // 5. Genuinely different assistant directory (`other-assistant`): switches `draft_model`
+            // and clears `draft_beside`; an unoffered directory outside `roots` is refused.
+            let outside_assistant = root.0.join("elsewhere/outside-assistant");
+            write_checkpoint(&outside_assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+            let outside_req = json::parse_json(&base_line.replace(
+                '}',
+                &format!(
+                    r#","formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}}}"#,
+                    outside_assistant.display()
+                ),
+            ))
+            .unwrap();
+            assert!(
+                register_with_capacity(
+                    &link_cfg,
+                    &reg,
+                    &outside_req,
+                    Some(&mut of()),
+                    outside_req.get("formats"),
+                    &[root.0.join("models")],
+                    &|| Ok(()),
+                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                )
+                .unwrap_err()
+                .contains("not one of this model's")
+            );
+            let saved_other = format!(
+                "{base_line}\n{{\"formats\":{{\"weights\":\"bf16\",\"keys\":\"bf16\",\"values\":\"bf16\",\"drafter\":\"{}\",\"draft\":\"bf16\"}},\"id\":\"gemma\"}}\n",
+                other_assistant.display()
+            );
+            publish(&reg, "active", &saved_other).unwrap();
+            let mut restored_other = link_cfg;
+            let mut sel_other = of();
+            assert_eq!(restore_from_with(&mut restored_other, &reg, Some(&mut sel_other)), Ok(false));
+            let own = &restored_other.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+            assert_eq!(own.draft_model.as_deref(), Some(other_assistant.as_path()));
+            assert_eq!(own.draft_beside, None, "genuinely different assistant directory must clear draft_beside");
+            assert_eq!(own.formats_lost, None);
+        }
     }
 }
