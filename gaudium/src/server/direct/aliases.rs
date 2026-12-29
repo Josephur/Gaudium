@@ -1747,9 +1747,7 @@ fn measure_first_with(
             // Live calibration requires a real physical card capacity; optional `None` is only
             // for offline planning.
             if cap.is_none() {
-                return Err(format!(
-                    "Direct alias {id}: the card's HBM size is unknown: no card is on this machine, or it is resetting"
-                ));
+                return Err(format!("Direct alias {id}: {}", crate::engine::direct_hbm::NO_CARD));
             }
             check_calibration_plan(&engine, id, cap).map_err(Refusal::text)?;
             to_measure.push((id, h6, engine));
@@ -2491,8 +2489,11 @@ fn run_routed_server_inner(
             )
         })?;
         // (a wrong option is told first: it needs no card)
+        // TODO(rusty-bends-overhaul): every routed alias has readable physical HBM before
+        // the server reserves its listener, including aliases that use the default card.
         for (id, cap) in capacities {
-            cap.map_err(|e| format!("Direct alias {id}: {e}"))?;
+            cap.and_then(|bytes| bytes.ok_or_else(|| crate::engine::direct_hbm::NO_CARD.into()))
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
         }
         // Only a model on the graph runtime can use the vendor's decoder library.
         cfg.vdec.library &= cfg.models.iter().any(|m| {

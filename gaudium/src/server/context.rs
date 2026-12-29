@@ -94,6 +94,7 @@ pub(super) fn cards_well_formed(cfg: &ServerConfig, id: &str) -> bool {
 /// placement (never another alias's `--cards` list), takes the minimum when `id` spans cards,
 /// validates launcher substitutions (`{module}`) for every selected card of seat-launched families,
 /// and refuses any missing, unknown, duplicate, or unreadable selected card before device open.
+/// Default discovery on a cardless host returns `None`. Callers that serve a Direct alias require a size.
 // TODO(rusty-bends-overhaul): capacity resolution for `id` depends only on `id`'s own placement.
 pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, String> {
     if cfg.mock_engine.is_some() {
@@ -114,11 +115,7 @@ pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, 
             }
             Ok(Some(dram))
         }
-        // TODO(rusty-bends-overhaul): live alias admission requires a readable capacity
-        // for the selected card, including the implicit default.
-        None => crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::Placement::Default)?
-            .map(Some)
-            .ok_or_else(|| "the default card's HBM size is unknown (no card found)".into()),
+        None => crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::Placement::Default),
     }
 }
 

@@ -289,7 +289,7 @@ pub(crate) fn resolve_limit_with(
     probes: &Probes<'_>,
 ) -> Result<u64, String> {
     let dram = resolve_card_dram_with(placement, probes)?
-        .ok_or_else(|| format!("{UNKNOWN}: no card is on this machine, or it is resetting"))?;
+        .ok_or(NO_CARD)?;
     Ok(apply_cap(limit_of(dram), user_cap))
 }
 
@@ -527,6 +527,7 @@ pub(crate) fn limit() -> Result<u64, String> {
 }
 
 const UNKNOWN: &str = "the card's HBM size is unknown";
+pub(crate) const NO_CARD: &str = "the card's HBM size is unknown: no card is on this machine, or it is resetting";
 
 /// `session`, just opened, if it is on the card whose memory [`check_free`] asked for. The driver's
 /// library opens the first card that is free, which on a machine with several need not be the one
