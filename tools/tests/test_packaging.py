@@ -96,20 +96,21 @@ class Packaging(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def package(self, *options, **env):
+    def package(self, *options, builder="cargo", **env):
         out = self.root / "out"
-        done = subprocess.run([self.checkout / "packaging/package-release.sh", "--sdk-version", "1.24.2-481", "--out", out, *options],
+        done = subprocess.run([self.checkout / "packaging/package-release.sh", "--sdk-version", "1.24.2-481", "--out", out,
+                               *(["--builder", builder] if builder else []), *options],
                               env={**os.environ, **env}, capture_output=True, text=True, timeout=120)
-        return done, out / f"{NAME}.tar.gz"
+        return done, out / f"{NAME}-cargo.tar.gz"
 
     @staticmethod
     def contents(archive):
         with tarfile.open(archive) as tar:
-            return {m.name.removeprefix(NAME + "/"): tar.extractfile(m).read() for m in tar if m.isfile()}
+            return {m.name.partition("/")[2]: tar.extractfile(m).read() for m in tar if m.isfile()}
 
 
 class CargoArchive(Packaging):
-    def test_the_ordinary_archive_is_the_default_and_holds_every_licence_it_names(self):
+    def test_the_cargo_archive_says_what_it_is_and_holds_every_licence_it_names(self):
         done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"))
         self.assertEqual(done.returncode, 0, done.stderr)
         files = self.contents(archive)
@@ -120,8 +121,12 @@ class CargoArchive(Packaging):
         self.assertRegex(info, r"(?m)^builder +cargo: Built with Cargo and Rust\.$")
         self.assertRegex(info, r"(?m)^processor +any x86-64 ")
         self.assertLessEqual(ORDINARY_ONLY, {line.split()[0] for line in info.splitlines() if line})
-        for word in ("unproved", "x86-64-v3", "sigill"):
-            self.assertNotIn(word, (info + files["INSTALL.md"].decode()).lower())
+        for word in ("unproved", "x86-64-v3"):
+            self.assertNotIn(word, info.lower())
+        install = files["INSTALL.md"].decode()
+        self.assertIn("This archive is: Built with Cargo and Rust.", install)
+        self.assertIn("- Any x86-64 processor.", install)
+        self.assertIn(f"tar -xzf {NAME}-cargo.tar.gz", install)
         self.assertNotIn("BUILD-RECORD.json", files)
         self.assertFalse([name for name in files if name.startswith("third_party/openrattle")])
         notices = files["THIRD_PARTY_NOTICES.md"].decode()
@@ -155,6 +160,9 @@ class CargoArchive(Packaging):
             self.assertEqual({float(line.split()[0]) for line in files}, {float(commit)})
 
     def test_a_native_binary_is_not_packed_as_an_ordinary_one(self):
+        done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"), builder=None)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("which is a cargo build, not the native build asked for", done.stderr)
         done, archive = self.package("--bin", self.binary(" (OpenRattle, unproved link)"))
         self.assertEqual(done.returncode, 1)
         self.assertIn("which is a native build, not the cargo build asked for", done.stderr)
@@ -198,7 +206,7 @@ class CargoArchive(Packaging):
         self.assertRegex(info, rf"(?m)^commit date +{date}$")
 
     def test_an_unknown_builder_is_refused(self):
-        done, _ = self.package("--builder", "other")
+        done, _ = self.package(builder="other")
         self.assertIn("--builder is cargo or native", done.stderr)
 
 
@@ -259,8 +267,7 @@ class NativeArchive(Packaging):
             record = build_record(self.engine, self.head)
         record["toolchain"]["source"]["commit"] = self.pinned
         manifest = self.engine.with_suffix(".json")
-        command = [self.checkout / "packaging/package-release.sh", "--builder", "native", "--bin", self.engine,
-                   "--sdk-version", "1.24.2-481"]
+        command = [self.checkout / "packaging/package-release.sh", "--bin", self.engine, "--sdk-version", "1.24.2-481"]
         env = {**os.environ, "RATTLE_HOME": str(self.home)}
 
         def package(out):
@@ -288,13 +295,15 @@ class NativeArchive(Packaging):
         self.assertNotIn(str(self.root), info)
         self.assertFalse(ORDINARY_ONLY & {line.split()[0] for line in info.splitlines() if line})
         for text in (install, (self.root / "one/RELEASE_NOTES.md").read_text()):
-            self.assertIn("**x86-64-v3** processor", text)
+            self.assertRegex(text, r"\*\*x86-64-v3\*\* processor")
             self.assertIn("unproved", text)
         # The same script and layout: only these files are added to those of the ordinary archive.
         self.engine.write_text(self.engine.read_text().replace(", OpenRattle, unproved link", ""))
-        command[1:3] = ["--builder", "cargo"]
+        command += ["--builder", "cargo"]
         self.assertEqual(package("ordinary").returncode, 0)
-        ordinary = self.contents(self.root / "ordinary" / f"{NAME}.tar.gz")
+        ordinary = self.contents(self.root / "ordinary" / f"{NAME}-cargo.tar.gz")
+        # One release carries both, under one text.
+        self.assertEqual(*((self.root / out / "RELEASE_NOTES.md").read_text() for out in ("one", "ordinary")))
         self.assertEqual({name for name in files if name not in ordinary},
                          {"BUILD-RECORD.json"} | {f"third_party/openrattle/{name}" for name in (
                              "LICENSE", "NOTICE", "NOTICE.repository", "library/third_party/one/LICENSE-MIT",

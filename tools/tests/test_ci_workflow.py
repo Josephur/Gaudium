@@ -113,6 +113,8 @@ def run_jobs(jobs, github, fails=()):
 
 @unittest.skipIf(yaml is None, "needs PyYAML")
 class WorkflowTests(unittest.TestCase):
+    VERSION_STEP = 'Version (a release tag must be "v" + the crate version, on a commit of main)'
+
     def setUp(self):
         self.workflow = load()
         self.jobs = self.workflow["jobs"]
@@ -180,11 +182,23 @@ class WorkflowTests(unittest.TestCase):
     def test_the_release_and_its_warnings_check_take_the_release_features(self):
         """Only gaudium/Cargo.toml lists them. tools/rattle/native reads the same list."""
         command, _ = self.step("build", "Release binary")["run"].splitlines()
-        self.assertRegex(command, r"^GAUDIUM_BUILD_COMMIT=\S+ packaging/engine\.py build$")
-        dry = subprocess.run(["packaging/engine.py", "command"], cwd=WORKFLOW.parents[2], check=True,
+        self.assertRegex(command, r"^GAUDIUM_BUILD_COMMIT=\S+ packaging/engine\.py build --builder cargo$")
+        dry = subprocess.run(["packaging/engine.py", "command", "--builder", "cargo"], cwd=WORKFLOW.parents[2], check=True,
                              capture_output=True, text=True).stdout
         self.assertEqual(dry, "cargo build --release --locked --features release\n")
         self.assertRegex(self.step("warnings", "Optional features")["run"], r" --features release,")
+
+    def test_the_cargo_build_is_named_and_a_tag_publishes_nothing_by_itself(self):
+        """The runner has no compiler for the native build, which is the release."""
+        for job in self.jobs.values():
+            for step in job["steps"]:
+                for line in step.get("run", "").splitlines():
+                    if re.search(r"packaging/(engine\.py|package-release\.sh)", line):
+                        self.assertIn(" --builder cargo", line)
+        self.assertIn('artifact="gaudium-$version-linux-x86_64-cargo"', self.step("build", self.VERSION_STEP)["run"])
+        creates = [step["run"] for job in self.jobs.values() for step in job["steps"] if "gh release" in step.get("run", "")]
+        self.assertEqual(len(creates), 1)
+        self.assertRegex(creates[0], r"gh release create .* --draft ")
 
     def test_the_archive_goes_through_the_artifact_store(self):
         steps = self.jobs["build"]["steps"]

@@ -5,7 +5,7 @@
   packaging/engine.py path [--builder B]               print where that builder puts the executable
   packaging/engine.py command [--builder B] [options]  print the command that `build` runs, one line, run in gaudium/
   packaging/engine.py build [--builder B] [options]    build the release executable, print its path last
-        native only: --sdk DIR, --cache DIR or --no-cache (see tools/rattle/native)
+        native only: --sdk DIR, --cache DIR or --no-cache (see tools/rattle/native), with RATTLE_HOME set
   packaging/engine.py stage DIR --cargo FILE [--native FILE] [--use B]
         put the executables of one commit into the release folder DIR and choose one
   packaging/engine.py use DIR B                        change the choice, `use DIR cargo` is the way back
@@ -35,9 +35,9 @@ sys.path.insert(0, str(ROOT / "tools/rattle"))
 import identity  # noqa: E402
 
 BUILDERS = ("cargo", "native")
-# The one place that decides what a release is built with. `native` needs the card qualification
-# of issue #974 first: its link is unproved and no served model has been compared on it.
-DEFAULT_BUILDER = "cargo"
+# The one place that decides what a release is built with. The card qualification of the native build is
+# in issue #974. Its link is unproved. `--builder cargo` is the other build of the same sources.
+DEFAULT_BUILDER = "native"
 
 VERSION = re.compile(r"gaudium (\d+\.\d+\.\d+) \(([0-9a-f]{12,40}(?:-[a-z]+)*)(, OpenRattle, unproved link)?\)")
 
@@ -59,6 +59,15 @@ def build_command(builder, options):
     return [str(ROOT / "tools/rattle/native"), "gaudium", *options]
 
 
+def check_inputs(options):
+    """Without the compiler a plain `build` ends here and names the other build, instead of choosing it."""
+    missing = [name for name, there in (("RATTLE_HOME", os.environ.get("RATTLE_HOME")),
+                                        ("--sdk", any(o.split("=")[0] == "--sdk" for o in options))) if not there]
+    if missing:
+        raise Refused(f"the native build needs {' and '.join(missing)}: the pinned OpenRattle checkout and the "
+                      "G2CFirm SDK build (docs/releasing.md). Without them: packaging/engine.py build --builder cargo")
+
+
 def build(builder, options):
     print(f"engine: building with {builder}", file=sys.stderr, flush=True)
     # The builder runs in another folder, where a relative CARGO_TARGET_DIR would name another place.
@@ -76,6 +85,15 @@ def check_processor(level, cpuinfo=Path("/proc/cpuinfo")):
     missing = sorted(identity.PROCESSOR_FLAGS[level] - set(flags))
     if missing:
         raise Refused(f"this processor is below {level}, it lacks {' '.join(missing)}: use the Cargo executable")
+
+
+def check_glibc(builder, answer):
+    """The loader's own refusal names every missing version, one per line."""
+    needs = [tuple(map(int, version.split("."))) for version in
+             re.findall(r"version `GLIBC_(\d+(?:\.\d+)+)' not found", answer)]
+    if needs:
+        raise Refused(f"the {builder} executable needs glibc {'.'.join(map(str, max(needs)))} or later, "
+                      f"and this system has {os.confstr('CS_GNU_LIBC_VERSION')}")
 
 
 def inspect(builder, binary):
@@ -96,6 +114,7 @@ def inspect(builder, binary):
         check_processor(info.get("processor"))
         facts.update(link=identity.NATIVE_LINK, processor=info["processor"], record_sha256=identity.sha256_file(record))
     answer = subprocess.run([binary.absolute(), "--version"], capture_output=True, text=True, timeout=60)
+    check_glibc(builder, answer.stderr)
     found = VERSION.fullmatch(answer.stdout.strip())
     if answer.returncode or not found:
         raise Refused(f"{binary} does not start or names no commit: exit {answer.returncode}, "
@@ -181,7 +200,7 @@ def choose(folder, state, builder):
 
 def stage(folder, sources, builder):
     if builder not in sources:
-        raise Refused(f"no {builder} executable was given")
+        raise Refused(f"no {builder} executable was given: give it with --{builder}, or choose with --use cargo")
     facts = {name: inspect(name, path) for name, path in sources.items()}
     if len({(fact["version"], fact["commit"]) for fact in facts.values()}) != 1:
         raise Refused("the executables come from different commits: "
@@ -249,6 +268,8 @@ def main():
     elif args.command == "command":
         print(shlex.join(build_command(args.builder, options)))
     elif args.command == "build":
+        if args.builder == "native":
+            check_inputs(options)
         build(args.builder, options)
     elif args.command == "stage":
         sources = {name: getattr(args, name) for name in BUILDERS if getattr(args, name)}

@@ -32,7 +32,9 @@ PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
 VIDEO = ("gaudium_video", "video/src/lib.rs")
 ENGINE_LIB = "gaudium"
 CLI = "gaudium_cli"
-# Each leaf is listed under the crate that declares its symbols. The link,
+PROCESSOR_CHECK = "src/cli/processor_x86_64.c"
+# Each leaf is listed under the crate that declares its symbols. The processor
+# check has none and runs before the executable's own code. The link,
 # source digest and manifest all derive their assembly from this table.
 ASSEMBLY = {
     BOTH[0]: (PROCESS_ASM, PANIC_PARK_ASM),
@@ -45,6 +47,7 @@ ASSEMBLY = {
         "src/vision/resize_x86_64.S",
         "src/vision/host_vit/microkernel_x86_64.S",
     ),
+    CLI: (PROCESSOR_CHECK,),
 }
 TABLE_BYTES = 16 << 20
 MEDIA = [

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -352,8 +353,8 @@ class ClientBuild(unittest.TestCase):
                     self.assertIn(name + "/openrattle-native", command)
                 self.assertFalse(Path(command[-1]).is_absolute())
             host = next(cmd for cmd in calls if "-pie" in cmd)
-            leaves = [arg for arg in host if arg.endswith((".S", ".s"))]
-            self.assertEqual(len(leaves), 8)
+            leaves = [arg for arg in host if arg.endswith((".S", ".s", ".c")) and arg.startswith("gaudium/")]
+            self.assertEqual(len(leaves), 9)
             self.assertEqual(sorted(leaves), sorted({
                 "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)
@@ -438,13 +439,41 @@ class ClientBuild(unittest.TestCase):
         crates = native.PROGRAMS["gaudium"]
         found = {path.relative_to(native.ENGINE).as_posix()
                  for _, entry in crates for path in native.module_files((native.ENGINE / entry).parent)
-                 if path.suffix in {".S", ".s"}}
+                 if path.suffix in {".S", ".s", ".c"}}
         linked = native.assembly_inputs(crates)
+        self.assertIn(native.PROCESSOR_CHECK, found)
         self.assertIn(native.PROCESS_ASM, found)
         self.assertIn(native.PANIC_PARK_ASM, found)
         self.assertIn(native.STREAM_ASM, found)
         self.assertLessEqual(found, set(linked))
         self.assertEqual(len(linked), len(set(linked)))
+
+    def test_an_older_processor_gets_a_message_before_main(self):
+        """The check as the driver compiles it, with other answers in place of the processor's."""
+        source = native.ENGINE / native.PROCESSOR_CHECK
+        needs = re.findall(r'NEED\("([^"]+)"\)', source.read_text())
+        names = {"cx16": "cmpxchg16b", "sse4_1": "sse4.1", "sse4_2": "sse4.2", "bmi1": "bmi", "abm": "lzcnt", "xsave": "osxsave"}
+        self.assertEqual(sorted(needs), sorted(names.get(flag, flag) for flag in identity.PROCESSOR_FLAGS["x86-64-v3"]))
+        with tempfile.TemporaryDirectory() as folder:
+            main, program = Path(folder) / "main.c", Path(folder) / "program"
+            main.write_text('#include <stdio.h>\nint main(void) { puts("started"); }\n')
+
+            def start(answer):
+                subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIE", "-pie", "-include", "string.h",
+                                *([f"-DSUPPORTS(feature)=({answer})"] if answer else []), main, source, "-o", program], check=True)
+                return subprocess.run([program], capture_output=True, text=True, timeout=60)
+
+            self.assertEqual((start("1").returncode, start("1").stdout), (0, "started\n"))
+            for lacks, answer in [(needs, "0"), *(([need], f'strcmp(feature, "{need}")') for need in needs)]:
+                with self.subTest(lacks=lacks):
+                    done = start(answer)
+                    self.assertEqual((done.returncode, done.stdout), (2, ""))
+                    self.assertIn(f"missing here: {' '.join(lacks)}. Nothing was started.\n", done.stderr)
+                    self.assertIn("x86-64-v3", done.stderr)
+                    self.assertIn("Cargo build", done.stderr)
+            # The processor's own answer is that of the system's list of flags.
+            ready = identity.PROCESSOR_FLAGS["x86-64-v3"] <= set(Path("/proc/cpuinfo").read_text().partition("flags")[2].split("\n")[0].split())
+            self.assertEqual(start(None).returncode, 0 if ready else 2)
 
     def test_unreadable_or_linked_sources_are_never_silently_omitted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -934,7 +963,7 @@ class CheckedCache(unittest.TestCase):
         files = ["gaudium/Cargo.toml", "gaudium/src/lib.rs", "gaudium/src/main.rs",
                  "gaudium/src/cli/serve.rs", "gaudium/src/vision/cli/mod.rs",
                  "third_party/gguf-iq-grids/grids.rs", "ui/observatory/replay.json",
-                 *["gaudium/" + leaf for leaf in native.ASSEMBLY[library[0]]]]
+                 *["gaudium/" + leaf for crate in (library, cli) for leaf in native.ASSEMBLY[crate[0]]]]
         for name in files:
             (self.target / name).parent.mkdir(parents=True, exist_ok=True)
             (self.target / name).write_text("v1")
