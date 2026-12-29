@@ -226,6 +226,7 @@ impl Batch {
         requests: Vec<Request>,
         open: impl FnOnce(Opening<'_>, Serve<'_>) -> Reply<()>,
     ) -> Reply<()> {
+        crate::engine::direct_hbm::check_in_process_placement(cfg)?;
         let teacher = BatchTeacher::open(self.dfusion.take().unwrap_or_default(), cfg, None)?;
         let h6 = self.h6.as_deref().ok_or("missing --h6")?;
         let mut requests = Some(requests);

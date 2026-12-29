@@ -299,3 +299,89 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
     assert!(parse_force_tokens("2147483648").is_err());
     assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
 }
+
+#[test]
+fn standalone_generate_rejects_in_process_pci_before_fp8_calibration() {
+    if std::env::var_os("TEST_STANDALONE_GEN_PCI_ALONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("TEST_STANDALONE_GEN_PCI_ALONE", "1")
+            .env("GAUDIUM_CARDS", "02:00.0")
+            .env("GAUDIUM_CARD_LAUNCH", "true --only {pci} --")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-gen-pci-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Minimal Qwen3 checkpoint config + tokenizer, FP8 requested without an activation scale table.
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3",
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "vocab_size": 256,
+            "max_position_embeddings": 8192,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0
+        }"#,
+    )
+    .unwrap();
+    let mut vocab = Vec::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u32..256 {
+        let cp = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b
+        } else {
+            let v = 256 + extra;
+            extra += 1;
+            v
+        };
+        let s = char::from_u32(cp).unwrap().to_string();
+        vocab.push(format!("{}: {b}", gaudium::json::quote_json(&s)));
+    }
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        format!(
+            r#"{{"model": {{"type": "BPE", "vocab": {{{}}}, "merges": []}}, "added_tokens": []}}"#,
+            vocab.join(", ")
+        ),
+    )
+    .unwrap();
+
+    let args = [
+        "--generate",
+        "--model",
+        dir.to_str().unwrap(),
+        "--kernels",
+        dir.to_str().unwrap(),
+        "--q3-direct",
+        "h6",
+        "--precision",
+        "fp8",
+        "--prompt-ids",
+        "0,1",
+    ]
+    .map(str::to_string);
+    let err = super::run_generate(&args, true).unwrap_err();
+    let fp8_dir_created = dir.join("fp8").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        err.contains("in-process Direct load cannot honor --cards / GAUDIUM_CARDS")
+            && err.contains("02:00.0"),
+        "expected placement refusal before first_scales::ensure: {err}"
+    );
+    assert!(!fp8_dir_created, "first_scales::ensure must not create fp8/ before placement is checked");
+}

@@ -369,6 +369,21 @@ pub(crate) fn check_in_process_placement(cfg: &EngineConfig) -> Result<(), Strin
     Ok(())
 }
 
+/// Refuses PCI card selection (`--cards` / `GAUDIUM_CARDS`) on standalone Direct loads whose
+/// engine opens in-process (bypassing `seat::program` / `GAUDIUM_CARD_LAUNCH`), so placement
+/// is rejected before first-use FP8 calibration or device open can run.
+// TODO(rusty-bends-overhaul): no standalone in-process Direct load calibrates or opens a card
+// when `cfg.cards` names a PCI placement it cannot honor.
+pub fn check_standalone_placement(
+    cfg: &EngineConfig,
+    engine: super::option_support::DirectEngine,
+) -> Result<(), String> {
+    if engine.opens_in_process_standalone() {
+        check_in_process_placement(cfg)?;
+    }
+    Ok(())
+}
+
 /// Stated user DRAM size (bytes, before [`SCAL_POOLS`]) for `placement` on the active host
 /// (or scoped [`TestFixture`] in tests).
 pub(crate) fn card_dram_for(placement: Placement<'_>) -> Result<Option<u64>, String> {
@@ -886,5 +901,40 @@ mod tests {
         assert_eq!(resolve_card_dram_with(Placement::Pci("01:00.0"), &probes), Ok(Some(card96)));
         assert_eq!(resolve_card_dram_with(Placement::Pci("02:00.0"), &probes), Ok(Some(card48)));
         assert_eq!(dram_reads.get(), 6, "default and PCI lookups must re-read fresh DRAM after node swap");
+    }
+
+    #[test]
+    fn standalone_placement_refuses_in_process_engines_only() {
+        use super::super::option_support::DirectEngine;
+
+        let mut cfg = EngineConfig::new("m".into(), "k".into());
+        cfg.cards = Some("02:00.0".into());
+        for engine in [
+            DirectEngine::Qwen3,
+            DirectEngine::Qwen3Embed,
+            DirectEngine::Gemma4Check,
+            DirectEngine::MuseGlimmer,
+            DirectEngine::Qwen4,
+        ] {
+            let err = check_standalone_placement(&cfg, engine).unwrap_err();
+            assert!(err.contains("GAUDIUM_CARDS") && err.contains("02:00.0"), "{engine:?}: {err}");
+        }
+        for engine in [DirectEngine::Gemma4, DirectEngine::Inkling2, DirectEngine::NemoChonk] {
+            assert_eq!(check_standalone_placement(&cfg, engine), Ok(()), "{engine:?}");
+        }
+
+        cfg.cards = None;
+        for engine in [
+            DirectEngine::Qwen3,
+            DirectEngine::Qwen3Embed,
+            DirectEngine::Gemma4,
+            DirectEngine::Gemma4Check,
+            DirectEngine::Inkling2,
+            DirectEngine::MuseGlimmer,
+            DirectEngine::Qwen4,
+            DirectEngine::NemoChonk,
+        ] {
+            assert_eq!(check_standalone_placement(&cfg, engine), Ok(()), "{engine:?}");
+        }
     }
 }

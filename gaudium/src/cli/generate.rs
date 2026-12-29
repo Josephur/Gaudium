@@ -1428,6 +1428,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
+    gaudium::engine::check_standalone_placement(&cfg, engine)?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if selection.target.measures_scales() {
         gaudium::engine::first_scales::ensure(&cfg, h6, false)?;

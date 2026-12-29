@@ -833,7 +833,9 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
     } else {
         let selected = selected.ok_or("missing Direct embedding target")?;
-        gaudium::engine::option_support::check_direct_load(&cfg, selected.target.load_kind(true, false)?)?;
+        let engine = selected.target.load_kind(true, false)?;
+        gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
+        gaudium::engine::check_standalone_placement(&cfg, engine)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         { gaudium::engine::qwen3::direct::load(&cfg, &selected.h6, None, false)? }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
