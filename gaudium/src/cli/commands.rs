@@ -1087,35 +1087,39 @@ fn report_fp8_calibration_progress(name: &str, prompt_tokens: usize, ttft_ms: f6
     ));
 }
 
-#[cfg(all(test, unix))]
-#[test]
-fn fp8_calibration_progress_survives_broken_stderr() {
-    use std::io::{self, Write};
-    use std::os::{fd::OwnedFd, unix::net::UnixStream};
-    use std::process::{Command, Stdio};
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn fp8_calibration_progress_survives_broken_stderr() {
+        use super::{env, report_fp8_calibration_progress};
+        use std::io::{self, Write};
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::{Command, Stdio};
 
-    const CHILD: &str = "GAUDIUM_CALIBRATION_PROGRESS_TEST";
-    match env::var(CHILD).as_deref() {
-        Ok("broken") => {
-            let error = io::stderr().write_all(b"check stderr").unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        }
-        Ok("open") => {}
-        _ => {
-            let mut child = Command::new(env::current_exe().unwrap());
-            child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
-            let normal = child.env(CHILD, "open").output().unwrap();
-            assert!(normal.status.success(), "{normal:?}");
-            assert_eq!(normal.stderr, b"[calibrate] prose: 17 prompt tokens, prefill 2.5 ms\n");
+        const CHILD: &str = "GAUDIUM_CALIBRATION_PROGRESS_TEST";
+        match env::var(CHILD).as_deref() {
+            Ok("broken") => {
+                let error = io::stderr().write_all(b"check stderr").unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+            Ok("open") => {}
+            _ => {
+                let mut child = Command::new(env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+                let normal = child.env(CHILD, "open").output().unwrap();
+                assert!(normal.status.success(), "{normal:?}");
+                assert_eq!(normal.stderr, b"[calibrate] prose: 17 prompt tokens, prefill 2.5 ms\n");
 
-            let (writer, reader) = UnixStream::pair().unwrap();
-            drop(reader);
-            let broken = child.env(CHILD, "broken")
-                .stderr(Stdio::from(OwnedFd::from(writer)))
-                .output().unwrap();
-            assert!(broken.status.success() && String::from_utf8_lossy(&broken.stdout).contains("1 passed"), "{broken:?}");
-            return;
+                let (writer, reader) = UnixStream::pair().unwrap();
+                drop(reader);
+                let broken = child.env(CHILD, "broken")
+                    .stderr(Stdio::from(OwnedFd::from(writer)))
+                    .output().unwrap();
+                assert!(broken.status.success() && String::from_utf8_lossy(&broken.stdout).contains("1 passed"), "{broken:?}");
+                return;
+            }
         }
+        report_fp8_calibration_progress("prose", 17, 2.5);
     }
-    report_fp8_calibration_progress("prose", 17, 2.5);
 }
