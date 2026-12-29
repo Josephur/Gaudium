@@ -167,6 +167,11 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
     if draft.is_empty() && cfg.draft_beside.is_some() || matches!(&draft[..], [a, b] if a.1.maker() == b.1.maker()) {
         return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
     }
+    // TODO(rusty-bends-overhaul): a K=0 Gemma 4 Direct load never silently discards `--draft-fp8`
+    // or starts first-load calibration with an unused drafter precision setting.
+    if draft.is_empty() && cfg.step.draft_fp8.is_some() {
+        return Err("a drafter precision needs a drafter".into());
+    }
     let suppress = super::plan::runs(&crate::model_text::ModelText::open(&cfg.model_dir)?.suppressed_ids()?, d.vocab)?;
     // the most rows a lane steps at once
     let rows = draft.iter().map(|x| x.1.k()).max().unwrap_or(0) + super::plan::STEP_ROWS;

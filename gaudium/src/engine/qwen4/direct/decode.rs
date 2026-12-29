@@ -459,6 +459,9 @@ pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, scales: Scales,
     };
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
     let draft = speculative::validate(cfg, diagnostic)?;
+    if remote && !cfg.step.profile.is_empty() {
+        return Err("Direct Qwen4 serving does not support --profile-steps".into());
+    }
     if remote && draft.as_ref().is_some_and(|d| d.root().is_some() && d.is_pinned()) {
         return Err("Direct serving chooses DFlash2 width per request".into());
     }

@@ -72,8 +72,13 @@ pub(crate) struct Features<'a> {
 
 /// Refuses what no K=0 text worker can be told: it opens a fresh configuration from paths, context,
 /// lanes and kept prompt positions. The caller has settled the formats.
+// TODO(rusty-bends-overhaul): options the batch worker wire does not carry (including
+// `--profile-steps`) are refused before calibration or worker startup.
 pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
     use crate::verified::IkMoeForm::{IkMoeAuto, IkMoeRouted};
+    if !cfg.step.profile.is_empty() {
+        return Err(format!("{what} does not support --profile-steps"));
+    }
     if cfg.spec.is_some() || cfg.embed_mode || cfg.vision_max_patches != 0
         || cfg.audio_max_tokens != 0 || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some() || cfg.moe_cache_mb != 0 || cfg.moe_cache_host_mb != 0

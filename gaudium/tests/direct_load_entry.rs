@@ -1381,6 +1381,57 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
     assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
     fs::remove_file(&children.log).unwrap();
     let _ = fs::remove_file(&children.env_log);
+
+    // Gemma 4 and Muse Glimmer K=0 FP8 loads with unused `draft_fp8 = Some(...)`, multi-lane
+    // Qwen4 FP8All with `--profile-steps`, and default 1-lane Qwen3 with `gdn_verify = Mme`
+    // (without `gdn_verify_asked`) must all fail prepare with zero calibration launches.
+    let g4_dir = s.checkpoint("g4-k0", "config.json", &gemma4_config());
+    let mg_dir = s.checkpoint("mg-k0", "config.json", &muse_config());
+    for (name, dir) in [("gemma4", &g4_dir), ("muse_glimmer", &mg_dir)] {
+        for lanes in [1u64, 2] {
+            for asked in [true, false] {
+                let mut bad = EngineConfig::new(dir.clone(), s.0.join("missing-kernels"));
+                bad.lanes = lanes;
+                bad.precision = WeightPrecision::Fp8;
+                bad.step.draft_fp8 = Some(asked);
+                let err = DirectLoad::with_h6(&h6)
+                    .prepare(&bad)
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} K=0 lanes={lanes} draft_fp8={asked} must fail"));
+                assert!(err.contains("needs a drafter"), "{name} lanes={lanes} {asked}: {err}");
+                assert_eq!(
+                    children.started(),
+                    Vec::<String>::new(),
+                    "{name} K=0 lanes={lanes} draft_fp8={asked} must start no calibration"
+                );
+            }
+        }
+    }
+    {
+        let q4_dir = s.checkpoint("q4-prof", "config.json", QWEN4_CONFIG);
+        let mut q4_batch_prof = EngineConfig::new(q4_dir, s.0.join("missing-kernels"));
+        q4_batch_prof.lanes = 2;
+        q4_batch_prof.precision = WeightPrecision::Fp8All;
+        q4_batch_prof.step.profile =
+            vec![gaudium::synapse::profiler::ProfileWindow::parse("1-2").unwrap()];
+        let err = DirectLoad::with_h6(&h6)
+            .prepare(&q4_batch_prof)
+            .err()
+            .expect("q4 batch profile must fail prepare");
+        assert!(err.contains("--profile-steps"), "q4 batch profile: {err}");
+        assert_eq!(children.started(), Vec::<String>::new(), "q4 batch profile must start no calibration");
+
+        let mut q3_gdn = EngineConfig::new(q38_dir.clone(), s.0.join("missing-kernels"));
+        q3_gdn.precision = WeightPrecision::Fp8;
+        q3_gdn.step.gdn_verify = gaudium::engine::step_opts::GdnVerify::Mme;
+        assert!(!q3_gdn.step.gdn_verify_asked);
+        let err = DirectLoad::with_h6(&h6)
+            .prepare(&q3_gdn)
+            .err()
+            .expect("q3 gdn_verify=Mme without asked must fail prepare");
+        assert!(err.contains("--gdn-verify"), "q3 gdn_verify=Mme: {err}");
+        assert_eq!(children.started(), Vec::<String>::new(), "q3 gdn_verify=Mme must start no calibration");
+    }
 }
 
 /// Parent drafter environment variables (e.g. `GAUDIUM_DRAFT_FP8=0` with a BF16 Qwen4 DFlash2

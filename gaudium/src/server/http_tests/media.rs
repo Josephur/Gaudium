@@ -642,6 +642,153 @@ mod cases {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A single-model Direct server never silently drops SynapseAI drafter steering or step flags
+    /// across 1-lane or multi-lane (`--parallel 2`) Direct aliases, before calibration or route
+    /// planning; a multi-model server keeps mixed-server compatibility for server-wide flags while
+    /// still refusing explicit per-model `--draft-lookup <id=L>` (`L > 0`).
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn single_model_direct_server_refuses_steering_flags_on_one_and_several_lanes() {
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::engine::step_opts::GdnVerify;
+        use direct::DirectAliases;
+        let dir = std::env::temp_dir().join(format!("gaudium-direct-srv-steer-{}", std::process::id()));
+        let drafter = dir.join("T-DSpine-b16");
+        let g4_dir = dir.join("g4");
+        let h6 = dir.join("h6");
+        std::fs::create_dir_all(&drafter).unwrap();
+        std::fs::create_dir_all(&g4_dir).unwrap();
+        std::fs::write(&h6, b"h6").unwrap();
+        std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
+        std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::readout::tests::DSPINE_27B).unwrap();
+        crate::engine::shared::drafts::dspine::write_test_headers(&drafter, None, None);
+        let gemma = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        std::fs::write(g4_dir.join("config.json"), gemma).unwrap();
+
+        let ids = ["a".to_string()];
+        let make_cfg = |lanes: u64, precision: WeightPrecision, mixed: bool| {
+            let mut cfg = harness().state.cfg.clone();
+            cfg.vision = false;
+            cfg.parallel = lanes;
+            cfg.models = vec![ModelSpecEntry { id: "a".into(), dir: dir.clone() }];
+            if mixed {
+                cfg.models.push(ModelSpecEntry { id: "wave".into(), dir: dir.clone() });
+            }
+            cfg.per_model = vec![(
+                "a".into(),
+                ModelRunOptions {
+                    draft_model: Some(drafter.clone()),
+                    precision: Some(precision),
+                    parallel: Some(lanes),
+                    max_ctx: Some(lanes * 8192),
+                    ..Default::default()
+                },
+            )];
+            cfg
+        };
+        let check_q3 = |cfg: &mut ServerConfig| {
+            let owners = [Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None, None];
+            direct::prepare(cfg, owners.each_ref().map(Option::as_ref))?;
+            direct::admit_before_scales(cfg, &owners, [None, None])?;
+            direct::routes_of(cfg, owners, None, None, false).map(drop)
+        };
+
+        // Single-model Direct Qwen3 DSpine with `--parallel 2 --draft-block 8 --draft-lookup 4`
+        // (and 1-lane, and `--draft-lookup 4` alone, and `gdn_verify = Mme` without `asked`) is
+        // refused ahead of calibration and route planning.
+        for lanes in [1u64, 2] {
+            for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+                for (label, flag, mutate) in [
+                    (
+                        "block+lookup",
+                        "--draft-block",
+                        (|c: &mut ServerConfig| {
+                            c.draft_step.draft_block = Some(8);
+                            c.draft_step.draft_lookup = Some(4);
+                        }) as fn(&mut ServerConfig),
+                    ),
+                    (
+                        "lookup only",
+                        "--draft-lookup",
+                        |c| c.draft_step.draft_lookup = Some(4),
+                    ),
+                    (
+                        "gdn_verify enum without asked",
+                        "--gdn-verify",
+                        |c| {
+                            c.draft_step.gdn_verify = GdnVerify::Mme;
+                            assert!(!c.draft_step.gdn_verify_asked);
+                        },
+                    ),
+                ] {
+                    let mut cfg = make_cfg(lanes, precision, false);
+                    mutate(&mut cfg);
+                    let owners = [Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None, None];
+                    direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+                    let e_cal = direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap_err();
+                    let e_routes = direct::routes_of(&cfg, owners, None, None, false).err().unwrap();
+                    assert!(e_cal.contains(flag), "lanes={lanes} {precision:?} {label} admit_before_scales: {e_cal}");
+                    assert!(e_routes.contains(flag), "lanes={lanes} {precision:?} {label} routes_of: {e_routes}");
+                }
+            }
+        }
+
+        // Single-model `--parallel 2 --draft-lookup 4 --draft-lookup a=0` honours explicit opt-out.
+        {
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16, false);
+            cfg.draft_step.draft_lookup = Some(4);
+            cfg.per_model[0].1.draft_lookup = Some(0);
+            check_q3(&mut cfg).unwrap();
+        }
+
+        // Single-model Direct Gemma 4 K=0 also refuses server-wide steering flags.
+        {
+            let mut cfg = harness().state.cfg.clone();
+            cfg.vision = false;
+            cfg.models = vec![ModelSpecEntry { id: "a".into(), dir: g4_dir.clone() }];
+            cfg.per_model = vec![(
+                "a".into(),
+                ModelRunOptions {
+                    precision: Some(WeightPrecision::Bf16),
+                    parallel: Some(2),
+                    max_ctx: Some(8192),
+                    ..Default::default()
+                },
+            )];
+            cfg.draft_step.draft_block = Some(8);
+            cfg.draft_step.draft_lookup = Some(4);
+            let owners = [None, None, None, Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None];
+            direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+            let e_cal = direct::admit_before_scales(&cfg, &owners, [None, None]).unwrap_err();
+            let e_routes = direct::routes_of(&cfg, owners, None, None, false).err().unwrap();
+            assert!(e_cal.contains("--draft-block"), "g4 admit_before_scales: {e_cal}");
+            assert!(e_routes.contains("--draft-block"), "g4 routes_of: {e_routes}");
+        }
+
+        // Mixed multi-model server (`models.len() == 2`): server-wide steering flags are dropped
+        // for the Direct alias rather than aborting other models, while per-model
+        // `--draft-lookup a=4` is refused and `--draft-lookup a=0` is accepted.
+        {
+            let mut cfg = make_cfg(2, WeightPrecision::Bf16, true);
+            cfg.draft_step.draft_block = Some(8);
+            cfg.draft_step.draft_lookup = Some(4);
+            check_q3(&mut cfg).unwrap();
+
+            let mut explicit = make_cfg(2, WeightPrecision::Bf16, true);
+            explicit.per_model[0].1.draft_lookup = Some(4);
+            let err = check_q3(&mut explicit).unwrap_err();
+            assert!(err.contains("--draft-lookup"), "mixed own lookup=4: {err}");
+
+            let mut opt_out = make_cfg(2, WeightPrecision::Bf16, true);
+            opt_out.draft_step.draft_lookup = Some(4);
+            opt_out.per_model[0].1.draft_lookup = Some(0);
+            check_q3(&mut opt_out).unwrap();
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The checks of a server start take the lanes and the drafters that the engine takes, and no other:
     /// both are asked for the same loads. (The server once refused what the engine had learned.)
     #[test]

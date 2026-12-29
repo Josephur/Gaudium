@@ -367,6 +367,9 @@ impl DirectLoad {
                     false
                 }
             };
+            if !cfg.step.profile.is_empty() {
+                return Err("Direct Qwen4 --profile-steps requires one lane".into());
+            }
             if diag_opts
                 || self.specializations.qwen4_save_readout.is_some()
                 || cfg.q4_save_prefill.is_some()
@@ -468,6 +471,12 @@ fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> 
     }
     if cfg.indexer_kv_dtype.is_some() && engine != DirectEngine::NemoChonk {
         return Err("--indexer-cache is supported on NemoChonk Direct models only".into());
+    }
+    if cfg.draft_beside.is_some() && engine != DirectEngine::Gemma4 {
+        return Err("--draft-beside is supported on Direct Gemma 4 only".into());
+    }
+    if cfg.q4_step_prefill {
+        return Err("--q4-step-prefill requires Wave MME".into());
     }
     check_rope_scaling(cfg, spec)?;
     check_direct_load(cfg, engine)

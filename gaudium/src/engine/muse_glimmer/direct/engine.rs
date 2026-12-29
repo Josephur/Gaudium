@@ -818,7 +818,12 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     }
     let fp8 = wmode.is_fp8();
     Calibration::of(cfg, fp8)?;
-    let (_, draft_dir) = mode_of(cfg)?;
+    let (mode, draft_dir) = mode_of(cfg)?;
+    // TODO(rusty-bends-overhaul): a Muse Glimmer load without a DFlash2 drafter never silently
+    // discards `--draft-fp8` or starts first-load calibration with an unused drafter precision.
+    if !mode.has_drafter() && cfg.step.draft_fp8.is_some() {
+        return Err("a drafter precision needs a drafter".into());
+    }
     if cfg.step.draft_head_fp8.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()

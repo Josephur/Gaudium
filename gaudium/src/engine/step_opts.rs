@@ -361,7 +361,7 @@ impl StepOpts {
             draft_lookup_branch_low,
             draft_lookup_check,
             // SynapseAI-only DeltaNet verify & K=0 decode-loop fields:
-            gdn_verify: _,
+            gdn_verify,
             gdn_verify_asked,
             gdn_fast_rows,
             k0_pipeline,
@@ -384,7 +384,7 @@ impl StepOpts {
             (draft_lookup_branch_rows.is_some(), "--draft-lookup-branch-rows"),
             (draft_lookup_branch_low.is_some(), "--draft-lookup-branch-low"),
             (*draft_lookup_check, "--draft-lookup-check"),
-            (*gdn_verify_asked, "--gdn-verify"),
+            (*gdn_verify_asked || *gdn_verify != GdnVerify::default(), "--gdn-verify"),
             (gdn_fast_rows.is_some(), "--gdn-fast-rows"),
             (!*k0_pipeline, "--k0-pipeline"),
             (*k0_hold != DEFAULT_K0_HOLD, "--k0-hold"),
@@ -588,7 +588,7 @@ mod tests {
         };
         assert!(opt_out.check_direct_step_flags("Direct Qwen3").is_ok());
 
-        let cases: [(&str, fn(&mut StepOpts)); 19] = [
+        let cases: [(&str, fn(&mut StepOpts)); 22] = [
             ("--draft-block", |s| s.draft_block = Some(8)),
             ("--draft-gate", |s| s.draft_gate = Some(0.5)),
             ("--draft-gate-min", |s| s.draft_gate_min = Some(2)),
@@ -606,6 +606,19 @@ mod tests {
             ("--draft-lookup-check", |s| s.draft_lookup_check = true),
             ("--gdn-verify", |s| {
                 s.gdn_verify = GdnVerify::Mme;
+                s.gdn_verify_asked = true;
+            }),
+            // Public Rust callers setting the enum directly without `gdn_verify_asked`:
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Mme;
+                assert!(!s.gdn_verify_asked);
+            }),
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Replay;
+                assert!(!s.gdn_verify_asked);
+            }),
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Checkpoint;
                 s.gdn_verify_asked = true;
             }),
             ("--gdn-fast-rows", |s| s.gdn_fast_rows = Some(true)),

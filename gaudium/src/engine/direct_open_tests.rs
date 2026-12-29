@@ -2028,40 +2028,36 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         }
     }
 
-    // 4. Positive preservation through real env parser (`StepOpts::from_env` via `EngineConfig::new`)
-    // -> `DirectLoad::preflight` -> `qwen3::direct::descriptor`: valid `--draft-fp8-act` is
-    // preserved and selects FP8 DSpine drafting on both Qwen3.8-27B and Qwen3-8B.
-    {
-        let _draft_env = EnvGuard::set(&[(
-            "GAUDIUM_DRAFT_FP8_ACT",
-            Some(valid_draft_act.to_str().unwrap()),
-        )]);
-        for (label, model_dir, draft_dir, target_act, lanes) in [
-            ("q38 1-lane", &q38, &ds_27b, &q38_target_act, 1u64),
-            ("q38 2-lane", &q38, &ds_27b, &q38_target_act, 2u64),
-            ("q3-8b 1-lane", &q3_8b, &ds_8b, &q3_8b_target_act, 1u64),
-        ] {
-            let mut cfg = EngineConfig::new(model_dir.clone(), root.path().join("kernels"));
-            assert_eq!(cfg.step.draft_fp8_act.as_deref(), Some(valid_draft_act.as_path()), "{label}");
-            cfg.lanes = lanes;
-            cfg.precision = WeightPrecision::Fp8;
-            cfg.fp8_act = Some(target_act.clone());
-            cfg.spec = Some(SpecConfig {
-                method: SpecMethod::DSpine { draft_model: draft_dir.clone() },
-                draft_k: vec![],
-            });
-            let plan = load
-                .preflight(&cfg)
-                .unwrap_or_else(|e| panic!("{label} preflight failed: {e}"));
-            assert_eq!(
-                plan.cfg.step.draft_fp8_act.as_deref(),
-                Some(valid_draft_act.as_path()),
-                "{label}: preflight dropped draft_fp8_act"
-            );
-            let (_, _, model, block) = crate::engine::qwen3::direct::descriptor(&plan.cfg)
-                .unwrap_or_else(|e| panic!("{label} descriptor failed: {e}"));
-            assert!(model.fp8_weights && block.fp8(), "{label}: expected FP8 target + FP8 DSpine");
-        }
+    // 4. Positive preservation through `EngineConfig` -> `DirectLoad::preflight` ->
+    // `qwen3::direct::descriptor`: valid `--draft-fp8-act` is preserved and selects FP8 DSpine
+    // drafting on both Qwen3.8-27B and Qwen3-8B (avoid mutating process-wide
+    // `GAUDIUM_DRAFT_FP8_ACT` in the parallel lib test binary; env-var parsing is covered in the
+    // isolated `direct_load_entry` integration test).
+    for (label, model_dir, draft_dir, target_act, lanes) in [
+        ("q38 1-lane", &q38, &ds_27b, &q38_target_act, 1u64),
+        ("q38 2-lane", &q38, &ds_27b, &q38_target_act, 2u64),
+        ("q3-8b 1-lane", &q3_8b, &ds_8b, &q3_8b_target_act, 1u64),
+    ] {
+        let mut cfg = EngineConfig::new(model_dir.clone(), root.path().join("kernels"));
+        cfg.step.draft_fp8_act = Some(valid_draft_act.clone());
+        cfg.lanes = lanes;
+        cfg.precision = WeightPrecision::Fp8;
+        cfg.fp8_act = Some(target_act.clone());
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DSpine { draft_model: draft_dir.clone() },
+            draft_k: vec![],
+        });
+        let plan = load
+            .preflight(&cfg)
+            .unwrap_or_else(|e| panic!("{label} preflight failed: {e}"));
+        assert_eq!(
+            plan.cfg.step.draft_fp8_act.as_deref(),
+            Some(valid_draft_act.as_path()),
+            "{label}: preflight dropped draft_fp8_act"
+        );
+        let (_, _, model, block) = crate::engine::qwen3::direct::descriptor(&plan.cfg)
+            .unwrap_or_else(|e| panic!("{label} descriptor failed: {e}"));
+        assert!(model.fp8_weights && block.fp8(), "{label}: expected FP8 target + FP8 DSpine");
     }
 
     // 5. Weight-derived default (no `--draft-fp8-act`, no default file) still passes Qwen3.8-27B FP8.
@@ -2111,7 +2107,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
     dspine::write_test_headers(&ds_27b, None, None);
 
     let load = DirectLoad::with_h6(&h6);
-    let flags: [(&str, fn(&mut EngineConfig)); 20] = [
+    let flags: [(&str, fn(&mut EngineConfig)); 22] = [
         ("--draft-block", |c| {
             c.step.draft_block = Some(8);
             c.step.draft_gate = Some(0.5);
@@ -2135,6 +2131,15 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
         ("--gdn-verify", |c| {
             c.step.gdn_verify = GdnVerify::Mme;
             c.step.gdn_verify_asked = true;
+        }),
+        // Public Rust callers setting `gdn_verify` directly without `gdn_verify_asked`:
+        ("--gdn-verify", |c| {
+            c.step.gdn_verify = GdnVerify::Mme;
+            assert!(!c.step.gdn_verify_asked);
+        }),
+        ("--gdn-verify", |c| {
+            c.step.gdn_verify = GdnVerify::Replay;
+            assert!(!c.step.gdn_verify_asked);
         }),
         ("--gdn-fast-rows", |c| c.step.gdn_fast_rows = Some(true)),
         ("--k0-pipeline", |c| c.step.k0_pipeline = false),
@@ -2179,12 +2184,160 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
         }
     }
 
-    // Other Direct families (e.g. Qwen4) also reject SynapseAI steering options via `check_direct_load`.
+    // Public Rust caller setting `step.gdn_verify = GdnVerify::Mme` on a default 1-lane K=0 config
+    // (leaving `gdn_verify_asked == false`) is refused by preflight, prepare, and owner admission.
+    {
+        let k0 = EngineConfig::new(q38.clone(), root.path().join("kernels"));
+        assert_eq!(k0.lanes, 1);
+        assert!(!k0.step.gdn_verify_asked);
+        load.preflight(&k0).unwrap();
+        for mode in [GdnVerify::Mme, GdnVerify::Replay] {
+            let mut bad = k0.clone();
+            bad.step.gdn_verify = mode;
+            assert!(!bad.step.gdn_verify_asked);
+            let e_pre = load.preflight(&bad).unwrap_err();
+            let e_own = crate::engine::qwen3::direct::admit_load(&bad, false, Pending).unwrap_err();
+            assert!(e_pre.contains("--gdn-verify"), "{mode:?} preflight: {e_pre}");
+            assert!(e_own.contains("--gdn-verify"), "{mode:?} owner: {e_own}");
+        }
+    }
+
+    // Other Direct families (e.g. Qwen4) also reject SynapseAI steering and `--draft-beside` /
+    // `--q4-step-prefill` options via `check_options`.
     let q4 = root.path().join("q4");
     fs::create_dir_all(&q4).unwrap();
     fs::write(q4.join("config.json"), qwen4_moe_json()).unwrap();
-    let mut q4_bad = EngineConfig::new(q4, root.path().join("kernels"));
+    let mut q4_bad = EngineConfig::new(q4.clone(), root.path().join("kernels"));
     q4_bad.step.draft_block = Some(8);
     let err = load.preflight(&q4_bad).unwrap_err();
     assert!(err.contains("--draft-block"), "q4: {err}");
+    let mut q4_beside = EngineConfig::new(q4.clone(), root.path().join("kernels"));
+    q4_beside.draft_beside = Some(root.path().join("other-drafter"));
+    let err = load.preflight(&q4_beside).unwrap_err();
+    assert!(err.contains("--draft-beside"), "q4 draft_beside: {err}");
+    let mut q4_step = EngineConfig::new(q4, root.path().join("kernels"));
+    q4_step.lanes = 2;
+    q4_step.q4_step_prefill = true;
+    let err = load.preflight(&q4_step).unwrap_err();
+    assert!(err.contains("--q4-step-prefill"), "q4_step_prefill: {err}");
+}
+
+/// Multi-lane Qwen4 Direct batch workers do not transmit `--profile-steps` and must refuse
+/// profiling upfront across `DirectLoad`, batch worker admission, and server batch validation,
+/// while 1-lane diagnostic BF16 K=0 Qwen4 continues to accept it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
+    use crate::engine::{first_scales::Scales, qwen4::direct};
+    use crate::synapse::profiler::ProfileWindow;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
+    let root = TempDir::new("q4-batch-profile");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let q4 = root.path().join("q4");
+    fs::create_dir_all(&q4).unwrap();
+    fs::write(q4.join("config.json"), qwen4_moe_json()).unwrap();
+    let load = DirectLoad::with_h6(&h6);
+    let win = vec![ProfileWindow::parse("1-2").unwrap()];
+
+    // 1-lane BF16 K=0 at 4096 context honours `--profile-steps` cleanly (diagnostic engine).
+    let mut one = EngineConfig::new(q4.clone(), root.path().join("kernels"));
+    one.lanes = 1;
+    one.max_ctx = 4096;
+    one.precision = WeightPrecision::Bf16;
+    one.step.profile = win.clone();
+    load.preflight(&one)
+        .unwrap_or_else(|e| panic!("1-lane BF16 K=0 profiling should pass: {e}"));
+    // Remote 1-lane served worker refuses `--profile-steps` because its wire does not carry it.
+    let err = direct::admit_worker(&one, false, Scales::Read).unwrap_err();
+    assert!(err.contains("--profile-steps"), "1-lane worker: {err}");
+
+    // Multi-lane (`lanes = 2`) BF16 and FP8All loads refuse `--profile-steps` everywhere before
+    // calibration or worker launch.
+    for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8All] {
+        let mut two = EngineConfig::new(q4.clone(), root.path().join("kernels"));
+        two.lanes = 2;
+        two.max_ctx = 4096;
+        two.precision = precision;
+        two.step.profile = win.clone();
+        let table = crate::engine::fp8_pack::act_path_of(&two);
+        let e_pre = load.preflight(&two).unwrap_err();
+        let e_prep = load.prepare(&two).err().unwrap();
+        let e_opts = direct::batch_worker::options(&two).unwrap_err();
+        let e_admit = direct::batch_worker::admit_load(&two, false, Scales::Pending).unwrap_err();
+        let e_served = direct::batch_worker::admit_served(&two, false, Scales::Pending).unwrap_err();
+        for (where_, err) in [
+            ("preflight", e_pre),
+            ("prepare", e_prep),
+            ("options", e_opts),
+            ("admit_load", e_admit),
+            ("admit_served", e_served),
+        ] {
+            assert!(
+                err.contains("--profile-steps"),
+                "{precision:?} {where_} missing --profile-steps: {err}"
+            );
+        }
+        assert!(
+            !table.parent().unwrap().exists(),
+            "{precision:?}: calibration must not start when profiling is refused"
+        );
+    }
+}
+
+/// Gemma 4 and Muse Glimmer K=0 (no drafter) loads refuse unused `step.draft_fp8` upfront
+/// across 1-lane and multi-lane configs before first-load calibration or worker launch.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
+    use crate::engine::first_scales::Scales::Pending;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+        ("GAUDIUM_DRAFT_FP8", None),
+    ]);
+    let root = TempDir::new("g4-mg-k0-draft-fp8");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let g4 = root.path().join("g4-e4b");
+    fs::create_dir_all(&g4).unwrap();
+    fs::write(g4.join("config.json"), gemma4_e4b_json()).unwrap();
+    let mg = root.path().join("mg-30b");
+    fs::create_dir_all(&mg).unwrap();
+    fs::write(mg.join("config.json"), muse_glimmer_json()).unwrap();
+    let load = DirectLoad::with_h6(&h6);
+
+    for (name, dir) in [("gemma4", &g4), ("muse_glimmer", &mg)] {
+        for lanes in [1u64, 2] {
+            let mut base = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+            base.lanes = lanes;
+            base.precision = WeightPrecision::Fp8;
+            // Default K=0 (no `draft_fp8`) passes preflight.
+            load.preflight(&base)
+                .unwrap_or_else(|e| panic!("{name} lanes={lanes} default K=0 failed: {e}"));
+
+            for asked in [true, false] {
+                let mut bad = base.clone();
+                bad.step.draft_fp8 = Some(asked);
+                let table = crate::engine::fp8_pack::act_path_of(&bad);
+                let e_pre = load.preflight(&bad).unwrap_err();
+                let e_prep = load.prepare(&bad).err().unwrap();
+                let e_own = if name == "gemma4" {
+                    crate::engine::gemma4::direct::admit_load(&bad, false, Pending).unwrap_err()
+                } else {
+                    crate::engine::muse_glimmer::direct::admit_load(&bad, false, Pending).unwrap_err()
+                };
+                for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
+                    assert!(
+                        err.contains("needs a drafter"),
+                        "{name} lanes={lanes} draft_fp8={asked} ({where_}): {err}"
+                    );
+                }
+                assert!(
+                    !table.parent().unwrap().exists(),
+                    "{name} lanes={lanes} draft_fp8={asked}: calibration must not start"
+                );
+            }
+        }
+    }
 }
