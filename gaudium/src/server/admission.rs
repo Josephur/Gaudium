@@ -214,6 +214,11 @@ pub(super) fn check_model_cards(
             "model '{id}': an embedding model runs on one card, not on the {cards} of --cards"
         ));
     }
+    if cfg.card_queue.is_some() && spec.family == ModelFamily::NemoChonk
+        && stage_cards_of(cfg, id).map_err(|e| format!("model '{id}': {e}"))? > 1
+    {
+        return Err(format!("model '{id}': {}", direct::ONE_QUEUE));
+    }
     Ok((is_embedding, embed_batch, pooling, cards))
 }
 
@@ -236,6 +241,15 @@ pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
         #[cfg(not(target_os = "linux"))]
         (Some(_), Some(_)) => Err("--cards needs Linux".into()),
     }
+}
+
+/// The cards that hold the parts of NemoChonk model `id`, one engine: those of its `--cards`, else those the
+/// environment names. ([`cards_of`] counts engines and says 1.)
+// TODO(rusty-bends-overhaul): this is the number of cards a load of `id` opens.
+pub(super) fn stage_cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.cards.as_deref());
+    let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(own)?;
+    Ok(crate::engine::nemochonk::cards::pci::parse_pci_list(&list)?.len())
 }
 
 /// Resolved anti-thrash switch hold for model `id`.

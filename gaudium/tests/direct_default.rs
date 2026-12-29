@@ -1046,3 +1046,158 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
         "{batch_before_hbm}"
     );
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    const QWEN3_CFG: &str = r#"{
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "hidden_size": 4096, "intermediate_size": 12288, "vocab_size": 151936,
+        "num_hidden_layers": 36, "num_attention_heads": 32,
+        "num_key_value_heads": 8, "head_dim": 128
+    }"#;
+    const QWEN4_CFG: &str = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "tie_word_embeddings": false,
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048, "num_hidden_layers": 40,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+            "vocab_size": 248320, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid",
+            "hc_count": 4, "hc_lowrank": 256,
+            "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+            "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+            "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+            "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+            "indexer_budget": 2048, "indexer_compress_ratio": 4,
+            "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+            "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]}
+        }
+    }"#;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let c = Checkpoint::new("routed-setup-catalog");
+    let q3 = c.0.join("models/q3");
+    let q4 = c.0.join("models/q4");
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&q4).unwrap();
+    std::fs::write(q3.join("config.json"), QWEN3_CFG).unwrap();
+    std::fs::write(q4.join("config.json"), QWEN4_CFG).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    for dir in [&q3, &q4] {
+        std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let valid_h6 = c.0.join("valid.h6");
+    std::fs::write(&valid_h6, b"h6").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let child = c
+        .isolated_command()
+        .env_remove("GAUDIUM_MODEL")
+        .env_remove("GAUDIUM_FP8_ACT")
+        .args([
+            "--serve",
+            "--lazy",
+            "--mock-engine",
+            "--no-vision",
+            "--max-ctx",
+            "8192",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--h6",
+            valid_h6.to_str().unwrap(),
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--model",
+            &format!("q4={}", q4.display()),
+            "--parallel",
+            "q3=1",
+            "--parallel",
+            "q4=2",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stream = loop {
+        if let Some(status) = guard.0.try_wait().unwrap() {
+            let mut stderr = String::new();
+            if let Some(mut s) = guard.0.stderr.take() {
+                let _ = s.read_to_string(&mut stderr);
+            }
+            panic!("routed server exited early ({status}): {stderr}");
+        }
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => panic!("failed to connect to routed server on 127.0.0.1:{port}: {e}"),
+        }
+    };
+
+    let body = r#"{"action":"setup"}"#;
+    let req = format!(
+        "POST /gaudium/engine HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    drop(guard);
+
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let json_body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&resp);
+    let parsed = gaudium::json::parse_json(json_body).unwrap_or_else(|e| panic!("{e}: {json_body}"));
+    let profiles = parsed
+        .get("profiles")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("missing profiles array: {json_body}"));
+    assert_eq!(profiles.len(), 2, "{json_body}");
+    for expected_id in ["q3", "q4"] {
+        let row = profiles
+            .iter()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(expected_id))
+            .unwrap_or_else(|| panic!("missing profile '{expected_id}': {json_body}"));
+        assert_eq!(row.get("direct").and_then(|v| v.as_bool()), Some(true), "{row:?}");
+        assert!(
+            !matches!(row.get("formats"), None | Some(gaudium::json::JsonValue::Null)),
+            "routed setup catalog must not report null formats for '{expected_id}': {json_body}"
+        );
+        assert!(
+            row.get("formatsLabel")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "routed setup catalog must report non-empty formatsLabel for '{expected_id}': {json_body}"
+        );
+    }
+}

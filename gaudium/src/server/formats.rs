@@ -96,12 +96,17 @@ pub(super) fn lost(cfg: &mut ServerConfig, id: &str, why: String) {
 /// What each Direct model loads, as this server was started.
 static SERVED: std::sync::OnceLock<HashMap<String, (Choice, Option<Kind>)>> = std::sync::OnceLock::new();
 
+/// Collect the served formats of every Direct model in `cfg` under the active selection.
+pub(super) fn collect_served(cfg: &ServerConfig) -> HashMap<String, (Choice, Option<Kind>)> {
+    let ids: Vec<&str> = cfg.models.iter().map(|m| m.id.as_str()).filter(|id| direct::family_of(id).is_some()).collect();
+    let all = each(&ids, |id| Some((id.to_string(), current(cfg, id)?)));
+    all.into_iter().flatten().collect()
+}
+
 /// Notes [`SERVED`] of `cfg`. (Asked at the start, not later: the checks of a load also note which features
 /// a model can take, so they never run beside one.)
 pub(super) fn note_served(cfg: &ServerConfig) {
-    let ids: Vec<&str> = cfg.models.iter().map(|m| m.id.as_str()).filter(|id| direct::family_of(id).is_some()).collect();
-    let all = each(&ids, |id| Some((id.to_string(), current(cfg, id)?)));
-    let _ = SERVED.set(all.into_iter().flatten().collect());
+    let _ = SERVED.set(collect_served(cfg));
 }
 
 /// The formats model `id` loads on this server; `None` for a model of the old engine.
@@ -111,8 +116,12 @@ pub(super) fn served(id: &str) -> Option<&'static (Choice, Option<Kind>)> {
 
 /// The fields of model `id` in the catalog of the model screen.
 pub(super) fn catalog(base: &ServerConfig, id: &str) -> String {
+    catalog_with(base, id, served(id))
+}
+
+pub(super) fn catalog_with(base: &ServerConfig, id: &str, served: Option<&(Choice, Option<Kind>)>) -> String {
     let lost = own(base, id).and_then(|o| o.formats_lost.as_deref());
-    let (set, name) = served(id).map_or(("null".into(), "null".into()), |(c, kind)| (json_of(c), jq(&label(c, *kind))));
+    let (set, name) = served.map_or(("null".into(), "null".into()), |(c, kind)| (json_of(c), jq(&label(c, *kind))));
     format!(r#""formats":{set},"formatsLabel":{name},"formatsChanged":{},"formatsLost":{}"#, changed(base, id), lost.map_or("null".into(), jq))
 }
 
@@ -156,8 +165,13 @@ pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kin
     {
         return loaded_as(&cfg, id, None).map(|a| (a.choice, a.kind)).map_err(Refusal::text);
     }
-    let l = loaded(&engine)?;
+    let l = loaded_at_start(&cfg, &engine)?;
     Ok((choice_of(&cfg, id, &l), l.drafter))
+}
+
+/// [`loaded`] behind the calibration that a start of `cfg` runs first, where it runs one.
+fn loaded_at_start(cfg: &ServerConfig, engine: &crate::engine::EngineConfig) -> Result<Loaded, String> {
+    crate::engine::fp8_pack::with_tables_to_come(direct::scales_to_come(cfg, engine), || loaded(engine))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -282,7 +296,7 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This model runs on the old engine.".into()))??;
-    let mut l = loaded(&plan.engine).map_err(Refusal::Other)?;
+    let mut l = loaded_at_start(&cfg, &plan.engine).map_err(Refusal::Other)?;
     if let Some((weights, fp8)) = plan.planned_nemo {
         l.weights = weights;
         l.draft_fp8 = l.drafter.map(|_| fp8);
@@ -723,9 +737,22 @@ impl Screen<'_> {
 }
 
 /// `make` of every item, side by side: each asks the checks of a start.
+// TODO(rusty-bends-overhaul): worker threads inherit any thread-local Direct selection scope
+// without mutating process-wide `SELECTION`, preserving nested scopes and concurrent isolation.
 pub(super) fn each<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let scoped = direct::scoped_selection_snapshot();
     std::thread::scope(|scope| {
-        let all: Vec<_> = items.iter().map(|item| scope.spawn({ let make = &make; move || make(item) })).collect();
+        let all: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let make = &make;
+                let scoped = scoped.clone();
+                scope.spawn(move || {
+                    let _selection = scoped.as_ref().map(direct::scope_selection);
+                    make(item)
+                })
+            })
+            .collect();
         all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     })
 }
@@ -858,7 +885,20 @@ pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBu
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the
 /// context it is loaded with. `None`: the start's own formats, which need no line. With it the configuration.
 pub(super) fn record(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(Option<String>, ServerConfig), String> {
-    admit(cfg, id, choice, context::capacity(cfg)?).map_err(|e| plain(e.text()))?;
+    record_with_capacity(cfg, id, choice, context::capacity(cfg))
+}
+
+/// [`record`] with a pre-probed card HBM result so wrong options are reported before an
+/// ambiguous multi-card control-node error, while valid plans still fail closed on it.
+pub(super) fn record_with_capacity(
+    cfg: &ServerConfig,
+    id: &str,
+    choice: &Choice,
+    cap: Result<Option<u64>, String>,
+) -> Result<(Option<String>, ServerConfig), String> {
+    admit(cfg, id, choice, cap.clone().ok().flatten()).map_err(|e| plain(e.text()))?;
+    // (a wrong option is told first: it needs no card)
+    cap?;
     let next = with(cfg, id, choice)?;
     let line = changed(&next, id).then(|| format!(r#"{{"formats":{},"id":{}}}"#, json_of(choice), jq(id)));
     Ok((line, next))
