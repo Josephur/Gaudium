@@ -6,10 +6,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 
 sys.dont_write_bytecode = True
 import identity  # noqa: E402
@@ -146,8 +146,32 @@ def source_snapshot(crates):
     inputs = {}
     for name, group in groups.items():
         paths = (path.relative_to(ENGINE.parent) for path in group)
-        inputs[name] = identity.sha256_records((rel, files[rel]) for rel in paths)
+        inputs[name] = {rel: files[rel] for rel in paths}
     return files, inputs
+
+
+def stage_sources(files, root):
+    """Copy the hashed bytes of one crate for the compiler.
+
+    The compiler sees only the files of this crate and of the ones before it.
+    An input missing from the digest stops the build and never enters the cache.
+    """
+    for rel, digest in files.items():
+        copy = root / rel
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ENGINE.parent / rel, copy)
+        if identity.sha256_file(copy) != digest:
+            raise identity.IdentityError(f"{rel} changed during compilation, retry the build")
+
+
+def toolchain_stamp(tool):
+    """Detect a compiler or library replaced during the build, even if it was put back."""
+    library = Path(tool["RATTLE_LIBRARY"])
+    paths = [Path(tool["RATTLE_COMPILER"])]
+    paths += [library / name / f"{name}.{ext}" for name in tool["RATTLE_STD_CRATES"].split()
+              for ext in identity.STD_EXTENSIONS]
+    return [(info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
+            for info in map(os.stat, paths)]
 
 
 def driver_snapshot():
@@ -198,11 +222,12 @@ def assembly_inputs(crates):
     return [path for name, _ in crates for path in ASSEMBLY.get(name, ())]
 
 
-def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=None):
+def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None):
     compiler = tool["RATTLE_COMPILER"]
     cc = os.environ.get("CC", "cc")
     if BOTH in crates:
         check_process_abi(cc)
+    root = work / "src"
     interfaces, objects, exports = [], [], []
     host_objects = [Path("gaudium") / path for path in assembly_inputs(crates)]
     if sdk is not None:
@@ -220,13 +245,18 @@ def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=Non
         objects.append(path.with_suffix(".rto"))
         exports.append(path.with_suffix(".rtg"))
 
-    def run(*command):
-        subprocess.run(command, cwd=ENGINE.parent, check=True)
+    def run(*command, env=None):
+        subprocess.run(command, cwd=root, env=env, check=True)
+
+    def rattle(*command):
+        # The key covers every option. Keep the caller's environment out.
+        run(compiler, *command, env={})
 
     for name in tool["RATTLE_STD_CRATES"].split():
         include(Path(tool["RATTLE_LIBRARY"]) / name / name)
     sdk_identity = None
     for name, entry in crates:
+        stage_sources(inputs[name], root)
         if sdk is not None and name == BOTH[0]:
             sdk_identity = (native_sdk.SOURCE, native_sdk.ARTIFACTS)
             for lib in native_sdk.CRATES:
@@ -247,31 +277,32 @@ def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=Non
         if name == CLI and os.environ.get("GAUDIUM_BUILD_COMMIT"):
             args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
         base = work / name
-        if cache and cache.restore(name, inputs[name], [*args, entry], sdk_identity):
+        if cache and cache.restore(name, identity.sha256_records(inputs[name].items()),
+                                  [*args, entry], sdk_identity):
             print(f"OpenRattle {name} (cached)", file=sys.stderr)
             include(base)
             continue
         print(f"OpenRattle {name}", file=sys.stderr)
         args[4:4] = interfaces
-        run(compiler, "interface", *args, "--codegen-output", base.with_suffix(".rtc"),
-            "--output", base.with_suffix(".rti"), entry)
-        run(compiler, "bodies", *args, "--export-output", base.with_suffix(".rtg"),
-            "--output", base.with_suffix(".rtb"), entry)
-        run(compiler, "object", "--crate-name", name, *interfaces, "-O3",
-            "--output", base.with_suffix(".rto"), base.with_suffix(".rtb"), *exports)
+        rattle("interface", *args, "--codegen-output", base.with_suffix(".rtc"),
+               "--output", base.with_suffix(".rti"), entry)
+        rattle("bodies", *args, "--export-output", base.with_suffix(".rtg"),
+               "--output", base.with_suffix(".rtb"), entry)
+        rattle("object", "--crate-name", name, *interfaces, "-O3",
+               "--output", base.with_suffix(".rto"), base.with_suffix(".rtb"), *exports)
         include(base)
 
     # MappedShard needs the host's mmap family. Let OpenRattle generate the
     # import object, link the host image and join only this build's objects.
     name = crates[-1][0]
     imports, image = work / "imports.o", work / "host"
-    run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
+    rattle("imports", "--crate-name", name, "--output", imports, *objects)
     run(cc, "-fPIE", "-pie", imports, *host_objects, "-lm", "-ldl", "-pthread", "-o", image)
     # The default 256 MiB table counts against the decoder's data limit
     # before it can allocate its first frame. Keep the sandbox unchanged.
     limits = ["--table-space", str(TABLE_BYTES)] if name in {DECODER_CHECK, CLI} else []
-    run(compiler, "link", "--unproved", *limits, "--crate-name", name, "--image", image,
-        "--output", binary, *objects)
+    rattle("link", "--unproved", *limits, "--crate-name", name, "--image", image,
+           "--output", binary, *objects)
 
 
 def main():
@@ -281,27 +312,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=requirement)
     parser.add_argument("program", choices=PROGRAMS)
     parser.add_argument("--sdk", type=Path, help="directory produced by the G2CFirm OpenRattle SDK build")
-    parser.add_argument("--no-cache", action="store_true",
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--cache", type=Path, metavar="DIR",
+                        help="keep the crate cache in this private folder, which several checkouts can "
+                             "share (default: this build's target directory)")
+    choice.add_argument("--no-cache", action="store_true",
                         help="compile every crate without reading or writing cached intermediates")
     args = parser.parse_args()
+    driver = driver_snapshot()
     if (args.program == "gaudium") != (args.sdk is not None):
         parser.error("--sdk is required only for gaudium")
     print(requirement, file=sys.stderr, flush=True)
     report, tool = identity.inspect_toolchain(mode="build")
+    stamp = toolchain_stamp(tool)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
     sources, inputs = source_snapshot(crates)
-    driver = driver_snapshot()
     recipe = identity.sha256_records(driver.items())
-    with tempfile.TemporaryDirectory(dir=target) as tmp:
-        work = Path(tmp)
+    with native_cache.workspace(target) as work:
         sdk = native_sdk.stage(args.sdk, tool, work) if args.sdk is not None else None
         binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
-        cache = None if args.no_cache else native_cache.CrateCache(target, work, tool, recipe)
-        compile_program(crates, tool, work, binary, sdk, cache, inputs)
+        cache = None if args.no_cache else native_cache.CrateCache(
+            args.cache.resolve() if args.cache else target, work, tool, recipe)
+        compile_program(crates, tool, work, binary, inputs, sdk, cache)
         current, _ = identity.inspect_toolchain(mode="build")
-        if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")):
+        if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")) \
+                or toolchain_stamp(tool) != stamp:
             raise identity.IdentityError("OpenRattle inputs changed during compilation")
         if (sources, inputs) != source_snapshot(crates) or driver != driver_snapshot():
             raise SystemExit("source changed during compilation, retry the build")

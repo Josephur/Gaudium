@@ -874,8 +874,11 @@ fn portable_path(path: &Path) -> String {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {
+            // Shared sources under the repository root stay relative to the crate,
+            // so that their references are checked as well.
+            Component::ParentDir if clean.file_name().is_none() => clean.push(part),
             Component::ParentDir => {
-                assert!(clean.pop(), "module path leaves source tree: {path:?}")
+                clean.pop();
             }
             Component::CurDir => {}
             _ => clean.push(part),

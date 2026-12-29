@@ -22,7 +22,7 @@ Gaudium requires the **OpenRattle** community fork (`https://github.com/openratt
 
 ### Pinned Identity and Portable Overrides
 
-[`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) is the single source of truth for `source_commit`, `compiler_sha256`, `compiler_stamp` `stdlib_sha256` and `default_processor`. `compiler_stamp` is what the pinned compiler writes into the header of every file it makes (`rattle <stamp> <kind>`). Proof artifacts with another stamp are refused.
+[`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) is the single source of truth for `source_commit`, `compiler_sha256`, `compiler_stamp`, `stdlib_sha256` and `default_processor`. `compiler_stamp` is what the pinned compiler writes into the header of every file it makes (`rattle <stamp> <kind>`). Proof artifacts with another stamp are refused.
 
 Follow the pinned checkout's `rattle/README.md` to prepare `build/rattle` and the standard library artifacts.
 

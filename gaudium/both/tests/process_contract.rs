@@ -1,6 +1,7 @@
 //! Process behavior shared by the native and Cargo host builds. CPU-only.
+use gaudium_both::presence::Presence;
 use gaudium_both::process::{Child, Command, Stdio};
-use gaudium_both::signals::stop_child;
+use gaudium_both::signals::{stop_child, terminate_child};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -99,6 +100,10 @@ fn process_contract() {
         Some(2)
     );
     assert!(Command::new("true").env_clear().status().unwrap().success());
+    let mut row = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    assert!(terminate_child(&mut row));
+    assert_eq!(row.wait().unwrap().code(), None);
+    assert!(!terminate_child(&mut row));
     let mut searched = Command::new("sleep")
         .env_clear()
         .env("PATH", "/no-such-gaudium-a:/no-such-gaudium-b:/bin")
@@ -170,13 +175,32 @@ fn process_contract() {
     // A stop is asked only of a child that handles it. Until then the
     // child keeps running, and afterwards it ends by its own handler.
     let mut plain = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    assert!(!stop_child(&plain));
+    assert!(!stop_child(&mut plain));
     assert!(plain.try_wait().unwrap().is_none());
     plain.kill().unwrap();
     assert_eq!(plain.wait().unwrap().code(), None);
     let mut ready = handles_a_stop();
-    assert!(stop_child(&ready));
+    assert!(stop_child(&mut ready));
     assert_eq!(ready.wait().unwrap().code(), Some(7));
+
+    // A child is there until it has ended, not until somebody waits for it,
+    // and looking leaves its status to its owner.
+    let mut seen = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let presence = Presence::of(&seen);
+    assert!(presence.there());
+    assert!(terminate_child(&mut seen));
+    gone(&presence);
+    assert_eq!(seen.wait().unwrap().code(), None);
+    assert!(!presence.there());
+}
+
+/// Waits until a child that was told to end has ended.
+fn gone(presence: &Presence) {
+    let start = std::time::Instant::now();
+    while presence.there() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 unsafe extern "C" {
@@ -185,7 +209,6 @@ unsafe extern "C" {
 
 const SIGUSR1: u32 = 10;
 const SIGPIPE: u32 = 13;
-#[cfg(not(test))]
 const SIGTERM: u32 = 15;
 
 fn bit(signal: u32) -> u64 {
@@ -244,6 +267,99 @@ fn handles_a_stop() -> Child {
     child
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn reclaim_child_exits() {
+    gaudium_both::signals::claim_child_exits().unwrap();
+    let mut child = handles_a_stop();
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(stop_child(&mut child));
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    assert!(!terminate_child(&mut child));
+    assert_eq!(Command::new("/bin/true").status().unwrap().code(), Some(0));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn ignored_child_exits_are_reclaimed_at_startup() {
+    use std::os::unix::process::CommandExt;
+    const FIXTURE: &str = "PROCESS_CONTRACT_IGNORED_SIGCHLD";
+    if std::env::var_os(FIXTURE).is_some() {
+        // First prove that this launcher really does discard child statuses.
+        assert_eq!(
+            Command::new("/bin/true")
+                .status()
+                .unwrap_err()
+                .raw_os_error(),
+            Some(10)
+        );
+        reclaim_child_exits();
+        return;
+    }
+    let mut launch = Command::new(std::env::current_exe().unwrap());
+    launch
+        .args(["--exact", "ignored_child_exits_are_reclaimed_at_startup"])
+        .env(FIXTURE, "1");
+    // SAFETY: only the isolated test child changes its disposition after
+    // fork, using the async-signal-safe signal function before exec.
+    unsafe {
+        launch.pre_exec(|| {
+            unsafe extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            if signal(17, 1) == usize::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert!(launch.status().unwrap().success());
+}
+
+/// The native backend's fixtures check the same of its queue waiter.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_queue_waiter_ends_by_a_stop_that_its_owner_blocks_and_ignores() {
+    use gaudium_both::process::QueueWaiter;
+    use std::os::unix::process::ExitStatusExt;
+    const FIXTURE: &str = "PROCESS_CONTRACT_QUEUE_WAITER";
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    if std::env::var_os(FIXTURE).is_none() {
+        let launch = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_queue_waiter_ends_by_a_stop_that_its_owner_blocks_and_ignores",
+            ])
+            .env(FIXTURE, "1")
+            .output()
+            .unwrap();
+        assert!(launch.status.success(), "{launch:?}");
+        assert!(String::from_utf8_lossy(&launch.stdout).contains("1 passed"));
+        return;
+    }
+    // SAFETY: the dispositions of this process, in which only this test runs.
+    assert_ne!(unsafe { signal(SIGTERM as i32, 1) }, usize::MAX);
+    let mine = block(&[SIGUSR1, SIGTERM])[0] | bit(SIGUSR1) | bit(SIGTERM);
+    let mut status = Command::new("/bin/cat");
+    status.arg("/proc/self/status").queue_waiter();
+    let status = status.output().unwrap().stdout;
+    assert_eq!(signal_set(&status, "SigBlk:"), mine & !bit(SIGTERM));
+    assert!(!has(signal_set(&status, "SigIgn:"), SIGTERM));
+
+    let waiter = || {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30").queue_waiter();
+        command.spawn().unwrap()
+    };
+    let mut told = waiter();
+    assert!(terminate_child(&mut told));
+    assert_eq!(told.wait().unwrap().signal(), Some(SIGTERM as i32));
+    // The thread that started it ends, and nobody else tells the waiter.
+    let mut orphan = std::thread::spawn(waiter).join().unwrap();
+    assert_eq!(orphan.wait().unwrap().signal(), Some(SIGTERM as i32));
+}
+
 #[cfg(not(test))]
 fn main() {
     gaudium_both::process::run_queue_waiter();
@@ -252,6 +368,9 @@ fn main() {
         // The first thing this target does is to show that it runs.
         std::fs::File::create(std::env::args_os().nth(2).unwrap()).unwrap();
         return;
+    }
+    if arg.as_deref() == Some("fixture-late-thread") {
+        late_thread();
     }
     if arg.as_deref() == Some("fixture-first") {
         first_launch();
@@ -306,6 +425,7 @@ fn main() {
         forget_handle_numbers();
         process_contract();
         graceful();
+        first_thread_ends();
         descriptors();
         for case in [
             "fixture-closed",
@@ -346,7 +466,7 @@ fn main() {
         assert_eq!(child.try_wait().unwrap_err().raw_os_error(), Some(10));
         // Nothing names the lost child any more, so nobody is signalled.
         assert_eq!(child.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
-        assert!(!stop_child(&child));
+        assert!(!stop_child(&mut child));
         // While it runs, a child that nobody will ever wait for is still
         // reached. Its end shows as the loss it is, never as a wait forever.
         let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
@@ -392,6 +512,7 @@ fn main() {
             assert_eq!(auto.wait().unwrap_err().raw_os_error(), Some(10));
         }
         assert_eq!(count_open_fds(), before);
+        reclaim_child_exits();
         return;
     }
     if arg.as_deref() == Some("fixture-descriptors") {
@@ -459,6 +580,7 @@ fn main() {
     }
     owned_stdio_containment();
     graceful();
+    first_thread_ends();
     parent_death("fixture-parent");
     parent_death("fixture-parent-blocked");
     // The launching thread dies, without killing this process. Returning
@@ -695,6 +817,45 @@ fn refuse(call: u32, second: Option<u32>, error: u32) {
     }
 }
 
+/// A worker whose first thread has ended while another one still runs, until
+/// its standard input ends. The kernel shows such a process as a zombie.
+#[cfg(not(test))]
+fn late_thread() -> ! {
+    const EXIT: i64 = 60;
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
+        std::process::exit(4);
+    });
+    // SAFETY: ends this thread alone. Nothing it owns is used by the other.
+    unsafe { syscall(EXIT, 0i32) };
+    unreachable!()
+}
+
+#[cfg(not(test))]
+fn first_thread_ends() {
+    let (held, theirs) = UnixStream::pair().unwrap();
+    let mut worker = Command::new("/proc/self/exe")
+        .arg("fixture-late-thread")
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .spawn()
+        .unwrap();
+    let status = format!("/proc/{}/status", worker.id());
+    let zombie = || {
+        let text = std::fs::read_to_string(&status).unwrap();
+        let state = text.lines().find_map(|line| line.strip_prefix("State:"));
+        state.unwrap().trim().starts_with('Z')
+    };
+    while !zombie() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let presence = Presence::of(&worker);
+    assert!(presence.there());
+    assert!(worker.try_wait().unwrap().is_none());
+    drop(held);
+    gone(&presence);
+    assert_eq!(worker.wait().unwrap().code(), Some(4));
+}
+
 #[cfg(not(test))]
 fn parse_fd_list(bytes: &[u8]) -> Vec<i32> {
     String::from_utf8_lossy(bytes)
@@ -874,8 +1035,10 @@ fn clone3_fallback(error: u32) {
             .success());
     }
     // Under ENOSYS, thread creation itself also falls back from clone3 to clone,
-    // so run the full concurrent multi-thread stress fixture on the fallback path.
+    // so run the full concurrent multi-thread stress fixture and late-thread
+    // presence check on the fallback path.
     if error == 38 {
+        first_thread_ends();
         assert!(Command::new("/proc/self/exe")
             .arg("fixture-concurrent")
             .status()
@@ -899,18 +1062,30 @@ fn no_procfs_naming() {
 
     refuse(DUP3, None, EIO);
     let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     assert!(child.id() > 0 && child.id() <= (1 << 22));
-    assert!(!stop_child(&child));
+    assert!(other.id() > 0 && other.id() <= (1 << 22));
+    assert_ne!(child.id(), other.id());
+    let (here, there) = (Presence::of(&child), Presence::of(&other));
+    assert!(here.there() && there.there());
+    assert!(!stop_child(&mut child));
     assert!(child.try_wait().unwrap().is_none());
     child.terminate().unwrap();
+    gone(&here);
     assert_eq!(child.wait().unwrap().to_string(), "signal: 15");
+    assert!(!here.there() && there.there());
+    // The end of its owner's interest does not end the child, or hide it.
+    other.kill().unwrap();
+    drop(other);
+    gone(&there);
+    let mut status = 0;
+    assert!(unsafe { waitpid(-1, &mut status, 0) } > 0);
     mark.starts();
     let mut lock = Command::new("/bin/echo");
     lock.queue_waiter();
     let out = lock.args(["lock", "direct"]).output().unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout.as_slice(), b"lock direct\n");
-    let mut status = 0;
     assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
 }
 
@@ -1112,8 +1287,8 @@ fn launch_takes() -> usize {
     1
 }
 
-/// The first launch of a process finds out how the kernel numbers a child.
-/// With too few descriptors it fails like any other, and no target starts.
+/// With no free descriptor for the child handle, even the first launch fails
+/// with EMFILE and no target starts.
 #[cfg(not(test))]
 fn first_launch() {
     unsafe { alarm(30) };
@@ -1227,14 +1402,14 @@ fn graceful() {
     plain.terminate().unwrap();
     assert_eq!(plain.wait().unwrap().to_string(), "signal: 15");
     assert_eq!(plain.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
-    assert!(!stop_child(&plain));
+    assert!(!stop_child(&mut plain));
     plain.kill().unwrap();
     assert_eq!(plain.try_wait().unwrap().unwrap().to_string(), "signal: 15");
 
     let mut ready = handles_a_stop();
     ready.terminate().unwrap();
     assert_eq!(ready.wait().unwrap().code(), Some(7));
-    assert!(!stop_child(&ready));
+    assert!(!stop_child(&mut ready));
 
     // Exited and not reaped: the child still owns its number. The signal
     // has nothing left to do, and the wait returns the status at once.
@@ -1287,8 +1462,12 @@ fn descriptors() {
     assert!(!mark.started());
 
     // Both children are ended and reaped with no descriptor to spare.
-    // Each reaped child gives exactly its handle back.
+    // Each reaped child gives exactly its handle back. Looking whether they
+    // are there takes no descriptor either.
     let filled = fill.len();
+    let seen = Presence::of(&plain);
+    assert!(seen.there());
+    drop(seen);
     assert!(held.try_wait().unwrap().is_none());
     held.kill().unwrap();
     assert_eq!(held.wait().unwrap().to_string(), "signal: 9");

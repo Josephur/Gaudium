@@ -3449,7 +3449,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                             active.emitted_tokens.len() as u64,
                                             active.drafted_total,
                                             active.accepted_total,
-                                            &mut *active.job.out,
+                                            &mut active.job.out,
                                         );
                                         if outcome.hit_eos
                                             || active.emitted_tokens.len() >= active.max_tokens()
