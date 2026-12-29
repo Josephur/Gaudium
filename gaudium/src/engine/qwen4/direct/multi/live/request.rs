@@ -1,7 +1,7 @@
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
 use super::super::super::{
-    decode::{NotFinite, PickRejected},
+    decode::{finish_capture, NotFinite, PickRejected},
     shortlist::{ShortlistRow, SHORTLIST_WIDTHS},
     wide_prompt,
 };
@@ -443,11 +443,7 @@ impl Resident<'_, '_> {
         let done = if let Some(capture) = capture {
             capture.begin(prompt);
             let done = self.run::<true>(prompt, images, together, params, k, adaptive, budget, remote, taps, Some(capture), cancelled, token);
-            if done.is_ok() {
-                capture.end();
-            } else {
-                capture.abort();
-            }
+            finish_capture(capture, &done);
             done
         } else {
             self.run::<false>(prompt, images, together, params, k, adaptive, budget, remote, taps, None, cancelled, token)

@@ -9,6 +9,7 @@ pub(super) use speculative::check_drafter_options;
 pub(in crate::engine) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
+use crate::engine::insight::direct::decode_capture::Capture;
 use crate::engine::shared::{lease::Lease, session_size};
 use super::{
     super::{readout, HostPle, KV_CHUNK},
@@ -77,6 +78,13 @@ impl std::error::Error for NotFinite {}
 // TODO(rusty-bends-overhaul): an error of the card, the ledger, the lease or a readback is never one.
 pub(super) fn ends_alone(e: &(dyn std::error::Error + 'static)) -> bool {
     e.is::<PickRejected>() || e.is::<NotFinite>()
+}
+
+pub(super) fn finish_capture<W: std::io::Write>(capture: &mut Capture<W>, done: &Result<GenReport>) {
+    match done {
+        Err(error) if !ends_alone(&**error) => capture.abort(),
+        _ => capture.end(),
+    }
 }
 
 type Ledger = [u64; 5];
@@ -1570,11 +1578,7 @@ fn run(
             let done = if let Some(capture) = capture.as_mut() {
                 capture.begin(&request.prompt);
                 let done = owner.generate::<true>(&mut session, &request, &load.profile, idx as u64, &mut cache, taps.as_mut(), Some(capture));
-                if done.is_ok() {
-                    capture.end();
-                } else {
-                    capture.abort();
-                }
+                finish_capture(capture, &done);
                 done
             } else {
                 owner.generate::<false>(&mut session, &request, &load.profile, idx as u64, &mut cache, taps.as_mut(), None)
@@ -1613,6 +1617,30 @@ fn run(
         || taps.map_or(Ok(()), |t| t.close(None)),
         |_, _, _| {},
     )
+}
+
+#[cfg(test)]
+#[test]
+fn recoverable_rejections_leave_the_next_request_in_the_capture() -> std::io::Result<()> {
+    let mut bytes = Vec::new();
+    {
+        let mut capture = Capture::for_test(&mut bytes, "L39_R_out", 39)?;
+        for (token, result) in [
+            (7, Err(PickRejected("no token".into()).into())),
+            (8, Err(NotFinite.into())),
+            (9, Ok(GenReport::default())),
+        ] {
+            capture.begin(&[token]);
+            finish_capture(&mut capture, &result);
+        }
+    }
+    // Each prompt (tag 1, one token) has an end record (tag 3, zero steps).
+    let requests: Vec<_> = [1_u32, 1, 7, 3, 0, 1, 1, 8, 3, 0, 1, 1, 9, 3, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(bytes.ends_with(&requests));
+    Ok(())
 }
 
 #[cfg(test)]

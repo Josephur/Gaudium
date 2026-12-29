@@ -12,6 +12,7 @@ use super::super::vision::{
 use super::layout::{Drafter, Formats, WeightMode};
 use crate::engine::direct_close::{end_owner, keep_closed, owner_ended, Failed, Teardown};
 use crate::engine::direct_feed::Launch;
+use crate::engine::insight::direct::decode_capture::Capture;
 use crate::engine::direct_load::{packing::load_threads, WeightFiles};
 use super::runtime::EmbedRows;
 use super::{
@@ -1610,13 +1611,7 @@ fn owner_loop(
         }
         let served = if let Some(capture) = capture.as_mut() {
             capture.begin(&req.prompt.iter().map(|&id| id as i32).collect::<Vec<_>>());
-            let served = serve_decode::<true>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), Some(capture));
-            if served.is_ok() {
-                capture.end();
-            } else {
-                capture.abort();
-            }
-            served
+            serve_decode::<true>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), Some(capture))
         } else {
             serve_decode::<false>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), None)
         };
@@ -1632,6 +1627,9 @@ fn owner_loop(
             (Err(Fail::Device(e)), Ok(_)) if req.pick.unreadable() => Err(Fail::Refused(e)),
             (served, _) => served,
         };
+        if let Some(capture) = capture.as_mut() {
+            finish_capture(capture, &served);
+        }
         match served {
             Ok(mut report) => {
                 if report.stopped_by_cancel {
@@ -1683,6 +1681,16 @@ fn owner_loop(
     live.set_phase("closing", "releasing Muse Glimmer Direct");
     note_close(resident.close_with(vision.into_iter().flat_map(Vision::all)), &load.teardown);
     Ok(())
+}
+
+fn finish_capture<W: std::io::Write>(
+    capture: &mut Capture<W>,
+    served: &std::result::Result<GenReport, Fail>,
+) {
+    match served {
+        Ok(_) | Err(Fail::Host(_)) => capture.end(),
+        Err(Fail::Device(_) | Fail::Refused(_)) => capture.abort(),
+    }
 }
 
 /// Notes a session that did not close, beside what a request may have left before it.
@@ -2325,6 +2333,25 @@ impl GenEngine for Engine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_host_rejection_leaves_the_next_request_in_the_capture() -> std::io::Result<()> {
+        let mut bytes = Vec::new();
+        {
+            let mut capture = super::Capture::for_test(&mut bytes, "L51_out", 51)?;
+            capture.begin(&[7]);
+            super::finish_capture(&mut capture, &Err(super::Fail::Host("no token".into())));
+            capture.begin(&[8]);
+            super::finish_capture(&mut capture, &Ok(super::GenReport::default()));
+        }
+        // Each prompt (tag 1, one token) has an end record (tag 3, zero steps).
+        let requests: Vec<_> = [1_u32, 1, 7, 3, 0, 1, 1, 8, 3, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert!(bytes.ends_with(&requests));
+        Ok(())
+    }
+
     #[test]
     fn a_request_is_admitted_against_the_configured_context_not_the_allocation() {
         use super::super::layout::ModelLayout;
