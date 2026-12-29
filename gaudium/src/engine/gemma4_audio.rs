@@ -1,48 +1,27 @@
-//! Audio input of the Gemma 4 engine: the geometry of the E sizes' audio encoder on the card, the
-//! host inputs of one clip, the recipe size a clip runs in, the request's admission against the
-//! plan, and where a clip's soft tokens land in the decoder's feature buffer.
+//! Audio input of the Gemma 4 engine: the geometry of the E sizes' audio encoder, the raw form of
+//! the 12B, a request's admission against the plan, and the runs of placeholder rows a prompt has
+//! for its images and clips.
 //!
 //! The encoder (`audio_config.model_type: gemma4_audio`, the E2B and the E4B) turns a clip's T
-//! log-mel frames of `mel` bins into ceil(T / 4) soft tokens:
+//! log-mel frames of `mel` bins into ceil(T / 4) soft tokens: two subsampling stages, each a 3 x 3
+//! convolution with stride 2 and one position of padding before each axis (time, mel bin), then a
+//! LayerNorm over its channels and a ReLU; a linear layer to the encoder's width, its layers, the
+//! output projection and the model's projection to the decoder's width. Every stage is causal in
+//! time but for the convolutions' one frame of look-ahead, which is zero at the end of a clip.
 //!
-//! - two subsampling stages, each a 3 x 3 convolution with stride 2 and one position of padding
-//!   before each axis (time, mel bin), then a LayerNorm over its channels and a ReLU. Stage 1 has
-//!   one input channel, so its nine taps per output position are host data (`im`: rows of nine
-//!   values, one per stage-1 position, then one zero row) and the stage is one GEMM. Stage 2
-//!   gathers its nine neighbours' rows of stage 1's output through an index table the host makes
-//!   (`idx`; a neighbour outside the clip names the zero row) and is one GEMM as well;
-//! - a linear layer to the encoder's width, its layers, the output projection and the model's
-//!   projection to the decoder's width.
-//!
-//! Every stage is causal in time but for the convolutions' one frame of look-ahead, which is zero
-//! at the end of a clip, so a clip runs alone in recipes of `rows` soft tokens: its own count
-//! rounded up to `BUCKET` (fewer recipes to compile), capped by the largest recipe the plan holds.
-//! The rows behind the clip's tokens are computed from zeros and land in the feature buffer's
-//! padding columns, where the next clip or image overwrites them.
-//!
-//! Decisions (stage lengths, taps, the gather table, recipe rows, write columns) come from
-//! `verified/gemma4_audio.bend`; the feature buffer's columns and the check before every write
-//! from `verified/inkling2_vision.bend`.
+//! `gemma4/direct/audio.rs` runs it on the card. The sizes and limits come from
+//! `verified/gemma4_audio.bend`.
 
-#[path = "gemma4_audio_graphs.rs"]
-pub mod graphs;
 #[path = "gemma4_audio_run.rs"]
 pub mod run;
 
-use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::vision::media::Refusal;
 use crate::verified::{
-    af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_raw_tokens, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in, g4a_tap_vals,
-    g4a_write_col, g4a_zero_row, ikv_rows_match, vis_rows_fit,
+    af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_half, g4a_raw_tokens, g4a_s2_positions, ikv_rows_match, vis_rows_fit,
 };
 
-/// Taps of the subsampling convolutions' kernels along one axis, and of the whole 3 x 3 kernel.
-const KERNEL: u64 = 3;
-const TAPS: u64 = KERNEL * KERNEL;
-/// Clip tokens are rounded up to a whole number of this many rows for their recipes.
-pub const BUCKET: u64 = 8;
 /// Channels of one attention head and of one block of the norm kernels (`gaudium_ga_relattn`
 /// works on heads of 128 channels).
 pub const HEAD_CHANNELS: u64 = 128;
@@ -65,9 +44,6 @@ pub enum G4aKind {
     /// embedder's projection (`gemma4_unified_audio`), no encoder.
     Raw,
 }
-
-/// Rows of the raw form's one recipe (a clip runs it once per this many soft tokens).
-pub const RAW_ROWS: u64 = 256;
 
 /// Geometry of the audio path, from `audio_config`, the decoder's width and the feature
 /// extractor's mel bins (encoder) or samples per soft token (raw).
@@ -105,11 +81,6 @@ pub struct G4aDims {
 
 fn audio_config(root: &JsonValue) -> Option<&JsonValue> {
     root.get("audio_config").filter(|v| v.as_object().is_some())
-}
-
-/// Whether a `config.json` describes the E sizes' audio encoder.
-pub fn is_gemma4_audio(config_json: &str) -> bool {
-    audio_kind(config_json) == Some(G4aKind::Encoder)
 }
 
 /// The audio path a `config.json` describes (`None`: no audio path this engine runs).
@@ -389,16 +360,6 @@ impl G4aDims {
             G4aKind::Encoder => 4 * crate::audio::HOP as u64,
         }
     }
-
-    /// Positions of stage 1 in a recipe of `rows` soft tokens; the zero row is this index.
-    pub fn stage1_positions(&self, rows: u64) -> u64 {
-        g4a_zero_row(rows, self.f0)
-    }
-
-    /// Positions of stage 2 in a recipe of `rows` soft tokens (`g4a_s2_positions`).
-    pub fn stage2_positions(&self, rows: u64) -> u64 {
-        g4a_s2_positions(rows, self.f1)
-    }
 }
 
 /// The clip length in soft tokens the checkpoint's processor cuts at (`audio_seq_length`), and
@@ -427,147 +388,35 @@ pub fn processor_limits(processor_json: Option<&str>) -> Result<(u64, u64), Stri
 }
 
 // ============================================================================
-// Host inputs of one clip
-// ============================================================================
-
-/// The host inputs of one clip for a recipe of `rows` soft tokens.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EncoderInputs {
-    pub rows: u64,
-    /// Stage 1's taps: `stage1_positions(rows) + 1` rows of nine BF16 values (tap `3 a + b` of
-    /// time tap `a` and bin tap `b`), the last row zero.
-    pub im: Vec<u16>,
-    /// Stage 2's neighbours: `stage2_positions(rows)` rows of nine stage-1 row indices.
-    pub idx: Vec<i32>,
-}
-
-/// The inputs of a clip of `frames` log-mel frames (`mel` row-major, `d.mel` values a frame) for
-/// a recipe of `rows` soft tokens: stage 1's taps of the clip's own positions, and the stage-1
-/// row of every stage-2 neighbour (`g4a_nb_row`: the zero row outside the clip).
-pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Result<EncoderInputs, String> {
-    let (nmel, f0n) = (d.mel as usize, d.f0);
-    if Some(mel.len()) != frames.checked_mul(nmel) {
-        return Err(format!(
-            "an audio clip of {frames} frames has {} mel values, not {frames} x {nmel}",
-            mel.len()
-        ));
-    }
-    let t0v = g4a_half(frames as u64);
-    if !g4a_clip_ok(t0v, rows) {
-        return Err(format!(
-            "an audio clip of {frames} frames ({t0v} stage-1 frames) does not fit a recipe of {rows} soft tokens"
-        ));
-    }
-    let zero = d.stage1_positions(rows);
-    // the device table holds 32-bit indices, every one at most the zero row (`g4a_nb_row_within`)
-    if i32::try_from(zero).is_err() {
-        return Err(format!("an audio clip of {rows} soft tokens has stage-1 rows past 32-bit indices ({zero})"));
-    }
-    // value `c` of a table row: the row-major `g4a_s1_row` (inside the lengths below:
-    // `g4a_tap_vals_cover`, `g4a_s2_positions_cover`); tap (a, b) of a 3 x 3 kernel likewise
-    let at = |row: u64, a: u64, b: u64| g4a_s1_row(row, g4a_s1_row(a, b, KERNEL), TAPS) as usize;
-    let mut im = vec![0u16; g4a_tap_vals(zero, TAPS) as usize];
-    for t0 in 0..t0v {
-        for f0 in 0..f0n {
-            let row = g4a_s1_row(t0, f0, f0n);
-            for a in 0..KERNEL {
-                if !g4a_tap_in(t0, a, frames as u64) {
-                    continue;
-                }
-                let t = g4a_prev(g4a_tap(t0, a));
-                for b in 0..KERNEL {
-                    if g4a_tap_in(f0, b, d.mel) {
-                        let f = g4a_prev(g4a_tap(f0, b));
-                        im[at(row, a, b)] = f32_to_bf16_rne(mel[g4a_s1_row(t, f, d.mel) as usize]);
-                    }
-                }
-            }
-        }
-    }
-    let mut idx = vec![0i32; g4a_s2_positions(d.stage2_positions(rows), TAPS) as usize];
-    for t1 in 0..rows {
-        for f1 in 0..d.f1 {
-            // the position's row of the table (`g4a_s2_positions_cover`: inside it)
-            let p = g4a_s1_row(t1, f1, d.f1);
-            for a in 0..KERNEL {
-                for b in 0..KERNEL {
-                    // the device table holds 32-bit indices
-                    let r = g4a_nb_row(t1, f1, a, b, t0v, f0n, zero);
-                    idx[at(p, a, b)] = i32::try_from(r).map_err(|_| {
-                        format!("an audio clip of {rows} soft tokens has stage-1 rows past 32-bit indices ({r})")
-                    })?;
-                }
-            }
-        }
-    }
-    Ok(EncoderInputs { rows, im, idx })
-}
-
-// ============================================================================
 // The plan's sizes and a request's admission
 // ============================================================================
 
 /// What the plan holds for audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioBudget {
-    /// Rows a clip's recipe rows are rounded up to (the encoder's bucket, or the raw recipe's
-    /// rows).
-    pub bucket: u64,
     /// Soft tokens of the longest clip taken: the processor's cut, lowered to the request budget.
     pub clip_tokens: u64,
     /// Audio soft tokens one request may hold (`--audio-max-tokens`).
     pub request_tokens: u64,
-    /// Soft tokens of the largest recipe (the longest clip's recipe rows).
-    pub max_rows: u64,
 }
 
 impl AudioBudget {
     /// The budget for `request_tokens` audio tokens a request and clips the processor cuts at
-    /// `clip_cut` tokens (`None` when it holds no clip, or its recipe size overflows).
+    /// `clip_cut` tokens (`None` when it holds no clip).
     pub fn new(request_tokens: u64, clip_cut: u64) -> Option<Self> {
         let clip_tokens = g4a_clip_cap(request_tokens, clip_cut);
-        // the longest clip's recipe, rounded up to the bucket with no cap of its own
-        let max_rows = g4a_recipe_rows(clip_tokens, BUCKET, u64::MAX)?;
-        if max_rows == 0 {
-            return None;
-        }
-        Some(Self {
-            bucket: BUCKET,
-            clip_tokens,
-            request_tokens,
-            max_rows,
-        })
+        (clip_tokens > 0).then_some(Self { clip_tokens, request_tokens })
     }
 
     /// The raw form's budget: `request_tokens` a request, and a clip up to all of them (its
-    /// processor cuts no clip); the recipe runs `RAW_ROWS` rows at a time.
+    /// processor cuts no clip).
     pub fn new_raw(request_tokens: u64) -> Option<Self> {
-        let max_rows = g4a_recipe_rows(request_tokens, RAW_ROWS, u64::MAX)?;
-        if max_rows == 0 {
-            return None;
-        }
-        Some(Self {
-            bucket: RAW_ROWS,
-            clip_tokens: request_tokens,
-            request_tokens,
-            max_rows,
-        })
+        Self::new(request_tokens, request_tokens)
     }
 
-    /// Recipe rows of a clip of `tokens` soft tokens (at most `max_rows`; `None` on overflow).
-    pub fn rows(&self, tokens: u64) -> Option<u64> {
-        g4a_recipe_rows(tokens, self.bucket, self.max_rows)
-    }
-
-    /// Feature columns behind a clip's tokens that its recipe may write (less than one bucket).
-    pub fn pad_cols(&self) -> u64 {
-        g4a_pad_cols(self.bucket)
-    }
-
-    /// Checks a request's clips (their soft tokens, in prompt order) against the plan and returns
-    /// each clip's recipe rows. Refused with the numbers when a clip or the request is larger than
+    /// Checks a request's clips (their soft tokens, in prompt order) against the plan. Refused with the numbers when a clip or the request is larger than
     /// the plan holds.
-    pub fn admit(&self, clips: &[u64]) -> Result<Vec<u64>, String> {
+    pub fn admit(&self, clips: &[u64]) -> Result<(), String> {
         let mut total = 0u64;
         for (k, &t) in clips.iter().enumerate() {
             if !vis_rows_fit(0, t, self.clip_tokens) {
@@ -587,10 +436,7 @@ impl AudioBudget {
             }
             total += t;
         }
-        clips
-            .iter()
-            .map(|&t| self.rows(t).ok_or_else(|| format!("an audio clip of {t} soft tokens overflows its recipe size")))
-            .collect()
+        Ok(())
     }
 }
 
@@ -617,18 +463,14 @@ pub struct MediaRun {
     /// First prompt row and rows.
     pub start: usize,
     pub len: usize,
-    /// Feature column of its first row (`g4a_write_col`): where its encoder writes, behind the
-    /// soft tokens of the earlier runs.
-    pub col: u64,
 }
 
 /// The runs of image placeholders (`image_pads`: an image's and a video frame's, see
 /// [`crate::vision::VisionSpec::pads`]) and audio placeholders (`audio_pad`) of a prompt,
-/// in prompt order, with the feature column each starts at. Two runs of one kind that touch are
+/// in prompt order. Two runs of one kind that touch are
 /// one run (the prompt's text puts markers between media).
 pub fn media_runs(prompt_ids: &[i32], image_pads: &[i32], audio_pad: Option<i32>) -> Vec<MediaRun> {
     let mut runs: Vec<MediaRun> = Vec::new();
-    let mut before = 0u64;
     for (i, &t) in prompt_ids.iter().enumerate() {
         let kind = if image_pads.contains(&t) {
             MediaKind::Image
@@ -639,14 +481,8 @@ pub fn media_runs(prompt_ids: &[i32], image_pads: &[i32], audio_pad: Option<i32>
         };
         match runs.last_mut() {
             Some(r) if r.kind == kind && r.start + r.len == i => r.len += 1,
-            _ => runs.push(MediaRun {
-                kind,
-                start: i,
-                len: 1,
-                col: g4a_write_col(before),
-            }),
+            _ => runs.push(MediaRun { kind, start: i, len: 1 }),
         }
-        before += 1;
     }
     runs
 }
@@ -680,7 +516,6 @@ pub fn paired_runs(prompt_ids: &[i32], image_pads: &[i32], audio_pad: Option<i32
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::verified::ikv_feat_row;
 
     pub(crate) const E4B_AUDIO: &str = r#"{"model_type":"gemma4","text_config":{"hidden_size":2560},
         "audio_config":{"model_type":"gemma4_audio","hidden_size":1024,"num_attention_heads":8,
@@ -698,7 +533,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_e4b_encoder_geometry() {
-        assert!(is_gemma4_audio(E4B_AUDIO));
+        assert_eq!(audio_kind(E4B_AUDIO), Some(G4aKind::Encoder));
         let d = G4aDims::from_config_json(E4B_AUDIO, 128).unwrap();
         assert_eq!((d.hid, d.nh, d.layers, d.band, d.kw), (1024, 8, 12, 12, 5));
         assert_eq!((d.c0, d.c1, d.f0, d.f1, d.out, d.dec_hid), (128, 32, 64, 32, 1536, 2560));
@@ -721,7 +556,7 @@ pub(crate) mod tests {
             let cfg = E4B_AUDIO.replace(from, to);
             assert!(G4aDims::from_config_json(&cfg, 128).is_err(), "{to}");
         }
-        assert!(!is_gemma4_audio(&E4B_AUDIO.replace("gemma4_audio", "gemma4_unified_audio")));
+        assert_ne!(audio_kind(&E4B_AUDIO.replace("gemma4_audio", "gemma4_unified_audio")), Some(G4aKind::Encoder));
     }
 
     #[test]
@@ -732,150 +567,35 @@ pub(crate) mod tests {
         }
     }
 
-    /// Small integers: exact in BF16 and in every sum below.
-    fn small(seed: u64, n: usize, span: i64) -> Vec<f32> {
-        let mut s = seed;
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (((s >> 33) as i64 % (2 * span + 1)) - span) as f32
-            })
-            .collect()
-    }
-
-    /// The two stages straight from the convolution's definition (zero padding, stride 2), over
-    /// the clip's positions only.
-    fn conv_ref(x: &[f32], t: usize, f: usize, cin: usize, w: &[f32], cout: usize) -> (Vec<f32>, usize, usize) {
-        let (to, fo) = (t.div_ceil(2), f.div_ceil(2));
-        let mut y = vec![0f32; to * fo * cout];
-        for ot in 0..to {
-            for of in 0..fo {
-                for co in 0..cout {
-                    let mut acc = 0f32;
-                    for a in 0..3 {
-                        for b in 0..3 {
-                            let (it, iff) = ((2 * ot + a) as i64 - 1, (2 * of + b) as i64 - 1);
-                            if it < 0 || iff < 0 || it as usize >= t || iff as usize >= f {
-                                continue;
-                            }
-                            for ci in 0..cin {
-                                acc += x[((it as usize) * f + iff as usize) * cin + ci] * w[((co * cin + ci) * 3 + a) * 3 + b];
-                            }
-                        }
-                    }
-                    y[(ot * fo + of) * cout + co] = acc;
-                }
-            }
-        }
-        (y, to, fo)
-    }
-
     #[test]
-    fn the_tap_rows_and_the_gather_table_make_both_convolutions() {
-        let cfg = E4B_AUDIO.replace("[128,32]", "[4,2]");
-        for (mel_bins, frames) in [(10u64, 13usize), (128, 37), (9, 1), (7, 4)] {
-            let d = G4aDims::from_config_json(&cfg, mel_bins).unwrap();
-            let (c0, c1) = (d.c0 as usize, d.c1 as usize);
-            let mel = small(frames as u64, frames * mel_bins as usize, 7);
-            let w0 = small(11, c0 * 9, 3);
-            let w1 = small(13, c1 * c0 * 9, 3);
-            let tokens = clip_tokens(frames as u64);
-            let rows = AudioBudget::new(750, 750).unwrap().rows(tokens).unwrap();
-            let inp = encoder_inputs(&d, &mel, frames, rows).unwrap();
-            // stage 1 as the card runs it: one GEMM over the tap rows
-            let p0 = d.stage1_positions(rows) as usize;
-            let s0: Vec<f32> = (0..=p0)
-                .flat_map(|p| {
-                    let im = &inp.im;
-                    let w0 = &w0;
-                    (0..c0).map(move |c| (0..9).map(|k| crate::fp8::bf16_to_f32(im[p * 9 + k]) * w0[c * 9 + k]).sum())
-                })
-                .collect();
-            assert!(s0[p0 * c0..].iter().all(|&v| v == 0.0), "the zero row");
-            // stage 2: the gather, then one GEMM over nine neighbours of c0 channels
-            let p1 = d.stage2_positions(rows) as usize;
-            let mut s1 = vec![0f32; p1 * c1];
-            for p in 0..p1 {
-                for co in 0..c1 {
-                    let mut acc = 0f32;
-                    for k in 0..9 {
-                        let r = inp.idx[p * 9 + k] as usize;
-                        assert!(r <= p0, "index {r} past the zero row {p0}");
-                        for ci in 0..c0 {
-                            acc += s0[r * c0 + ci] * w1[(co * c0 + ci) * 9 + k];
-                        }
-                    }
-                    s1[p * c1 + co] = acc;
-                }
-            }
-            // the reference over the clip's own positions
-            let (r0, t0, f0) = conv_ref(&mel, frames, mel_bins as usize, 1, &w0, c0);
-            assert_eq!((t0 as u64, f0 as u64), (g4a_half(frames as u64), d.f0));
-            let (r1, t1, f1) = conv_ref(&r0, t0, f0, c0, &w1, c1);
-            assert_eq!((t1 as u64, f1 as u64), (tokens, d.f1));
-            for (p, want) in r1.chunks(c1).enumerate() {
-                assert_eq!(&s1[p * c1..(p + 1) * c1], want, "mel {mel_bins} frames {frames} position {p}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_clip_longer_than_its_recipe_is_refused() {
-        let d = G4aDims::from_config_json(E4B_AUDIO, 128).unwrap();
-        let mel = vec![0f32; 100 * 128];
-        // 100 frames: 25 tokens, 50 stage-1 frames; 24 rows hold 48
-        assert!(encoder_inputs(&d, &mel, 100, 24).is_err());
-        assert!(encoder_inputs(&d, &mel, 100, 25).is_ok());
-        assert!(encoder_inputs(&d, &mel, 99, 25).is_err(), "mel values of another frame count");
-    }
-
-    #[test]
-    fn recipe_rows_and_admission() {
+    fn clips_and_requests_past_the_plan_are_refused_with_the_numbers() {
         let b = AudioBudget::new(750, 750).unwrap();
-        assert_eq!(b.max_rows, 752);
-        assert_eq!((b.rows(88), b.rows(275), b.rows(750), b.rows(1)), (Some(88), Some(280), Some(752), Some(8)));
-        assert_eq!(b.pad_cols(), BUCKET - 1);
-        assert!(AudioBudget::new(u64::MAX, u64::MAX).is_none(), "a recipe size past 64 bits is refused");
-        assert_eq!(b.admit(&[88, 188]).unwrap(), vec![88, 192]);
+        b.admit(&[88, 188]).unwrap();
+        b.admit(&[750]).unwrap();
         let e = b.admit(&[751]).unwrap_err();
         assert!(e.contains("751") && e.contains("750"), "{e}");
         let e = b.admit(&[400, 400]).unwrap_err();
         assert!(e.contains("800") && e.contains("750"), "{e}");
-        // a request budget below the processor's cut lowers the clip and the recipes
-        let small = AudioBudget::new(100, 750).unwrap();
-        assert_eq!((small.clip_tokens, small.max_rows), (100, 104));
+        // a request budget below the processor's cut lowers the clip
+        assert_eq!(AudioBudget::new(100, 750).unwrap().clip_tokens, 100);
         assert!(AudioBudget::new(0, 750).is_none());
-        for t in 0..=750 {
-            let r = b.rows(t).unwrap();
-            assert!(t <= r && r < t + BUCKET && r <= b.max_rows, "{t} -> {r}");
-        }
     }
 
     #[test]
-    fn media_runs_take_columns_in_prompt_order() {
+    fn media_runs_come_in_prompt_order() {
         let (img, aud) = (9, 7);
         let ids = [1, img, img, img, 2, aud, aud, 3, img, img, 4, aud, aud, aud, aud, 5];
         let runs = media_runs(&ids, &[img], Some(aud));
-        let got: Vec<_> = runs.iter().map(|r| (r.kind, r.start, r.len, r.col)).collect();
+        let got: Vec<_> = runs.iter().map(|r| (r.kind, r.start, r.len)).collect();
         assert_eq!(
             got,
             vec![
-                (MediaKind::Image, 1, 3, 1),
-                (MediaKind::Audio, 5, 2, 4),
-                (MediaKind::Image, 8, 2, 6),
-                (MediaKind::Audio, 11, 4, 8),
+                (MediaKind::Image, 1, 3),
+                (MediaKind::Audio, 5, 2),
+                (MediaKind::Image, 8, 2),
+                (MediaKind::Audio, 11, 4),
             ]
         );
-        // the decoder reads the r-th placeholder of the prompt at the column its run's encoder
-        // wrote
-        let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.len)).collect();
-        let fidx = crate::engine::gemma4::vision::run::feature_rows(ids.len(), &spans);
-        for r in &runs {
-            for k in 0..r.len {
-                assert_eq!(fidx[r.start + k] as u64, r.col + k as u64);
-            }
-        }
-        assert_eq!(fidx[0] as u64, ikv_feat_row(false, 0));
         // a text-only prompt has none
         assert!(media_runs(&[1, 2, 3], &[img], Some(aud)).is_empty());
         assert!(media_runs(&ids, &[img], None).iter().all(|r| r.kind == MediaKind::Image));
@@ -888,7 +608,6 @@ pub(crate) mod tests {
     #[test]
     fn the_12b_raw_form() {
         assert_eq!(audio_kind(U12_AUDIO), Some(G4aKind::Raw));
-        assert!(!is_gemma4_audio(U12_AUDIO));
         let proc = r#"{"audio_seq_length":750,"feature_extractor":{"audio_samples_per_token":640,"feature_extractor_type":"Gemma4UnifiedAudioFeatureExtractor","feature_size":640,"padding_value":0.0,"sampling_rate":16000}}"#;
         let d = G4aDims::raw_from_config_json(U12_AUDIO, Some(proc)).unwrap();
         assert_eq!((d.kind, d.spt, d.out, d.dec_hid), (G4aKind::Raw, 640, 640, 3840));
@@ -899,10 +618,9 @@ pub(crate) mod tests {
         assert_eq!((f.frames, f.tokens, f.mel.len()), (56_000, 88, 88 * 640));
         assert_eq!((f.mel[55_999], f.mel[56_000]), (0.5, 0.0));
         assert_eq!(raw_frames(&vec![0.0; 640 * 3], 640).tokens, 3);
-        // the budget: no cut of its own, recipes of whole pieces of RAW_ROWS
+        // the budget: no cut of its own
         let b = AudioBudget::new_raw(750).unwrap();
-        assert_eq!((b.clip_tokens, b.max_rows, b.pad_cols()), (750, 768, RAW_ROWS - 1));
-        assert_eq!((b.rows(88), b.rows(257)), (Some(256), Some(512)));
+        assert_eq!((b.clip_tokens, b.request_tokens), (750, 750));
         assert!(AudioBudget::new_raw(0).is_none());
     }
 

@@ -269,7 +269,7 @@ fn a_start_is_refused_before_scales_are_measured_only_where_its_route_is() {
                     assert!(crate::engine::first_scales::needed(&load), "{id}: nothing to measure");
                     // (the start plans everything before the first measurement, which is not run here)
                     let card = crate::engine::direct_hbm::TEST_CARD_BYTES;
-                    match direct::measure_first_unpreflighted(&cfg, &owners, [None, None], &|_, _| Ok(Some(card)), &|_, _, _| Ok(())) {
+                    match direct::measure_first_unpreflighted(&cfg, &owners, [None, None], &|_, _| Ok(Some(card)), &|_, _, _, _| Ok(())) {
                         // (every route was planned by then: the plan of the measurement itself reads the kernel files)
                         Err(e) if e.contains("first-load FP8 calibration: read ") => Ok(()),
                         done => done.map(drop),
@@ -421,7 +421,7 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card() {
-    use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, SCAL_POOLS, TEST_CARD_BYTES};
+    use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, SCAL_OVERHEAD, TEST_CARD_BYTES};
     use crate::engine::fp8_graph::WeightPrecision;
     use crate::engine::multi_card::pci::PciAddr;
     // Isolate `GAUDIUM_CARD_LAUNCH` in a child process so parallel tests never see it.
@@ -488,7 +488,7 @@ fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card(
         bf16_bytes > fp8_bytes + (1 << 30),
         "expected BF16 ({bf16_bytes}) to exceed FP8 ({fp8_bytes})"
     );
-    let small_card = fp8_bytes + (bf16_bytes - fp8_bytes) / 2 + SCAL_POOLS;
+    let small_card = fp8_bytes + (bf16_bytes - fp8_bytes) / 2 + SCAL_OVERHEAD;
     assert!(fp8_bytes < limit_of(small_card) && limit_of(small_card) < bf16_bytes);
 
     let fixture = TestFixture::from_cards(

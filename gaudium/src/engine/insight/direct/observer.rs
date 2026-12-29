@@ -23,7 +23,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
+        mpsc::{sync_channel, SyncSender, TrySendError},
         Arc,
     },
     time::{Duration, Instant},
@@ -567,7 +567,7 @@ enum Message {
 }
 
 fn run(
-    rx: Receiver<Message>,
+    rx: threads::Receiver<Message>,
     generation: Arc<Generation>,
     model: Model,
     bound: u32,
@@ -687,7 +687,7 @@ impl Run {
 
 
 pub(crate) struct Observer {
-    tx: SyncSender<Message>,
+    tx: threads::SyncSender<Message>,
     worker: Option<JoinHandle<Result<(), String>>>,
     generation: Arc<Generation>,
     gather: Option<SingleGather>,
@@ -696,9 +696,9 @@ pub(crate) struct Observer {
 
 impl Observer {
     fn start(
-        worker: impl FnOnce(Receiver<Message>, Arc<Generation>) -> Result<(), String> + Send + 'static,
+        worker: impl FnOnce(threads::Receiver<Message>, Arc<Generation>) -> Result<(), String> + Send + 'static,
     ) -> Result<Self, String> {
-        let (tx, rx) = sync_channel(16);
+        let (tx, rx) = threads::sync_channel(16);
         let generation = Arc::new(Generation::default());
         let current = generation.clone();
         let handle = threads::spawn_on(

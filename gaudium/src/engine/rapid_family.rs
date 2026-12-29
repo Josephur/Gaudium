@@ -1728,7 +1728,7 @@ pub fn command() -> Result<(), String> {
         (1..=c.session.rounds).try_fold(0, |sum, i| c.batch(i).map(|(_, v, _)| sum + v.len()))?;
     // TODO(rusty-bends-overhaul): only a host check may substitute the advertised capacity for the owner's actual card limit.
     if mode == "check" {
-        super::direct_hbm::assume(c.usable + super::direct_hbm::SCAL_POOLS);
+        super::direct_hbm::assume(c.usable + super::direct_hbm::SCAL_OVERHEAD);
     }
     let b = check(&c)?;
     let total = budget(b)?;

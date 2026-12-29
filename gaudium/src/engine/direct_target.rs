@@ -31,34 +31,81 @@ pub fn missing_h6_message(target: DirectTarget) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct DirectTarget {
     /// The representative used by the routed server for this group of models.
     pub family: ModelFamily,
     pub engine: DirectEngine,
     pub flag: &'static str,
     pub alias: &'static str,
+    /// Family-owned drafting facts shared by loaded workers and pre-load server planning.
+    pub drafting: super::shared::spec::DirectDrafting,
 }
 
+impl PartialEq for DirectTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.family == other.family && self.engine == other.engine
+    }
+}
+
+impl Eq for DirectTarget {}
+
 macro_rules! target {
-    ($family:ident, $engine:ident, $flag:literal, $alias:literal) => {
+    ($family:ident, $engine:ident, $flag:literal, $alias:literal, $drafting:expr) => {
         DirectTarget {
             family: ModelFamily::$family,
             engine: DirectEngine::$engine,
             flag: $flag,
             alias: $alias,
+            drafting: $drafting,
         }
     };
 }
 
 /// Order of the server's per-family deployment and owner arrays.
 pub const FAMILIES: [DirectTarget; 6] = [
-    target!(Qwen35Dense, Qwen3, "--q3-direct", "--q3-direct-model"),
-    target!(Qwen4Moe, Qwen4, "--q4-direct", "--q4-direct-model"),
-    target!(MuseGlimmer, MuseGlimmer, "--mg-direct", "--mg-direct-model"),
-    target!(Gemma4, Gemma4, "--g4-direct", "--g4-direct-model"),
-    target!(Inkling2, Inkling2, "--ik2-direct", "--ik2-direct-model"),
-    target!(NemoChonk, NemoChonk, "--nemochonk-direct", "--nemochonk-direct-model"),
+    target!(
+        Qwen35Dense,
+        Qwen3,
+        "--q3-direct",
+        "--q3-direct-model",
+        super::qwen3::DIRECT_DRAFTING
+    ),
+    target!(
+        Qwen4Moe,
+        Qwen4,
+        "--q4-direct",
+        "--q4-direct-model",
+        super::qwen4::DIRECT_DRAFTING
+    ),
+    target!(
+        MuseGlimmer,
+        MuseGlimmer,
+        "--mg-direct",
+        "--mg-direct-model",
+        super::muse_glimmer::DIRECT_DRAFTING
+    ),
+    target!(
+        Gemma4,
+        Gemma4,
+        "--g4-direct",
+        "--g4-direct-model",
+        super::gemma4::spec::DIRECT_DRAFTING
+    ),
+    target!(
+        Inkling2,
+        Inkling2,
+        "--ik2-direct",
+        "--ik2-direct-model",
+        super::inkling2::DIRECT_DRAFTING
+    ),
+    target!(
+        NemoChonk,
+        NemoChonk,
+        "--nemochonk-direct",
+        "--nemochonk-direct-model",
+        super::nemochonk::runtime::drafter::DIRECT_DRAFTING
+    ),
 ];
 
 /// Refuses weights no Direct engine reads, from the checkpoint's description alone. The geometry of
@@ -135,6 +182,18 @@ impl DirectTarget {
             _ => Err("Direct embeddings require a Qwen3 embedding checkpoint".into()),
         }
     }
+
+    /// Resolves planned draft widths and sampling support for an unloaded Direct model of
+    /// `family` and `lanes` lanes from the family's own drafting description.
+    pub fn planned_drafting(
+        family: ModelFamily,
+        kind: &str,
+        lanes: usize,
+        beside: Option<&Path>,
+        ks: &mut Vec<u64>,
+    ) -> bool {
+        Self::for_model(family).is_ok_and(|target| target.drafting.apply(kind, lanes, beside, ks))
+    }
 }
 
 #[cfg(test)]
@@ -143,6 +202,116 @@ mod tests {
     use crate::model_spec::ModelSpec;
     use DirectEngine as E;
     use ModelFamily::*;
+
+    /// Card opens cannot run in a host suite. Check the publication at each real Direct
+    /// owner boundary, with one row for every family the server can route to.
+    #[test]
+    fn every_direct_family_publishes_hbm_before_it_can_serve() {
+        type Publication = (&'static str, &'static str, &'static str, &'static str);
+        let owners: [(E, &[Publication]); FAMILIES.len()] = [
+            (E::Qwen3, &[
+                (
+                    include_str!("qwen3/direct/runtime.rs"),
+                    "let mut s = match",
+                    "super::engine::publish(&report, &live)",
+                    "s.install_h6",
+                ),
+                (
+                    include_str!("qwen3/direct/engine.rs"),
+                    "pub(super) fn publish",
+                    "report.publish_live(live)",
+                    "pub fn load(",
+                ),
+                (
+                    include_str!("direct_worker/dspine.rs"),
+                    "let worker = spawn(cfg, model",
+                    "expected.publish_live(&worker.live)",
+                    "Ok(Box::new(worker))",
+                ),
+            ]),
+            (E::Qwen4, &[
+                (
+                    include_str!("qwen4/direct/decode.rs"),
+                    r#"live.set_phase("loading", "preparing Direct-SCAL programs")"#,
+                    "mem_report.publish_live(&live)",
+                    "session.hbm_max_alloc()",
+                ),
+                (
+                    include_str!("qwen4/direct/decode/speculative.rs"),
+                    "setup.report.log_plan()",
+                    "setup.report.publish_live(&live)",
+                    "session.install_h6",
+                ),
+                (
+                    include_str!("qwen4/direct/multi/live/lanes.rs"),
+                    r#"live.set_phase("loading", "opening Direct-SCAL lanes")"#,
+                    "setup.report.publish_live(&live)",
+                    "open_compact_session(",
+                ),
+            ]),
+            (E::MuseGlimmer, &[
+                (
+                    include_str!("muse_glimmer/direct/engine.rs"),
+                    "mem_report.log_plan()",
+                    "mem_report.publish_live(&live)",
+                    r#"live.set_phase("idle", "ready")"#,
+                ),
+                (
+                    include_str!("muse_glimmer/direct/batch.rs"),
+                    "let (report, _) = report_of(&planned",
+                    "Owner::open(model_dir, lanes, &report, parent)",
+                    "let session = match profile",
+                ),
+            ]),
+            (E::Gemma4, &[
+                (
+                    include_str!("gemma4/direct/worker.rs"),
+                    "let files = adm.files(cfg)?",
+                    "Owner::open(&cfg.model_dir, cfg.lanes.max(1) as u32, &adm.report, parent)",
+                    "let plan = adm.taps.take()",
+                ),
+            ]),
+            (E::Inkling2, &[
+                (
+                    include_str!("inkling2/direct/runtime.rs"),
+                    "let (report, _) = model.plan.mem_report",
+                    "Owner::open(&o.model_dir, u32::try_from(o.lanes).map_err(s)?, &report, o.parent)",
+                    "let lease = &owner.lease",
+                ),
+            ]),
+            (E::NemoChonk, &[
+                (
+                    include_str!("nemochonk/cards/direct_stage/live_worker.rs"),
+                    "LiveReporter::for_active_device",
+                    "DirectStageBackend::open_stage(",
+                    "serve_card_worker(",
+                ),
+                (
+                    include_str!("nemochonk/cards/direct_stage/backend/open.rs"),
+                    "let (mut session, has_compact_mme, session_config)",
+                    "report.publish_live(&live)",
+                    "let init_res",
+                ),
+            ]),
+        ];
+        let publishes_before = |(source, start, report, end): Publication| {
+            source.split_once(start).and_then(|(_, rest)| rest.split_once(end))
+                .is_some_and(|(opening, _)| opening.contains(report))
+        };
+        for (target, (engine, paths)) in FAMILIES.into_iter().zip(owners) {
+            assert_eq!(target.engine, engine, "Direct HBM publication table");
+            assert!(!paths.is_empty(), "{engine:?} has no HBM publication boundary");
+            for &path in paths {
+                assert!(publishes_before(path), "{engine:?} stopped reporting at {}", path.2);
+            }
+        }
+        assert!(publishes_before((
+            include_str!("direct_owner.rs"),
+            r#"live.set_phase("loading", "opening Direct batch")"#,
+            "report.publish_live(&live)",
+            "Ok(Self {",
+        )), "shared batch owner stopped publishing its HBM report");
+    }
 
     #[test]
     fn every_text_family_has_one_owner_and_a_matching_legacy_selector() {

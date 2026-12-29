@@ -3,7 +3,6 @@
 //! tools read tensor captures from separate processes. No address survives
 //! the end of a device session.
 mod abi;
-pub(crate) mod capture;
 mod combine;
 mod dag;
 pub(in crate::engine) mod decode;
@@ -37,7 +36,7 @@ use crate::engine::shared::weight_pack::transpose_bf16;
 pub use replay::{prefill_commit_asked, prefill_commit_env};
 pub(crate) use replay::PREFILL_COMMIT_ENV;
 pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};
-pub(crate) use decode::{admit_load, resolve_formats, serving_bytes};
+pub(crate) use decode::{admit_load, load_calibrator, resolve_formats, serving_bytes};
 #[cfg(test)]
 pub(crate) use decode::{add_tower, fp8_request};
 #[cfg(test)]
@@ -102,23 +101,6 @@ fn finite(parts: &[&[u8]]) -> Result<(), String> {
 /// [`finite`] of one piece of a weight on its way to the card.
 fn finite_piece(piece: &[u8]) -> Result<(), String> {
     finite(&[piece])
-}
-
-pub(crate) fn write_capture(path: &Path, parts: [&[u8]; 7]) -> Result<(), String> {
-    let [input, weights, expected, down, act, y, tail] = parts;
-    combine::validate(tail)?;
-    validate(input, weights, expected)?;
-    if (down.len(), act.len(), y.len()) != (EXPERTS * DOWN, EXPERTS * ACT, EXPERTS * ROW) {
-        return Err("invalid BF16 expert capture extent".into());
-    }
-    finite(&[down, act, y])?;
-    let payload = parts.concat();
-    save_private(
-        path,
-        EXPERT_MAGIC,
-        &payload,
-        "W12/SwiGLU/W3, 8 active experts",
-    )
 }
 
 fn save_private(path: &Path, magic: &[u8; 8], payload: &[u8], what: &str) -> Result<(), String> {

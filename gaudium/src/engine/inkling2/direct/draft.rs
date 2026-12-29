@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, String>;
 
 /// The draft counts of a load that is asked for none: checks of 8, 4 and 2 rows. A check step reads up
 /// to eight experts a row, so one of fewer rows is much cheaper.
-pub(super) const COUNTS: [u64; 3] = [7, 3, 1];
+pub(super) const COUNTS: [u64; 3] = crate::engine::inkling2::DIRECT_MTP_WIDTHS;
 
 /// Chooses the drafts of a request's steps between `counts`, by the acceptance seen so far and
 /// what the load's steps took ([`super::pace::Pace::drafts`]). One count is a fixed one; between several, a plain step is a choice too.

@@ -36,9 +36,9 @@
 pub mod calibrate;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct;
+pub(crate) mod tap_file;
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -772,17 +772,6 @@ pub fn path_tensors(tensors: &[String], prefixes: &[String], acts: &BTreeMap<Str
     out
 }
 
-/// The names an engine whose tapped tensors are compiler intermediates exposes in its step
-/// graphs (`GraphBuilder::expose`): every tapped tensor, and each with the name prefix of a slot
-/// of a batched step (`slot_prefixes`). A graph exposes the ones it has.
-pub fn exposed_names(tensors: &[String], slot_prefixes: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = tensors.to_vec();
-    for p in slot_prefixes {
-        out.extend(tensors.iter().map(|t| format!("{p}{t}")));
-    }
-    out
-}
-
 /// [`Taps::launch`] of a load's taps; without taps, the tensors' own buffers (slot 0) in the
 /// first pair, nothing counted. (An engine that picks a prepared tap launch by `slot` must find
 /// the untapped launch there: no other slot is prepared without taps.)
@@ -986,7 +975,7 @@ struct Tap {
 }
 
 struct Capture {
-    file: std::io::BufWriter<std::fs::File>,
+    writer: tap_file::Writer<std::fs::File>,
     path: std::path::PathBuf,
     names: Vec<String>,
     steps: u64,
@@ -1228,11 +1217,6 @@ impl Taps {
         }
     }
 
-    /// The tapped tensors' names (what a launch binds).
-    pub fn tensor_names(&self) -> Vec<String> {
-        self.taps.iter().map(|t| t.name.clone()).collect()
-    }
-
     fn addr(&self, path: Path, name: &str, slot: u64) -> Option<u64> {
         self.addrs.get(&(path, name.to_string())).and_then(|a| a.get(slot as usize).copied())
     }
@@ -1323,13 +1307,7 @@ impl Taps {
             w.begin(lane);
         }
         if let Some(c) = self.capture.as_mut() {
-            let mut rec: Vec<u8> = Vec::with_capacity(8 + 4 * prompt_ids.len());
-            rec.extend(1u32.to_le_bytes());
-            rec.extend((prompt_ids.len() as u32).to_le_bytes());
-            for t in prompt_ids {
-                rec.extend(t.to_le_bytes());
-            }
-            c.file.write_all(&rec).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))?;
+            c.writer.begin_request(prompt_ids).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))?;
         }
         Ok(())
     }
@@ -1544,22 +1522,21 @@ impl Taps {
         let (hid, nkv, gq, dh) = (m.hidden as usize, m.nkv as usize, m.gq as usize, m.dh as usize);
         let elem = kv_cache::elem_bytes(m.kv_dtype) as usize;
         let n_acc = p.rows.len();
-        let mut rec: Vec<u8> = Vec::new();
-        rec.extend(2u32.to_le_bytes());
-        for x in [path.code(), tl.slot as u32, p.trows as u32, n_acc as u32] {
-            rec.extend(x.to_le_bytes());
-        }
-        rec.extend(p.cursor.to_le_bytes());
-        for i in 0..n_acc {
-            rec.extend(p.toks_in.get(i).copied().unwrap_or(-1).to_le_bytes());
-            rec.extend(p.toks_out.get(i).copied().unwrap_or(-1).to_le_bytes());
-            rec.extend(p.top1.get(i).copied().unwrap_or(f32::NAN).to_le_bytes());
-        }
-        let names = self.capture.as_ref().map(|c| c.names.clone()).unwrap_or_default();
+        let meta = tap_file::Step {
+            path_code: path.code(),
+            slot: tl.slot as u32,
+            total_rows: p.trows as u32,
+            cursor: p.cursor,
+            toks_in: p.toks_in,
+            toks_out: p.toks_out,
+            top1: p.top1,
+        };
+        let mut record = tap_file::StepRecord::new(&meta, n_acc, 0);
+        let names = &self.capture.as_ref().expect("capture").names;
         for name in names {
-            let kind = self.taps.iter().find(|t| t.name == name).map_or(TapKind::Hidden, |t| t.kind);
-            let Some(addr) = self.addr(path, &format!("{}{name}", p.prefix), tl.slot).or_else(|| self.addr(path, &name, tl.slot)) else {
-                rec.extend(0u32.to_le_bytes());
+            let kind = self.taps.iter().find(|t| t.name == *name).map_or(TapKind::Hidden, |t| t.kind);
+            let Some(addr) = self.addr(path, &format!("{}{name}", p.prefix), tl.slot).or_else(|| self.addr(path, name, tl.slot)) else {
+                record.tensor(&[]);
                 continue;
             };
             let t = p.trows as usize;
@@ -1593,12 +1570,11 @@ impl Taps {
                     out
                 }
             };
-            rec.extend((data.len() as u32).to_le_bytes());
-            rec.extend(data);
+            record.tensor(&data);
         }
         let c = self.capture.as_mut().expect("capture");
         c.steps += 1;
-        c.file.write_all(&rec).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))
+        c.writer.step(record).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))
     }
 
     /// Context positions of `lane` whose rows are final (at least `prompt_len`).
@@ -1644,9 +1620,10 @@ impl Taps {
         let (nkv, elem) = (m.nkv, kv_cache::elem_bytes(m.kv_dtype));
         let row1 = m.dh * elem;
         let positions = valid.min(65_536);
-        let mut rec: Vec<u8> = Vec::new();
-        rec.extend(3u32.to_le_bytes());
-        rec.extend((units.len() as u32).to_le_bytes());
+        const RECORD_KIND_KEYS: u32 = 3;
+        let mut record = Vec::new();
+        record.extend_from_slice(&RECORD_KIND_KEYS.to_le_bytes());
+        record.extend_from_slice(&(units.len() as u32).to_le_bytes());
         for l in units {
             let cache = m.key_cache(l, |n| kv_addr.get(n).copied()).map_err(|e| format!("tap capture: {e}"))?;
             // `rows` rows of head `g` from the start of cache chunk `ch`, `row1` bytes each
@@ -1660,9 +1637,6 @@ impl Taps {
                 dev.copy_d2h_sync(base + off, &mut buf).map_err(|e| format!("tap capture key D2H: {e}"))?;
                 Ok(buf)
             };
-            rec.extend((l as u32).to_le_bytes());
-            rec.extend((positions as u32).to_le_bytes());
-            rec.extend((elem as u32).to_le_bytes());
             // [position][kv head][channel]
             let mut out = vec![0u8; (positions * nkv * row1) as usize];
             for ch in 0..positions.div_ceil(m.kv_chunk) {
@@ -1682,10 +1656,14 @@ impl Taps {
                     }
                 }
             }
-            rec.extend(out);
+            for word in [l as u32, positions as u32, elem as u32] {
+                record.extend_from_slice(&word.to_le_bytes());
+            }
+            record.extend_from_slice(&out);
         }
         let c = self.capture.as_mut().expect("capture");
-        c.file.write_all(&rec).and_then(|()| c.file.flush()).map_err(|e| format!("{}: {}: {e}", options::CAPTURE_FLAG, c.path.display()))
+        c.writer.write_record(&record).and_then(|()| c.writer.flush())
+            .map_err(|e| format!("{}: {}: {e}", options::CAPTURE_FLAG, c.path.display()))
     }
 }
 
@@ -1698,23 +1676,20 @@ fn open_capture(m: &TapModel, taps: &[Tap], names: &[String], verbose: bool) -> 
     let load = LOADS.fetch_add(1, Ordering::AcqRel);
     let path = dir.join(options::capture_file_name(load));
     let f = std::fs::File::create(&path).map_err(|e| format!("{}: create {}: {e}", options::CAPTURE_FLAG, path.display()))?;
-    let mut file = std::io::BufWriter::with_capacity(1 << 20, f);
-    let mut h: Vec<u8> = b"GDMTAPS1".to_vec();
     let cap_taps: Vec<&Tap> = names.iter().filter_map(|n| taps.iter().find(|t| &t.name == n)).collect();
-    for x in [m.hidden as u32, m.nkv as u32, m.gq as u32, m.dh as u32, kv_cache::elem_bytes(m.kv_dtype) as u32, cap_taps.len() as u32] {
-        h.extend(x.to_le_bytes());
-    }
-    for t in &cap_taps {
-        h.extend((t.name.len() as u32).to_le_bytes());
-        h.extend(t.name.as_bytes());
-        h.extend((if t.kind == TapKind::Hidden { 0u32 } else { 1 }).to_le_bytes());
-        h.extend((t.unit as u32).to_le_bytes());
-    }
-    file.write_all(&h).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))?;
+    let geometry = tap_file::Geometry {
+        hidden: m.hidden as u32,
+        kv_heads: m.nkv as u32,
+        query_heads_per_kv_head: m.gq as u32,
+        head_dim: m.dh as u32,
+        kv_elem_bytes: kv_cache::elem_bytes(m.kv_dtype) as u32,
+    };
+    let tensors = cap_taps.into_iter().map(|t| (t.name.as_str(), t.kind, t.unit as u32));
+    let writer = tap_file::Writer::new(f, geometry, tensors).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))?;
     if verbose {
         eprintln!("[gaudium] tap capture: {} of every decode step to {}", names.join(", "), path.display());
     }
-    Ok(Capture { file, path, names: names.to_vec(), steps: 0 })
+    Ok(Capture { writer, path, names: names.to_vec(), steps: 0 })
 }
 
 #[cfg(test)]

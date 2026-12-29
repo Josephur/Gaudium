@@ -4,6 +4,10 @@ use gaudium::server::{complete_direct_selection, ModelSpecEntry};
 use std::path::PathBuf;
 use std::process::Command;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/server_addr.rs"]
+mod server_addr;
+
 struct Checkpoint(PathBuf);
 
 impl Checkpoint {
@@ -1542,8 +1546,7 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::time::{Duration, Instant};
+    use std::net::TcpStream;
 
     const QWEN3_CFG: &str = r#"{
         "architectures": ["Qwen3ForCausalLM"],
@@ -1608,15 +1611,15 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
 
     let q3_h6 = q3_h6.to_str().unwrap();
     let q4_h6 = q4_h6.to_str().unwrap();
-    for owner_args in [
+    for (idx, owner_args) in [
         &["--q3-direct", q3_h6, "--q4-direct", q4_h6][..],
         &["--q3-direct", q3_h6, "--h6", q4_h6],
         &["--h6", q4_h6],
-    ] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = c.0.join(format!("routed-server-{idx}.log"));
         let child = c
             .isolated_command()
             .env_remove("GAUDIUM_MODEL")
@@ -1632,7 +1635,7 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
                 "--host",
                 "127.0.0.1",
                 "--port",
-                &port.to_string(),
+                "0",
                 "--model",
                 &format!("q3={}", q3.display()),
                 "--model",
@@ -1643,30 +1646,21 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
                 "q4=2",
             ])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
         let mut guard = ChildGuard(child);
 
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut stream = loop {
-            if let Some(status) = guard.0.try_wait().unwrap() {
-                let mut stderr = String::new();
-                if let Some(mut s) = guard.0.stderr.take() {
-                    let _ = s.read_to_string(&mut stderr);
-                }
-                panic!("routed server exited early ({status}): {stderr}");
-            }
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(s) => break s,
-                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-                Err(e) => panic!("failed to connect to routed server on 127.0.0.1:{port}: {e}"),
-            }
-        };
+        let addr = server_addr::wait_for_listening(&mut guard.0, &log)
+            .unwrap_or_else(|e| panic!("routed {e}"));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
 
         let body = r#"{"action":"setup"}"#;
         let req = format!(
-            "POST /gaudium/engine HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /gaudium/engine HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(req.as_bytes()).unwrap();
