@@ -150,7 +150,7 @@ impl Lbf16Encoded {
             &self.low,
             &self.lut,
             &self.esc_meta,
-            self.esc_data.as_slice(),
+            &self.esc_data,
             self.n_esc,
             self.n_esc_raw,
         )
@@ -172,6 +172,17 @@ impl EscDataView for [u32] {
     #[inline]
     fn word(&self, idx: usize) -> u32 {
         self[idx]
+    }
+}
+
+impl EscDataView for Vec<u32> {
+    #[inline]
+    fn word_len(&self) -> usize {
+        self.as_slice().word_len()
+    }
+    #[inline]
+    fn word(&self, idx: usize) -> u32 {
+        self.as_slice().word(idx)
     }
 }
 

@@ -2889,6 +2889,60 @@ mod setup_tests {
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
     }
 
+    #[test]
+    fn preparation_rollback_failure_disables_serving_capacity_fallbacks() {
+        use crate::engine::{direct_prefix, direct_refusal};
+        use g2cf_exec::packets::PacketError;
+
+        struct Settled;
+
+        impl direct_refusal::Session for Settled {
+            fn settle(&mut self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn close(self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+
+        const RELEASE: &str = "missing Compact MME table slot during release";
+        for released in [true, false] {
+            let mut attempted = Vec::new();
+            let error = direct_prefix::each(
+                &mut attempted,
+                [0, 1],
+                |_, item| {
+                    if item == 0 {
+                        Ok(item)
+                    } else {
+                        Err(PacketError::CommandSpace.into())
+                    }
+                },
+                |attempted, item| {
+                    attempted.push(item);
+                    if released { Ok(()) } else { Err(RELEASE.into()) }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(attempted, [0]);
+            assert_eq!(
+                error.downcast_ref::<PacketError>(),
+                released.then_some(&PacketError::CommandSpace),
+            );
+            let why = format!("(40 pages available): {error}");
+            assert!(why.contains(&PacketError::CommandSpace.to_string()));
+            assert_eq!(why.contains(RELEASE), !released);
+            assert_eq!(direct_prefix::short_of_pages(&why), released);
+            assert_eq!(short_of_pages(&why), released);
+            assert_eq!(direct_refusal::left_something(&why), !released);
+            assert_eq!(
+                direct_refusal::is_refused(&direct_refusal::settled(why, &mut Settled)),
+                released,
+            );
+        }
+    }
+
     /// At the longest context every format still reads its prompt in 128-row tiles beside a picture
     /// encoder and DFlash2, with the larger command arena, whose pages hold the reply steps' programs for the
     /// front of the context.
