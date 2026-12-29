@@ -296,6 +296,7 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
 // The single-owner options, common to DSpine, a DFusion seed and a load without a drafter, which
 // alone takes several lanes.
 fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
+    cfg.step.check_direct_step_flags("Direct Qwen3")?;
     if !super::supported_context(cfg.max_ctx) {
         return Err(format!(
             "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
@@ -652,9 +653,6 @@ fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, 
         }
     };
     let (model, mut block) = if matches!(setup.method, SpecMethod::DFlash2 { .. }) {
-        if cfg.step.draft_lookup.unwrap_or(0) != 0 {
-            return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
-        }
         if cfg.step.draft_fp8_act.is_some() {
             return Err(
                 "Direct Qwen3 DFlash2 computes FP8 input scales from weights and does not support --draft-fp8-act"

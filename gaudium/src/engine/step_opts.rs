@@ -306,6 +306,97 @@ impl StepOpts {
         self.mtp_gate = false;
     }
 
+    /// Clears SynapseAI-only drafter steering experiment fields copied from a mixed server's
+    /// shared command line so a Direct alias served beside SynapseAI models keeps only its own
+    /// supported block behavior (explicit per-model `--draft-lookup <id=L>` is checked separately).
+    pub(crate) fn clear_server_draft_steering(&mut self) {
+        self.draft_block = None;
+        self.draft_gate = None;
+        self.draft_gate_min = None;
+        self.draft_gate_cut = None;
+        self.draft_gate_width = None;
+        self.draft_gate_fresh = None;
+        self.draft_full_rows = None;
+        self.draft_share_scratch = None;
+        self.draft_lookup = None;
+        self.draft_lookup_match = None;
+        self.draft_lookup_branch = None;
+        self.draft_lookup_branch_min = None;
+        self.draft_lookup_branch_rows = None;
+        self.draft_lookup_branch_low = None;
+        self.draft_lookup_check = false;
+    }
+
+    /// Refuses SynapseAI-only drafter steering and decode-step flags that Direct engines do not
+    /// implement, without rejecting defaults (including explicit `--draft-lookup 0` opt-out).
+    /// Destructures `Self` exhaustively so any new `StepOpts` field must be classified for Direct.
+    // TODO(rusty-bends-overhaul): every non-default StepOpts field is either honoured by the
+    // selected Direct engine (and forwarded to any worker) or refused ahead of calibration/card open.
+    pub(crate) fn check_direct_step_flags(&self, engine: &str) -> Result<(), String> {
+        let Self {
+            // Checked by `option_support::LoadOption` across all Direct engines:
+            profile: _,
+            draft_vocab: _,
+            draft_ring: _,
+            mtp_gate: _,
+            // Checked by each Direct family's precision / activation-table / calibration admission:
+            draft_fp8: _,
+            draft_head_fp8: _,
+            draft_fp8_act: _,
+            draft_fp8_calibrate: _,
+            // SynapseAI-only drafter steering & experiment fields:
+            draft_block,
+            draft_gate,
+            draft_gate_min,
+            draft_gate_cut,
+            draft_gate_width,
+            draft_gate_fresh,
+            draft_full_rows,
+            draft_share_scratch,
+            draft_lookup,
+            draft_lookup_match,
+            draft_lookup_branch,
+            draft_lookup_branch_min,
+            draft_lookup_branch_rows,
+            draft_lookup_branch_low,
+            draft_lookup_check,
+            // SynapseAI-only DeltaNet verify & K=0 decode-loop fields:
+            gdn_verify: _,
+            gdn_verify_asked,
+            gdn_fast_rows,
+            k0_pipeline,
+            k0_hold,
+        } = self;
+
+        let bad = [
+            (draft_block.is_some(), "--draft-block"),
+            (draft_gate.is_some(), "--draft-gate"),
+            (draft_gate_min.is_some(), "--draft-gate-min"),
+            (draft_gate_cut.is_some(), "--draft-gate-cut"),
+            (draft_gate_width.is_some(), "--draft-gate-width"),
+            (draft_gate_fresh.is_some(), "--draft-gate-fresh"),
+            (draft_full_rows.is_some(), "--draft-full-rows"),
+            (draft_share_scratch.is_some(), "--draft-share-scratch"),
+            (draft_lookup.is_some_and(|n| n > 0), "--draft-lookup"),
+            (draft_lookup_match.is_some(), "--draft-lookup-match"),
+            (draft_lookup_branch.is_some(), "--draft-lookup-branch"),
+            (draft_lookup_branch_min.is_some(), "--draft-lookup-branch-min"),
+            (draft_lookup_branch_rows.is_some(), "--draft-lookup-branch-rows"),
+            (draft_lookup_branch_low.is_some(), "--draft-lookup-branch-low"),
+            (*draft_lookup_check, "--draft-lookup-check"),
+            (*gdn_verify_asked, "--gdn-verify"),
+            (gdn_fast_rows.is_some(), "--gdn-fast-rows"),
+            (!*k0_pipeline, "--k0-pipeline"),
+            (*k0_hold != DEFAULT_K0_HOLD, "--k0-hold"),
+        ];
+        if let Some((_, flag)) = bad.into_iter().find(|(asked, _)| *asked) {
+            return Err(format!(
+                "{engine} does not support {flag} (SynapseAI-only decode/drafter steering option)"
+            ));
+        }
+        Ok(())
+    }
+
     /// Defaults, with the environment's overrides: `GAUDIUM_DRAFT_VOCAB` (rows, 0 = full),
     /// `GAUDIUM_DRAFT_FP8` (0 / 1), `GAUDIUM_DRAFT_FP8_ACT` (table path), `GAUDIUM_DRAFT_RING`
     /// (0 / 1), `GAUDIUM_GDN_VERIFY` (`checkpoint` / `replay` / `mme`), `GAUDIUM_GDN_FAST_ROWS`
@@ -483,5 +574,58 @@ mod tests {
         }
         assert_eq!(GdnVerify::parse("fast"), None);
         assert_eq!(GdnVerify::default(), GdnVerify::Checkpoint);
+    }
+
+    #[test]
+    fn direct_step_flags_accept_defaults_and_reject_every_synapse_only_option() {
+        use crate::verified::LookupMode;
+        assert!(StepOpts::default().check_direct_step_flags("Direct Qwen3").is_ok());
+
+        // Explicit `--draft-lookup 0` opt-out stays accepted.
+        let opt_out = StepOpts {
+            draft_lookup: Some(0),
+            ..Default::default()
+        };
+        assert!(opt_out.check_direct_step_flags("Direct Qwen3").is_ok());
+
+        let cases: [(&str, fn(&mut StepOpts)); 19] = [
+            ("--draft-block", |s| s.draft_block = Some(8)),
+            ("--draft-gate", |s| s.draft_gate = Some(0.5)),
+            ("--draft-gate-min", |s| s.draft_gate_min = Some(2)),
+            ("--draft-gate-cut", |s| s.draft_gate_cut = Some(0.6)),
+            ("--draft-gate-width", |s| s.draft_gate_width = Some(false)),
+            ("--draft-gate-fresh", |s| s.draft_gate_fresh = Some(true)),
+            ("--draft-full-rows", |s| s.draft_full_rows = Some(8)),
+            ("--draft-share-scratch", |s| s.draft_share_scratch = Some(true)),
+            ("--draft-lookup", |s| s.draft_lookup = Some(4)),
+            ("--draft-lookup-match", |s| s.draft_lookup_match = Some(8)),
+            ("--draft-lookup-branch", |s| s.draft_lookup_branch = Some(LookupMode::LookCut)),
+            ("--draft-lookup-branch-min", |s| s.draft_lookup_branch_min = Some(8)),
+            ("--draft-lookup-branch-rows", |s| s.draft_lookup_branch_rows = Some(4)),
+            ("--draft-lookup-branch-low", |s| s.draft_lookup_branch_low = Some(4)),
+            ("--draft-lookup-check", |s| s.draft_lookup_check = true),
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Mme;
+                s.gdn_verify_asked = true;
+            }),
+            ("--gdn-fast-rows", |s| s.gdn_fast_rows = Some(true)),
+            ("--k0-pipeline", |s| s.k0_pipeline = false),
+            ("--k0-hold", |s| s.k0_hold = 16),
+        ];
+        for (flag, mutate) in cases {
+            let mut s = StepOpts::default();
+            mutate(&mut s);
+            let err = s.check_direct_step_flags("Direct Qwen3").unwrap_err();
+            assert!(err.contains(flag), "missing {flag:?}: {err}");
+        }
+
+        // Mixed-server steering clear removes all 15 drafter steering options.
+        let mut all_steering = StepOpts::default();
+        for (_, mutate) in &cases[..15] {
+            mutate(&mut all_steering);
+        }
+        assert!(all_steering.check_direct_step_flags("Direct Qwen3").is_err());
+        all_steering.clear_server_draft_steering();
+        assert!(all_steering.check_direct_step_flags("Direct Qwen3").is_ok());
     }
 }

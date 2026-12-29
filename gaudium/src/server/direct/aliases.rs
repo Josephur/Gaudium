@@ -172,10 +172,11 @@ impl Route {
     }
 
     pub(in crate::server) fn configure(&self, cfg: &mut Qwen3Config) {
+        let several = crate::nic::options::several_models();
         if matches!(self, Self::DSpine { .. }) {
-            configure_dspine(cfg);
+            configure_dspine_for(cfg, several);
         } else if matches!(self, Self::Q3Batch { .. }) {
-            configure_block(cfg);
+            configure_block_for(cfg, several);
         } else if matches!(self, Self::Qwen4 { .. }) {
             own_format(cfg);
             configure_verifier(cfg);
@@ -716,25 +717,38 @@ fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded:
 // No Wave precision override crosses into a fresh DSpine owner. Of the server's host memory the
 // owner is told only what is left of the budget (`direct_host::tell`).
 // The worker derives drafter precision from this alias's own target and the drafter's table.
-fn configure_dspine(cfg: &mut Qwen3Config) {
+fn configure_dspine_for(cfg: &mut Qwen3Config, several: bool) {
     cfg.prefix_slots = cfg.prefix_slots.min(1);
     cfg.prefix_ram_reservation = Some(0);
-    configure_block(cfg);
+    configure_block_for(cfg, several);
 }
 
 /// The block drafter of a Direct Qwen3 load, of one lane or several.
-fn configure_block(cfg: &mut Qwen3Config) {
+///
+/// On a mixed server (`several == true`) serving SynapseAI models beside this Direct alias, drops
+/// server-wide SynapseAI drafter steering experiments (per-model `--draft-lookup <id=L>` was
+/// already refused by [`own_lookup`]) and trims server-widened `draft_k` back to the Direct block's
+/// native widths. On a single-model Direct server (`several == false`), leaves them intact so
+/// Direct admission refuses unsupported flags explicitly instead of dropping them silently.
+fn configure_block_for(cfg: &mut Qwen3Config, several: bool) {
+    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
     // (the format of a DSpine drafter follows its files, that of DFlash2 the alias)
-    if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. })) {
+    if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFlash2 { .. })) {
         cfg.step.draft_fp8 = None;
     }
-    // DFlash2 verifies its own block here. Lookup rows the server set for its other models would
-    // need a wider step (`own_lookup` refuses the model's own).
-    if let Some(crate::engine::qwen3::spec::SpecConfig { method: crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. }, draft_k }) = &mut cfg.spec {
-        let rows = cfg.step.draft_lookup.take().unwrap_or(0);
-        if rows > 0 {
-            draft_k.retain(|&k| k < DFLASH2_ROWS);
+    if several {
+        if let Some(SpecConfig { method, draft_k }) = &mut cfg.spec {
+            let rows = cfg.step.draft_lookup.unwrap_or(0);
+            if rows > 0 {
+                let limit = match method {
+                    SpecMethod::DFlash2 { .. } => DFLASH2_ROWS,
+                    SpecMethod::DSpine { .. } => DSPINE_ROWS,
+                    _ => u64::MAX,
+                };
+                draft_k.retain(|&k| k < limit);
+            }
         }
+        cfg.step.clear_server_draft_steering();
     }
     if let Some(spec) = cfg.spec.as_mut().filter(|_| cfg.lanes > 1) {
         lanes_widths(&mut spec.draft_k);
@@ -749,17 +763,15 @@ pub(in crate::server) fn lanes_widths(ks: &mut Vec<u64>) {
     }
 }
 
-/// Rows of a verify step of a DFlash2 block on Direct Qwen3.
+/// Rows of a verify step of a DFlash2 or DSpine block on Direct Qwen3.
 const DFLASH2_ROWS: u64 = 8;
+const DSPINE_ROWS: u64 = 16;
 
-/// Refuses lookup rows asked of a Direct Qwen3 model that drafts with DFlash2 or on several lanes.
-fn own_lookup(cfg: &Qwen3Config, own: Option<u64>) -> Result<(), String> {
-    let dflash2 = cfg.spec.as_ref().is_some_and(|s| matches!(s.method, crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. }));
-    if dflash2 && own.is_some_and(|rows| rows > 0) {
-        return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
-    }
-    if cfg.lanes > 1 && own.is_some_and(|rows| rows > 0) {
-        return Err("Direct Qwen3 does not support prompt-lookup rows on several lanes yet".into());
+/// Refuses per-model `--draft-lookup <id=L>` (`L > 0`) on Direct Qwen3 (neither DSpine nor DFlash2,
+/// single-lane nor multi-lane, implements prompt-lookup rows on Direct yet; `0` explicitly opts out).
+fn own_lookup(_cfg: &Qwen3Config, own: Option<u64>) -> Result<(), String> {
+    if own.is_some_and(|rows| rows > 0) {
+        return Err("Direct Qwen3 does not support prompt-lookup rows yet".into());
     }
     Ok(())
 }
@@ -1193,12 +1205,13 @@ fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen
         ));
     }
     let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
+    let several = cfg.models.len() > 1;
     own_lookup(&plan, own.and_then(|o| o.draft_lookup)).map_err(told)?;
     if par > 1 {
-        configure_block(&mut plan);
+        configure_block_for(&mut plan, several);
         validate_q3_batch(&plan).map_err(told)?;
     } else {
-        configure_dspine(&mut plan);
+        configure_dspine_for(&mut plan, several);
         validate_dspine(&plan).map_err(told)?;
     }
     Ok(plan)
@@ -1674,15 +1687,38 @@ mod tests {
     #[test]
     fn a_dflash2_drafter_keeps_its_own_width_beside_lookup_rows_of_the_server() {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-        let with = |method| {
+        let with = |method, widths: Vec<u64>, several: bool| {
             let mut cfg = Qwen3Config::new("missing".into(), "missing".into());
-            cfg.spec = Some(SpecConfig { method, draft_k: vec![7, 15] });
+            cfg.spec = Some(SpecConfig { method, draft_k: widths });
             cfg.step.draft_lookup = Some(8);
-            configure_dspine(&mut cfg);
-            (cfg.spec.as_ref().unwrap().draft_k.clone(), cfg.step.draft_lookup, own_lookup(&cfg, Some(8)).is_ok(), own_lookup(&cfg, Some(0)).is_ok())
+            cfg.step.draft_block = Some(8);
+            cfg.step.draft_gate = Some(0.5);
+            configure_dspine_for(&mut cfg, several);
+            (
+                cfg.spec.as_ref().unwrap().draft_k.clone(),
+                cfg.step.draft_lookup,
+                cfg.step.draft_block,
+                cfg.step.draft_gate,
+                own_lookup(&cfg, Some(8)).is_ok(),
+                own_lookup(&cfg, Some(0)).is_ok(),
+            )
         };
-        assert_eq!(with(SpecMethod::DFlash2 { draft_model: "d".into() }), (vec![7], None, false, true));
-        assert_eq!(with(SpecMethod::DSpine { draft_model: "d".into() }), (vec![7, 15], Some(8), true, true));
+        // Mixed server (`several = true`): both DFlash2 and DSpine keep their native block widths
+        // and drop server-wide SynapseAI steering options while still refusing per-model lookup.
+        assert_eq!(
+            with(SpecMethod::DFlash2 { draft_model: "d".into() }, vec![7, 15], true),
+            (vec![7], None, None, None, false, true)
+        );
+        assert_eq!(
+            with(SpecMethod::DSpine { draft_model: "d".into() }, vec![7, 15, 23], true),
+            (vec![7, 15], None, None, None, false, true)
+        );
+        // Single-model Direct server (`several = false`): leaves server-wide steering flags intact
+        // so Direct admission refuses them explicitly rather than dropping them silently.
+        assert_eq!(
+            with(SpecMethod::DSpine { draft_model: "d".into() }, vec![7, 15], false),
+            (vec![7, 15], Some(8), Some(8), Some(0.5), false, true)
+        );
         let mut lanes = Qwen3Config::new("missing".into(), "missing".into());
         lanes.lanes = 2;
         assert!(own_lookup(&lanes, Some(8)).is_err() && own_lookup(&lanes, Some(0)).is_ok() && own_lookup(&lanes, None).is_ok());

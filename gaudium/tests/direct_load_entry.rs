@@ -89,6 +89,10 @@ fn cli_stderr(model_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
         .env_remove("GAUDIUM_DRAFT_VOCAB")
         .env_remove("GAUDIUM_DRAFT_RING")
         .env_remove("GAUDIUM_MTP_GATE")
+        .env_remove("GAUDIUM_GDN_VERIFY")
+        .env_remove("GAUDIUM_GDN_FAST_ROWS")
+        .env_remove("GAUDIUM_K0_PIPELINE")
+        .env_remove("GAUDIUM_K0_HOLD")
         .env("GAUDIUM_MODEL", model_dir)
         .env("GAUDIUM_KERNELS", model_dir.join("missing-kernels"))
         .envs(env.iter().copied())
@@ -595,6 +599,10 @@ fn client(dir: &Path, h6: &Path, env: &[(&str, &Path)]) -> String {
         .env_remove("GAUDIUM_DRAFT_VOCAB")
         .env_remove("GAUDIUM_DRAFT_RING")
         .env_remove("GAUDIUM_MTP_GATE")
+        .env_remove("GAUDIUM_GDN_VERIFY")
+        .env_remove("GAUDIUM_GDN_FAST_ROWS")
+        .env_remove("GAUDIUM_K0_PIPELINE")
+        .env_remove("GAUDIUM_K0_HOLD")
         .env("EMBEDDER_MODEL", dir)
         .env("GAUDIUM_H6", h6)
         .envs(env.iter().copied())
@@ -1296,6 +1304,43 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
                 Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(ds_no_head_act.clone())),
                 &["dspine FP8 table", "D5_xin"][..],
             ),
+            (
+                "steering flags --draft-block/--draft-gate/--draft-lookup",
+                Box::new(|c: &mut EngineConfig| {
+                    c.step.draft_block = Some(8);
+                    c.step.draft_gate = Some(0.5);
+                    c.step.draft_lookup = Some(4);
+                }),
+                &["--draft-block"][..],
+            ),
+            (
+                "steering flag --draft-gate",
+                Box::new(|c: &mut EngineConfig| c.step.draft_gate = Some(0.5)),
+                &["--draft-gate"][..],
+            ),
+            (
+                "steering flag --draft-lookup",
+                Box::new(|c: &mut EngineConfig| c.step.draft_lookup = Some(4)),
+                &["--draft-lookup"][..],
+            ),
+            (
+                "steering flag --draft-full-rows",
+                Box::new(|c: &mut EngineConfig| c.step.draft_full_rows = Some(8)),
+                &["--draft-full-rows"][..],
+            ),
+            (
+                "steering flag --draft-share-scratch",
+                Box::new(|c: &mut EngineConfig| c.step.draft_share_scratch = Some(true)),
+                &["--draft-share-scratch"][..],
+            ),
+            (
+                "step flag --gdn-verify",
+                Box::new(|c: &mut EngineConfig| {
+                    c.step.gdn_verify = gaudium::engine::step_opts::GdnVerify::Mme;
+                    c.step.gdn_verify_asked = true;
+                }),
+                &["--gdn-verify"][..],
+            ),
         ] {
             let mut bad = EngineConfig::new(q38_dir.clone(), s.0.join("missing-kernels"));
             bad.lanes = lanes;
@@ -1668,6 +1713,177 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
             vec![],
             &["--draft-fp8-act"][..],
         ),
+        (
+            "dspine --draft-block/--draft-gate/--draft-lookup",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-block", "8", "--draft-gate", "0.5", "--draft-lookup", "4"],
+            vec![],
+            &["--draft-block"][..],
+        ),
+        (
+            "dspine --draft-gate",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-gate", "0.5"],
+            vec![],
+            &["--draft-gate"][..],
+        ),
+        (
+            "dspine --draft-gate-min",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-gate-min", "2"],
+            vec![],
+            &["--draft-gate-min"][..],
+        ),
+        (
+            "dspine --draft-gate-cut",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-gate-cut", "0.6"],
+            vec![],
+            &["--draft-gate-cut"][..],
+        ),
+        (
+            "dspine --draft-gate-width",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-gate-width", "0"],
+            vec![],
+            &["--draft-gate-width"][..],
+        ),
+        (
+            "dspine --draft-gate-fresh",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-gate-fresh", "1"],
+            vec![],
+            &["--draft-gate-fresh"][..],
+        ),
+        (
+            "dspine --draft-full-rows",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-full-rows", "8"],
+            vec![],
+            &["--draft-full-rows"][..],
+        ),
+        (
+            "dspine --draft-share-scratch",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-share-scratch", "1"],
+            vec![],
+            &["--draft-share-scratch"][..],
+        ),
+        (
+            "dspine --draft-lookup 4",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-lookup", "4"],
+            vec![],
+            &["--draft-lookup"][..],
+        ),
+        (
+            "dspine --draft-lookup-match",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-lookup-match", "8"],
+            vec![],
+            &["--draft-lookup-match"][..],
+        ),
+        (
+            "dspine --draft-lookup-branch",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-lookup-branch", "cut"],
+            vec![],
+            &["--draft-lookup-branch"][..],
+        ),
+        (
+            "dspine --draft-lookup-branch-min",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-lookup-branch-min", "8"],
+            vec![],
+            &["--draft-lookup-branch-min"][..],
+        ),
+        (
+            "dspine --draft-lookup-branch-rows",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-lookup-branch-rows", "4"],
+            vec![],
+            &["--draft-lookup-branch-rows"][..],
+        ),
+        (
+            "dspine --draft-lookup-branch-low",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-lookup-branch-low", "4"],
+            vec![],
+            &["--draft-lookup-branch-low"][..],
+        ),
+        (
+            "dspine --draft-lookup-check",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-lookup-check"],
+            vec![],
+            &["--draft-lookup-check"][..],
+        ),
+        (
+            "dspine --gdn-verify",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--gdn-verify", "mme"],
+            vec![],
+            &["--gdn-verify"][..],
+        ),
+        (
+            "dspine --gdn-fast-rows",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--gdn-fast-rows", "1"],
+            vec![],
+            &["--gdn-fast-rows"][..],
+        ),
+        (
+            "dspine --k0-pipeline 0",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--k0-pipeline", "0"],
+            vec![],
+            &["--k0-pipeline"][..],
+        ),
+        (
+            "dspine --k0-hold 16",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--k0-hold", "16"],
+            vec![],
+            &["--k0-hold"][..],
+        ),
     ] {
         let mut args = vec![
             "--generate",
@@ -1699,6 +1915,11 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
         (
             "flag --draft-fp8-act",
             vec!["--draft-fp8-act", ds_valid_act.to_str().unwrap()],
+            vec![],
+        ),
+        (
+            "flag --draft-fp8-act with --draft-lookup 0 opt-out",
+            vec!["--draft-fp8-act", ds_valid_act.to_str().unwrap(), "--draft-lookup", "0"],
             vec![],
         ),
         (

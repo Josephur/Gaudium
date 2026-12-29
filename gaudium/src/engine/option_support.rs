@@ -438,6 +438,7 @@ fn decide_direct(
 pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(), String> {
     let asked = asked(cfg)?;
     let _ = decide_direct(engine, cfg, &asked, false)?;
+    cfg.step.check_direct_step_flags(engine.label())?;
     Ok(())
 }
 

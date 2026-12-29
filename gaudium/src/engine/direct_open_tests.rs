@@ -2079,3 +2079,112 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         assert!(model.fp8_weights && block.fp8());
     }
 }
+
+/// Direct Qwen3 (1-lane and 2-lane) and all other Direct engines refuse every SynapseAI-only
+/// drafter steering and decode-step option early in admission without rejecting defaults or
+/// explicit `--draft-lookup 0` opt-out.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
+    use crate::engine::{first_scales::Scales::Pending, shared::drafts::dspine, step_opts::GdnVerify};
+    use crate::verified::LookupMode;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+        ("GAUDIUM_DRAFT_FP8", None),
+        ("GAUDIUM_DRAFT_HEAD_FP8", None),
+        ("GAUDIUM_DRAFT_FP8_ACT", None),
+        ("GAUDIUM_GDN_VERIFY", None),
+        ("GAUDIUM_GDN_FAST_ROWS", None),
+        ("GAUDIUM_K0_PIPELINE", None),
+        ("GAUDIUM_K0_HOLD", None),
+    ]);
+    let root = TempDir::new("q3-dspine-steering");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let q38 = root.path().join("q38-27b");
+    fs::create_dir_all(&q38).unwrap();
+    fs::write(q38.join("config.json"), qwen35_dense_json()).unwrap();
+    let ds_27b = root.path().join("ds-27b");
+    fs::create_dir_all(&ds_27b).unwrap();
+    fs::write(ds_27b.join("config.json"), dspine::tests::CFG_27B).unwrap();
+    dspine::write_test_headers(&ds_27b, None, None);
+
+    let load = DirectLoad::with_h6(&h6);
+    let flags: [(&str, fn(&mut EngineConfig)); 20] = [
+        ("--draft-block", |c| {
+            c.step.draft_block = Some(8);
+            c.step.draft_gate = Some(0.5);
+            c.step.draft_lookup = Some(4);
+        }),
+        ("--draft-block", |c| c.step.draft_block = Some(8)),
+        ("--draft-gate", |c| c.step.draft_gate = Some(0.5)),
+        ("--draft-gate-min", |c| c.step.draft_gate_min = Some(2)),
+        ("--draft-gate-cut", |c| c.step.draft_gate_cut = Some(0.6)),
+        ("--draft-gate-width", |c| c.step.draft_gate_width = Some(false)),
+        ("--draft-gate-fresh", |c| c.step.draft_gate_fresh = Some(true)),
+        ("--draft-full-rows", |c| c.step.draft_full_rows = Some(8)),
+        ("--draft-share-scratch", |c| c.step.draft_share_scratch = Some(true)),
+        ("--draft-lookup", |c| c.step.draft_lookup = Some(4)),
+        ("--draft-lookup-match", |c| c.step.draft_lookup_match = Some(8)),
+        ("--draft-lookup-branch", |c| c.step.draft_lookup_branch = Some(LookupMode::LookCut)),
+        ("--draft-lookup-branch-min", |c| c.step.draft_lookup_branch_min = Some(8)),
+        ("--draft-lookup-branch-rows", |c| c.step.draft_lookup_branch_rows = Some(4)),
+        ("--draft-lookup-branch-low", |c| c.step.draft_lookup_branch_low = Some(4)),
+        ("--draft-lookup-check", |c| c.step.draft_lookup_check = true),
+        ("--gdn-verify", |c| {
+            c.step.gdn_verify = GdnVerify::Mme;
+            c.step.gdn_verify_asked = true;
+        }),
+        ("--gdn-fast-rows", |c| c.step.gdn_fast_rows = Some(true)),
+        ("--k0-pipeline", |c| c.step.k0_pipeline = false),
+        ("--k0-hold", |c| c.step.k0_hold = 16),
+    ];
+
+    for lanes in [1u64, 2] {
+        let mut base = EngineConfig::new(q38.clone(), root.path().join("kernels"));
+        base.lanes = lanes;
+        base.precision = WeightPrecision::Fp8;
+        base.spec = Some(SpecConfig {
+            method: SpecMethod::DSpine { draft_model: ds_27b.clone() },
+            draft_k: vec![],
+        });
+
+        // Defaults and explicit `--draft-lookup 0` opt-out both pass preflight cleanly.
+        load.preflight(&base)
+            .unwrap_or_else(|e| panic!("lanes={lanes} default failed: {e}"));
+        let mut opt_out = base.clone();
+        opt_out.step.draft_lookup = Some(0);
+        load.preflight(&opt_out)
+            .unwrap_or_else(|e| panic!("lanes={lanes} draft_lookup=0 failed: {e}"));
+
+        // Every unsupported steering/step flag fails preflight, prepare (before calibration), and
+        // direct family admission (`admit_load` / `batch_worker::admit_load`).
+        for (flag, mutate) in flags {
+            let mut bad = base.clone();
+            mutate(&mut bad);
+            let table = crate::engine::fp8_pack::act_path_of(&bad);
+            let e_pre = load.preflight(&bad).unwrap_err();
+            let e_prep = load.prepare(&bad).err().unwrap();
+            let e_own = if lanes > 1 {
+                crate::engine::qwen3::direct::batch_worker::admit_load(&bad, false, Pending)
+                    .unwrap_err()
+            } else {
+                crate::engine::qwen3::direct::admit_load(&bad, false, Pending).unwrap_err()
+            };
+            for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
+                assert!(err.contains(flag), "lanes={lanes} {flag} ({where_}): {err}");
+            }
+            assert!(!table.parent().unwrap().exists(), "lanes={lanes} {flag}: calibration must not start");
+        }
+    }
+
+    // Other Direct families (e.g. Qwen4) also reject SynapseAI steering options via `check_direct_load`.
+    let q4 = root.path().join("q4");
+    fs::create_dir_all(&q4).unwrap();
+    fs::write(q4.join("config.json"), qwen4_moe_json()).unwrap();
+    let mut q4_bad = EngineConfig::new(q4, root.path().join("kernels"));
+    q4_bad.step.draft_block = Some(8);
+    let err = load.preflight(&q4_bad).unwrap_err();
+    assert!(err.contains("--draft-block"), "q4: {err}");
+}
