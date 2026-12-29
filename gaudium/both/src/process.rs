@@ -121,6 +121,11 @@ impl Command {
         self
     }
 
+    /// The variables that were set or removed one by one, as the standard library's command gives them.
+    pub fn get_envs(&self) -> std::process::CommandEnvs<'_> {
+        self.command.get_envs()
+    }
+
     pub fn stdin(&mut self, io: Stdio) -> &mut Self {
         self.stdio[0] = io;
         self

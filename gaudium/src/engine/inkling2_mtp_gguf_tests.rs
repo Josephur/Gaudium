@@ -529,7 +529,7 @@ fn drafter_files_and_checkpoint_pack_the_same_drafter() {
     }
 
     let g = MtpGeom::new(ck.clone(), &d, 8192, 256).unwrap();
-    let plan = MtpPlan::build(&g);
+    let weights = super::super::tests::sizes(&g, super::super::tests::Role::Weight);
     let store = SafetensorsStore::open_file(dir.join(MTP_FILE)).unwrap();
     let st = StMtp(&store);
     let bf = GgufMtp::open(&bf_path).unwrap();
@@ -542,7 +542,7 @@ fn drafter_files_and_checkpoint_pack_the_same_drafter() {
     );
     let mut bytes = 0usize;
     let mut report = Vec::new();
-    for name in plan.weights.keys() {
+    for name in weights.keys() {
         let x = pk_st.pack(name).unwrap();
         let y = pk_bf.pack(name).unwrap();
         assert!(x == y, "BF16 drafter file: device tensor '{name}' differs");
@@ -578,7 +578,7 @@ fn drafter_files_and_checkpoint_pack_the_same_drafter() {
     }
     eprintln!(
         "BF16 drafter file: {} device tensors, {bytes} bytes, all identical",
-        plan.weights.len()
+        weights.len()
     );
 
     // the fold the card computes from the checkpoint against the Q8_0 file's stored one, on a

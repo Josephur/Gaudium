@@ -170,7 +170,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
         budgets,
         &formats,
     )?;
-    let placement = compact::place(&spec, &req, state_opts, &formats, None)?;
+    let placement = compact::place(&spec, &req, state_opts, &formats, None, 0)?;
     let slot_bytes = (placement.border_token_bytes as usize * border_rows as usize)
         .max(1 << 20)
         .next_multiple_of(4096);

@@ -41,6 +41,12 @@ impl Calibration {
         if fp8 || !matches!(cfg.kv_dtype, KvDtype::KvBf16) || cfg.lanes > 1 || cfg.spec.is_some() {
             return Err("an FP8 calibration pass runs BF16 weights and K/V on one lane without speculation".into());
         }
+        if cfg.q4_save_prefill.is_some() {
+            return Err("--q4-save-prefill is not supported during FP8 calibration".into());
+        }
+        if cfg.q4_resume_prefill.is_some() {
+            return Err("--q4-resume-prefill is not supported during FP8 calibration".into());
+        }
         Ok(Some(Self(Arc::new(Mutex::new(ActCalibrator::new())))))
     }
 
@@ -157,5 +163,11 @@ mod tests {
         assert!(Calibration::of(&cfg, true).unwrap_err().contains("calibration"));
         cfg.lanes = 2;
         assert!(Calibration::of(&cfg, false).unwrap_err().contains("one lane"));
+        cfg.lanes = 1;
+        cfg.q4_save_prefill = Some("save".into());
+        assert!(Calibration::of(&cfg, false).unwrap_err().contains("--q4-save-prefill"));
+        cfg.q4_save_prefill = None;
+        cfg.q4_resume_prefill = Some("resume".into());
+        assert!(Calibration::of(&cfg, false).unwrap_err().contains("--q4-resume-prefill"));
     }
 }

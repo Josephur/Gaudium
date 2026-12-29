@@ -1,13 +1,51 @@
 //! Host tests of the projector-file tower source: a synthetic tower written both as a
-//! checkpoint (safetensors) and as projector files (GGUF) must pack the same device tensors;
+//! checkpoint (safetensors) and as projector files (GGUF) must give the tower the same tensors;
 //! the choice among several projector files; the spec from the metadata and its refusals; and,
-//! with the real files, every device tensor of the published tower from both forms.
+//! with the real files, every tensor of the published tower from both forms.
 
-use super::super::{host_tables, pack_weight, vision_spec, StTower, LAYER_WEIGHTS};
+use super::super::{vision_spec, StTower};
 use super::*;
 use crate::fp8::f32_to_bf16_rne;
 use crate::gguf::tests::{temp_dir, Builder};
 use crate::safetensors::SafetensorsStore;
+
+/// Every tensor the tower reads: its name and shape, and whether it is read as f32.
+fn tensors(d: &IkvDims) -> Vec<(String, Vec<u64>, bool)> {
+    let (h, inter) = (d.hid, d.inter);
+    let at = |name: &str| format!("backbone.{name}");
+    let mut all = vec![
+        (at("embeddings.patch_embedding.weight"), vec![h, d.row_len()], false),
+        (at("embeddings.position_embedding"), vec![d.grid * d.grid, h], false),
+        (at("embeddings.class_embedding"), vec![h], true),
+        (at("embeddings.cls_position_embedding"), vec![h], true),
+        (at("ln_pre.weight"), vec![h], true),
+        (at("ln_pre.bias"), vec![h], true),
+        ("proj_in.weight".to_string(), vec![d.proj, d.merged()], false),
+        ("proj_out.weight".to_string(), vec![d.out, d.proj], false),
+    ];
+    for l in 0..d.layers {
+        let at = |name: &str| format!("backbone.layers.{l}.{name}");
+        for (name, out, inp) in [
+            ("self_attn.q_proj", h, h), ("self_attn.k_proj", h, h), ("self_attn.v_proj", h, h),
+            ("self_attn.out_proj", h, h), ("mlp.c_fc", inter, h), ("mlp.c_proj", h, inter),
+        ] {
+            all.push((at(&format!("{name}.weight")), vec![out, inp], false));
+            all.push((at(&format!("{name}.bias")), vec![out], true));
+        }
+        for name in ["ln_1.weight", "ln_1.bias", "ln_2.weight", "ln_2.bias", "ls_1.gamma", "ls_2.gamma"] {
+            all.push((at(name), vec![h], true));
+        }
+    }
+    all
+}
+
+/// The bit patterns of one of [`tensors`] as `src` gives it.
+fn bits(src: &dyn TowerSource, (name, shape, wide): &(String, Vec<u64>, bool)) -> Vec<u32> {
+    if *wide {
+        return src.f32s(name, shape[0]).unwrap().iter().map(|x| x.to_bits()).collect();
+    }
+    src.bf16(name, shape).unwrap().as_chunks::<2>().0.iter().map(|&b| u32::from(u16::from_le_bytes(b))).collect()
+}
 
 // ---------------------------------------------------------------------------
 // A synthetic tower
@@ -259,20 +297,9 @@ fn both_forms_of_a_tower_pack_the_same_device_tensors() {
         let g = Gguf::open(&p).unwrap();
         assert_eq!(projector_dims(&g).unwrap(), d);
         let pj = ProjectorSource::new(Arc::new(g));
-        let mut names: Vec<String> = ["VW_patch_W", "VW_pre_w", "VW_pre_b", "VM_in_W", "VM_out_W"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        names.extend(LAYER_WEIGHTS.iter().map(|k| format!("VL0_{k}")));
-        for n in &names {
-            assert_eq!(
-                pack_weight(&st, &d, n).unwrap(),
-                pack_weight(&pj, &d, n).unwrap(),
-                "{n} ({})",
-                bulk.name()
-            );
+        for t in tensors(&d) {
+            assert_eq!(bits(&st, &t), bits(&pj, &t), "{t:?} ({})", bulk.name());
         }
-        assert_eq!(host_tables(&st, &d).unwrap(), host_tables(&pj, &d).unwrap());
     }
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -418,39 +445,17 @@ fn projector_and_checkpoint_pack_the_same_tower() {
     let store = SafetensorsStore::open(&dir).unwrap();
     let st = StTower(&store);
     let pj = ProjectorSource::open(&t.projector).unwrap();
-    let mut names: Vec<String> = ["VW_patch_W", "VW_pre_w", "VW_pre_b", "VM_in_W", "VM_out_W"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    for l in 0..d.layers {
-        names.extend(LAYER_WEIGHTS.iter().map(|k| format!("VL{l}_{k}")));
-    }
     let mut bad = Vec::new();
-    let mut bytes = 0usize;
-    for n in &names {
-        let (x, y) = (
-            pack_weight(&st, &d, n).unwrap(),
-            pack_weight(&pj, &d, n).unwrap(),
-        );
-        bytes += x.len();
+    let tensors = tensors(&d);
+    let mut values = 0usize;
+    for t in &tensors {
+        let (x, y) = (bits(&st, t), bits(&pj, t));
+        values += x.len();
         if x != y {
-            let diff = x.chunks(2).zip(y.chunks(2)).filter(|(p, q)| p != q).count();
-            bad.push(format!(
-                "{n}: {diff} of {} 16-bit words differ ({} vs {} bytes)",
-                x.len() / 2,
-                x.len(),
-                y.len()
-            ));
+            let diff = x.iter().zip(&y).filter(|(p, q)| p != q).count();
+            bad.push(format!("{t:?}: {diff} of {} values differ ({} in the projector file)", x.len(), y.len()));
         }
     }
-    let (ts, cs) = host_tables(&st, &d).unwrap();
-    let (tg, cg) = host_tables(&pj, &d).unwrap();
-    if ts != tg {
-        bad.push("position table differs".into());
-    }
-    if cs != cg {
-        bad.push("class row differs".into());
-    }
-    eprintln!("{} device tensors, {bytes} bytes, compared", names.len());
-    assert!(bad.is_empty(), "device tensors differ:\n{}", bad.join("\n"));
+    eprintln!("{} tensors, {values} values, compared", tensors.len());
+    assert!(bad.is_empty(), "tower tensors differ:\n{}", bad.join("\n"));
 }

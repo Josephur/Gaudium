@@ -21,13 +21,7 @@ const ROOTS: &[&str] = &["src/cache_ram", "src/engine", "src/server"];
 /// The older graph engine.
 const WAVE: &[&str] = &[
     "src/engine/draft_shortlist/",
-    "src/engine/embed.rs",
     "src/engine/fp8_",
-    "src/engine/gemma4.rs",
-    "src/engine/gemma4_",
-    "src/engine/graph_shared.rs",
-    "src/engine/inkling2.rs",
-    "src/engine/inkling2_",
     "src/engine/insight/mod.rs",
     "src/engine/kv8.rs",
     "src/engine/layer_skip.rs",
@@ -216,10 +210,13 @@ fn code_that_serves_requests_does_not_wait_for_the_log() {
     let mut files = Vec::new();
     ROOTS.iter().for_each(|r| sources(&root.join(r), &mut files));
     assert!(files.len() > 300, "{} files", files.len());
-    let (mut problems, mut used) = (Vec::new(), Vec::new());
+    let (mut problems, mut used, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for file in &files {
         let path = file.strip_prefix(root.to_str().unwrap()).unwrap().trim_start_matches('/');
-        if WAVE.iter().chain(COMMANDS).any(|p| path.starts_with(p)) {
+        if let Some(p) = WAVE.iter().chain(COMMANDS).find(|p| path.starts_with(*p)) {
+            if !writes(&fs::read_to_string(file).unwrap()).is_empty() {
+                skipped.push(p);
+            }
             continue;
         }
         for (function, n) in writes(&fs::read_to_string(file).unwrap()) {
@@ -233,6 +230,7 @@ fn code_that_serves_requests_does_not_wait_for_the_log() {
             }
         }
     }
+    problems.extend(WAVE.iter().chain(COMMANDS).filter(|p| !skipped.contains(p)).map(|p| format!("{p} is in the list and writes nothing")));
     problems.extend(FAULTS.iter().filter(|f| !used.contains(f)).map(|f| format!("{}: {} is in the list and writes nothing", f.0, f.1)));
     assert!(problems.is_empty(), "use log_behind! where a request waits, or say in this test why not:\n{}", problems.join("\n"));
 }

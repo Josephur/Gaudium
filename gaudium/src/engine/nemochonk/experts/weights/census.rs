@@ -532,7 +532,7 @@ mod tests {
             {
                 use crate::engine::nemochonk::cards::stage_loader::{compact, speed};
                 let work = speed::Work::new(&spec, &formats, true).unwrap();
-                let run = |r, policy| compact::place_compact(&spec, r, state, &formats, policy, None);
+                let run = |r, policy| compact::place_compact(&spec, r, state, &formats, policy, None, 0);
                 let capacity = run(&req, compact::Mode::Capacity).unwrap();
                 let speed = run(&req, compact::Mode::Speed).unwrap();
                 let peak =

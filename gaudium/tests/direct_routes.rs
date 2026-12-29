@@ -75,14 +75,19 @@ impl Site {
     }
 
     fn serve(&self, managed: bool, args: &[&str]) -> Server {
+        self.serve_behind(&[], managed, args)
+    }
+
+    /// `front`: the global options.
+    fn serve_behind(&self, front: &[&str], managed: bool, args: &[&str]) -> Server {
         static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
         let log = self.0.join(format!("log-{}", NEXT_LOG.fetch_add(1, Ordering::Relaxed)));
         let to = std::fs::File::create(&log).unwrap();
-        self.serve_logging(managed, args, log, to)
+        self.serve_logging(front, managed, args, log, to)
     }
 
-    /// As [`Self::serve`], with the server's messages written to `to`, which `log` can be read from.
-    fn serve_logging(&self, managed: bool, args: &[&str], log: PathBuf, to: std::fs::File) -> Server {
+    /// As [`Self::serve_behind`], with the server's messages written to `to`, which `log` can be read from.
+    fn serve_logging(&self, front: &[&str], managed: bool, args: &[&str], log: PathBuf, to: std::fs::File) -> Server {
         let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
         for name in ["GAUDIUM_MODEL", "GAUDIUM_H6", "GAUDIUM_KERNELS", "GAUDIUM_FP8_ACT", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_CARDS", "IG_PCI"] {
             run.env_remove(name);
@@ -91,6 +96,7 @@ impl Site {
             run.env("GAUDIUM_MODEL_REGISTRY", self.at("registry"));
         }
         let child = run
+            .args(front)
             .args(["--serve", "--host", "127.0.0.1", "--port", "0", "--lazy", "--kernels", "missing"])
             .args(args)
             .stdout(Stdio::null())
@@ -119,19 +125,16 @@ impl Server {
     }
 
     /// Waits until the server answers (`true`) or has ended (`false`).
+    /// A hang timeout or unreadable log panics instead of being mistaken for a refusal.
     fn up(&mut self) -> bool {
-        let end = Instant::now() + Duration::from_secs(120);
-        while Instant::now() < end {
-            if self.child.try_wait().unwrap().is_some() {
-                return false;
-            }
-            if let Some(addr) = server_addr::listening_addr(&self.log()) {
+        match server_addr::wait_for_listening(&mut self.child, &self.log) {
+            Ok(addr) => {
                 self.addr = Some(addr);
-                return true;
+                true
             }
-            std::thread::sleep(Duration::from_millis(50));
+            Err(server_addr::WaitError::Exited(_)) => false,
+            Err(other) => panic!("{other}"),
         }
-        panic!("neither up nor ended: {}", self.log());
     }
 
     fn ask(&self, path: &str, body: Option<&str>) -> JsonValue {
@@ -325,7 +328,7 @@ fn a_reply_does_not_wait_for_a_log_that_stalls() {
     let model = format!("a={dir}");
     let (log, to, arrived) = StallingLog::new(&site);
     let args = ["--mock-engine", "--mock-speed", "10000", "--verbose", "--h6", &h6, "--model", &model, "--max-ctx", "16384", "--parallel", "2"];
-    let mut server = site.serve_logging(false, &args, arrived, to);
+    let mut server = site.serve_logging(&[], false, &args, arrived, to);
     assert!(server.up(), "{}", server.log());
     let body = r#"{"model":"a","prompt":"hi","max_tokens":8,"stream":true}"#;
     // (the first request loads the model)
@@ -351,4 +354,71 @@ fn a_reply_does_not_wait_for_a_log_that_stalls() {
         assert!(Instant::now() < end, "{}", server.log());
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// `tools/steer/dimmer.py` against a server: it makes a reading from the prompt rows the server captures,
+/// makes the same one again with a server that runs with it, and grades the patch.
+#[test]
+fn the_steering_tool_measures_with_the_rows_a_server_captures() {
+    let site = Site::new("steer-tool");
+    let (dir, h6, work) = (site.model("q3", QWEN3), site.at("h6"), site.at("work"));
+    let model = Path::new(&dir);
+    std::fs::write(model.join("chat_template.jinja"), "{{ messages[0]['content'] }}{% if enable_thinking %} think:{% else %} say:{% endif %}").unwrap();
+    let ends: Vec<String> = gaudium::tokenizer::Tokenizer::from_file(&model.join("tokenizer.json")).unwrap()
+        .encode("nk:", false).iter().map(i32::to_string).collect();
+    let direction: Vec<u8> = (0..4096).flat_map(|_| (1.0f32 / 64.0).to_le_bytes()).collect();
+    let [patch, draft, made, again] = ["patch", "draft", "made", "again"].map(|name| site.at(&format!("{name}.json")));
+    std::fs::write(&patch, format!(
+        r#"{{"format":"gaudium-patch-1","name":"tool","model":"m","hidden":4096,"x_base":128,"steer":{{"layers":[{{"layer":1,
+        "direction":"{}","mean_base":0,"std_base":1,"mean_target":1,"threshold":0.5}}],"trigger_layer":1,"alpha_range":[-1,2],
+        "rule":{{"alpha":1,"release":0.5,"ramp":0,"hold":"request"}}}}}}"#,
+        gaudium::vision::media::base64_encode(&direction))).unwrap();
+    let split = |kind: &str| ["derive", "val", "test"].map(|s| format!(r#""{s}":["{kind} {s} one","{kind} {s} two"]"#)).join(",");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(Path::new(&work).join("prompts.json"), format!(
+        r#"{{"n":2,"seed":0,"target_label":"t","base_label":"b","target":{{{}}},"base":{{{}}}}}"#, split("fox fox fox"), split("sky sky sky"))).unwrap();
+
+    let rows = site.at("rows");
+    let alias = format!("m={dir}");
+    let serve = |patch: &str| {
+        let mut server = site.serve_behind(
+            &["--steer", patch, "--tap-capture", &rows, "--tap-capture-tensors", "steer_prompt,prompt_logits"], false,
+            &["--mock-engine", "--mock-speed", "100000", "--q3-direct", &h6, "--q3-direct-model", "m", "--model", &alias, "--max-ctx", "8192", "--parallel", "1"]);
+        assert!(server.up(), "{}", server.log());
+        server
+    };
+    let tool = |step: &str, server: Option<&Server>, more: &[&str]| {
+        let mut run = Command::new("python3");
+        run.args(["-B", concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/steer/dimmer.py"), step, "--work", &work, "--served", "m"]).args(more);
+        if let Some(server) = server {
+            run.args(["--base", &format!("http://{}", server.addr.expect("server is listening")), "--capture-dir", &rows]);
+        }
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "{step}: {}\n{}", String::from_utf8_lossy(&out.stderr), server.map_or(String::new(), Server::log));
+    };
+    let ends = ends.join(",");
+    let form = ["--thinking", "--back", "1", "--ends-with", &ends];
+    let json = |file: &str| parse_json(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let num = |v: &JsonValue, path: &[&str]| field(v, path).as_f64().unwrap();
+
+    tool("draft", None, &[&form[..], &["--patch", &patch, "--out", &draft]].concat());
+    let first = serve(&draft);
+    tool("reading", Some(&first), &[&form[..], &["--patch", &draft, "--out", &made]].concat());
+    drop(first);
+    let finished = json(&made);
+    let reading = &field(&finished, &["steer", "prompt"]).as_array().unwrap()[0];
+    let [base, line, target] = ["mean_base", "threshold", "mean_target"].map(|name| num(reading, &[name]));
+    assert!(base < line && line < target, "{base} {line} {target}");
+
+    // the same prompts have the same rows, whatever the server knows of them
+    let second = serve(&made);
+    tool("reading", Some(&second), &[&form[..], &["--patch", &made, "--out", &again]].concat());
+    assert!(std::fs::read(&made).unwrap() == std::fs::read(&again).unwrap());
+
+    tool("card", Some(&second), &["--doses", "0,1.0", "--max-new", "8"]);
+    let card = json(&site.at("work/card.json"));
+    assert_eq!(num(&card, &["tripwire", "threshold"]), 0.5);
+    assert!(matches!(field(&card, &["tripwire", "reading"]), JsonValue::Null));
+    let kl = |dose: &str| num(&card, &["doses", dose, "kl"]);
+    assert!(kl("0.0") == 0.0 && kl("1.0") > 0.0, "{} {}", kl("0.0"), kl("1.0"));
 }
