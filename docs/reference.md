@@ -33,9 +33,42 @@ When adding a flag or variable, update the help in `gaudium/src/cli/usage.rs` or
 `usage_generate.rs`. From `gaudium/`, run
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --locked --test reference_docs` to refresh this page.
 
+## Native OpenRattle prerequisites
+
+Every `tools/rattle/native` target requires Linux **x86-64-v3** to build and run. The processor
+and OS must provide the full feature level, including AVX2, BMI1, BMI2 and FMA with OS support
+for AVX/YMM state. The pinned compiler can use these instructions in ordinary code and in the
+standard library, before any assembly dispatch checks. Those checks still select the
+implementations of individual operations. A native executable can fault with `SIGILL` at
+startup on an incompatible host.
+
+Set `RATTLE_HOME` to the verified checkout's `rattle/` directory with its built compiler and
+standard library. Install Python 3, a system C compiler and linker (`CC` defaults to `cc`),
+and the host libc development files. The `gaudium`, `host-check`, `process-check` and
+`decoder-check` targets also check the Linux process ABI against the build host's headers and
+need Linux 5.4 or later at runtime. The `gaudium` target also needs Python 3.11 or newer and the
+SDK inputs described below.
+[OpenRattle installation and identity](rattle.md#1-required-fork-and-toolchain-identity)
+
+The driver's help and build output show the CPU requirement. When taking a binary to another
+host, check `processor` in its adjacent JSON build record and use a Linux host with that feature
+level and compatible dynamic loader and libraries for the linked executable. On glibc hosts
+where `ld.so --help` lists hardware capability directories, look for `x86-64-v3 (supported,
+searched)`. Check each destination host independently, including for cached builds.
+
+### Native build cache
+
+The native driver keeps the outputs of each crate in `$CARGO_TARGET_DIR/openrattle/crates-v1` (by default `gaudium/target/openrattle/crates-v1`). To reuse them across checkouts, give each checkout its own target directory and the same private folder with `--cache DIR`. The executable then stays with its checkout. Do not share one target directory, because the last build replaces the executable of the others.
+
+A crate is reused only when the processor target, the compiler, the standard library, the SDK, the driver, the options and the sources of this crate and of every crate before it are the same. The compiler reads a private copy of the hashed sources without the caller's environment, so an input missing from the digest stops the build. Each hit is checked after it is copied, and a missing or damaged set is rebuilt. New sets are stored only after the link and a second check of all inputs. A change to the CLI alone reuses the engine library.
+
+The cache holds at most four sets per crate and 2 GiB in total. Each successful build removes the sets used longest ago and what a killed build left. Running builds keep their own copies. Use a folder that only you can write. Checksums detect damage but cannot authenticate a cache from an untrusted builder.
+
+The driver always rechecks the toolchain, runs the applicable host ABI and SDK checks, assembles the host inputs and links the executable. Add `--no-cache` to any `tools/rattle/native` command to bypass both cache reads and writes. Compare the executable and its JSON record with a cached build before using a new recipe.
+
 ## Native engine and CLI
 
-Build the three host libraries with the [G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK) and the same pinned OpenRattle checkout as the engine. Use Linux x86-64-v3, glibc 2.39 or newer, a C compiler and Python 3.11 or newer. The native compiler can emit AVX2 instructions even outside the assembly kernels. The host and operating system must support this instruction set.
+Build the three host libraries with the [G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK) and the same pinned OpenRattle checkout as the engine.
 
 From the project root, set `RATTLE_HOME` to the pinned compiler checkout and `SDK_SOURCE` to the matching SDK checkout. The SDK output directory must be new.
 
@@ -51,7 +84,7 @@ decoder=$(tools/rattle/native decoder-check)
 "$decoder" --engine "$engine"
 ```
 
-This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget.
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget. A change to the CLI alone reuses the cached engine library.
 
 The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
 
@@ -80,11 +113,11 @@ host_check=$(tools/rattle/native host-check)
 "$host_check"
 ```
 
-Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
+Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
 
 ## Host subprocess checks
 
-At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+At the project root, set `RATTLE_HOME` and follow the [native build prerequisites](#native-openrattle-prerequisites).
 
 ```sh
 process_check=$(tools/rattle/native process-check)
@@ -125,7 +158,7 @@ Captured helper output is limited to 16 MiB per stream in the native backend. A 
 
 ## Host transfer checks
 
-Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build on Linux x86-64, run the following at the project root.
+Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build, follow the [native build prerequisites](#native-openrattle-prerequisites) and run the following at the project root.
 
 ```sh
 stream_check=$(tools/rattle/native stream-check)
@@ -3212,6 +3245,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
 | `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
+| `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
 | `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
