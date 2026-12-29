@@ -3,7 +3,7 @@
 mod open;
 mod run;
 mod prefix;
-use crate::engine::direct_close::both;
+use crate::engine::direct_close::{both, unless_tainted};
 use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 
 use super::*;
@@ -669,7 +669,7 @@ impl CardStageBackend for DirectStageBackend {
         let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
         if let Some(mut live) = guard.take() {
             if let Some(vision) = self.vision.take() {
-                closed = both(closed, vision.release(&mut live.session));
+                closed = vision_released(self.arena.rank, closed, vision.release(&mut live.session), write_stage_stderr_line);
             }
             // Count actual owner releases so shared prompt DAGs are charged just once.
             let before = live.session.free_command_pages();
@@ -704,5 +704,44 @@ impl CardStageBackend for DirectStageBackend {
             closed = both(closed, ended.map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank)));
         }
         closed.map_err(|e| e.to_string())
+    }
+}
+
+/// `closed`, behind the release of the vision tower of stage `rank`. A session that takes no more work refuses it
+/// and may still close well, so that alone is told and does not make the stage unclean.
+fn vision_released(
+    rank: usize, closed: Result<(), Box<dyn std::error::Error>>, released: Result<(), String>, tell: impl FnOnce(&str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    both(closed, unless_tainted(released, |e| tell(&format!("[nemochonk] stage {rank} did not release its vision tower: {e}\n"))))
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    /// A stage with vision behind a failed step: the refused release is told, and the close of the session decides.
+    /// Any other failure of the release counts, and so does one of the readers.
+    #[test]
+    fn a_tainted_session_does_not_make_a_good_close_unclean() {
+        const TAINTED: &str = "DAG session tainted by previous hardware or transfer error";
+        const BUSY: &str = "released or invalid PreparedDag command slot";
+        const CLOSE: &str = "stage 1 DagSession close: D2H did not drain";
+        let mixed = format!("{BUSY}; then {TAINTED}");
+        for (readers, vision, session, tells, ends) in [
+            (None, None, None, false, None),
+            (None, Some(TAINTED), None, true, None),
+            (None, Some(TAINTED), Some(CLOSE), true, Some(CLOSE.to_owned())),
+            (None, None, Some(CLOSE), false, Some(CLOSE.to_owned())),
+            (None, Some(BUSY), None, false, Some(BUSY.to_owned())),
+            (None, Some(&mixed), None, false, Some(mixed.clone())),
+            (Some("reader stopped"), Some(TAINTED), None, true, Some("reader stopped".to_owned())),
+        ] {
+            let of = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
+            let mut told = String::new();
+            let closed = vision_released(1, of(readers).map_err(Into::into), of(vision), |e| told = e.to_owned());
+            let closed = both(closed, of(session));
+            assert_eq!(closed.err().map(|e| e.to_string()), ends);
+            assert_eq!((!told.is_empty(), told.contains(TAINTED)), (tells, tells), "{told}");
+        }
     }
 }

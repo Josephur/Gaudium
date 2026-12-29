@@ -2,13 +2,11 @@
 //! and JSON value formatting.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::{Condvar, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use crate::verified::{live_write_route, LiveWrite};
 
 use super::lock::note_holder;
 use super::*;
@@ -60,61 +58,243 @@ pub(super) fn json_opt_f64(v: Option<f64>, prec: usize) -> String {
     }
 }
 
-/// A status change is to reach the record. With a writer thread the caller only wakes it (a
-/// forced change) or leaves the change to its next periodic write; without one the caller writes.
-pub(super) fn request_write(shared: &Shared, force: bool) {
-    note_progress();
-    if !shared.write_files {
-        return;
+pub(super) const STOP_GRACE: Duration = Duration::from_millis(25);
+const SLOW_WRITE: Duration = Duration::from_millis(20);
+
+// Two consecutive reporters in one process use the same record name. Only their writers
+// wait for one another, so a retired writer cannot unlink its replacement's record.
+// A live path has one active publisher, even if a replacement starts before the old one retires.
+static RECORD_WRITERS: Mutex<Vec<(PathBuf, Weak<Mutex<()>>)>> = Mutex::new(Vec::new());
+
+pub(super) fn record_gate(path: &Path) -> Arc<Mutex<()>> {
+    let mut writers = RECORD_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    writers.retain(|(_, writer)| writer.strong_count() > 0);
+    if let Some(writer) = writers.iter().find(|(record, _)| record == path)
+        .and_then(|(_, writer)| writer.upgrade())
+    {
+        writer
+    } else {
+        let writer = Arc::new(Mutex::new(()));
+        writers.push((path.to_owned(), Arc::downgrade(&writer)));
+        writer
     }
-    match live_write_route(shared.has_writer.load(Ordering::Acquire), force) {
-        LiveWrite::LwInline => flush(shared, force, false),
-        LiveWrite::LwWake => {
-            let (lk, cv) = &shared.wake;
-            let mut w = lk.lock().unwrap();
-            if !w.forced {
-                w.forced = true;
-                cv.notify_one();
+}
+
+#[derive(Default)]
+struct Wake {
+    stop: bool,
+    requested: u64,
+    taken: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    completed: u64,
+}
+
+pub(super) struct Writer {
+    state: Arc<Mutex<State>>,
+    heartbeat: bool,
+    wake: Mutex<Wake>,
+    changed: Condvar,
+    dirty: AtomicBool,
+    detached: AtomicBool,
+    pub(super) path: PathBuf,
+    tmp_path: PathBuf,
+    job_copy: Option<(PathBuf, PathBuf)>,
+    lock_dir: Option<PathBuf>,
+    holder_path: Option<PathBuf>,
+    holder_tmp_path: Option<PathBuf>,
+    card_owner: Option<String>,
+    shm_path: Option<PathBuf>,
+    shm_access: Mutex<()>,
+    #[cfg(test)]
+    pub(super) last_writer: Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl Writer {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        state: Arc<Mutex<State>>,
+        heartbeat: bool,
+        path: PathBuf,
+        tmp_path: PathBuf,
+        job_copy: Option<(PathBuf, PathBuf)>,
+        lock_dir: Option<PathBuf>,
+        holder_path: Option<PathBuf>,
+        holder_tmp_path: Option<PathBuf>,
+        card_owner: Option<String>,
+        shm_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            state,
+            heartbeat,
+            wake: Mutex::new(Wake { requested: 1, ..Wake::default() }),
+            changed: Condvar::new(),
+            dirty: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+            path,
+            tmp_path,
+            job_copy,
+            lock_dir,
+            holder_path,
+            holder_tmp_path,
+            card_owner,
+            shm_path,
+            shm_access: Mutex::new(()),
+            #[cfg(test)]
+            last_writer: Mutex::new(None),
+        }
+    }
+
+    fn request(&self) {
+        let mut wake = self.wake.lock().unwrap();
+        let was_empty = wake.requested == wake.taken;
+        wake.requested = wake.requested.saturating_add(1);
+        if was_empty {
+            self.changed.notify_one();
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.wake.lock().unwrap().stop = true;
+        self.changed.notify_one();
+    }
+
+    pub(super) fn detach(&self) {
+        self.detached.store(true, Ordering::Release);
+        // The opener still owns the card here. Only the memory filesystem is touched,
+        // under the lock that excludes any in-progress sidecar update.
+        self.clear_hbm(true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_writer(&self) -> Option<std::thread::ThreadId> {
+        *self.last_writer.lock().unwrap()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn flush_for_test(&self) {
+        let mut wake = self.wake.lock().unwrap();
+        wake.requested += 1;
+        let requested = wake.requested;
+        self.changed.notify_one();
+        let (wake, _) = self.changed.wait_timeout_while(
+            wake, Duration::from_secs(5), |w| w.completed < requested,
+        ).unwrap();
+        assert!(wake.completed >= requested, "live writer did not publish");
+    }
+
+    pub(super) fn run(&self) {
+        let gate = record_gate(&self.path);
+        let record_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let retirement = Retire(self);
+
+        let mut coalesced = 0u64;
+        let mut failed = 0u64;
+        let mut last_error = None;
+        let mut slow = 0u64;
+        let mut longest = Duration::ZERO;
+        let mut wake = self.wake.lock().unwrap();
+        loop {
+            let mut periodic = false;
+            if wake.requested == wake.taken && !wake.stop {
+                let (guard, timeout) = self.changed.wait_timeout(wake, Duration::from_secs(1)).unwrap();
+                wake = guard;
+                periodic = timeout.timed_out();
+            }
+
+            let pending = wake.requested - wake.taken;
+            if pending == 0 && wake.stop {
+                break;
+            }
+            if pending == 0 && !(periodic && (self.heartbeat || self.dirty.load(Ordering::Relaxed))) {
+                continue;
+            }
+            wake.taken = wake.requested;
+            coalesced = coalesced.saturating_add(pending.saturating_sub(1));
+            self.dirty.store(false, Ordering::Relaxed);
+            drop(wake);
+
+            // Neither the mailbox nor the state lock is held by any filesystem operation.
+            let (errors, elapsed) = flush(self, pending > 0);
+            longest = longest.max(elapsed);
+            if elapsed > SLOW_WRITE {
+                slow = slow.saturating_add(1);
+            }
+            for err in errors.into_iter().flatten() {
+                failed = failed.saturating_add(1);
+                last_error = Some(err);
+                self.dirty.store(true, Ordering::Relaxed);
+            }
+
+            wake = self.wake.lock().unwrap();
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                wake.completed = wake.taken;
+                self.changed.notify_all();
             }
         }
-        LiveWrite::LwDefer => {}
+        drop(wake);
+        let cleanup_start = Instant::now();
+        drop(retirement);
+        let cleanup = cleanup_start.elapsed();
+        drop(record_guard);
+        if failed > 0 || slow > 0 || cleanup > SLOW_WRITE {
+            let failure = last_error.map_or_else(String::new, |err| format!(" (last error: {err})"));
+            eprintln!(
+                "[gaudium] live reporter: {failed} record writes failed{failure}, {coalesced} updates coalesced, {slow} publications over {} ms, longest {:.1} ms, cleanup {:.1} ms",
+                SLOW_WRITE.as_millis(), longest.as_secs_f64() * 1e3, cleanup.as_secs_f64() * 1e3,
+            );
+        }
+    }
+
+    fn clear_hbm(&self, detaching: bool) {
+        if let Some(shm) = &self.shm_path {
+            let _access = self.shm_access.lock().unwrap_or_else(|e| e.into_inner());
+            if detaching || !self.detached.load(Ordering::Acquire) {
+                let _ = fs::remove_file(shm);
+            }
+        }
+    }
+
+    fn cleanup(&self) {
+        self.clear_hbm(false);
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.tmp_path);
+        if let Some((path, tmp)) = &self.job_copy {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(tmp);
+        }
+        // The holder itself belongs to the card-lock tool.
+        if let Some(tmp) = &self.holder_tmp_path {
+            let _ = fs::remove_file(tmp);
+        }
     }
 }
 
-/// The writer thread: a forced write as soon as one is asked for, else the 1-second heartbeat
-/// write. A forced write that is still waiting when the reporter is dropped is written first.
-pub(super) fn writer_loop(shared: &Shared) {
-    let (lk, cv) = &shared.wake;
-    let mut w = lk.lock().unwrap();
-    loop {
-        if w.forced {
-            w.forced = false;
-            drop(w);
-            flush(shared, true, false);
-            w = lk.lock().unwrap();
-            continue;
-        }
-        if w.stop {
-            break;
-        }
-        let (guard, timeout) = cv.wait_timeout(w, Duration::from_secs(1)).unwrap();
-        w = guard;
-        if timeout.timed_out() && !w.forced && !w.stop {
-            drop(w);
-            flush(shared, false, true);
-            w = lk.lock().unwrap();
+/// Declared after the record lock, so a replacement cannot publish until cleanup completes.
+struct Retire<'a>(&'a Writer);
+
+impl Drop for Retire<'_> {
+    fn drop(&mut self) {
+        self.0.cleanup();
+    }
+}
+
+/// Forced state changes wake the writer. Ordinary token progress uses its one-second timer.
+pub(super) fn request_write(shared: &Shared, force: bool) {
+    note_progress();
+    if let Some(writer) = &shared.writer {
+        if force {
+            writer.request();
+        } else if !writer.heartbeat {
+            writer.dirty.store(true, Ordering::Relaxed);
         }
     }
 }
 
-pub(super) fn flush(shared: &Shared, force: bool, heartbeat: bool) {
-    if !shared.write_files {
-        return;
-    }
-    let _wg = shared.write_lock.lock().unwrap();
+fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
     #[cfg(test)]
     {
-        *shared.last_writer.lock().unwrap() = Some(thread::current().id());
+        *writer.last_writer.lock().unwrap() = Some(std::thread::current().id());
     }
     let host_ram = read_proc_ram_gb();
     let wall_s = SystemTime::now()
@@ -123,13 +303,10 @@ pub(super) fn flush(shared: &Shared, force: bool, heartbeat: bool) {
     let now_unix = wall_s as u64;
 
     let (payload, holder_note, hbm_used_bytes) = {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
         let t = st.origin.elapsed().as_secs_f64();
-        if !force && !heartbeat && (t - st.last_write_s) < 1.0 {
-            return;
-        }
-        if heartbeat && (t - st.last_write_s) < 0.5 {
-            return;
+        if !force && (t - st.last_write_s) < 0.5 {
+            return ([None, None], Duration::ZERO);
         }
         st.last_write_s = t;
 
@@ -269,7 +446,7 @@ pub(super) fn flush(shared: &Shared, force: bool, heartbeat: bool) {
             format!("{}: {}", st.phase, st.notes)
         };
         let progress_line = st.progress_text().unwrap_or(progress_line);
-        let holder = shared.holder_path.is_some().then(|| {
+        let holder = writer.holder_path.is_some().then(|| {
             (
                 note_line.replace('\n', " "),
                 progress_line.replace('\n', " "),
@@ -280,29 +457,25 @@ pub(super) fn flush(shared: &Shared, force: bool, heartbeat: bool) {
     };
 
     // Publish the machine copy first, even when the optional job destination fails.
-    let publish = |path: &Path, tmp: &Path| {
-        if let Ok(mut f) = fs::File::create_new(tmp) {
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o666));
-            if f.write_all(payload.as_bytes()).is_err() || fs::rename(tmp, path).is_err() {
-                let _ = fs::remove_file(tmp);
-            }
-        }
-    };
-    publish(&shared.path, &shared.tmp_path);
-    if let Some((path, tmp)) = &shared.job_copy {
-        publish(path, tmp);
-    }
+    let started = Instant::now();
+    let primary = publish(&writer.path, &writer.tmp_path, &payload).err();
+    let copy = writer.job_copy.as_ref().and_then(|(path, tmp)| publish(path, tmp, &payload).err());
 
+    let lock_dir = writer.lock_dir.as_ref().filter(|_| !writer.detached.load(Ordering::Acquire));
     if let (Some(dir), Some(hp), Some(ht), Some((note, progress))) = (
-        &shared.lock_dir,
-        &shared.holder_path,
-        &shared.holder_tmp_path,
+        lock_dir,
+        &writer.holder_path,
+        &writer.holder_tmp_path,
         holder_note,
     ) {
-        note_holder(dir, hp, ht, shared.card_owner.as_deref(), &note, &progress);
+        note_holder(dir, hp, ht, writer.card_owner.as_deref(), &note, &progress);
     }
 
-    if let (Some(shm_path), Some(used_bytes)) = (&shared.shm_path, hbm_used_bytes) {
+    if let (Some(shm_path), Some(used_bytes)) = (&writer.shm_path, hbm_used_bytes) {
+        let _access = writer.shm_access.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.detached.load(Ordering::Acquire) {
+            return ([primary, copy], started.elapsed());
+        }
         let mut shm_buf = [0u8; 24];
         shm_buf[0..8].copy_from_slice(&1u64.to_ne_bytes());
         shm_buf[8..16].copy_from_slice(&now_unix.to_ne_bytes());
@@ -317,4 +490,15 @@ pub(super) fn flush(shared: &Shared, force: bool, heartbeat: bool) {
             let _ = fs::set_permissions(shm_path, fs::Permissions::from_mode(0o644));
         }
     }
+    ([primary, copy], started.elapsed())
+}
+
+fn publish(path: &Path, tmp: &Path, payload: &str) -> io::Result<()> {
+    let mut file = fs::File::create_new(tmp)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o666));
+    let result = file.write_all(payload.as_bytes()).and_then(|()| fs::rename(tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }

@@ -25,6 +25,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     send_store(w, cfg)?;
     send_ple_tier(w, cfg)?;
     send_steer(w, cfg)?;
+    w.send(cfg.hbm_limit_bytes.unwrap_or(0))?;
     match cfg.spec.as_ref().map(|s| (&s.method, &s.draft_k)) {
         None => w.send(ALONE),
         Some((SpecMethod::DFlash2 { draft_model }, _)) => {
@@ -140,6 +141,8 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
     recv_store(w, cfg)?;
     recv_ple_tier(w, cfg)?;
     recv_steer(w, cfg)?;
+    let hbm_cap = w.recv()?;
+    cfg.hbm_limit_bytes = (hbm_cap > 0).then_some(hbm_cap);
     cfg.spec = match w.recv()? {
         ALONE => None,
         0 => Some(SpecConfig {
@@ -279,6 +282,7 @@ mod tests {
                 3 => Some(crate::steer::Source { path: "patch.json".into(), model: Some("qwen4".into()) }),
                 _ => None,
             };
+            cfg.hbm_limit_bytes = (k != 0 && k != ALONE).then(|| (48 + k) << 30);
             open(&mut parent, &cfg)?;
             parent.flush()?;
             let mut worker = EngineConfig::new("model".into(), "kernels".into());
@@ -286,6 +290,7 @@ mod tests {
             assert_eq!(worker.max_ctx, cfg.max_ctx);
             assert_eq!(worker.ple_tier, cfg.ple_tier);
             assert_eq!(worker.ple_prefix_reserve, cfg.ple_prefix_reserve);
+            assert_eq!(worker.hbm_limit_bytes, cfg.hbm_limit_bytes);
             assert_eq!(
                 worker.steer_file.as_ref().map(|s| (&s.path, &s.model)),
                 cfg.steer_file.as_ref().map(|s| (&s.path, &s.model)),

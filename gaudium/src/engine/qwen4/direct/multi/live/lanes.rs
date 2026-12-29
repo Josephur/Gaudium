@@ -408,6 +408,7 @@ fn keeps(cfg: &EngineConfig) -> LaneKeep {
 /// at all. `drafter`: the bytes of one ([`speculate::Plans::memory`]), with which the lanes decode
 /// apart. `taps`: the readers of the lanes ([`readers`]); `site`: where their images are encoded.
 /// `steer`: whether activation steering (`--steer`) is configured on this load.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, keep: LaneKeep, drafter: Option<[u64; 3]>, taps: Option<&DirectPlan>, site: Option<&Site>, steer: bool) -> Result<(Vec<RowsPlan>, LanePlan, Memory)> {
     plans_within(hbm_limit()?, spec, lanes, ctx, wide, keep, drafter, taps, site, steer)
@@ -686,12 +687,13 @@ fn planned(cfg: &EngineConfig, spec: &ModelSpec, profile: bool) -> Answered<(Eng
     let taps = readers(cfg, spec, profile)?;
     let site = vision_site(cfg, spec)?.map(|(_, site)| site);
     let steer = super::super::super::decode::validate_steer(cfg, spec, false)?.is_some();
+    let limit = hbm_limit_for(cfg)?;
     let of = |c: &EngineConfig| {
-        plans(spec, c.lanes, c.max_ctx, c.direct_tall == Some(true), keeps(c), drafter, taps.as_ref(), site.as_ref(), steer).map_err(|e| e.to_string())
+        plans_within(limit, spec, c.lanes, c.max_ctx, c.direct_tall == Some(true), keeps(c), drafter, taps.as_ref(), site.as_ref(), steer).map_err(|e| e.to_string())
     };
     let kept = super::super::super::decode::prefix_slots(cfg);
     let wide = super::super::super::wide_prompt::reads_wide(spec);
-    let got = direct_lanes::lanes_config(cfg, hbm_limit()?, kept, wide, |c| Ok(of(c)?.2.planned()))?;
+    let got = direct_lanes::lanes_config(cfg, limit, kept, wide, |c| Ok(of(c)?.2.planned()))?;
     let (plans, _, memory) = of(&got)?;
     let tiles: Vec<u64> = plans.iter().filter(|p| p.prompt_only).map(|p| p.rows).collect();
     let asked = EngineConfig { prefix_slots: kept, ..cfg.clone() };
@@ -728,8 +730,9 @@ impl Setup {
         site: Option<&Site>,
         steer: Option<&crate::engine::direct_steer::SteerPlan>,
     ) -> Result<Self> {
+        let limit = hbm_limit_for(cfg)?;
         let (mut plans, mut plan, Memory { scratch, config, report, .. }) =
-            plans(spec, cfg.lanes, cfg.max_ctx, cfg.direct_tall == Some(true), keeps(cfg), drafter_bytes(cfg, spec)?, taps, site, steer.is_some())?;
+            plans_within(limit, spec, cfg.lanes, cfg.max_ctx, cfg.direct_tall == Some(true), keeps(cfg), drafter_bytes(cfg, spec)?, taps, site, steer.is_some())?;
         let width = super::super::batch::step_width_for_lanes(u32::try_from(cfg.lanes)?)? as u32;
         let steer_layer = steer.map(|s| s.layer);
         let (in_place, libraries) = kernels(&mut plans, Some(&mut plan), pins, true, scratch, steer_layer)?;
@@ -3542,5 +3545,74 @@ mod tests {
                 assert_eq!(clears, 1);
             }
         }
+    }
+
+    #[test]
+    fn pci_selected_qwen4_lanes_resolve_card_capacity_without_global_control() {
+        use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let base_cfg = |cards: Option<&str>, cap: Option<u64>| {
+            let mut cfg = EngineConfig::new("missing".into(), "missing".into());
+            cfg.lanes = 2;
+            cfg.max_ctx = KV_CHUNK;
+            cfg.prefix_slots = 4;
+            cfg.cards = cards.map(str::to_owned);
+            cfg.hbm_limit_bytes = cap;
+            cfg
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[
+                ("01:00.0", 0, Some(card96)),
+                ("02:00.0", 1, Some(card48)),
+                ("03:00.0", 2, None),
+            ],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            // Without --cards on a multi-card host, planning fails closed on ambiguous control.
+            let err = serving_lanes(&base_cfg(None, None), &spec, false).unwrap_err();
+            assert!(err.contains(ambiguous), "{err}");
+
+            // PCI-selected 96 GiB card succeeds without touching the global control node.
+            let (bytes96, _) = serving_lanes(&base_cfg(Some("01:00.0"), None), &spec, false).unwrap();
+            assert!(bytes96 > 0 && bytes96 <= limit_of(card96), "bytes96={bytes96}");
+
+            // Spanning unequal cards (96 GiB + 48 GiB) plans against the 48 GiB minimum,
+            // refusing a 35B BF16 load that cannot fit the smaller card.
+            let span_err = serving_lanes(&base_cfg(Some("01:00.0,02:00.0"), None), &spec, false)
+                .expect_err("unequal 96+48 GiB span must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&span_err), "{span_err}");
+            let small_err = serving_lanes(&base_cfg(Some("02:00.0"), None), &spec, false)
+                .expect_err("48 GiB card must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&small_err), "{small_err}");
+
+            // A tighter user cap on the 96 GiB card must be enforced (an ignored cap would fit).
+            let cap40_err = serving_lanes(&base_cfg(Some("01:00.0"), Some(40 * G)), &spec, false)
+                .expect_err("40 GiB user cap must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&cap40_err), "{cap40_err}");
+            let tight_cap = bytes96 - 1;
+            match serving_lanes(&base_cfg(Some("01:00.0"), Some(tight_cap)), &spec, false) {
+                Ok((bytes_capped, _)) => {
+                    assert!(
+                        bytes_capped <= tight_cap,
+                        "tight cap must bound planned bytes: {bytes_capped} > {tight_cap}"
+                    );
+                }
+                Err(e) => assert!(crate::engine::direct_hbm::is_no_room(&e), "{e}"),
+            }
+
+            // Missing PCI card and unreadable control node fail closed before device open.
+            let p_miss = crate::engine::multi_card::pci::PciAddr::parse("09:00.0").unwrap().canonical();
+            let p_dead = crate::engine::multi_card::pci::PciAddr::parse("03:00.0").unwrap().canonical();
+            let miss = serving_lanes(&base_cfg(Some("09:00.0"), None), &spec, false).unwrap_err();
+            assert!(miss.contains(&p_miss) && miss.contains("not found"), "{miss}");
+            let dead = serving_lanes(&base_cfg(Some("03:00.0"), None), &spec, false).unwrap_err();
+            assert!(dead.contains(&p_dead) && dead.contains("HBM size unknown"), "{dead}");
+        });
     }
 }

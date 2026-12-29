@@ -1644,6 +1644,7 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
 impl Setup {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn build(
         spec: &ModelSpec,
@@ -1657,7 +1658,23 @@ impl Setup {
         steer: Option<&crate::engine::direct_steer::SteerPlan>,
         batch: Option<WidePrompt>,
     ) -> Result<Self> {
-        let limit = hbm_limit()?;
+        Self::build_within(hbm_limit()?, spec, pins, dir, max_ctx, taps, site, slots, parked, steer, batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine::qwen4::direct) fn build_within(
+        limit: u64,
+        spec: &ModelSpec,
+        pins: &Path,
+        dir: Option<&Path>,
+        max_ctx: u64,
+        taps: Option<&DirectPlan>,
+        site: Option<&Site>,
+        slots: u64,
+        parked: kept::Parked,
+        steer: Option<&crate::engine::direct_steer::SteerPlan>,
+        batch: Option<WidePrompt>,
+    ) -> Result<Self> {
         let steer_layer = steer.map(|s| s.layer);
         let steer_slots = u32::from(steer.is_some());
         let steer_max = |plans: &[RowsPlan], blk: Option<&block::Objects>| -> u64 {

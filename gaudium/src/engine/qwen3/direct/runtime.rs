@@ -2605,6 +2605,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             };
             let reply = request.reply.clone();
+            let launches = request.forward_launches(&live);
             let together = request.params.together.is_some();
             if let Some(relay) = runner.relay.as_ref().filter(|_| together) {
                 relay.asked();
@@ -2636,6 +2637,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             }
             let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
+            drop(launches);
             if let Some(end) = answered(
                 result,
                 finished,
