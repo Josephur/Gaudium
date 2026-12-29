@@ -393,3 +393,249 @@ fn serve_registry_only_startup_routes_persisted_aliases_through_direct() {
     );
     assert!(bad_ctx.contains("multiple of 4096"), "{bad_ctx}");
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload() {
+    const QWEN4_CFG: &str = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "tie_word_embeddings": false,
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048, "num_hidden_layers": 40,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+            "vocab_size": 248320, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid",
+            "hc_count": 4, "hc_lowrank": 256,
+            "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+            "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+            "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+            "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+            "indexer_budget": 2048, "indexer_compress_ratio": 4,
+            "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+            "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]}
+        }
+    }"#;
+    const QWEN3_FP8_CFG: &str = r#"{
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "quantization_config": {"quant_method": "fp8"},
+        "hidden_size": 4096, "intermediate_size": 12288, "vocab_size": 151936,
+        "num_hidden_layers": 36, "num_attention_heads": 32,
+        "num_key_value_heads": 8, "head_dim": 128
+    }"#;
+
+    let c = Checkpoint::new("q4-routed-opts");
+    let models = c.0.join("models");
+    let q4 = models.join("q4");
+    let q3_fp8 = models.join("q3-fp8");
+    let reg = c.0.join("registry");
+    let queue_dir = c.0.join("queue");
+    std::fs::create_dir_all(&q4).unwrap();
+    std::fs::create_dir_all(&q3_fp8).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::create_dir_all(&queue_dir).unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    std::fs::write(q4.join("config.json"), QWEN4_CFG).unwrap();
+    std::fs::write(q3_fp8.join("config.json"), QWEN3_FP8_CFG).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    for dir in [&q4, &q3_fp8] {
+        std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let valid_h6 = c.0.join("valid.h6");
+    let missing_h6 = c.0.join("missing.h6");
+    std::fs::write(&valid_h6, b"h6").unwrap();
+
+    let run = |args: &[String], env: &[(&str, &str)]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env_remove("GAUDIUM_H6")
+            .env_remove("GAUDIUM_MODEL")
+            .env_remove("GAUDIUM_MODEL_REGISTRY")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_QUEUE_CONFIG")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env("GAUDIUM_CARD_CONTROL", c.0.join("no-card"))
+            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    // 1. Two multi-lane Qwen4 aliases beside an FP8 Qwen3 checkpoint (with --card-queue so
+    // `first_scales::ensure` would immediately report "activation scales" if reached):
+    // test both automatic (`--h6`, `GAUDIUM_H6`) and explicit (`--q4-direct` + `--q4-direct-model`).
+    let pending = reg.join("pending");
+    let pending_line = format!(
+        r#"{{"id":"reg-q4","path":"{}","draft":"","context":4096,"parallel":1}}"#,
+        q4.display()
+    );
+    let q3_arg = format!("q3={}", q3_fp8.display());
+    let a_arg = format!("a={}", q4.display());
+    let b_arg = format!("b={}", q4.display());
+    let queue_tool = c.0.join("unused-queue-tool");
+
+    for selector_mode in ["auto-flag", "auto-env", "explicit"] {
+        for (lane_flags, first_is_batch) in [
+            (vec!["--parallel", "2"], true),
+            (vec!["--parallel", "1", "--parallel", "a=2", "--parallel", "b=2"], true),
+            (vec!["--parallel", "1", "--parallel", "b=2"], false),
+            (vec!["--parallel", "2", "--parallel", "a=1"], false),
+        ] {
+            let diag_needle = if first_is_batch {
+                "Qwen4 Direct batch"
+            } else {
+                "(1-lane)"
+            };
+            for (extra, needle) in [
+                (vec!["--q4-direct-plan", "bogus"], "--q4-direct-plan needs"),
+                (vec!["--q4-direct-g2r1", "bogus"], "--q4-direct-g2r1 needs"),
+                (vec!["--q4-direct-plan", "token"], "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+                (vec!["--q4-direct-g2r1", "parallel", "--q4-direct-plan", "token"], "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+                (vec!["--q4-direct-plan", "windowed"], diag_needle),
+                (vec!["--q4-direct-g2r1", "parallel"], diag_needle),
+                (vec!["--q4-direct-g2r1", "reports"], diag_needle),
+                (vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"], "Qwen4 Direct batch"),
+            ] {
+                std::fs::write(&pending, format!("{pending_line}\n")).unwrap();
+                let mut args: Vec<String> = vec![
+                    "--serve".into(), "--lazy".into(), "--no-vision".into(),
+                    "--max-ctx".into(), "8192".into(),
+                    "--card-queue".into(), queue_tool.to_string_lossy().into(),
+                    "--card-queue-dir".into(), queue_dir.to_string_lossy().into(),
+                    "--model".into(), q3_arg.clone(),
+                    "--model".into(), a_arg.clone(),
+                    "--model".into(), b_arg.clone(),
+                    "--parallel".into(), "q3=1".into(),
+                ];
+                args.extend(lane_flags.iter().map(|s| s.to_string()));
+                let mut envs: Vec<(&str, &str)> = vec![("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())];
+                match selector_mode {
+                    "auto-flag" => args.extend(["--h6".into(), valid_h6.to_string_lossy().into()]),
+                    "auto-env" => envs.push(("GAUDIUM_H6", valid_h6.to_str().unwrap())),
+                    "explicit" => args.extend([
+                        "--q3-direct".into(), valid_h6.to_string_lossy().into(),
+                        "--q3-direct-model".into(), "q3".into(),
+                        "--q4-direct".into(), valid_h6.to_string_lossy().into(),
+                        "--q4-direct-model".into(), "a".into(),
+                        "--q4-direct-model".into(), "b".into(),
+                    ]),
+                    _ => unreachable!(),
+                }
+                args.extend(extra.iter().map(|s| s.to_string()));
+                let err = run(&args, &envs);
+                assert!(
+                    err.contains(needle) && !err.contains("activation scales"),
+                    "{selector_mode} {lane_flags:?} {extra:?}: {err}"
+                );
+                assert!(
+                    pending.exists(),
+                    "{selector_mode} {lane_flags:?} {extra:?} must fail before consuming registry pending"
+                );
+            }
+        }
+    }
+
+    // 2. Positive controls without selectors (multi-lane & mixed) and with reports+token (single-lane):
+    // all pass Qwen4 option validation and reach the FP8 Qwen3 calibration check (no card opened).
+    for (lane_flags, extra) in [
+        (vec!["--parallel", "2", "--parallel", "q3=1"], vec![]),
+        (vec!["--parallel", "1", "--parallel", "b=2"], vec![]),
+        (vec!["--parallel", "1"], vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]),
+        (vec!["--parallel", "2", "--parallel", "q3=1", "--parallel", "a=1", "--parallel", "b=1"], vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]),
+    ] {
+        let mut args: Vec<String> = vec![
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(),
+            "--card-queue".into(), queue_tool.to_string_lossy().into(),
+            "--card-queue-dir".into(), queue_dir.to_string_lossy().into(),
+            "--model".into(), q3_arg.clone(),
+            "--model".into(), a_arg.clone(),
+            "--model".into(), b_arg.clone(),
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+        ];
+        args.extend(lane_flags.iter().map(|s| s.to_string()));
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let err = run(&args, &[]);
+        assert!(err.contains("activation scales"), "{lane_flags:?} {extra:?}: {err}");
+    }
+
+    // 3. Supported standalone single-lane diagnostic path is preserved, and bogus plan fails with
+    // its parse diagnostic even at longer contexts or multiple lanes.
+    let diag_ok = run(
+        &[
+            "--serve".into(), "--model".into(), a_arg.clone(),
+            "--max-ctx".into(), "4096".into(), "--parallel".into(), "1".into(),
+            "--h6".into(), missing_h6.to_string_lossy().into(),
+            "--q4-direct-plan".into(), "windowed".into(),
+        ],
+        &[],
+    );
+    assert!(diag_ok.contains("needs an H6 file"), "{diag_ok}");
+    let diag_bogus = run(
+        &[
+            "--serve".into(), "--model".into(), a_arg.clone(),
+            "--max-ctx".into(), "8192".into(), "--parallel".into(), "2".into(),
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+            "--q4-direct-plan".into(), "bogus".into(),
+        ],
+        &[],
+    );
+    assert!(diag_bogus.contains("--q4-direct-plan needs"), "{diag_bogus}");
+
+    // 4. Process-level registry reload: CLI 1-lane Qwen4 + reports+token rejects a pending
+    // multi-lane Qwen4 registry addition and consumes pending -> trial for rollback; without
+    // selectors, the same multi-lane addition passes reader/schedule validation.
+    let batch_pending = format!(
+        r#"{{"id":"reg-batch","path":"{}","draft":"","context":8192,"parallel":2}}"#,
+        q4.display()
+    );
+    std::fs::write(reg.join("active"), "").unwrap();
+    std::fs::write(&pending, format!("{batch_pending}\n")).unwrap();
+    let reg_reject = run(
+        &[
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(), "--parallel".into(), "1".into(),
+            "--model".into(), a_arg.clone(),
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+            "--q4-direct-g2r1".into(), "reports".into(),
+            "--q4-direct-plan".into(), "token".into(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        reg_reject.contains("Direct alias reg-batch") && reg_reject.contains("Qwen4 Direct batch"),
+        "{reg_reject}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    std::fs::write(&pending, format!("{batch_pending}\n")).unwrap();
+    let reg_allow = run(
+        &[
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(), "--parallel".into(), "1".into(),
+            "--card-queue".into(), queue_tool.to_string_lossy().into(),
+            "--card-queue-dir".into(), queue_dir.to_string_lossy().into(),
+            "--model".into(), q3_arg,
+            "--model".into(), a_arg,
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        reg_allow.contains("Direct alias reg-batch: the card's HBM size is unknown"),
+        "default selectors should pass reader/schedule validation and reach batch HBM planning: {reg_allow}"
+    );
+}

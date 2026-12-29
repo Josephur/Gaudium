@@ -961,6 +961,16 @@ impl Selection {
                 "model '{id}': Direct checkpoint MTP for Qwen is pending (#784)"
             ));
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if target.family == ModelFamily::Qwen4Moe {
+            let par = alias_parallel(cfg, id);
+            crate::engine::qwen4::direct::Options::routed(
+                self.reader.as_deref(),
+                self.schedule.as_deref(),
+                par,
+            )
+            .map_err(|e| format!("Direct alias {id}: {e}"))?;
+        }
         if let Some((ids, h6, profile)) = &mut self.families[slot] {
             if cfg.mock_engine.is_none() && !h6.is_file() {
                 return Err(format!("{} needs an H6 file", target.alias));
@@ -1444,6 +1454,47 @@ pub(in crate::server) fn leave_out_images(cfg: &mut ServerConfig, routes: &mut R
     }
 }
 
+/// Effective `--parallel` count for alias `id`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn alias_parallel(cfg: &ServerConfig, id: &str) -> u64 {
+    cfg.per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, o)| o.parallel)
+        .unwrap_or(cfg.parallel)
+}
+
+/// Resolve and validate `--q4-direct-g2r1` and `--q4-direct-plan` for every routed
+/// Qwen4 alias in `q4` (checking alias membership in `cfg.models` and each alias's
+/// effective `--parallel` count) before calibration, side effects, or route planning.
+// TODO(rusty-bends-overhaul): every routed Qwen4 alias resolves its reader and schedule
+// against its effective lane count before calibration (`first_scales::ensure`) or card open.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn validate_q4_options(
+    cfg: &ServerConfig,
+    q4: Option<&DirectAliases<'_>>,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+) -> Result<BTreeMap<String, Option<crate::engine::qwen4::direct::Options>>, String> {
+    let Some(q4) = q4.filter(|a| !a.ids.is_empty()) else {
+        if reader.is_some() || schedule.is_some() {
+            return Err("Qwen4 schedule flags require --q4-direct-model".into());
+        }
+        return Ok(BTreeMap::new());
+    };
+    let mut resolved = BTreeMap::new();
+    for id in q4.ids {
+        if !cfg.models.iter().any(|m| m.id == *id) {
+            return Err("missing Direct alias".into());
+        }
+        let par = alias_parallel(cfg, id);
+        let opts = crate::engine::qwen4::direct::Options::routed(reader, schedule, par)
+            .map_err(|e| format!("Direct alias {id}: {e}"))?;
+        resolved.insert(id.clone(), opts);
+    }
+    Ok(resolved)
+}
+
 /// The owner of every alias, planned from `cfg`. `preflight` also opens the shared NIC profiles.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::server) fn routes_of(
@@ -1454,6 +1505,7 @@ pub(in crate::server) fn routes_of(
     preflight: bool,
 ) -> Result<Routes, String> {
     use crate::engine::qwen4::direct;
+    let q4_options = validate_q4_options(cfg, q4.as_ref(), reader, schedule)?;
     let mut routes = Routes::new();
     crate::nic::options::set_several_models(cfg.models.len() > 1);
     for id in [&q3, &q4, &mg, &g4, &ik2, &nc].into_iter().flatten().flat_map(|a| a.ids) {
@@ -1553,7 +1605,7 @@ pub(in crate::server) fn routes_of(
                 .find(|m| m.id == *id)
                 .ok_or("missing Direct alias")?;
             let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
+            let par = alias_parallel(cfg, id);
             // one lane's share of the model's context (the total of its lanes)
             let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id)
                 .per_slot()
@@ -1591,13 +1643,10 @@ pub(in crate::server) fn routes_of(
                 );
                 continue;
             }
-            // Nothing chosen means these two. Another choice is for diagnostic runs.
-            if direct::Options::choose(reader, schedule, false)? != direct::Options::TOKEN {
-                return Err(
-                    "--q4-direct-model (1-lane) runs with --q4-direct-g2r1 reports and --q4-direct-plan token only"
-                        .into(),
-                );
-            }
+            let options = q4_options
+                .get(id)
+                .and_then(|o| *o)
+                .ok_or_else(|| format!("Direct alias {id}: missing resolved Qwen4 Direct options"))?;
             let profile = profile.clone();
             if !(KV_CHUNK..=1_048_576).contains(&req_ctx) || !req_ctx.is_multiple_of(KV_CHUNK)
                 || own.is_some_and(|o| {
@@ -1624,7 +1673,7 @@ pub(in crate::server) fn routes_of(
             }
             configure_verifier(&mut qcfg);
             direct::resolve_formats(&qcfg, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let bytes = direct::Options::TOKEN.verifier_bytes(&spec, &qcfg, profile.is_some());
+            let bytes = options.verifier_bytes(&spec, &qcfg, profile.is_some());
             routes.insert(
                 id.clone(),
                 Route::planned(id, bytes, |bytes| Route::Qwen4 { h6: h6.clone(), profile, bytes })?,
@@ -1636,8 +1685,6 @@ pub(in crate::server) fn routes_of(
                 direct::worker::preflight(&h6, p)?;
             }
         }
-    } else if reader.is_some() || schedule.is_some() {
-        return Err("Qwen4 schedule flags require --q4-direct-model".into());
     }
     if let Some(DirectAliases { ids, h6, profile: nic }) = mg {
         if !h6.is_file() {
@@ -1650,7 +1697,7 @@ pub(in crate::server) fn routes_of(
                 .find(|m| m.id == *id)
                 .ok_or("missing Direct alias")?;
             let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
+            let par = alias_parallel(cfg, id);
             // one lane's share of the model's context (the total of its lanes)
             let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id)
                 .per_slot()
@@ -1917,6 +1964,8 @@ fn run_routed_server_inner(
             initial_owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
         )?;
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    validate_q4_options(&cfg, initial_owners[1].as_ref(), reader, schedule)?;
     if managed && cfg.mock_engine.is_none() {
         check_owners(&cfg, &initial_owners)?;
     }
@@ -1931,12 +1980,14 @@ fn run_routed_server_inner(
     if allow_unrouted && !selection.has_any() {
         return super::super::run_server_with(cfg, None);
     }
-    install_selection(selection.clone());
     let owners = selection.as_owners();
     select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
         owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
     )?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    validate_q4_options(&cfg, owners[1].as_ref(), reader, schedule)?;
+    let _startup_selection = scope_selection(&selection);
     let image_service = cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && cfg.models.iter().any(|m| m.dir.join("model_index.json").is_file());
     if !image_service {
@@ -2021,6 +2072,8 @@ fn run_routed_server_inner(
         cfg.vdec.library &= cfg.models.iter().any(|m| {
             !m.dir.join("model_index.json").is_file() && !routes.contains_key(&m.id)
         });
+        drop(_startup_selection);
+        install_selection(selection);
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
     }
 }

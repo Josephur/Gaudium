@@ -291,15 +291,15 @@ pub fn run_direct_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (reader, schedule);
     if cfg.max_ctx != KV_CHUNK {
         return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
     }
     check_server(&cfg, flags, "--q4-direct", allowed)?;
     let model = &cfg.models[0];
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let _ = (reader, schedule);
     if !h6.is_file()
         || nic
             .as_ref()
