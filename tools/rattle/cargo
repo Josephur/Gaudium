@@ -1,46 +1,237 @@
 #!/bin/bash
-# cargo, with the parts of the engine that are written in Rattle: tools/rattle/cargo build --release
-# Compiles gaudium/rattle/rt when it changed, turns on the feature `rattle` and joins the code to each program after
-# its link. Plain cargo builds the engine without them.
-# RATTLE_HOME: a built Rattle checkout (build/rattle and bazel-bin/library). Without it: `rattle` on the PATH with
-# its library in /usr/local/lib/rattle. Not proofs: tools/rattle/prove.
+# cargo, with the parts of the engine that are written in OpenRattle:
+#   RATTLE_HOME=/path/to/openrattle/rattle tools/rattle/cargo build --release
+#
+# Compiles gaudium/rattle/rt when inputs change, turns on the feature `rattle`
+# (or `rattle-trial`), and joins the compiled Rattle objects to each linked
+# binary using `rattle link --unproved --image` (via tools/rattle/join-cc).
+#
+# Plain `cargo` builds the engine without Rattle.
+# RATTLE_HOME must point to a verified OpenRattle checkout (no PATH fallback).
+# For formal proofs of gaudium/rattle/rt, run tools/rattle/prove separately.
 set -euo pipefail
-here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd); engine=$(cd "$here/../../gaudium" && pwd)
+
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+engine=$(cd "$here/../../gaudium" && pwd)
 die() { echo "tools/rattle/cargo: $*" >&2; exit 2; }
+
 [ $# -gt 0 ] || die "which cargo command?"
-if [ -n "${RATTLE_HOME:-}" ]; then compiler=$RATTLE_HOME/build/rattle library=$RATTLE_HOME/bazel-bin/library
-else compiler=$(command -v rattle) || die "no Rattle: set RATTLE_HOME to a built checkout"; library=/usr/local/lib/rattle; fi
-[ -x "$compiler" ] || die "no compiler at $compiler"
-std=(core os access heap global alloc std); below=() exports=() objects=()
+
+tables=${RATTLE_TABLE_SPACE:-$((4 << 20))}
+[[ "$tables" =~ ^[1-9][0-9]*$ ]] || die "RATTLE_TABLE_SPACE must be a positive integer (got: $tables)"
+
+# Fail closed unless RATTLE_HOME points to a verified OpenRattle checkout with pinned stdlib.
+identity_env=$("$here/identity.py" --mode build --format shell) || exit $?
+eval "$identity_env"
+
+compiler=$RATTLE_COMPILER
+library=$RATTLE_LIBRARY
+read -r -a std <<< "$RATTLE_STD_CRATES"
+
+below=()
+bodies_below=()
+objects=()
 for c in "${std[@]}"; do
-  [ -f "$library/$c/$c.rto" ] || die "no built library at $library/$c (bazel build //library/std)"
-  below+=(--interface "$library/$c/$c.rti" --codegen-interface "$library/$c/$c.rtc"); exports+=("$library/$c/$c.rtg"); objects+=("$library/$c/$c.rto")
+  below+=(--interface "$library/$c/$c.rti" --codegen-interface "$library/$c/$c.rtc")
+  bodies_below+=("$library/$c/$c.rtb")
+  objects+=("$library/$c/$c.rto")
 done
-feature=rattle features=(); case " $* " in *rattle-trial*) feature=rattle-trial features=(--feature gaudium_rt/trial) ;; esac
-target=${CARGO_TARGET_DIR:-$engine/target}; mkdir -p "$target/$feature"; out=$(cd "$target/$feature" && pwd)
+
+# Inspect arguments before `--` so a test filter cannot toggle crate features.
+feature=rattle
+features=()
+for arg in "$@"; do
+  [ "$arg" = "--" ] && break
+  case "$arg" in
+    *rattle-trial*)
+      feature=rattle-trial
+      features=(--feature gaudium_rt/trial)
+      ;;
+  esac
+done
+
+target=${CARGO_TARGET_DIR:-$engine/target}
+mkdir -p "$target/$feature"
+out=$(cd "$target/$feature" && pwd)
+objects_manifest="$out/objects.manifest"
 
 (   # one build at a time writes there
   flock 9
-  state=$( (cd "$engine/rattle/rt/src" && find . -type f | sort | xargs sha256sum; stat -Lc '%n %s %Y' "$compiler" "${objects[@]}"; cat "$here/cargo" "$here/join-cc") | sha256sum)
-  if [ "$state" != "$(cat "$out/state" 2>/dev/null)" ]; then
-    rm -f "$out/state"; common=(--crate-name gaudium_rt "${features[@]}"); root=rattle/rt/src/lib.rt; cd "$engine"; t=$(date +%s%N)
-    "$compiler" interface "${common[@]}" "${below[@]}" --codegen-output "$out/new.rtc" --output "$out/new.rti" "$root" &
+  cleanup() {
+    rm -f "$out/new.rti" "$out/new.rtc" "$out/new.rtg" "$out/new.rtb" "$out/new.rto" "$out/new.o" \
+          "$out/build-identity.json.tmp" "$out/state.json.tmp" "$out/programs.next" "$out/objects.manifest.tmp"
+  }
+  trap cleanup EXIT
+
+  # Whitespace-safe object manifest consumed by tools/rattle/join-cc.
+  printf '%s\n' "${objects[@]}" "$out/gaudium_rt.rto" > "$out/objects.manifest.tmp"
+  mv -f "$out/objects.manifest.tmp" "$objects_manifest"
+
+  state=$(printf '%s\nfeature=%s\nobject_inputs=rtb\ntable_space=%s\n' \
+    "$RATTLE_BUILD_CACHE_KEY" "$feature" "$tables" | sha256sum | awk '{print $1}')
+
+  cache_ok=$(python3 - "$out/state.json" "$out/gaudium_rt.rto" "$out/imports.o" "$out/build-identity.json" "$state" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+state_file, rto_file, imports_file, ident_file, want_state = sys.argv[1:6]
+paths = [Path(p) for p in (state_file, rto_file, imports_file, ident_file)]
+if not all(p.is_file() for p in paths):
+    sys.stdout.write("0")
+    raise SystemExit(0)
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+try:
+    saved = json.loads(Path(state_file).read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    sys.stdout.write("0")
+    raise SystemExit(0)
+
+ok = (
+    saved.get("state") == want_state
+    and saved.get("gaudium_rt_rto_sha256") == sha256_file(Path(rto_file))
+    and saved.get("imports_o_sha256") == sha256_file(Path(imports_file))
+)
+sys.stdout.write("1" if ok else "0")
+PY
+  )
+
+  if [ "$cache_ok" != "1" ]; then
+    rm -f "$out/state.json" "$out/state"
+    common=(--crate-name gaudium_rt "${features[@]}")
+    root=rattle/rt/src/lib.rt
+    cd "$engine"
+    t=$(date +%s%N)
+
     "$compiler" bodies "${common[@]}" "${below[@]}" --export-output "$out/new.rtg" --output "$out/new.rtb" "$root"
-    wait $! ; "$compiler" object --crate-name gaudium_rt "${below[@]}" -O3 --output "$out/new.rto" "$out/new.rtb" "${exports[@]}"
+    "$compiler" object --crate-name gaudium_rt -O3 --output "$out/new.rto" "$out/new.rtb" "${bodies_below[@]}"
     "$compiler" imports --crate-name gaudium_rt --output "$out/new.o" "${objects[@]}" "$out/new.rto"
-    # untouched when the border is the same: cargo then has nothing to do. Another border: cargo links every program again
-    cmp -s "$out/new.o" "$out/imports.o" || { rm -f "$out/programs"; mv "$out/new.o" "$out/imports.o"; }
-    mv "$out/new.rto" "$out/gaudium_rt.rto"; printf '%s' "$state" > "$out/state"
-    echo "    Compiled the Rattle library in $((($(date +%s%N) - t) / 1000000)) ms" >&2
-    # the programs that cargo will find up to date
-    while IFS= read -r image; do
-      [ ! -f "$image.unjoined" ] || RATTLE_COMPILER=$compiler RATTLE_OBJECTS="${objects[*]} $out/gaudium_rt.rto" "$here/join-cc" --again "$image"
-    done < <(sort -u "$out/programs" 2>/dev/null)
+
+    border_changed=0
+    if [ ! -f "$out/imports.o" ] || ! cmp -s "$out/new.o" "$out/imports.o"; then
+      border_changed=1
+      rm -f "$out/programs"
+      mv -f "$out/new.o" "$out/imports.o"
+    else
+      rm -f "$out/new.o"
+    fi
+    mv -f "$out/new.rto" "$out/gaudium_rt.rto"
+    echo "    Compiled the OpenRattle library ($feature, unproved O3) in $((($(date +%s%N) - t) / 1000000)) ms" >&2
+
+    # Re-join existing binaries whose Rust side cargo will consider up to date.
+    # join-cc reuses a host image only when it still matches the record of its previous join.
+    # When it refuses (status 3), remove the binary with its siblings and force cargo to link it
+    # again, so that neither a changed host image nor a binary without evidence stays in use.
+    if [ "$border_changed" -eq 0 ] && [ -f "$out/programs" ]; then
+      : > "$out/programs.next"
+      forced_relink=0
+      while IFS= read -r image; do
+        [ -n "$image" ] || continue
+        if [ ! -f "$image" ]; then
+          continue
+        fi
+        join_status=0
+        GAUDIUM_RATTLE_OUT=$out \
+        RATTLE_COMPILER=$compiler \
+        RATTLE_OBJECTS_FILE=$objects_manifest \
+        RATTLE_CRATE_NAME=gaudium_rt \
+        RATTLE_TABLE_SPACE=$tables \
+        RATTLE_SOURCE_COMMIT=$RATTLE_SOURCE_COMMIT \
+        RATTLE_STDLIB_SHA256=$RATTLE_STDLIB_SHA256 \
+          "$here/join-cc" --again "$image" || join_status=$?
+        case "$join_status" in
+          0)
+            printf '%s\n' "$image" >> "$out/programs.next"
+            ;;
+          3)
+            echo "tools/rattle/cargo: removing stale binary to force relink: $image" >&2
+            rm -f "$image" "$image.unjoined" "$image.rattle-link.json"
+            forced_relink=1
+            ;;
+          *)
+            exit "$join_status"
+            ;;
+        esac
+      done < <(sort -u "$out/programs")
+      mv -f "$out/programs.next" "$out/programs"
+      if [ "$forced_relink" -eq 1 ]; then
+        touch "$out/imports.o"
+      fi
+    fi
+
+    # Record library compilation provenance and cache digest validation state.
+    python3 - "$here/identity.py" "$out/build-identity.json.tmp" "$out/state.json.tmp" \
+      "$out/gaudium_rt.rto" "$out/imports.o" "$feature" "$state" "$tables" <<'PY'
+import hashlib, json, subprocess, sys
+from pathlib import Path
+
+identity_py, ident_dest, state_dest, rto_path, imports_path, feature, state, tables_str = sys.argv[1:9]
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+rto_sha = sha256_file(Path(rto_path))
+imports_sha = sha256_file(Path(imports_path))
+
+data = json.loads(
+    subprocess.check_output([sys.executable, identity_py, "--mode", "build", "--format", "json"], text=True)
+)
+data["library_build"] = {
+    "crate_name": "gaudium_rt",
+    "cargo_feature": feature,
+    "cache_state_sha256": state,
+    "object_optimization": "-O3",
+    "gaudium_rt_rto_sha256": rto_sha,
+    "imports_o_sha256": imports_sha,
+    "link_command": "rattle link --unproved --image",
+    "table_space_bytes": int(tables_str),
+    "proof_status": "unproved_mixed_host_link",
+    "asm_selection": "reference_body_only",
+    "per_executable_provenance": "Written by tools/rattle/join-cc at <binary>.rattle-link.json after each link.",
+    "note": "Mixed host binaries are joined with `link --unproved`. Run tools/rattle/prove separately for library theorem checks; a library theorem does not certify an unproved linked binary.",
+}
+Path(ident_dest).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+state_record = {
+    "schema_version": 1,
+    "state": state,
+    "feature": feature,
+    "table_space_bytes": int(tables_str),
+    "gaudium_rt_rto_sha256": rto_sha,
+    "imports_o_sha256": imports_sha,
+}
+Path(state_dest).write_text(json.dumps(state_record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+    mv -f "$out/build-identity.json.tmp" "$out/build-identity.json"
+    mv -f "$out/state.json.tmp" "$out/state.json"
   fi
 ) 9> "$out/lock"
-export GAUDIUM_RATTLE_OUT=$out RATTLE_COMPILER=$compiler RATTLE_OBJECTS="${objects[*]} $out/gaudium_rt.rto"
+
+export GAUDIUM_RATTLE_OUT=$out
+export RATTLE_COMPILER=$compiler
+export RATTLE_OBJECTS_FILE=$objects_manifest
+export RATTLE_CRATE_NAME=gaudium_rt
+export RATTLE_TABLE_SPACE=$tables
+export RATTLE_SOURCE_COMMIT=$RATTLE_SOURCE_COMMIT
+export RATTLE_STDLIB_SHA256=$RATTLE_STDLIB_SHA256
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$here/join-cc
-command=$1; shift
-case $command in build|b|check|c|test|t|run|r|bench|clippy|rustc) set -- --features "$feature" "$@" ;; esac
+
+command=$1
+shift
+case $command in
+  build|b|check|c|test|t|run|r|bench|clippy|rustc)
+    set -- --features "$feature" "$@"
+    ;;
+esac
 [ -f Cargo.toml ] || cd "$engine"
-exec cargo "$command" "$@"
+exec "${RATTLE_CARGO:-cargo}" "$command" "$@"
