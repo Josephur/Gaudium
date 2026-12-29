@@ -132,10 +132,6 @@ impl SampRt {
         }))
     }
 
-    pub(super) fn has_step(&self, nch: u64) -> bool {
-        self.steps.contains_key(&nch)
-    }
-
     pub(super) fn step_graph(&self, spec: &ModelSpec, max_ctx: u64, nch: u64) -> GraphBuilder {
         build_sampled_decode_step_graph(spec, max_ctx, nch, &self.elf_hashes)
     }

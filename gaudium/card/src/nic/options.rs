@@ -128,6 +128,26 @@ thread_local! {
     /// Per-thread planning state inside [`planned_apart`]: keeps speculative probe,
     /// several-model, and availability-note decisions off the running server's globals.
     static APART: std::cell::RefCell<Option<ApartState>> = const { std::cell::RefCell::new(None) };
+    /// When set on the current thread by [`without_options`], [`get`] returns [`Options::default`],
+    /// matching a standalone child process (such as `gaudium --fp8-calibrate`).
+    static CLEAR_OPTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on this thread with all NIC front options cleared (`Options::default()`), matching
+/// a standalone child process (such as `gaudium --fp8-calibrate`) that inherits none of the
+/// serving process's `--observatory`, `--context-radar`, `--mind-reader`, `--steer`, or capture
+/// options.
+// TODO(rusty-bends-overhaul): scoped child planning sees default NIC options without mutating
+// process-wide `OPTIONS` or `DISABLED`, and always restores prior state on return or unwind.
+pub fn without_options<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CLEAR_OPTIONS.set(self.0);
+        }
+    }
+    let _back = Back(CLEAR_OPTIONS.replace(true));
+    f()
 }
 
 /// `plan` with what it says about probes, model count, and availability notes kept to itself: a
@@ -203,6 +223,16 @@ impl FrontOptions {
     /// Takes one option (and its value) from `args[1..]`, and returns whether it took one.
     /// Later arguments are never looked at.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
+        self.take_one_before(args, |_| false)
+    }
+
+    /// The caller owns command words. An optional probes file may not
+    /// consume one. Required option values have no such ambiguity.
+    pub fn take_one_before(
+        &mut self,
+        args: &mut Vec<String>,
+        starts_command: impl Fn(&str) -> bool,
+    ) -> Result<bool, String> {
         let Some(name) = args.get(1).cloned() else {
             return Ok(false);
         };
@@ -228,7 +258,8 @@ impl FrontOptions {
             return Ok(false);
         }
         let value = match args.get(2) {
-            Some(v) if !v.is_empty() && !v.starts_with("--") => v.clone(),
+            Some(v) if !v.is_empty() && !v.starts_with("--")
+                && !(name == PROBES_FLAG && starts_command(v)) => v.clone(),
             // the mind reader alone: every model's probes are its own calibration
             _ if name == PROBES_FLAG => {
                 if self.o.probes_file.is_some() {
@@ -338,6 +369,10 @@ fn subset(mut o: Options, bits: u8) -> Options {
 }
 
 pub fn get() -> &'static Options {
+    static EMPTY: OnceLock<Options> = OnceLock::new();
+    if CLEAR_OPTIONS.get() {
+        return EMPTY.get_or_init(Options::default);
+    }
     static SETS: [OnceLock<Options>; 8] = [const { OnceLock::new() }; 8];
     let bits = DISABLED.load(Ordering::Acquire);
     if bits == 0 { return configured(); }
@@ -864,6 +899,24 @@ mod tests {
             assert!(!several_models());
         });
         assert_eq!(load_notes(), before);
+    }
+
+    #[test]
+    fn without_options_scopes_get_to_default_across_return_and_panic() {
+        assert!(!CLEAR_OPTIONS.get());
+        without_options(|| {
+            assert!(CLEAR_OPTIONS.get());
+            assert_eq!(get(), &Options::default());
+            let panicked = std::panic::catch_unwind(|| {
+                without_options(|| {
+                    assert_eq!(get(), &Options::default());
+                    panic!("simulated calibration preflight panic");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(CLEAR_OPTIONS.get());
+        });
+        assert!(!CLEAR_OPTIONS.get());
     }
 }
 

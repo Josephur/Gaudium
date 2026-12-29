@@ -4,6 +4,11 @@ version = "0.0.3"
 edition = "2021"
 license = "MIT"
 
+# Only the native OpenRattle driver sets this condition. Cargo always uses
+# std::alloc::GlobalAlloc, including mixed builds and --all-features.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+
 [features]
 default = []
 rusty-bends = ["gaudium-snapshot/rusty-bends"]

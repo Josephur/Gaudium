@@ -2,14 +2,15 @@
 //! `/cors-proxy` route handler (`handle`) for [`McpProxy`].
 
 use std::io::{self, Read, Write};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::conn::Conn;
 use super::super::{jq, HttpRequest};
 use super::headers::{forwarded_headers, request_hosts};
 use super::target::{parse_target, resolve_location, shown_url, Target};
 use super::wire::{
-    find_head_end, method_name, ms_since, parse_head, timed_out, write_proxy_error, Head, Upstream,
+    find_head_end, method_name, ms_since, parse_head, timed_out, write_proxy_error, Head, Instant,
+    Upstream,
 };
 use super::{Failure, McpProxy, MAX_HEAD_BYTES};
 use crate::core::proxy::{self as rule, Gate, Method};

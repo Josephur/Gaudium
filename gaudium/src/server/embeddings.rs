@@ -250,7 +250,7 @@ pub(super) fn drive_embeddings(state: Arc<AppState>, idx: usize) {
             gave_up.set(!state.embeds.drop_cancelled(idx));
             gave_up.get()
         };
-        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled, &cancelled) {
+        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled) {
             drop(turn);
             if gave_up.get() {
                 if state.embeds.end_if_empty(idx) {

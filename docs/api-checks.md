@@ -3,7 +3,7 @@
 Four scripts in `tools/api_check/` check the server against real clients and the tokenizers against their
 reference library, and a fifth checks every request feature on a served model (last section). The four do
 not open the card: the two client checks start the server with the card-free
-mock engine (`gaudium --serve --mock-engine`, see `gaudium --help`), which reads only a model's
+mock engine (`gaudium --serve --mock-engine`, see `gaudium --help-all`), which reads only a model's
 `config.json`, tokenizer and chat template. Each starts its own server on a free loopback port and stops it
 with SIGTERM.
 

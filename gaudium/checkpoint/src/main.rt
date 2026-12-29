@@ -1,0 +1,68 @@
+//! Offline checkpoint utilities. This program has no device runtime.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use gaudium_files::safetensors::SafetensorsStore;
+use gaudium_text::tokenizer::{tokenizer_file_of_dir, Tokenizer};
+use gaudium_tokens::{parse_force_tokens, print_tokenization};
+use std::path::Path;
+use std::process::ExitCode;
+
+fn help() {
+    println!("Usage: gaudium-checkpoint inspect DIR|FILE.safetensors");
+    println!("       gaudium-checkpoint tokenize DIR TEXT");
+    println!("       gaudium-checkpoint detokenize DIR IDS");
+    println!("Inspect mapped SafeTensors headers, or use a checkpoint directory's tokenizer.");
+    println!("IDS are decimal token IDs separated by spaces or commas.");
+}
+
+fn inspect(path: &Path) -> Result<(), String> {
+    let store = if path.is_file() {
+        SafetensorsStore::open_file(path)
+    } else {
+        SafetensorsStore::open(path)
+    }.map_err(|e| e.to_string())?;
+    let bytes = store.total_tensor_bytes().ok_or("tensor byte count overflow")?;
+    store.unchanged().map_err(|e| e.to_string())?;
+    println!("tensors={} bytes={}", store.len(), bytes);
+    for (name, tensor) in store.metadata() {
+        println!("{name:?} {} {:?} {}", tensor.dtype, tensor.shape, tensor.nbytes);
+    }
+    Ok(())
+}
+
+fn tokenizer(dir: &str) -> Result<Tokenizer, String> {
+    let path = Path::new(dir);
+    if tokenizer_file_of_dir(path).is_none() {
+        return Err(format!("no tokenizer: {} has no tokenizer.json", path.display()));
+    }
+    Tokenizer::open_checkpoint_dir(path)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mode, result) = match args.as_slice() {
+        [cmd] if cmd == "--help" || cmd == "-h" => {
+            help();
+            return ExitCode::SUCCESS;
+        }
+        [cmd, path] if cmd == "inspect" => ("INSPECT", inspect(Path::new(path))),
+        [cmd, dir, text] if cmd == "tokenize" || cmd == "--tokenize" =>
+            ("TOKENIZE", tokenizer(dir).map(|tok| print_tokenization(&tok, text))),
+        [cmd, dir, raw] if cmd == "detokenize" || cmd == "--detokenize" =>
+            ("DETOKENIZE", parse_force_tokens(raw).and_then(|ids| {
+                let text = tokenizer(dir)?.decode(&ids, false);
+                println!("{text}");
+                Ok(())
+            })),
+        _ => {
+            help();
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("{mode} FAIL: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
