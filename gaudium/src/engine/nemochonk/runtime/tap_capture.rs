@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use crate::engine::insight::tap_file::{Geometry, StepRecord, Writer};
 use crate::nic::options::TapKind;
 
-pub use crate::engine::insight::tap_file::{Step as TapStepMeta, GDMTAPS_MAGIC, RECORD_KIND_STEP, TAP_KIND_HIDDEN};
+pub use crate::engine::insight::tap_file::{
+    Step as TapStepMeta, GDMTAPS_MAGIC, RECORD_KIND_END, RECORD_KIND_STEP, TAP_KIND_HIDDEN,
+};
 
 /// User-facing tap capture configuration derived from `--tap-capture <dir>` and
 /// `--tap-capture-tensors L<a>_out,L<b>_out,...`.
@@ -195,10 +197,41 @@ impl TapCaptureWriter {
         Ok(())
     }
 
+    /// Appends a request-end record (tag 3 with 0 key dumps) so readers can distinguish a
+    /// completed capture from one cut between records.
+    pub fn end_request(&mut self) -> Result<(), String> {
+        self.writer
+            .end_request()
+            .map_err(|e| format!("tap capture end {}: {e}", self.path.display()))
+    }
+
     pub fn flush(&mut self) -> Result<(), String> {
         self.writer
             .flush()
             .map_err(|e| format!("tap capture flush {}: {e}", self.path.display()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_file_for_test(path: PathBuf, file: fs::File) -> Result<Self, String> {
+        let writer = Writer::new(
+            file,
+            Geometry {
+                hidden: 8,
+                kv_heads: 1,
+                query_heads_per_kv_head: 32,
+                head_dim: 256,
+                kv_elem_bytes: 2,
+            },
+            std::iter::empty::<(&str, TapKind, u32)>(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            path,
+            writer,
+            local_blocks: Vec::new(),
+            hidden_dim: 8,
+            steps: 0,
+        })
     }
 }
 
@@ -256,6 +289,7 @@ mod tests {
             &map,
         )
         .unwrap();
+        w0.end_request().unwrap();
         w0.flush().unwrap();
         assert_eq!(w0.steps_recorded(), 1);
 
@@ -267,6 +301,7 @@ mod tests {
         let request = 32 + 12 + "L2_out".len();
         assert_eq!(&raw[request..request + 16], b"\x01\0\0\0\x02\0\0\0\x28\0\0\0\x29\0\0\0");
         assert!(raw.windows(row_bytes.len()).any(|w| w == row_bytes.as_slice()));
+        assert_eq!(&raw[raw.len() - 8..], &[RECORD_KIND_END.to_le_bytes(), 0u32.to_le_bytes()].concat());
 
         let _ = fs::remove_dir_all(&dir);
     }

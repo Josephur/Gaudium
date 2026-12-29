@@ -18,6 +18,7 @@ File layout (little endian):
 """
 import json
 import struct
+import warnings
 
 import numpy as np
 
@@ -44,59 +45,138 @@ def e4m3_table():
 
 
 class Capture:
-    """One capture file: `.requests`, each `{"prompt": ids, "steps": [...], "keys": {layer: array}}`."""
+    """One capture file: `.requests`, each `{"prompt": ids, "steps": [...], "keys": {layer: array}, "finished": bool}`.
 
-    def __init__(self, path):
-        b = open(path, "rb").read()
-        assert b[:8] == b"GDMTAPS1", "not a tap capture"
+    By default (`allow_legacy=False`), refuses any truncated capture and any capture whose
+    requests lack a tag-3 request-end record. Set `allow_legacy=True` to read old pre-end-record
+    files (files with intact records and no tag-3 records anywhere), which emits a warning and
+    sets `.completeness_note` noting that an old file cannot be checked for completeness.
+    """
+
+    def __init__(self, path, *, allow_legacy=False):
+        with open(path, "rb") as fh:
+            b = fh.read()
+        total = len(b)
+        if total < 32 or b[:8] != b"GDMTAPS1":
+            raise ValueError(f"not a tap capture: {path}")
         self.hidden, self.nkv, self.gq, self.dh, self.elem, n = struct.unpack_from("<6I", b, 8)
         at = 32
         self.tensors = []
         for _ in range(n):
+            if at + 4 > total:
+                raise ValueError(f"truncated GDMTAPS1 tensor header in {path} at byte {at}")
             (ln,) = struct.unpack_from("<I", b, at)
+            if at + 12 + ln > total:
+                raise ValueError(f"truncated GDMTAPS1 tensor metadata in {path} at byte {at}")
             name = b[at + 4:at + 4 + ln].decode()
             kind, layer = struct.unpack_from("<2I", b, at + 4 + ln)
             self.tensors.append((name, kind, layer))
             at += 12 + ln
         self.requests = []
         cur = None
-        while at < len(b):
+        ended_count = 0
+        while at < total:
+            if at + 4 > total:
+                raise ValueError(f"truncated GDMTAPS1 record tag in {path} at byte {at}")
             (tag,) = struct.unpack_from("<I", b, at)
             at += 4
             if tag == 1:
+                if at + 4 > total:
+                    raise ValueError(f"truncated GDMTAPS1 request header in {path} at byte {at - 4}")
                 (n,) = struct.unpack_from("<I", b, at)
-                cur = {"prompt": np.frombuffer(b, "<i4", n, at + 4).copy(), "steps": [], "keys": {}}
+                need = 4 + 4 * n
+                if at + need > total:
+                    raise ValueError(f"truncated GDMTAPS1 request prompt in {path} at byte {at - 4}")
+                cur = {
+                    "prompt": np.frombuffer(b, "<i4", n, at + 4).copy(),
+                    "steps": [],
+                    "keys": {},
+                    "finished": False,
+                }
                 self.requests.append(cur)
-                at += 4 + 4 * n
+                at += need
             elif tag == 2:
-                path, parity, trows, nacc = struct.unpack_from("<4I", b, at)
+                if cur is None or cur["finished"]:
+                    raise ValueError(f"GDMTAPS1 step record without an open request in {path} at byte {at - 4}")
+                if at + 24 > total:
+                    raise ValueError(f"truncated GDMTAPS1 step header in {path} at byte {at - 4}")
+                step_path, parity, trows, nacc = struct.unpack_from("<4I", b, at)
                 (cursor,) = struct.unpack_from("<Q", b, at + 16)
                 at += 24
+                rows_bytes = 12 * nacc
+                if at + rows_bytes > total:
+                    raise ValueError(f"truncated GDMTAPS1 step rows in {path} at byte {at - 28}")
                 rows = np.frombuffer(b, np.dtype([("tin", "<i4"), ("tout", "<i4"), ("lp", "<f4")]), nacc, at).copy()
-                at += 12 * nacc
+                at += rows_bytes
                 data = {}
                 for name, kind, _layer in self.tensors:
+                    if at + 4 > total:
+                        raise ValueError(f"truncated GDMTAPS1 tensor length in {path} at byte {at}")
                     (nb,) = struct.unpack_from("<I", b, at)
+                    if at + 4 + nb > total:
+                        raise ValueError(f"truncated GDMTAPS1 tensor payload for {name} in {path} at byte {at}")
                     raw = b[at + 4:at + 4 + nb]
                     at += 4 + nb
                     if nb == 0:
                         continue
                     if kind == 0:
+                        expected = nacc * self.hidden * 2
+                        if nb != expected:
+                            raise ValueError(
+                                f"truncated or malformed GDMTAPS1 hidden tensor {name} in {path}: "
+                                f"{nb} bytes != expected {expected}"
+                            )
                         # the BF16 bit patterns (a probe's inputs are made from the bits, as on the card)
                         data[name] = np.frombuffer(raw, dtype="<u2").reshape(nacc, self.hidden)
                     else:
+                        expected = nacc * self.nkv * self.gq * self.dh * self.elem
+                        if nb != expected:
+                            raise ValueError(
+                                f"truncated or malformed GDMTAPS1 query tensor {name} in {path}: "
+                                f"{nb} bytes != expected {expected}"
+                            )
                         data[name] = self._elems(raw).reshape(nacc, self.nkv, self.gq, self.dh)
-                cur["steps"].append({"path": path, "parity": parity, "trows": trows, "cursor": cursor, "rows": rows, "data": data})
+                cur["steps"].append({"path": step_path, "parity": parity, "trows": trows, "cursor": cursor, "rows": rows, "data": data})
             elif tag == 3:
+                if cur is None or cur["finished"]:
+                    raise ValueError(f"unexpected GDMTAPS1 end record without an open request in {path} at byte {at - 4}")
+                if at + 4 > total:
+                    raise ValueError(f"truncated GDMTAPS1 end record in {path} at byte {at - 4}")
                 (nd,) = struct.unpack_from("<I", b, at)
                 at += 4
                 for _ in range(nd):
+                    if at + 12 > total:
+                        raise ValueError(f"truncated GDMTAPS1 key dump header in {path} at byte {at}")
                     layer, pos, elem = struct.unpack_from("<3I", b, at)
                     nb = pos * self.nkv * self.dh * elem
+                    if at + 12 + nb > total:
+                        raise ValueError(f"truncated GDMTAPS1 key dump payload in {path} at byte {at}")
                     cur["keys"][layer] = self._elems(b[at + 12:at + 12 + nb]).reshape(pos, self.nkv, self.dh)
                     at += 12 + nb
+                cur["finished"] = True
+                ended_count += 1
             else:
                 raise ValueError(f"unknown record tag {tag} at byte {at - 4}")
+
+        self.unfinished_requests = [i for i, req in enumerate(self.requests) if not req["finished"]]
+        self.completeness_note = None
+        if self.unfinished_requests:
+            if ended_count > 0:
+                raise ValueError(
+                    f"cut GDMTAPS1 capture {path}: request(s) {self.unfinished_requests} "
+                    "not finished (missing tag-3 end record)"
+                )
+            if not allow_legacy:
+                raise ValueError(
+                    f"cut or old GDMTAPS1 capture {path}: request(s) {self.unfinished_requests} "
+                    "not finished (missing tag-3 end record); pass allow_legacy=True to read an "
+                    "old file, which cannot be checked for completeness"
+                )
+            self.completeness_note = (
+                f"{path}: old GDMTAPS1 file without tag-3 end records cannot be checked for completeness "
+                f"({len(self.unfinished_requests)} unfinished request(s))"
+            )
+            warnings.warn(self.completeness_note, UserWarning, stacklevel=2)
 
     def _elems(self, raw):
         if self.elem == 2:

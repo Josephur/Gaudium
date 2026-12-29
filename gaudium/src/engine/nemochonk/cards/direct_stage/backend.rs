@@ -663,9 +663,7 @@ impl CardStageBackend for DirectStageBackend {
             write_stage_stderr_line(&line);
         }
         let mut closed = self.observations.take().map_or(Ok(()), |o| o.close().map_err(Into::into));
-        if let Some(tw) = self.tap_writer.as_mut() {
-            let _ = tw.flush();
-        }
+        closed = finish_stage_tap_writer(closed, self.tap_writer.as_mut());
         let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
         if let Some(mut live) = guard.take() {
             if let Some(vision) = self.vision.take() {
@@ -707,6 +705,23 @@ impl CardStageBackend for DirectStageBackend {
     }
 }
 
+/// `closed`, behind finishing and flushing the stage's uncommitted tap capture writer (if any).
+/// Any end-record or flush failure is preserved alongside other stage close errors.
+fn finish_stage_tap_writer(
+    closed: Result<(), Box<dyn std::error::Error>>,
+    writer: Option<&mut TapCaptureWriter>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(tw) = writer else {
+        return closed;
+    };
+    let ended = if tw.steps_recorded() > 0 {
+        tw.end_request().and_then(|()| tw.flush())
+    } else {
+        tw.flush()
+    };
+    both(closed, ended)
+}
+
 /// `closed`, behind the release of the vision tower of stage `rank`. A session that takes no more work refuses it
 /// and may still close well, so that alone is told and does not make the stage unclean.
 fn vision_released(
@@ -743,5 +758,72 @@ mod close_tests {
             assert_eq!(closed.err().map(|e| e.to_string()), ends);
             assert_eq!((!told.is_empty(), told.contains(TAINTED)), (tells, tells), "{told}");
         }
+    }
+
+    /// `drain_and_close` must write tag 3 (when steps were recorded) and return any tap flush
+    /// failure alone or alongside an earlier close error (#1086).
+    #[test]
+    fn drain_and_close_propagates_tap_writer_flush_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-nc-close-tap-{}-{}",
+            std::process::id(),
+            crate::observatory::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Clean close with recorded step writes tag 3 (0 key dumps) and flushes.
+        let cfg = TapCaptureConfig {
+            dir: dir.join("ok"),
+            block_indices: vec![0],
+            hidden_dim: 2,
+            n_kv_heads: 1,
+            gq: 16,
+            head_dim: 256,
+            kv_elem_bytes: 2,
+        };
+        let mut ok_writer = TapCaptureWriter::open_for_stage(&cfg, 0, 1, 0, 1).unwrap().unwrap();
+        let row = [1u8; 4];
+        let mut map = BTreeMap::new();
+        map.insert(0usize, row.as_slice());
+        ok_writer
+            .record_step(
+                &TapStepMeta {
+                    path_code: 0,
+                    slot: 0,
+                    total_rows: 1,
+                    cursor: 0,
+                    toks_in: &[5],
+                    toks_out: &[6],
+                    top1: &[-0.1],
+                },
+                &map,
+            )
+            .unwrap();
+        finish_stage_tap_writer(Ok(()), Some(&mut ok_writer)).unwrap();
+        let raw = std::fs::read(ok_writer.path()).unwrap();
+        assert_eq!(&raw[raw.len() - 8..], b"\x03\0\0\0\0\0\0\0");
+
+        // 2. Failing flush (read-only File fails flush with EBADF) is returned alone and combined.
+        let ro_path = dir.join("readonly.bin");
+        std::fs::write(&ro_path, b"").unwrap();
+        let ro = std::fs::File::open(&ro_path).unwrap();
+        let mut bad_writer = TapCaptureWriter::open_with_file_for_test(ro_path.clone(), ro).unwrap();
+        let err = finish_stage_tap_writer(Ok(()), Some(&mut bad_writer)).unwrap_err();
+        assert!(err.to_string().contains("tap capture flush"), "{err}");
+
+        let ro2 = std::fs::File::open(&ro_path).unwrap();
+        let mut bad_writer2 = TapCaptureWriter::open_with_file_for_test(ro_path, ro2).unwrap();
+        let combined = finish_stage_tap_writer(
+            Err("earlier reader error".into()),
+            Some(&mut bad_writer2),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            combined.contains("earlier reader error") && combined.contains("tap capture flush"),
+            "{combined}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
