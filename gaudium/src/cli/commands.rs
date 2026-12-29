@@ -45,7 +45,12 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
         }
         match args[i].as_str() {
             "--help" | "-h" => {}
-            "--vision-suite" => o.suite = PathBuf::from(next(&mut i, "--vision-suite")?),
+            "--vision-suite" => {
+                let suite = PathBuf::from(next(&mut i, "--vision-suite")?);
+                if !std::mem::replace(&mut o.suite, suite).as_os_str().is_empty() {
+                    return Err("give --vision-suite once".into());
+                }
+            }
             "--models" => o.models_dir = Some(PathBuf::from(next(&mut i, "--models")?)),
             "--kernels" => o.kernels = Some(PathBuf::from(next(&mut i, "--kernels")?)),
             "--cache-dir" => o.cache_dir = Some(PathBuf::from(next(&mut i, "--cache-dir")?)),
@@ -741,7 +746,11 @@ pub(super) fn run_make_cert(args: &[String], turn: &mut super::turn::Turn) -> Re
         }
         match args[i].as_str() {
             "--help" | "-h" => {}
-            "--make-cert" => dir = Some(PathBuf::from(next_val(&mut i, "--make-cert")?)),
+            "--make-cert" => {
+                if dir.replace(PathBuf::from(next_val(&mut i, "--make-cert")?)).is_some() {
+                    return Err("give --make-cert once".into());
+                }
+            }
             "--cert-names" => {
                 names.extend(parse_names(&next_val(&mut i, "--cert-names")?)?);
                 names_given = true;

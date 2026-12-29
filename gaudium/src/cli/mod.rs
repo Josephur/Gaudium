@@ -26,20 +26,21 @@ use options::parse_force_tokens;
 use serve::run_serve;
 use turn::Turn;
 
-/// The commands that read their arguments by place. One that is not named here never runs.
-const BY_PLACE: [&str; 12] = [
-    "--inspect-model",
-    "--compare-weights",
-    "--tokenize",
-    "--detokenize",
-    "--fp8-keep",
-    "--apply-template",
-    "--doctor",
-    "--hpu-smoke",
-    gaudium::nic::selftest::FLAG,
-    gaudium::mme::selftest::FLAG,
-    "--probe-copy",
-    "--probe-park-copy",
+/// The commands that read their arguments by place, with the fewest and the most arguments
+/// each takes. One that is not named here never runs, nor one with another number of them.
+const BY_PLACE: [(&str, usize, usize); 12] = [
+    ("--inspect-model", 1, 1),
+    ("--compare-weights", 2, usize::MAX),
+    ("--tokenize", 2, 2),
+    ("--detokenize", 2, 2),
+    ("--fp8-keep", 3, 3),
+    ("--apply-template", 2, 2),
+    ("--doctor", 0, 0),
+    ("--hpu-smoke", 0, 0),
+    (gaudium::nic::selftest::FLAG, 0, 0),
+    (gaudium::mme::selftest::FLAG, 0, 0),
+    ("--probe-copy", 0, 1),
+    ("--probe-park-copy", 0, 1),
 ];
 
 pub(crate) fn run() {
@@ -133,12 +134,14 @@ pub(crate) fn run() {
     }
     // No parser read its own name. The first word is the command and reads the rest by place.
     let mode = args.get(1).map(String::as_str);
-    let placed = mode.is_some_and(|word| BY_PLACE.contains(&word));
-    if turn.asked_without_a_parser(&args, placed) {
+    let placed = mode.and_then(|word| BY_PLACE.iter().find(|(name, ..)| *name == word));
+    if turn.asked_without_a_parser(&args, placed.is_some()) {
         usage::print_usage();
         return;
     }
-    if let Some(word) = mode.filter(|_| !placed) {
+    // (refused before the global options take effect, as is a wrong number of arguments)
+    let fits = placed.is_some_and(|(_, least, most)| (*least..=*most).contains(&(args.len() - 2)));
+    if let Some(word) = mode.filter(|_| !fits) {
         eprintln!("FAIL: unknown or incomplete command '{word}'. See --help");
         process::exit(2);
     }

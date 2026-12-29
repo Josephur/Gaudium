@@ -98,6 +98,7 @@ fn explicit_modes_and_help_still_select_their_command() {
         &["--probe-copy", "1", "--help"],
         &["--probe-park-copy", "1", "-h"],
         &["--compare-weights", "absent", "absent", "--help"],
+        &["--tokenize", "absent", "text", "--help"],
         // a line without a command that a parser read to its end, and help as an option in it
         &["--model", "absent", "--help"],
         &["--chat", "-h"],
@@ -124,7 +125,14 @@ fn a_line_without_a_command_is_refused_whatever_its_values_spell() {
         &["--model", "absent", "--help", "--serv"],
         &["--nonexistent-command", "--help"],
         &["--generat", "--prompt", "hello", "-h"],
-        // and it sets nothing up
+        // the text of --tokenize is no request for help, whatever follows it
+        &["--tokenize", "absent", "--help", "--bogus"],
+        &["--tokenize", "absent", "-h", "--bogus"],
+        // and it sets nothing up, nor does a command by place with the wrong number of arguments
+        &["--check-placement", path, "--tokenize", "absent", "--help", "--bogus"],
+        &["--check-placement", path, "--tokenize", "absent"],
+        &["--check-placement", path, "--inspect-model", "absent", "extra"],
+        &["--check-placement", path, "--doctor", "extra"],
         &["--check-placement", path, "--prompt", "--help"],
         &["--check-placement", path, "--nonexistent-command", "--help"],
         &["--check-placement", path, "--model", "absent"],
@@ -250,6 +258,12 @@ fn help_does_not_wait_for_standard_input() {
         &["--vision-suite", "/dev/stdin", "--", "--max-new", "oops", "-h"],
         &["--vision-suite", "/dev/stdin", "--", "--invalid-test-argument"],
         &["--vision-suite", "/dev/stdin", "--", "--max-new"],
+        &["--vision-suite", "/dev/stdin", "--", "--sampling", "oops"],
+        &["--vision-suite", "/dev/stdin", "--", "--sampling", "oops", "--help"],
+        &["--vision-suite", "/dev/stdin", "--", "--sampling", "0.7:x", "-h"],
+        // and so does a second suite
+        &["--vision-suite", "absent", "--vision-suite", "/dev/stdin"],
+        &["--vision-suite", "/dev/stdin", "--vision-suite", "/dev/stdin", "--help"],
     ] {
         assert_eq!(status_without_input(args).code(), Some(2), "{args:?}");
     }
@@ -277,6 +291,9 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--max-new", "oops"], "--max-new"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--invalid-test-argument", "--help"], "unknown argument '--invalid-test-argument'"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--prompt"], "missing value for --prompt"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--sampling", "oops"], "invalid --sampling 'oops'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--sampling", "oops", "--help"], "invalid --sampling 'oops'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--sampling", "0.7:40:0.9:0:1:2", "-h"], "invalid --sampling coupled"),
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -284,17 +301,43 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         assert!(stderr.contains("VISION SUITE FAIL: after --: ") && stderr.contains(by), "{args:?}: {stderr}");
         assert!(result.stdout.is_empty() && !dir.exists(), "{args:?} printed or created {path}");
     }
-    // the value of a handed-on option is no request: the suite starts, and its file is missing
+    // the value of a handed-on option is no request: the suite starts, and its file is missing.
+    // So it does with well-formed settings, and with an option that a row gives once more.
     for args in [
         &["--vision-suite", "absent", "--", "--prompt", "--help"][..],
         &["--vision-suite", "absent", "--", "--system", "-h"],
         &["--vision-suite", "absent", "--only", "--help"],
+        &["--vision-suite", "absent", "--", "--sampling", "0.7:40:0.9", "--sampling", "0"],
+        &["--vision-suite", "absent", "--", "--max-new", "48", "--max-new", "256"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
-        assert!(stderr.contains("VISION SUITE FAIL") && result.stdout.is_empty(), "{args:?}: {stderr}");
+        assert!(stderr.contains("VISION SUITE FAIL") && !stderr.contains("after --"), "{args:?}: {stderr}");
+        assert!(result.stdout.is_empty(), "{args:?} printed");
     }
+}
+
+#[test]
+fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-twice-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    for (args, by) in [
+        (&["--generate", "--sampling", "oops"][..], "GENERATE FAIL: invalid --sampling 'oops'"),
+        (&["--generate", "--sampling", "oops", "--help"], "GENERATE FAIL: invalid --sampling 'oops'"),
+        (&["--generate", "--sampling", "oops", "--prompt-file", "/dev/stdin"], "GENERATE FAIL: invalid --sampling 'oops'"),
+        (&["--check-placement", path, "--generate", "--sampling", "0.7:x", "--invalid-test-argument"], "invalid --sampling '0.7:x'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--vision-suite", "absent"], "VISION SUITE FAIL: give --vision-suite once"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--out", path, "--vision-suite", "absent", "--help"], "VISION SUITE FAIL: give --vision-suite once"),
+        (&["--check-placement", path, "--make-cert", path, "--make-cert", path], "MAKE CERT FAIL: give --make-cert once"),
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
+        assert!(result.stdout.is_empty() && !dir.exists(), "{args:?} printed or created {path}");
+    }
+    // well-formed settings are read as before
+    assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
 }
 
 #[test]

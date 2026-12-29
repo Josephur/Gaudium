@@ -112,8 +112,9 @@ impl<'a> Turn<'a> {
 }
 
 /// Whether a command that reads its arguments by place is asked for help. None of them has
-/// this spelling but the text of `--tokenize <dir> <text>`.
+/// this spelling but the text of `--tokenize <dir> <text>`, which is its second argument
+/// however many follow it.
 pub(super) fn help_by_place(args: &[String]) -> bool {
-    let text = (args.len() == 4 && args[1] == "--tokenize").then_some(3);
+    let text = args.get(1).is_some_and(|word| word == "--tokenize").then_some(3);
     args.iter().enumerate().skip(1).any(|(i, word)| is_help(word) && Some(i) != text)
 }

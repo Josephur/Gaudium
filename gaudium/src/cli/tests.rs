@@ -366,7 +366,7 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
     for line in ["gaudium --help", "gaudium -h", "gaudium --inspect-model dir --help", "gaudium --probe-copy 1 -h", "gaudium --tokenize --help", "gaudium --tokenize dir text --help", "gaudium --detokenize dir --help"] {
         assert!(asks(line), "{line}");
     }
-    for line in ["gaudium", "gaudium --doctor", "gaudium --tokenize dir --help", "gaudium --tokenize dir -h", "gaudium --inspect-model dir"] {
+    for line in ["gaudium", "gaudium --doctor", "gaudium --tokenize dir --help", "gaudium --tokenize dir -h", "gaudium --tokenize dir --help --bogus", "gaudium --inspect-model dir"] {
         assert!(!asks(line), "{line}");
     }
 }

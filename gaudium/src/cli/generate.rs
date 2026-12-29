@@ -321,7 +321,13 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                     .parse()
                     .map_err(|_| "invalid --seed".to_string())?;
             }
-            "--sampling" => samplings.push(next_val(&mut i, "--sampling")?),
+            "--sampling" => {
+                // (its form is checked here, before anything is read or loaded; the settings
+                // themselves are made once every option that they start from is read)
+                let raw = next_val(&mut i, "--sampling")?;
+                parse_sampling(&raw, &params)?;
+                samplings.push(raw);
+            }
             "--coupled" => {
                 params.coupled = parse_switch(&next_val(&mut i, "--coupled")?, "--coupled")?
             }
