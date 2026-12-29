@@ -161,6 +161,16 @@ if [ "$prove_mode" = "test" ]; then
   )
 fi
 
+# Library mode has its two files from the target itself. The others rest on files that Bazel writes no
+# digest for unless they are asked for.
+if [ "$prove_mode" != "library" ]; then
+  bazel_args+=(
+    "--inject_repository=gaudium_proof_files=$here/proof_files"
+    "--aspects=@gaudium_proof_files//:proof_files.bzl%proof_files"
+    "--output_groups=+proof_files"
+  )
+fi
+
 s=$(date +%s%N)
 sources_before=$(python3 "$here/verdict.py" --fingerprint-workspace "$prove_dir_abs") || die "cannot fingerprint workspace sources"
 nice -n 10 "$bazel_bin" \
