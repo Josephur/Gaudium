@@ -2199,8 +2199,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
         let served = serve(&mut server);
         // (their cores let go of the card's memory before it goes)
         let readers = server.engine.readers.take().map_or(Ok(()), LaneTaps::close);
-        let left = served?;
-        readers?;
+        let left = both(served, readers)?;
         left.verified(|| server.engine.model.session.verify())
     })();
     ple.log_direct_stats("total");
