@@ -1,4 +1,5 @@
 //! The launch windows `--profile-steps` names. A Direct engine traces them from its own reports.
+//! Also the node names of a recorded graph trace, which `examples/q4_direct_plan` compares a plan with.
 
 /// Launches `[first, last]` (0-based) of request number `request` (0-based count of the engine's
 /// generate calls) to trace: decode launches, or with `prefill` the launches of the prefill tile
@@ -53,9 +54,56 @@ impl ProfileWindow {
     }
 }
 
+/// Graph node of an event name: compiler suffixes (`_bundle_<n>/op_<k>`, `_complex/...`) removed.
+pub fn node_of_event(ev: &str) -> &str {
+    let mut end = ev.len();
+    for m in ["_bundle_", "_complex/", "/"] {
+        if let Some(k) = ev.find(m) {
+            end = end.min(k);
+        }
+    }
+    &ev[..end]
+}
+
+/// Node family: the layer number after a leading `L` / `D` folded to `#` (`L12_qkvz_gemm` ->
+/// `L#_qkvz_gemm`), and the slot of a batched lane step too (`s3_L12_gdn` -> `s#_L#_gdn`).
+pub fn family_of(node: &str) -> String {
+    // a slot's node of a batched lane step (`s<j>_...`) folds with the other slots'
+    if let Some(rest) = node.strip_prefix('s') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && rest.as_bytes().get(digits) == Some(&b'_') {
+            return format!("s#_{}", family_of(&rest[digits + 1..]));
+        }
+    }
+    let b = node.as_bytes();
+    if b.len() > 1 && (b[0] == b'L' || b[0] == b'D') && b[1].is_ascii_digit() {
+        let rest = node[1..].trim_start_matches(|c: char| c.is_ascii_digit());
+        return format!("{}#{rest}", &node[..1]);
+    }
+    node.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_fold_to_families() {
+        assert_eq!(node_of_event("L3_qkvz_gemm_bundle_32/op_1"), "L3_qkvz_gemm");
+        assert_eq!(
+            node_of_event("L0_x2_add_complex/add_fwd_bf16_0"),
+            "L0_x2_add"
+        );
+        assert_eq!(node_of_event("accept"), "accept");
+        assert_eq!(family_of("L12_qkvz_gemm"), "L#_qkvz_gemm");
+        assert_eq!(family_of("D4_softmax"), "D#_softmax");
+        assert_eq!(family_of("logits_gemm"), "logits_gemm");
+        assert_eq!(family_of("Lx"), "Lx");
+        assert_eq!(family_of("s3_L12_gdn"), "s#_L#_gdn");
+        assert_eq!(family_of("s12_accept"), "s#_accept");
+        assert_eq!(family_of("samp_init"), "samp_init");
+        assert_eq!(family_of("s_x"), "s_x");
+    }
 
     #[test]
     fn window_spec_parses_and_bounds() {
