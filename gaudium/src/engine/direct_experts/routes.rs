@@ -5,7 +5,8 @@
 use super::Result;
 use crate::engine::{
     insight::direct::VerifiedArcs,
-    qwen4::direct::{device::Lease, nic_profile},
+    qwen4::direct::nic_profile,
+    shared::lease::Lease,
 };
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},

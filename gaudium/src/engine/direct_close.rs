@@ -5,7 +5,7 @@
 //! That is so only behind the few failures this module names. Behind any other the card stays closed
 //! until the server starts again, and so it does where failures keep coming ([`Repeats`]).
 use super::direct_restarts::Restarts;
-use super::qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS;
+use super::shared::lease::STOPPED_BETWEEN_PROGRAMS;
 use g2cf_exec::runtime::dag::RouteRefusal;
 use std::fmt::{self, Display};
 use std::sync::{Arc, Mutex};
