@@ -754,7 +754,20 @@ impl DirectPlan {
                 super::muse_glimmer::direct::admit_load(cfg, nic)
             }
             DirectEngine::Gemma4 => super::gemma4::direct::admit_load(cfg, nic),
-            DirectEngine::Gemma4Check => super::gemma4::direct::admit_load(cfg, false),
+            DirectEngine::Gemma4Check => {
+                if cfg.steer_file.is_some() {
+                    let status = crate::steer::apply_status_for_direct(self.engine);
+                    if !status.wired {
+                        return Err(format!(
+                            "{} is not supported on {}: {}",
+                            crate::nic::options::STEER_FLAG,
+                            self.engine.label(),
+                            status.why
+                        ));
+                    }
+                }
+                super::gemma4::direct::admit_load(cfg, false)
+            }
             DirectEngine::Inkling2 => {
                 use super::inkling2::direct::worker;
                 worker::admit_load(cfg, worker::own_profile(self.nic.as_deref()).is_some())

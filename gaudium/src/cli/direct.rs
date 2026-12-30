@@ -338,7 +338,7 @@ pub fn check_restored_controls(
 /// Refuses `--steer` for a sole Direct model whose engine does not wire steering according to
 /// [`gaudium::steer::apply_status_for_direct`] (the same source of truth used by multi-model
 /// servers and `/props`).
-fn check_steering(engine: DirectEngine, front: &DirectFront) {
+pub(super) fn check_steering(engine: DirectEngine, front: &DirectFront) {
     if !front.steers() {
         return;
     }

@@ -354,4 +354,29 @@ fn every_wired_direct_family_accepts_steer_alone_and_in_generate_while_unwired_r
             "{label}: expected named NemoChonk steering refusal with #369, got: {said}"
         );
     }
+
+    // `--g4-direct-check` (`DirectEngine::Gemma4Check`) refuses `--steer` before global setup
+    // (never creating `--prompt-store`).
+    let untouched_store = f.0.join("g4-check-store");
+    let (code, g4_check_said) = f.stderr(&[
+        "--prompt-store",
+        s(&untouched_store),
+        "--steer",
+        s(&p_g4),
+        "--generate",
+        "--g4-direct-check",
+        "--model",
+        s(&g4),
+        "--prompt-ids",
+        "1,2",
+        "--max-new",
+        "1",
+    ]);
+    assert_eq!(code, Some(2), "g4-direct-check: {g4_check_said}");
+    assert!(
+        g4_check_said.contains("--steer is not supported on Direct Gemma 4 check")
+            && g4_check_said.contains("the self-check does not run steering"),
+        "g4-direct-check: expected named Gemma 4 check refusal, got: {g4_check_said}"
+    );
+    assert!(!untouched_store.exists(), "g4-direct-check created --prompt-store before refusing --steer");
 }

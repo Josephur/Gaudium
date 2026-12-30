@@ -800,6 +800,7 @@ pub(super) fn run_generate_with(
     // TODO(rusty-bends-overhaul): `--g4-direct-check` refuses forced, scored, sampled,
     // speculative, media or multi-request runs before setup or card access.
     if g4_check {
+        super::direct::check_steering(DirectEngine::Gemma4Check, turn.front());
         if !extra_prompt_ids_raw.is_empty() || !extra_prompt_texts.is_empty() {
             return Err("--g4-direct-check runs one prompt".into());
         }
