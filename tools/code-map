@@ -28,7 +28,7 @@ LEFT_OUT = re.compile(r"^(third_party|ui/vendor|kernels/sim/fixtures|docs/measur
 TEST = re.compile(r"(^|/)(tests?/|[^/]*_tests?\.|tests?\.rs$|test_[^/]*\.py$|[^/]*\.test\.mjs$|\w*_tests/)")
 WHOLE_ENGINE_TESTS = re.compile(r"^gaudium/tests/[^/]*\.rs$")
 # Paused work and the text it generated (AGENTS.md section 3).
-PAUSED = ("rusty-bends-build/", "gaudium/verified/", "gaudium/snapshot/src/verified_snapshot.rs")
+PAUSED = ("gaudium/snapshot/src/verified_snapshot.rs",)
 SOURCES = {".rs", ".rt", ".py", ".js", ".mjs", ".c", ".h", ".s", ".S", ".cpp", ".sh"}
 
 

@@ -1415,10 +1415,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ## Other single parts of the engine crate
 
-### `gaudium/`
-
-- `build.rs`: Tells Cargo which target the engine is built for
-
 ### `gaudium/src/`
 
 - `checkpoint_id.rs`: The identity of a checkpoint folder, for files that hold what its weights computed or became: saved prompts and packed weights
@@ -2070,7 +2066,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `host_vit_kernels.rs`: CPU-only contract for the host-vision 6x16 BF16 and F32 microkernels in both frontends
 - `kernel_read_back.rs`: Names every pinned kernel that both loads and stores one of its operands
 - `lane_step_feed.rs`: Every lane engine reports each request's decode launches (`LaneOut::Step`, #315)
-- `law_comments.rs`: Every new law names the wrong body it rules out (`AGENTS.md` section 3a)
 - `mem_report.rs`: Every model family reports its device-memory plan through `engine/mem_report.rs` (`AGENTS.md` section 8)
 - `model_reuse.rs`: Catch large copied engine blocks, including copies in newly added families
 - `nemochonk_spec_ownership.rs`: Narrow ownership and re-export equivalence regression checks for `model_spec::nemochonk`
@@ -2413,16 +2408,11 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `linux.rs`: The Linux x86-64 process boundary
 - `spawn_x86_64.S`: Direct Linux x86-64 clone3 / clone + vfork + pidfd spawn boundary
 
-## Decision functions copied from the paused Bend proofs (`gaudium/snapshot/`)
-
-### `gaudium/snapshot/`
-
-- `build.rs`: Puts the decision functions where the crate includes them from
+## Decision functions of numbers that every crate shares: memory, lanes, slots, cache rows, requests (`gaudium/snapshot/`)
 
 ### `gaudium/snapshot/src/`
 
-- `lib.rs`: The verified decisions of the engine, the one place where every crate takes them from: plain functions of numbers, from the committed snapshot …
-- `openrattle.rs`: Native entry for the same frozen source Cargo stages via its build script
+- `lib.rs`: The decision functions of the engine, the one place where every crate takes them from: plain functions of numbers in `verified_snapshot.rs`, and the ones that …
 - `snapshot_hooks.rs`: The decisions of `crate::verified` that a load makes while it plans its memory, and that exist in Rattle too (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` …
 
 ## JSON, base64, safetensors headers (`gaudium/files/`)

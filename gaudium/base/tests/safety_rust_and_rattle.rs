@@ -2,8 +2,7 @@
 //! functions of `gaudium_base::verified` and of `prefix_park::plan`. Numbers at the limits of
 //! 64 bits and around each other, and whole runs of each state machine, compared step by step in every mode of
 //! `GAUDIUM_RATTLE`. Where Rust ends the process over a number that does not fit, Rattle says that there is none.
-// the twins `_in_rust` are functions of the snapshot: a build that generates `verified` has none
-#![cfg(all(feature = "rattle", not(feature = "rusty-bends")))]
+#![cfg(feature = "rattle")]
 use gaudium_base::both::{self, Dice, Part, Same};
 use gaudium_base::prefix_park::plan::{self, SlotAsk};
 use gaudium_base::verified as v;

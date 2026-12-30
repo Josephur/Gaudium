@@ -37,7 +37,6 @@ dependencies = [
  "gaudium-rattle",
  "gaudium-text",
  "gaudium-video",
- "rusty-bends-build",
 ]
 
 [[package]]
@@ -97,7 +96,6 @@ version = "0.0.3"
 dependencies = [
  "gaudium-both",
  "gaudium-rattle",
- "rusty-bends-build",
 ]
 
 [[package]]
@@ -119,7 +117,3 @@ dependencies = [
  "gaudium-pictures",
  "gaudium-rattle",
 ]
-
-[[package]]
-name = "rusty-bends-build"
-version = "1.0.0"
