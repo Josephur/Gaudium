@@ -4,10 +4,13 @@ The `.deb`, `.rpm` and Arch packages hold the same files as the release archive,
 the system. Like the archive they contain **no Intel Gaudi software and no compiled kernel**:
 install the Intel Gaudi driver, firmware and SDK from Intel, then build the kernels on the host.
 
-**Most machines cannot run a model with this package yet**
-(<https://github.com/Josephur/Gaudium/issues/1132>): the vendor's package compiles the driver library on each
-machine, and the engine knows two builds of it. Some models also need Gaudium's own firmware, which is not in the
-package. `docs/upgrading.md` lists every part, the options that changed since older versions and the way back to one.
+Stock-firmware models run on the vendor's own firmware images; routed-expert models also need
+Gaudium's own firmware from G2CFirm, which is not in the package. Because the vendor's package
+compiles `libhl-thunk.so` on each machine, an unlisted build is refused at start with its SHA-256;
+verify the file comes from your installed `habanalabs-thunk` package and set
+`GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>` in `/etc/gaudium/gaudium.env` (or pass
+`--accept-thunk-sha256 <sha256>`). `docs/upgrading.md` lists every part, the options that changed
+since older versions and the way back to one.
 
 | Path | What |
 |---|---|
@@ -39,7 +42,9 @@ package. `docs/upgrading.md` lists every part, the options that changed since ol
    is reachable from other machines. `GAUDIUM_H6=auto` takes the coefficient table of the Direct
    engines from the installed `libSynapse.so`; a settings file from an older package needs that line.
    The service takes a lock of its own on the machine's one card (`--own-card-lock`). Where a card
-   queue hands out the card, set `GAUDIUM_CARD_LOCK=` (empty) there.
+   queue hands out the card, set `GAUDIUM_CARD_LOCK=` (empty) there. If the first start refuses a
+   host-compiled `libhl-thunk.so` with its SHA-256, verify the file and set
+   `GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>` in `/etc/gaudium/gaudium.env`.
 4. Start the service, and at boot if wanted: `sudo systemctl enable --now gaudium`.
    `journalctl -u gaudium -f` shows the server's log; the API and the Web UI answer on port 8090.
 

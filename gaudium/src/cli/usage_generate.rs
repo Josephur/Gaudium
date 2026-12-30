@@ -87,6 +87,11 @@ pub(super) fn print_tail() {
          \x20                       and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH\n\
          \x20                       or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for\n\
          \x20                       the vendor's own firmware images and names it here\n\
+         \x20 GAUDIUM_ACCEPT_THUNK_SHA256  Comma-separated 64-character lowercase SHA-256\n\
+         \x20                       digests of host-compiled libhl-thunk.so builds to accept in\n\
+         \x20                       addition to the built-in digests (same as --accept-thunk-sha256;\n\
+         \x20                       inherited by Direct workers). The SDK still checks the version\n\
+         \x20                       string, exported functions and pinned libscal.so build\n\
          \x20 GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8\n\
          \x20                       and Muse Glimmer server workers alongside Qwen4.\n\
          \x20                       Overrides the inherited SCAL patch and clears the private\n\

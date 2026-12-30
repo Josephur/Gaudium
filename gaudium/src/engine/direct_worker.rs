@@ -106,6 +106,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         "LOG_LEVEL_SYN_STREAM",
         "GAUDI_CARD_OWNER",
         "GAUDI_CARDLOCK_DIR",
+        crate::own_card::ACCEPT_THUNK_ENV,
         "GAUDI_LIVE",
         "GAUDI_LIVE_DIR",
         "GAUDIUM_LIVE_ROOT",

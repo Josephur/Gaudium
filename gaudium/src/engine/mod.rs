@@ -1041,7 +1041,9 @@ pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
     let _log = crate::log_behind::starts();
     crate::panic_guard::this_is_a_worker();
     direct_owner::tell_stoppable();
-    let Err(e) = entry() else { return 0 };
+    let Err(e) = crate::own_card::accept_env_thunks().and_then(|()| entry()) else {
+        return 0;
+    };
     direct_left::tell_fault();
     eprintln!("Direct worker: {e}");
     2

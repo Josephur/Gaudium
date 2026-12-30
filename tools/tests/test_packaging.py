@@ -119,6 +119,8 @@ class Service(unittest.TestCase):
         settings = [line for line in (linux / "gaudium.env").read_text().splitlines() if not line.startswith("#")]
         self.assertIn("GAUDIUM_H6=auto", settings)
         self.assertFalse([line for line in settings if line.startswith("GAUDIUM_CARD_LOCK")])
+        self.assertFalse([line for line in settings if line.startswith("GAUDIUM_ACCEPT_THUNK_SHA256")])
+        self.assertIn("#GAUDIUM_ACCEPT_THUNK_SHA256=", (linux / "gaudium.env").read_text().splitlines())
 
 
 class CargoArchive(Packaging):

@@ -82,7 +82,9 @@ Nothing is missing: both ran on the Direct engines only.
 
 ## Running a release on a machine of your own
 
-A public archive or package of this version can open the card only where the driver library is one of the two builds
-it knows, and the models with routed experts need a firmware image that is in no package
-([#1132](https://github.com/Josephur/Gaudium/issues/1132)). See
+Stock-firmware models (such as Qwen3, Qwen3.8, Gemma 4 and Muse Glimmer) run from a public archive or package with
+`--own-card-lock` and `--h6 auto`; on a machine whose `habanalabs-thunk` package compiled a `libhl-thunk.so` build
+not in the built-in list, verify the file and pass `--accept-thunk-sha256 <sha256>` or set
+`GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>`. Models with routed experts (Qwen3.6-35B-A3B, Qwen4-35B-A3B, Inkling 2 and
+NemoChonk) still need Gaudium's own firmware image from G2CFirm, which is in no public package. See
 [what a machine needs](upgrading.md#what-a-machine-needs).

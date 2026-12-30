@@ -12,10 +12,7 @@ runs on its Direct engine. Most start commands go on working as they are. This p
 
 ## What a machine needs
 
-**Known gap:** a public archive or package of this version cannot open the card on most machines yet
-([#1132](https://github.com/Josephur/Gaudium/issues/1132)). The vendor's package compiles the driver library on
-each machine, and this version knows only two builds of it. Any other one is refused with a message that names it.
-Stay on the previous release until that issue is closed. These are the parts a Direct engine asks for:
+These are the parts a Direct engine asks for:
 
 | Part | Where it comes from | In the package |
 |---|---|---|
@@ -23,8 +20,8 @@ Stay on the previous release until that issue is closed. These are the parts a D
 | The coefficient table (H6), named with `--h6 FILE` or `GAUDIUM_H6` | your Intel Gaudi SDK: `--h6 auto` takes it from the installed `libSynapse.so`, which it reads as a file and never loads. The engine checks its digest. | no |
 | A grant for the card: the variables `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR` | a card queue that hands out the card. On a machine without one, put [`--own-card-lock`](server.md#a-machine-without-a-card-queue) in front of the command. | the service file has the option |
 | The scheduler configuration | the program has it. It writes the file itself and names it in `SCAL_CFG_OVERRIDE_PATH`, unless that variable, `HABANA_SCAL_BIN_PATH`, `HABANA_SCAL_DEBUG_BIN_PATH` or `GAUDIUM_DIRECT_STOCK_CONFIG` is set. | in the program |
-| The driver library (`libhl-thunk.so`) and `libscal.so` in a build the engine knows | your Intel Gaudi SDK, at the release this version was tested with. `libhl-thunk.so` is compiled on each machine, see above. With `--own-card-lock` an unknown build is refused at the start with its SHA-256. | no |
-| Gaudium's own firmware image, for Qwen3.6-35B-A3B, Qwen4-35B-A3B, Inkling 2 and NemoChonk | G2CFirm | no |
+| The driver library (`libhl-thunk.so`) and `libscal.so` | your Intel Gaudi SDK, at the release this version was tested with. `libscal.so` must match a pinned build. Because the vendor's package compiles `libhl-thunk.so` on each machine, a host-compiled build not in the built-in list is refused with its SHA-256; verify the file comes from your installed `habanalabs-thunk` package (the digest is the trust), then accept it with `--accept-thunk-sha256 <sha256>` or `GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>`. The SDK still checks the version string and exported functions. | no |
+| Gaudium's own firmware image, for Qwen3.6-35B-A3B, Qwen4-35B-A3B, Inkling 2 and NemoChonk | G2CFirm (not in the public package; dense/stock models run on the vendor's firmware without it) | no |
 
 ## Try a start command without a card
 
