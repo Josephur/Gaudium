@@ -35,7 +35,9 @@ expires and on shutdown so a restart never starts with copies switched on;
 the first poll recreates the marker and enables collection for the very next
 step. The viewer goes on polling from a hidden tab, about every five seconds and for
 up to 15 minutes, so that a reply written in another tab is recorded with
-its `cells`. The tab's title begins with "● Recording" for as long. On multi-lane servers unwatched steps skip both row copies and NIC
+its `cells`. The tab's title begins with "● Recording" for as long. **Keep
+recording in the background** in the source menu switches this off for the
+browser: a hidden tab then sends no request. On multi-lane servers unwatched steps skip both row copies and NIC
 line reads (`sample: "idle"`); on single-lane dense models the NIC core
 still reads activation peaks asynchronously (`sample: "ok"`, without
 `cells`) while skipping cell gathers. Command pages for the copy programs

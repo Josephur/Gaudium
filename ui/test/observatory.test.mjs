@@ -375,7 +375,7 @@ test('a dense step without cells lights whole sheets by its recorded peaks, and 
 });
 
 // The page's connection with a clock, a tab and a server of the test's own.
-async function connection(frames, run) {
+async function connection(frames, run, stored = new Map()) {
   const saved = ['document', 'location', 'window', 'fetch', 'setTimeout', 'clearTimeout', 'localStorage']
     .map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
   const real = setTimeout, clock = performance.now;
@@ -389,7 +389,7 @@ async function connection(frames, run) {
     set('document', page);
     set('location', {protocol:'http:'});
     set('window', {addEventListener() {}});
-    set('localStorage', {getItem:() => null, setItem() {}});
+    set('localStorage', {getItem:k => stored.get(k) ?? null, setItem:(k, v) => stored.set(k, v)});
     performance.now = () => now;
     set('setTimeout', (f, ms) => { timers.set(++id, [now+ms, f]); return id; });
     set('clearTimeout', n => timers.delete(n));
@@ -467,4 +467,31 @@ test('a hidden page keeps the server recording for a limited time and says so in
     await pass(60000);
     assert.equal(seen.asked, paused);
   });
+});
+
+test('with background recording switched off a hidden page sends no request, also after a reload', async () => {
+  const stored = new Map(), live = dense.frames.slice(0, 3);
+  await connection(live, async ({input, seen, page, pass, hide}) => {
+    assert.equal(input.info().background, true, 'on until the reader says otherwise');
+    await input.start();
+    input.background(false);
+    hide(true);
+    const before = seen.asked;
+    await pass(HIDDEN_LIMIT_MS);
+    assert.equal(seen.asked, before);
+    assert.doesNotMatch(page.title, /Recording/);
+    hide(false);
+    await pass(1000);
+    assert.ok(seen.asked > before, 'it follows again when the reader is back');
+  }, stored);
+  await connection(live, async ({input, seen, page, pass, hide}) => {
+    assert.equal(input.info().background, false);
+    page.hidden = true;
+    await input.start();
+    await pass(60000);
+    assert.equal(seen.asked, 0, 'a page opened in a hidden tab waits too');
+    hide(false);
+    await pass(1000);
+    assert.deepEqual(seen.shown.at(-1), ['live', live[0].run]);
+  }, stored);
 });

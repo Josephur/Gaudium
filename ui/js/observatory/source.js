@@ -2,7 +2,7 @@
 import {
   frame, HIDDEN_LIMIT_MS, HIDDEN_PAGE_MS, kept, LIVE_PAGE_MS, ordered, parseTrace, SCHEMA,
 } from './trace.js';
-import { loadSettings } from '../lib/settings.js';
+import { loadBackground, loadSettings, saveBackground } from '../lib/settings.js';
 
 // Files and the example replays are local to this tab. No URL parameter
 // can redirect the authenticated request away from the serving origin.
@@ -12,7 +12,7 @@ export function source({ show, notify, state }) {
   const file = document.getElementById('file');
   const local = location.protocol === 'file:' || !!document.getElementById('embedded-trace');
   const title = document.title;
-  let hiddenAt = 0;
+  let hiddenAt = 0, background = loadBackground();
   const labels = {file:'File',replay:'Demo',snapshot:'Snapshot',live:'Paused'};
   function stop() {
     version++;
@@ -74,7 +74,7 @@ export function source({ show, notify, state }) {
     mark();
   }
   // A page that keeps the server recording from a hidden tab says so in the tab's title.
-  const expired = () => document.hidden && performance.now()-hiddenAt >= HIDDEN_LIMIT_MS;
+  const expired = () => document.hidden && (!background || performance.now()-hiddenAt >= HIDDEN_LIMIT_MS);
   function mark() {
     document.title = !document.hidden || !watching || frozen ? title :
       (expired() ? 'Paused · ' : '● Recording · ')+title;
@@ -202,7 +202,8 @@ export function source({ show, notify, state }) {
       }
     },
     snapshot() { disconnect(); mode = 'snapshot'; state('Snapshot','replay'); },
-    info:() => ({mode,stream,cursor,losses,local,watching}),
+    background(value) { background = value; saveBackground(value); },
+    info:() => ({mode,stream,cursor,losses,local,watching,background}),
   };
 }
 

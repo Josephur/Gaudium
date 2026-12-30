@@ -197,7 +197,7 @@ $('dismiss').onclick = () => dialog.close();
 dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
 dialog.onclose = () => details.replaceChildren();
 $('source').onclick = () => {
-  const {stream,cursor,losses,local,watching} = input.info();
+  const {stream,cursor,losses,local,watching,background} = input.info();
   modal('Capture source',`
     <p>Choose the bundled demo or open a JSON or JSON Lines trace. Local files stay in this tab.</p>
     <button id="examples">Demo captures</button><button id="browse">Open trace</button>
@@ -206,12 +206,16 @@ $('source').onclick = () => {
       <h3>Live Direct server</h3><p id="live-note"></p>
       <label>Server key (optional)<input type="password" id="key" autocomplete="off" placeholder="Use existing UI settings"></label>
       <button type="submit">Follow live</button>
+      <label class="check"><input type="checkbox" id="background">Keep recording in the background</label>
+      <p>On: replies you write in another tab are recorded with their squares, for up to 15 minutes after you leave this one. Recording costs under 1 % of the speed with one request and up to 5 % with four at once (measured with one model). Off: this page asks the server nothing while its tab is hidden.</p>
     </form>`);
   put('run-name',data ? 'Run '+current().run+' · '+number(data.frames.length)+' displayed steps' : '');
   put('live-note',stream && watching ? 'Cursor '+number(cursor)+' · '+number(losses)+' expired records'+
     (live ? '' : '. Displaying a local capture until live records arrive.') :
     'Poll this server’s /gaudium/observatory endpoint. A key entered here lasts for this tab only.');
   $('connect').hidden = local;
+  $('background').checked = background;
+  $('background').onchange = e => input.background(e.target.checked);
   $('connect').onsubmit = e => {
     e.preventDefault();
     const key = $('key').value;
@@ -240,7 +244,7 @@ $('renderer').onclick = () => {
 $('help').onclick = () => {
   modal('Reading the observatory',`
     <p><strong>Flow.</strong> One sheet per decoder layer. The fan shows eight router slots or the rows of a dense step. Light travels at an illustrative speed. Select a layer to inspect the recorded values.</p>
-    <p><strong>Squares and sheets.</strong> A square is a recorded expert or one of the strongest channel groups of its layer. A step without that data has no squares: each layer then glows as a whole, by its strongest sampled value. Channel groups are recorded while this page is open, in a hidden tab for up to 15 minutes. That slows replies slightly.</p>
+    <p><strong>Squares and sheets.</strong> A square is a recorded expert or one of the strongest channel groups of its layer. A step without that data has no squares: each layer then glows as a whole, by its strongest sampled value. Channel groups are recorded while this page is open, in a hidden tab for up to 15 minutes. That slows replies slightly. The source menu has a switch for the hidden tab.</p>
     <p><strong>Timing.</strong> Wall is elapsed time between readouts. Target and Draft measure submission through drain, including waits. Outside is the remainder. NIC readback overlaps inference. Throughput uses committed decode tokens in this window. AL is the average committed tokens per step.</p>
     <p><strong>Gaudi 2.</strong> Lights and flows on each logical unit reflect per-step submission share, descriptors, compute increments, host/outside intervals, active width and NIC readback. They do not establish physical utilization, HBM traffic, overlap or idle time.</p>
     <p><strong>Analyze.</strong> Pause on a step to see host timing and the five slowest steps. Choose one to inspect. Remaining time includes dispatch, delivery and any other work or waits outside the recorded intervals.</p>
