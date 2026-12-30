@@ -2,6 +2,8 @@
 
 import importlib.machinery
 import importlib.util
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +12,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# Git tells a hook, and what it starts, which repository to use. The tests make repositories of their own.
+for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+    os.environ.pop(name, None)
 sys.dont_write_bytecode = True
 LOADER = importlib.machinery.SourceFileLoader("code_map", str(ROOT / "tools/code-map"))
 code_map = importlib.util.module_from_spec(importlib.util.spec_from_loader("code_map", LOADER))
@@ -71,6 +76,46 @@ class Reading(unittest.TestCase):
             self.assertIn("gaudium/src/b.rs has no opening", problems[0])
             self.assertIn("covers tools/c.py", problems[1])
             self.assertEqual(code_map.missing("`gaudium/src/z.rs` `gaudium/src/`", code_map.files(root)), ["gaudium/src/z.rs"])
+
+
+class CallersRepository(unittest.TestCase):
+    """What Git tells a hook about the caller's repository must not reach the repositories that tests make."""
+
+    def outer(self, folder):
+        """A throwaway repository, the variables that point to it, and all it holds as {name: bytes}."""
+        root = Path(folder) / "outer"
+        subprocess.run(["git", "init", "-q", root], check=True)
+        env = {**os.environ, "GIT_DIR": str(root / ".git"), "GIT_WORK_TREE": str(root), "GIT_INDEX_FILE": str(root / ".git/index")}
+        return env, lambda: {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def test_a_repository_that_a_test_makes_leaves_the_callers_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env, held = self.outer(folder)
+            before = held()
+            self.assertIn(".git/config", before)
+            name = "Reading.test_a_new_file_without_a_line_or_a_place_is_named"
+            result = subprocess.run([sys.executable, "-B", __file__, name], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(held(), before)
+
+    def test_the_map_is_that_of_its_own_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env, held = self.outer(folder)
+            before = held()
+            result = subprocess.run([ROOT / "tools/code-map", "--check"], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(held(), before)
+
+    def test_every_test_file_that_makes_a_repository_forgets_the_callers(self):
+        here = Path(__file__).parent
+        makers = [p.stem for p in sorted(here.glob("test_*.py")) if re.search(r"""["']init["'], ?["']-q["']|["']git["'].*["']init["']""", p.read_text())]
+        self.assertGreater(len(makers), 3)
+        for name in makers:
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                env, _ = self.outer(folder)
+                code = f"import os, {name}; print([v for v in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE') if v in os.environ])"
+                left = subprocess.run([sys.executable, "-B", "-c", code], cwd=here, env=env, capture_output=True, text=True)
+                self.assertEqual(left.stdout.strip(), "[]", left.stderr)
 
 
 if __name__ == "__main__":

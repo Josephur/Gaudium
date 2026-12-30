@@ -1668,6 +1668,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `ik_w4_mv_gaudi2.c`: gaudium_ik_w4_gu / _dn / _w8_gu / _w8_dn: Inkling 2 routed expert MV kernels (block-16 NVFP4 or block-32 W8)
 - `ik_w4_plan_gaudi2.c`: gaudium_ik_w4_plan: routed-expert dispatch plan when all experts reside on-card (no slot_of / dev)
 - `ik_w4_q8_gaudi2.c`: gaudium_ik_w4_q8 / gaudium_ik_w8_q8: Inkling 2 routed expert input quantization to symmetric int8
+- `ik_whole.h`: The points of a box of gaudium_ik_softmax (-DHEADS) that lie in the chunks 0 .. whole - 1, where point pp = (row G + g) nch + ch
 - `image_attention_gaudi2.c`: F32 q,out {4096,N}, k,v {4096,K}, I32 end {N}
 - `image_common.h`: The flow transformer keeps natural-order F32 rows between projections
 - `image_heads_gaudi2.c`: Per-head RMSNorm followed by adjacent-pair RoPE
