@@ -235,7 +235,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Cuts the template. White space goes as with `trim_blocks` and `lstrip_blocks`, and where a `-` asks for it.
-    // TODO(rusty-bends-overhaul): each text begins and ends between two characters, and every byte of the template is
+    // TODO(proof #1217): each text begins and ends between two characters, and every byte of the template is
     // in a piece, in a tag or in white space that goes.
     pub(crate) fn template(&mut self) -> Result<(), Wrong> {
         let (mut pos, mut start) = (0usize, 0usize);

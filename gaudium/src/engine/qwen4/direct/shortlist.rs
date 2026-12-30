@@ -182,7 +182,7 @@ fn is_valid_finite_key(k: i32) -> bool {
 
 impl ShortlistRow {
     /// Checks all structural invariants of a decoded shortlist row against `vocab`.
-    // TODO(rusty-bends-overhaul): Every active entry has a distinct in-bounds ID,
+    // TODO(proof #1217): Every active entry has a distinct in-bounds ID,
     // finite BF16 bits matching its monotonic order key, and `tail_max_key <= last_key`.
     pub fn validate(&self, vocab: usize) -> Result<(), String> {
         let n = self.valid_count as usize;
@@ -284,7 +284,7 @@ impl ShortlistRow {
     }
 
     /// Decodes one row from its raw `192` device `u32` words (`ids[64]`, `bits[64]`, `meta[64]`).
-    // TODO(rusty-bends-overhaul): Reject any nonzero upper bits, nonzero reserved
+    // TODO(proof #1217): Reject any nonzero upper bits, nonzero reserved
     // metadata lanes, invalid flags, or inconsistent keys fail-closed.
     pub fn from_device_words(words: &[u32], vocab: usize) -> Result<Self, String> {
         if words.len() != SHORTLIST_ROW_WORDS {
@@ -587,7 +587,7 @@ pub fn extract_shortlist_cpu(logits_bf16: &[u16], ch: usize) -> ShortlistRow {
 /// - `top_k == 0` or `clamped_top_k > 64`,
 /// - penalties, logit bias, or grammar (`params.host_picked()`),
 /// - forced tokens (`force_tokens`), logprobs (`logprobs`), or `sample_check`.
-// TODO(rusty-bends-overhaul): Only requests whose entire support can be certified
+// TODO(proof #1217): Only requests whose entire support can be certified
 // from top-64 + tail_max without altering penalty/grammar/logprob ledgers are eligible.
 pub fn eligible(params: &GenParams, vocab: u64) -> bool {
     !params.host_picked() && sampled_eligible(params, vocab)
@@ -621,7 +621,7 @@ fn sampled_eligible(params: &GenParams, vocab: u64) -> bool {
 /// A host-picked request (penalties, `logit_bias`, a grammar) whose pick a shortlist may prove
 /// ([`pick_adjusted`]): greedy, or sampled in the [`eligible`] settings, with penalties whose
 /// adjustment never decreases as the raw logit grows.
-// TODO(rusty-bends-overhaul): a host-picked request is shortlist-eligible only without forced tokens, logprobs or a sample check, with monotone penalties, greedy or in the sampled subset.
+// TODO(proof #1217): a host-picked request is shortlist-eligible only without forced tokens, logprobs or a sample check, with monotone penalties, greedy or in the sampled subset.
 pub fn eligible_adjusted(params: &GenParams, vocab: u64) -> bool {
     params.host_picked()
         && params.force_tokens.is_none()
@@ -643,7 +643,7 @@ pub fn proves(params: &GenParams, vocab: u64) -> bool {
 /// **bit-for-bit identical** to `crate::sampler::sample_row(full_row, dev, 0, seq_pos, true)`
 /// (same `token`, `tau_key`, `thr`, `state`, `z_best`, `second`, `z_second`), including
 /// exact `reduce64` butterfly order and ascending-block Phase-B `top_p` reduction order.
-// TODO(rusty-bends-overhaul): Never emit a token unless `nonfinite == false`,
+// TODO(proof #1217): Never emit a token unless `nonfinite == false`,
 // `m > NEG`, `1 <= top_k <= SHORTLIST_K`, and `thr_A > tail_max` strictly in IEEE-754 f32.
 pub fn sample_shortlist(
     row: &ShortlistRow,
@@ -707,7 +707,7 @@ pub enum Proof {
 /// penalties, `logit_bias` and grammar mask, then its sampler), proven from the row's shortlist
 /// ([`crate::engine::listed_pick`]). `seq_pos` is the output's sequence index (the ledger's),
 /// `noise_pos` the input row's (the draw's).
-// TODO(rusty-bends-overhaul): Token(t) only when the whole adjusted row's pick is t: no unlisted token reaches the bound, and every pick that fails on the whole row is NeedRow.
+// TODO(proof #1217): Token(t) only when the whole adjusted row's pick is t: no unlisted token reaches the bound, and every pick that fails on the whole row is NeedRow.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_adjusted<'a>(
     params: &GenParams,
@@ -754,7 +754,7 @@ pub(super) struct BoundScratch {
 }
 
 impl ScratchLayout {
-    // TODO(rusty-bends-overhaul): Stage 1 intermediates and Stage 2 output are disjoint,
+    // TODO(proof #1217): Stage 1 intermediates and Stage 2 output are disjoint,
     // cache-line aligned, and page-rounded within `total_bytes`.
     pub(super) fn for_max_rows(max_rows: u64) -> Result<Self, String> {
         if !SHORTLIST_WIDTHS.contains(&max_rows) {
@@ -829,7 +829,7 @@ impl ScratchLayout {
 
 /// Pinned Stage-1 + Stage-2 TPC program contracts for `rows` in `{1, 2, 4, 8}`,
 /// using explicit SHA-384 `.text` pins `[stage1, stage2]`.
-// TODO(rusty-bends-overhaul): Every width binds exact dense `[248320, T]` BF16 input,
+// TODO(proof #1217): Every width binds exact dense `[248320, T]` BF16 input,
 // `[64, 24, T]` intermediates, `[64, 3, T]` output, exact scalars `[24, 1940]` / `[24]`,
 // and whole-box index spaces covering every point once within 24 TPCs.
 pub(super) fn programs_with_pins(
@@ -918,7 +918,7 @@ pub(super) struct Objects {
 impl Objects {
     /// Old kernel directories have neither object. Partial installs,
     /// dangling links and invalid images must fail before device setup.
-    // TODO(rusty-bends-overhaul): a launch requires both pinned binaries.
+    // TODO(proof #1217): a launch requires both pinned binaries.
     pub(super) fn load_if_present(kernels_dir: &Path) -> DirectResult<Option<Self>> {
         let absent = |file: &str| {
             kernels_dir
@@ -968,7 +968,7 @@ pub(super) struct DeviceShortlist {
 }
 
 impl DeviceShortlist {
-    // TODO(rusty-bends-overhaul): Scratch HBM is disjoint from every bound logits span,
+    // TODO(proof #1217): Scratch HBM is disjoint from every bound logits span,
     // zero-initialized at load, and each prepared DAG runs only Stage 1 -> Stage 2 on TPC.
     pub(super) fn prepare(
         session: &mut DagSession,

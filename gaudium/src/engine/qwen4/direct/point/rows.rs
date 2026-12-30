@@ -41,7 +41,7 @@ impl Rows {
         Self::SIXTY_FOUR,
     ];
 
-    // TODO(rusty-bends-overhaul): Only the admitted widths have a checked contract. Every other count is refused.
+    // TODO(proof #1217): Only the admitted widths have a checked contract. Every other count is refused.
     pub(in crate::engine::qwen4::direct) fn new(rows: u64) -> Result<Self, String> {
         match rows {
             2 => Ok(Self::TWO),
@@ -92,7 +92,7 @@ macro_rules! rows {
 /// * `gaudium_moe_act` and `argmax_fwd_bf16` take one index-space member per
 ///   row, so one TPC owns each row.
 /// * `gather_fwd_bf16` reads a single token. Use [`embed`].
-// TODO(rusty-bends-overhaul): Each row contract differs from the one-row contract only in the row extent and grid.
+// TODO(proof #1217): Each row contract differs from the one-row contract only in the row extent and grid.
 pub(in crate::engine::qwen4::direct) fn contract(guid: &str, rows: Rows) -> Option<Program> {
     let one = super::contract(guid)?;
     match (guid, rows.get()) {
@@ -332,7 +332,7 @@ pub(in crate::engine::qwen4::direct) const RESIDUAL_ROW: u64 = 2 * 8192;
 /// A tensor starts on a cache line, so every token ID owns the first word of
 /// its own line in `ids`. `residual` is the dense `[8192, rows]` first
 /// residual. Its rows are already whole cache lines.
-// TODO(rusty-bends-overhaul): Row launches write pairwise disjoint residual rows and read pairwise disjoint token lines.
+// TODO(proof #1217): Row launches write pairwise disjoint residual rows and read pairwise disjoint token lines.
 pub(in crate::engine::qwen4::direct) fn embed(
     rows: Rows,
     table: Span,
@@ -354,7 +354,7 @@ pub(in crate::engine::qwen4::direct) fn embed_prompt(
     embed_lines(rows, table, ids, residual)
 }
 
-// TODO(rusty-bends-overhaul): count comes from Rows or the single prompt width.
+// TODO(proof #1217): count comes from Rows or the single prompt width.
 fn embed_lines(
     count: u64,
     table: Span,

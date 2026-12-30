@@ -12,7 +12,7 @@ use super::*;
 /// Trim cold scalar and draft variants by their actual command cost. Each
 /// class may temporarily exceed its share for a single large program or a
 /// pinned launch. The session remains the hard limit for every allocation.
-// TODO(rusty-bends-overhaul): charge each resident DAG once, and release only idle, unpinned, unspared victims.
+// TODO(proof #1217): charge each resident DAG once, and release only idle, unpinned, unspared victims.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn retain_program<K: Copy + Ord, V>(
     cache: &mut PreparedProgramCache<K, V>,

@@ -2,7 +2,7 @@
 //! trimming, and abort) operations on [`HostCache`].
 
 use crate::engine::qwen3::prefix_cache::{shared_rows, ImageId};
-use crate::verified::{
+use crate::decisions::{
     hc_abort, hc_begin_read, hc_begin_write, hc_continue_pick, hc_copy_whole, hc_end_write,
     hc_may_read, hc_may_restore, hc_pins, hc_read_done, hc_readable, hc_resumable,
     hc_resume_better, hc_resume_valid, hc_ring_cover_after_cut, hc_ring_due, hc_ring_serves,
@@ -164,7 +164,7 @@ impl HostCache {
     ) -> Option<SaveTarget> {
         // the entry this prompt continues: the one it shares the most whole tiles with
         // (`have`: those tiles, 0 while there is none), but none a file is still coming into
-        // TODO(rusty-bends-overhaul): the tokens of an incoming entry never change.
+        // TODO(proof #1217): the tokens of an incoming entry never change.
         let mut cont: Option<u64> = None;
         let mut have = 0u64;
         for (&id, e) in &self.entries {
@@ -370,7 +370,7 @@ impl HostCache {
     }
 
     /// The checksums of the rows of entry `id` from tile `from` on, taken as they were copied.
-    // TODO(rusty-bends-overhaul): a block has the checksum of its own copy, or none.
+    // TODO(proof #1217): a block has the checksum of its own copy, or none.
     pub fn sum_rows(&mut self, id: u64, from: u64, sums: impl Iterator<Item = Option<u64>>) {
         if let Some(e) = self.entries.get_mut(&id) {
             e.rows
@@ -487,7 +487,7 @@ impl HostCache {
     /// Drops the kept positions of entry `id` beyond `cap`, the ones nearest the start of the
     /// prompt first. Never the one after `keep_tiles` whole tiles (`hc_state_may_leave`), and none while
     /// a copy reads the entry: the next save into it drops them.
-    // TODO(rusty-bends-overhaul): the memory of a state is never given back while a restore reads it.
+    // TODO(proof #1217): the memory of a state is never given back while a restore reads it.
     pub fn trim_states(&mut self, id: u64, cap: u64, keep_tiles: u64) {
         let Some(e) = self.entries.get_mut(&id).filter(|e| hc_pins(e.life) == 0) else {
             return;

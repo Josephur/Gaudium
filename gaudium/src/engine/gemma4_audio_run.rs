@@ -3,7 +3,7 @@
 use super::G4aDims;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
-use crate::verified::{g4_lane, g4a_s1_row};
+use crate::decisions::{g4_lane, g4a_s1_row};
 
 /// The key scale of the attention: ln(1 + e) / ln 2 (the reference's `k_scale`).
 pub fn key_scale() -> f32 {

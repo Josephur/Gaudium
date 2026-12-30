@@ -26,7 +26,7 @@ impl Scratch {
         let keys = KV_CHUNK as u32;
         let slot = |j: u64| part(area, 2, j % 2);
         let half = |x: Span, j: u64| part(part(x, N * kv, j / 2)?, 2, j % 2);
-        // TODO(rusty-bends-overhaul): every score, probability and value
+        // TODO(proof #1217): every score, probability and value
         // covers the same page and head of the caches.
         let score = |group: Span, j: u64| -> Result<Call> {
             let h = (j / 2) % kv;

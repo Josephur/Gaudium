@@ -242,7 +242,7 @@ fn mode_marks(dir: &Path, marks: &mut Vec<(String, String, String)>) {
 /// A launch that selects a way of working by a shape or a flag is accepted by the Rust contract and
 /// has a pinned text even when the kernel no longer knows that way: the pins then belong to the other
 /// kernel. So the contract names the line of the kernel that knows it.
-// TODO(rusty-bends-overhaul): every way of working a contract admits is one its pinned kernel has.
+// TODO(proof #1217): every way of working a contract admits is one its pinned kernel has.
 #[test]
 fn every_mode_a_contract_admits_is_in_its_kernel_source() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

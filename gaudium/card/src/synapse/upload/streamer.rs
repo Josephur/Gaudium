@@ -99,7 +99,7 @@ impl ChunkHeads {
     }
 
     /// `staged` = the ring's copy of the piece of the slice that starts at `piece`.
-    // TODO(rusty-bends-overhaul): complete() only after the pieces covered [0, len) exactly once,
+    // TODO(proof #1217): complete() only after the pieces covered [0, len) exactly once,
     // in order; every head byte then equals the slice's byte at the same offset.
     pub fn feed(&mut self, piece: *const u8, staged: &[u8]) {
         let off = (piece as usize).wrapping_sub(self.src.0);

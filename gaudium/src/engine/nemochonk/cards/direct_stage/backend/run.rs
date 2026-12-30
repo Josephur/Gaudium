@@ -295,7 +295,7 @@ impl DirectStageBackend {
     /// Runs `f` with the borders and the scratch of writing steps in place of the tiles' own.
     /// Every program a step or a draft uses is compiled and run in here, so a tile that is half
     /// done keeps what it left in its scratch and its route words.
-    // TODO(rusty-bends-overhaul): no address a writing step writes lies in `arena.scratch`,
+    // TODO(proof #1217): no address a writing step writes lies in `arena.scratch`,
     // `arena.border_rx` or `arena.border_tx` of tiles, in the route words of a tile's programs, or
     // in the lane of the running tile.
     pub(in crate::engine::nemochonk::cards::direct_stage) fn with_step_memory<R>(
@@ -353,7 +353,7 @@ impl DirectStageBackend {
 
     /// Checked HBM span for transport border bank `bank` (`0` or `1`) in `border_banks_buf`
     /// (`buffer_id = 1`) when `world_size > 1`, falling back to `border_span` on single-card stages.
-    // TODO(rusty-bends-overhaul): every returned bank span lies strictly inside `border_banks_buf`
+    // TODO(proof #1217): every returned bank span lies strictly inside `border_banks_buf`
     // (`buffer_id = 1`) and passes proved `gaudium_base::rattle_bounds::checked_hbm`.
     pub(in crate::engine::nemochonk::cards::direct_stage) fn border_span_for_bank(
         &self,

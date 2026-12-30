@@ -25,10 +25,10 @@
 //!
 //! HTTP and HTTPS share the port (`--tls-cert`, `--tls-key`; see `conn.rs`): the first byte of a
 //! connection says which of the two the client speaks. With HTTPS served, a plain-HTTP request is
-//! answered or sent to HTTPS as `--tls-http` says (`verified/tls_listener.bend`, `ls_plain_act`),
+//! answered or sent to HTTPS as `--tls-http` says (`gaudium/decisions/src/tls_listener.rs`, `ls_plain_act`),
 //! and responses over TLS carry Strict-Transport-Security (`--hsts-max-age`).
 //!
-//! Single-card safety & verified core invariants:
+//! Single-card safety & decision crate invariants:
 //! - Uses `core::lifecycle::can_switch_resident_model` before switching resident models or parking.
 //! - Uses `core::lifecycle::RequestGuard` and `core::budget::SequenceBudget` per request.
 //! - Supports `--lazy` startup and `--idle-park` automatic card release so `/dev/accel/accel0` is
@@ -58,7 +58,7 @@ use crate::json::{self, JsonValue};
 use crate::model_spec::{ModelFamily, ModelSpec, SamplerDefaults};
 use crate::model_text::ModelText;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
-use crate::verified::{BackendState, CsState, ReqEvent};
+use crate::decisions::{BackendState, CsState, ReqEvent};
 use crate::vision::media::{DecodePass, MediaCounts, RequestMedia, VisionServe, NEVER_GONE};
 use crate::vision::VisionSpec;
 
@@ -255,7 +255,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
     let _answering = (!endless).then(|| state.fault_exit.answering());
 
     // Which routes need the API key: the route table (`routes.rs`) and the verified gate
-    // (`verified/route_auth.bend`). Closed by default: a route the table does not list needs it.
+    // (`gaudium/decisions/src/route_auth.rs`). Closed by default: a route the table does not list needs it.
     let key_ok = check_auth(&state.cfg, &req);
     if state.fault_exit.stopping().is_some() && !matches!(req.path.as_str(), "/health" | "/v1/health") {
         api_of(&req).error(&mut stream, 503, "server_error", fault_exit::STOPS);

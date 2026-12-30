@@ -236,7 +236,7 @@ pub struct Untaken {
 /// The request with a note for the model in place of every image, video and clip it does not take, and
 /// what the client is told; `None` when there is none. A chat may change its model and keep its media,
 /// so only one in the last user message refuses the request.
-// TODO(rusty-bends-overhaul): a part the model does not take is refused in the last user message and
+// TODO(proof #1217): a part the model does not take is refused in the last user message and
 // replaced by text everywhere else, so none reaches the template.
 pub fn without_untaken(body: &JsonValue, untaken: &Untaken) -> Result<Option<(JsonValue, Vec<String>)>, String> {
     let why = |p: &JsonValue| {

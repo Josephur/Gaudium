@@ -1241,7 +1241,7 @@ fn a_file_set_up_for_longer_texts_says_so_in_the_model_description() {
 #[test]
 fn qwen35_mtp_head_comes_from_the_model_or_a_matching_file_beside_it() {
     use super::qwen35;
-    use crate::verified::QgHead;
+    use crate::decisions::QgHead;
     let dir = temp_dir("qwen35mtp");
     let full = dir.join("model-full.gguf");
     let bare = dir.join("model-bare.gguf");
@@ -1526,7 +1526,7 @@ fn qwen35_moe_gguf_matches_the_checkpoint() {
     );
 
     let (gs, head) = qwen35::open_store(&gguf, false).unwrap();
-    assert!(crate::verified::qgm_has_head(head), "the GGUF carries its MTP block");
+    assert!(crate::decisions::qgm_has_head(head), "the GGUF carries its MTP block");
     let cs = SafetensorsStore::open(&dir).unwrap();
     let last = b.n_experts - 1;
     let sampled = |n: &str| match n.split_once(".mlp.experts.") {

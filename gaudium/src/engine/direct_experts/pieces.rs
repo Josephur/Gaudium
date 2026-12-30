@@ -68,7 +68,7 @@ const fn columns(k: u32) -> u32 {
 
 impl Experts {
     /// The experts, if [`PIECES`] pieces of both products are whole vectors and single tiles.
-    // TODO(rusty-bends-overhaul): Some => each piece of either product has a multiple of 128
+    // TODO(proof #1217): Some => each piece of either product has a multiple of 128
     // columns, fits one tile of 64 rows, and the pieces cover the columns exactly.
     pub(crate) fn new(hidden: u32, inter: u32, count: u32) -> Option<Self> {
         let whole = |n: u32, k: u32| n > 0 && n.is_multiple_of(128 * PIECES) && n / PIECES <= columns(k);
@@ -132,7 +132,7 @@ enum Part {
 
 impl Pieced {
     /// Slots of a list, rows of a slot, and lists.
-    // TODO(rusty-bends-overhaul): lists * slots slots hold every route table of `rows` rows over
+    // TODO(proof #1217): lists * slots slots hold every route table of `rows` rows over
     // the bank's experts.
     fn shape(self) -> [u64; 3] {
         match self.rows {
@@ -150,7 +150,7 @@ impl Pieced {
     /// Pieces a launch publishes the words of at once: the planners of few rows write those of the
     /// first ones themselves, and one launch does the next ones. `None` where every piece has a
     /// copy of its own, or the planner writes them all.
-    // TODO(rusty-bends-overhaul): a publisher writes at most 64 words, and the publishers of a pass
+    // TODO(proof #1217): a publisher writes at most 64 words, and the publishers of a pass
     // write the words of its products once.
     fn together(self) -> Option<u64> {
         match self.rows {
@@ -173,7 +173,7 @@ impl Pieced {
 
     /// Whether `patched` descriptors that took a word and `skipped` ones that an empty slot left
     /// out are those of `passes` passes.
-    // TODO(rusty-bends-overhaul): the six products of a pass use the same slots, at least one a
+    // TODO(proof #1217): the six products of a pass use the same slots, at least one a
     // route of a row and at most one a route of the pass.
     pub(crate) fn ran(self, passes: u64, patched: u64, skipped: u64) -> bool {
         let products = passes * 2 * u64::from(PIECES);
@@ -228,7 +228,7 @@ impl Pieced {
 
     /// The steps of the pass, each with the earlier ones it waits for. The routed products take the
     /// words from byte `offset` of `storage` on, in the order of the steps.
-    // TODO(rusty-bends-overhaul): the steps issue `descriptors` routed descriptors, and descriptor
+    // TODO(proof #1217): the steps issue `descriptors` routed descriptors, and descriptor
     // n reads word n from `offset` on, which a step it waits for has written.
     pub(crate) fn lower(self, l: &Layer, storage: Span, offset: u64) -> Result<Vec<(Step, Vec<usize>)>> {
         let e = self.experts;

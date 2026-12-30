@@ -28,7 +28,7 @@ fn outputs(weights: &[u8], x: &[f64]) -> Vec<f64> {
 }
 
 /// The power of two that puts the usual size `size` into [1/2, 1).
-// TODO(rusty-bends-overhaul): the result and its inverse are normal BF16 powers of two.
+// TODO(proof #1217): the result and its inverse are normal BF16 powers of two.
 fn scale(size: f64) -> Result<f32, String> {
     let k = -size.log2().floor() - 1.0;
     if !size.is_finite() || size <= 0.0 || k.abs() > 60.0 {

@@ -16,7 +16,7 @@ use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::safetensors::SafetensorsStore;
-use crate::verified::ikv_side;
+use crate::decisions::ikv_side;
 use crate::vision::preprocess::{PreparedImage, RgbImage};
 use crate::vision::{ImageProcessor, VisionSpec};
 
@@ -303,7 +303,7 @@ pub fn tile_grid(width: usize, height: usize, tile: u64) -> (u64, u64) {
 
 /// The `(width, height)` an image is tiled at: its own size, as the processor takes it, when its
 /// tiles fit `vs.max_pixels`; else the largest size of the same shape whose tiles do.
-// TODO(rusty-bends-overhaul): the tiles of fitted_size hold <= max(max_pixels, one tile) pixels,
+// TODO(proof #1217): the tiles of fitted_size hold <= max(max_pixels, one tile) pixels,
 // and an image that already fits keeps its size.
 pub fn fitted_size(width: usize, height: usize, vs: &VisionSpec) -> (usize, usize) {
     let tile = vs.patch * vs.merge;

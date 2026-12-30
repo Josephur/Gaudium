@@ -59,7 +59,7 @@ impl Parts {
         }
     }
 
-    // TODO(rusty-bends-overhaul): moving time between parts keeps their sum.
+    // TODO(proof #1217): moving time between parts keeps their sum.
     pub(super) fn split(&mut self, from: Phase, to: Phase, time: Duration, t: Instant) {
         if let Some((p, _)) = self.now {
             self.mark(p, t);
@@ -69,7 +69,7 @@ impl Parts {
         self.spent[to as usize] += time;
     }
 
-    // TODO(rusty-bends-overhaul): the parts of a step add up to the time since the step before.
+    // TODO(proof #1217): the parts of a step add up to the time since the step before.
     pub(super) fn step(&mut self, t: Instant) -> Option<[f64; 4]> {
         let marked = self.marked;
         self.mark(Phase::Other, t);

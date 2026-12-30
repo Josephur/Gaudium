@@ -68,7 +68,7 @@ def facts(settings):
     return {k: v for k, v in (item.split("=", 1) for item in settings.split("\t")) if k != "prewarm"}
 
 
-# TODO(rusty-bends-overhaul): every order of a round comes from one control, under engine settings the runner can compare.
+# TODO(proof #1217): every order of a round comes from one control, under engine settings the runner can compare.
 def same_settings(info, others, session=None):
     """The engine settings the captures of one round share. `session` names a loaded engine's, if known."""
     own = info.get("settings")

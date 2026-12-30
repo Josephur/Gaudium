@@ -73,7 +73,7 @@ directory from `GAUDI_CARDLOCK_DIR`, else from the live directory it is given, e
 
 **P6. The server yields, the queue never takes.** Nothing is ever taken from a holder. The
 server gives the card back by its own rules, which are a verified state machine
-(`gaudium/verified/card_share.bend`):
+(`gaudium/decisions/src/card_share.rs`):
 
 - never while a request runs or a model loads;
 - with a job waiting, after `--idle-yield` seconds without a request; once the oldest waiting job
@@ -158,8 +158,8 @@ started to load on goes back at once.
 
 ## 6. What is verified and what is not
 
-The server's membership state machine and its idle rules are Bend functions with laws
-(`gaudium/verified/card_share.bend`): it opens the device only after a grant, leaves the queue
+The server's membership state machine and its idle rules are decision functions
+(`gaudium/decisions/src/card_share.rs`): it opens the device only after a grant, leaves the queue
 only after a confirmed release, never releases mid-request or mid-load, yields only to a waiter,
 an explicit park or the long idle limit, lets `hold` win over idle rules, and leaves the queue
 when nobody needs the card. The queue tool is a shell program with its own tests; the control

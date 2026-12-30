@@ -4,7 +4,7 @@
 use super::bits::Bits;
 
 /// Splits a packet into its frames. One without an index is a frame.
-// TODO(rusty-bends-overhaul): the frames lie one behind the other inside the packet.
+// TODO(proof #1217): the frames lie one behind the other inside the packet.
 pub(super) fn frames(packet: &[u8]) -> Result<Vec<&[u8]>, String> {
     let Some(&mark) = packet.last() else { return Ok(Vec::new()) };
     let (count, wide) = (usize::from(mark & 7) + 1, usize::from(mark >> 3 & 3) + 1);

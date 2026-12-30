@@ -23,7 +23,7 @@ pub(super) fn temperature_taken(t: f64) -> bool {
 }
 
 /// The fields of the request `val`; `own` are the model's where it names none.
-// TODO(rusty-bends-overhaul): every value returned is finite and inside its range, so no draw of an
+// TODO(proof #1217): every value returned is finite and inside its range, so no draw of an
 // engine refuses it.
 pub(super) fn parse(val: &JsonValue, own: &SamplerDefaults) -> Result<Sampling, String> {
     let number = |key: &str, range: &str, taken: fn(f64) -> bool| match val.get(key).and_then(JsonValue::as_f64) {

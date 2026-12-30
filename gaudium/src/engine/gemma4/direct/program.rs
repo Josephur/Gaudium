@@ -265,7 +265,7 @@ impl<'a> Emit<'a> {
 
     /// The cast of a dense product's input to FP8, by factor `slot` of `layer`: none for a BF16
     /// matrix, and none behind the last layer, whose output the readout reads.
-    // TODO(rusty-bends-overhaul): the rows a layer's FP8 matrices multiply are FP8, cast by that
+    // TODO(proof #1217): the rows a layer's FP8 matrices multiply are FP8, cast by that
     // layer's own factor, and every other row is bf16.
     fn cast(&self, layer: usize, slot: u32) -> Option<Cast> {
         let w = self.m.layers.get(layer)?;
@@ -480,7 +480,7 @@ impl<'a> Emit<'a> {
     /// `nch` chunks of a global layer's attention from chunk `first`: scores, weights, and each
     /// chunk's partial output and statistics. The scores and weights use the leading batches of
     /// buffer pair `slot`.
-    // TODO(rusty-bends-overhaul): chunk c of the cache meets score, weight, partial and statistics
+    // TODO(proof #1217): chunk c of the cache meets score, weight, partial and statistics
     // batches of its own; partials and statistics are indexed by the chunk, not by the program.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chunks(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, nch: u32) -> Result<()> {
@@ -494,7 +494,7 @@ impl<'a> Emit<'a> {
     /// other. Each kv head's weights are a launch of their own, or one for each row block its scores
     /// were made in, and so are its values: a chunk may rewrite a buffer only where its write covers
     /// all that the chunk before it there read at once.
-    // TODO(rusty-bends-overhaul): chunk i uses pair i % 2, and is scored only after chunk i - 2's
+    // TODO(proof #1217): chunk i uses pair i % 2, and is scored only after chunk i - 2's
     // weights are gathered.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chunk_run(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, count: u32) -> Result<()> {
@@ -562,7 +562,7 @@ impl<'a> Emit<'a> {
 
     /// The weights of `heads` kv heads from `head` on, for `nch` chunks from `first`: every head
     /// when the launch takes several chunks. `[block, blocks]`: of one head, only that part of its rows.
-    // TODO(rusty-bends-overhaul): the blocks of a head cover its rows once, and each holds whole query
+    // TODO(proof #1217): the blocks of a head cover its rows once, and each holds whole query
     // heads (a multiple of `n` rows), so a row's position in the pass is its place in the block mod `n`.
     #[allow(clippy::too_many_arguments)]
     fn weigh(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, [first, nch]: [u32; 2], [head, heads]: [u32; 2], [block, blocks]: [u32; 2], slot: usize) -> Result<()> {
@@ -635,7 +635,7 @@ impl<'a> Emit<'a> {
     /// How `n` rows of `layer` put their chunks together. A prompt tile over FP8 values works in halves
     /// of 256 channels, where the matrix engine takes all its rows in one activation; a step's few
     /// rows take one activation over the whole width.
-    // TODO(rusty-bends-overhaul): the partials of a pass and their merge have one form.
+    // TODO(proof #1217): the partials of a pass and their merge have one form.
     fn merge_of(&self, layer: usize, n: u32) -> Merge {
         match self.m.layers[layer].kv8 {
             None => Merge::Plain,
@@ -834,7 +834,7 @@ impl<'a> Emit<'a> {
     /// residual stream in front of them, its norm and the row's per-layer inputs.
     ///
     /// [`Tail`]: super::plan::Tail
-    // TODO(rusty-bends-overhaul): the layers behind a tile's units read, for its last row, what
+    // TODO(proof #1217): the layers behind a tile's units read, for its last row, what
     // units that ran every layer would have left them.
     pub(crate) fn resume(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32) -> Result<()> {
         p.mark("last row");
@@ -886,7 +886,7 @@ impl<'a> Emit<'a> {
             p.push(op, &[l.embed.span, id], &[out]);
         }
         // (a launch may wait for 64 others: the rows of many lanes are more gathers than that)
-        // TODO(rusty-bends-overhaul): the blocks hold every row once.
+        // TODO(proof #1217): the blocks hold every row once.
         for first in (0..n).step_by(BLOCK as usize) {
             let rows = BLOCK.min(n - first);
             let block = |s: Span| part(s, u64::from(first) * row, u64::from(rows) * row);
@@ -916,7 +916,7 @@ impl<'a> Emit<'a> {
     /// Pass `i` of the drafter over the first `nch` chunks of the target's cache: from input row
     /// `i` to the draft in token line `i + 1` and input row `i + 1`. Pass 0 makes its own input,
     /// from token line 0 and the verified row the host selects.
-    // TODO(rusty-bends-overhaul): pass i reads input row i, which one program wrote whole, and
+    // TODO(proof #1217): pass i reads input row i, which one program wrote whole, and
     // writes token line i + 1 and input row i + 1; it writes no byte of the target's caches.
     pub(crate) fn draft(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, nch: u32) -> Result<()> {
         let n = STEP_ROWS;
@@ -948,7 +948,7 @@ impl<'a> Emit<'a> {
         }
         let first = &dr.acts[0];
         // (each lane's row comes from two launches, and an operation waits for 64 others at most)
-        // TODO(rusty-bends-overhaul): the blocks hold every lane once.
+        // TODO(proof #1217): the blocks hold every lane once.
         let (inputs, to) = (dr.inputs(i)?, self.drafter(dr).hidden(first.x[0], lanes)?);
         for lane in (0..lanes).step_by(BLOCK as usize) {
             let rows = BLOCK.min(lanes - lane);
@@ -983,7 +983,7 @@ impl<'a> Emit<'a> {
 /// program holds layers on both sides of a prompt's [`Tail`].
 ///
 /// [`Tail`]: super::plan::Tail
-// TODO(rusty-bends-overhaul): the groups cover every layer exactly once, in order, and none holds
+// TODO(proof #1217): the groups cover every layer exactly once, in order, and none holds
 // two global layers.
 pub(crate) fn groups(d: &crate::engine::gemma4::G4Dims) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
@@ -1011,7 +1011,7 @@ pub(crate) enum Unit {
     Tail { layer: usize },
 }
 
-// TODO(rusty-bends-overhaul): with the second tile one unit behind the first, a layer's keys and
+// TODO(proof #1217): with the second tile one unit behind the first, a layer's keys and
 // values of the first tile are written before the second tile's rows read them, and the global
 // buffers are never held by both.
 pub(crate) fn units(d: &crate::engine::gemma4::G4Dims) -> Vec<Unit> {
@@ -1029,20 +1029,20 @@ pub(crate) fn units(d: &crate::engine::gemma4::G4Dims) -> Vec<Unit> {
 }
 
 /// The chunks a program must hold to run position `pos`.
-// TODO(rusty-bends-overhaul): chunks_of(pos) * CHUNK > pos.
+// TODO(proof #1217): chunks_of(pos) * CHUNK > pos.
 pub(crate) const fn chunks_of(pos: u32) -> u32 {
     pos / CHUNK + 1
 }
 
 /// The counts of [`direct_spare::sizes`](crate::engine::direct_spare::sizes) that serve every step alone: each doubling, and the load's own.
-// TODO(rusty-bends-overhaul): coarse(c) is a subset of sizes(c) that ends with c.
+// TODO(proof #1217): coarse(c) is a subset of sizes(c) that ends with c.
 pub(crate) fn coarse(chunks: u32) -> Vec<u32> {
     (0..).map(|i| 1 << i).take_while(|&w| w < chunks).chain([chunks]).collect()
 }
 
 /// The runs that cover chunks `1..nch` in order, from `by_first[c - 1]`, the runs a load has from
 /// chunk `c` on by their length. `None` when they leave a chunk out.
-// TODO(rusty-bends-overhaul): the runs cover 1..nch once each, in order.
+// TODO(proof #1217): the runs cover 1..nch once each, in order.
 pub(crate) fn chunk_runs<T>(by_first: &[ByWidth<T>], nch: u32) -> Option<Vec<&T>> {
     let (mut c, mut out) = (1, Vec::new());
     while c < nch {

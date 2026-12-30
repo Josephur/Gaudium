@@ -49,8 +49,8 @@ pub enum SpecMethod {
 
 impl SpecMethod {
     /// The drafter the lane rule judges (`ln_lane_kind`).
-    pub fn lane_kind(&self) -> crate::verified::DraftKind {
-        use crate::verified::DraftKind;
+    pub fn lane_kind(&self) -> crate::decisions::DraftKind {
+        use crate::decisions::DraftKind;
         match self {
             SpecMethod::DSpine { .. } => DraftKind::DkDSpine,
             SpecMethod::DFlash2 { .. } => DraftKind::DkDFlash2,

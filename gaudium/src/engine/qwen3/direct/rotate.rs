@@ -95,7 +95,7 @@ impl Reader for Tiles<'_, '_> {
 }
 
 /// The rows of a prompt of `len` tokens that cards read together. Every card counts the same.
-// TODO(rusty-bends-overhaul): they end in front of the prompt's last row, where one card also ends a tile,
+// TODO(proof #1217): they end in front of the prompt's last row, where one card also ends a tile,
 // with the state in the bank a kept position has it in.
 fn shared(len: usize, context: usize, early: bool) -> usize {
     let rows = len.saturating_sub(1).min(context) / BOTH * BOTH;
@@ -110,7 +110,7 @@ pub(super) fn read(owner: &mut Runner<'_>, relay: &mut Relay, prompt: &[u32], dr
     if rows == 0 {
         return Ok(if who.goes_on { Read::Alone } else { Read::Elsewhere });
     }
-    // TODO(rusty-bends-overhaul): every card leaves out the context of the same rows, all of which rows of
+    // TODO(proof #1217): every card leaves out the context of the same rows, all of which rows of
     // these blocks overwrite.
     let from = if drafts { super::runtime::skipped_context(owner.draft_ring(), rows) } else { 0 };
     let before = owner.leave_out(from);

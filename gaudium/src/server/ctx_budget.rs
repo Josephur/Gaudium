@@ -52,7 +52,7 @@ impl CtxBudget {
     /// K/V chunks as before); several split it evenly in whole K/V chunks, so their sum never
     /// exceeds the budget. A budget too small for one chunk per slot is refused with a setting
     /// that works (or without a numeric target when `slots * KV_CHUNK` exceeds `u64::MAX`).
-    // TODO(rusty-bends-overhaul): slots > 1 => per_slot is a positive multiple of KV_CHUNK and
+    // TODO(proof #1217): slots > 1 => per_slot is a positive multiple of KV_CHUNK and
     // per_slot * slots <= total; slots <= 1 => per_slot == total.
     pub(crate) fn per_slot(self) -> Result<u64, String> {
         match self.split() {

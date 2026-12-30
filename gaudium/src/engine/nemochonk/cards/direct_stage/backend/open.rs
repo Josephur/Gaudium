@@ -169,7 +169,7 @@ impl DirectStageBackend {
             return Err(format!("stage {}: tiles of {} rows need firmware with compact reports", arena.rank, arena.border_rows));
         }
         // (a worker did this first; the checks that open a stage in their own process come here directly)
-        // TODO(rusty-bends-overhaul): no stage opens its card while a call may be in Rattle, whoever opens it.
+        // TODO(proof #1217): no stage opens its card while a call may be in Rattle, whoever opens it.
         crate::engine::nemochonk::cards::lossless::authenticate(&formats, kernels_dir)?;
         let packed = if arena.packed_join.is_some() {
             crate::engine::nemochonk::cards::lossless::prepare_stage(&arena, &spec, model_dir)?
@@ -384,7 +384,7 @@ impl DirectStageBackend {
                 stage_order.require_inside(arena.rank, inside, expert_blocks)?;
             }
             let drafter_layers = arena.mtp.as_ref().filter(|_| formats.mtp_v2_experts).map_or(0, |(_, mp)| mp.layers.len());
-            // TODO(rusty-bends-overhaul): every uploaded drafter layer has its V2 plan when they were
+            // TODO(proof #1217): every uploaded drafter layer has its V2 plan when they were
             // asked for; the drafter never quietly runs in the format of the file.
             if report.mtp_v2_plans.len() != drafter_layers {
                 return Err(format!(
@@ -642,7 +642,7 @@ impl DirectStageBackend {
             steps_in_tile: Vec::new(),
         };
 
-        // TODO(rusty-bends-overhaul): a load that fails behind the open closes its session and tells how that ended.
+        // TODO(proof #1217): a load that fails behind the open closes its session and tells how that ended.
         if let Err(e) = backend.start() {
             return Err(direct_owner::load_failed(e, backend.drain_and_close()));
         }
@@ -698,7 +698,7 @@ impl DirectStageBackend {
 // Discover the merge kernels through the real indexer lowering. This scan is
 // never bound or submitted. Two rows cross the first merge boundary, and three
 // chunks cover both short and long score modes without sizing work for 1M keys.
-// TODO(rusty-bends-overhaul): discovery touches no lane data and only stages authenticated kernels for an owned indexer cache.
+// TODO(proof #1217): discovery touches no lane data and only stages authenticated kernels for an owned indexer cache.
 fn indexer_pins(
     geom: DsaGeometry,
     cache: DsaLayerCache,

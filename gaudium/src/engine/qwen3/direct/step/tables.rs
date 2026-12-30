@@ -38,7 +38,7 @@ impl Tables {
     }
 
     /// Counts the tables of `parts` if the pool still holds them all.
-    // TODO(rusty-bends-overhaul): the tables of the programs counted never exceed the pool, and
+    // TODO(proof #1217): the tables of the programs counted never exceed the pool, and
     // those of `parts` are counted all or none.
     pub(super) fn fit<'a>(&mut self, parts: impl IntoIterator<Item = &'a Section>) -> Result<bool> {
         let mut all = self.clone();

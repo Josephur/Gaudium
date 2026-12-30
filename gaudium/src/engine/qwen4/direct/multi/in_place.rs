@@ -71,7 +71,7 @@ struct Heads {
 
 impl Heads {
     /// Bytes a chunk takes: its scores, probabilities and values.
-    // TODO(rusty-bends-overhaul): every part is a whole number of cache lines.
+    // TODO(proof #1217): every part is a whole number of cache lines.
     const fn chunk_parts(self) -> [u64; 3] {
         let rows = self.rows * self.kv;
         [rows * KV_CHUNK * 4, rows * KV_CHUNK * 2, KV_CHUNK * self.kv * self.width * 2]
@@ -97,7 +97,7 @@ impl Heads {
     }
     /// Chunks a step of `t` rows reads in place for less than the gather takes, which costs the
     /// same at every depth.
-    // TODO(rusty-bends-overhaul): the result depends on the geometry only, so every load of one
+    // TODO(proof #1217): the result depends on the geometry only, so every load of one
     // configuration switches at the same position.
     #[cfg(test)]
     const fn worth(self, t: u64) -> u64 {
@@ -105,7 +105,7 @@ impl Heads {
         copied * GATHER_COST / (self.rows * self.kv * KV_CHUNK * SCORE_COST)
     }
     /// The most chunks one program of this step holds in `space` bytes of workspace.
-    // TODO(rusty-bends-overhaul): the parts of chunks(space) chunks and of the rows fit `space`, the
+    // TODO(proof #1217): the parts of chunks(space) chunks and of the rows fit `space`, the
     // fold waits for at most FAN_IN results, its cursor being the host's, and the positions are one
     // product.
     const fn chunks(self, space: u64) -> u64 {
@@ -120,7 +120,7 @@ impl Heads {
 }
 
 /// `rows` rows of `heads` heads, a box to a core.
-// TODO(rusty-bends-overhaul): the boxes cover every row of every head once, at most one a core,
+// TODO(proof #1217): the boxes cover every row of every head once, at most one a core,
 // and an even `by` keeps the row pairs of the fold whole.
 fn space(rows: u32, heads: u32, by: u32) -> IndexSpace {
     replay::split([rows, heads], [rows.div_ceil(replay::CORES).next_multiple_of(by), heads])
@@ -138,7 +138,7 @@ fn dims<const N: usize>(t: &Tensor) -> [u32; N] {
 
 /// The masked softmax of a row tile: scores, cursor, mask, probabilities, statistics. Words: rows of
 /// the step and the most positions a row may see and still read no mask.
-// TODO(rusty-bends-overhaul): the chunks start on multiples of their length inside the masks, and
+// TODO(proof #1217): the chunks start on multiples of their length inside the masks, and
 // the rows are whole query heads of the step.
 fn softmax_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([scores, _, mask, probs, _], &[t, dense]) = (a, s) else { return Err(PacketError::Job) };
@@ -153,7 +153,7 @@ const SOFTMAX_OPS: &[Operand] = &[Input(F32), Input(I32), Input(I32), Output(Bf1
 
 /// [`softmax_fits`] with the plan of [`plan_fits`] behind the mask: the scores a row picked move into
 /// few vectors, the exponential and the sum run over those.
-// TODO(rusty-bends-overhaul): the plan covers every page of 128 positions of the program.
+// TODO(proof #1217): the plan covers every page of 128 positions of the program.
 fn packed_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let (&[scores, cursor, mask, plan, probs, stats], &[t, _]) = (a, s) else { return Err(PacketError::Job) };
     softmax_fits(&[scores, cursor, mask, probs, stats], s, g)?;
@@ -168,7 +168,7 @@ const PACKED_OPS: &[Operand] = &[Input(F32), Input(I32), Input(I32), Input(I32),
 
 /// Where [`PACKED`] puts the scores a row picked: picked blocks, cursor, plan. Word: the most
 /// positions a row may see and have no picks written.
-// TODO(rusty-bends-overhaul): every row of the step has its plan written, by one core.
+// TODO(proof #1217): every row of the step has its plan written, by one core.
 fn plan_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([picks, _, plan], &[dense]) = (a, s) else { return Err(PacketError::Job) };
     let ([_, groups, t], [_, vectors, rows]) = (dims::<3>(picks), dims::<3>(plan));
@@ -185,7 +185,7 @@ fn plan_space(t: u32) -> IndexSpace {
 
 /// The first values of the cache with each head in one piece. Word: the shift of a position to its
 /// chunk.
-// TODO(rusty-bends-overhaul): the copy holds whole chunks that the cache has.
+// TODO(proof #1217): the copy holds whole chunks that the cache has.
 fn values_fit<const CODES: bool>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([cache, flat], &[shift]) = (a, s) else { return Err(PacketError::Job) };
     let ([width, chunk, planes], [_, all, heads]) = (dims::<3>(cache), dims::<3>(flat));
@@ -207,7 +207,7 @@ fn values_space(positions: u32, heads: u32) -> IndexSpace {
 
 /// The sums over their rows' statistics: sums, statistics, cursor, output. Words: rows of the step and
 /// the shift of a position to its program's length (one chunk to this kernel).
-// TODO(rusty-bends-overhaul): the sums and the statistics hold one chunk.
+// TODO(proof #1217): the sums and the statistics hold one chunk.
 fn fold_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([parts, _, _, out], &[t, shift]) = (a, s) else { return Err(PacketError::Job) };
     let ([width, rows, slots], [_, _, heads]) = (dims::<3>(parts), dims::<3>(out));
@@ -264,7 +264,7 @@ type Labelled = (String, Work);
 const ORDERED: u64 = 8;
 
 /// How many positions of a context of `max_ctx` add in the order of the cache.
-// TODO(rusty-bends-overhaul): a multiple of KV_CHUNK inside the context, the smaller of the context
+// TODO(proof #1217): a multiple of KV_CHUNK inside the context, the smaller of the context
 // and ORDERED chunks for every load.
 pub(super) const fn positions(max_ctx: u64) -> u64 {
     let all = max_ctx / KV_CHUNK;
@@ -280,7 +280,7 @@ pub(super) fn holds(p: &RowsPlan, positions: u64) -> Result<bool> {
 
 /// Adds the kernels of every attention form of a load that reads `positions` in place to those of
 /// the step of `p`.
-// TODO(rusty-bends-overhaul): the library holds every kernel of every program the load prepares.
+// TODO(proof #1217): the library holds every kernel of every program the load prepares.
 pub(super) fn add_kernels(lib: &mut Library, p: &RowsPlan, positions: u64, dir: &Path) -> Result<()> {
     let forms = if p.rows > 8 { reaches(p, positions) } else { super::live::step_forms(p, positions)? };
     let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA)?;
@@ -299,7 +299,7 @@ pub(super) fn add_kernels(lib: &mut Library, p: &RowsPlan, positions: u64, dir: 
 /// one that reaches all of them, without which none is any use, the gather for the [`front`] of the
 /// context, which keeps the positions behind them as fast as without, and shorter ones, which leave
 /// out the chunks a step does not reach yet.
-// TODO(rusty-bends-overhaul): the first form serves every step that ends inside `positions`.
+// TODO(proof #1217): the first form serves every step that ends inside `positions`.
 pub(super) fn reaches(p: &RowsPlan, positions: u64) -> Vec<Reach> {
     let mut chunks = std::iter::successors(Some(positions / KV_CHUNK), |n| Some(n / 2))
         .take_while(|&n| n > 0)
@@ -315,7 +315,7 @@ const fn front_chunks(rows: u64) -> u64 {
 }
 
 /// The workspace those chunks take: two K/V heads with eight query heads each.
-// TODO(rusty-bends-overhaul): Heads::chunks of these bytes is at least front_chunks(rows).
+// TODO(proof #1217): Heads::chunks of these bytes is at least front_chunks(rows).
 pub(super) const fn front_bytes(rows: u64) -> u64 {
     let heads = Heads { t: rows, rows: 8 * rows, kv: 2, width: 256 };
     let ([scores, probs, values], [sums, stats, plan]) = (heads.chunk_parts(), heads.row_parts());
@@ -326,7 +326,7 @@ pub(super) const fn front_bytes(rows: u64) -> u64 {
 /// first ones in place instead. A step pays for all positions of the front whatever its rows, and for
 /// its groups by the row: measured, 1 and 2 rows gain up to 4,096 positions, 4 rows up to 8,192 and 8
 /// rows up to 16,384.
-// TODO(rusty-bends-overhaul): the front is whole chunks inside `positions`, and its scores,
+// TODO(proof #1217): the front is whole chunks inside `positions`, and its scores,
 // probabilities and values fit the workspace of the groups it leaves unused.
 pub(super) fn front_of(p: &RowsPlan, positions: u64) -> Result<Reach> {
     let [model, scratch, id_lines, _] = step_spans(p, ROUTE_ARENA)?;
@@ -404,7 +404,7 @@ impl Bound<'_> {
 impl Attention {
     /// Scores, probabilities, values, sums and statistics of all rows. The plan of a packed softmax follows
     /// them ([`Self::plan`]).
-    // TODO(rusty-bends-overhaul): the parts are disjoint and end inside the workspace.
+    // TODO(proof #1217): the parts are disjoint and end inside the workspace.
     fn parts(&self) -> Result<[Span; 5]> {
         let ([scores, probs, values], [sums, stats, _]) = (self.heads.chunk_parts(), self.heads.row_parts());
         let mut at = 0;
@@ -479,7 +479,7 @@ impl Attention {
     }
 
     /// The plan of all rows: a vector with their bins, then one for each [`PLAN_REACH`] positions.
-    // TODO(rusty-bends-overhaul): the plan starts behind the other parts and ends inside the workspace.
+    // TODO(proof #1217): the plan starts behind the other parts and ends inside the workspace.
     fn plan(&self) -> Result<Tensor> {
         let vectors = 1 + (self.chunks * KV_CHUNK).div_ceil(PLAN_REACH);
         let at = self.parts()?.iter().map(|s| s.bytes()).sum();

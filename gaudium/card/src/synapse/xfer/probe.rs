@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::hostmem::AnonMap;
 use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::SynapseError;
-use crate::verified::{
+use crate::decisions::{
     hc_budget_fits, xf_probe_dev_off, xf_probe_host_need, xf_probe_span, xf_probe_span_fits,
     xf_slice_fits, xf_slice_off,
 };
@@ -149,7 +149,7 @@ pub(super) fn probe_admission(
 /// directions for two kinds of pinned memory and several command sizes, the host copy alone,
 /// and whole copies through the ring. `gib`: device bytes used, in GiB.
 pub fn probe(gib: u64) -> Result<(), String> {
-    use crate::verified::HbmCat;
+    use crate::decisions::HbmCat;
     let gib = gib.clamp(1, 16);
     let bytes = gib << 30;
     // the host-copy test at the end: two buffers of this size

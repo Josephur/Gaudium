@@ -1,4 +1,4 @@
-//! Safe Rust Shell wrappers around the build-time verified Bend 2 core (`verified/*.bend`).
+//! Wrappers around the decision crate (`gaudium/decisions/src/`).
 
 pub mod a2ui;
 pub mod batch;

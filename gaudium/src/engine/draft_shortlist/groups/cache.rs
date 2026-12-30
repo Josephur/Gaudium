@@ -28,7 +28,7 @@ pub(crate) struct Times {
     pub cache: f64,
 }
 
-// TODO(rusty-bends-overhaul): a repeated key names the same source, format, grouping recipe, tile layout and ordered vocabulary.
+// TODO(proof #1217): a repeated key names the same source, format, grouping recipe, tile layout and ordered vocabulary.
 impl Table {
     pub(crate) fn new(
         dir: &Path,
@@ -75,7 +75,7 @@ impl Table {
 
     /// Reserve one thread to reload. On a miss, split the stage's workers
     /// between building the table and packing the remaining weights.
-    // TODO(rusty-bends-overhaul): with one worker run sequentially, otherwise reserve at least one for each producer.
+    // TODO(proof #1217): with one worker run sequentially, otherwise reserve at least one for each producer.
     pub(crate) fn workers(&self, fair: usize) -> usize {
         // A private table next to a shared checkpoint can exist but be
         // unreadable to this process. Reserve packing workers in that case.
@@ -90,7 +90,7 @@ impl Table {
         self.load_from(raw, threads, File::open(&self.path))
     }
 
-    // TODO(rusty-bends-overhaul): never replace a private table or accept an invalid readable table.
+    // TODO(proof #1217): never replace a private table or accept an invalid readable table.
     fn load_from(
         &self,
         raw: &[u8],
@@ -194,7 +194,7 @@ impl Table {
         result
     }
 
-    // TODO(rusty-bends-overhaul): allocate only plan-bounded payloads and return only an exact, fully checked table.
+    // TODO(proof #1217): allocate only plan-bounded payloads and return only an exact, fully checked table.
     fn read(&self, mut file: File, mut hash: Sha256) -> io::Result<PackedGroups> {
         let mut header = [0u8; 44];
         file.read_exact(&mut header)?;
@@ -234,7 +234,7 @@ impl Table {
         Ok(packed)
     }
 
-    // TODO(rusty-bends-overhaul): the table names contiguous in-bounds group tiles and every token occupies exactly one row.
+    // TODO(proof #1217): the table names contiguous in-bounds group tiles and every token occupies exactly one row.
     fn index(&self, packed: &mut PackedGroups) -> io::Result<()> {
         let [_, _, counts, table, _, meta] = &packed.parts;
         let shape = self.plan.shape;

@@ -5,8 +5,8 @@
 //!   `request` event it published;
 //! - `POST /v1/streams/lookup`: the streamed replies that are still being written.
 //!
-//! The table only reports. Nothing in the server reads it to decide anything, so it stays in the
-//! Rust shell (AGENTS.md section 3a: telemetry that is only reported). It holds no prompt or reply
+//! The table only reports. Nothing in the server reads it to decide anything, so it needs
+//! no proof. It holds no prompt or reply
 //! text: only what the `request` events of `/gaudium/events` already carry.
 //!
 //! A request is entered when it is accepted (its `queued` event) and counts as running until its

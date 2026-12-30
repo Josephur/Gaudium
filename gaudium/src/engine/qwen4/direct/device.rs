@@ -47,7 +47,7 @@ enum Pool {
     Weights,
 }
 
-// TODO(rusty-bends-overhaul): An allocation fits its pool at the same offset in both address spaces.
+// TODO(proof #1217): An allocation fits its pool at the same offset in both address spaces.
 fn validate_buffer(pool: PoolInfo, b: Buffer, align: u64, kind: Pool) -> Result<()> {
     let va = b.info.device_address;
     let off = va
@@ -119,7 +119,7 @@ fn open_result(open: impl FnOnce() -> i32) -> (i32, i32) {
     (fd, code)
 }
 
-// TODO(rusty-bends-overhaul): each attempt requires a live grant, and only -1 with fresh ENOMEM allows another.
+// TODO(proof #1217): each attempt requires a live grant, and only -1 with fresh ENOMEM allows another.
 fn open_with_retry(
     mut verify: impl FnMut() -> Result<()>,
     mut open: impl FnMut() -> (i32, i32),
@@ -286,7 +286,7 @@ impl Context {
         Ok(b)
     }
 
-    // TODO(rusty-bends-overhaul): Never reuse or release a mapping while its completion is pending.
+    // TODO(proof #1217): Never reuse or release a mapping while its completion is pending.
     fn drain(&mut self) -> Result<()> {
         let Some((cg, target)) = self.pending else {
             return Ok(());
@@ -358,7 +358,7 @@ struct Queue {
     counter: u64,
 }
 
-// TODO(rusty-bends-overhaul): One padded CCB leaves a fetch of headroom even across wrap.
+// TODO(proof #1217): One padded CCB leaves a fetch of headroom even across wrap.
 fn ring_write(pi: u32, bytes: usize, alignment: u32) -> Result<(usize, usize, u32)> {
     if !alignment.is_power_of_two()
         || alignment > 256
@@ -377,7 +377,7 @@ fn ring_write(pi: u32, bytes: usize, alignment: u32) -> Result<(usize, usize, u3
     ))
 }
 
-// TODO(rusty-bends-overhaul): Each channel's signal advances only its own V3 group by one.
+// TODO(proof #1217): Each channel's signal advances only its own V3 group by one.
 fn binding(
     stream: StreamInfo,
     cg: CompletionGroupInfoV3,
@@ -416,7 +416,7 @@ fn binding(
     })
 }
 
-// TODO(rusty-bends-overhaul): Every enclosed outer barrier adds one CG increment within the 128-credit window.
+// TODO(proof #1217): Every enclosed outer barrier adds one CG increment within the 128-credit window.
 fn completion_target(current: u64, increments: usize) -> Result<u64> {
     if !matches!(increments, 1 | EXPERTS) {
         return Err("unsupported W12 batch size".into());
@@ -515,7 +515,7 @@ impl Queue {
     }
 }
 
-// TODO(rusty-bends-overhaul): A page is executable only after exact upload and independent D2H verification.
+// TODO(proof #1217): A page is executable only after exact upload and independent D2H verification.
 #[derive(Clone, Copy)]
 enum PageState {
     Empty,
@@ -547,7 +547,7 @@ fn matches_job(state: PageState, j: Job) -> bool {
         && j.per_engine == want.per_engine
 }
 
-// TODO(rusty-bends-overhaul): One publication targets either a single known job
+// TODO(proof #1217): One publication targets either a single known job
 // or a full ordered bank. Mixing placements could overwrite an earlier output.
 fn verified_batch(state: &[PageState; PROGRAMS], jobs: &[Job]) -> bool {
     match jobs {

@@ -178,7 +178,7 @@ pub(crate) struct Taps {
     clock: Instant,
 }
 
-// TODO(rusty-bends-overhaul): only the committed prefix of one step becomes
+// TODO(proof #1217): only the committed prefix of one step becomes
 // final KV, and no committed row past the context reaches a NIC core. Rows
 // after the prefix are the owner's own: a program may run past the served
 // context inside a cache its owner sized larger.
@@ -296,7 +296,7 @@ impl Taps {
     /// Run the owner's next `program`. A held step's readouts are published
     /// meanwhile on a thread of their own, which is joined before the
     /// program's result is returned.
-    // TODO(rusty-bends-overhaul): the reader thread touches no DAG state:
+    // TODO(proof #1217): the reader thread touches no DAG state:
     // it works on the copies `step` made and on the readers' links.
     pub(crate) fn beside<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
         if !self.active.holds() {
@@ -412,7 +412,7 @@ impl OneLane {
     }
 
     /// A request starts on a prompt of `prompt` rows. `tap` receives its readouts, if it asked.
-    // TODO(rusty-bends-overhaul): the key summaries are made anew for every request: kept rows may have
+    // TODO(proof #1217): the key summaries are made anew for every request: kept rows may have
     // come back from another place.
     pub(crate) fn begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<(), String> {
         let Some(taps) = &mut self.0 else { return Ok(()) };
@@ -468,7 +468,7 @@ pub(crate) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> 
 impl DirectPlan {
     /// Whether the radar reads the keys and the queries of a load the way they `lie`. Rows of another
     /// order have the same bytes in all, so nothing else would notice: the scores would be wrong.
-    // TODO(rusty-bends-overhaul): a load is served with the radar only where its keys and queries have
+    // TODO(proof #1217): a load is served with the radar only where its keys and queries have
     // the blocks and rows the radar's core walks over.
     pub(crate) fn reads(&self, lie: [Blocks; 2]) -> Result<(), String> {
         let m: &TapModel = self.model();
