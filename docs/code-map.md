@@ -35,7 +35,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/cli/`
 
 - `arguments.rs`: Token and occurrence handling shared by the task parsers
-- `commands.rs`: Standalone CLI utility commands (inspect, compare, tokenize, calibrate, pack, smoke, embed, self-check)
+- `commands.rs`: Standalone CLI utility commands (inspect, compare, tokenize, calibrate, pack, embed, self-check)
 - `direct.rs`: The options that choose and set a Direct engine (`--<family>-direct`, coefficients)
 - `generate.rs`: `--generate` CLI command implementation
 - `mod.rs`: CLI subcommand dispatch and modules
@@ -357,7 +357,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `step_opts.rs`: Options of the decode step graphs that are not part of a model's or a drafter's contract: how the verify rows of the Gated DeltaNet layers keep their state …
 - `teacher_force.rs`: Teacher forcing (`GenParams::force_tokens`), written once for the engine families: the forced token of a position
 - `test_dir.rs`: Scope synthetic checkpoints to the test that owns them, including during unwinding
-- `tree_step.rs`: Tree verify: a speculative step whose rows are the nodes of a draft *tree* (a spine plus alternative leaves) instead of one chain
 
 ### `gaudium/src/engine/direct_batch_worker/`
 
@@ -1429,7 +1428,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `logprobs.rs`: Per-token log-probabilities (`logprobs` / `top_logprobs`) from a logits row read back from the card
 - `model_spec_rattle.rs`: `ModelSpec::from_config_json`, read by the library in Rattle
 - `model_text.rs`: A model's text resources, for a model given as a checkpoint directory or as a GGUF file (or a directory holding one GGUF model): its tokenizer, chat template …
-- `moe_cache.rs`: Slot book of the routed-expert slot cache (`engine/moe_slots.rs`): which expert each device slot of a spilled MoE layer holds, which slot each expert is in …
 - `observatory.rs`: The bounded, process-local Direct observation stream
 - `own_card.rs`: The card of a machine without a card queue (`--own-card-lock`): this process takes a lock of its own and grants itself the card, where a queue would have done …
 - `prompt_capture.rs`: The prompt rows of `--tap-capture`, written the same way for every family
@@ -1959,7 +1957,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `card_share_stress.py`: Stress test of card sharing (docs/card-sharing.md): several agents and a chat server share one fake device through the real card-queue tool
 - `dump_compare.py`: Compare two step dumps tensor by tensor: a reference (the graph-compiler path's `GAUDIUM_IK_DUMP`) against a Direct one (`--ik2-direct-batch --dump`, which …
-- `flight_recorder.py`: Reads a Gaudium flight-recorder file (`gaudium --flight-recorder <file> ...`)
+- `flight_recorder.py`: Reads a Gaudium flight-recorder file, as the retired option `--flight-recorder <file>` wrote it
 - `lanes_check.py`: Parallel HTTP check of a Gaudium server's lanes (`--parallel N`)
 - `park_bench.py`: Replay multi-turn chats against a Gaudium server and record what the client saw
 - `rapid`: Experiment with multiple Direct programs on one resident model
@@ -2050,7 +2048,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `files_rust_and_rattle.rs`: Reads the heads of GGUF files and the configs of models in Rust and in Rattle, compares every answer bit by bit and prints the times …
 - `nemochonk_ref.rs`: Standalone 32-bit CPU reference runner for NemoChonk (Mistral 5)
-- `q4_dense_scales.rs`: Offline audit for Qwen4-35B-A3B, routed FP8 pack and BF16 KV
 - `q4_direct_plan.rs`: Build a Qwen4 decode plan using model metadata only
 - `vdec_check.rs`: Decodes a JPEG or MP4 file on the Gaudi 2 decoder cores and writes the raw NV12 frames, so that a software decoder's frames can be compared byte for byte
 
@@ -2083,7 +2080,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `mem_report.rs`: Every model family reports its device-memory plan through `engine/mem_report.rs` (`AGENTS.md` section 8)
 - `model_reuse.rs`: Catch large copied engine blocks, including copies in newly added families
 - `nemochonk_spec_ownership.rs`: Narrow ownership and re-export equivalence regression checks for `model_spec::nemochonk`
-- `neutral_graph_boundary.rs`: Compile-time and source-level boundary checks for the device-independent neutral graph owner (`gaudium_base::graph`) vs Synapse recipe compilation …
+- `neutral_graph_boundary.rs`: Checks of the neutral graph (`gaudium_base::graph`): it needs no card crate, keeps the first failure of a build, and is the one owner of the routed-expert wave …
 - `outstanding_features.rs`: docs/outstanding-features.md lists what the last version with graph engines could do and Direct cannot yet
 - `own_card.rs`: `--own-card-lock` and `--h6 auto` on the command line
 - `prompt_crc.rs`: CPU-only contract for the same prompt store source in both frontends
@@ -2095,7 +2092,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `serve_h6.rs`: A server checks the files, the cards and the queue options of its Direct families before anything takes effect: no global option, no calibration in a child …
 - `steer_admission.rs`: Off-card integration tests for #1152: every Direct family that `steer::apply_status_for` marks as wired must accept `--steer` identically on sole-model …
 - `tap_contract.rs`: Every engine family describes its step taps for the shared layer (`engine/insight`), so that `--context-radar`, `--mind-reader`, `--observatory` and …
-- `vendor_environment.rs`: Cargo host coverage of startup callers
 - `version.rs`: `gaudium --version` names the crate version, which is the version a release tag must carry
 - `vision_resize.rs`: CPU-only contract for the same vision resize and processor check source in both frontends
 - `w4_pack.rs`: CPU-only contract for the same W4 tile packer source in both Cargo and native OpenRattle
@@ -2196,7 +2192,9 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
+- `nic_core.rt`: What a network core that runs our firmware is given, as `gaudium_decisions::nic_core` and `device_block` decide it: the state of a core and when it reads the …
 - `prefix_park.rt`: Prefix parking of `gaudium_base::prefix_park`: what the options may ask for, how many slots a load plans and where their pieces lie, which slot the next prompt …
+- `radar.rt`: Which rows of the K/V cache and which places of its table the context radar's core is given, as `gaudium_decisions::radar` and `insight_taps` decide it: how …
 - `snapshot_mem.rt`: The memory decisions of `gaudium_base::decisions` that a load makes before it allocates: what of the card's memory is usable, whether a plan fits in it, how …
 - `snapshot_slots.rt`: The slot decisions of `gaudium_base::decisions`: how many prefix slots a plan is granted, the life of a slot that is filled, read and retired, and the pool of …
 
@@ -2278,7 +2276,9 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
 - `mod.rs`: The decisions that keep a card safe, made by the library in Rattle (`rt/src/safety/`), where each is proved never to panic and to keep what its contract says
+- `nic_core.rs`: What a network core with our firmware is given, as `rt/src/safety/nic_core.rt` decides it
 - `prefix_park.rs`: Prefix parking, as `rt/src/safety/prefix_park.rt` decides it
+- `radar.rs`: Which rows and places the context radar's core is given, as `rt/src/safety/radar.rt` decides it
 - `snapshot_mem.rs`: The memory decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_mem.rt` makes them
 - `snapshot_slots.rs`: The slot decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_slots.rt` makes them
 
@@ -2367,7 +2367,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `direct-planner.md`: The Direct planner as a host program
 - `files-api.md`: Files API: the store directory
 - `first-token.md`: Why the first word of a reply can change between builds
-- `flight-recorder.md`: Flight recorder (`--flight-recorder`)
+- `flight-recorder.md`: Files of the flight recorder
 - `g2cfirm.md`: Running Gaudium with G2CFirm
 - `gate.md`: Regression gate
 - `gaudi2-facts.md`: Gaudi 2 (HL-225) Living Hardware Facts
@@ -2379,7 +2379,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `mcp-proxy-https.md`: The MCP proxy and HTTPS
 - `mind-reader.md`: Mind reader (`--mind-reader`)
 - `module-ownership.md`: Module ownership checks
-- `nic-cores.md`: Work on the idle NIC cores (`--nic-firmware`)
+- `nic-cores.md`: Work on the idle NIC cores
 - `observatory.md`: Direct inference observatory
 - `outstanding-features.md`: Features that are still missing on the Direct engines
 - `prefix-park.md`: Prefix parking
@@ -2433,12 +2433,11 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `card_share.rs`: The server as a member of the card queue: when it waits for, opens, keeps and returns the card
 - `choices.rs`: Chat completions with several choices: how many are allowed, their seeds, and when the request ends
 - `circuit_breaker.rs`: When a reply is ended because its logits are no numbers or because it repeats itself
+- `device_block.rs`: Which words of a mapped device block may be read or written
 - `draft_lookup.rs`: The rows of a block drafter's step: prompt lookup rows, valid rows, the accept cap and the verify area
 - `draft_taps.rs`: The rows of a drafter's tap buffers that hold no row of the prompt
 - `effort.rs`: How a request's reasoning effort meets the levels that a chat template accepts
 - `file_store.rs`: The bytes and ids of the server's file store: quota, uploads, holds and deletes
-- `flight_recorder.rs`: The flight recorder: which offsets it may read and write, and the size of its ring
-- `flight_waterfall.rs`: The launch waterfall of the flight recorder: which launch is active, and which engine an entry is counted for
 - `fp8_fuse.rs`: When the fused FP8 decode kernels may replace the separate operations
 - `gemma4_audio.rs`: Shapes and row positions of the Gemma 4 audio encoder
 - `gemma4_bounds.rs`: Gemma 4 dimension checks, the channel order of its tensors, and the pinning of host memory
@@ -2447,7 +2446,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `gguf_bounds.rs`: Every length, count, size and offset that the GGUF reader takes from a file
 - `ghost.rs`: Whether a request gets ghost drafts, and which of the shown drafts a step kept
 - `grammar.rs`: Constrained replies: which tokens may be picked or emitted, and the budgets of the grammar compiler
-- `graph_reuse.rs`: Which buffers a graph's own tensors may share
+- `graph_reuse.rs`: Whether a graph marks its kept buffers as not to be shared with the graph's own tensors
 - `hbm_budget.rs`: Whether a load fits in the card's memory, and the ledger of what each category uses
 - `heap_meter.rs`: Which counter a freed or resized heap block is charged to
 - `host_cache.rs`: The prompt cache in host memory: what is saved, read, evicted and restored, and how copies are packed
@@ -2468,21 +2467,19 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `lane_turns.rs`: Whose turn it is between the prefill of one lane and the decode steps of the others
 - `lanes.rs`: Several requests in one engine: the life of a lane, routing, admission, step batches and what fits in memory
 - `lib.rs`: The decision functions of the engine, the one place where every crate takes them from: plain functions of numbers, one file per topic
-- `lifecycle.rs`: The states of the device, a compiled recipe, a request and a cache slot, and which step each allows
+- `lifecycle.rs`: The states of a request and a cache slot, and which step each allows
 - `lm_head.rs`: Which format the readout matrix gets, or why a load is refused
 - `logprobs.rs`: Log probabilities of tokens: how many alternatives are allowed and where their rows lie
 - `loop_guard.rs`: When the server cuts a reply that repeats itself
 - `mcp_proxy.rs`: The MCP proxy: which addresses, redirects, headers and sizes pass
 - `message_blocks.rs`: Reading a reply that is written as typed message blocks
-- `mme_indirect.rs`: Our firmware on the MME cores: when it may start, the state of a core, and the memory window it may touch
 - `mme_wave.rs`: Routed experts in waves on the MME engines: slots, table size and which shapes are eligible
 - `model_list.rs`: Which models one page of the model list holds
 - `model_text.rs`: Where a model's tokenizer, chat template and token names come from, and the bounds of its vocabulary
 - `moe_autoround.rs`: Experts with 2, 3 or 4 bits: which shapes are valid, their bytes, and how many keep full precision
 - `moe_pack.rs`: The packed tier of routed experts: which layers are packed and how a pass expands them
 - `moe_slots.rs`: The slot cache of routed experts: which layers give up slots and where a pass finds an expert
-- `net_edma.rs`: Copies on the network DMA engines: when they may open, submit and free, and which ranges are allowed
-- `nic_core.rs`: Work on the network cores: when their firmware starts and which addresses, lengths and rows a core gets
+- `nic_core.rs`: Work on the card's idle network cores: what the engine decides before it hands a core an address, a length or a row number
 - `pdf_bounds.rs`: Every offset, length, count, depth and byte budget that the PDF reader takes from a document
 - `prefix_park.rs`: Prompts parked in device memory: where a slot lies, which position is kept, and the life of a slot
 - `prefix_reuse.rs`: Reusing the rows of an earlier prompt: how far two prompts agree, which slot is taken and which is dropped
@@ -2491,7 +2488,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `qwen4.rs`: Qwen4: dimension checks, expert groups, the lookup table, sparse attention and drafter geometry
 - `qwen4_lanes.rs`: Qwen4 with several lanes: admission, offsets of the lookup table and the rows in use
 - `radar.rs`: Context radar: how the context is cut into chunks, where their key rows lie, and which summaries are kept
-- `recipe_launch.rs`: Whether the addresses bound to a launch are valid
 - `recipe_prepare.rs`: When a recipe may be prepared while the card is idle
 - `response_store.rs`: The store of past responses: what is kept, added and dropped
 - `route_auth.rs`: Whether a request without a key may reach a route
@@ -2509,7 +2505,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `vdec.rs`: The video decoder: which codec runs where, its memory plan and its slots
 - `vision_budget.rs`: Images and video in a request: allowed sources, sizes, pixel budgets and frames
 - `vision_suite.rs`: Whether one model and drafting method passed the vision suite
-- `wait_poll.rs`: How long a wait polls before it sleeps
 - `with_rattle.rs`: The decisions that a load makes while it plans its memory, and that exist in Rattle too (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` and `snapshot_slots.rt`)
 
 ## JSON, base64, safetensors headers (`gaudium/files/`)
@@ -2569,10 +2564,11 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `ctx_budget.rs`: Shared context-budget split decision across served slots
 - `digest.rs`: Small non-cryptographic hashes shared across crates
 - `fp8.rs`: Gaudi 2 FP8 (`fp8_143` = E4M3, bias 7, max finite 240.0, exp 15 = NaN/Inf) & BF16 numerics
-- `fp8_names.rs`: Pure FP8 matrix name predicates and dense-bias slot selection
+- `fp8_names.rs`: Which matrices of a model are stored as FP8, by their names
 - `heap_meter.rs`: A count of the heap one thread holds while a metered task runs (the PDF reader)
 - `host_clock.rs`: Asks for the full clock of the cores this process runs on
 - `hw_block.rs`: Shared `hlthunk_get_hw_block` + `mmap` helper for Gaudi 2 engine ARC DCCM mappings
+- `kernel_hash.rs`: The digest of a TPC kernel object, independent of the folder it was built in
 - `lib.rs`: Gaudium base crate: the engine's states and plans, host memory, clocks and counters, TLS
 - `log_behind.rs`: Lines of the log that no request waits for
 - `logit_row.rs`: One row of BF16 logits, read in plain loops the compiler turns into wide lanes
@@ -2580,6 +2576,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `own_files.rs`: A folder that belongs to one process among several that work in the same place, and to a program it starts for as long as that runs
 - `prefix_park.rs`: `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy`: prefix parking, off by default
 - `rattle_bounds.rs`: Proved Gaudi 2 HBM, DMA window, alignment, and step-position bounds
+- `sha256.rs`: SHA-256 (FIPS 180-4) without dependencies
 - `signals.rs`: The process's signals (`gaudium_both::signals`), and the two calls that need the SDK
 - `tls.rs`: TLS through the system's OpenSSL, loaded at run time
 - `tls_cert.rs`: The certificate of the server's HTTPS listener: `gaudium --make-cert <dir>`
@@ -2594,18 +2591,18 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `cert.rs`: Wrappers for the certificate-setup decisions of `gaudium/decisions/src/tls_cert.rs` (`gaudium --make-cert`)
 - `chunks.rs`: The K/V chunk counts a context has recipes for
 - `effort.rs`: Wrapper for the reasoning-effort decisions of `gaudium/decisions/src/effort.rs`
-- `gemma4.rs`: Wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal dimension guards, RoPE tables, and atomic chunked host-memory pinning
+- `gemma4.rs`: Wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal dimension guards and RoPE tables
 - `hbm.rs`: Wrappers for HBM pre-allocation planning & 5-category byte-exact ledger accounting
 - `kv_cache.rs`: K/V cache element type and the FP8 scale table of the trunk's attention: the wrapper of `gaudium/decisions/src/kv_cache.rs`
 - `kv_pool.rs`: Wrappers for KV-cache / host-RAM block pool accounting & prefix reuse rules
 - `lanes.rs`: Lanes of one loaded engine (`--parallel N`): several requests at once, each in a lane of its own (its own K/V rows, recurrent state and prefix table), decoded …
-- `lifecycle.rs`: Wrappers for HPU device, Synapse recipe, MoE expert slot, request, multi-lane gate, and single-resident model router lifecycles
+- `lifecycle.rs`: Wrappers for MoE expert slot, request, multi-lane gate, and single-resident model router lifecycles
 - `listener.rs`: Wrappers for the HTTPS listener decisions of `gaudium/decisions/src/tls_listener.rs`
 - `mod.rs`: Wrappers around the decision crate (`gaudium/decisions/src/`)
 - `proxy.rs`: Wrappers for the MCP proxy decisions of `gaudium/decisions/src/mcp_proxy.rs`
 - `qwen4.rs`: Wrappers around the verified Qwen4-MoE, general MoE shared-expert, host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds …
 - `server_names.rs`: Wrappers for the Host check of `gaudium/decisions/src/server_names.rs`
-- `shapes.rs`: Wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, draft-tree bounds, and lane state-block relocation
+- `shapes.rs`: Wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, and lane state-block relocation
 - `think_budget.rs`: Wrapper for the thinking budget of `gaudium/decisions/src/think_budget.rs`
 - `tool_calls.rs`: Wrappers for the tool-calling decisions of `gaudium/decisions/src/tool_calls.rs`
 - `vdec.rs`: Wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing, and DPB/frame slot pool accounting
@@ -2614,7 +2611,8 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/base/src/graph/`
 
 - `builder.rs`: Host-side `GraphBuilder` construction, tensor/section/node inspection, validation, reordering, FP8 matrix policy, and dependency-closure pruning
-- `mod.rs`: Pure, device-independent graph description, tensor views, typed operator parameters, and host-side structural validation shared by Direct planners and Synapse …
+- `fingerprint.rs`: One number for a whole graph description, with which tests say that two graphs are the same
+- `mod.rs`: Pure, device-independent graph description, tensor views, typed operator parameters, and host-side structural validation, which the Direct planners lower into …
 - `ops.rs`: ABI-verified operator parameter structs and typed op helpers on `GraphBuilder`
 - `types.rs`: Pure, device-independent tensor and graph scalar metadata enums
 
@@ -2746,7 +2744,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/card/src/`
 
-- `lib.rs`: Gaudium card-access crate: Synapse runtime, MME/NIC firmware sidecars, live telemetry
+- `lib.rs`: Card access beside the G2CFirm SDK: the NIC cores, live telemetry, and the checks before a card is opened
 - `live_profile.rs`: Level-0 live profiling for the live-stats record's optional `profile` block
 
 ### `gaudium/card/src/live_profile/`
@@ -2764,43 +2762,18 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `state.rs`: Internal `State` and `Shared` telemetry accumulators, rolling rates, traffic cache, and lifecycle/progress formatting
 - `writer.rs`: Background heartbeat writer thread, atomic JSON status flushing, `/proc` memory readers, and JSON value formatting
 
-### `gaudium/card/src/mme/`
-
-- `cores.rs`: Host client for Gaudi 2 MME Engine ARC firmware (ABI 1 with optional V2 buckets)
-- `fp8_names.rs`: Compatibility re-export of pure FP8 matrix name predicates owned by `gaudium_base::fp8_names`
-- `layout.rs`: Frozen V1 control layout and the optional V2 bucket protocol
-- `mod.rs`: Gaudi 2 MME Engine ARC sidecar firmware (`--mme-firmware <image>`, ABI `G2CF_MME_INDIRECT_V1`)
-- `recipe_map.rs`: Hardware-exact MME activation map extracted directly from a serialized Gaudi 2 SynapseAI `.recipe` binary (`RecipeSerializer` format)
-- `selftest.rs`: `--mme-selftest`: live Gaudi 2 verification of `eng_g2cf_mme.bin` (V1 and optional V2)
-- `start.rs`: `--mme-firmware <image>`: load an external MME Engine ARC firmware image (ABI 1, optional V2) on Gaudi 2's compute MME ARCs (`DCORE0_MME_0` / `ARC31` and …
-
-### `gaudium/card/src/mme/cores/`
-
-- `link.rs`: The link to one MME compute core: its control block, the commands and their acknowledgement
-- `pair.rs`: The pair of MME compute cores of an open device: one owner, the modes it sets on both, and how it starts
-
-### `gaudium/card/src/mme/recipe_map/`
-
-- `mme_decode.rs`: MME dynamic ECB work-distribution decoding and static ECB QMAN operand decoding
-- `parse.rs`: Top-level SynapseAI `.recipe` binary parsing into dual-engine `RecipeMmeActivations`
-- `tpc_decode.rs`: TPC broadcast static ECB tensor/kernel decoding and dynamic ECB schedule validation
-- `v2.rs`: The activation map for the second bucket protocol of the MME firmware, read from a compiled recipe
-- `wave.rs`: Wave MME activation map extraction (`extract_wave_map`, `parse_and_extract_wave_map`)
-- `wave_verify.rs`: Wave MME operand-A slot-order, W12 SRAM ring, and TPC anchor arity verification helpers
-
 ### `gaudium/card/src/nic/`
 
 - `cores.rs`: The engine's link to the NIC cores that run its firmware: each core's data memory mapped into the process, the one-request mailbox in it, and the core's …
 - `insight.rs`: What a request receives beside its tokens from the features on the NIC cores, and the queue it travels in
 - `layout.rs`: The layout the NIC-core firmware and the engine share: the numbers of `firmware/nic-core/fw/nicfw.h`
-- `mod.rs`: Work on the card's idle NIC cores: the engine's own firmware on the NIC queue-manager ARC cores (`--nic-firmware <image>`), opt-in and off by default
+- `mod.rs`: Work on the card's idle NIC cores: the engine's own firmware on the NIC queue-manager ARC cores, opt-in and off by default
 - `options.rs`: The front options of the features built on the NIC cores, and of the capture of the step tensors they read
 - `probe_train.rs`: Training of the mind reader's probes on the host: what `tools/nic_insight/train_probes.py` does offline, as the engine's own bounded step (`--mind-reader auto`)
 - `probes.rs`: Mind reader (`--mind-reader <probes file>`): linear probes on the hidden state of every generated token, computed on a NIC core
 - `radar.rs`: Context radar: the thread that keeps a NIC core's summaries of the context up to date and asks it for the scores of each decode step
-- `recorder.rs`: The flight recorder on a NIC core (`--flight-recorder-nic`, with `--nic-firmware`): the core with ARC number 47 follows three counters of each of the 16 signal …
 - `selftest.rs`: `--nic-selftest`: the engine's firmware on the NIC cores, checked on the card against the engine's own model of it, at the shapes of a real model
-- `start.rs`: `--nic-firmware <image>`: load the engine's own firmware on the card's NIC cores
+- `start.rs`: The check of an image file with this engine's NIC firmware, before anything loads it
 - `twin.rs`: The engine's own model of what the NIC-core firmware computes, in integers, bit for bit
 - `wire.rs`: The requests the engine sends a NIC core: their parameter words, and the cutting of a run of device memory into pieces that each lie inside one of the core's …
 
@@ -2811,71 +2784,21 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/card/src/synapse/`
 
-- `comm_layer.rs`: `--no-comm-layer`: start the SynapseAI runtime without its collective-communication layer
-- `device.rs`: Verified RAII Intel Gaudi 2 device, stream, HBM allocator (`AllocGuard`) and DMA shell
-- `ffi.rs`: Intel Gaudi 2 SynapseAI 1.24 C ABI definitions & dynamic `dlopen` loader (`libSynapse.so`)
-- `mod.rs`: Intel Gaudi 2 SynapseAI runtime, HBM allocator (`AllocGuard`), centralized graph builder, compiled-recipe cache, and checked launcher
-- `ops.rs`: Compatibility re-export of pure operator parameter structs owned by `gaudium_base::graph::ops`
-- `pin_watch.rs`: A watchdog over long-term pins of host memory (`synHostMap`)
-- `placement.rs`: `--check-placement <dir>`: refuse a compiled recipe that puts one of the graph compiler's workspace tensors inside a kept tensor (a K/V cache, a ring: a …
+- `mod.rs`: Host-side parts of card access that are not a feature of their own: the readiness checks before a card is opened, direct reads of weight files, places of the …
 - `preflight.rs`: Host readiness and pre-open Gaudi 2 preflight diagnostics
 - `profiler.rs`: The launch windows `--profile-steps` names
-- `scal_fw.rs`: Shared Gaudi 2 SCAL engine-cluster firmware staging helpers (`HABANA_SCAL_BIN_PATH` and RFC 6902 `SCAL_CFG_OVERRIDE_PATH` composition)
-- `wait_poll.rs`: `--busy-wait <us>`: poll for the end of device work before sleeping for it
-- `waterfall.rs`: The launch waterfall: one frame per launch the card ran, from the counters of the compute sync manager's signal sets (`docs/flight-recorder.md`)
-
-### `gaudium/card/src/synapse/device/`
-
-- `launch.rs`: Stream synchronization, draining, Synapse events (`DeviceEvent`), and network-eDMA / HBM copy dispatch for `HpuDevice`
-- `memory.rs`: HBM allocation, `AllocGuard` sealing, host memory pinning (`PinnedBuf`, `host_map_extents`), and H2D / D2H / D2D / memset DMA helpers for `HpuDevice`
-- `open.rs`: Device teardown (`Drop`), compile-only session (`CompileSession`), lifecycle accessors, and partial-open cleanup helpers for `HpuDevice`
-
-### `gaudium/card/src/synapse/flight_recorder/`
-
-- `format.rs`: The flight recorder's file format and front options, and the sync objects it follows
-- `mod.rs`: `--flight-recorder <file>`: a host-side record of the card's progress inside each launch
-- `recorder.rs`: The flight recorder's thread: which sync objects it polls and when it writes a record
-- `storage.rs`: The two mappings of the flight recorder: its record file and the card's sync-object block
-
-### `gaudium/card/src/synapse/graph/`
-
-- `compile.rs`: Deterministic `GraphBuilder` SHA-256 fingerprinting, recipe-cache load/save, and SynapseAI `synGraphCreate`/`synGraphCompile`/`synGraphDestroy` execution
-- `mod.rs`: SynapseAI recipe compiler, deterministic recipe fingerprinter, immediate `synGraphDestroy` enforcement, and checked launcher layered over the pure neutral …
-- `recipe.rs`: `CompiledRecipe` metadata, verified launch preparation/execution (`PreparedLaunch`), parallel cached-recipe loading, and `Drop` teardown
-
-### `gaudium/card/src/synapse/net_edma/`
-
-- `commands.rs`: The commands of a copy on the network DMA engines: their encoding, and how ranges are cut into them
-- `engine.rs`: The network DMA transport of an open device: its rings, its submissions and its teardown
-- `mod.rs`: Direct device-to-device copies on the card's idle network DMA engines (opt-in, off by default: `--prefix-park-copy edma`)
-- `probe.rs`: `--probe-park-copy`: checks the network DMA copies on the card before any model uses them
-- `scal.rs`: The calls of the vendor's SCAL library that the network DMA transport needs, resolved at run time
+- `scal_fw.rs`: Where the stock engine firmware is installed, and private directories of this process
+- `xfer.rs`: What a copy between device memory and host memory moves (`Piece`), and its counters (`XferStats`)
 
 ### `gaudium/card/src/synapse/preflight/`
 
 - `report.rs`: What a preflight report says: whether it blocks the open, its warnings, and the text of the doctor
 - `scan.rs`: What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs and the PCS counters
 
-### `gaudium/card/src/synapse/recipe_cache/`
-
-- `bindings.rs`: Checks a launch's tensors against what its compiled recipe expects
-- `elf.rs`: The digest of a TPC kernel object: independent of the folder it was built in, or of its code alone
-- `mod.rs`: Compiled-recipe cache, zero-dependency SHA-256, build-path-independent TPC ELF hashing, and recipe placement / binding guards
-- `sha256.rs`: SHA-256 without dependencies
-- `store.rs`: The folder of compiled recipes on disk: lookup, atomic writes and the lock of a writer
-
 ### `gaudium/card/src/synapse/upload/`
 
 - `direct_io.rs`: Reads a mapped checkpoint past the page cache: finds the file behind a slice and reads it in parallel
-- `mod.rs`: Pipelined host-to-device weight upload
-- `streamer.rs`: The upload pipeline: a ring of pinned buffers that host threads fill while the card copies
-
-### `gaudium/card/src/synapse/xfer/`
-
-- `copy.rs`: Device-to-host and host-to-device ring transfer loops (`d2h`/`h2d`) and multi-threaded host copy workers (`run_jobs`)
-- `mod.rs`: Bulk copies between device memory and ordinary host memory, in both directions, through a small ring of pinned buffers
-- `probe.rs`: Raw DMA link rate measurement (`link_rates`) and standalone `--probe-copy` transfer benchmark (`probe`)
-- `stream.rs`: A copy into a pinned buffer that goes past the processor's caches
-- `stream_x86_64.s`: Copies whole 64-byte lines past the processor's caches
+- `heads.rs`: Samples of a slice, taken while an upload stages it (`ChunkHeads`)
+- `mod.rs`: Reads of weight files past the page cache, and samples of a slice taken on its way to the card
 
 <!-- map:end -->

@@ -5,7 +5,7 @@ use super::*;
 use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     engine::{direct_owner, listed_pick, mem_report::MemReport, rope::RopeScaling, qwen3::{self, direct as ds}},
-    synapse::ffi::SynDataType,
+    graph::DataType as SynDataType,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use crate::engine::shared::spec::{DraftTokens, SpecInfo, SpecConfig, SpecMethod};

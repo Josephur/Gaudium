@@ -279,7 +279,7 @@ fn the_scan_finds_this_crates_own_flags_and_variables() {
     for v in [
         "GAUDIUM_KERNELS",
         "GAUDIUM_LOAD_THREADS",
-        "GC_KERNEL_PATH",
+        "HABANA_SCAL_BIN_PATH",
     ] {
         assert!(found.engine_env.contains(v), "{v} not found in the sources");
     }

@@ -768,85 +768,6 @@ pub fn hc_range_inside(off: u64, bytes: u64, seg_bytes: u64) -> bool {
     (((off).checked_add(bytes).expect("a number past 64 bits")) <= (seg_bytes))
 }
 
-/// Bytes placed next: what is left of the piece, and no more than the buffer has room for.
-#[inline]
-pub fn xf_take(len: u64, off: u64, cap: u64, fill: u64) -> u64 {
-    ((len).saturating_sub(off)).min((cap).saturating_sub(fill))
-}
-
-/// Is the buffer handed to the link before more is placed? When it has no room left.
-#[inline]
-pub fn xf_buf_full(fill: u64, cap: u64) -> bool {
-    ((cap) <= (fill))
-}
-
-#[inline]
-pub(crate) fn xf_next_if(inside: bool, next: u64) -> u64 {
-    match inside {
-        true => next,
-        false => 0_u64,
-    }
-}
-
-/// The buffer after buffer `cur` of `bufs`, around the ring.
-#[inline]
-pub fn xf_next_buf(cur: u64, bufs: u64) -> u64 {
-    xf_next_if((((1_u64).checked_add(cur).expect("a number past 64 bits")) < (bufs)), (1_u64).checked_add(cur).expect("a number past 64 bits"))
-}
-
-/// Do the bytes placed now go into the command before them? Only when they follow it both on
-/// the device and in the ring buffer.
-#[inline]
-pub fn xf_cmd_joins(prev_dev: u64, prev_len: u64, dev_addr: u64, prev_ring: u64, fill: u64) -> bool {
-    (((((prev_dev).checked_add(prev_len).expect("a number past 64 bits")) == (dev_addr))) && ((((prev_ring).checked_add(prev_len).expect("a number past 64 bits")) == (fill))))
-}
-
-/// The host copy of one buffer is cut into a share for each copy thread. Bytes of a job given to
-/// the thread now: what is left of the job, and for every thread but the last no more than its
-/// share has room for. Any share is correct; it only spreads the work.
-#[inline]
-pub fn xf_part_take(len: u64, off: u64, share: u64, used: u64, last: bool) -> u64 {
-    match last {
-        true => (len).saturating_sub(off),
-        false => xf_take(len, off, share, used),
-    }
-}
-
-/// Does the work go on with the next thread? When this one has its share, and is not the last.
-#[inline]
-pub fn xf_part_full(used: u64, share: u64, last: bool) -> bool {
-    ((((share) <= (used))) && ((!(last))))
-}
-
-/// The probe moves slices of one size: where slice `index` starts, and whether it lies inside
-/// `total` bytes.
-#[inline]
-pub fn xf_slice_off(index: u64, size: u64) -> u64 {
-    (index).checked_mul(size).expect("a number past 64 bits")
-}
-
-#[inline]
-pub fn xf_slice_fits(index: u64, size: u64, total: u64) -> bool {
-    (((size).checked_add(xf_slice_off(index, size)).expect("a number past 64 bits")) <= (total))
-}
-
-/// Where the probe's command `k` of buffer `b` reads or writes the device (`per_buf` commands to
-/// a buffer), and whether the whole round lies inside the device bytes it was given.
-#[inline]
-pub fn xf_probe_dev_off(b: u64, per_buf: u64, k: u64, cmd: u64) -> u64 {
-    xf_slice_off((k).checked_add((b).checked_mul(per_buf).expect("a number past 64 bits")).expect("a number past 64 bits"), cmd)
-}
-
-#[inline]
-pub fn xf_probe_span(bufs: u64, per_buf: u64, cmd: u64) -> u64 {
-    ((bufs).checked_mul(per_buf).expect("a number past 64 bits")).checked_mul(cmd).expect("a number past 64 bits")
-}
-
-#[inline]
-pub fn xf_probe_span_fits(bufs: u64, per_buf: u64, cmd: u64, dev_bytes: u64) -> bool {
-    ((xf_probe_span(bufs, per_buf, cmd)) <= (dev_bytes))
-}
-
 /// A chat request leaves idle work pending (the save of what the card holds). Any connection
 /// that ends looks whether it can start it. Is it started now? Only when some is pending and the
 /// engine may be taken (`hc_idle_may_take`).
@@ -859,13 +780,6 @@ pub fn hc_idle_starts(due: bool, active: u64, ready: bool) -> bool {
 #[inline]
 pub fn hc_idle_left(due: bool, started: bool) -> bool {
     ((due) && ((!(started))))
-}
-
-/// Ordinary host memory the copy probe holds at its peak: one buffer as large as the device
-/// bytes it moves, or the two buffers of its host-copy test.
-#[inline]
-pub fn xf_probe_host_need(device_bytes: u64, copy_bytes: u64) -> u64 {
-    (device_bytes).max((copy_bytes).checked_add(copy_bytes).expect("a number past 64 bits"))
 }
 
 /// May `need` bytes of host memory be taken now, with `available` bytes available now?

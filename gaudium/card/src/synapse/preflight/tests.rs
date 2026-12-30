@@ -383,7 +383,7 @@ fn doctor_formatting_includes_verdicts_and_tuning_snapshot() {
 }
 
 #[test]
-fn proc_version_fallback_and_acquire_failure_hint_work() {
+fn proc_version_is_the_fallback_and_an_unreadable_process_is_skipped() {
     let fx = Fixture::new("proc_ver_fallback");
     // Omit sys/kernel/osrelease and provide /proc/version instead.
     fs::write(
@@ -413,9 +413,6 @@ fn proc_version_fallback_and_acquire_failure_hint_work() {
     assert_eq!(report.kernel_version, Some((6, 8)));
     assert_eq!(report.iommu_verdict, HpIommuVerdict::HpIommuWarnMissingPt);
     assert_eq!(report.uverbs_verdict, HpUverbsVerdict::HpUverbsMissing);
-    let hint = report.acquire_failure_hint().expect("expected hint");
-    assert!(hint.contains("iommu=pt"), "hint={hint}");
-    assert!(hint.contains("uverbs*"), "hint={hint}");
 
     // With iommu=pt on cmdline and no sysfs IOMMU groups (container), IOMMU check passes.
     fx.set_cmdline("intel_iommu=on iommu=pt");
@@ -431,5 +428,4 @@ fn proc_version_fallback_and_acquire_failure_hint_work() {
     assert_eq!(r_pt.iommu_domain, HpIommuDomain::HpDomUnknown);
     assert_eq!(r_pt.iommu_verdict, HpIommuVerdict::HpIommuOk);
     assert!(r_pt.is_clean());
-    assert!(r_pt.acquire_failure_hint().is_none());
 }

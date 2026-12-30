@@ -170,3 +170,80 @@ Rules:
 - **What to do:** Avoid 4-deep hardware `loop` nests (`tpc-clang` `loop` depth = 4, the hardware loop-stack depth limit), especially with conditional `jmpr` branches to loop-closing labels or branchy >200-bundle bodies inside nested loops. Always inspect disassembly loop nesting depth (keep `<= 3`, prefer `<= 2`) because `libtpcsim` does not model this silicon fault.
 - **Numbers:** Deterministically reproduced across 3 independent HL-225 cards on a 4-deep loop nest (outer 860 bundles, 765, 212, 20 bundles with `jmpr` to loop latch); flattening the path into specialized depth-2 loops (111 bundles, no latch `jmpr`) passed cleanly with 0 ECC faults across cards.
 - **Source:** Issue `#1321` multi-card silicon A/B proof (A), disassembly (C), and upstream `habanalabs` `gaudi2_handle_ecc_event` (B), 2026-12-30.
+
+
+### [G2-017] Any SFU LUT call shrinks usable VLM from 80 KiB to 16 KiB (not 64 KiB)
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** In tpc-clang 1.24.2 (-march=gaudi2), calling any SFU lookup-table intrinsic such as v_rsqrt_f32 or v_reciprocal_f32 activates Detect Small VLM size usage and caps total VLM at 16,384 bytes (16 KiB), not 64 KiB; kernels using table-free approximations keep the full 80 KiB Large VLM.
+- **What to do:** Keep __local__ VLM buffers plus compiler spills at or below 16 KiB in kernels that call SFU LUT intrinsics (12 KiB leaves 4 KiB headroom while still cutting redundant HBM reads), or use table-free approximations when caching >16 KiB of weights and intermediates.
+- **Numbers:** Small VLM cap 16,384 B with v_rsqrt_f32 (12 KiB buffers fit, cutting HBM reads 2->1 and 3->1) vs 80 KiB Large VLM with table-free rsqrt (64 KiB cached weights + intermediates, Try 33: 513.444 ms compute vs 532.115 ms control, +3.51%, bit-exact).
+- **Source:** tpc-clang 1.24.2 Detect Small VLM size usage diagnostic (B/C) and HL-225 card measurement Try 33 recorded in #1378 (A).
+
+
+### [G2-018] madd.f32 x2 6-cycle latency vs 40-register VRF spills
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** On Gaudi 2, madd.f32 x2 has 6-cycle latency, so 4 independent accumulation chains leave a 2-cycle bubble; however, widening to 6 chains in tpc-clang 1.24.2 overflows the 40-register VRF and triggers VLM spill traffic that costs more than the eliminated NOPs.
+- **What to do:** Never widen vector accumulation chains solely to eliminate pipeline NOPs in -S output if doing so introduces st_l_v/ld_l_v VRF spills; keep zero-spill chain counts and verify any widening on card.
+- **Numbers:** Widening 4 chains to 6 chains removed 10/10 Horner NOPs per chunk in tpc-clang 1.24.2 -S, but raised spills (st_l_v 12->18, ld_l_v 16->34) and regressed +2.18 ms/tile on HL-225 (Try 32: 522.917 ms vs 520.736 ms prior base, bit-exact).
+- **Source:** tpc-clang 1.24.2 disassembly (C) and HL-225 card measurement Try 32 recorded in #1378 (A).
+
+
+### [G2-019] __local__ VLM arrays in TPC-C++ (-x c++) require primitive vector types
+- **Category:** compiler
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-30
+- **Fact:** In tpc-clang 1.24.2 (-x c++ -march=gaudi2), declaring __local__ VLM (address space 2) arrays with struct vector wrappers such as float128 fails compilation; VLM arrays must use primitive vector types such as float64 or bfloat128.
+- **What to do:** Flatten __local__ float128[N] buffers to __local__ float64[2 * N] (or bfloat128[N]) when caching wide vectors in VLM.
+- **Numbers:** Converting float128[N] to float64[2 * N] compiled cleanly in tpc-clang 1.24.2 and enabled 64 KiB VLM caching (-1.73 ms/tile in Try 27).
+- **Source:** tpc-clang 1.24.2 (-x c++) compilation check (B/C) and HL-225 Try 27 recorded in #1378 (A).
+
+
+### [G2-020] Active-row load balancing eliminates gcd(24, H) TPC core skew
+- **Category:** scheduling
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** When a kernel partitions active rows statically across the 24 TPC cores and the active dimension shares a common factor with 24, cores receive uneven work and the slowest core sets launch latency.
+- **What to do:** Distribute active rows dynamically across all participating cores, cache converted FP32 rows in VLM when within budget, and pair with x2 dual-issue arithmetic and SW_L0CS on read-once inputs.
+- **Numbers:** Active-row load balancing + 16 KiB VLM FP32 cache + x2 dual-issue + SW_L0CS shaved -5.60 ms/tile in one step on HL-225 (Try 31: 515.136 ms wall / 513.673 ms compute vs 533.423 ms / 531.692 ms control, +3.43% / +3.39%, drift 0.060%, bit-exact).
+- **Source:** HL-225 card measurement Try 31 recorded in #1378 (A).
+
+
+### [G2-021] Measured neutral (~0 ms) MME/gather-hidden TPC edits vs linear critical-path stacking
+- **Category:** scheduling
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** Eliminating spills, coordinate rebuilds, or loads inside TPC kernels that are hidden behind concurrent MME execution or HBM random-gather latency measures ~0 ms end-to-end, whereas optimizations on exposed critical-path TPC kernels stack linearly.
+- **What to do:** Check whether a candidate kernel sits on an exposed TPC overhang before iterating on it; drop ~0 ms hidden edits and stack verified critical-path wins.
+- **Numbers:** Hidden/neutral edits: zero-spill dequant (20->0 spills, Try 28: -0.15 ms vs Try 26), residual-write hoist + SW_L0CS (Try 29: +0.11 ms compute vs Try 27), zero-rebuild random gather (350->307 set_indx, Try 30: +0.05 ms compute vs Try 29). Critical-path stack (Try 34-35): -19.89 ms wall / -20.15 ms compute (+3.72% / +3.78%, 514.869 ms vs 534.757 ms control, drift 0.406%, bit-exact).
+- **Source:** HL-225 card measurements Tries 28-30 and 34-35 recorded in #1378 (A).
+
+
+### [G2-022] 4-way zero-spill interleaved vector v_reciprocal_f32 beats unroll(8) and scalar-gather packing
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** In tpc-clang 1.24.2 (-march=gaudi2 -O2 -x c++), 4-way interleaved vector v_reciprocal_f32 keeps zero VLM spills and cuts coordinate rebuilds, outperforming both #pragma unroll(8) (which spills VRF) and 16-head scalar s_f32_ld_g + serial sel_eq packing.
+- **What to do:** Prefer 4-way zero-spill interleaved vector reciprocals with v_f32_mul_x2_b and SW_L0CS on read-once rows over aggressive unroll(8) or scalar-gather packing.
+- **Numbers:** 4-way vector v_reciprocal_f32 cut st_l_v 8->0, set_indx 167->80, and assembly lines 1,628->857 in tpc-clang 1.24.2, contributing to the confirmed Try 34-35 record (-19.89 ms wall / -20.15 ms compute, bit-exact) whereas the 16-head scalar-gather variant regressed in Try 32.
+- **Source:** tpc-clang 1.24.2 disassembly (C) and HL-225 card measurements Tries 32 and 34-35 recorded in #1378 (A).
+
+
+### [G2-023] Always compile and audit TPC kernels with -x c++
+- **Category:** compiler
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-30
+- **Fact:** The kernel build rules (kernels.mk) compile .c TPC sources with tpc-clang -x c++. Auditing assembly with -S without -x c++ can diverge in code generation, overload resolution, and VLM diagnostics from the actual card object.
+- **What to do:** Always pass -x c++ alongside -O2 -march=gaudi2 (matching kernels.mk) when inspecting -S assembly or VLM usage offline.
+- **Numbers:** 100% flag parity with kernels.mk under tpc-clang 1.24.2 (-x c++ -O2 -march=gaudi2).
+- **Source:** Repository kernels/tpc/Makefile / kernels.mk build rules and tpc-clang 1.24.2 verification recorded in #1378 (B/C).

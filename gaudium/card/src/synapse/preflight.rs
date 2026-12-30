@@ -11,7 +11,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::synapse::comm_layer;
 use crate::decisions::{
     hp_accel_admit, hp_accel_blocks, hp_accel_warns, hp_iommu_check, hp_iommu_warns, hp_overall,
     hp_overall_blocks, hp_overall_passes, hp_pcs_check, hp_pcs_warns, hp_uverbs_check,
@@ -86,33 +85,12 @@ pub struct PreflightOptions {
 }
 
 impl PreflightOptions {
-    /// Fast startup preflight run before `synDeviceAcquire`: skips `pcs_link_toggles` firmware
-    /// queries so normal startup and `--no-comm-layer` serving add negligible overhead.
-    pub fn startup() -> Self {
-        Self {
-            comm_layer_off: comm_layer::is_off(),
-            include_pcs: false,
-            pcs_warn_threshold: DEFAULT_PCS_TOGGLE_WARN_THRESHOLD,
-            min_iommu_kernel: MIN_IOMMU_PT_KERNEL,
-        }
-    }
-
     /// Full diagnostic inspection for `gaudium --doctor` (never opens `/dev/accel/accel*`).
-    pub fn doctor() -> Self {
+    /// Without `links` it leaves out what only several cards need.
+    pub fn doctor(links: bool) -> Self {
         Self {
-            comm_layer_off: comm_layer::is_off(),
+            comm_layer_off: !links,
             include_pcs: true,
-            pcs_warn_threshold: DEFAULT_PCS_TOGGLE_WARN_THRESHOLD,
-            min_iommu_kernel: MIN_IOMMU_PT_KERNEL,
-        }
-    }
-
-    /// Post-failure diagnostic inspection run only after `synDeviceAcquireByDeviceType` fails.
-    pub fn acquire_failure() -> Self {
-        let off = comm_layer::is_off();
-        Self {
-            comm_layer_off: off,
-            include_pcs: !off,
             pcs_warn_threshold: DEFAULT_PCS_TOGGLE_WARN_THRESHOLD,
             min_iommu_kernel: MIN_IOMMU_PT_KERNEL,
         }
@@ -229,20 +207,10 @@ fn read_memlock_limit() -> Option<String> {
     None
 }
 
-/// Runs the fast startup preflight on the live host.
-pub fn run_startup_preflight() -> PreflightReport {
-    run_preflight(&PreflightPaths::live(), PreflightOptions::startup())
-}
-
-/// Runs the post-failure diagnostic preflight on the live host after `synDeviceAcquire` fails.
-pub fn run_acquire_failure_preflight() -> PreflightReport {
-    run_preflight(&PreflightPaths::live(), PreflightOptions::acquire_failure())
-}
-
 /// Runs the full `gaudium --doctor` inspection on the live host without opening `/dev/accel*`.
-pub fn run_doctor() -> (PreflightReport, HostTuningSnapshot) {
+pub fn run_doctor(links: bool) -> (PreflightReport, HostTuningSnapshot) {
     let paths = PreflightPaths::live();
-    let report = run_preflight(&paths, PreflightOptions::doctor());
+    let report = run_preflight(&paths, PreflightOptions::doctor(links));
     let tuning = HostTuningSnapshot::read(&paths);
     (report, tuning)
 }

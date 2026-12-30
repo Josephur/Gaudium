@@ -1,7 +1,7 @@
 // The server API: OpenAI-compatible endpoints and Gaudium extensions.
 import { readSSE, newSegment, applyChunk } from './stream.js';
 import { gaudiumA2ui } from './a2ui.js';
-import { replyFields } from './options.js';
+import { replyFields, xrayTop } from './options.js';
 import { request, requestJson } from './net.js';
 export { HttpError, isUnreachable, UNREACHABLE } from './net.js';
 
@@ -73,7 +73,7 @@ export function buildBody(messages, s, tools, opts = {}) {
   if (s.insight === true) b.gaudium_insight = true;   // the readouts of the NIC-core features ride on the reply's chunks (lib/insight.js)
   if (s.ghost === true) b.gaudium_ghost = true;   // the drafts of each speculative step ride on the reply's chunks (lib/ghost.js)
   if (s.steer && typeof s.steer === 'object') b.gaudium_steer = s.steer;   // per-chat activation steering (lib/steer.js)
-  if (s.xray && opts.logprobs !== false && opts.supportsLogprobs !== false) { b.logprobs = true; b.top_logprobs = 5; }
+  if (s.xray && opts.logprobs !== false && opts.supportsLogprobs !== false) { b.logprobs = true; b.top_logprobs = xrayTop(s); }
   if (opts.continueFinal) { b.continue_final_message = true; b.add_generation_prompt = false; }
   if (s.custom && s.custom.trim()) { try { Object.assign(b, JSON.parse(s.custom)); } catch { /* shown as invalid in settings */ } }
   return b;

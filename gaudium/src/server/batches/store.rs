@@ -499,7 +499,7 @@ impl BatchStore {
         let (mut out, mut err) = (String::new(), String::new());
         for_each_result(&path, |i, state, status, body| {
             let cid = custom_ids.get(i).map_or("", String::as_str);
-            let rid = format!("batch_req_{}", &crate::synapse::recipe_cache::sha256_hex(format!("{id}:{i}").as_bytes())[..24]);
+            let rid = format!("batch_req_{}", &crate::sha256::sha256_hex(format!("{id}:{i}").as_bytes())[..24]);
             let response = |b: &JsonValue| {
                 format!("{{\"status_code\":{status},\"request_id\":{},\"body\":{}}}", jq(&rid), b.dump())
             };

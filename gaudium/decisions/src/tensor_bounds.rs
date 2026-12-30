@@ -106,17 +106,6 @@ pub fn moe_dims_valid(ne: u64, ek: u64, ef: u64) -> bool {
     ((((ne) > (0_u64))) && (((((ne) <= (512_u64))) && ((((({ let __a = ne; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && (((((ek) > (0_u64))) && (((((ek) <= (12_u64))) && (((((ek) <= (ne))) && (((((ef) > (0_u64))) && ((({ let __a = ef; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))))))))))))
 }
 
-/// Draft-tree bounds: parameterized by adapter max_nodes (e.g. 32 for u32 ancestor bitmasks), caterpillar depth/rank checks.
-#[inline]
-pub fn tree_shape_bounds_valid(n_nodes: u64, spine: u64, max_nodes: u64, max_depth: u64, topk: u64) -> bool {
-    ((((n_nodes) >= (2_u64))) && (((((n_nodes) <= (max_nodes))) && (((((spine) >= (1_u64))) && (((((spine) <= (max_depth))) && ((((n_nodes).saturating_sub(1_u64)) <= ((topk).checked_mul(spine).expect("a number past 64 bits")))))))))))
-}
-
-#[inline]
-pub fn tree_node_valid(idx: u64, parent: u64, depth: u64, parent_depth: u64, rank: u64, spine: u64, topk: u64) -> bool {
-    ((((parent) < (idx))) && (((((depth) == ((parent_depth).checked_add(1_u64).expect("a number past 64 bits")))) && (((((parent) < (spine))) && (((((depth) <= (spine))) && (((rank) < (topk))))))))))
-}
-
 /// Rows of a context ring: whole 128-row blocks that hold a sliding window, the rows one context
 /// pass may write past the cursor, and the guard that keeps the two swept slot ranges apart.
 #[inline]

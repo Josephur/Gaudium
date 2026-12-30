@@ -2282,7 +2282,7 @@ mod tests {
             ["tile of ", "", "media tile of "].map(|kind| {
                 let of = |what: &str| ["tile of ", "media tile of "].into_iter().find(|k| what.starts_with(k)).unwrap_or_default();
                 let some: String = all.iter().filter(|(what, _)| of(what) == kind).map(|(what, text)| format!("{what}\n{text}")).collect();
-                crate::synapse::recipe_cache::sha256_hex(some.as_bytes())[..16].to_string()
+                crate::sha256::sha256_hex(some.as_bytes())[..16].to_string()
             })
         };
         let got = [digest(b12(), soft, false), digest(b12(), soft, true), digest(b31(), towered, false), digest(b31(), towered, true)];

@@ -51,7 +51,7 @@ fn expert_tile(
     }
     let dags = steps.into_iter().map(|step| PlannedPrefillDag::of(PrefillDagKind::WideMoe(step), vec![], vec![]));
     let plan = PlannedStagePrefill {
-        ctrl, dags: dags.collect(), zero_edma_tiers: Default::default(), can_splice_ctx_scans: false, next_conv_slot: 0,
+        ctrl, dags: dags.collect(), next_conv_slot: 0,
         all_hidden: None, last_head: None, block_work: work_base, total_nodes: 0,
     };
     let program = CachedPrefillProgram::alone(plan, tile, Vec::new());

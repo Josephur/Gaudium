@@ -5,11 +5,11 @@ use std::borrow::Cow;
 use std::path::Path;
 use crate::engine::shared::drafts::dspine::tests::*;
 use crate::engine::shared::drafts::dspine::*;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::DataType as SynDataType;
+use crate::graph::GraphBuilder;
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::decisions::LookupMode;
 
@@ -608,7 +608,7 @@ fn lookup_rows_extend_the_block_ids_and_advance_the_history() {
     assert_eq!(dims("next_ids"), Some(vec![32]));
     assert_eq!(dims(LOOKUP_HIST_IN), Some(vec![4096]));
     assert_eq!(dims(LOOKUP_HIST_OUT), Some(vec![4096]));
-    let names = |v: &[crate::synapse::graph::TensorView]| -> Vec<String> {
+    let names = |v: &[crate::graph::TensorView]| -> Vec<String> {
         v.iter().map(|t| t.name.to_string()).collect()
     };
     let scan = nodes.iter().find(|n| n.guid == "gaudium_pld_scan").unwrap();
@@ -670,7 +670,7 @@ fn a_longer_match_or_a_branch_takes_the_x_lookup_kernels() {
     let nodes = gb.node_io_views();
     let specs = gb.persistent_tensor_specs();
     let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
-    let names = |v: &[crate::synapse::graph::TensorView]| -> Vec<String> {
+    let names = |v: &[crate::graph::TensorView]| -> Vec<String> {
         v.iter().map(|t| t.name.to_string()).collect()
     };
     assert_eq!(dims("pl_part"), Some(vec![2, 24]));

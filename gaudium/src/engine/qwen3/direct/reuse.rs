@@ -755,7 +755,7 @@ pub(super) const EVERY: u64 = 2 * INTERVAL as u64;
 
 /// The stores of a load's prompts, of one lane or of several, one for each form of positions.
 pub(super) fn stores(load: &super::engine::Load, l: &Layout, cfg: &crate::prompt_store::Config, of: &Contents) -> Result<Vec<crate::prompt_store::Store>> {
-    use crate::{engine::direct_pages::joint::Numbers, prompt_store::{Key, Store}, synapse::recipe_cache::Sha256};
+    use crate::{engine::direct_pages::joint::Numbers, prompt_store::{Key, Store}, sha256::Sha256};
     let weights = direct_files::weights(&load.cfg, load.model.fp8_weights);
     let kv = match l.numbers() {
         Numbers::Fp8 => format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)),

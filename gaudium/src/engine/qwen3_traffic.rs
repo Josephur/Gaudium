@@ -3,7 +3,7 @@
 
 use crate::engine::qwen3::{build_decode_step_graph, KV_CHUNK};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 
 /// Device data types and sizes the decode step graph of a model declares, by role: what a
 /// description of the loaded model reports as its precision. Read off the graph description the

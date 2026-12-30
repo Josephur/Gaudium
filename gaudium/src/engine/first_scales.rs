@@ -896,7 +896,7 @@ mod tests {
     #[test]
     fn the_texts_are_those_the_judged_tables_were_measured_on() {
         let all: String = texts().into_iter().map(|(name, text)| format!("{name}\n{text}\n")).collect();
-        assert_eq!(crate::synapse::recipe_cache::sha256_hex(all.as_bytes()), "2d1bcefcb81efc967f72fcf4048d9db7eebb9a8ae2a01969daffd57f0f3aa6f5");
+        assert_eq!(crate::sha256::sha256_hex(all.as_bytes()), "2d1bcefcb81efc967f72fcf4048d9db7eebb9a8ae2a01969daffd57f0f3aa6f5");
     }
 
     #[test]

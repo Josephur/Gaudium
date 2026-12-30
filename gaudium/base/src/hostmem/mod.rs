@@ -3,8 +3,7 @@
 //! admission every such buffer passes before it is mapped or pinned.
 //!
 //! `AnonMap` is used for buffers that are large, live for a while and must leave no trace when
-//! they go: the segments of the host-RAM prefix cache (`cache_ram.rs`) and the transfer ring of
-//! its copies (`synapse/xfer.rs`). A mapping is a whole number of 2 MiB pages and asks for
+//! they go: the segments of the host-RAM prefix cache (`cache_ram.rs`). A mapping is a whole number of 2 MiB pages and asks for
 //! transparent huge pages; it is not touched here, so its pages exist only once written (or once
 //! pinned for the device, which then faults them in as memory that never has to move again).
 //!

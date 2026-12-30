@@ -8,7 +8,7 @@ use super::{
 use crate::engine::direct_load::Bank;
 use crate::engine::shared::lease::Lease;
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::recipe_cache::{sha256_hex, Sha256};
+use crate::sha256::{sha256_hex, Sha256};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     runtime::scheduler_program::DirectFeedback,

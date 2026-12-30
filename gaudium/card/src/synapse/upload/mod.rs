@@ -1,34 +1,23 @@
-//! Pipelined host-to-device weight upload.
+//! Reads of weight files past the page cache, and samples of a slice taken on its way to the card.
 //!
-//! The link moves pinned host memory faster than one thread can copy a checkpoint into it, and a
-//! copy-then-wait loop leaves the DMA idle during every copy and the host idle during every
-//! transfer. [`H2dStreamer`] keeps both busy: the bytes are copied into a small ring of pinned
-//! buffers by several threads, each filled piece is handed to the DMA at once without waiting for
-//! it, and the only waits are for a ring buffer that is about to be reused while its last transfer
-//! is still in flight (one device event per buffer).
-//!
-//! Bytes that are not in the page cache take a second path. Faulting a mapped checkpoint in
-//! through the page cache reads the drive at roughly half of what it delivers to direct I/O, so a
-//! large piece whose pages are mostly absent is read from its file with `O_DIRECT`, block-aligned,
-//! by the same threads, straight into the pinned ring: no page cache, no second copy. Whether a
-//! piece is in memory is asked of the kernel (`mincore`), and its file and offset come from this
-//! process's own mapping table; anything that does not fit (no file behind the bytes, an
-//! unsupported file system, a failed read) falls back to the copy from the mapping.
+//! Faulting a mapped checkpoint in through the page cache reads the drive at roughly half of what it
+//! delivers to direct I/O. So a large piece whose pages are mostly absent is read from its file with
+//! `O_DIRECT`, block-aligned, by several threads. Whether a piece is in memory is asked of the kernel
+//! (`mincore`), and its file and offset come from this process's own mapping table; anything that
+//! does not fit (no file behind the bytes, an unsupported file system, a failed read) is copied from
+//! the mapping instead.
 
 mod direct_io;
-mod streamer;
+mod heads;
 #[cfg(test)]
 mod tests;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use direct_io::cold_mapping;
-pub use direct_io::{copy_parallel, mapped_file_region, read_file_parallel, resident_fraction};
-pub use streamer::{ChunkHeads, H2dStreamer, UploadStats};
+pub use direct_io::{read_file_parallel, resident_fraction};
+pub use heads::ChunkHeads;
 
-/// Default ring: four buffers of 64 MiB.
-pub const RING_BUFS: usize = 4;
-pub const RING_BUF_BYTES: usize = 64 * 1024 * 1024;
-/// Pieces below this are copied on the calling thread.
+/// Pieces below this are read on the calling thread.
 pub(super) const PAR_MIN_BYTES: usize = 4 * 1024 * 1024;
 /// Pieces at least this large are candidates for a direct read.
 pub(super) const DIRECT_MIN_BYTES: usize = 8 * 1024 * 1024;

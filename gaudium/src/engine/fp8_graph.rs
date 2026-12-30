@@ -255,7 +255,7 @@ impl WeightPrecision {
     }
 }
 
-pub use crate::mme::fp8_names::*;
+pub use crate::fp8_names::*;
 
 /// Pre-folds exact power-of-two activation scale `sa` with per-channel weight scales `sb` into
 /// 128-lane deinterleaved `lane256` order (`decisions::lane256`), matching the lane order of
@@ -704,33 +704,6 @@ pub(crate) fn site_widths(spec: &ModelSpec, l: usize) -> [(&'static str, u64); 4
 mod tests {
     use super::*;
     use crate::fp8::f32_to_bf16_rne;
-
-    #[test]
-    fn dense_bias_requires_one_exact_product() {
-        use g2cf_proto::mme_indirect::{validate_slot_v2, SLOT_DENSE_BIAS};
-
-        for power in -32..=32 {
-            let slot = dense_bias_slot(0.25, &[2.0f32.powi(power + 2); 512]);
-            assert_eq!(slot.is_some(), (-16..=8).contains(&power) && power % 4 == 0);
-            if let Some(slot) = slot {
-                validate_slot_v2(&slot, &[], 16).unwrap();
-                assert_eq!(slot.flags, SLOT_DENSE_BIAS);
-                let a = (slot.fp8_bias & 15) as i32;
-                let b = (slot.fp8_bias >> 4) as i32;
-                assert_eq!(14 - a - b, power);
-            }
-        }
-        assert_eq!(dense_bias_slot(1.0, &[1.0]).unwrap().fp8_bias, 0x77);
-        assert!(dense_bias_slot(1.0, &[]).is_none());
-        assert!(dense_bias_slot(1.0, &[1.0, 16.0]).is_none());
-        // The rounded product of these two non-power-of-two inputs is 1.0.
-        assert!(dense_bias_slot(1.5, &[2.0 / 3.0]).is_none());
-        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
-            assert!(dense_bias_slot(bad, &[1.0]).is_none());
-            assert!(dense_bias_slot(1.0, &[bad]).is_none());
-            assert!(dense_bias_slot(1.0, &[1.0, bad]).is_none());
-        }
-    }
 
     #[test]
     fn layer_names_split_and_classify() {
