@@ -1263,6 +1263,7 @@ fn a_failed_post_reply_save_does_not_publish_a_checkpoint_or_admit_the_next_requ
         rank: 2,
         upload: false,
         cancel: None,
+        short_frame: false,
     });
     let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, 4);
     let (tx, rx) = std::sync::mpsc::channel();
