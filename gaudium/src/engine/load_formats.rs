@@ -108,7 +108,7 @@ impl Weights {
             Self::Bf16 if native => "every matrix but the experts, which keep the low-bit format of the file",
             Self::Bf16 => "every matrix in BF16",
             Self::Fp8 if nemochonk => "the experts, the dense blocks, the shared experts and the two wide products of each recurrent mixer in FP8; attention, the other projections, embedding, output layer and norms stay BF16",
-            Self::Fp8Experts if nemochonk => "the experts in FP8 and the drafter's output layer; everything else in BF16",
+            Self::Fp8Experts if nemochonk => "the experts in FP8, everything else in BF16",
             Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8Experts => "only the experts in FP8, everything else in BF16: the usual FP8 of this model",
