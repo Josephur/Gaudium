@@ -1397,7 +1397,7 @@ mod cases {
         let why = "--context-radar and --observatory need a staged NIC profile: add --direct-nic <dir> and name a folder with this engine's MME image and the NIC image";
         assert!(off.iter().all(|u| u.why.starts_with(why)), "{off:?}");
         let family = crate::model_spec::ModelFamily::Qwen35Moe;
-        let props = crate::server::insight::props_member(Some(&off), "routes", family, true) + &crate::engine::option_support::props_member(Some(&off));
+        let props = crate::server::insight::props_member(Some(&off), "routes", family) + &crate::engine::option_support::props_member(Some(&off));
         assert!(props.contains(r#""radar":{"enabled":false,"unavailable":"--context-radar and"#), "{props}");
         assert!(props.contains(r#""options_off":[{"flag":"--observatory""#), "{props}");
         // alone it does not start without what was asked for

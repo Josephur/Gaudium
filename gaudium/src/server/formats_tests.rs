@@ -651,7 +651,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     args.set("--dfusion-file", file.to_str().unwrap().into()).unwrap();
     let options = args.finish().unwrap().unwrap();
     cfg.dfusion = Some(crate::dfusion::Options { model: Some(id.into()), ..options.clone() });
-    let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::load_as_run(cfg, id).unwrap().unwrap().0, true).unwrap();
+    let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::load_as_run(cfg, id).unwrap().unwrap().0).unwrap();
 
     let bf16 = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
     let set = |weights| formats::with(&cfg, id, &Choice { weights, ..bf16.clone() }).unwrap();

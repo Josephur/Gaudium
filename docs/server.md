@@ -295,9 +295,7 @@ no decoder library is needed. If the model is loaded, a request's media is
 decoded as soon as the request arrives, while the model writes other
 replies; one request decodes at a time. The decoder keeps up to 2 GiB of pinned
 host memory for the next video until the model closes. Otherwise the request decodes in
-its turn, after the model is loaded. Other models lend their Synapse device
-to the vendor's decoder library, under the lock used for inference and
-release. The server checks that the decoded inputs still have the admitted
+its turn, after the model is loaded. The server checks that the decoded inputs still have the admitted
 prompt IDs and tower dimensions. With `--parallel`, a request that decodes
 in its turn returns the turn before joining the model's lanes.
 
@@ -726,6 +724,29 @@ job, which is never interrupted. While it waits:
 back; `hold` beats every idle rule. An eager start (no `--lazy`) queues for the card once at start-up.
 A server that stops answering the queue (a crash, SIGKILL) loses its place: the kernel stops its
 waiter, and the queue reaps its lock once the device is free.
+
+#### A machine without a card queue
+
+A load is refused unless something hands it the card. On a machine where nothing does that, say so with
+`--own-card-lock` in front of the command:
+
+```bash
+gaudium --own-card-lock --serve --model <model_dir> --kernels <kernel_dir> --h6 auto
+```
+
+The program then takes a lock of its own on the machine's one card and keeps it until it ends, also while the model
+is parked. The system gives the lock back however the program ends, and a second program with the option is refused.
+First it asks the driver whether another program has the card open: then it refuses to start. A card that was just
+given back is waited for, up to 60 seconds. It also compares the driver library with the builds it knows and refuses
+another one with its SHA-256 ([what a machine needs](upgrading.md#what-a-machine-needs)).
+
+The option holds one card. With several cards in the machine, name the one to use in `GAUDIUM_CARD_CONTROL`. A model
+on several cards is refused (`--cards`, `GAUDIUM_CARDS`, `IG_PCI`). It is refused as well on a machine with a card queue:
+with `--card-queue`, where `/etc/gaudium-live` is installed, or where `GAUDI_CARD_OWNER`, `GAUDI_CARDLOCK_DIR`,
+`GAUDI_LIVE_DIR`, `GAUDIUM_LIVE_ROOT` or `GAUDIUM_QUEUE_CONFIG` is set.
+
+A container that has the same card may not see the lock of the host. There the question to the driver is the only guard,
+so do not start two programs at the same moment.
 
 ### 8.2 Card power, temperature and utilization (`--card-telemetry`)
 

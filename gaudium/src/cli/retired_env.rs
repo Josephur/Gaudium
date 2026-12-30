@@ -36,6 +36,7 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_REQUEST_RESET", "a Direct engine clears the state a request starts from by itself"),
     ("GAUDIUM_CIRCUIT_BREAKER_TEST_NAN", "it tested --circuit-breaker, which is retired; the logits of every request are checked for NaN and infinity"),
     ("GAUDIUM_SPEC_DEFER", "a Direct engine orders its steps by itself; there is no setting"),
+    ("GAUDIUM_VDEC_LIB", "the vendor decoder library is removed; --vdec auto/gaudi2 drives the card's decoder cores directly"),
 ];
 
 /// The notice of every retired variable that `set` finds.

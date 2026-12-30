@@ -8,7 +8,7 @@
 //! card. Its offline memory plan is the owner's own plan, and the cards and draft widths it is
 //! given are the ones it runs or it is refused.
 
-use super::direct_target::{default_h6, missing_h6_message, DirectTarget};
+use super::direct_target::{default_h6, h6_file, missing_h6_message, DirectTarget};
 use super::fp8_graph::{MeasuresScales, WeightPrecision};
 use super::option_support::{check_direct_load, DirectEngine};
 use super::qwen3::spec::SpecMethod;
@@ -199,6 +199,7 @@ impl DirectLoad {
         if h6.as_os_str().is_empty() {
             return Err(missing_h6_message(detected));
         }
+        let h6 = h6_file(h6)?;
         if cfg.lanes == 0 {
             return Err("Direct requires at least one lane".into());
         }
@@ -1040,9 +1041,6 @@ fn attach_view(engine: Box<dyn GenEngine>, view: Option<WeightPatchView>) -> Box
 }
 
 impl GenEngine for EditedEngine {
-    fn media_device_id(&self) -> Option<u32> {
-        self.engine.media_device_id()
-    }
     fn spec(&self) -> &ModelSpec {
         self.engine.spec()
     }

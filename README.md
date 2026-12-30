@@ -121,7 +121,7 @@ compiled kernel: install the Intel Gaudi driver and SDK from Intel, then build t
 `make -C kernels` in the unpacked archive. `INSTALL.md` in the archive has the steps, and
 `gaudium --version` prints the version. The same files also come as `.deb`, `.rpm` and Arch
 packages with a systemd unit (not enabled); after installing one, `sudo gaudium-build-kernels`
-builds the kernels. **A machine of your own cannot run a model with these packages yet**
+builds the kernels. **Most machines cannot run a model with these packages yet**
 ([#1132](https://github.com/Josephur/Gaudium/issues/1132)): [Upgrading](docs/upgrading.md#what-a-machine-needs)
 lists what is missing. [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
 

@@ -1,4 +1,4 @@
-//! Borrow the resident model's device for a hardware media decode. The
+//! Borrow the decoder cores of the resident model's card for a hardware media decode. The
 //! request has already checked the container, token budget and card turn.
 
 use super::{
@@ -27,20 +27,13 @@ fn decoder_turn(gone: &dyn Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
 struct Binding<'a>(&'a Mutex<MediaRuntime>);
 
 impl<'a> Binding<'a> {
-    // TODO(rusty-bends-overhaul): A codec borrows exactly one live device
-    // with a representable id. Never convert an invalid id to a new open.
-    fn attach(media: &'a Mutex<MediaRuntime>, id: Option<u32>, direct: bool) -> Result<Self, String> {
+    // TODO(rusty-bends-overhaul): one request at a time has the cores, of a card that a worker has open.
+    fn attach(media: &'a Mutex<MediaRuntime>) -> Result<Self, String> {
         let mut rt = media.lock().unwrap();
         if rt.is_bound() {
             return Err("media decoder already bound".into());
         }
-        if direct {
-            rt.borrow_cores()?;
-        } else {
-            let id = id.ok_or("hardware media decode requires a resident Synapse device")?;
-            i32::try_from(id).map_err(|_| "invalid media device id")?;
-            rt.set_shared_device_id(Some(id));
-        }
+        rt.borrow_cores()?;
         Ok(Self(media))
     }
 }
@@ -84,22 +77,20 @@ impl AppState {
         // Hold the same exclusion as generation and park. Release the slot
         // mutex promptly so status and cancellation remain responsive.
         let _op = self.card_op.lock().unwrap();
-        let id = {
+        {
             let slot = self.slot.lock().unwrap();
             if slot.lifecycle != Lifecycle::Ready(idx) || slot.resident_idx != Some(idx) {
                 return Err(busy("model is no longer resident for media decode".into()));
             }
-            slot.engine.as_ref().and_then(|e| e.media_device_id())
-        };
+        }
         let _turn = decoder_turn(gone).ok_or_else(|| busy("the request was cancelled".into()))?;
-        let _binding = Binding::attach(&self.media, id, self.is_direct(idx)).map_err(busy)?;
+        let _binding = Binding::attach(&self.media).map_err(busy)?;
         self.decode_bound(idx, prompt, ids, sizes, gone, "in")
     }
 
     /// [`Self::decode_on_resident`] for a request that does not have the card's turn yet: the
     /// decoder cores work beside the engines that write another reply. `None` when it has to wait
-    /// for its turn: the model is not loaded, it does not lend its cores this way, or its card is
-    /// being closed.
+    /// for its turn: the model is not loaded, or its card is being closed.
     // TODO(rusty-bends-overhaul): takes neither the card's turn nor `card_op`, so it never holds up
     // a reply, and a model being closed waits for at most one picture.
     pub(super) fn decode_beside(
@@ -111,11 +102,11 @@ impl AppState {
         gone: &dyn Fn() -> bool,
     ) -> Result<Option<RequestMedia>, (u16, String)> {
         let here = || self.slot.lock().unwrap().resident_idx == Some(idx);
-        if !self.is_direct(idx) || !here() {
+        if !here() {
             return Ok(None);
         }
         let Some(_turn) = decoder_turn(gone) else { return Ok(None) };
-        let Ok(_binding) = Binding::attach(&self.media, None, true) else { return Ok(None) };
+        let Ok(_binding) = Binding::attach(&self.media) else { return Ok(None) };
         match self.decode_bound(idx, prompt, ids, sizes, gone, "before") {
             Ok(pixels) => Ok(Some(pixels)),
             Err((400, e)) => Err((400, e)),
@@ -172,30 +163,14 @@ mod tests {
     }
 
     #[test]
-    fn device_binding_is_exclusive_and_clears_on_error() {
+    fn a_card_that_no_worker_has_open_is_not_bound() {
         let cfg = crate::media::VdecConfig {
             mode: crate::verified::VdecMode::VdecModeCpu,
             ..Default::default()
         };
         let rt = Mutex::new(MediaRuntime::init(&cfg, Some(0), 32).unwrap());
-        assert!(Binding::attach(&rt, None, false).is_err());
-        // no Direct worker has a card open here
-        assert!(Binding::attach(&rt, None, true).is_err());
-        assert!(Binding::attach(&rt, Some(u32::MAX), false).is_err());
-        assert_eq!(rt.lock().unwrap().shared_syn_device_id, None);
-        let failed_decode = || -> Result<(), String> {
-            let _binding = Binding::attach(&rt, Some(0), false)?;
-            assert!(Binding::attach(&rt, Some(1), false).is_err());
-            assert_eq!(
-                rt.lock().unwrap().session_options().shared_syn_device_id,
-                Some(0)
-            );
-            Err("decode failed".into())
-        };
-        assert_eq!(failed_decode().unwrap_err(), "decode failed");
-        assert_eq!(rt.lock().unwrap().shared_syn_device_id, None);
-        drop(Binding::attach(&rt, Some(1), false).unwrap());
-        assert_eq!(rt.lock().unwrap().shared_syn_device_id, None);
+        assert!(Binding::attach(&rt).is_err_and(|e| e.contains("no worker")));
+        assert!(!rt.lock().unwrap().is_bound());
     }
 
     #[test]

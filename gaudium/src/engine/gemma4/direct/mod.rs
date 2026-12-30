@@ -2,9 +2,8 @@
 //! with no Synapse graph.
 //!
 //! The engine reuses the family's description ([`super::G4Dims`]), its weight packer
-//! ([`crate::engine::gemma4_packer::Gemma4Packer`]) and the attention, norm and readout kernels
-//! the graph path launches, so a Direct K=0 run can be compared token for token with it. What is
-//! new here is the HBM layout of a load ([`plan`]); the programs and the runtime follow.
+//! ([`crate::engine::gemma4_packer::Gemma4Packer`]) and its attention, norm and readout
+//! kernels. What is new here is the HBM layout of a load ([`plan`]); the programs and the runtime follow.
 //!
 //! Layer math (every pass, `t` rows):
 //! - `h = rmsnorm(x) w_in`; `q, k[, v] = W h`; per-head q/k norm with weights, RoPE, V the

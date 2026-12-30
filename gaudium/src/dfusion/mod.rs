@@ -12,7 +12,7 @@ pub(crate) mod stream;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use runtime::BatchTeacher;
 pub(crate) use runtime::Foreground;
-pub use runtime::{admit, check_seed, Runtime};
+pub use runtime::{admit, Runtime};
 pub(crate) use runtime::{Fit, Saved};
 pub(crate) use checkpoint::Needs;
 pub(crate) use config::Origin;

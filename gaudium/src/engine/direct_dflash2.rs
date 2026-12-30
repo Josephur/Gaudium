@@ -1,8 +1,7 @@
 //! The Direct launches of a block drafter's own kernels (`gaudium_df_*`, and the ring forms
 //! `gaudium_ds_ctxr` and `gaudium_ds_softr`) at the sizes of its graph's nodes.
 //!
-//! The graph compiler's glue (`kernels/glue/{gdn,st,sp}_glue.cpp`) derives the object, the scalar
-//! words and the index space of such a node from its operands. [`launch`] reads the same facts, so
+//! [`launch`] derives a node's object, scalar words and index space from its operands, so
 //! every Direct engine that runs a DFlash2 drafter gets its programs from the shapes of its own
 //! checkpoint: Qwen4 checks them against the launches it pins for each step, Qwen3 makes a contract
 //! of them. Objects are named here once, with the SHA-384 of their whole `.text`.
