@@ -28,7 +28,7 @@ pub enum EffortPlan {
 }
 
 #[inline]
-pub fn effort_has_at(a: bool, b: bool, c: bool, d: bool, e: bool, f: bool, r: u64) -> bool {
+pub(crate) fn effort_has_at(a: bool, b: bool, c: bool, d: bool, e: bool, f: bool, r: u64) -> bool {
     match r {
         0_u64 => a,
         __rb_n0 @ 1_u64..=u64::MAX => { let r1 = __rb_n0 - 1_u64; match r1 {
@@ -52,7 +52,7 @@ pub fn effort_has_at(a: bool, b: bool, c: bool, d: bool, e: bool, f: bool, r: u6
 
 /// The template accepts the level of rank `r` (a rank past the scale is never offered).
 #[inline]
-pub fn effort_has(s: EffortSet, r: u64) -> bool {
+pub(crate) fn effort_has(s: EffortSet, r: u64) -> bool {
     match s {
         EffortSet::EfSet(a, b, c, d, e, f) => effort_has_at(a, b, c, d, e, f, r),
     }
@@ -68,7 +68,7 @@ pub fn effort_any(s: EffortSet) -> bool {
 
 /// One step of the search: the rank above, else the rank below, else what the next step finds.
 #[inline]
-pub fn effort_pick(up: bool, down: bool, a: u64, b: u64, rest: u64) -> u64 {
+pub(crate) fn effort_pick(up: bool, down: bool, a: u64, b: u64, rest: u64) -> u64 {
     match up {
         true => a,
         false => match down {
@@ -81,7 +81,7 @@ pub fn effort_pick(up: bool, down: bool, a: u64, b: u64, rest: u64) -> u64 {
 /// The nearest rank to `r` at distance `d` or more that the template accepts, searched outwards
 /// (the higher one first on a tie); `r` itself when the fuel runs out.
 #[inline]
-pub fn effort_search(fuel: u64, s: EffortSet, r: u64, d: u64) -> u64 {
+pub(crate) fn effort_search(fuel: u64, s: EffortSet, r: u64, d: u64) -> u64 {
     match fuel {
         0_u64 => r,
         __rb_n0 @ 1_u64..=u64::MAX => { let f = __rb_n0 - 1_u64; effort_pick(effort_has(s, (r).checked_add(d).expect("a number past 64 bits")), ((((d) <= (r))) && (effort_has(s, (r).saturating_sub(d)))), (r).checked_add(d).expect("a number past 64 bits"), (r).saturating_sub(d), effort_search(f, s, r, (1_u64).checked_add(d).expect("a number past 64 bits"))) },
@@ -90,7 +90,7 @@ pub fn effort_search(fuel: u64, s: EffortSet, r: u64, d: u64) -> u64 {
 
 /// A candidate level reaches the template only when the template accepts it.
 #[inline]
-pub fn effort_guard(b: bool, c: u64) -> EffortPlan {
+pub(crate) fn effort_guard(b: bool, c: u64) -> EffortPlan {
     match b {
         true => EffortPlan::EpLevel(c),
         false => EffortPlan::EpThinkOnly,
@@ -98,13 +98,13 @@ pub fn effort_guard(b: bool, c: u64) -> EffortPlan {
 }
 
 #[inline]
-pub fn effort_near(s: EffortSet, c: u64) -> EffortPlan {
+pub(crate) fn effort_near(s: EffortSet, c: u64) -> EffortPlan {
     effort_guard(effort_has(s, c), c)
 }
 
 /// A level of the scale: itself when offered, else the nearest offered one.
 #[inline]
-pub fn effort_level_with(b: bool, s: EffortSet, r: u64) -> EffortPlan {
+pub(crate) fn effort_level_with(b: bool, s: EffortSet, r: u64) -> EffortPlan {
     match b {
         true => EffortPlan::EpLevel(r),
         false => effort_near(s, effort_search(5_u64, s, r, 1_u64)),
@@ -113,7 +113,7 @@ pub fn effort_level_with(b: bool, s: EffortSet, r: u64) -> EffortPlan {
 
 /// A name off the scale: refused by a model that has levels, plain reasoning by one that has none.
 #[inline]
-pub fn effort_other_with(b: bool) -> EffortPlan {
+pub(crate) fn effort_other_with(b: bool) -> EffortPlan {
     match b {
         true => EffortPlan::EpRefuse,
         false => EffortPlan::EpThinkOnly,
@@ -129,36 +129,11 @@ pub fn effort_plan(s: EffortSet, a: EffortAsk) -> EffortPlan {
     }
 }
 
-/// A plan's level is one the template accepts.
-#[inline]
-pub fn effort_plan_ok(s: EffortSet, p: EffortPlan) -> bool {
-    match p {
-        EffortPlan::EpLevel(c) => effort_has(s, c),
-        _ => true,
-    }
-}
-
-#[inline]
-pub fn effort_plan_is_level(p: EffortPlan) -> bool {
-    match p {
-        EffortPlan::EpLevel(c) => true,
-        _ => false,
-    }
-}
-
 /// The plan gives the template the level of rank `r`.
 #[inline]
-pub fn effort_plan_is(p: EffortPlan, r: u64) -> bool {
+pub(crate) fn effort_plan_is(p: EffortPlan, r: u64) -> bool {
     match p {
         EffortPlan::EpLevel(c) => ((c) == (r)),
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn effort_plan_is_off(p: EffortPlan) -> bool {
-    match p {
-        EffortPlan::EpThinkOff => true,
         _ => false,
     }
 }
@@ -190,21 +165,5 @@ pub fn effort_number_plan(accepts: bool, zero: bool) -> EffortNumber {
     match accepts {
         true => EffortNumber::EnPass((!(zero))),
         false => EffortNumber::EnRefuse,
-    }
-}
-
-#[inline]
-pub fn effort_number_passes(p: EffortNumber) -> bool {
-    match p {
-        EffortNumber::EnPass(t) => true,
-        EffortNumber::EnRefuse => false,
-    }
-}
-
-#[inline]
-pub fn effort_number_thinks(p: EffortNumber) -> bool {
-    match p {
-        EffortNumber::EnPass(t) => t,
-        EffortNumber::EnRefuse => false,
     }
 }

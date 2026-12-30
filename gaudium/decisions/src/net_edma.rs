@@ -222,11 +222,3 @@ pub fn ne_is_dead(s: NeState) -> bool {
         _ => false,
     }
 }
-
-#[inline]
-pub fn ne_is_done(ev: NeEv) -> bool {
-    match ev {
-        NeEv::NeDone => true,
-        _ => false,
-    }
-}

@@ -65,18 +65,8 @@ pub fn mw_slots_fit(req: u64, max_b: u64, max_s: u64) -> bool {
 ///   entries `1 + (2*l)*ne + e`    = layer `l` expert `e` W12
 ///   entries `1 + (2*l+1)*ne + e`  = layer `l` expert `e` W3
 #[inline]
-pub fn mw_table_len(n_layers: u64, ne: u64) -> u64 {
+pub(crate) fn mw_table_len(n_layers: u64, ne: u64) -> u64 {
     (1_u64).checked_add(((2_u64).checked_mul(n_layers).expect("a number past 64 bits")).checked_mul(ne).expect("a number past 64 bits")).expect("a number past 64 bits")
-}
-
-#[inline]
-pub fn mw_w12_entry(layer: u64, ne: u64, expert: u64) -> u64 {
-    (1_u64).checked_add((((2_u64).checked_mul(layer).expect("a number past 64 bits")).checked_mul(ne).expect("a number past 64 bits")).checked_add(expert).expect("a number past 64 bits")).expect("a number past 64 bits")
-}
-
-#[inline]
-pub fn mw_w3_entry(layer: u64, ne: u64, expert: u64) -> u64 {
-    (1_u64).checked_add(((((2_u64).checked_mul(layer).expect("a number past 64 bits")).checked_add(1_u64).expect("a number past 64 bits")).checked_mul(ne).expect("a number past 64 bits")).checked_add(expert).expect("a number past 64 bits")).expect("a number past 64 bits")
 }
 
 /// Whether the multi-layer indirection table is non-empty, fits the firmware ABI cap, and stays
@@ -89,23 +79,6 @@ pub fn mw_table_fits(n_layers: u64, ne: u64, max_entries: u64, skip_sentinel: u6
     }
 }
 
-/// i32 length of the HBM router buffer holding `total_acts` u16 entries (`ceil(total_acts / 2)`).
-#[inline]
-pub fn mw_rtr_i32_len(total_acts: u64) -> u64 {
-    { let __a = (total_acts).checked_add(1_u64).expect("a number past 64 bits"); let __b = 2_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } }
-}
-
-/// Contiguous control-window offsets: `[0, table_b) | [table_b, table_b+rtr_b) | [meta_off, span)`.
-#[inline]
-pub fn mw_ctrl_meta_off(table_bytes: u64, rtr_bytes: u64) -> u64 {
-    (table_bytes).checked_add(rtr_bytes).expect("a number past 64 bits")
-}
-
-#[inline]
-pub fn mw_ctrl_span(table_bytes: u64, rtr_bytes: u64, meta_bytes: u64) -> u64 {
-    ((table_bytes).checked_add(rtr_bytes).expect("a number past 64 bits")).checked_add(meta_bytes).expect("a number past 64 bits")
-}
-
 #[inline]
 pub fn mw_bf16_t_eligible(t: u64, max_t: u64) -> bool {
     ((((0_u64) < (t))) && (((t) <= (max_t))))
@@ -116,64 +89,9 @@ pub fn mw_bf16_eligible(has_mme_fw: bool, is_routed: bool, is_fp8: bool, is_cal:
     ((has_mme_fw) && (((is_routed) && ((((!(is_fp8))) && ((((!(is_cal))) && ((((!(is_spilled))) && ((((!(is_packed))) && ((((!(is_ar))) && (((slots_ok) && (table_ok))))))))))))))))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MwArmState {
-    MwDisarmed,
-    MwArmed,
-    MwUncertain,
-}
-
-/// Entering an arming mutation invalidates any cached armed state before the first H2D/FW write.
-#[inline]
-pub fn mw_arm_begin(s: MwArmState) -> MwArmState {
-    match s {
-        MwArmState::MwDisarmed => MwArmState::MwUncertain,
-        MwArmState::MwArmed => MwArmState::MwUncertain,
-        MwArmState::MwUncertain => MwArmState::MwUncertain,
-    }
-}
-
-/// Completing an arming sequence admits cached fast-paths only on confirmed firmware success.
-#[inline]
-pub fn mw_arm_finish(s: MwArmState, ok: bool) -> MwArmState {
-    match (s, ok) {
-        (MwArmState::MwUncertain, true) => MwArmState::MwArmed,
-        (_, _) => MwArmState::MwUncertain,
-    }
-}
-
-/// Completing a disarm sequence clears hardware passthrough requirements only on confirmed success.
-#[inline]
-pub fn mw_disarm_finish(s: MwArmState, ok: bool) -> MwArmState {
-    match (s, ok) {
-        (_, true) => MwArmState::MwDisarmed,
-        (_, false) => MwArmState::MwUncertain,
-    }
-}
-
-/// Cached arm fast-path is permitted iff the runtime is confirmed `MwArmed` and the recipe key matches.
-#[inline]
-pub fn mw_fast_path_ok(s: MwArmState, key_matches: bool) -> bool {
-    match s {
-        MwArmState::MwArmed => key_matches,
-        MwArmState::MwDisarmed => false,
-        MwArmState::MwUncertain => false,
-    }
-}
-
-/// Hardware passthrough restore (`set_passthrough`) is required whenever state is not confirmed `MwDisarmed`.
-#[inline]
-pub fn mw_disarm_needs_hw(s: MwArmState) -> bool {
-    match s {
-        MwArmState::MwDisarmed => false,
-        MwArmState::MwArmed => true,
-        MwArmState::MwUncertain => true,
-    }
-}
-
 /// Element width in bytes for Wave MME expert weights & inputs (`1` for FP8, `2` for BF16).
 #[inline]
-pub fn mw_elem_bytes(is_fp8: bool) -> u64 {
+pub(crate) fn mw_elem_bytes(is_fp8: bool) -> u64 {
     match is_fp8 {
         true => 1_u64,
         false => 2_u64,

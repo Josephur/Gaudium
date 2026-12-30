@@ -25,7 +25,7 @@ pub fn pool_can_alloc(p: PoolAcct, req: u64) -> bool {
 }
 
 #[inline]
-pub fn pool_alloc_if(a: u64, f: u64, req: u64, ok: bool) -> PoolAcct {
+pub(crate) fn pool_alloc_if(a: u64, f: u64, req: u64, ok: bool) -> PoolAcct {
     match ok {
         true => PoolAcct::PoolAcct((a).checked_add(req).expect("a number past 64 bits"), (f).saturating_sub(req)),
         false => PoolAcct::PoolAcct(a, f),
@@ -40,7 +40,7 @@ pub fn pool_alloc(p: PoolAcct, req: u64) -> PoolAcct {
 }
 
 #[inline]
-pub fn pool_free_if(a: u64, f: u64, rel: u64, ok: bool) -> PoolAcct {
+pub(crate) fn pool_free_if(a: u64, f: u64, rel: u64, ok: bool) -> PoolAcct {
     match ok {
         true => PoolAcct::PoolAcct((a).saturating_sub(rel), (f).checked_add(rel).expect("a number past 64 bits")),
         false => PoolAcct::PoolAcct(a, f),
@@ -81,12 +81,4 @@ pub fn hc_resume_valid(pos: u64, cap: u64, prompt_len: u64, tile: u64, saved_row
 #[inline]
 pub fn hc_can_evict(pins: u64, busy: bool, is_target: bool) -> bool {
     ((pool_can_evict(pins, busy)) && ((!(is_target))))
-}
-
-/// Bytes (or blocks) a ledger has given out.
-#[inline]
-pub fn pool_allocated(p: PoolAcct) -> u64 {
-    match p {
-        PoolAcct::PoolAcct(a, f) => a,
-    }
 }

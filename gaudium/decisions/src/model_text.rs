@@ -42,7 +42,7 @@ pub enum MtChatForm {
 }
 
 #[inline]
-pub fn mt_dir_or_absent(in_dir: bool) -> MtSource {
+pub(crate) fn mt_dir_or_absent(in_dir: bool) -> MtSource {
     match in_dir {
         true => MtSource::MtFromDir,
         false => MtSource::MtAbsent,
@@ -61,24 +61,6 @@ pub fn mt_source(gguf: bool, in_file: bool, in_dir: bool) -> MtSource {
         false => mt_dir_or_absent(in_dir),
     },
         false => mt_dir_or_absent(in_dir),
-    }
-}
-
-#[inline]
-pub fn mt_is_file(s: MtSource) -> bool {
-    match s {
-        MtSource::MtFromFile => true,
-        MtSource::MtFromDir => false,
-        MtSource::MtAbsent => false,
-    }
-}
-
-#[inline]
-pub fn mt_is_dir(s: MtSource) -> bool {
-    match s {
-        MtSource::MtFromFile => false,
-        MtSource::MtFromDir => true,
-        MtSource::MtAbsent => false,
     }
 }
 
@@ -130,7 +112,7 @@ pub fn mt_tok_encodable(k: MtTokKind) -> bool {
 }
 
 #[inline]
-pub fn mt_builtin_form(gemma_turns: bool) -> MtChatForm {
+pub(crate) fn mt_builtin_form(gemma_turns: bool) -> MtChatForm {
     match gemma_turns {
         true => MtChatForm::MtChatGemma,
         false => MtChatForm::MtChatChatml,
@@ -138,7 +120,7 @@ pub fn mt_builtin_form(gemma_turns: bool) -> MtChatForm {
 }
 
 #[inline]
-pub fn mt_template_or_none(template: bool) -> MtChatForm {
+pub(crate) fn mt_template_or_none(template: bool) -> MtChatForm {
     match template {
         true => MtChatForm::MtChatTemplate,
         false => MtChatForm::MtChatNone,
@@ -162,14 +144,4 @@ pub fn mt_cli_chat(gemma_turns: bool, builtin: bool, template: bool) -> MtChatFo
 #[inline]
 pub fn mt_cli_wants_template(chat: bool, builtin: bool) -> bool {
     ((chat) && ((!(builtin))))
-}
-
-#[inline]
-pub fn mt_chat_is_template(f: MtChatForm) -> bool {
-    match f {
-        MtChatForm::MtChatGemma => false,
-        MtChatForm::MtChatChatml => false,
-        MtChatForm::MtChatTemplate => true,
-        MtChatForm::MtChatNone => false,
-    }
 }
