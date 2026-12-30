@@ -16,7 +16,7 @@ use crate::core::card_share::{
 };
 use crate::decisions::{CsEvent, CsState};
 
-use super::policy::{closing_text, kv, QueueView};
+use super::policy::{closing_text, Holder, QueueView};
 use super::{CardLane, CardQueue, Control, OPEN_GRACE_S};
 
 // ---------------------------------------------------------------------------------------------
@@ -488,7 +488,7 @@ impl CardQueue {
         match fs::read_to_string(self.cfg.dir.join("holder")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             // (a record without an owner is not a holder the queue wrote whole)
-            Ok(t) if kv(&t).get("owner").is_some_and(|o| !o.is_empty()) => {
+            Ok(t) if !Holder::read(&t).owner.is_empty() => {
                 self.holder_is_this_server()
             }
             _ => true,

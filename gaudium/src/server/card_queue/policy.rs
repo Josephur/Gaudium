@@ -15,17 +15,6 @@ use super::{CardQueue, Inner};
 // The queue's files (read-only)
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn kv(text: &str) -> HashMap<String, String> {
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-}
-
-fn num(m: &HashMap<String, String>, k: &str) -> Option<u64> {
-    m.get(k).and_then(|v| v.trim().parse().ok())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
     pub owner: String,
@@ -37,6 +26,40 @@ pub struct Holder {
     pub yields: bool,
     pub progress: String,
     pub pid: u32,
+}
+
+impl Holder {
+    /// Parse a holder record written by the queue tool.
+    ///
+    /// `owner`, `pid`, `since` and `lease_until` stand above `note`, so their first line is the
+    /// real one even if a multiline `note` contains `key=value` lines. `load_at_lock` marks the
+    /// end of `note`, with `lane`, `yields`, `stuck` and `progress` written behind it.
+    // TODO(proof #1217): fields above `note` come from their first line and fields behind `load_at_lock` come from after the last `load_at_lock`/`lane` boundary.
+    pub(super) fn read(text: &str) -> Self {
+        let lines: Vec<&str> = text.lines().collect();
+        let first = |key: &str| lines.iter().find_map(|l| l.strip_prefix(key));
+        let tail = match lines
+            .windows(2)
+            .rposition(|w| w[0].starts_with("load_at_lock=") && w[1].starts_with("lane="))
+            .or_else(|| lines.iter().rposition(|l| l.starts_with("load_at_lock=")))
+        {
+            Some(i) => &lines[i + 1..],
+            None => &lines,
+        };
+        let last = |key: &str| tail.iter().rev().find_map(|l| l.strip_prefix(key));
+        let num = |v: Option<&str>| v.and_then(|s| s.trim().parse::<u64>().ok());
+        Self {
+            owner: first("owner=").unwrap_or_default().to_string(),
+            note: first("note=").unwrap_or_default().to_string(),
+            since: num(first("since=")).unwrap_or(0),
+            lease_until: num(first("lease_until=")).unwrap_or(0),
+            lane: last("lane=").unwrap_or("normal").to_string(),
+            stuck: last("stuck=").is_some_and(|v| !v.is_empty()),
+            yields: last("yields=").is_some_and(|v| v == "1"),
+            progress: last("progress=").unwrap_or_default().to_string(),
+            pid: num(first("pid=")).unwrap_or(0) as u32,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,20 +207,9 @@ pub struct QueueView {
 impl QueueView {
     /// The files in `dir`, as a queue tool of version 2 or later writes them (`v2`), or an older one.
     pub fn read(dir: &Path, v2: bool) -> Self {
-        let holder = fs::read_to_string(dir.join("holder")).ok().map(|t| {
-            let m = kv(&t);
-            Holder {
-                owner: m.get("owner").cloned().unwrap_or_default(),
-                note: m.get("note").cloned().unwrap_or_default(),
-                since: num(&m, "since").unwrap_or(0),
-                lease_until: num(&m, "lease_until").unwrap_or(0),
-                lane: m.get("lane").cloned().unwrap_or_else(|| "normal".into()),
-                stuck: m.get("stuck").is_some_and(|v| !v.is_empty()),
-                yields: m.get("yields").is_some_and(|v| v == "1"),
-                progress: m.get("progress").cloned().unwrap_or_default(),
-                pid: num(&m, "pid").unwrap_or(0) as u32,
-            }
-        });
+        let holder = fs::read_to_string(dir.join("holder"))
+            .ok()
+            .map(|t| Holder::read(&t));
         let mut tickets: Vec<Ticket> = fs::read_dir(dir.join("queue"))
             .map(|rd| {
                 rd.flatten()

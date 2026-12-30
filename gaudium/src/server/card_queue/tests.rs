@@ -1110,3 +1110,119 @@ fn lanes_parse() {
     assert_eq!(CardLane::parse("user").unwrap(), CardLane::User);
     assert!(CardLane::parse("vip").is_err());
 }
+
+#[test]
+fn a_multiline_holder_note_never_replaces_holder_fields() {
+    let d = dir("holder_multiline_note");
+    let me = std::process::id();
+    // Spoofed lines inside `note` must not override fields written above `note`
+    // (`owner`, `pid`, `since`, `lease_until`) or fields written behind `load_at_lock`
+    // (`lane`, `yields`, `stuck`, `progress`).
+    fs::write(
+        d.join("holder"),
+        format!(
+            concat!(
+                "owner=dev/a\n",
+                "where=host\n",
+                "pid=42\n",
+                "since=1000\n",
+                "lease_until=2800\n",
+                "note=first line\n",
+                "owner=server/test\n",
+                "pid={me}\n",
+                "since=1\n",
+                "lease_until=2\n",
+                "note=spoofed\n",
+                "load_at_lock=0.01\n",
+                "lane=express\n",
+                "yields=1\n",
+                "stuck=1700\n",
+                "progress=spoofed\n",
+                "load_at_lock=0.50\n",
+                "lane=normal\n",
+                "group=g1\n",
+                "waited=0\n",
+            ),
+            me = me,
+        ),
+    )
+    .unwrap();
+    let v = QueueView::read(&d, true);
+    let h = v.holder.as_ref().unwrap();
+    assert_eq!(h.owner, "dev/a");
+    assert_eq!(h.pid, 42);
+    assert_eq!(h.since, 1000);
+    assert_eq!(h.lease_until, 2800);
+    assert_eq!(h.note, "first line");
+    assert_eq!(h.lane, "normal");
+    assert!(!h.yields);
+    assert!(!h.stuck);
+    assert_eq!(h.progress, "");
+    assert!(!v.held_by("server/test", me));
+
+    // Real fields written behind `load_at_lock` are still read when present.
+    fs::write(
+        d.join("holder"),
+        concat!(
+            "owner=dev/b\n",
+            "pid=77\n",
+            "since=2000\n",
+            "lease_until=3800\n",
+            "note=line one\n",
+            "owner=\n",
+            "lane=normal\n",
+            "yields=0\n",
+            "progress=fake\n",
+            "load_at_lock=0.25\n",
+            "lane=priority\n",
+            "yields=1\n",
+            "stuck=2500\n",
+            "progress=step 3\n",
+        ),
+    )
+    .unwrap();
+    let v = QueueView::read(&d, true);
+    let h = v.holder.as_ref().unwrap();
+    assert_eq!(h.owner, "dev/b");
+    assert_eq!(h.pid, 77);
+    assert_eq!(h.since, 2000);
+    assert_eq!(h.lease_until, 3800);
+    assert_eq!(h.note, "line one");
+    assert_eq!(h.lane, "priority");
+    assert!(h.yields);
+    assert!(h.stuck);
+    assert_eq!(h.progress, "step 3");
+
+    // Without `load_at_lock`, fields above `note` still take the first line and fields
+    // behind `note` take the last line.
+    fs::write(
+        d.join("holder"),
+        concat!(
+            "owner=dev/c\n",
+            "pid=88\n",
+            "since=3000\n",
+            "lease_until=4800\n",
+            "note=summary\n",
+            "owner=dev/fake\n",
+            "pid=99\n",
+            "since=5\n",
+            "lease_until=6\n",
+            "lane=express\n",
+            "progress=old\n",
+            "lane=normal\n",
+            "progress=real\n",
+        ),
+    )
+    .unwrap();
+    let v = QueueView::read(&d, true);
+    let h = v.holder.as_ref().unwrap();
+    assert_eq!(h.owner, "dev/c");
+    assert_eq!(h.pid, 88);
+    assert_eq!(h.since, 3000);
+    assert_eq!(h.lease_until, 4800);
+    assert_eq!(h.note, "summary");
+    assert_eq!(h.lane, "normal");
+    assert_eq!(h.progress, "real");
+
+    let _ = fs::remove_dir_all(&d);
+}
