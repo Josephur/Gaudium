@@ -27,6 +27,10 @@
 // more than 64 ln 2 below the maximum weighs nothing.
 #include "ik_common.h"
 #include "attn_softmax16_coeffs.h"
+#include "ik_whole.h"
+#if defined(HEADS) && defined(KV8)
+#error "the sweeps over whole chunks write BF16 weights"
+#endif
 #ifdef HEADS
 #define HMASK 3
 #define HSLICE(h_) (((h_) >> 2) & 1)
@@ -42,7 +46,7 @@ __local__ float64 XV[128];   // one row's masked logits; two rows' scores in the
 // The sweeps over chunks that a row sees whole and that lie beyond the reach of the bias: two points at a time, and the scores and the
 // maxima of the next two are taken in the sweep that weighs the present two, so that the reductions of four rows share one place and
 // no chain of operations is waited for. The bits are those of the row-at-a-time path: a positive scale and its rounding keep the order,
-// so the scaled maximum is the maximum of the scaled scores; the sums run over the same quarters in the same order.
+// so the scaled maximum is the maximum of the scaled scores, and NEG bounds it from below once it is scaled; the sums run over the same quarters in the same order.
 #define WHOLE_KEYS 4096   // the longest chunk these sweeps take: two rows of scores fill XV
 #define TAKE(c_, i_, m_) { const float64 _x = v_f32_ld_tnsr_b(c_, scores); c_[0] += 64; XV[i_] = _x; m_ = v_f32_max_b(m_, _x); }
 #define TAKE_BLOCKS(ca_, cb_, k_) \
@@ -53,7 +57,8 @@ __local__ float64 XV[128];   // one row's masked logits; two rows' scores in the
 #define HELD_BLOCKS(k_) HELD(t0, (k_), mma) HELD(t1, (k_) + 2, mma) HELD(t2, (k_) + 4, mmb) HELD(t3, (k_) + 6, mmb)
 #define GIVE(t_, c_, s_) { const bfloat128 _e = power(t_); s_ = v_bf16_mac_acc32_b(_e, one, s_); v_bf16_st_tnsr(c_, P, _e); c_[0] += 128; }
 #define GIVE_BLOCKS GIVE(t0, oa, sa0) GIVE(t1, oa, sa1) GIVE(t2, ob, sb0) GIVE(t3, ob, sb1)
-#define TOP(m_, a0_, a1_) const float64 m_ = REDUCE_MAX64(v_f32_max_b(a0_, a1_), P8, P4, P2, P1) * scale;
+#define LOWEST (-1.0f / 0.0f)
+#define TOP(m_, a0_, a1_) const float64 m_ = v_f32_max_b(REDUCE_MAX64(v_f32_max_b(a0_, a1_), P8, P4, P2, P1) * scale, (float64)NEG);
 #endif
 // The distances d <= 0 of two vectors of keys as 16-bit numbers, and 2^(t / 512) of such: 0 from -32768 on.
 static inline short128 rounded(const float128 d)
@@ -107,21 +112,17 @@ void main(tensor scores, tensor bias, tensor cursor, tensor P, tensor stats,
     const int whole = ring || C > WHOLE_KEYS ? 0 : s_i32_max(s_i32_min((cur - BOFF) / C, nch), 0);
     const bfloat128 one = 1.0f;
 #define NEXT_POINT { if (++ch == nch) { ch = 0; if (++g == G) { g = 0; ++row; if (++t == T) { t = 0; ++hl; } } } }
-    // The whole chunks of the box first, two points at a time. PICK: the point at hand, and on to the next whole one.
-#define PICK(r_, b_) { r_ = row; b_ = ch * G + g; --todo; ++ch; const bool _g = ch >= whole; ch = _g ? 0 : ch; g += _g; \
-    const bool _r = g >= G; g = _r ? 0 : g; row += _r; }
+    // The whole chunks of the box first, two points at a time.
     if (whole > 0) {
-        // TODO(rusty-bends-overhaul): `todo` points of the box have ch < whole, and PICK gives each of them once.
-        const int end = idx[0] + isz[0], runs = end / nch;
-        int todo = (runs - idx[0] / nch) * whole + s_i32_min(end - runs * nch, whole) - s_i32_min(ch, whole);
-        if (ch >= whole) { ch = 0; if (++g == G) { g = 0; ++row; } }
+        int todo = WHOLE_POINTS(idx[0], isz[0]);
+        WHOLE_FIRST
         if (todo > 0) {
             // An odd one at the end is taken twice.
             int ra, ba;
             PICK(ra, ba)
             int rb = ra, bb = ba;
             if (todo > 0) PICK(rb, bb)
-            float64 na0 = NEG, na1 = NEG, nb0 = NEG, nb1 = NEG;
+            float64 na0 = LOWEST, na1 = LOWEST, nb0 = LOWEST, nb1 = LOWEST;
             {
                 int5 ca = {0, ra, ba, 0, 0}, cb = {0, rb, bb, 0, 0};
 #pragma unroll 2
@@ -141,7 +142,7 @@ void main(tensor scores, tensor bias, tensor cursor, tensor P, tensor stats,
                 const float64 mma = mra * -1.0f, mmb = mrb * -1.0f;
                 float128 sa0, sa1, sb0, sb1;
                 sa0.v1 = 0.f; sa0.v2 = 0.f; sa1 = sa0; sb0 = sa0; sb1 = sa0;
-                na0 = NEG; na1 = NEG; nb0 = NEG; nb1 = NEG;
+                na0 = LOWEST; na1 = LOWEST; nb0 = LOWEST; nb1 = LOWEST;
                 int5 oa = {0, ra, ba, 0, 0}, ob = {0, rb, bb, 0, 0}, ca = {0, qa, ga, 0, 0}, cb = {0, qb, gb, 0, 0};
                 // A block's distances are taken one round ahead of its weights, and its place then gets the scores of the next two rows.
                 short128 t0, t1, t2, t3;
