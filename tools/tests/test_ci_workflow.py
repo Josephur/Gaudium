@@ -156,13 +156,15 @@ class WorkflowTests(unittest.TestCase):
             runs("contains(github.a, 1)", contexts, "success")
 
     def test_jobs_of_every_event(self):
-        full = {"warnings", "tests", "build"}
+        full = {"warnings", "tests", "rapid", "build"}
         for event, github in EVENTS.items():
             with self.subTest(event=event):
                 started = {n for n, r in run_jobs(self.jobs, github).items() if r != "skipped"}
                 # when every job is skipped, GitHub shows the whole run as skipped and not as passed
                 none = "draft" in event or "closed" in event
-                self.assertEqual(started, set() if none else full | ({"verify", "release"} if event == "tag" else set()))
+                # the project's own machines run the long Rust tests of a pull request from this repository
+                own = {"tests"} if event == "pull request" else set()
+                self.assertEqual(started, set() if none else (full - own) | ({"verify", "release"} if event == "tag" else set()))
                 self.assertEqual(run_jobs(self.quick["jobs"], github), {"quick": "success"})
 
     def test_only_documents_that_no_test_of_the_full_set_reads_go_without_it(self):
@@ -197,8 +199,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(starts(paths, [name]) or source in in_quick)
 
     def test_release_requires_build_tests_and_archive_verification(self):
-        self.assertEqual(set(self.jobs["release"]["needs"]), {"build", "tests", "verify"})
-        for failed in ("build", "tests", "verify"):
+        self.assertEqual(set(self.jobs["release"]["needs"]), {"build", "tests", "rapid", "verify"})
+        for failed in ("build", "tests", "rapid", "verify"):
             with self.subTest(failed=failed):
                 self.assertEqual(run_jobs(self.jobs, EVENTS["tag"], {failed})["release"], "skipped")
         for event in EVENTS.keys() - {"tag"}:
@@ -220,6 +222,22 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(run_steps(job, github, fails=failed), names)
             self.assertEqual(run_steps(job, github, fails=names[0]), names[:1])
             self.assertEqual(run_steps(job, github, cancel=names[1]), names[:2])
+
+    def test_the_rust_tests_that_the_own_suite_leaves_out_still_run(self):
+        """Compared on one commit of main: the suite has all tests of the job `tests` but those inside the examples."""
+        parts = [p["args"] for p in self.jobs["tests"]["strategy"]["matrix"]["part"]]
+        self.assertEqual(parts, ["--lib --bins --examples engine::nemochonk", "--lib --bins --examples -- --skip engine::nemochonk", "--test '*'"])
+        notice, examples = "Say where the other Rust tests run", "Tests inside the examples"
+        self.assertEqual(self.step("rapid", examples)["run"], "cargo test --locked --examples")
+        for event, github in EVENTS.items():
+            with self.subTest(event=event):
+                done = run_steps(self.jobs["rapid"], github)
+                skipped = run_jobs(self.jobs, github)["tests"] == "skipped" and run_jobs(self.jobs, github)["rapid"] != "skipped"
+                if skipped:  # nothing may be left out silently
+                    self.assertTrue({notice, examples} <= set(done))
+                self.assertIn("Rust tests", done)
+        self.assertFalse({notice, examples} & set(run_steps(self.jobs["rapid"], EVENTS["push to main"])))
+        self.assertFalse({notice, examples} & set(run_steps(self.jobs["rapid"], EVENTS["fork pull request"])))
 
     def test_build_steps_of_every_event(self):
         job = self.jobs["build"]
