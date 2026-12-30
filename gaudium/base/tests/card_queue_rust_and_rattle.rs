@@ -65,6 +65,18 @@ fn every_step_and_what_it_asks_for_are_the_same() {
     }
 }
 
+#[test]
+fn a_park_cannot_skip_queued_work_on_hold_even_at_the_wait_limit() {
+    let l = queue::Limits { yield_s: 0, pause_s: 0, fair_s: 0, release_s: 0, max_wait_s: 1 };
+    let limits = IdleLimits { max_wait_s: 1, ..IdleLimits::release_only(0) };
+    for (hold, queued, expected) in [(true, 1, false), (true, 0, true), (false, 1, true)] {
+        let f = queue::Facts { active: 0, queued, hold, park: true, waiters: 1, idle_s: 0, waited_s: 1 };
+        let facts = IdleFacts { queued, hold, park: true, waiters: 1, waited_s: 1, ..IdleFacts::default() };
+        assert_eq!(idle_releases(v::CsState::CsHeld, &facts, &limits), expected);
+        assert_eq!(queue::idle_releases(3, &f, &l), expected);
+    }
+}
+
 /// A time at a limit, beside it, small, or any.
 fn time(d: &mut Dice, limit: u64) -> u64 {
     match d.below(6) {

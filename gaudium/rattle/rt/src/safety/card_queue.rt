@@ -229,7 +229,7 @@ pub(crate) fn idle_releases(state: u8, f: Facts, l: Limits) -> bool
     ensures never_under_a_request { result ≡ true → f.active ≡ 0 }
     ensures never_on_hold { result ≡ true → f.hold ≡ true → f.park ≡ true }
     ensures those_that_wait_come_first {
-        result ≡ true → 0 < f.queued → (0 < f.waiters) × (0 < l.max_wait_s) × (l.max_wait_s ≤ f.waited_s)
+        result ≡ true → 0 < f.queued → (f.hold ≡ false) × (0 < f.waiters) × (0 < l.max_wait_s) × (l.max_wait_s ≤ f.waited_s)
     }
     ensures due {
         result ≡ true → f.park ≡ false →
