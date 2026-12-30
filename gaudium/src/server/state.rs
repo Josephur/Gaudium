@@ -497,17 +497,20 @@ pub(super) struct EngineSlot {
 }
 
 impl EngineSlot {
-    /// Where the engine stands, for whoever asks the server how it is. A model whose worker has failed is not ready, though
-    /// only the next request closes it.
+    /// Where the engine stands, for whoever asks the server how it is. A model whose worker has
+    /// failed is not ready, whether idle, tearing down mid-request, or waiting for `teardown_failed`
+    /// to be recorded.
     pub(super) fn shown(&self) -> Lifecycle {
-        if self.worker_failed() {
+        if self.teardown_failed.is_none() && self.worker_failed() {
             return Lifecycle::Failed(WORKER_FAILED.into());
         }
         self.lifecycle.clone()
     }
 
+    // TODO(rusty-bends-overhaul): `worker_failed` holds whenever any Direct worker of this server
+    // has failed, regardless of lifecycle state transitions during teardown.
     pub(super) fn worker_failed(&self) -> bool {
-        matches!(self.lifecycle, Lifecycle::Ready(_)) && crate::engine::direct_left::one_failed()
+        crate::engine::direct_left::one_failed()
     }
 }
 
