@@ -129,6 +129,10 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("--build", dest="builder", choices=adapter.BUILDERS, default="auto",
                            help="runner builder: auto (native OpenRattle when RATTLE_HOME and --sdk/GAUDIUM_RAPID_SDK are set, else cargo), native, or cargo")
             a.add_argument("--sdk", help="prebuilt G2CFirm OpenRattle SDK directory for native builds (or set GAUDIUM_RAPID_SDK)")
+        if name == "doctor":
+            a.add_argument("--target", dest="runner_target", choices=("all", *adapter.TARGETS), default="all",
+                           help="runner binary to check (default: all)")
+            a.add_argument("--sdk", help="prebuilt G2CFirm OpenRattle SDK directory for native builds (or set GAUDIUM_RAPID_SDK)")
         if name == "build":
             a.add_argument("--target", dest="runner_target", choices=adapter.TARGETS, default="rapid-stage",
                            help="runner binary to build (default: rapid-stage)")
@@ -215,16 +219,29 @@ def main():
         # A pinned copy of the client may live below the checkout root.
         tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
         defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools()/"rapid-site").is_file() else {}
+        source = "--engine" if args.engine else ("site pin" if defaults.get("engine") else "HEAD")
         rev = adapter.revision(tree, args.engine or defaults.get("engine","HEAD"))
-        target = getattr(args, "runner_target", "rapid-stage")
-        adapter.compatible(tree, rev, target=target)
         env_sdk = os.environ.get(adapter.SDK_ENV, "").strip() or None
         env_native_cache = os.environ.get(adapter.NATIVE_CACHE_ENV, "").strip() or None
         if args.cmd == "doctor":
-            mode, _ = adapter.resolve_builder(tree, rev, target=target, sdk=env_sdk or defaults.get("sdk"))
-            print(f"Compatible NemoChonk Direct V2 engine {rev} (builder: {mode}). The build uses the committed files only.")
+            want = getattr(args, "runner_target", "all")
+            targets = adapter.TARGETS if want == "all" else (want,)
+            sdk = getattr(args, "sdk", None) or env_sdk or defaults.get("sdk")
+            modes = []
+            for t in targets:
+                try:
+                    adapter.compatible(tree, rev, target=t)
+                except ValueError as exc:
+                    if source == "site pin":
+                        raise ValueError(f"{exc} (checked site pin {rev[:12]}; pass --engine HEAD to check this checkout)") from exc
+                    raise
+                mode, _ = adapter.resolve_builder(tree, rev, target=t, sdk=sdk)
+                modes.append(f"{t} (builder: {mode})")
+            print(f"Compatible Rapid engine {rev} ({source}): {', '.join(modes)}. The build uses the committed files only.")
             print("Separate queued grant and matched model and kernel checks are still required.")
             return 0
+        target = getattr(args, "runner_target", "rapid-stage")
+        adapter.compatible(tree, rev, target=target)
         if args.cmd in ("kernel","changes"):
             helper = local_tools() / "rapid-compile"
             build = kernels.build if args.cmd == "kernel" else kernels.changes
