@@ -1660,3 +1660,23 @@ fn a_gguf_drafter_gives_the_server_its_block_width() {
         fs::remove_dir_all(&p).unwrap();
     }
 }
+
+#[test]
+fn zero_shard_split_filename_returns_loader_error() {
+    let dir = temp_dir("zero_shard_split");
+    let mut b = Builder::new();
+    b.kv_str("general.architecture", "qwen3");
+    let bytes = b.build();
+
+    for name in ["model-00001-of-00000.gguf", "model-00000-of-00000.gguf"] {
+        let p = dir.join(name);
+        fs::write(&p, &bytes).unwrap();
+        let e = Gguf::open(&p).unwrap_err();
+        assert!(
+            e.to_string().contains("0 shards"),
+            "expected zero-shard loader error for {name}, got: {e}"
+        );
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
