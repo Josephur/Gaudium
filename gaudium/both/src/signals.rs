@@ -504,6 +504,9 @@ mod tests {
         use std::io::Write;
         use std::os::fd::{AsRawFd, FromRawFd};
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        // (a process that another test starts just now holds a copy of `b` until it runs its own program: a drop alone
+        // leaves that copy open, and the write goes through)
+        b.shutdown(std::net::Shutdown::Both).unwrap();
         drop(b);
         // a plain `write(2)`, as OpenSSL's socket writes are (no MSG_NOSIGNAL)
         // SAFETY: `dup` of a live descriptor; the File owns the copy

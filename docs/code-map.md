@@ -2129,7 +2129,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `model_text.rt`: Shared chat-segment writer, iterative JSON serializer, and whitespace helpers for Mistral v15 (`mistral.rt`) and Qwen4 (`qwen4.rt`) segment-safe chat protocols
 - `nemochonk_spec.rt`: NemoChonk (Mistral 5) `params.json` parser and validator with proven layer bounds
 - `retention.rt`: Load-time sizes of what the lanes of a Direct load keep of their prompts: a copy of the overwritten state at every kept position, and on each shelf whole …
-- `safety.rt`: The decisions that keep a card safe, as `gaudium_base` makes them in Rust, each with what it promises: parking (`prefix_park`), the circuit breaker …
+- `safety.rt`: The decisions that keep a card safe, as `gaudium_base` makes them in Rust, each with what it promises: the first line of each file says which
 - `server_text.rt`: The parts of the server (`gaudium/src/server`) that work through text it did not write: a model's chat template and the reply of a model
 - `tokenizer.rt`: Proved `#![never_panics]` tokenizer core, split into focused submodules for the `text` layer: UTF-8 decoding and byte helpers (`mod.rt`), Unicode NFC …
 - `trial.rs`: Panics that the tests of the panic guard raise
@@ -2190,6 +2190,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/rattle/rt/src/safety/`
 
+- `card_queue.rt`: Who has the card: the server as a member of the card queue, as `gaudium_decisions::card_share` decides it
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
 - `nic_core.rt`: What a network core that runs our firmware is given, as `gaudium_decisions::nic_core` and `device_block` decide it: the state of a core and when it reads the …
@@ -2273,6 +2274,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/rattle/src/safety/`
 
+- `card_queue.rs`: Who has the card, as `rt/src/safety/card_queue.rt` decides it
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
 - `mod.rs`: The decisions that keep a card safe, made by the library in Rattle (`rt/src/safety/`), where each is proved never to panic and to keep what its contract says

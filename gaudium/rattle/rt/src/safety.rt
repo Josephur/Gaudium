@@ -1,13 +1,12 @@
 //! The decisions that keep a card safe, as `gaudium_base` makes them in Rust, each with what it promises:
-//! parking (`prefix_park`), the circuit breaker (`circuit_breaker`), the memory and slot decisions of
-//! `gaudium_base::decisions` (`snapshot_mem`, `snapshot_slots`), and what a network core may be given (`nic_core`,
-//! `radar`).
+//! the first line of each file says which. New ones are listed there and not here.
 //!
 //! No function here panics, on any input: where the Rust function ends the process over a number that does not fit
 //! 64 bits, this one answers that it does not fit, and the Rust side of the border ends the process as before. None
 //! takes a `requires`: Rust calls in, and nothing would hold it to one.
 #![dialect(Rust)]
 
+pub(crate) mod card_queue;
 pub(crate) mod circuit_breaker;
 pub(crate) mod ctx_budget;
 pub(crate) mod nic_core;
