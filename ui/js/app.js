@@ -710,22 +710,21 @@ const PAGE = ownPage();
 let attached = 0;   // files in the message box
 const typed = () => { const box = document.querySelector('#composer-input'); return box ? box.value : ''; };
 // The page is loaded again with the open chat and the text of the message box. What cannot be kept is named first.
-async function reloadPage() {
+// `agreed`: the loss the user said yes to. The chat or the text may change while the question is open, so what is lost is
+// looked up again right before the reload, and another loss is another question.
+async function reloadPage(agreed = null) {
   if (S().streaming) return;
   try { await saveNow(); } catch (e) { toast(`Could not save the chat, the page stays: ${e.message}`); return; }
-  const inMemory = await db.chatsInMemory(), stored = !inMemory.length;
-  const again = async () => {
-    try { await saveNow(); } catch (e) { toast(`Could not save the chat, the page stays: ${e.message}`); return; }
-    keepForReload(S(), typed(), { stored });
-    location.reload();
-  };
-  const text = typed();
-  const textKept = keepForReload(S(), text, { stored });
-  const chats = inMemory.filter((id) => !textKept || id !== S().conv.id).length;
-  const loss = lossText({ textKept, text, chats, files: attached, editing: !!document.querySelector('.msg textarea') });
+  const inMemory = await db.chatsInMemory();
+  // (from here to the reload nothing waits: what is kept is what the page shows)
+  const text = typed(), open = S().conv.id;
+  const textKept = keepForReload(S(), text, { stored: !inMemory.length });
+  const chats = inMemory.filter((id) => !textKept || id !== open);
+  const loss = lossText({ textKept, text, chats: chats.length, files: attached, editing: !!document.querySelector('.msg textarea') });
+  const what = JSON.stringify([loss, chats]);
+  if (!loss || what === agreed) { location.reload(); return; }
   takeKept();   // (kept again when the reload really comes)
-  if (loss) set({ confirm: { title: 'Reload the page?', body: loss, confirm: 'Reload', onConfirm: again } });
-  else again();
+  set({ confirm: { title: 'Reload the page?', body: loss, confirm: 'Reload', onConfirm: () => reloadPage(what) } });
 }
 // The state of the event stream. A stream that is down for a few seconds means the server is away (a restart, a stop, the network).
 const DOWN_MS = 3500;
@@ -992,7 +991,7 @@ export function App() {
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
       </header>
-      ${isOld(PAGE, s.hello) && s.pageLater !== s.hello.ui.page ? html`<${OldPageNotice} busy=${busy} onReload=${reloadPage} onLater=${() => set({ pageLater: s.hello.ui.page })} />` : null}
+      ${isOld(PAGE, s.hello) && s.pageLater !== s.hello.ui.page ? html`<${OldPageNotice} busy=${busy} onReload=${() => reloadPage()} onLater=${() => set({ pageLater: s.hello.ui.page })} />` : null}
       <div class="chat-body">
       <div class="scroller" ref=${scroller} onScroll=${onScroll}>
         <div class="column">
