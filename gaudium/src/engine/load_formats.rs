@@ -447,6 +447,19 @@ const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>,
     ]
 };
 
+/// The load that the worker of `cfg` reads from the words its parent sends it at a start.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+    use crate::engine::{direct_worker, gemma4, muse_glimmer, qwen3};
+    match crate::engine::model_spec(&cfg.model_dir)?.family {
+        ModelFamily::MuseGlimmer => muse_glimmer::direct::worker::told(cfg),
+        ModelFamily::Gemma4 => gemma4::direct::worker::told(cfg),
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe if cfg.lanes > 1 => qwen3::direct::batch_worker::told(cfg),
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => direct_worker::told(cfg),
+        other => Err(format!("no test of the worker of {other:?}")),
+    }
+}
+
 /// Whether a card run of this combination is recorded ([`RECORDED`]).
 pub fn ran_on_card(shape: &Shape, l: &Loaded) -> bool {
     let slots = if shape.lanes > 1 { 2 } else { 1 };

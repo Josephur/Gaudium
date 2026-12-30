@@ -1697,7 +1697,8 @@ Engine environment variables:
   GAUDIUM_DIRECT_ENGINE_TRACE  <file> = of the steps GAUDIUM_DIRECT_STEP_PROF marks
                         on a Direct model, every other one runs unchanged while the
                         card notes when each vector core starts and stops, and the
-                        others give the times of their queues. Every process writes
+                        others give the times of their queues. Programs with eDMA
+                        and no TPC signal always give queue times. Each process writes
                         <file>.<process id>, a line of JSON a program. Marked steps
                         take longer, their tokens are the same, and the load does not
                         count its memory traffic. The matrix engines give no signals:

@@ -1,6 +1,22 @@
 use super::*;
 use std::sync::Mutex;
 
+/// The load that a worker of `profile` reads from what its parent sends for `cfg`, which loads as `spec`.
+pub(in crate::engine) fn told(profile: WorkerProfile, cfg: &EngineConfig, spec: &ModelSpec) -> Reply<EngineConfig> {
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut parent, mut child) = (Link::new(a).map_err(|e| e.to_string())?, Link::new(b).map_err(|e| e.to_string())?);
+    let drafter = cfg.spec.as_ref().and_then(|s| Some((s.draft_model()?, s.draft_k.clone())));
+    client::send_open_frame(&mut parent, profile, direct_owner::OPEN, cfg, cfg.lanes, false, false, None, drafter.as_ref(), spec)
+        .map_err(|e| e.to_string())?;
+    let version = child.code().and_then(|_| child.recv_u64()).map_err(|e| e.to_string())?;
+    let mut read = None;
+    let ended = serve_open_in(profile, &mut child, None, version, |o, _| {
+        read = Some(o.cfg.clone());
+        Err("read".into())
+    });
+    read.ok_or_else(|| format!("the worker read no load: {ended:?}"))
+}
+
 #[test]
 fn a_stop_during_the_last_look_at_the_programs_ends_a_worker_without_an_error() {
     let stop = crate::engine::shared::lease::STOPPED_BETWEEN_PROGRAMS;

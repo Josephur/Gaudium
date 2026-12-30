@@ -121,6 +121,23 @@ pub(crate) fn preflight_dspine(h6: &Path, profile: &Path, routed: bool) -> Resul
     ds::preflight(profile, routed)
 }
 
+/// What the one lane of `cfg` drafts with: whether that is a DFusion seed, the drafter's folder, the widths and
+/// the source of the blocks, with the model as it is loaded.
+#[allow(clippy::type_complexity)]
+fn drafting(cfg: &EngineConfig) -> Result<(bool, PathBuf, Vec<u64>, ModelSpec, Source), String> {
+    // A DFusion seed names no drafter: the child loads the target alone.
+    let seed = matches!(cfg.spec.as_ref().map(|s| &s.method), Some(SpecMethod::DFusion));
+    Ok(if seed {
+        let (width, model) = ds::seed_descriptor(cfg)?;
+        (true, PathBuf::new(), vec![width], model, Source::Seed)
+    } else if cfg.spec.is_none() {
+        (false, PathBuf::new(), vec![], ds::plain_descriptor(cfg)?, Source::Seed)
+    } else {
+        let (draft, widths, model, block) = ds::descriptor(cfg)?;
+        (false, draft.to_owned(), widths, model, Source::Block { method: block.method(), fp8: block.fp8() })
+    })
+}
+
 pub(crate) fn start_dspine(
     cfg: &EngineConfig,
     h6: &Path,
@@ -134,20 +151,7 @@ pub(crate) fn start_dspine(
         Some(profile) => preflight_dspine(h6, profile, crate::engine::model_spec(&cfg.model_dir)?.is_moe())?,
         None => drop(coefficients(h6)?),
     }
-    // A DFusion seed names no drafter: the child loads the target alone.
-    let seed = matches!(
-        cfg.spec.as_ref().map(|s| &s.method),
-        Some(SpecMethod::DFusion)
-    );
-    let (draft, widths, model, source) = if seed {
-        let (width, model) = ds::seed_descriptor(cfg)?;
-        (PathBuf::new(), vec![width], model, Source::Seed)
-    } else if cfg.spec.is_none() {
-        (PathBuf::new(), vec![], ds::plain_descriptor(cfg)?, Source::Seed)
-    } else {
-        let (draft, widths, model, block) = ds::descriptor(cfg)?;
-        (draft.to_owned(), widths, model, Source::Block { method: block.method(), fp8: block.fp8() })
-    };
+    let (seed, draft, widths, model, source) = drafting(cfg)?;
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
@@ -1522,7 +1526,7 @@ fn dflash_widths_at(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::prompt_store::{self, SaveAt};
 
@@ -1842,6 +1846,19 @@ mod tests {
         assert!(run(0, true, 2).is_err(), "a preview promises its drafts");
         assert!(run(0, false, 3).is_err(), "an earlier step always drafts");
         assert!(!Kind::DFlash2.plain_end(7, 1, 0, false) && !Kind::DSpine.plain_end(u64::MAX, 1, 0, false));
+    }
+
+    pub(in crate::engine) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+        let (seed, draft, widths, model, source) = drafting(cfg)?;
+        let (fp8, kv) = (model.fp8_weights, crate::engine::kv_word(&model));
+        let client = Client { family: model.family, max_ctx: cfg.max_ctx, fp8, kv, widths, draft, source, seed, ..seed_client() };
+        let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let mut w = Link::new(a).map_err(|e| e.to_string())?;
+        client.open(&mut w, cfg).and_then(|()| w.flush()).map_err(|e| e.to_string())?;
+        // (the two folders go ahead of these words)
+        let mut child = EngineConfig::new(cfg.model_dir.clone(), cfg.kernels_dir.clone());
+        configure(&mut Link::new(b).map_err(|e| e.to_string())?, &mut child).map_err(|e| e.to_string())?;
+        Ok(child)
     }
 
     fn seed_client() -> Client {

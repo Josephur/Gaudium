@@ -219,7 +219,8 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
 
 /// A part of a load has the format that its option names, and BF16 where no option names it (these files are
 /// in BF16): with every count of slots, every context and every size of card alike. A start that cannot have
-/// it is refused with a reason.
+/// it is refused with a reason. This is the settling of the formats alone, for every pair of options; the plan
+/// and the worker of a load follow it in [`a_format_that_is_named_is_planned_and_told_to_the_worker`].
 // TODO(rusty-bends-overhaul): no number format is a function of slots, cards, context or free memory, and one
 // that was named is the one that runs or the load is refused.
 #[test]
@@ -230,7 +231,7 @@ fn no_layout_and_no_other_format_moves_a_format() {
     let card = |bytes| TestFixture::from_cards(&[("01:00.0", 0, Some(bytes))], Ok(Some("/dev/accel/accel_controlD0".into())));
     let layouts = [(1, 4096), (1, 32_768), (1, 262_144), (2, 8192), (3, 8192), (4, 32_768), (8, 4096), (16, 16_384)];
     let places: Vec<_> = site.models.iter().filter(|m| m.id.ends_with("-1"))
-        .flat_map(|m| layouts.iter().enumerate().map(move |(i, &(slots, ctx))| (m, slots, ctx, [TEST_CARD_BYTES, 64 << 30, 32 << 30][i % 3])))
+        .flat_map(|m| layouts.iter().flat_map(move |&(slots, ctx)| [TEST_CARD_BYTES, 64 << 30, 32 << 30].map(|bytes| (m, slots, ctx, bytes))))
         .collect();
     let named = |c: Cache| crate::core::kv_cache::parse_kv_cache(c.word()).unwrap();
     let seen = formats::each(&places, |&(m, slots, ctx, bytes)| {
@@ -262,7 +263,8 @@ fn no_layout_and_no_other_format_moves_a_format() {
                             bytes >> 30, if table.is_some() { " with scales" } else { "" }
                         );
                         match formats::judged(&cfg, &m.id) {
-                            Err(e) if e.trim().is_empty() => wrong.push(format!("{what}: refused without a reason")),
+                            // (a reason is a sentence of its own, not a word or a bare error of the system)
+                            Err(e) if e.split_whitespace().count() < 5 || e.contains("os error") => wrong.push(format!("{what}: refused with {e:?}")),
                             Err(_) => {}
                             Ok((got, _)) => {
                                 let want = (weights.unwrap_or(Weights::Bf16), cache.unwrap_or(Cache::Bf16), (drafter != Drafter::None).then(|| draft_fp8 == Some(true)));
@@ -283,8 +285,154 @@ fn no_layout_and_no_other_format_moves_a_format() {
     for name in ["q3", "q38", "q36", "q4", "glimmer", "gemma", "inkling"] {
         assert!(seen.iter().any(|(_, ran)| ran.contains(&(name, None, None, false))), "{name} loads with nothing named");
     }
+    // what each family runs with its options named, beside what it runs with none
+    let fp8 = (Some(Weights::Fp8), Some(Cache::Bf16));
+    let values = (Some(Weights::Fp8), Some(Cache::Bf16Fp8));
+    for (name, (weights, cache), drafts) in [
+        ("q3", fp8, true), ("q3", values, true), ("q38", fp8, true), ("q38", values, true), ("q36", fp8, true), ("q36", values, true),
+        ("glimmer", fp8, true), ("glimmer", values, true), ("gemma", fp8, true), ("gemma", (Some(Weights::Fp8), Some(Cache::Fp8)), false),
+    ] {
+        let ran = |d| seen.iter().any(|(_, ran)| ran.contains(&(name, weights, cache, d)));
+        assert!(ran(false) && (!drafts || ran(true)), "{name} loads with {weights:?} and {cache:?} named");
+    }
     let count: usize = seen.iter().map(|(_, ran)| ran.len()).sum();
     assert!(count > 1000, "{count} loads");
+}
+
+/// The formats that are named pass the whole way of a start: the admission of the server, the memory plan of
+/// the family's own planner, and the words that the worker reads. The plan has the size of these formats, and
+/// a worker that settles what it was told settles on the same ones.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_format_that_is_named_is_planned_and_told_to_the_worker() {
+    use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+    let site = site();
+    let card = || TestFixture::from_cards(&[("01:00.0", 0, Some(TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into())));
+    type Named = (Option<Weights>, Option<Cache>, Option<(Kind, Option<bool>)>);
+    let (bf16, fp8) = (Some(Weights::Bf16), Some(Weights::Fp8));
+    // nothing named; FP8 weights alone, which bring nothing else along; and each part named
+    let plain: [Named; 4] = [(None, None, None), (bf16, Some(Cache::Bf16), None), (fp8, None, None), (fp8, Some(Cache::Bf16Fp8), None)];
+    let block = |fp8| Some((Kind::DFlash2, fp8));
+    let drafted: [Named; 5] = [
+        (None, None, block(None)), (fp8, Some(Cache::Bf16Fp8), block(None)), (fp8, Some(Cache::Bf16Fp8), block(Some(false))),
+        (fp8, Some(Cache::Bf16Fp8), block(Some(true))), (fp8, None, block(Some(true))),
+    ];
+    let spine: Named = (fp8, Some(Cache::Bf16Fp8), Some((Kind::DSpine, Some(true))));
+    let keys: Named = (fp8, Some(Cache::Fp8), None);
+    let mut asked = Vec::new();
+    for name in ["q3", "q38", "q36", "glimmer", "gemma"] {
+        let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
+        for (slots, ctx) in [(1u64, 8192u64), (1, 32_768), (4, 8192)] {
+            // (Gemma 4 keeps its values in FP8 only together with the keys, and its block drafter in BF16)
+            let all: Vec<Named> = match name {
+                "gemma" => vec![plain[0], plain[1], plain[2], keys, drafted[0]],
+                "q3" | "q38" => plain.into_iter().chain(drafted).chain([spine]).collect(),
+                _ => plain.into_iter().chain(drafted).collect(),
+            };
+            asked.extend(all.into_iter().map(|named| (name, m, slots, ctx, named)));
+        }
+    }
+    let seen = formats::each(&asked, |&(name, m, slots, ctx, (weights, cache, draft))| {
+        let what = format!("{name}, {slots} x {ctx}, weights {weights:?}, cache {cache:?}, drafter {draft:?}");
+        let mut cfg = site.cfg.clone();
+        cfg.models.retain(|e| e.id == m.id);
+        let (kv_dtype, kv_fp8_values) = cache.map_or((None, None), |c| crate::core::kv_cache::parse_kv_cache(c.word()).map(|(d, v)| (Some(d), v)).unwrap());
+        let folder = draft.map(|(kind, _)| m.drafters.iter().find(|(k, _)| *k == kind).unwrap().1.clone());
+        let own = ModelRunOptions {
+            parallel: Some(slots), max_ctx: Some(slots * ctx), precision: weights.and_then(Weights::precision), kv_dtype, kv_fp8_values,
+            fp8_act: (weights == Some(Weights::Fp8) && name != "glimmer").then(|| site.dir.join(format!("{name}.scales"))),
+            draft_model: folder.map(|d| match d { Drafter::File(p) => p, _ => unreachable!() }),
+            draft_fp8: draft.and_then(|(_, fp8)| fp8),
+            ..Default::default()
+        };
+        cfg.per_model = vec![(m.id.clone(), own)];
+        let want = (weights.unwrap_or(Weights::Bf16), cache.unwrap_or(Cache::Bf16), draft.map(|(k, _)| k), draft.map(|(_, fp8)| fp8 == Some(true)));
+        let of = |l: table::Loaded| (l.weights, l.cache, l.drafter, l.draft_fp8);
+        with_test_probes(card(), || {
+            let plan = direct::plan(&mut cfg, &m.id, Some(TEST_CARD_BYTES)).unwrap().map_err(|e| format!("{what}: {}", e.text()))?;
+            let planned = table::loaded(&plan.engine).map(of).map_err(|e| format!("{what}: planned, {e}"))?;
+            if planned != want {
+                return Err(format!("{what}: planned as {planned:?}"));
+            }
+            // (one lane of this family without a drafter tells its worker a drafter's format, #1247)
+            if (name, slots, draft) != ("glimmer", 1, None) {
+                let told = table::told(&plan.engine).and_then(|c| table::loaded(&c)).map(of).map_err(|e| format!("{what}: the worker, {e}"))?;
+                if told != want {
+                    return Err(format!("{what}: the worker is told {told:?}"));
+                }
+            }
+            Ok(plan.bytes)
+        })
+    });
+    let wrong: Vec<_> = seen.iter().filter_map(|r| r.as_ref().err().map(String::as_str)).collect();
+    assert!(wrong.is_empty(), "{} of {} loads:\n{}", wrong.len(), asked.len(), wrong.join("\n"));
+    // the plan is one of the formats: smaller weights and smaller values take less of the card
+    let bytes = |name, slots, ctx, named: Named| {
+        let i = asked.iter().position(|a| (a.0, a.2, a.3, a.4) == (name, slots, ctx, named)).unwrap();
+        *seen[i].as_ref().unwrap()
+    };
+    for name in ["q3", "q38", "q36", "glimmer", "gemma"] {
+        for (slots, ctx) in [(1, 32_768), (4, 8192)] {
+            let at = |named| bytes(name, slots, ctx, named);
+            let small = if name == "gemma" { keys } else { plain[3] };
+            assert_eq!(at(plain[0]), at(plain[1]), "{name}, {slots} x {ctx}: nothing named is BF16 named");
+            assert!(at(plain[2]) < at(plain[1]) && at(small) < at(plain[2]), "{name}, {slots} x {ctx}: {:?}", [plain[1], plain[2], small].map(at));
+        }
+    }
+}
+
+/// The context told for a choice is one of these formats: a choice that a family does not run gets the reason
+/// and no number, though the same load in other formats would fit.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn no_context_is_told_for_formats_that_a_load_refuses() {
+    let site = site();
+    let model = |name: &str| site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
+    let of = |name: &str, kind| model(name).drafters.iter().find(|(k, _)| *k == kind).unwrap().1.clone();
+    let bf16 = |drafter, fp8| Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter, draft_fp8: fp8 };
+    for (name, kind) in [("q3", Kind::DSpine), ("q38", Kind::DSpine), ("gemma", Kind::DFlash2), ("q4", Kind::DFlash2)] {
+        let (id, choice) = (&model(name).id, bf16(of(name, kind), Some(true)));
+        let why = formats::refuse_unbuilt(&site.cfg, id, &choice).unwrap_err();
+        assert!(why.contains("drafter"), "{name}: {why}");
+        // the option stays named on the way to a load, which refuses it as well
+        let next = formats::with(&site.cfg, id, &choice).unwrap();
+        assert_eq!(next.per_model.iter().find(|(k, _)| k == id).unwrap().1.draft_fp8, Some(true), "{name}");
+        assert!(formats::admit(&site.cfg, id, &choice, None).is_err(), "{name}");
+        formats::refuse_unbuilt(&site.cfg, id, &bf16(of(name, kind), Some(false))).unwrap();
+    }
+    let values = Choice { cache: Cache::Bf16Fp8, ..bf16(Drafter::None, None) };
+    assert!(formats::refuse_unbuilt(&site.cfg, &model("q38").id, &values).unwrap_err().contains("FP8 weights"));
+    // the page's own request: a reason and no context for the FP8 drafter, a context for the BF16 one
+    let id = &model("q3").id;
+    let mut e = build_embed_harness(&[(id, false, None)], 4096, 64, 1, Vec::new(), None);
+    let state = Arc::get_mut(&mut e.h.state).unwrap();
+    (state.cfg.mock_engine, state.cfg.models, state.cfg.per_model) = (None, site.cfg.models.clone(), site.cfg.per_model.clone());
+    let req = crate::server::http_io::HttpRequest {
+        method: "POST".into(),
+        target: "/gaudium/engine".into(),
+        path: "/gaudium/engine".into(),
+        query: Default::default(),
+        headers: [("content-type", "application/json"), ("sec-fetch-site", "same-origin")].map(|(k, v)| (k.into(), v.into())).into(),
+        body: Vec::new(),
+        streamed: None,
+    };
+    let reply = |fp8| {
+        let words = formats::json_of(&bf16(of("q3", Kind::DSpine), Some(fp8)));
+        let asked = json::parse_json(&format!(r#"{{"action":"context_limits","id":"{id}","formats":{words}}}"#)).unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+        let card = crate::engine::direct_hbm::TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        crate::engine::direct_hbm::with_test_probes(card, || {
+            crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, "context_limits", &asked, &site.dir, &|| Ok(()));
+        });
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        text
+    };
+    let (yes, no) = (reply(false), reply(true));
+    assert!(yes.starts_with("HTTP/1.1 200") && yes.contains(r#""fits":"#), "{yes}");
+    assert!(no.starts_with("HTTP/1.1 400") && no.contains("FP8 only beside FP8 weights") && !no.contains(r#""fits":"#), "{no}");
 }
 
 /// The check ahead of the first calibration takes, without a table of scales, every load whose route is
