@@ -357,7 +357,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `step_opts.rs`: Options of the decode step graphs that are not part of a model's or a drafter's contract: how the verify rows of the Gated DeltaNet layers keep their state …
 - `teacher_force.rs`: Teacher forcing (`GenParams::force_tokens`), written once for the engine families: the forced token of a position
 - `test_dir.rs`: Scope synthetic checkpoints to the test that owns them, including during unwinding
-- `tree_step.rs`: Tree verify: a speculative step whose rows are the nodes of a draft *tree* (a spine plus alternative leaves) instead of one chain
 
 ### `gaudium/src/engine/direct_batch_worker/`
 
@@ -1429,7 +1428,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `logprobs.rs`: Per-token log-probabilities (`logprobs` / `top_logprobs`) from a logits row read back from the card
 - `model_spec_rattle.rs`: `ModelSpec::from_config_json`, read by the library in Rattle
 - `model_text.rs`: A model's text resources, for a model given as a checkpoint directory or as a GGUF file (or a directory holding one GGUF model): its tokenizer, chat template …
-- `moe_cache.rs`: Slot book of the routed-expert slot cache (`engine/moe_slots.rs`): which expert each device slot of a spilled MoE layer holds, which slot each expert is in …
 - `observatory.rs`: The bounded, process-local Direct observation stream
 - `own_card.rs`: The card of a machine without a card queue (`--own-card-lock`): this process takes a lock of its own and grants itself the card, where a queue would have done …
 - `prompt_capture.rs`: The prompt rows of `--tap-capture`, written the same way for every family
@@ -2600,7 +2598,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `proxy.rs`: Wrappers for the MCP proxy decisions of `gaudium/decisions/src/mcp_proxy.rs`
 - `qwen4.rs`: Wrappers around the verified Qwen4-MoE, general MoE shared-expert, host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds …
 - `server_names.rs`: Wrappers for the Host check of `gaudium/decisions/src/server_names.rs`
-- `shapes.rs`: Wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, draft-tree bounds, and lane state-block relocation
+- `shapes.rs`: Wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, and lane state-block relocation
 - `think_budget.rs`: Wrapper for the thinking budget of `gaudium/decisions/src/think_budget.rs`
 - `tool_calls.rs`: Wrappers for the tool-calling decisions of `gaudium/decisions/src/tool_calls.rs`
 - `vdec.rs`: Wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing, and DPB/frame slot pool accounting

@@ -1227,33 +1227,6 @@ fn append_q4_qsa_slots_cal(
     }
 }
 
-/// Gathered QSA sparse attention core starting from prepped queries (`qb`, `qi`), output gate
-/// (`qg`), and caches (`kcache`, `vcache`, `ibcache`) at `cursor + coff` (`coff` is signed `i32`
-/// bit-cast to `u32`, e.g. `0` for in-place passes or `u32::MAX` (`-1`) for the accepted row of
-/// an MTP catch-up anchored at `cursor_out`). Emits `core {nh*dh, t}` before `W_o`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn append_q4_qsa_core_pre_wo(
-    gb: &mut NeutralGraph,
-    spec: &ModelSpec,
-    qb: TensorId,
-    qi: TensorId,
-    qg: TensorId,
-    kcache: TensorId,
-    vcache: TensorId,
-    ibcache: TensorId,
-    cursor: TensorId,
-    coff: u32,
-    spfx: &str,
-    t: u64,
-    nch: u64,
-    lmax: u64,
-) -> TensorId {
-    append_q4_qsa_core_pre_wo_cal(
-        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nch, lmax,
-        QsaPlan::Unsplit, None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn append_q4_qsa_core_pre_wo_cal(
     gb: &mut NeutralGraph,
@@ -1421,39 +1394,6 @@ fn append_q4_qsa_core_block(
         &[],
     );
     core
-}
-
-/// [`append_q4_qsa_core_pre_wo`] followed by `W_o` -> `attn {H, t}`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn append_q4_qsa_core_at(
-    gb: &mut NeutralGraph,
-    spec: &ModelSpec,
-    qb: TensorId,
-    qi: TensorId,
-    qg: TensorId,
-    kcache: TensorId,
-    vcache: TensorId,
-    ibcache: TensorId,
-    cursor: TensorId,
-    coff: u32,
-    wpfx: &str,
-    spfx: &str,
-    t: u64,
-    nch: u64,
-    lmax: u64,
-) -> TensorId {
-    let core = append_q4_qsa_core_pre_wo(
-        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nch, lmax,
-    );
-    add_linear_bf16_interm(
-        gb,
-        core,
-        &format!("{wpfx}W_o"),
-        spec.n_heads * spec.head_dim,
-        spec.hidden,
-        t,
-        &format!("{spfx}attn"),
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2036,24 +1976,6 @@ pub(crate) fn build_q4_direct_batched_decode_step_graph(spec: &ModelSpec, lmax: 
     gb
 }
 
-/// Outputs of one slot inside [`Q4SpecTrunkVerifySlots`].
-#[derive(Clone, Debug)]
-pub(super) struct Q4SpecSlotOut {
-    pub pfx: String,
-    pub t: u64,
-    pub cursor: TensorId,
-    pub tokens: TensorId,
-    pub a_out: TensorId,
-    pub cursor_out: TensorId,
-}
-
-/// Outputs of the multi-slot target trunk verify + chain-accept section shared by solo and
-/// batched speculative steps.
-pub(super) struct Q4SpecTrunkVerifySlots {
-    pub layer_out: Vec<TensorId>,
-    pub slots: Vec<Q4SpecSlotOut>,
-}
-
 /// Appends the full Qwen4 target trunk verify across `widths` (`widths.len() >= 1` slots,
 /// checkpointing or `gaudium_gdn_f32r` replay when `replay == true`), final mixer, LM head,
 /// argmax, and per-slot `gaudium_accept_t` chain acceptance onto `gb`.
@@ -2068,7 +1990,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
     gdn_fast: bool,
     replay: bool,
     mme_wave: bool,
-) -> Q4SpecTrunkVerifySlots {
+) {
     append_q4_spec_trunk_verify_slots_inner(
         gb, spec, lmax, nch, widths, ns, gdn_fast, replay, mme_wave, false,
     )
@@ -2092,7 +2014,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots_split_head(
     gdn_fast: bool,
     replay: bool,
     mme_wave: bool,
-) -> Q4SpecTrunkVerifySlots {
+) {
     assert!(
         widths.len() > 1,
         "split-head speculative trunk requires multiple slots"
@@ -2119,7 +2041,7 @@ fn append_q4_spec_trunk_verify_slots_inner(
     replay: bool,
     mme_wave: bool,
     split_head: bool,
-) -> Q4SpecTrunkVerifySlots {
+) {
     assert!(!widths.is_empty(), "spec trunk verify requires >= 1 slot");
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -2229,7 +2151,6 @@ fn append_q4_spec_trunk_verify_slots_inner(
     // Chain acceptance tables (`parent[i] = i - 1`, `depth[i] = i`) sized for widest slot
     let parent = gb.get_or_add_persistent_tensor("sp_parent", i32s, &[t_max]);
     let depth = gb.get_or_add_persistent_tensor("sp_depth", i32s, &[t_max]);
-    let mut outs = Vec::with_capacity(widths.len());
     for (j, sl) in step_slots.into_iter().enumerate() {
         let sp = &sl.pfx;
         let w = sl.t;
@@ -2244,30 +2165,6 @@ fn append_q4_spec_trunk_verify_slots_inner(
             &[a_out, cursor_out, emitted, fix_out],
             &[],
         );
-        outs.push(Q4SpecSlotOut {
-            pfx: sl.pfx,
-            t: w,
-            cursor: sl.cursor,
-            tokens: slot_tokens[j],
-            a_out,
-            cursor_out,
-        });
-    }
-
-    Q4SpecTrunkVerifySlots {
-        layer_out,
-        slots: outs,
-    }
-}
-
-/// Width tag used by batched speculative step recipe names (`T8` for single slot,
-/// `B2_W8_2` for multi-slot).
-pub(crate) fn q4_widths_tag(widths: &[u64]) -> String {
-    if widths.len() == 1 {
-        format!("T{}", widths[0])
-    } else {
-        let parts: Vec<String> = widths.iter().map(|w| w.to_string()).collect();
-        format!("B{}_W{}", widths.len(), parts.join("_"))
     }
 }
 
@@ -2387,7 +2284,7 @@ mod tests {
         let spec = spec_35b();
         for w in [1u64, 4u64] {
             let mut packed = GraphBuilder::new(format!("packed_{w}"));
-            let _ = append_q4_spec_trunk_verify_slots(
+            append_q4_spec_trunk_verify_slots(
                 &mut packed,
                 &spec,
                 LMAX,
@@ -2399,7 +2296,7 @@ mod tests {
                 true,
             );
             let mut split = GraphBuilder::new(format!("split_{w}"));
-            let tr = append_q4_spec_trunk_verify_slots_split_head(
+            append_q4_spec_trunk_verify_slots_split_head(
                 &mut split,
                 &spec,
                 LMAX,
@@ -2410,7 +2307,6 @@ mod tests {
                 true,
                 true,
             );
-            assert_eq!(tr.slots.len(), 2);
 
             // Trunk through logits_gemm is node-for-node identical.
             let is_trunk = |n: &str| {

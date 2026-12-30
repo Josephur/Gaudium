@@ -64,7 +64,6 @@ pub mod shared_mem;
 pub mod logprobs;
 pub mod model_spec;
 pub mod model_text;
-pub mod moe_cache;
 pub mod nic;
 pub mod observatory;
 pub mod own_card;

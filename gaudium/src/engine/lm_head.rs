@@ -418,7 +418,7 @@ mod tests {
     /// BF16 rows on the device, so it binds its own copy (`ds_W_lm`) beside the codes.
     #[test]
     fn every_step_graph_reads_the_loads_one_matrix() {
-        use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dflash2_step, dspine, mtp, tree_step};
+        use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dflash2_step, dspine};
         use crate::engine::qwen3::build_decode_step_graph;
 
         let dsc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();
@@ -426,7 +426,6 @@ mod tests {
         dfc.plan_context(16384, 512, true);
         let mut dfc_dv = dfc.clone();
         dfc_dv.nvd = 4096;
-        let shape = crate::tree::parse_tree_spec("4:1-2@2").unwrap();
 
         // (label, graph, reads the full readout through the target's matrix)
         let graphs = |s: &ModelSpec| -> Vec<(&'static str, crate::synapse::graph::GraphBuilder)> {
@@ -436,11 +435,6 @@ mod tests {
                 ("dspine", build_spec_step_graph(s, 16384, 1, 8, 16, Some(&dsc), &[])),
                 ("dflash2", dflash2_step::build_step_graph(s, &dfc, 16384, 1, 8, 8, &[])),
                 ("dflash2 dv", dflash2_step::build_step_graph(s, &dfc_dv, 16384, 1, 8, 8, &[])),
-                ("mtp", mtp::build_chain_step_graph(s, 16384, 1, 4, 7, 0, &[])),
-                ("mtp dv", mtp::build_chain_step_graph(s, 16384, 1, 4, 7, 4096, &[])),
-                ("mtp first", mtp::build_first_graph(s, 16384, 1, 3, 0, None, &[])),
-                ("tree", tree_step::build_step_graph(s, 16384, 1, &shape, 7, None, &[])),
-                ("tree mtp", tree_step::build_step_graph(s, 16384, 1, &shape, 7, Some(0), &[])),
             ]
         };
         let names = |gb: &GraphBuilder| -> Vec<String> {

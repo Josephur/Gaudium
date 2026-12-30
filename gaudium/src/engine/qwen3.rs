@@ -6,7 +6,6 @@
 //! - Channel lane orders (`W_v`, `qn_w`, `kn_w`, `conv_w`, `norm_w`) are the verified `lane128` / `lane256`.
 //! - The byte accounting of a load goes through `core::hbm` in five categories.
 
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::engine::direct_gdn;
@@ -513,7 +512,7 @@ pub(crate) fn append_mlp_body(
     if fused_anorm {
         if let Some((next_w, next_h)) = wnext_norm {
             // `out` stays persistent for step taps (`L<l>_out`) and drafter taps; `h_final` stays
-            // persistent for MTP chain consumers (`mtp::build_chain_step_graph_kd`, `head_scratch`),
+            // persistent for the MTP drafter that reads it (`mtp::append_step_drafter_slots`),
             // while intermediate layers' `h_next` can be compiler-placed in FP8.
             let (out, h_next) = add_fused_add_norm_as(
                 gb,
