@@ -319,6 +319,15 @@ impl Extra {
 /// The groups whose short programs come before every other optional form.
 const FIRST_TAILS: u64 = 4;
 
+/// What the programs of several lanes take beside a load's prompt tiles (`batch::Plan::bill`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LaneBill {
+    /// Every launch of theirs, and a window for each of their texts.
+    pub commands: CommandFootprint,
+    /// Whether one of those texts is the steering kernel's.
+    pub steers: bool,
+}
+
 /// Only choices which change the prepared list inventory affect the bill.
 /// The host tower needs a separate embedding gather so callers can replace
 /// its rows. Text-only programs can issue that gather with the next work.
@@ -335,9 +344,9 @@ pub(super) struct Profile {
     pub encoder: Option<(usize, usize)>,
     /// Command pages of the prefix parking copies (`reuse::pages`).
     pub park: usize,
-    /// What the programs of several lanes take beside this load's prompt tiles (`batch::Plan`): its
-    /// own decode steps are then left out.
-    pub lanes: Option<CommandFootprint>,
+    /// What the programs of several lanes take beside this load's prompt tiles: its own decode steps
+    /// are then left out.
+    pub lanes: Option<LaneBill>,
     /// Bytes for commands beyond the common ones (`direct_owner::wide_commands`).
     pub wide: u64,
     /// Code windows a drafter other than the measured DSpine takes beside the measured ones.
@@ -346,7 +355,7 @@ pub(super) struct Profile {
     /// copies.
     pub counted: Option<(super::step::Bill, usize)>,
     /// Activation steering adds one kernel window (`gaudium_steer`) and a small page allowance
-    /// on measured (uncounted) models. Zero when off.
+    /// on measured (uncounted) models. Zero when off. A count has both in it.
     pub steer: bool,
     /// Command pages billed for optional Direct observatory copy/gather programs (`DirectPlan::command_pages`).
     /// Zero when `--observatory` is off.
@@ -354,7 +363,7 @@ pub(super) struct Profile {
 }
 
 /// Command pages / kernel windows added to measured (uncounted) models when `--steer` is on.
-const STEER_PAGES: usize = 128;
+pub(super) const STEER_PAGES: usize = 128;
 const STEER_WINDOWS: usize = 1;
 
 /// Whether the pages and windows in this file were measured with a model of these sizes.
@@ -688,6 +697,8 @@ impl Profile {
 
     // TODO(proof #1217): with lanes no program of a one-lane decode step is offered, and
     // the lanes' own are always in.
+    // TODO(proof #1217): a text that the load and its lanes both launch is staged once, so of the
+    // windows only the steering kernel's, which is in both bills, is taken off the sum.
     fn select(
         self,
         mut required: CommandFootprint,
@@ -696,8 +707,9 @@ impl Profile {
         budget: u64,
     ) -> Result<Vec<Choice>> {
         if let Some(lanes) = self.lanes {
-            required.command_pages += lanes.command_pages;
-            required.kernel_windows += lanes.kernel_windows;
+            let shared = if self.steer && lanes.steers { STEER_WINDOWS } else { 0 };
+            required.command_pages += lanes.commands.command_pages;
+            required.kernel_windows += lanes.commands.kernel_windows.checked_sub(shared).ok_or("lanes that steer without a code window")?;
         }
         let base = if self.wide > 0 { StockCommandPlan::new_wide(required, budget) } else { StockCommandPlan::new(required, budget) }?;
         let mut selections = Vec::new();
@@ -832,7 +844,7 @@ mod tests {
     #[test]
     fn lanes_replace_the_decode_steps_of_one_lane() -> Result<()> {
         let bare = Profile { prefix: false, ..load(false, false, true) };
-        let of = |pages| Profile { lanes: Some(CommandFootprint { command_pages: pages, kernel_windows: 14 }), ..bare }.for_context(4);
+        let of = |pages| Profile { lanes: Some(LaneBill { commands: CommandFootprint { command_pages: pages, kernel_windows: 14 }, steers: false }), ..bare }.for_context(4);
         let last = |c: Vec<Choice>| *c.last().unwrap();
         let (alone, few, many) = (last(bare.for_context(4)?), last(of(2000)?), last(of(12_000)?));
         for c in [few, many] {
@@ -1086,6 +1098,25 @@ mod tests {
             assert!(off.verify(full).is_ok() && off.verify(steered).is_err());
             assert!(on.verify(steered).is_ok());
             assert!(on.verify(CommandFootprint { kernel_windows: steered.kernel_windows + 1, ..steered }).is_err());
+        }
+        Ok(())
+    }
+
+    /// The window of the steering kernel is taken off a sum that has it twice, and off no other. The
+    /// pages of the lanes' launches and of the load's own are all there.
+    #[test]
+    fn lanes_share_the_window_of_the_steering_kernel_alone() -> Result<()> {
+        let own = CommandFootprint { command_pages: 2000, kernel_windows: 14 };
+        for p in long_profiles().flat_map(|p| [p, Profile { kv8: true, ..p }]) {
+            let of = |steer, steers| -> Result<CommandFootprint> {
+                let alone = Profile { steer, ..p }.for_context(4)?[0].plan.footprint();
+                let with = Profile { steer, lanes: Some(LaneBill { commands: own, steers }), ..p }.for_context(4)?[0].plan.footprint();
+                Ok(CommandFootprint { command_pages: with.command_pages - alone.command_pages, kernel_windows: with.kernel_windows - alone.kernel_windows })
+            };
+            for (steer, steers) in [(false, false), (false, true), (true, false)] {
+                assert_eq!(of(steer, steers)?, own, "{steer} {steers} {p:?}");
+            }
+            assert_eq!(of(true, true)?, CommandFootprint { kernel_windows: own.kernel_windows - STEER_WINDOWS, ..own }, "{p:?}");
         }
         Ok(())
     }
