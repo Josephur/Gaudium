@@ -138,7 +138,7 @@ impl MtpDraftHeadMode {
 }
 
 /// Kind of cached MTP program compiled on rank `N - 1`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum MtpProgramKind {
     /// Populates MTP's Sparse MQA KV/indexer cache for `rows` (`1..=3`) newly committed tokens
     /// using the shared [`MtpCtrlLayout`] slab so `Prime` + `DraftChain` run in one `run_sequence`.
@@ -163,12 +163,13 @@ pub(crate) enum MtpProgramKind {
         head_mode: MtpDraftHeadMode,
         searched: bool,
     },
-    /// Chains `depth` (`1..=3`) autoregressive draft steps across `M ∈ 2..=4` concurrent lanes in
-    /// ONE `PreparedDag`, amortizing fixed MTP + LM-head weights across all `M` packed rows.
+    /// Chains `depth` (`1..=3`) autoregressive draft steps across `M >= 2` concurrent lanes (up to
+    /// `MTP_BATCH_MAX_ROWS`) in ONE `PreparedDag`, amortizing fixed MTP + LM-head weights across
+    /// all `M` packed rows.
     BatchDraftChain(MtpBatchKey),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MtpProgramKey {
     pub lane: usize,
     pub ctx_bucket: u32,

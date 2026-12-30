@@ -621,7 +621,7 @@ fn mtp_cached_prime_and_draft3_pass_stock_dataflow_for_nano_and_flash() {
                 for &head_mode in modes {
                     for searched in [false, true] {
                         let kind = MtpProgramKind::DraftChain { depth, head_mode, searched };
-                        let key = MtpProgramKey { lane: 0, ctx_bucket: bucket, kind: kind.clone() };
+                        let key = MtpProgramKey { lane: 0, ctx_bucket: bucket, kind };
                         let planned = plan_cached_mtp_program(
                             &launcher,
                             &spec,
@@ -1230,7 +1230,7 @@ fn mtp_prime_from_hbm_and_prime_batch_dags_pass_stock_window_checks_for_nano_and
             &bound,
             mtp_geom,
             &[],
-            hbm_key.clone(),
+            hbm_key,
             false,
             true,
             |_| Ok(()),
@@ -1803,12 +1803,12 @@ fn mtp_v2_fp8_cached_prime_and_draft3_single_dag_and_default_byte_identical() {
             };
             let p_legacy = plan_cached_mtp_program(
                 &launcher, &spec, &arena_off, backing, Some(sram), &[[true, true]], &bound,
-                mtp_geom, &mtp_moe_cfgs, ref_key.clone(), true, true, |_| Ok(()),
+                mtp_geom, &mtp_moe_cfgs, ref_key, true, true, |_| Ok(()),
             )
             .unwrap();
             let p_v2_off = plan_cached_mtp_program_with_v2(
                 &launcher, &spec, &arena_off, backing, Some(sram), &[[true, true]], &[], &bound,
-                mtp_geom, &mtp_moe_cfgs, ref_key.clone(), true, true, |_| Ok(()),
+                mtp_geom, &mtp_moe_cfgs, ref_key, true, true, |_| Ok(()),
             )
             .unwrap();
             assert_eq!(p_legacy.units.len(), 1);

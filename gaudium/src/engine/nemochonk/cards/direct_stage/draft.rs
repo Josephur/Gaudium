@@ -77,7 +77,7 @@ impl DirectStageBackend {
         } else { usize::MAX };
         let gone = Released::default();
         let kept = decode::retain_program(
-            cache, &live.sram_guard, key.clone(), compiled, beside, target, pages,
+            cache, &live.sram_guard, key, compiled, beside, target, pages,
             |old| gone.note(old.release(&mut live.session)),
         );
         inserted("mtp_cache", kept, &gone, |p| p.release(&mut live.session))?;
@@ -134,13 +134,13 @@ impl DirectStageBackend {
                     &bound_lane,
                     mtp_geom,
                     &self.mtp_moe_cfgs,
-                    key.clone(),
+                    *key,
                     self.shortlist_is_identity,
                 ),
             )?
         };
         self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
-        self.retain_mtp(key.clone(), compiled, beside, t0)
+        self.retain_mtp(*key, compiled, beside, t0)
     }
 
     /// The hidden rows of `rows` that MTP has not consumed after `primed` of them. The last row
@@ -1461,8 +1461,8 @@ impl DirectStageBackend {
                         kind: MtpProgramKind::Prime { rows: rem_prime as u32 },
                     };
                     self.ensure_mtp_program(&k, &[], true)?;
-                    let _ = self.mtp_cache.pin(k.clone());
-                    pinned_mtp.push(k.clone());
+                    let _ = self.mtp_cache.pin(k);
+                    pinned_mtp.push(k);
                     Some(k)
                 } else {
                     None
@@ -1481,8 +1481,8 @@ impl DirectStageBackend {
                     },
                 };
                 self.ensure_mtp_program(&draft_key, prime_key.as_slice(), true)?;
-                let _ = self.mtp_cache.pin(draft_key.clone());
-                pinned_mtp.push(draft_key.clone());
+                let _ = self.mtp_cache.pin(draft_key);
+                pinned_mtp.push(draft_key);
 
                 let (du, tok_out_slab) = {
                     let dp = self
@@ -1725,7 +1725,7 @@ impl DirectStageBackend {
             )?
         };
         self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
-        self.retain_mtp(key.clone(), compiled, beside, t0)?;
+        self.retain_mtp(key, compiled, beside, t0)?;
         Ok(key)
     }
 
@@ -1941,8 +1941,8 @@ impl DirectStageBackend {
                     kind: MtpProgramKind::Prime { rows: rest.len() as u32 },
                 };
                 self.ensure_mtp_program(&pk, pinned_mtp, true)?;
-                let _ = self.mtp_cache.pin(pk.clone());
-                pinned_mtp.push(pk.clone());
+                let _ = self.mtp_cache.pin(pk);
+                pinned_mtp.push(pk);
                 let (pspan, pbytes) = {
                     let pp = self
                         .mtp_cache
@@ -1990,9 +1990,9 @@ impl DirectStageBackend {
 
         // 4. Build per-lane `ctx_bucket`, `sample_ctrl`, and `searched`, then ensure & run ONE
         //    batched `BatchDraftChain(depth)` DAG across all `M` packed lanes.
-        let mut lane_keys = Vec::with_capacity(count);
-        let mut sample_ctrls: Vec<[u8; 128]> = Vec::with_capacity(count);
-        for s in chunk {
+        let mut lane_keys = [MtpBatchLaneKey::default(); MTP_BATCH_MAX_ROWS];
+        let mut sample_ctrls = [[0u8; 128]; MTP_BATCH_MAX_ROWS];
+        for (m, s) in chunk.iter().enumerate() {
             let ctx_bucket = ctx_bucket_for((s.anchor_pos - 1) + u64::from(depth_u32), max_len)?;
             let (sample_ctrl, searched) = if let Some(sp) = s.sample {
                 let dev = sp.to_sample_params().to_dev(self.spec.vocab_size);
@@ -2003,17 +2003,17 @@ impl DirectStageBackend {
             } else {
                 (pack_draft_sample_ctrl_greedy(s.anchor_pos as u32), false)
             };
-            lane_keys.push(MtpBatchLaneKey {
+            lane_keys[m] = MtpBatchLaneKey {
                 lane: u16::try_from(s.lane).map_err(|_| "MTP batch lane index overflows u16")?,
                 ctx_bucket,
                 searched,
-            });
-            sample_ctrls.push(sample_ctrl);
+            };
+            sample_ctrls[m] = sample_ctrl;
         }
-        let batch_key = MtpBatchKey::new(&lane_keys, depth_u32, head_mode)?;
+        let batch_key = MtpBatchKey::new(&lane_keys[..count], depth_u32, head_mode)?;
         let cache_key = self.ensure_mtp_batch_program(batch_key, pinned_mtp, true)?;
-        let _ = self.mtp_cache.pin(cache_key.clone());
-        pinned_mtp.push(cache_key.clone());
+        let _ = self.mtp_cache.pin(cache_key);
+        pinned_mtp.push(cache_key);
 
         let (draft_slab, upload_bytes, tok_out_slab) = {
             let dp = self

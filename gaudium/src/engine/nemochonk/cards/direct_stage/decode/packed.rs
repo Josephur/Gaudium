@@ -246,7 +246,7 @@ impl DirectStageBackend {
             let kept = self.decode_packed_cache.try_insert_miss_if_idle(
                 &live.sram_guard,
                 &mut live.session,
-                key.clone(),
+                key,
                 compiled,
                 &gone,
             );
@@ -282,8 +282,8 @@ impl DirectStageBackend {
     ) -> Result<StepOutput, String> {
         let key = self.ensure_packed_program(packed_slices, bound_lanes, total_rows, is_last)?;
         let base = self.arena_base()?;
-        let _ = self.decode_packed_cache.pin(key.clone());
-        *pinned = Some(key.clone());
+        let _ = self.decode_packed_cache.pin(key);
+        *pinned = Some(key);
 
         if snapshot_for_rollback {
             for sl in packed_slices {

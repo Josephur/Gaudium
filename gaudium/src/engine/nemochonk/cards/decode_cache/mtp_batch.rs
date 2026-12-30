@@ -78,11 +78,16 @@ pub(crate) struct MtpBatchLaneKey {
 
 /// Cache key for one compiled batched Stage-3 `DraftChain(depth)` program (`M >= 2`, up to
 /// [`MTP_BATCH_MAX_ROWS`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Inline fixed storage sized by the per-program hardware row bound [`MTP_BATCH_MAX_ROWS`] keeps
+/// cache lookups (`keep`, `get_hit`, `pin`) `Copy` and allocation-free without capping the
+/// scheduler's concurrent slot count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MtpBatchKey {
     pub depth: u32,
     pub head_mode: MtpDraftHeadMode,
-    pub lanes: Vec<MtpBatchLaneKey>,
+    pub count: u8,
+    pub lanes: [MtpBatchLaneKey; MTP_BATCH_MAX_ROWS],
 }
 
 impl MtpBatchKey {
@@ -106,7 +111,7 @@ impl MtpBatchKey {
                 "MtpBatchKey depth {depth} outside 1..={MTP_CACHE_MAX_DEPTH}"
             ));
         }
-        let mut lanes = Vec::with_capacity(count);
+        let mut lanes = [MtpBatchLaneKey::default(); MTP_BATCH_MAX_ROWS];
         for (i, &entry) in active_lanes.iter().enumerate() {
             if entry.ctx_bucket == 0 {
                 return Err(format!("MtpBatchKey lane[{}]={} has ctx_bucket=0", i, entry.lane));
@@ -117,21 +122,22 @@ impl MtpBatchKey {
                     entry.lane
                 ));
             }
-            lanes.push(entry);
+            lanes[i] = entry;
         }
         Ok(Self {
             depth,
             head_mode,
+            count: count as u8,
             lanes,
         })
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.lanes.len()
+        self.count as usize
     }
 
     pub(crate) fn active(&self) -> &[MtpBatchLaneKey] {
-        &self.lanes
+        &self.lanes[..self.count as usize]
     }
 }
 

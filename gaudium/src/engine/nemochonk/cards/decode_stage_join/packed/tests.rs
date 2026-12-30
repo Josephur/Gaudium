@@ -1185,3 +1185,27 @@ fn packed_bf16_flash_and_aliased_bound_lane_refusal_pass() {
         );
     }
 }
+
+#[test]
+fn packed_program_key_is_copy_and_resident_hits_work_for_arbitrary_lanes() {
+    use crate::engine::multi_card::program_cache::PreparedProgramCache;
+
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<PackedProgramKey>();
+
+    let slices = [
+        PackedLaneSlice { lane: 18, row_offset: 0, row_count: 4, start_pos: 10, ctx_bucket: 8192 },
+        PackedLaneSlice { lane: 23, row_offset: 4, row_count: 4, start_pos: 20, ctx_bucket: 8192 },
+    ];
+    let key = PackedProgramKey::from_slices(&slices, 0, true, ExpertClass::Writing).unwrap();
+    assert_eq!(key.slices().len(), 2);
+    assert_eq!(key.slices()[0].lane, 18);
+    assert_eq!(key.slices()[1].lane, 23);
+
+    let mut cache: PreparedProgramCache<PackedProgramKey, u32> = PreparedProgramCache::new(8);
+    cache.try_insert_miss(key, 7, &[], |_| panic!("unexpected evict")).unwrap();
+    assert!(cache.keep(&key));
+    assert_eq!(cache.pin(key), 1);
+    assert_eq!(cache.get_hit(&key), Some(&7));
+    assert!(cache.unpin(key));
+}

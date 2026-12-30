@@ -59,11 +59,16 @@ impl From<PackedLaneSlice> for PackedSliceKey {
     }
 }
 
-/// `Clone + Ord` cache key for one compiled packed multi-lane writing step (`M >= 2`, bounded by
+/// `Copy + Ord` cache key for one compiled packed multi-lane writing step (`M >= 2`, bounded by
 /// hardware row limits [`PACKED_MAX_ROWS`] and stage `max_step_rows`).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Inline fixed storage sized by the hardware writing-kernel ceiling [`PACKED_MAX_ROWS`] keeps
+/// cache hits (`keep`, `get_hit`, `pin`, `unpin`) allocation-free without capping the scheduler's
+/// concurrent slot count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PackedProgramKey {
-    pub entries: Vec<PackedSliceKey>,
+    pub count: u8,
+    pub entries: [PackedSliceKey; PACKED_MAX_ROWS as usize],
     pub border_row_offset: u32,
     pub want_all_logits: bool,
     pub expert_class: ExpertClass,
@@ -79,14 +84,18 @@ impl PackedProgramKey {
         expert_class: ExpertClass,
     ) -> Result<Self, String> {
         let max_slices = PACKED_MAX_ROWS as usize;
-        if !(PACKED_MIN_LANES..=max_slices).contains(&slices.len()) {
+        let count = slices.len();
+        if !(PACKED_MIN_LANES..=max_slices).contains(&count) {
             return Err(format!(
-                "packed writing step requires {PACKED_MIN_LANES}..={max_slices} slices, got {}",
-                slices.len()
+                "packed writing step requires {PACKED_MIN_LANES}..={max_slices} slices, got {count}"
             ));
         }
-        let entries = slices.iter().copied().map(PackedSliceKey::from).collect();
+        let mut entries = [PackedSliceKey::default(); PACKED_MAX_ROWS as usize];
+        for (i, &s) in slices.iter().enumerate() {
+            entries[i] = PackedSliceKey::from(s);
+        }
         Ok(Self {
+            count: count as u8,
             entries,
             border_row_offset,
             want_all_logits,
@@ -95,7 +104,7 @@ impl PackedProgramKey {
     }
 
     pub(crate) fn slices(&self) -> &[PackedSliceKey] {
-        &self.entries
+        &self.entries[..self.count as usize]
     }
 
     /// Validates all structural, disjoint-lane, row-budget, border-capacity, and context-bucket
@@ -106,7 +115,7 @@ impl PackedProgramKey {
         arena: &StageArenaPlan,
         max_step_rows: u32,
     ) -> Result<u32, String> {
-        let n = self.entries.len();
+        let n = self.count as usize;
         let max_slices = PACKED_MAX_ROWS as usize;
         if !(PACKED_MIN_LANES..=max_slices).contains(&n) {
             return Err(format!(
@@ -119,7 +128,7 @@ impl PackedProgramKey {
                 self.expert_class
             ));
         }
-        let sls = self.entries.as_slice();
+        let sls = self.slices();
         let cap_len = arena.lane_state.capacity_len as u32;
         let mut total_rows = 0u32;
 

@@ -496,7 +496,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_program(
             bound_lane,
             mtp_geom,
             mtp_moe_cfgs,
-            key.clone(),
+            key,
             use_wide_moe,
             is_identity_map,
             |pin| {
@@ -564,7 +564,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_program(
                                 bound_lane,
                                 mtp_geom,
                                 mtp_moe_cfgs,
-                                key.clone(),
+                                key,
                                 use_wide_moe,
                                 is_identity_map,
                                 |_| Ok(()),

@@ -156,8 +156,8 @@ impl DirectStageBackend {
             let warm_lanes = if self.arena.lanes > PREWARM_ALL_LANES_MAX { 1 } else { self.arena.lanes };
             'mtp_outer: for lane in 0..warm_lanes {
                 let extra = if lane == 0 { &buckets[1..] } else { &[] };
-                let chains = extra.iter().map(|&b| (b, mtp_specs[0].1.clone()));
-                for (mbucket, kind) in mtp_specs.clone().into_iter().chain(chains) {
+                let chains = extra.iter().map(|&b| (b, mtp_specs[0].1));
+                for (mbucket, kind) in mtp_specs.into_iter().chain(chains) {
                     if self.mtp_cache.stats().entries >= self.mtp_cache.capacity() {
                         break 'mtp_outer;
                     }

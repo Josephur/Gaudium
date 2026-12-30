@@ -1108,3 +1108,53 @@ fn lbf16_batched_chain_shares_the_head_and_consumes_each_bound_product_once() {
         eprintln!("LBF16 4c M=4 d=3 head={head} draft={draft} pages={pages}");
     }
 }
+
+#[test]
+fn mtp_batch_cache_keys_are_copy_and_resident_hits_work_above_sixteen_slots() {
+    use crate::engine::multi_card::program_cache::PreparedProgramCache;
+    use super::mtp::{MtpProgramKey, MtpProgramKind};
+
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<MtpBatchKey>();
+    assert_copy::<MtpProgramKind>();
+    assert_copy::<MtpProgramKey>();
+
+    let mut cache: PreparedProgramCache<MtpProgramKey, u32> = PreparedProgramCache::new(8);
+    let pair = MtpBatchKey::new(
+        &[
+            MtpBatchLaneKey { lane: 0, ctx_bucket: 512, searched: false },
+            MtpBatchLaneKey { lane: 1, ctx_bucket: 512, searched: false },
+        ],
+        3,
+        MtpDraftHeadMode::FullFp8,
+    )
+    .unwrap();
+    let pair_key = MtpProgramKey {
+        lane: 0,
+        ctx_bucket: 0,
+        kind: MtpProgramKind::BatchDraftChain(pair),
+    };
+    cache.try_insert_miss(pair_key, 42, &[], |_| panic!("unexpected evict")).unwrap();
+    assert!(cache.keep(&pair_key));
+    assert_eq!(cache.pin(pair_key), 1);
+    assert_eq!(cache.get_hit(&pair_key), Some(&42));
+    assert!(cache.unpin(pair_key));
+
+    // Inline row storage bounds per-program rows (MTP_BATCH_MAX_ROWS=16), never lane indices.
+    let high_lanes: [MtpBatchLaneKey; 16] = core::array::from_fn(|i| MtpBatchLaneKey {
+        lane: (100 + i) as u16,
+        ctx_bucket: 8192,
+        searched: false,
+    });
+    let wide = MtpBatchKey::new(&high_lanes, 3, MtpDraftHeadMode::FullFp8).unwrap();
+    assert_eq!(wide.count(), 16);
+    assert_eq!(wide.active()[15].lane, 115);
+    let wide_key = MtpProgramKey {
+        lane: 0,
+        ctx_bucket: 0,
+        kind: MtpProgramKind::BatchDraftChain(wide),
+    };
+    cache.try_insert_miss(wide_key, 99, &[], |_| panic!("unexpected evict")).unwrap();
+    assert!(cache.keep(&wide_key));
+    assert_eq!(cache.get_hit(&wide_key), Some(&99));
+}
