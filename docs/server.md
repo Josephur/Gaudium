@@ -643,8 +643,8 @@ repeats itself ends at `--max-new`.
   `layers`, `hidden`, `drafter`, and for a generation model `context_budget`, see 8.3); with several
   models served also `status.value` and `resident`.
 - `GET /props` adds what a client needs to build requests for one model: `default_generation_settings`
-  (`n_ctx`, the sampling defaults), `chat_template` and `chat_template_caps` (system role, tools, `supports_thinking_off`: whether
-  `enable_thinking: false` is taken or refused,
+  (`n_ctx`, the sampling defaults), `chat_template` and `chat_template_caps` (system role, tools,
+  `supports_thinking_off`: whether `enable_thinking: false` leaves the reasoning out,
   parallel calls, reasoning and its effort levels), `modalities` and the image / video limits a request
   must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`
   (null for a model whose engine keeps nothing in the host-RAM tier), and which optional features the
