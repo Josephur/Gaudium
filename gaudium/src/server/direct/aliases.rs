@@ -787,8 +787,11 @@ fn configure_dspine(cfg: &mut Qwen3Config) {
 /// lookup rows and drafter steering no Direct engine takes are refused before
 /// ([`check_direct_server_step`]).
 fn configure_block(cfg: &mut Qwen3Config) {
-    // (GAUDIUM_DRAFT_FP8 speaks for the drafters of a server: a model without one has nothing to name)
-    if cfg.spec.is_none() {
+    use crate::engine::qwen3::spec::SpecMethod::{DFlash2, DSpine};
+    // (GAUDIUM_DRAFT_FP8 speaks for the drafters of a whole server: a load without a drafter's checkpoint, a
+    // DFusion seed too, has nothing to name. What its own option names was checked by `check_draft_format`)
+    // TODO(rusty-bends-overhaul): a drafter that is loaded has the format that was named for it.
+    if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, DFlash2 { .. } | DSpine { .. })) {
         cfg.step.draft_fp8 = None;
     }
     if let Some(spec) = cfg.spec.as_mut().filter(|_| cfg.lanes > 1) {
@@ -2882,6 +2885,21 @@ mod tests {
         assert_eq!(none.check_memory("df", Some(card)).unwrap_err(), format!("Direct alias df: lanes: {large}; none fits"));
         let e = Route::planned("df", Err("no such option".into()), |_: u64| unreachable!()).err();
         assert_eq!(e.as_deref(), Some("Direct alias df: no such option"));
+        // a format named for the drafters of the server reaches each drafter with a checkpoint, and no seed
+        use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+        for (method, named) in [
+            (SpecMethod::DSpine { draft_model: "d".into() }, true),
+            (SpecMethod::DFlash2 { draft_model: "d".into() }, true),
+            (SpecMethod::DFusion, false),
+        ] {
+            for fp8 in [false, true] {
+                let mut c = Qwen3Config::new("model".into(), "kernels".into());
+                c.spec = Some(SpecConfig { method: method.clone(), draft_k: vec![] });
+                c.step.draft_fp8 = Some(fp8);
+                q3.configure(&mut c);
+                assert_eq!(c.step.draft_fp8, named.then_some(fp8), "{method:?}");
+            }
+        }
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
             let mut c = Qwen3Config::new("model".into(), "kernels".into());
             c.precision = precision;
