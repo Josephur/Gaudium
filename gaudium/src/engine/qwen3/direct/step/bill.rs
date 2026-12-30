@@ -404,6 +404,8 @@ mod tests {
                         assert_eq!(head.name, "h_final_lmcast");
                         assert!(matches!(head.calls[..], [Call::Cast(..), Call::Project(..), ..]));
                     }
+                    // (programs that route experts have a test of their own: their command pages are counted otherwise)
+                    let parts: Vec<_> = parts.into_iter().filter(|p| p.routed() == 0).collect();
                     host::exact(&lib, &parts, &[slab, routes])?;
                     seen.push(*t);
                 }
