@@ -2564,8 +2564,9 @@ pub(crate) fn serve_lane_feed_with_vision(
             // A packed program binds an ordered set of lane addresses. Stabilize that set
             // independently of whether the pipeline counts physical waves or logical lanes.
             // TODO(rusty-bends-overhaul): grouping only restricts ready choices, never the ring limits.
-            let mut groups = if packed && (interleave || cfg.max_lanes > PACKED_MAX_LANES) {
-                waves::Cohorts::decoding(&lanes, &cfg)
+            let cohort_threshold = if wave_pack { n_stages } else { PACKED_MAX_LANES };
+            let mut groups = if packed && (interleave || cfg.max_lanes > cohort_threshold) {
+                waves::Cohorts::decoding(&lanes, &cfg, if wave_pack { n_stages } else { 1 })
             } else { None };
             let mut ready = batching::Ready::default();
             let mut drafted_entry = None;

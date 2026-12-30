@@ -27,22 +27,23 @@ fn cohort(lanes: usize) -> Vec<User> {
 
 #[test]
 fn four_stage_wave_pack_balances_ready_cohorts_and_matches_k0() {
-    for lanes in [1, 2, 4, 8, 16] {
+    for lanes in [1, 2, 3, 4, 5, 6, 7, 8, 12, 16] {
         for sampled in [false, true] {
             let users = cohort(lanes);
             let run_one = |drafts| {
                 let cfg = setup(lanes, sampled, drafts);
                 let out = run(cfg, &users);
-                let depth = if lanes > 4 { lanes.div_ceil(4) } else { lanes };
+                let depth = lanes.div_ceil(4).max(lanes.min(4));
                 assert!((depth..=lanes.min(4)).contains(&out.stats.peak_wave_depth), "{cfg:?}");
                 assert_eq!(out.stats.peak_decode_lanes, lanes);
                 let traces = out.seen.waves.lock().unwrap();
-                let width = lanes.div_ceil(depth);
-                let first: Vec<_> = (0..lanes)
-                    .collect::<Vec<_>>()
-                    .chunks(width)
-                    .map(|s| s.to_vec())
-                    .collect();
+                let mut first = Vec::with_capacity(depth);
+                let mut cursor = 0usize;
+                for rem in (1..=depth).rev() {
+                    let take = (lanes - cursor).div_ceil(rem);
+                    first.push((cursor..cursor + take).collect::<Vec<_>>());
+                    cursor += take;
+                }
                 for rank in traces.iter() {
                     assert_eq!(rank, &traces[0]);
                     assert_eq!(&rank[..depth], &first, "{cfg:?}");
@@ -54,8 +55,10 @@ fn four_stage_wave_pack_balances_ready_cohorts_and_matches_k0() {
                 let rolled = *out.seen.rollbacks.lock().unwrap();
                 assert!(rolled.iter().all(|&n| n == rolled[0]));
                 if drafts && lanes > 1 {
-                    assert!(*out.seen.batched.lock().unwrap() > 0);
                     assert!(rolled[0] > 0);
+                    if lanes > 4 {
+                        assert!(*out.seen.batched.lock().unwrap() > 0);
+                    }
                 }
                 let end = out.seen.at_close.lock().unwrap();
                 assert!(end.iter().all(|r| r.len() == lanes && r == &end[0]));
@@ -313,11 +316,16 @@ fn sixteen_slot_decode_cache_parity_across_wave_modes() {
                         if active > 4 {
                             // No new combinations occur until the first lane retires.
                             let rounds = if k == 0 { 191 } else { 47 };
-                            let groups = active as usize / 4;
+                            let groups = if wave && ranks > 1 {
+                                (active as usize).div_ceil(4).max((active as usize).min(ranks))
+                            } else {
+                                active as usize / 4
+                            };
+                            let width = active as usize / groups;
                             let prefix = &waves[0][..rounds * groups];
                             let keys = prefix.iter().collect::<std::collections::BTreeSet<_>>();
                             assert_eq!(keys.len(), groups, "ranks={ranks} wave={wave} B={active} K={k}");
-                            assert!(keys.iter().all(|g| g.len() == 4));
+                            assert!(keys.iter().all(|g| g.len() == width));
                         }
                     }
                 }

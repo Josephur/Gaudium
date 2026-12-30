@@ -570,6 +570,16 @@ impl StageFormats {
             && Self::check_v2_geometry(spec).is_ok()
     }
 
+    /// Whether `cards` and `lanes` may use the measured V2 stage schedule and prefill chaining
+    /// (`ChainPolishBurst` / `PolishBurst`) when the load already runs hybrid V2 FP8 experts.
+    /// Does not choose or change any weight, KV or head format.
+    // TODO(rusty-bends-overhaul): order and chaining eligibility never alters weight, KV or head formats.
+    pub(crate) fn native_order_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
+        ((cards == 1 && lanes == 1) || (cards == 4 && lanes >= 1))
+            && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+            && Self::check_v2_geometry(spec).is_ok()
+    }
+
     /// Whether the exact experts of the writing steps go into the stage program. `drafting`: the cards
     /// and lanes of a load with a drafter. Its verified rows were compared on one card with one lane only.
     // TODO(rusty-bends-overhaul): the joined experts of one to eight rows give the scores of the separate ones bit for bit.
@@ -848,6 +858,16 @@ mod tests {
         let file = StageFormats::for_layout(&flash, Bf16, FormatSettings::default(), 4, 1, true, false).unwrap().0;
         assert_eq!(file, StageFormats::BF16);
         assert_eq!(StageFormats::for_layout(&flash, Auto, FormatSettings::default(), 4, 2, true, false).unwrap().0, file);
+        for lanes in [1, 2, 3, 5, 8, 16] {
+            assert!(StageFormats::native_order_layout(&flash, 4, lanes), "4 cards, {lanes} lanes");
+            if lanes > 1 {
+                assert!(!StageFormats::native_layout(&flash, 4, lanes), "format choice stays untouched");
+                assert_eq!(StageFormats::for_layout(&flash, Auto, FormatSettings::default(), 4, lanes, true, false).unwrap().0, file);
+            }
+        }
+        assert!(!StageFormats::native_order_layout(&flash, 4, 0));
+        assert!(!StageFormats::native_order_layout(&flash, 2, 4));
+        assert!(!StageFormats::native_order_layout(&flash, 1, 2));
         let spec = nano_spec_for_tests();
         let cards = 1;
         let load = |p, settings, cards, lanes, reports, join| {
