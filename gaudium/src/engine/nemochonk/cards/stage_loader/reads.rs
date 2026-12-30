@@ -286,7 +286,7 @@ pub(super) mod tests {
         let (d, sh, h, v) = (spec.dim, spec.moe.shared_hidden_dim().unwrap(), spec.hidden_dim, spec.vocab_size);
         let bf16 = arenas(&spec, &StageFormats::BF16);
         let dense = arenas(&spec, &formats(&spec, None, Some("fp8"), None));
-        let mode = arenas(&spec, &formats(&spec, Some("1"), None, None));
+        let mode = arenas(&spec, &formats(&spec, Some("1"), None, Some("full-fp8")));
         let (mut dense_blocks, mut expert_blocks) = (0u64, 0u64);
         for ((b, f), m) in bf16.iter().zip(&dense).zip(&mode) {
             let (rb, rf) = (StepReads::of(b), StepReads::of(f));
@@ -308,7 +308,7 @@ pub(super) mod tests {
             assert_eq!((f.state_bytes, f.border_bytes, f.scratch_bytes), (b.state_bytes, b.border_bytes, b.scratch_bytes));
             assert_eq!((f.formats.dense, b.formats.dense), (DensePrecision::Fp8, DensePrecision::Bf16));
 
-            // The mode alone moves no trunk weight: its experts are packed at upload inside the planned slice.
+            // The mode and an FP8 draft head move no trunk weight: its experts are packed at upload inside the planned slice.
             assert_eq!(StepReads::of(m), rb);
             let (db, dm) = (DraftReads::of(b), DraftReads::of(m));
             assert_eq!(db.is_some(), b.mtp.is_some());
@@ -461,8 +461,8 @@ pub(super) mod tests {
         let mut totals = Vec::new();
         for (name, f) in [
             ("bf16", StageFormats::BF16),
-            ("fp8 mode", formats(&spec, Some("1"), None, None)),
-            ("fp8 mode + dense", formats(&spec, Some("1"), Some("fp8"), None)),
+            ("fp8 mode", formats(&spec, Some("1"), None, Some("full-fp8"))),
+            ("fp8 mode + dense", formats(&spec, Some("1"), Some("fp8"), Some("full-fp8"))),
             (
                 "fp8 mode + dense + mixers",
                 StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() }).unwrap(),

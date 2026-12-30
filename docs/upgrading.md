@@ -68,11 +68,12 @@ has one model or several.
 
 ### Name every number format
 
-With Muse Glimmer, the Qwen3 family and Gemma 4 no part of a load follows another part, the number of slots, the
-card or the free memory any more. The weights have the format the checkpoint is stored in, everything else is
-BF16, and `--precision`, `--kv-cache` and `--draft-fp8` change exactly the part they name. A combination that
-cannot run is refused at the start. NemoChonk still chooses formats by its layout
-([#1203](https://github.com/Josephur/Gaudium/issues/1203)).
+No part of a load follows another part, the number of slots, the cards or the free memory any more. The weights
+have the format the checkpoint is stored in, everything else is BF16, and `--precision`, `--kv-cache`,
+`--draft-fp8` and `--draft-head` change exactly the part they name. (`--precision hybrid-moe-fp8` and `fp8` of
+NemoChonk name the parts they stand for in the help.) The keys of the NemoChonk index have the format that the
+checkpoint's own description names, or the one of `--indexer-cache`. A combination that cannot run is refused at
+the start.
 
 These starts had more in FP8 than their options said. Add the option to keep what they ran:
 

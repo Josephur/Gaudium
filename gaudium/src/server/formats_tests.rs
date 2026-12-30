@@ -299,6 +299,52 @@ fn no_layout_and_no_other_format_moves_a_format() {
     assert!(count > 1000, "{count} loads");
 }
 
+/// A checkpoint that is stored in FP8 loads in FP8 where nothing is named, and brings no other part along: with
+/// every count of slots and context.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_checkpoint_in_fp8_brings_no_other_part_in_fp8_along() {
+    let site = site();
+    let mut ran = Vec::new();
+    for name in ["q3", "q38", "q36"] {
+        let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
+        let dir = site.dir.join(format!("{name}-stored-fp8"));
+        fs::create_dir_all(&dir).unwrap();
+        let config = fs::read_to_string(site.dir.join(name).join("config.json")).unwrap();
+        let stored = r#"{"quantization_config": {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "weight_block_size": [128, 128]},"#;
+        fs::write(dir.join("config.json"), format!("{stored}{}", config.trim_start().strip_prefix('{').unwrap())).unwrap();
+        assert!(crate::engine::model_spec(&dir).unwrap().fp8_quantized, "{name}");
+        let flash = m.drafters.iter().find(|(k, _)| *k == Kind::DFlash2).unwrap().1.clone();
+        let Drafter::File(flash) = flash else { unreachable!() };
+        for (slots, ctx) in [(1u64, 8192u64), (1, 32_768), (3, 8192), (4, 32_768)] {
+            for (weights, cache, draft) in [
+                (None, None, None), (Some(Weights::Fp8), None, None), (None, Some(Cache::Bf16Fp8), None),
+                (None, None, Some(None)), (None, None, Some(Some(true))), (Some(Weights::Bf16), None, None),
+            ] {
+                let mut cfg = site.cfg.clone();
+                cfg.models = vec![ModelSpecEntry { id: m.id.clone(), dir: dir.clone() }];
+                let (kv_dtype, kv_fp8_values) = cache.map_or((None, None), |c: Cache| crate::core::kv_cache::parse_kv_cache(c.word()).map(|(d, v)| (Some(d), v)).unwrap());
+                let own = ModelRunOptions {
+                    parallel: Some(slots), max_ctx: Some(slots * ctx), precision: weights.and_then(Weights::precision), kv_dtype, kv_fp8_values,
+                    fp8_act: (weights != Some(Weights::Bf16)).then(|| site.dir.join(format!("{name}.scales"))),
+                    draft_model: draft.map(|_| flash.clone()), draft_fp8: draft.flatten(), ..Default::default()
+                };
+                cfg.per_model = vec![(m.id.clone(), own)];
+                let what = format!("{name} stored in FP8, {slots} x {ctx}, weights {weights:?}, cache {cache:?}, drafter {draft:?}");
+                match formats::judged(&cfg, &m.id) {
+                    Ok((got, _)) => {
+                        let want = (weights.unwrap_or(Weights::Fp8), cache.unwrap_or(Cache::Bf16), draft.map(|fp8| fp8 == Some(true)));
+                        assert_eq!((got.weights, got.cache, got.draft_fp8), want, "{what}");
+                        ran.push((name, slots, weights, cache, draft));
+                    }
+                    Err(e) => assert!(weights == Some(Weights::Bf16) && e.split_whitespace().count() >= 5, "{what}: {e}"),
+                }
+            }
+        }
+    }
+    assert!(ran.len() >= 60, "{} loads", ran.len());
+}
+
 /// The formats that are named pass the whole way of a start: the admission of the server, the memory plan of
 /// the family's own planner, and the words that the worker reads. The plan has the size of these formats, and
 /// a worker that settles what it was told settles on the same ones.
@@ -322,10 +368,11 @@ fn a_format_that_is_named_is_planned_and_told_to_the_worker() {
     let mut asked = Vec::new();
     for name in ["q3", "q38", "q36", "glimmer", "gemma"] {
         let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
-        for (slots, ctx) in [(1u64, 8192u64), (1, 32_768), (4, 8192)] {
-            // (Gemma 4 keeps its values in FP8 only together with the keys, and its block drafter in BF16)
+        for (slots, ctx) in [(1u64, 32_768u64), (4, 8192)] {
+            // (Gemma 4 keeps its values in FP8 only together with the keys, and several lanes draft with its assistant)
+            let own = Some((if slots == 1 { Kind::DFlash2 } else { Kind::Mtp }, None));
             let all: Vec<Named> = match name {
-                "gemma" => vec![plain[0], plain[1], plain[2], keys, drafted[0]],
+                "gemma" => vec![plain[0], plain[1], plain[2], keys, (None, None, own), (fp8, None, own)],
                 "q3" | "q38" => plain.into_iter().chain(drafted).chain([spine]).collect(),
                 _ => plain.into_iter().chain(drafted).collect(),
             };
