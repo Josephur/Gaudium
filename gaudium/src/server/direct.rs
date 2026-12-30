@@ -19,8 +19,9 @@ pub(super) use aliases::{
     leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
 };
 pub use aliases::{
-    complete_direct_selection, run_alias_server, run_managed_server_with_defaults,
-    run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+    complete_direct_selection, complete_direct_selection_for, run_alias_server,
+    run_managed_server_with_defaults, run_routed_server, run_routed_server_with_defaults,
+    DirectAliases, DirectDefaults,
 };
 
 #[cfg(test)]

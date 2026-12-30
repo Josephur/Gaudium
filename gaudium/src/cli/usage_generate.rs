@@ -361,12 +361,13 @@ pub(super) fn print_tail() {
          \x20                       three positions a lane for that, 0.15 GiB each, as many as\n\
          \x20                       fit. A context that does not fit is refused with\n\
          \x20                       the largest one that does. With --serve or --embed it\n\
-         \x20                       also embeds texts, on one lane with BF16 or FP8 weights: an\n\
-         \x20                       embedding checkpoint of this size, or --embeddings. Texts\n\
-         \x20                       are packed into tiles of up to 512 tokens and a longer text\n\
-         \x20                       is read alone, at every --embed-batch; NIC taps do not apply.\n\
-         \x20                       Images and videos are embedded too where the checkpoint has\n\
-         \x20                       a vision tower (--no-vision: text only).\n\
+         \x20                       also embeds texts, across memory-planned --parallel slots\n\
+         \x20                       with BF16 or FP8 weights (explicit --precision for quantised\n\
+         \x20                       GGUFs): an embedding checkpoint of this size, or --embeddings.\n\
+         \x20                       Texts are packed into tiles of up to 512 tokens and a longer\n\
+         \x20                       text is read alone, at every --embed-batch; NIC taps do not\n\
+         \x20                       apply. Images and videos are embedded too where the checkpoint\n\
+         \x20                       has a vision tower (--no-vision: text only).\n\
          \x20                       Qwen3.6-35B-A3B answers text and images on 1 to 8 lanes\n\
          \x20                       (--parallel), without a drafter or with its DFlash2\n\
          \x20                       drafter in BF16 (--spec dflash2 --draft-model DIR, seven\n\
@@ -943,9 +944,10 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_DIRECT_PROMPT_LOOKUP minimum. Its value 0 disables\n\
          \x20                       lookup. Each hit skips neural drafting. The anchor and drafts\n\
          \x20                       must fit the admitted verify rows on every stage.\n\
-         \x20                       GAUDIUM_NEMO_WAVE_PACK=0|1 (default 0) groups five or more\n\
-         \x20                       decoding lanes into stable batches of up to four. Smaller\n\
-         \x20                       multi-card sets use stage balancing and measured pacing.\n\
+         \x20                       GAUDIUM_NEMO_WAVE_PACK=0|1 (default 1 on multi-card\n\
+         \x20                       pipelines, 0 on one card) balances decoding lanes across\n\
+         \x20                       all pipeline stages into stable waves of up to four, with\n\
+         \x20                       stage balancing and measured pacing for smaller sets.\n\
          \x20                       Other values are refused before opening.\n\
          \x20                       GAUDIUM_NEMO_PACKED_STEP=0 disables automatic packed trunk steps\n\
          \x20                       (2..=4 ready lanes, <=16 rows). GAUDIUM_NEMO_BATCHED_DRAFT=0\n\

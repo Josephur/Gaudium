@@ -1877,12 +1877,13 @@ Generate options:
                         three positions a lane for that, 0.15 GiB each, as many as
                         fit. A context that does not fit is refused with
                         the largest one that does. With --serve or --embed it
-                        also embeds texts, on one lane with BF16 or FP8 weights: an
-                        embedding checkpoint of this size, or --embeddings. Texts
-                        are packed into tiles of up to 512 tokens and a longer text
-                        is read alone, at every --embed-batch; NIC taps do not apply.
-                        Images and videos are embedded too where the checkpoint has
-                        a vision tower (--no-vision: text only).
+                        also embeds texts, across memory-planned --parallel slots
+                        with BF16 or FP8 weights (explicit --precision for quantised
+                        GGUFs): an embedding checkpoint of this size, or --embeddings.
+                        Texts are packed into tiles of up to 512 tokens and a longer
+                        text is read alone, at every --embed-batch; NIC taps do not
+                        apply. Images and videos are embedded too where the checkpoint
+                        has a vision tower (--no-vision: text only).
                         Qwen3.6-35B-A3B answers text and images on 1 to 8 lanes
                         (--parallel), without a drafter or with its DFlash2
                         drafter in BF16 (--spec dflash2 --draft-model DIR, seven
@@ -2459,9 +2460,10 @@ Generate options:
                         GAUDIUM_DIRECT_PROMPT_LOOKUP minimum. Its value 0 disables
                         lookup. Each hit skips neural drafting. The anchor and drafts
                         must fit the admitted verify rows on every stage.
-                        GAUDIUM_NEMO_WAVE_PACK=0|1 (default 0) groups five or more
-                        decoding lanes into stable batches of up to four. Smaller
-                        multi-card sets use stage balancing and measured pacing.
+                        GAUDIUM_NEMO_WAVE_PACK=0|1 (default 1 on multi-card
+                        pipelines, 0 on one card) balances decoding lanes across
+                        all pipeline stages into stable waves of up to four, with
+                        stage balancing and measured pacing for smaller sets.
                         Other values are refused before opening.
                         GAUDIUM_NEMO_PACKED_STEP=0 disables automatic packed trunk steps
                         (2..=4 ready lanes, <=16 rows). GAUDIUM_NEMO_BATCHED_DRAFT=0

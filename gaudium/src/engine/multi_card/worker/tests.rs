@@ -596,6 +596,8 @@ fn lane_notes_and_card_counts_cross_the_socket() {
         LaneNote::End(Outcome::Done),
         LaneNote::End(Outcome::Cancelled),
         LaneNote::End(Outcome::Error),
+        LaneNote::ExportStart,
+        LaneNote::ExportEnd,
     ];
     for note in notes {
         let (mut buf, cmd) = (Vec::new(), WorkerCmd::LaneNote { lane: 3, note });

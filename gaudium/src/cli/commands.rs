@@ -922,7 +922,7 @@ pub(super) fn run_embed_with(
     let selected = if mock_engine {
         None
     } else {
-        let target = DirectTarget::from_spec(&text, &spec)?;
+        let target = DirectTarget::from_spec_for(&text, &spec, true)?;
         let selected = direct.single(|| Ok(target))?;
         selected.check(target)?;
         if spec.family != gaudium::model_spec::ModelFamily::Qwen3 {
