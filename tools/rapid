@@ -76,7 +76,7 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("--prefill", action="append", metavar="JSON", help="prefill list for both phases. Repeat to combine files")
             a.add_argument("--decode", action="append", metavar="JSON", help="decode list for both phases. Repeat to combine files")
         a.add_argument("--prefix", type=int, help="real tokens before the measured rows, multiples of 32 through 8192, limited by prompt and context (default 0 prefill or 1024 decode)")
-        a.add_argument("--samples", type=int, help="warm samples per arm, 2..20 (default 3 for prefill and 7 for decode)")
+        a.add_argument("--samples", type=int, help="warm samples per arm, 2..20 (default 5 for prefill and 7 for decode)")
         a.add_argument("--replay", metavar="TOKENS|max", help="check the candidates over a long context in place of one timed tile: fill this many "
                        "positions, a multiple of 4096, or with max the whole rated context. A block of 4096 is read wide from a long real "
                        "text, and its last tokens are generated. Each candidate must give the control's token and scores at every "
