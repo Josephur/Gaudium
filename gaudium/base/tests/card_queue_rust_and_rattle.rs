@@ -66,6 +66,17 @@ fn every_step_and_what_it_asks_for_are_the_same() {
 }
 
 #[test]
+fn a_ticket_stands_for_a_waiter_once_it_is_closed_with_a_name_and_a_process() {
+    for owner in [0, 1, 2, 255, 256, u64::from(u32::MAX) + 1, u64::MAX] {
+        for (closed, has_pid) in [(false, false), (false, true), (true, false), (true, true)] {
+            let known = closed && owner != 0 && has_pid;
+            assert_eq!(v::cs_ticket_known(closed, owner, has_pid), known);
+            assert_eq!(queue::ticket_known(closed, owner, has_pid), known);
+        }
+    }
+}
+
+#[test]
 fn an_unused_grant_expires_at_the_grace_deadline() {
     for (since, grace, expected) in [(4, 5, false), (5, 5, true), (6, 5, true), (0, 0, true), (u64::MAX, u64::MAX, true)] {
         assert_eq!(v::cs_abandons_open(false, 0, since, grace, false, false, false), expected);
