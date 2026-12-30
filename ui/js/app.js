@@ -712,14 +712,17 @@ const typed = () => { const box = document.querySelector('#composer-input'); ret
 // The page is loaded again with the open chat and the text of the message box. What cannot be kept is named first.
 async function reloadPage() {
   if (S().streaming) return;
+  try { await saveNow(); } catch (e) { toast(`Could not save the chat, the page stays: ${e.message}`); return; }
+  const inMemory = await db.chatsInMemory(), stored = !inMemory.length;
   const again = async () => {
-    keepForReload(S(), typed());
     try { await saveNow(); } catch (e) { toast(`Could not save the chat, the page stays: ${e.message}`); return; }
+    keepForReload(S(), typed(), { stored });
     location.reload();
   };
   const text = typed();
-  const textKept = keepForReload(S(), text);
-  const loss = lossText({ textKept, text, files: attached, editing: !!document.querySelector('.msg textarea') });
+  const textKept = keepForReload(S(), text, { stored });
+  const chats = inMemory.filter((id) => !textKept || id !== S().conv.id).length;
+  const loss = lossText({ textKept, text, chats, files: attached, editing: !!document.querySelector('.msg textarea') });
   takeKept();   // (kept again when the reload really comes)
   if (loss) set({ confirm: { title: 'Reload the page?', body: loss, confirm: 'Reload', onConfirm: again } });
   else again();
@@ -828,6 +831,7 @@ export async function boot() {
   });
   events = api.connectEvents(onEvent, onStream);
   loadProps();
+  if (kept && kept.listed) commit(fresh.conv, fresh.messages, { now: false });   // back into the list of a browser that stores no chats
   const before = choice;
   const list = await db.listConversations();
   set({ convs: list });
