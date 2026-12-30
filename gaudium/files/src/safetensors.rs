@@ -16,6 +16,14 @@ use std::sync::Arc;
 
 use crate::json::{parse_json_bytes, JsonError, JsonValue};
 
+/// Maximum elements decoded per temporary chunk when [`SafetensorsStore::tensor_data`]
+/// materializes a lazy tensor into an owned byte buffer (`<= 2 MiB` for BF16, `<= 4 MiB` for F32),
+/// avoiding a second full-size allocation alongside the output `Vec<u8>`.
+// TODO(proof #1217): lazy tensor materialization checks element/byte overflow, keeps its
+// temporary decode chunk <= 4 MiB (or one row when `cols > LAZY_DECODE_CHUNK_ELEMS`), and writes
+// every row once into `out`.
+pub const LAZY_DECODE_CHUNK_ELEMS: u64 = 1 << 20;
+
 /// Optional lazy row producer for quantised/transformed external containers (e.g. GGUF).
 pub trait LazyRows: Send + Sync {
     /// Materialises rows `[r0, r1)` of the `[shape[0], rest]` matrix as row-major BF16.
@@ -561,19 +569,65 @@ impl SafetensorsStore {
         if let Some(b) = lazy.mapped_bytes() {
             return Ok(Cow::Borrowed(b));
         }
-        let rows = meta.shape.first().copied().unwrap_or(1);
-        let n: u64 = meta.shape.iter().product();
         let fail = |e: String| SafetensorsError::Malformed(format!("{name}: {e}"));
+        let rows = meta.shape.first().copied().unwrap_or(1);
+        let n: u64 = meta
+            .shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| fail("tensor element count overflow".into()))?;
+        let cols = if rows > 0 { n / rows } else { 0 };
+        let chunk_rows = if cols == 0 {
+            1
+        } else {
+            (LAZY_DECODE_CHUNK_ELEMS / cols).clamp(1, rows.max(1))
+        };
+        let chunk_elems = usize::try_from(
+            chunk_rows
+                .checked_mul(cols)
+                .ok_or_else(|| fail("decode chunk overflow".into()))?,
+        )
+        .map_err(|_| fail("decode chunk overflow".into()))?;
         match meta.dtype.as_str() {
             "BF16" => {
-                let mut v = vec![0u16; n as usize];
-                lazy.try_rows_bf16(0, rows, &mut v).map_err(fail)?;
-                Ok(Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+                let byte_len = usize::try_from(
+                    n.checked_mul(2)
+                        .ok_or_else(|| fail("tensor size overflow".into()))?,
+                )
+                .map_err(|_| fail("tensor size overflow".into()))?;
+                let mut out = Vec::with_capacity(byte_len);
+                let mut chunk = vec![0u16; chunk_elems];
+                let mut r0 = 0u64;
+                while r0 < rows {
+                    let r1 = r0.saturating_add(chunk_rows).min(rows);
+                    let elems = ((r1 - r0) * cols) as usize;
+                    lazy.try_rows_bf16(r0, r1, &mut chunk[..elems]).map_err(fail)?;
+                    for &w in &chunk[..elems] {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                    r0 = r1;
+                }
+                Ok(Cow::Owned(out))
             }
             "F32" => {
-                let mut v = vec![0f32; n as usize];
-                lazy.try_rows_f32(0, rows, &mut v).map_err(fail)?;
-                Ok(Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+                let byte_len = usize::try_from(
+                    n.checked_mul(4)
+                        .ok_or_else(|| fail("tensor size overflow".into()))?,
+                )
+                .map_err(|_| fail("tensor size overflow".into()))?;
+                let mut out = Vec::with_capacity(byte_len);
+                let mut chunk = vec![0f32; chunk_elems];
+                let mut r0 = 0u64;
+                while r0 < rows {
+                    let r1 = r0.saturating_add(chunk_rows).min(rows);
+                    let elems = ((r1 - r0) * cols) as usize;
+                    lazy.try_rows_f32(r0, r1, &mut chunk[..elems]).map_err(fail)?;
+                    for &w in &chunk[..elems] {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                    r0 = r1;
+                }
+                Ok(Cow::Owned(out))
             }
             other => Err(SafetensorsError::Malformed(format!(
                 "{name}: lazy tensor of dtype {other} cannot be produced"

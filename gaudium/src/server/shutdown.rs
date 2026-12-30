@@ -83,7 +83,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                 check_draft_k_target(&cfg)?;
             }
             let mut ids = Default::default();
-            complete_direct_selection(&cfg.models, &mut ids)?;
+            direct::complete_direct_selection_for(&cfg.models, &mut ids, cfg.embeddings)?;
             if ids.iter().any(|group| !group.is_empty()) {
                 let h6 = crate::engine::direct_target::default_h6()
                     .ok_or("Direct needs an H6 file. Set GAUDIUM_H6")?;
@@ -311,11 +311,9 @@ pub(super) fn run_server_with_selection(
         // slot's share, clamped to the model's own limit.
         let budget = ctx_budget::CtxBudget::of(&cfg, &entry.id);
         let max_ctx = admission::served_max_ctx_over(&cfg, &entry.id, &entry.dir, budget);
-        if !embed_settings_of(&cfg, &entry.id, &spec).is_ok_and(|(emb, _, _)| emb) {
-            budget.per_slot().map_err(|e| format!("model '{}': {e}", entry.id))?;
-            if let Some(line) = budget.log_line(&entry.id, max_ctx) {
-                eprintln!("{line}");
-            }
+        budget.per_slot().map_err(|e| format!("model '{}': {e}", entry.id))?;
+        if let Some(line) = budget.log_line(&entry.id, max_ctx) {
+            eprintln!("{line}");
         }
         let vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
@@ -362,6 +360,22 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             );
         }
         let (is_embedding, embed_batch, pooling, cards) = check_model_cards(&cfg, &entry.id, &spec)?;
+        if let Some(disk) = &spec.disk_format {
+            use crate::engine::fp8_graph::WeightPrecision;
+            let asked = cfg
+                .per_model
+                .iter()
+                .find(|(id, _)| *id == entry.id)
+                .and_then(|(_, o)| o.precision)
+                .unwrap_or(WeightPrecision::Auto);
+            crate::engine::fp8_graph::check_gguf_precision(asked, &spec)
+                .map_err(|e| format!("model '{}': {e}", entry.id))?;
+            let card = asked.of_checkpoint(&spec).flag_name().to_ascii_uppercase();
+            eprintln!(
+                "[server] model '{}': weights {disk} on disk -> {card} on card",
+                entry.id
+            );
+        }
         // (a Direct owner states the formats it embeds in itself)
         if is_embedding && cfg.per_model.iter().all(|(id, own)| *id != entry.id || own.direct_family.is_none()) {
             let (plan, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);

@@ -394,6 +394,7 @@ impl ModelSpec {
             nemochonk: Some(Box::new(nc)),
             is_embedding: false,
             pooling: PoolingType::Last,
+            disk_format: None,
         }
     }
 }
