@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn release_matching_if_idle_evicts_only_matching_unpinned_entries_and_fails_closed_when_busy() {
         use crate::engine::multi_card::sram_guard::SramRange;
-        let guard = SramFlightGuard::new();
+        let mut guard = SramFlightGuard::new();
         let mut cache: PreparedProgramCache<u32, &'static str> = PreparedProgramCache::new(8);
         cache.insert_miss(1, "relu", |_| {});
         cache.insert_miss(2, "gdp", |_| {});
