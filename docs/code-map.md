@@ -1937,6 +1937,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/engine/rapid/`
 
 - `group.rs`: Card-free validation for a single ordered set of workers and the evidence they return
+- `live.rs`: Open-ended Unix-socket live Rapid session for real-time single-candidate screening
 - `mod.rs`: The Rapid runner of the NemoChonk models: a resident load that replays candidate programs
 - `overlay.rs`: The candidate's programs that are on the card beside the load's own
 - `plan.rs`: Portable, card-free decisions shared by the experiment runner and host tests
@@ -2021,6 +2022,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `captures.py`: Identify which control, placement and workload produced a saved graph or kernel list
 - `example_order.py`: Example local planner for tools/rapid order
 - `kernels.py`: Build a single edited kernel with the engine's own make recipe
+- `live.py`: Client helpers for open-ended Rapid live card sessions (#1312)
 - `orders.py`: Compile a locally authored scheduling function into data, with no executable on the card host
 - `placement.py`: One bounded, line-oriented Direct planner session per offline preparation
 - `plans.py`: The JSON editing surface and bounded, non-executable runner input

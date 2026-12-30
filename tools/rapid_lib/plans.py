@@ -269,7 +269,7 @@ def replay_context(args, model):
 
 def validate_work(phase, rows, prefix, context, generate=None):
     bounded("context", context, 1024, 1 << 20)
-    bounded("prefix", prefix, 0, 8192)
+    bounded("prefix", prefix, 0, context)
     if context % 1024 or prefix % 32:
         raise ValueError("context must be a multiple of 1024 and prefix a multiple of 32")
     if generate is not None:

@@ -7,12 +7,54 @@ use std::fmt::Write;
 pub const MIB: u64 = 1 << 20;
 pub const MAX_VARIANTS: usize = 64;
 pub const MAX_ROWS: usize = 1024;
-pub const MAX_PREFIX: usize = 8192;
 pub const MAX_PREFILL: usize = 8192;
 pub const STEP_ROWS: u32 = 16;
 /// The longest context a session may ask for, and the longest stream a replay reads: the largest
 /// context any served model has. A load still has to fit its own model and card.
 pub const MAX_CONTEXT: usize = 1 << 20;
+/// Maximum prefix length before a measured tile or step; checked against loaded context and prompt.
+pub const MAX_PREFIX: usize = MAX_CONTEXT;
+/// 4 KiB command pages consumed by one 64 KiB staged TPC kernel window.
+pub const CODE_WINDOW_PAGES: usize = 16;
+/// Minimum 4 KiB command pages kept free for prepared DAGs (8 MiB).
+pub const MIN_CMD_RESERVE_PAGES: usize = 2048;
+
+/// Distinct 64 KiB kernel windows that still fit in the shared command/code pool while reserving
+/// 1.5x the control's prepared command pages (and at least 8 MiB) for upcoming DAGs.
+// TODO(proof #1217): staging a kernel only when `code_slots_left >= 1` leaves at least `max(1.5 * control_cmd_pages, 2048)` total 4 KiB pages for command preparation.
+pub fn code_slots_left(total_cmd_pages: usize, control_cmd_pages: usize) -> usize {
+    let reserve = control_cmd_pages
+        .saturating_add(control_cmd_pages / 2)
+        .max(MIN_CMD_RESERVE_PAGES);
+    total_cmd_pages.saturating_sub(reserve) / CODE_WINDOW_PAGES
+}
+
+/// Lower median of a non-empty slice of nanosecond timings (0 when empty).
+pub fn median_ns(samples: &[u128]) -> u128 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+/// Relative drift in percent between two control medians: `|a - b| / min(a, b) * 100`.
+pub fn drift_pct(a: u128, b: u128) -> f64 {
+    let lo = a.min(b);
+    if lo == 0 {
+        return 0.0;
+    }
+    (a.abs_diff(b) as f64 / lo as f64) * 100.0
+}
+
+/// Percentage saved by `candidate` relative to `control` (positive = faster, negative = slower).
+pub fn delta_pct(control_ns: u128, candidate_ns: u128) -> f64 {
+    if control_ns == 0 {
+        return 0.0;
+    }
+    ((control_ns as f64 - candidate_ns as f64) / control_ns as f64) * 100.0
+}
 
 // TODO(proof #1217): every GDP block has two disjoint convolution sides wide enough for a full writing step.
 pub fn check_ring(slots: u32, conv_bytes: u64, slot_bytes: u64) -> Result<(), String> {
@@ -497,7 +539,9 @@ impl Trial {
         let (prefix, rows, tile) = (number(prefix)?, number(rows)?, number(tile)?);
         let ([chain, merge, time], inherit) = switches([chain, merge, time])?;
         if prefix > MAX_PREFIX || !prefix.is_multiple_of(32) {
-            return Err("prefix must be 0..8192, in multiples of 32".into());
+            return Err(format!(
+                "prefix must be 0..{MAX_PREFIX}, in multiples of 32"
+            ));
         }
         let replays = phase.starts_with("replay-");
         let phase = match *phase {
@@ -918,5 +962,24 @@ mod tests {
         assert!(batch(&format!("{GOOD}\t-\t3")).is_err());
         assert!(batch(&format!("{full}\t-\t0")).is_err());
         assert!(batch(&full.replace("1024", "2048")).is_err());
+    }
+
+    #[test]
+    fn code_slots_and_deep_prefix_bounds() {
+        assert_eq!(code_slots_left(0, 0), 0);
+        assert_eq!(code_slots_left(MIN_CMD_RESERVE_PAGES, 0), 0);
+        assert_eq!(code_slots_left(MIN_CMD_RESERVE_PAGES + 15, 0), 0);
+        assert_eq!(code_slots_left(MIN_CMD_RESERVE_PAGES + 16, 0), 1);
+        // 128 MiB pool = 32,768 pages; 8,000 control cmd pages -> 12,000 reserve -> 1,298 slots.
+        assert_eq!(code_slots_left(32_768, 8_000), (32_768 - 12_000) / 16);
+        assert_eq!(code_slots_left(usize::MAX, usize::MAX), 0);
+        assert_eq!(median_ns(&[30, 10, 20]), 20);
+        assert!((drift_pct(100, 103) - 3.0).abs() < 1e-9);
+        assert!((delta_pct(200, 190) - 5.0).abs() < 1e-9);
+        let deep = "d\tprefill\t245760\t1024\t1024\t-\t-\t-\t0,0,0,0,0,0\t-\t-";
+        let t = &batch(deep).unwrap()[0];
+        assert_eq!((t.prefix, t.rows), (245_760, 1024));
+        assert!(t.check_input(250_000, 262_144).is_ok());
+        assert!(t.check_input(250_000, 131_072).is_err());
     }
 }
