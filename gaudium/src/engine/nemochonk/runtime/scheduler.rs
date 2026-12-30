@@ -2563,10 +2563,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                 .filter(|a| a.has_more_prompt_to_inject()).nth(1).is_some();
             // A packed program binds an ordered set of lane addresses. Stabilize that set
             // independently of whether the pipeline counts physical waves or logical lanes.
+            // Only an active `cfg.wave_pack` requests multi-stage cohort sizing; `interleave`
+            // with explicit `wave_pack = false` keeps the existing width-4 slot grouping.
             // TODO(rusty-bends-overhaul): grouping only restricts ready choices, never the ring limits.
-            let cohort_threshold = if wave_pack { n_stages } else { PACKED_MAX_LANES };
+            let stage_waves = if cfg.wave_pack && n_stages > 1 { n_stages } else { 1 };
+            let cohort_threshold = if stage_waves > 1 { stage_waves } else { PACKED_MAX_LANES };
             let mut groups = if packed && (interleave || cfg.max_lanes > cohort_threshold) {
-                waves::Cohorts::decoding(&lanes, &cfg, if wave_pack { n_stages } else { 1 })
+                waves::Cohorts::decoding(&lanes, &cfg, stage_waves)
             } else { None };
             let mut ready = batching::Ready::default();
             let mut drafted_entry = None;

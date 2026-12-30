@@ -190,8 +190,10 @@ impl Cohorts {
         }
     }
 
-    // TODO(rusty-bends-overhaul): intact multi-lane cohorts survive peer-wave retirement on
-    // multi-stage pipelines without overlapping lanes; remaining live lanes fill the rest.
+    // TODO(rusty-bends-overhaul): intact multi-lane cohorts take precedence over filling
+    // vacated pipeline stages on peer-wave retirement (e.g., 8->6 keeps 3 intact pairs;
+    // 16->12 keeps 3 intact groups of 4), without overlapping lanes; remaining live lanes
+    // balance across any remaining stages. Under `prefill_interleave`, `by_slot` runs instead.
     fn partition_sticky(
         lanes: &[Option<ActiveLane>],
         live: u16,

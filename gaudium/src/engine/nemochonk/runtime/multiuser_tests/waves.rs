@@ -333,3 +333,64 @@ fn sixteen_slot_decode_cache_parity_across_wave_modes() {
         }
     }
 }
+
+#[test]
+fn prefill_interleave_honors_wave_pack_opt_out_on_four_stages() {
+    let mut reference = None;
+    for wave_pack in [false, true] {
+        let setup = Setup {
+            step_time: Duration::ZERO,
+            draft_time: Duration::ZERO,
+            tile_rows: 1024,
+            ..fast(8, true, LaneSpread::Off, CACHE_FMT_FP8)
+        };
+        let (mut cluster, seen) = cards::cards(setup, 4);
+        let mut cfg = SchedulerConfig::for_cluster(8, 4096, 1024, 4).with_builtin_mtp(3, 0);
+        cfg.packed_step = true;
+        cfg.batched_draft = true;
+        cfg.prefill_interleave = true;
+        cfg.wave_pack = wave_pack;
+        cfg.synchronize_first_decode = true;
+        cfg.vocab_size = cards::VOCAB as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let jobs = (0..8u64)
+            .map(|id| {
+                let tx = tx.clone();
+                LaneJob {
+                    id,
+                    prompt: (0..1200).map(|i| 2 + ((i + id) % 60) as i32).collect(),
+                    params: GenParams {
+                        spec_k: Some(0),
+                        seed: 51000 + id,
+                        max_new: 16,
+                        temperature: 0.0,
+                        stop_on_eos: false,
+                        cache_prompt: false,
+                        ..Default::default()
+                    },
+                    images: None,
+                    audio: None,
+                    cancel: Arc::default(),
+                    out: Box::new(move |event| {
+                        if let LaneOut::Done(done) = event {
+                            tx.send((id, done.report.unwrap().generated_tokens)).unwrap();
+                        }
+                    }),
+                }
+            })
+            .collect();
+        serve_pipelined(&mut cluster, &mut NullDrafter, cfg, jobs).unwrap();
+        cluster.close_all().unwrap();
+        drop(tx);
+        let replies = rx.into_iter().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(replies.len(), 8);
+        assert_eq!(reference.get_or_insert_with(|| replies.clone()), &replies);
+        let waves = seen.waves.lock().unwrap();
+        assert!(waves[..4].iter().all(|steps| steps == &waves[0]));
+        let want_width = if wave_pack { 2 } else { 4 };
+        let want_groups = 8 / want_width;
+        let first_round: std::collections::BTreeSet<_> = waves[0][..want_groups].iter().collect();
+        assert_eq!(first_round.len(), want_groups, "wave_pack={wave_pack} trace={:?}", &waves[0][..want_groups]);
+        assert!(first_round.iter().all(|g| g.len() == want_width), "wave_pack={wave_pack} groups={first_round:?}");
+    }
+}
