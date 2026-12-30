@@ -90,7 +90,7 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
 /// scratch workspace).
 ///
 /// TODO(proof #1217): prove Muse Glimmer HBM accounting and SWA ring/global KV capacity
-/// conservation when re-enabling Bend.
+/// conservation.
 pub fn hbm_plan_report(
     spec: &ModelSpec,
     max_ctx: u64,
