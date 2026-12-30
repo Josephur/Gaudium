@@ -34,16 +34,9 @@ pub fn rs_empty() -> RsAcct {
 }
 
 #[inline]
-pub fn rs_count(a: RsAcct) -> u64 {
+pub(crate) fn rs_count(a: RsAcct) -> u64 {
     match a {
         RsAcct::RsAcct(n, b) => n,
-    }
-}
-
-#[inline]
-pub fn rs_bytes(a: RsAcct) -> u64 {
-    match a {
-        RsAcct::RsAcct(n, b) => b,
     }
 }
 
@@ -56,7 +49,7 @@ pub fn rs_add(a: RsAcct, size: u64) -> RsAcct {
 }
 
 #[inline]
-pub fn rs_remove_pick(ok: bool, n: u64, b: u64, size: u64) -> RsAcct {
+pub(crate) fn rs_remove_pick(ok: bool, n: u64, b: u64, size: u64) -> RsAcct {
     match ok {
         true => RsAcct::RsAcct((n).saturating_sub(1_u64), (b).saturating_sub(size)),
         false => RsAcct::RsAcct(n, b),
@@ -75,14 +68,14 @@ pub fn rs_remove(a: RsAcct, size: u64) -> RsAcct {
 /// Does an entry of `size` bytes fit beside what `a` holds? (The byte check subtracts, so it
 /// cannot overflow on a size a client chose.)
 #[inline]
-pub fn rs_fits(a: RsAcct, max_n: u64, max_bytes: u64, size: u64) -> bool {
+pub(crate) fn rs_fits(a: RsAcct, max_n: u64, max_bytes: u64, size: u64) -> bool {
     match a {
         RsAcct::RsAcct(n, b) => ((((n) < (max_n))) && (((((b) <= (max_bytes))) && (((size) <= ((max_bytes).saturating_sub(b))))))),
     }
 }
 
 #[inline]
-pub fn rs_put_pick(possible: bool, fits: bool, any: bool) -> RsPut {
+pub(crate) fn rs_put_pick(possible: bool, fits: bool, any: bool) -> RsPut {
     match possible {
         false => RsPut::RsPutRefuse,
         true => match fits {
@@ -102,33 +95,6 @@ pub fn rs_put_pick(possible: bool, fits: bool, any: bool) -> RsPut {
 #[inline]
 pub fn rs_put(a: RsAcct, max_n: u64, max_bytes: u64, size: u64) -> RsPut {
     rs_put_pick(((((0_u64) < (max_n))) && (((size) <= (max_bytes)))), rs_fits(a, max_n, max_bytes, size), ((0_u64) < (rs_count(a))))
-}
-
-#[inline]
-pub fn rs_put_stores(p: RsPut) -> bool {
-    match p {
-        RsPut::RsPutStore => true,
-        RsPut::RsPutEvict => false,
-        RsPut::RsPutRefuse => false,
-    }
-}
-
-#[inline]
-pub fn rs_put_refuses(p: RsPut) -> bool {
-    match p {
-        RsPut::RsPutStore => false,
-        RsPut::RsPutEvict => false,
-        RsPut::RsPutRefuse => true,
-    }
-}
-
-#[inline]
-pub fn rs_put_evicts(p: RsPut) -> bool {
-    match p {
-        RsPut::RsPutStore => false,
-        RsPut::RsPutEvict => true,
-        RsPut::RsPutRefuse => false,
-    }
 }
 
 /// Is a response that has just ended offered to the store? `want`: its request asked for it to be

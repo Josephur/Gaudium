@@ -7,14 +7,6 @@
 
 use crate::{kv8_vpos128, lane128};
 
-/// Requested precision mode for Inkling 2 non-expert weights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IkPrecReq {
-    IkPrecAuto,
-    IkPrecBf16,
-    IkPrecFp8,
-}
-
 /// Requested precision mode for the Inkling 2 MTP drafter vocabulary head (`W_head`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IkMtpHeadPrec {
@@ -24,86 +16,10 @@ pub enum IkMtpHeadPrec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IkFp8Decision {
-    IkRunBf16,
-    IkRunFp8,
-    IkRefuseNoTable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IkHeadDecision {
     IkHeadBf16,
     IkHeadFp8,
     IkHeadRefuseNoLayers,
-}
-
-#[inline]
-pub fn ikf_is_fp8_run(d: IkFp8Decision) -> bool {
-    match d {
-        IkFp8Decision::IkRunBf16 => false,
-        IkFp8Decision::IkRunFp8 => true,
-        IkFp8Decision::IkRefuseNoTable => false,
-    }
-}
-
-#[inline]
-pub fn ikf_is_head_fp8(d: IkHeadDecision) -> bool {
-    match d {
-        IkHeadDecision::IkHeadBf16 => false,
-        IkHeadDecision::IkHeadFp8 => true,
-        IkHeadDecision::IkHeadRefuseNoLayers => false,
-    }
-}
-
-#[inline]
-pub fn ikf_is_fp8_refuse(d: IkFp8Decision) -> bool {
-    match d {
-        IkFp8Decision::IkRunBf16 => false,
-        IkFp8Decision::IkRunFp8 => false,
-        IkFp8Decision::IkRefuseNoTable => true,
-    }
-}
-
-#[inline]
-pub fn ikf_is_head_refuse(d: IkHeadDecision) -> bool {
-    match d {
-        IkHeadDecision::IkHeadBf16 => false,
-        IkHeadDecision::IkHeadFp8 => false,
-        IkHeadDecision::IkHeadRefuseNoLayers => true,
-    }
-}
-
-/// Decides whether Inkling 2 non-expert attention projections run in FP8 (`fp8_143`).
-/// Calibration runs always execute BF16 graphs; explicit FP8 without a table refuses load.
-#[inline]
-pub fn ikf_decide_weights(req: IkPrecReq, cal: bool, has_table: bool) -> IkFp8Decision {
-    match req {
-        IkPrecReq::IkPrecAuto => IkFp8Decision::IkRunBf16,
-        IkPrecReq::IkPrecBf16 => IkFp8Decision::IkRunBf16,
-        IkPrecReq::IkPrecFp8 => match cal {
-        true => IkFp8Decision::IkRunBf16,
-        false => if has_table { IkFp8Decision::IkRunFp8 } else { IkFp8Decision::IkRefuseNoTable },
-    },
-    }
-}
-
-/// Decides whether the MTP drafter's transformer layers run in FP8.
-/// Calibration always measures BF16 graphs; explicit `--draft-fp8 1` refuses without a table.
-#[inline]
-pub fn ikf_decide_mtp_layers(req_set: bool, req_on: bool, cal: bool, has_table: bool) -> IkFp8Decision {
-    match req_set {
-        true => match req_on {
-        false => IkFp8Decision::IkRunBf16,
-        true => match cal {
-        true => IkFp8Decision::IkRunBf16,
-        false => if has_table { IkFp8Decision::IkRunFp8 } else { IkFp8Decision::IkRefuseNoTable },
-    },
-    },
-        false => match cal {
-        true => IkFp8Decision::IkRunBf16,
-        false => if has_table { IkFp8Decision::IkRunFp8 } else { IkFp8Decision::IkRunBf16 },
-    },
-    }
 }
 
 /// Decides whether the MTP drafter's vocabulary readout head runs in FP8 (`mtw_W_head`)
@@ -141,7 +57,7 @@ pub fn ikf_kv_ring_min(base_ring: u64, kv_fp8: bool) -> u64 {
 }
 
 #[inline]
-pub fn ikf_kv_shape_ok_blk(head_dim: u64, ring: u64, chunk: u64, max_slots: u64, blk: u64) -> bool {
+pub(crate) fn ikf_kv_shape_ok_blk(head_dim: u64, ring: u64, chunk: u64, max_slots: u64, blk: u64) -> bool {
     ((((head_dim) == (128_u64))) && (((((((blk) <= (ring))) && (((((ring) <= (max_slots))) && ((({ let __a = ring; let __b = blk; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))) && (((((blk) <= (chunk))) && (((((chunk) <= (max_slots))) && ((({ let __a = chunk; let __b = blk; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))))))
 }
 
@@ -150,15 +66,6 @@ pub fn ikf_kv_shape_ok_blk(head_dim: u64, ring: u64, chunk: u64, max_slots: u64,
 #[inline]
 pub fn ikf_kv_shape_ok(head_dim: u64, ring: u64, chunk: u64, max_slots: u64, kv_fp8: bool) -> bool {
     ikf_kv_shape_ok_blk(head_dim, ring, chunk, max_slots, if kv_fp8 { 256_u64 } else { 128_u64 })
-}
-
-/// Power of two `2^e`, used to parameterize power-of-two ring sizes without upper cap.
-#[inline]
-pub fn ikf_pow2(e: u64) -> u64 {
-    match e {
-        0_u64 => 1_u64,
-        __rb_n0 @ 1_u64..=u64::MAX => { let ep = __rb_n0 - 1_u64; (2_u64).checked_mul(ikf_pow2(ep)).expect("a number past 64 bits") },
-    }
 }
 
 /// Packing row for logical channel `c` of a V projection (per 128-channel head block):
@@ -196,7 +103,7 @@ pub fn ikf_kv_vcw_lane(c: u64, kv_fp8: bool) -> u64 {
 /// (bytes `4 * (row / 2) + (row % 2)`, low two bytes of each 4-byte quad), rows `>= 64`
 /// land in `v3, v4` (bytes `4 * ((row - 64) / 2) + 2 + ((row - 64) % 2)`, high two bytes).
 #[inline]
-pub fn ikf_st8_dst_if(row: u64, low: bool) -> u64 {
+pub(crate) fn ikf_st8_dst_if(row: u64, low: bool) -> u64 {
     match low {
         true => ((4_u64).checked_mul({ let __a = row; let __b = 2_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } }).expect("a number past 64 bits")).checked_add({ let __a = row; let __b = 2_u64; if __b == 0_u64 { __a } else { __a % __b } }).expect("a number past 64 bits"),
         false => {

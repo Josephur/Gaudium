@@ -2,7 +2,7 @@
 
 /// Layers of the looped span.
 #[inline]
-pub fn ik_span(loop_start: u64, loop_end: u64) -> u64 {
+pub(crate) fn ik_span(loop_start: u64, loop_end: u64) -> u64 {
     (loop_end).saturating_sub(loop_start)
 }
 
@@ -13,7 +13,7 @@ pub fn ik_apps(n_layers: u64, loop_start: u64, loop_end: u64, passes: u64) -> u6
 }
 
 #[inline]
-pub fn ik_app_layer_in_loop(a: u64, loop_start: u64, span: u64, passes: u64, in_loop: bool) -> u64 {
+pub(crate) fn ik_app_layer_in_loop(a: u64, loop_start: u64, span: u64, passes: u64, in_loop: bool) -> u64 {
     match in_loop {
         true => (loop_start).checked_add({ let __a = (a).saturating_sub(loop_start); let __b = span; if __b == 0_u64 { __a } else { __a % __b } }).expect("a number past 64 bits"),
         false => (a).saturating_sub(((passes).saturating_sub(1_u64)).checked_mul(span).expect("a number past 64 bits")),
@@ -21,7 +21,7 @@ pub fn ik_app_layer_in_loop(a: u64, loop_start: u64, span: u64, passes: u64, in_
 }
 
 #[inline]
-pub fn ik_app_layer_if(a: u64, loop_start: u64, span: u64, passes: u64, before: bool) -> u64 {
+pub(crate) fn ik_app_layer_if(a: u64, loop_start: u64, span: u64, passes: u64, before: bool) -> u64 {
     match before {
         true => a,
         false => ik_app_layer_in_loop(a, loop_start, span, passes, ((a) < ((loop_start).checked_add((passes).checked_mul(span).expect("a number past 64 bits")).expect("a number past 64 bits")))),
@@ -36,7 +36,7 @@ pub fn ik_app_layer(a: u64, loop_start: u64, loop_end: u64, passes: u64) -> u64 
 }
 
 #[inline]
-pub fn ik_app_pass_if(a: u64, loop_start: u64, span: u64, passes: u64, in_loop: bool) -> u64 {
+pub(crate) fn ik_app_pass_if(a: u64, loop_start: u64, span: u64, passes: u64, in_loop: bool) -> u64 {
     match in_loop {
         true => { let __a = (a).saturating_sub(loop_start); let __b = span; if __b == 0_u64 { 0_u64 } else { __a / __b } },
         false => 0_u64,
@@ -50,7 +50,7 @@ pub fn ik_app_pass(a: u64, loop_start: u64, loop_end: u64, passes: u64) -> u64 {
 }
 
 #[inline]
-pub fn ik_eff_loop_if(bound: u64, block: u64, looped: bool) -> u64 {
+pub(crate) fn ik_eff_loop_if(bound: u64, block: u64, looped: bool) -> u64 {
     match looped {
         true => bound,
         false => block,
@@ -94,7 +94,7 @@ pub fn ik_opens_block(layer: u64, block: u64) -> bool {
 }
 
 #[inline]
-pub fn ik_states_attn_if(layer: u64, block: u64, first: bool) -> u64 {
+pub(crate) fn ik_states_attn_if(layer: u64, block: u64, first: bool) -> u64 {
     match first {
         true => 0_u64,
         false => ({ let __a = (layer).saturating_sub(1_u64); let __b = block; if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_add(1_u64).expect("a number past 64 bits"),
@@ -108,7 +108,7 @@ pub fn ik_states_attn(layer: u64, block: u64) -> u64 {
 }
 
 #[inline]
-pub fn ik_states_mlp_if(n: u64, opens: bool) -> u64 {
+pub(crate) fn ik_states_mlp_if(n: u64, opens: bool) -> u64 {
     match opens {
         true => (n).checked_add(1_u64).expect("a number past 64 bits"),
         false => n,
@@ -141,7 +141,7 @@ pub fn ik_schedule_valid(n_layers: u64, loop_start: u64, loop_end: u64, passes: 
 }
 
 #[inline]
-pub fn ik_pow2_stop(done: bool, p: u64) -> u64 {
+pub(crate) fn ik_pow2_stop(done: bool, p: u64) -> u64 {
     match done {
         true => p,
         false => 0_u64,
@@ -157,7 +157,7 @@ fn ik_pow2_stop_or_none(done: bool, p: u64) -> Option<u64> {
 }
 
 #[inline]
-pub fn ik_pow2_from(fuel: u64, done: bool, p: u64, need: u64) -> u64 {
+pub(crate) fn ik_pow2_from(fuel: u64, done: bool, p: u64, need: u64) -> u64 {
     match fuel {
         0_u64 => ik_pow2_stop(done, p),
         __rb_n0 @ 1_u64..=u64::MAX => { let f = __rb_n0 - 1_u64; match done {
@@ -192,7 +192,7 @@ pub(crate) fn ik_pow2_rows_or_none(need: u64) -> Option<u64> {
 /// Slots of a sliding layer's K / V ring: the window beside the widest pass (a row must not see the rows
 /// the pass wrote ahead of it) and beside one vector of wrapped slots.
 #[inline]
-pub fn ik_ring_need(window: u64, rows: u64) -> u64 {
+pub(crate) fn ik_ring_need(window: u64, rows: u64) -> u64 {
     (window).checked_add(((rows).saturating_sub(1_u64)).max(64_u64)).expect("a number past 64 bits")
 }
 
@@ -210,7 +210,7 @@ pub fn ik_hist_rows(rows: u64, taps: u64) -> u64 {
 /// A K / V ring the softmax kernel can stage as one chunk of at most `max_slots` keys: the ring
 /// itself, or 0 when it needs more slots (or none holds the pass).
 #[inline]
-pub fn ik_ring_within_if(slots: u64, fits: bool) -> u64 {
+pub(crate) fn ik_ring_within_if(slots: u64, fits: bool) -> u64 {
     match fits {
         true => slots,
         false => 0_u64,
@@ -218,7 +218,7 @@ pub fn ik_ring_within_if(slots: u64, fits: bool) -> u64 {
 }
 
 #[inline]
-pub fn ik_ring_within(slots: u64, max_slots: u64) -> u64 {
+pub(crate) fn ik_ring_within(slots: u64, max_slots: u64) -> u64 {
     ik_ring_within_if(slots, ((slots) <= (max_slots)))
 }
 
@@ -229,7 +229,7 @@ pub fn ik_ring_slots_within(window: u64, rows: u64, max_slots: u64) -> u64 {
 
 /// A power of two: `x` halves down to 1 within `fuel` steps.
 #[inline]
-pub fn ik_is_pow2_go(fuel: u64, one: bool, x: u64) -> bool {
+pub(crate) fn ik_is_pow2_go(fuel: u64, one: bool, x: u64) -> bool {
     match fuel {
         0_u64 => one,
         __rb_n0 @ 1_u64..=u64::MAX => { let f = __rb_n0 - 1_u64; match one {
@@ -259,7 +259,7 @@ pub fn ik_bias_width(extent: u64) -> u64 {
 }
 
 #[inline]
-pub fn ik_bias_src_if(off: u64, extent: u64, x: u64, in_table: bool) -> u64 {
+pub(crate) fn ik_bias_src_if(off: u64, extent: u64, x: u64, in_table: bool) -> u64 {
     match in_table {
         true => (off).saturating_sub(x),
         false => extent,
@@ -274,7 +274,7 @@ pub fn ik_bias_src(extent: u64, x: u64) -> u64 {
 
 /// Whole blocks of 128 channels that hold `x` channels.
 #[inline]
-pub fn ik_align128(x: u64) -> u64 {
+pub(crate) fn ik_align128(x: u64) -> u64 {
     ({ let __a = (x).checked_add(127_u64).expect("a number past 64 bits"); let __b = 128_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_mul(128_u64).expect("a number past 64 bits")
 }
 
@@ -311,7 +311,7 @@ pub fn ik_kx_width(n_kv: u64, taps: u64) -> u64 {
 /// A row of `cols` 4-bit codes with one scale per 16: the row's byte length, 0 when `cols` is not a
 /// whole number of scale blocks.
 #[inline]
-pub fn ik_nib_row_bytes_if(cols: u64, whole: bool) -> u64 {
+pub(crate) fn ik_nib_row_bytes_if(cols: u64, whole: bool) -> u64 {
     match whole {
         true => { let __a = cols; let __b = 2_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } },
         false => 0_u64,
@@ -374,26 +374,26 @@ pub fn ik_bf16_bytes(rows: u64, cols: u64) -> Option<u64> {
 
 /// A width of whole blocks of 128 channels (the hidden size, an expert's width).
 #[inline]
-pub fn ik_width_whole(x: u64) -> bool {
+pub(crate) fn ik_width_whole(x: u64) -> bool {
     ((((x) > (0_u64))) && ((({ let __a = x; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))
 }
 
 /// Query heads in whole groups per key / value head, and in groups of eight (one block of 128
 /// relative-state channels).
 #[inline]
-pub fn ik_head_groups_valid(n_heads: u64, n_kv: u64) -> bool {
+pub(crate) fn ik_head_groups_valid(n_heads: u64, n_kv: u64) -> bool {
     ((((((n_kv) > (0_u64))) && (((n_heads) > (0_u64))))) && ((((({ let __a = n_heads; let __b = n_kv; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((({ let __a = n_heads; let __b = 8_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))
 }
 
 /// The router's selection: 1 to 12 experts per row, never more than the model has.
 #[inline]
-pub fn ik_top_k_valid(top_k: u64, n_experts: u64) -> bool {
+pub(crate) fn ik_top_k_valid(top_k: u64, n_experts: u64) -> bool {
     ((((top_k) >= (1_u64))) && (((((top_k) <= (12_u64))) && (((top_k) <= (n_experts))))))
 }
 
 /// The short convolutions' taps: 1 to 16.
 #[inline]
-pub fn ik_taps_valid(taps: u64) -> bool {
+pub(crate) fn ik_taps_valid(taps: u64) -> bool {
     ((((taps) >= (1_u64))) && (((taps) <= (16_u64))))
 }
 
@@ -421,7 +421,7 @@ pub fn ik_vocab_valid(unpadded: u64, vocab: u64) -> bool {
 /// Layer applications of one token fit `max_apps` (the plans hold one entry per application). The
 /// check divides instead of forming passes x span, so a pass count from a file cannot overflow it.
 #[inline]
-pub fn ik_apps_fit_if(span: u64, passes: u64, room: u64) -> bool {
+pub(crate) fn ik_apps_fit_if(span: u64, passes: u64, room: u64) -> bool {
     match span {
         0_u64 => true,
         __rb_n0 @ 1_u64..=u64::MAX => { let sp = __rb_n0 - 1_u64; (((passes).saturating_sub(1_u64)) <= ({ let __a = room; let __b = (1_u64).checked_add(sp).expect("a number past 64 bits"); if __b == 0_u64 { 0_u64 } else { __a / __b } })) },
@@ -429,7 +429,7 @@ pub fn ik_apps_fit_if(span: u64, passes: u64, room: u64) -> bool {
 }
 
 #[inline]
-pub fn ik_apps_fit(n_layers: u64, loop_start: u64, loop_end: u64, passes: u64, max_apps: u64) -> bool {
+pub(crate) fn ik_apps_fit(n_layers: u64, loop_start: u64, loop_end: u64, passes: u64, max_apps: u64) -> bool {
     ((((n_layers) <= (max_apps))) && (ik_apps_fit_if(ik_span(loop_start, loop_end), passes, (max_apps).saturating_sub(n_layers))))
 }
 
@@ -442,7 +442,7 @@ pub fn ik_counts_valid(n_layers: u64, loop_start: u64, loop_end: u64, passes: u6
 }
 
 #[inline]
-pub fn ik_tile_rows_fit(rows: u64, padded: u64, fits: bool) -> u64 {
+pub(crate) fn ik_tile_rows_fit(rows: u64, padded: u64, fits: bool) -> u64 {
     match fits {
         true => padded,
         false => rows,
@@ -481,11 +481,4 @@ pub fn ik_buf_reusable(last_use: u64, a: u64) -> bool {
 #[inline]
 pub fn ik_buf_clobbers(buf_s: u64, buf_out: u64, s: u64, a: u64, last_use: u64) -> bool {
     ((((buf_s) == (buf_out))) && (((((s) <= (a))) && (((last_use) >= (a))))))
-}
-
-/// The decode of a request runs the loaded drafter unless the request asks for the plain loop (the
-/// K = 0 reference); the decode dispatch and the live record's label both ask this.
-#[inline]
-pub fn ik_decode_runs_drafter(has_drafter: bool, plain_asked: bool) -> bool {
-    ((has_drafter) && ((!(plain_asked))))
 }

@@ -23,44 +23,12 @@ pub fn nc_start(comm_off: bool, image_ok: bool) -> NcStart {
     }
 }
 
-#[inline]
-pub fn nc_started(s: NcStart) -> bool {
-    match s {
-        NcStart::NcRun => true,
-        NcStart::NcCommLayerOn => false,
-        NcStart::NcBadImage => false,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NcFeature {
     NfOn,
     NfNoCores,
     NfLanes,
     NfEngine,
-}
-
-/// Whether a feature that reads a decode step's buffers runs: the firmware answers on its core, the
-/// engine decodes one request at a time (every lane has its own buffers; the cores follow one),
-/// and the engine's decode loop is one that reports its steps.
-#[inline]
-pub fn nc_feature(cores: bool, single: bool, engine: bool) -> NcFeature {
-    match (cores, single, engine) {
-        (false, _, _) => NcFeature::NfNoCores,
-        (true, false, _) => NcFeature::NfLanes,
-        (true, true, false) => NcFeature::NfEngine,
-        (true, true, true) => NcFeature::NfOn,
-    }
-}
-
-#[inline]
-pub fn nc_feature_on(f: NcFeature) -> bool {
-    match f {
-        NcFeature::NfOn => true,
-        NcFeature::NfNoCores => false,
-        NcFeature::NfLanes => false,
-        NcFeature::NfEngine => false,
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +39,7 @@ pub enum NcFeatureUse {
 }
 
 #[inline]
-pub fn nc_use_unfit(several: bool) -> NcFeatureUse {
+pub(crate) fn nc_use_unfit(several: bool) -> NcFeatureUse {
     match several {
         true => NcFeatureUse::NuOff,
         false => NcFeatureUse::NuRefuse,
@@ -79,7 +47,7 @@ pub fn nc_use_unfit(several: bool) -> NcFeatureUse {
 }
 
 #[inline]
-pub fn nc_use_shape(shape: bool, several: bool) -> NcFeatureUse {
+pub(crate) fn nc_use_shape(shape: bool, several: bool) -> NcFeatureUse {
     match shape {
         true => NcFeatureUse::NuRun,
         false => nc_use_unfit(several),
@@ -87,7 +55,7 @@ pub fn nc_use_shape(shape: bool, several: bool) -> NcFeatureUse {
 }
 
 /// What a load does with a feature it was asked for: run it, serve the model without it (the
-/// server says so in /props and the Web UI), or fail. `fit`: the answer of nc_feature; `shape`:
+/// server says so in /props and the Web UI), or fail. `fit`: whether the firmware can run it; `shape`:
 /// the model fits the feature (its layer, the firmware's limits, the probes' model); `several`:
 /// the process serves several models. A feature runs where it can. A reason of the model (its
 /// lanes, its decode loop, its shape) leaves the feature off on a server of several models, where
@@ -267,7 +235,7 @@ pub fn nc_window_room(len: u64) -> u64 {
 }
 
 #[inline]
-pub fn nc_window_pick(first: bool, addr: u64, len: u64) -> u64 {
+pub(crate) fn nc_window_pick(first: bool, addr: u64, len: u64) -> u64 {
     match first {
         true => addr,
         false => (addr).checked_add(len).expect("a number past 64 bits"),
@@ -311,13 +279,6 @@ pub fn nc_turn_second(t: NcTurn) -> bool {
         NcTurn::NcTurn2 => true,
         NcTurn::NcTurn3 => true,
     }
-}
-
-/// Whether a launch is bound to the second pair of its tapped tensors' buffers: only in a loop
-/// that launches ahead, by the launch's turn.
-#[inline]
-pub fn nc_launch_second(ahead: bool, t: NcTurn) -> bool {
-    ((ahead) && (nc_turn_second(t)))
 }
 
 /// Buffers of a tapped tensor. A loop that launches a step only after it collected the one before
@@ -364,6 +325,6 @@ pub fn rd_q_row(g: u64, hl: u64, t: u64, gq: u64, trows: u64) -> u64 {
 /// hidden states hold `model_hidden` values and that has `n_layers` layers: the core then reads
 /// one of the model's hidden-state rows, and no more than it.
 #[inline]
-pub fn nc_probes_fit(file_hidden: u64, file_layer: u64, model_hidden: u64, n_layers: u64) -> bool {
+pub(crate) fn nc_probes_fit(file_hidden: u64, file_layer: u64, model_hidden: u64, n_layers: u64) -> bool {
     ((((file_hidden) == (model_hidden))) && (((file_layer) < (n_layers))))
 }

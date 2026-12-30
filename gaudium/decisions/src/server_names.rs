@@ -24,13 +24,13 @@ pub enum HnHost {
 
 /// A byte of a name as it is compared: ASCII capitals as small letters, every other byte as it is.
 #[inline]
-pub fn hn_fold(b: u64) -> u64 {
+pub(crate) fn hn_fold(b: u64) -> u64 {
     if ((((65_u64) <= (b))) && (((b) <= (90_u64)))) { (32_u64).checked_add(b).expect("a number past 64 bits") } else { b }
 }
 
 /// Two names are the same name: as long as each other, and byte for byte the same once folded.
 #[inline]
-pub fn hn_same(a: List<u64>, b: List<u64>) -> bool {
+pub(crate) fn hn_same(a: List<u64>, b: List<u64>) -> bool {
     match a {
         List::Nil => match b.clone() {
         List::Nil => true,
@@ -45,7 +45,7 @@ pub fn hn_same(a: List<u64>, b: List<u64>) -> bool {
 
 /// ns: the server's own names; n: a name the request carries
 #[inline]
-pub fn hn_listed(ns: List<List<u64>>, n: List<u64>) -> bool {
+pub(crate) fn hn_listed(ns: List<List<u64>>, n: List<u64>) -> bool {
     match ns {
         List::Nil => false,
         List::Con(m, __rb_box0) => { let rest = *__rb_box0; ((hn_same(n.clone(), m)) || (hn_listed(rest, n.clone()))) },
@@ -53,7 +53,7 @@ pub fn hn_listed(ns: List<List<u64>>, n: List<u64>) -> bool {
 }
 
 #[inline]
-pub fn hn_host_ours(h: HnHost, ns: List<List<u64>>) -> bool {
+pub(crate) fn hn_host_ours(h: HnHost, ns: List<List<u64>>) -> bool {
     match h {
         HnHost::HnAddr => true,
         HnHost::HnName(name) => hn_listed(ns, name),
@@ -62,7 +62,7 @@ pub fn hn_host_ours(h: HnHost, ns: List<List<u64>>) -> bool {
 }
 
 #[inline]
-pub fn hn_all_ours(hs: List<HnHost>, ns: List<List<u64>>) -> bool {
+pub(crate) fn hn_all_ours(hs: List<HnHost>, ns: List<List<u64>>) -> bool {
     match hs {
         List::Nil => true,
         List::Con(h, __rb_box0) => { let rest = *__rb_box0; ((hn_host_ours(h, ns.clone())) && (hn_all_ours(rest, ns.clone()))) },
@@ -100,12 +100,4 @@ pub fn hn_hosts_fit(hosts: u64, bytes: u64, max_hosts: u64, max_bytes: u64) -> b
 #[inline]
 pub fn hn_hosts_ours(fits: bool, ours: bool) -> bool {
     ((fits) && (ours))
-}
-
-#[inline]
-pub fn hn_name_cat(a: List<u64>, b: List<u64>) -> List<u64> {
-    match a {
-        List::Nil => b.clone(),
-        List::Con(x, __rb_box0) => { let xs = *__rb_box0; List::Con(x, Box::new(hn_name_cat(xs, b.clone()))) },
-    }
 }

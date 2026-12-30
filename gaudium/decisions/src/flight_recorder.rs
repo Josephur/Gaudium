@@ -17,7 +17,7 @@
 
 /// `len` bytes starting at `off` lie inside a buffer of `size` bytes.
 #[inline]
-pub fn fr_span_ok(off: u64, len: u64, size: u64) -> bool {
+pub(crate) fn fr_span_ok(off: u64, len: u64, size: u64) -> bool {
     ((((off) <= (size))) && (((len) <= ((size).saturating_sub(off)))))
 }
 

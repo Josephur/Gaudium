@@ -46,14 +46,3 @@ pub fn lm_head_refused(p: LmHeadPlan) -> bool {
         _ => false,
     }
 }
-
-/// fp8:         the load's plan is the FP8 readout matrix (`lm_head_is_fp8`)
-/// bf16_matrix: a recipe of the load binds the BF16 readout matrix as a device tensor
-/// codes:       a recipe of the load binds the FP8 codes
-#[inline]
-pub fn lm_head_set_ok(fp8: bool, bf16_matrix: bool, codes: bool) -> bool {
-    match fp8 {
-        true => (((!(bf16_matrix))) && (codes)),
-        false => (!(codes)),
-    }
-}
