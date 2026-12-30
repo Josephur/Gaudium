@@ -146,6 +146,14 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                 assert_eq!(hit.stats.lookup_hit_rate(), 1.0);
                 assert_eq!(hit.stats.mean_lookup_accepted_tokens(), 15.0);
                 assert!(hit.seen.neural.lock().unwrap().is_empty());
+                // Numbers past the depth of the drafter and within the lookup, exactly and at most.
+                let past = |id: usize| 4 + id as u32 % 12;
+                let long = run(true, 15, &|id, p| {
+                    p.lookup_extra_tokens = k0.reports[id].generated_tokens.clone();
+                    p.draft_tokens = if id % 2 == 0 { DraftTokens::Fixed(past(id)) } else { DraftTokens::UpTo(past(id)) };
+                });
+                assert!(long.stats.lookup_hits >= lanes as u64);
+                assert!(long.stats.mean_lookup_accepted_tokens() > 3.0);
                 let pin = |id: usize, p: &mut GenParams| p.spec_k = Some(1 + id as u64 % 3);
                 let serial = run(false, 0, &pin);
                 let mixed = run(true, 0, &pin);
@@ -167,7 +175,7 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                 assert_eq!(primes(&mixed), primes(&serial));
                 for id in 0..lanes {
                     let expected = &k0.reports[id].generated_tokens;
-                    for case in [&observed, &mtp, &hit, &serial, &mixed, &named, &most] {
+                    for case in [&observed, &mtp, &hit, &serial, &mixed, &named, &most, &long] {
                         assert_eq!(&case.reports[id].generated_tokens, expected);
                     }
                     let counts = |r: &GenReport| (r.drafted, r.draft_accepted);

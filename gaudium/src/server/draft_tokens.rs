@@ -5,7 +5,9 @@ use super::admission::{planned_drafter_of, planned_widths};
 use super::readout::{jq, DrafterFacts, METHOD_OFF};
 use super::ServerConfig;
 use crate::json::JsonValue;
+use crate::engine::direct_target::DirectTarget;
 use crate::engine::shared::spec::DraftTokens;
+use crate::model_spec::ModelFamily;
 use crate::model_text::ModelText;
 
 /// The request field.
@@ -37,9 +39,14 @@ pub(super) fn default_of(cfg: &ServerConfig, id: &str, drafter: Option<&DrafterF
     drafter.and_then(|_| named(cfg, id)).unwrap_or_default()
 }
 
-/// The most drafts a step of `drafter` verifies (0: there is none).
-fn most(drafter: Option<&DrafterFacts>) -> u64 {
-    drafter.and_then(|d| d.draft_k.iter().copied().max()).unwrap_or(0)
+/// The most drafts a prompt lookup puts in a step of a `family` model beside its drafter (0: none).
+pub(super) fn lookup_of(family: ModelFamily, drafter: Option<&DrafterFacts>) -> u64 {
+    drafter.map_or(0, |d| DirectTarget::lookup_drafts(family, &d.kind))
+}
+
+/// The most drafts a step verifies, of `drafter` or of a prompt lookup of `lookup` drafts beside it (0: there is no drafter).
+fn most(drafter: Option<&DrafterFacts>, lookup: u64) -> u64 {
+    drafter.and_then(|d| d.draft_k.iter().copied().max()).map_or(0, |own| own.max(lookup))
 }
 
 /// Refuses a default that a served model cannot do: a start that takes it would refuse every request.
@@ -50,12 +57,16 @@ pub(super) fn check_start(cfg: &ServerConfig) -> Result<(), String> {
     let mut used = waits || cfg.models.is_empty();
     for m in &cfg.models {
         let own = cfg.per_model.iter().find(|(k, _)| *k == m.id).map(|(_, o)| o);
-        let widest = planned_drafter_of(cfg, &m.id).map(|(_, _, ks)| {
+        let widest = planned_drafter_of(cfg, &m.id).map(|(_, kind, ks)| {
             // (without a default to check, no checkpoint is read)
             let family = || own.and_then(|o| o.direct_family).or_else(|| Some(ModelText::open(&m.dir).ok()?.spec().ok()?.family));
             let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1) as usize;
-            let planned = named(cfg, &m.id).and_then(|_| planned_widths(cfg, &m.id, family()?, lanes)).map(|p| p.2);
-            planned.unwrap_or(ks).into_iter().max().unwrap_or(0)
+            let planned = named(cfg, &m.id).and_then(|_| {
+                let family = family()?;
+                let own = planned_widths(cfg, &m.id, family, lanes)?.2.into_iter().max()?;
+                Some(own.max(DirectTarget::lookup_drafts(family, kind)))
+            });
+            planned.or_else(|| ks.into_iter().max()).unwrap_or(0)
         });
         used |= widest.is_some();
         match (named(cfg, &m.id), widest) {
@@ -79,6 +90,7 @@ pub(super) fn settle(
     method: Option<&str>,
     default: DraftTokens,
     drafter: Option<&DrafterFacts>,
+    lookup: u64,
 ) -> Result<DraftTokens, String> {
     if method == Some(METHOD_OFF) {
         return match named {
@@ -93,7 +105,7 @@ pub(super) fn settle(
     }
     // (a request that names a drafting method wants drafts, whatever the default says)
     let wish = named.unwrap_or(if method.is_some() && default == DraftTokens::Off { DraftTokens::Auto } else { default });
-    wish.check(most(drafter)).map_err(|e| format!("'{FIELD}': {e}"))?;
+    wish.check(most(drafter, lookup)).map_err(|e| format!("'{FIELD}': {e}"))?;
     Ok(wish)
 }
 
@@ -110,9 +122,9 @@ pub(super) fn cannot_draft(n: DraftTokens, sampled: bool, ready: bool) -> String
 }
 
 /// The range a client may choose from: `max` 0 and a `reason` when there is nothing to choose.
-pub(super) fn range_json(cfg: &ServerConfig, id: &str, drafter: Option<&DrafterFacts>) -> String {
-    let most = most(drafter);
-    let default = default_of(cfg, id, drafter);
+/// `lookup`: the numbers above the widest of `widths` are for a prompt lookup alone.
+pub(super) fn range_json(default: DraftTokens, drafter: Option<&DrafterFacts>, lookup: u64) -> String {
+    let most = most(drafter, lookup);
     let mut out = format!("{{\"min\":{},\"max\":{most},\"default\":{}", most.min(1), jq(&default.to_string()));
     match drafter.filter(|_| most > 0) {
         Some(d) => {
@@ -120,6 +132,9 @@ pub(super) fn range_json(cfg: &ServerConfig, id: &str, drafter: Option<&DrafterF
             widths.sort_unstable();
             let widths: Vec<String> = widths.iter().map(u64::to_string).collect();
             out.push_str(&format!(",\"drafter\":{},\"widths\":[{}],\"sampled\":{}", jq(&d.kind), widths.join(","), d.samples));
+            if d.draft_k.iter().all(|&k| k < lookup) {
+                out.push_str(&format!(",\"lookup\":{lookup}"));
+            }
         }
         None => out.push_str(&format!(",\"reason\":{}", jq("This model is loaded without a drafter."))),
     }
@@ -160,7 +175,7 @@ mod tests {
     fn the_request_comes_before_the_default_and_a_contradiction_is_refused() {
         use DraftTokens::{Auto, Fixed, Off, UpTo};
         let d = drafter(&[7, 15]);
-        let go = |named, method, default| settle(named, method, default, Some(&d));
+        let go = |named, method, default| settle(named, method, default, Some(&d), 0);
         assert_eq!(go(None, None, Auto), Ok(Auto));
         assert_eq!(go(None, None, Fixed(3)), Ok(Fixed(3)));
         assert_eq!(go(Some(Auto), None, Fixed(3)), Ok(Auto));
@@ -172,7 +187,23 @@ mod tests {
         assert!(go(Some(Fixed(3)), Some(METHOD_OFF), Auto).is_err());
         assert!(go(Some(Off), Some("ds-ap"), Auto).is_err());
         assert!(go(Some(Fixed(16)), None, Auto).unwrap_err().contains("1 to 15"));
-        assert!(settle(Some(Fixed(1)), None, Auto, None).unwrap_err().contains("without a drafter"));
-        assert_eq!(settle(Some(Off), None, Auto, None), Ok(Off));
+        assert!(settle(Some(Fixed(1)), None, Auto, None, 15).unwrap_err().contains("without a drafter"));
+        assert_eq!(settle(Some(Off), None, Auto, None, 0), Ok(Off));
+    }
+
+    /// A lookup that drafts further than the drafter lengthens the range everywhere, and a shorter one changes nothing.
+    #[test]
+    fn a_longer_prompt_lookup_lengthens_the_range() {
+        use DraftTokens::{Auto, Fixed, UpTo};
+        let d = drafter(&[3]);
+        for n in [Fixed(8), UpTo(8), Fixed(15)] {
+            assert_eq!(settle(Some(n), None, Auto, Some(&d), 15), Ok(n));
+            assert!(settle(Some(n), None, Auto, Some(&d), 2).unwrap_err().contains("1 to 3"));
+        }
+        assert!(settle(Some(Fixed(16)), None, Auto, Some(&d), 15).unwrap_err().contains("1 to 15"));
+        let range = |lookup| parse_json(&range_json(Auto, Some(&d), lookup)).unwrap();
+        let field = |lookup, key: &str| range(lookup).get(key).and_then(JsonValue::as_u64);
+        assert_eq!((field(15, "max"), field(15, "lookup")), (Some(15), Some(15)));
+        assert_eq!((field(2, "max"), field(2, "lookup")), (Some(3), None));
     }
 }

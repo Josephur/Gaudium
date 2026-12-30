@@ -36,6 +36,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[("dflash2", &[DIRECT_WIDTH]), ("dfusion", &[DIRECT_WIDTH])],
         beside_widths: None,
+        lookup: None,
     };
 
 fn align256(n: u64) -> u64 {

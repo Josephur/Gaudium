@@ -298,7 +298,7 @@ pub(super) fn run_prompt(
         }
     };
     let default_drafts = draft_tokens::default_of(&state.cfg, &m.id, drafter);
-    let mut drafts = match draft_tokens::settle(named_drafts, want_method, default_drafts, drafter) {
+    let mut drafts = match draft_tokens::settle(named_drafts, want_method, default_drafts, drafter, draft_tokens::lookup_of(m.spec.family, drafter)) {
         Ok(n) => n,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);

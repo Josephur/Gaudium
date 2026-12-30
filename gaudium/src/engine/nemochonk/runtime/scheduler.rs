@@ -27,7 +27,7 @@ pub(crate) mod host;
 use crate::engine::shared::tier_report::TierReport;
 
 use super::drafter::{
-    verify_draft_block, DraftContext, DrafterKind, NemoDrafter, NullDrafter, VerifyOutcome,
+    longest_lookup, verify_draft_block, DraftContext, DrafterKind, NemoDrafter, NullDrafter, VerifyOutcome,
 };
 use crate::engine::direct_image::ImageLimits;
 use crate::engine::direct_lanes::{LanePace, Way};
@@ -775,14 +775,15 @@ fn verify_draft_room(anchor: u64, max_ctx: u64) -> u64 {
     end.saturating_sub(anchor).saturating_sub(1)
 }
 
-/// The widest draft a lane may verify after `anchor`, for every drafter: what the reply still needs, the room of
-/// [`verify_draft_room`], and the request's own width.
-// TODO(rusty-bends-overhaul): never more than `verify_draft_room(anchor, max_ctx)`, so K=0 and every drafter score a
-// position in the same format.
+/// Whether a request takes drafts at all.
 fn drafts_wanted(p: &GenParams) -> bool {
     !p.non_speculative && p.spec_k != Some(0) && p.draft_tokens != DraftTokens::Off
 }
 
+/// The widest draft a lane may verify after `anchor`, for every drafter: what the reply still needs, the room of
+/// [`verify_draft_room`], and the request's own width.
+// TODO(rusty-bends-overhaul): never more than `verify_draft_room(anchor, max_ctx)`, so K=0 and every drafter score a
+// position in the same format.
 fn draft_width_limit(remaining: usize, anchor: u64, max_ctx: u64, pinned: Option<u64>) -> usize {
     let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
     remaining.saturating_sub(1)
@@ -1837,8 +1838,10 @@ pub(crate) fn serve_lane_feed_with_vision(
                             })));
                             continue;
                         }
-                        let deepest = drafter.kind().max_draft_k().max(cfg.builtin_mtp_depth);
-                        if let Err(e) = job.params.draft_tokens.check(deepest as u64) {
+                        // (a lookup may draft past the depth of the built-in drafter)
+                        let own = drafter.kind().max_draft_k().max(cfg.builtin_mtp_depth);
+                        let longest = own.max(longest_lookup(cfg.prompt_lookup_max, lookup_min));
+                        if let Err(e) = job.params.draft_tokens.check(longest as u64) {
                             fail_job(&mut job, e);
                             continue;
                         }

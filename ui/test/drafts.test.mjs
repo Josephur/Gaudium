@@ -56,6 +56,7 @@ test('the control lists every number of the range once', () => {
   assert.deepEqual(draftChoices({ max: 1, default: 'auto' }).most, []);
   assert.match(draftHelp(ds, 'DSpine'), /DSpine takes 1 to 15.*7 and 15/);
   assert.equal(draftHelp({ max: 0, reason: 'no drafter' }), 'no drafter');
+  assert.match(draftHelp({ ...ds, drafter: 'mtp', widths: [3], lookup: 15 }, 'MTP'), /1 to 15\. MTP itself guesses at most 3; a larger/);
 });
 
 test('the request carries the number only when one was chosen', () => {

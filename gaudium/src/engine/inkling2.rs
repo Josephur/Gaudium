@@ -80,6 +80,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[("mtp", &DIRECT_MTP_WIDTHS)],
         beside_widths: None,
+        lookup: None,
     };
 
 // The Direct-SCAL engine: the same model description lowered to SCAL programs (#425).

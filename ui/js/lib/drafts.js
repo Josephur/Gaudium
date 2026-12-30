@@ -65,5 +65,8 @@ export function draftHelp(range, drafter) {
   if (!range || !range.max) return (range && range.reason) || 'The engine has not said yet what its drafter can do.';
   const w = range.widths || [];
   const steps = w.length ? ` Its steps are prepared for ${w.length > 1 ? `${w.slice(0, -1).join(', ')} and ${w[w.length - 1]}` : w[0]}; another number runs in the next larger one.` : '';
+  if (range.lookup && w.length) {   // a prompt lookup beside the drafter goes further than the drafter itself
+    return `1 to ${range.max}. ${drafter || 'The drafter'} itself guesses at most ${Math.max(...w)}; a larger number counts for text that repeats something from this chat.`;
+  }
   return `${drafter ? `${drafter} takes` : 'This drafter takes'} 1 to ${range.max}.${steps}`;
 }

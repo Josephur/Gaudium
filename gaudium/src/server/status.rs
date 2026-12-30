@@ -329,7 +329,9 @@ impl AppState {
 
     /// The numbers of draft tokens a request of model `idx` may name ([`draft_tokens::range_json`]).
     fn draft_range(&self, idx: usize, facts: &RunFacts) -> String {
-        draft_tokens::range_json(&self.cfg, &self.models[idx].id, facts.drafter.as_ref())
+        let m = &self.models[idx];
+        let lookup = draft_tokens::lookup_of(m.spec.family, facts.drafter.as_ref());
+        draft_tokens::range_json(draft_tokens::default_of(&self.cfg, &m.id, facts.drafter.as_ref()), facts.drafter.as_ref(), lookup)
     }
 
     pub(super) fn engine_info_json(&self, idx: usize, startup_s: Option<f64>) -> String {

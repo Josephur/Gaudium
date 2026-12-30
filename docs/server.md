@@ -542,8 +542,11 @@ The range is 1 to the most drafts that the loaded drafter verifies in one step. 
 `meta` of each entry of `/v1/models`:
 `{"min":1,"max":15,"default":"auto","drafter":"dspine","widths":[7,15],"sampled":true}`. `widths` are the
 steps the load prepared. Another number runs in the next wider one, with only that many drafts counted, so
-no number needs a new program. (NemoChonk shortens the drafter's chain instead.) Without a drafter `max` is
-0 and `reason` says why. `sampled: false` marks a drafter that works at temperature 0 only.
+no number needs a new program. (NemoChonk shortens the drafter's chain instead.) Where a prompt lookup beside
+the drafter may draft further than the drafter itself (NemoChonk with `GAUDIUM_DIRECT_PROMPT_LOOKUP` and
+`GAUDIUM_NEMO_LOOKUP_MAX`), `max` is the longer of the two and `lookup` names the lookup's: a number above
+`widths` then counts for the lookup, and the drafter gives all it has. Without a drafter `max` is 0 and `reason`
+says why. `sampled: false` marks a drafter that works at temperature 0 only.
 
 The reply is the same tokens at every number, greedy or with a seed. Several requests at once may each
 name their own. Their steps are shared, so a wide number of one request can slow the others, and a step

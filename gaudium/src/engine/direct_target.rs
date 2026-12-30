@@ -204,6 +204,11 @@ impl DirectTarget {
     ) -> bool {
         Self::for_model(family).is_ok_and(|target| target.drafting.apply(kind, lanes, beside, ks))
     }
+
+    /// The most drafts a prompt lookup of this process puts in a step beside drafter `kind` (0: none).
+    pub fn lookup_drafts(family: ModelFamily, kind: &str) -> u64 {
+        Self::for_model(family).ok().and_then(|t| t.drafting.lookup).map_or(0, |most| most(kind))
+    }
 }
 
 #[cfg(test)]
