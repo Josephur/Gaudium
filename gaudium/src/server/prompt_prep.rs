@@ -224,7 +224,7 @@ pub(super) fn end_response(
     }) {
         Ok(kept) => kept,
         Err(e) => {
-            eprintln!("[server] response {req_id} not stored: {e}");
+            crate::log_behind!("[server] response {req_id} not stored: {e}");
             false
         }
     };
@@ -796,7 +796,7 @@ pub(super) fn run_chat(
     waited.ends(Stage::Tokenizing);
     // a part that is left out has a note to the model in its place (`MediaPart::unusable`)
     for l in media.iter().flat_map(RequestMedia::left_out).chain(audio.left_out()) {
-        eprintln!("[server] {l}");
+        crate::log_behind!("[server] {l}");
         ignored.push(l.to_string());
     }
     let req_max = val

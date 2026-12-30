@@ -337,11 +337,11 @@ impl Archive {
             .open(path)?;
         file.write_all(&data)?;
         file.sync_all()?;
-        eprintln!(
+        crate::log_behind!(
             "[gaudium] saved private prefill for {} tokens ({size} state bytes)",
             prompt.len()
         );
-        eprintln!("[gaudium] qwen4 prefill sha256: {}", digest.finalize_hex());
+        crate::log_behind!("[gaudium] qwen4 prefill sha256: {}", digest.finalize_hex());
         Ok(())
     }
 
@@ -382,11 +382,11 @@ impl Archive {
             upload(&f.name, &f.unpack(prompt.len(), &payload[pos..end]))?;
             pos = end;
         }
-        eprintln!(
+        crate::log_behind!(
             "[gaudium] restored {} prompt tokens from {size} private state bytes",
             prompt.len()
         );
-        eprintln!("[gaudium] qwen4 prefill sha256: {}", digest.finalize_hex());
+        crate::log_behind!("[gaudium] qwen4 prefill sha256: {}", digest.finalize_hex());
         Ok(())
     }
 }

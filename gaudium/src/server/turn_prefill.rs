@@ -161,7 +161,7 @@ impl Counts {
         self.used.fetch_add(used, Ordering::Relaxed);
         self.unused.fetch_add(unused, Ordering::Relaxed);
         if read.1 > read.0 {
-            eprintln!("[turn-prefill] {used} tokens read ahead were used, {unused} thrown away");
+            crate::log_behind!("[turn-prefill] {used} tokens read ahead were used, {unused} thrown away");
         }
     }
 }
@@ -256,6 +256,11 @@ impl TurnPrefill {
         }
         chats.push(chat);
         drop(chats);
+        self.wake();
+    }
+
+    /// [`spawn`]'s thread looks again now.
+    pub fn wake(&self) {
         *self.woken.0.lock().unwrap() = true;
         self.woken.1.notify_one();
     }
@@ -527,7 +532,7 @@ pub(super) fn run(state: &AppState) {
                 chat.read.1 += more;
                 turn.counts.read.fetch_add(more, Ordering::Relaxed);
                 chat.pending = rep.stopped_by_cancel;
-                eprintln!(
+                crate::log_behind!(
                     "[turn-prefill] {id}: {more} tokens read ahead in {:.0} ms, up to row {upto} of {rows}{}",
                     t0.elapsed().as_secs_f64() * 1e3,
                     if rep.stopped_by_cancel { ", stopped for a request" } else { "" },

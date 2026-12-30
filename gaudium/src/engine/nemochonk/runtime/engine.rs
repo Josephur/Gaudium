@@ -1861,7 +1861,7 @@ impl GenEngine for NemoChonkEngine {
             .unwrap_or_else(|| (Err("NemoChonk generation ended without a Done event".into()), None));
         if self.profile_exact {
             if let Ok(r) = &out {
-                eprintln!(
+                crate::log_behind!(
                     "[PROFILE decode] steps={} drafted={} accepted={} mean_accepted={:.4} tokens_per_step={:.4} ms_per_step={:.4}",
                     r.launches, r.drafted, r.draft_accepted,
                     r.draft_accepted as f64 / r.launches.max(1) as f64, r.tokens_per_launch, r.ms_per_step,

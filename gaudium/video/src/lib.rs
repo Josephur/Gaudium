@@ -210,7 +210,7 @@ const DECODE_LIMIT: Duration = Duration::from_secs(120);
 
 /// One line of the log for every video: which way it took.
 fn say_who(track: &Mp4VideoTrack, who: &str) {
-    eprintln!("[vdec] {} video of {}x{} pixels: decoded by {who}", track.codec.name(), track.width, track.height);
+    gaudium_base::log_behind!("[vdec] {} video of {}x{} pixels: decoded by {who}", track.codec.name(), track.width, track.height);
 }
 
 /// Why the work on a video ends early, if it does.

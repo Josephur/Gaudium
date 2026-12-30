@@ -101,6 +101,27 @@ request's own thread, outside the engine's loop. The times are reported only.
 [docs/measurements/host-gap](measurements/host-gap/README.md) records them, with the host gap
 and the card's own view of the gap between launches, for every decode path.
 
+## A reply that takes far longer than its tokens
+
+Without any option, the server logs a request that waited 500 ms or more before the engine took it, and
+a reply that then took 500 ms or more beyond the reading and writing the engine reports:
+
+```
+[server] request 7 (chatcmpl-gaudium-7): took 16100.0 ms, 11100.0 ms more than its reading (100.0) and writing (4900.0)
+  (ms: to the first token 120.0, to the last token 4900.0, to the end of the reply 11080.0)
+```
+
+The three times at the end say where the wait was. Behind the last token it can also be a client that
+reads slowly. A request with several generations (`n`) has no such line.
+
+The lines written while a request is served, those of saved prompts that cannot be read back among them,
+come from a thread of their own, so a log on a busy disk does not hold a reply up. When a write took 500 ms
+or more the next line says so: `[gaudium] log: the line above waited 9700 ms until it was written`. More
+than 4,096 waiting lines are left out, and `[gaudium] log: 12 lines are left out` follows the next written
+line. If the log never takes a line again, that number is lost too. A normal stop waits up to a second for
+the last lines. A process that ends hard loses the ones still waiting. Faults of the engine, the card and
+the server are therefore written where they occur, before anything goes on.
+
 ## Prefill
 
 From the first finished part of a prompt on (and kept through decode), the `prefill` entry: `ms` (the time since
