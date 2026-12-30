@@ -70,6 +70,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends python3-numpy
+          (cd gaudium && cargo fetch --locked)  # two tests ask cargo about the crates, without a network
           failed=
           for folder in bench tests steer gate quality; do
             python3 -B -m unittest discover -s "tools/$folder" -p 'test_*.py' || failed+=" $folder"
