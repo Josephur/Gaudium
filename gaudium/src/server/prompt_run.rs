@@ -618,9 +618,19 @@ pub(super) fn run_prompt(
     state.publish_request(req_num, format!("{{{}}}", req_base("queued", 0.0)));
     // Counts this request in the card queue until it holds the card; any early return leaves it.
     let mut ticket = WaitTicket::enter(state, idx);
-    // A model served with lanes: the request joins the model's lane session, which takes the
-    // card's turn and loads the model (`drive_lanes`). Otherwise the request takes them itself.
-    let lane_mode = m.lanes > 1;
+    let cache_prompt = val.get("cache_prompt").and_then(|v| v.as_bool()).unwrap_or(true);
+    // The lane session owns the engine until all reads finish. For a single text generation
+    // with a host checkpoint, that ownership lets the request writer close the reply first.
+    let deferred_export = m.lanes == 1
+        && runs == 1
+        && !has_media
+        && cache_prompt
+        && state.host_cache.is_some()
+        && dfusion.is_none()
+        && !state.cfg.turn_prefill
+        && state.comparison.as_ref()
+            .is_some_and(|c| c.can_defer_single_lane_export(&m.id));
+    let lane_mode = m.lanes > 1 || deferred_export;
     if lane_mode && !audio.is_empty() && m.audio.is_none() {
         refuse(
             api,
@@ -837,10 +847,7 @@ pub(super) fn run_prompt(
         extra_eos_ids: if stop_on_eos { m.extra_eos_ids.clone() } else { Vec::new() },
         lookup_extra_tokens,
         // `cache_prompt: false` asks for a whole prefill (the reference a resumed one equals)
-        cache_prompt: val
-            .get("cache_prompt")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+        cache_prompt,
         penalties,
         grammar,
         // no drafts: the plain K=0 decode, the drafter left out of this request

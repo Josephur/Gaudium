@@ -191,6 +191,10 @@ pub(super) struct HubFeed<'a> {
 }
 
 impl LaneFeed for HubFeed<'_> {
+    fn finishes_requests_independently(&self) -> bool {
+        true
+    }
+
     fn head(&mut self, idle: bool) -> FeedHead {
         self.shown = None;
         if self.ended || self.yielded {

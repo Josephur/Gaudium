@@ -3,6 +3,8 @@
 mod delta;
 mod flash;
 use super::*;
+use crate::engine::nemochonk::runtime::scheduler::{serve_lane_feed_with_prefix, StaticFeed};
+use crate::engine::{FeedHead, LaneFeed, LaneView};
 use crate::prompt_store::{Config, SaveAt};
 use std::fs;
 use std::path::PathBuf;
@@ -1173,6 +1175,123 @@ fn lone_reply_precedes_export_with_packed_and_fair_scheduling_enabled() {
         assert_eq!(seen.packed.lock().unwrap()[0], 0);
         cluster.close_all().unwrap();
     }
+}
+
+struct CompletionFeed(StaticFeed);
+
+impl LaneFeed for CompletionFeed {
+    fn finishes_requests_independently(&self) -> bool {
+        true
+    }
+
+    fn head(&mut self, idle: bool) -> FeedHead {
+        self.0.head(idle)
+    }
+
+    fn take(&mut self) -> Option<LaneJob> {
+        self.0.take()
+    }
+
+    fn lanes(&mut self, view: &[LaneView]) {
+        self.0.lanes(view);
+    }
+}
+
+#[test]
+fn one_lane_replies_before_saving_and_keeps_the_lane_until_the_save_finishes() {
+    let cache = ram();
+    let (mut cluster, _) = cards::cards(prefix_setup(1, false), 4);
+    let mut prefix = PrefixTracker::new(1, 1024);
+    prefix.host = Some(Host::new(
+        Some(cache.clone()),
+        None,
+        "weights",
+        StageFormats::BF16,
+        &cluster,
+    ));
+    let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, 4)
+        .with_builtin_mtp(3, 0)
+        .with_adaptive_depth(false);
+    let mut first = snapshot_job(Arc::default());
+    first.params.spec_k = Some(3);
+    let want = reply_alone(&first.prompt, 8);
+    let before_save = cache.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fresh = tx.clone();
+    first.out = Box::new(move |ev| {
+        if let LaneOut::Done(done) = ev {
+            assert_eq!(before_save.stats().saves, 0);
+            fresh.send(done.report.unwrap()).unwrap();
+        }
+    });
+    let mut replay = snapshot_job(Arc::default());
+    replay.id = 2;
+    replay.params.non_speculative = true;
+    let after_save = cache.clone();
+    replay.out = Box::new(move |ev| match ev {
+        LaneOut::Started { .. } => assert_eq!(after_save.stats().saves, 1),
+        LaneOut::Done(done) => tx.send(done.report.unwrap()).unwrap(),
+        _ => {}
+    });
+
+    let mut feed = CompletionFeed(StaticFeed { jobs: [first, replay].into() });
+    serve_lane_feed_with_prefix(&mut cluster, &mut NullDrafter, cfg, &mut feed, &mut prefix).unwrap();
+    let reports = rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].generated_tokens, want);
+    assert_eq!(reports[1].generated_tokens, want);
+    assert!(reports[0].drafted > 0);
+    assert_eq!(reports[1].drafted, 0);
+    assert!(reports[1].reused_tokens > 0);
+    assert_eq!(cache.stats().saves, 1);
+    cluster.close_all().unwrap();
+}
+
+#[test]
+fn a_failed_post_reply_save_does_not_publish_a_checkpoint_or_admit_the_next_request() {
+    let cache = ram();
+    let (mut cluster, seen) = four_cards(prefix_setup(1, false));
+    let mut prefix = PrefixTracker::new(1, 1024);
+    prefix.host = Some(Host::new(
+        Some(cache.clone()),
+        None,
+        "weights",
+        StageFormats::BF16,
+        &cluster,
+    ));
+    *seen.prefix_fault.lock().unwrap() = Some(cards::PrefixFault {
+        rank: 2,
+        upload: false,
+        cancel: None,
+    });
+    let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, 4);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut first = snapshot_job(Arc::default());
+    let want = reply_alone(&first.prompt, 8);
+    first.out = Box::new(move |ev| {
+        if let LaneOut::Done(done) = ev {
+            tx.send(done.report.unwrap()).unwrap();
+        }
+    });
+    let mut replay = snapshot_job(Arc::default());
+    replay.id = 2;
+    let mut feed = CompletionFeed(StaticFeed { jobs: [first, replay].into() });
+
+    let err = serve_lane_feed_with_prefix(&mut cluster, &mut NullDrafter, cfg, &mut feed, &mut prefix)
+        .unwrap_err();
+    assert!(
+        err.contains("post-reply checkpoint export failed:")
+            && err.contains("injected prefix copy failure"),
+        "{err}"
+    );
+    let reports = rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].generated_tokens, want);
+    assert_eq!(reports[0].host_tier.unwrap().save_bytes, 0);
+    assert_eq!(cache.stats().saves, 0);
+    assert_eq!(cache.stats().entries, 0);
+    assert_eq!(feed.0.jobs.len(), 1);
+    assert!(!cluster.is_healthy());
 }
 
 #[test]

@@ -398,6 +398,11 @@ pub use crate::live_report::LaneView;
 
 /// Where an engine's lanes take their requests from, in arrival order.
 pub trait LaneFeed {
+    /// The request writer can act on `LaneOut::Done` while the lane session still owns the engine.
+    fn finishes_requests_independently(&self) -> bool {
+        false
+    }
+
     /// The oldest waiting request. `idle`: no lane of the engine is busy; with nothing waiting
     /// the feed then ends the session (`FeedHead::End`, atomically with new arrivals, which
     /// start a new session from then on).

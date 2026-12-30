@@ -1552,6 +1552,11 @@ pub(crate) fn serve_lane_feed_with_vision(
     let step_clock = Instant::now;
 
     let n_stages = cluster.world_size();
+    let export_after_reply = if cfg.max_lanes > 1 {
+        cfg.prefix_checkpoints
+    } else {
+        feed.finishes_requests_independently()
+    };
     let interleave = cfg.prefill_interleave && cfg.max_lanes > 1;
     let wave_pack = interleave || (cfg.wave_pack && n_stages > 1);
     let max_in_flight = cfg.max_in_flight.max(1);
@@ -2402,9 +2407,9 @@ pub(crate) fn serve_lane_feed_with_vision(
                         && done.lane_error.is_none()
                         && done.saved_prompt_checkpoint.is_some();
 
-                    // A lone text reply can leave before multi-user checkpoint export.
+                    // A lone text reply can leave before host checkpoint export.
                     // Keep its lane reserved until every synchronous READ copy finishes.
-                    let after_reply = clean_for_reuse && cfg.prefix_checkpoints && cfg.max_lanes > 1
+                    let after_reply = clean_for_reuse && export_after_reply
                         && done.image_digests.is_empty() && done.host_report.is_some()
                         && lanes.iter().all(Option::is_none);
                     if clean_for_reuse {
@@ -2533,6 +2538,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                 break 'main;
                             }
                             prefix.stats.files = host.file_stats();
+                            host.finish(report, prompt_len, ttft_ms);
                         }
                     }
                 }

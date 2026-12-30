@@ -2320,6 +2320,8 @@ Generate options:
                         GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary
                         halfway to the last reusable tile (default 0). Other values
                         are refused. Requires --cache-ram or --prompt-store with saves.
+                        GAUDIUM_NEMO_REPLY_BEFORE_SAVE=0 keeps eligible single-lane
+                        NemoChonk text replies open through their host checkpoint save.
                         GAUDIUM_NEMO_PREFILL_INTERLEAVE=0|1 (default 0) rotates
                         prompt tiles and keeps at most one tile ahead of active
                         decode waves. Packed steps reuse complete groups of four

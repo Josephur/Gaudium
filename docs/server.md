@@ -591,6 +591,11 @@ selected model's replies with target-only generation.
   engine held), `tier` (`device`, `host` or `prefilled`), `host` (what the host-RAM tier, `--cache-ram`,
   copied) and `park` (what prefix parking copied, `prefix-park.md`).
 
+On the multi-card NemoChonk V2 FP8 pipeline, an eligible single-lane text reply can finish before
+its host checkpoint export. The lane stays reserved through the export. The terminal reply counts
+saves completed before it finished. `/props` reports completed export time and bytes in
+`cache_ram.save_ms` and `cache_ram.save_bytes`.
+
 ### 7.6 `vision`
 
 A request with images or videos: their counts, the host's decode and resize time, the vision encoder's

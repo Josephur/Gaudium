@@ -208,6 +208,10 @@ pub(crate) fn reported_job(mut job: LaneJob, live: Arc<LiveReporter>, method: &'
 }
 
 impl LaneFeed for ReportedFeed<'_> {
+    fn finishes_requests_independently(&self) -> bool {
+        self.inner.finishes_requests_independently()
+    }
+
     fn head(&mut self, idle: bool) -> FeedHead {
         self.inner.head(idle)
     }

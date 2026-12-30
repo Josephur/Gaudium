@@ -903,6 +903,8 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary\n\
          \x20                       halfway to the last reusable tile (default 0). Other values\n\
          \x20                       are refused. Requires --cache-ram or --prompt-store with saves.\n\
+         \x20                       GAUDIUM_NEMO_REPLY_BEFORE_SAVE=0 keeps eligible single-lane\n\
+         \x20                       NemoChonk text replies open through their host checkpoint save.\n\
          \x20                       GAUDIUM_NEMO_PREFILL_INTERLEAVE=0|1 (default 0) rotates\n\
          \x20                       prompt tiles and keeps at most one tile ahead of active\n\
          \x20                       decode waves. Packed steps reuse complete groups of four\n\
