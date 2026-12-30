@@ -126,6 +126,9 @@ pub(super) fn validate_v2_split_2row(
         return Err(PacketError::Job);
     }
     let h = 1u32 << h_shift;
+    let Some(two_m) = m_out.checked_mul(2) else {
+        return Err(PacketError::Job);
+    };
     require(
         k > 0
             && k % 256 == 0
@@ -134,7 +137,7 @@ pub(super) fn validate_v2_split_2row(
             && m_out > 0
             && n_slots.checked_mul(h) == Some(m_out)
             && t[2].size == [4, n_slots, 1, 1, 1]
-            && t[3].size == [k, 2 * m_out, 1, 1, 1]
+            && t[3].size == [k, two_m, 1, 1, 1]
             && t[4].size == [64, m_out, 1, 1, 1]
             && space.grid == [g_stride, m_out.div_ceil(g_stride), 1, 1, 1],
     )

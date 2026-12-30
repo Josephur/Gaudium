@@ -283,18 +283,19 @@ void main(tensor z_bf16, tensor row_map, tensor slot_meta, tensor a_fp8, tensor 
     const int n_slots = get_dim_size(slot_meta, 1);
     const int nb = K / 128;
     const int ng = K / 256;
-    if (nb > MAX_K_BF128) return;
+    if (nb > MAX_K_BF128 || M_out <= 0 || sz[0] <= 0 || sz[1] <= 0) return;
     const unsigned u_hg = (unsigned)pack_hg;
     const int h_shift = (int)(u_hg & 0xFFu);
     const int g_stride = (int)((u_hg >> 8) & 0xFFFFu);
     if (h_shift < 0 || h_shift > 6 || g_stride <= 0) return;
     const int H = 1 << h_shift;
     const int h_mask = H - 1;
-    const int n_blk = (M_out + g_stride - 1) / g_stride;
+    const int n_blk = (M_out - 1) / g_stride + 1;
     const int n_slots_used = M_out >> h_shift;
 
-    // Exact active-row load balancing across all g_stride cores for prefill tiles (h_shift >= 4, T >= 16),
-    // eliminating gcd(24, H) core skew while keeping T = 1..8 decode/MTP steps on the zero-scan fast path.
+    // Exact active-row load balancing across all g_stride cores for H >= 16 (h_shift >= 4, starting
+    // at T = 9, covering prefill and wider verify/inline MTP T = 9..=16), eliminating gcd(24, H)
+    // core skew while keeping T = 1..=8 (h_shift <= 3) on the zero-scan direct path.
     int my_begin = 0, my_end = -1;
     if (h_shift >= 4 && off[1] == 0 && sz[1] >= n_blk && n_slots_used > 0 && n_slots_used <= MAX_SPLIT_SLOTS
         && (n_slots_used << h_shift) == M_out && n_slots_used <= n_slots)
@@ -320,9 +321,17 @@ void main(tensor z_bf16, tensor row_map, tensor slot_meta, tensor a_fp8, tensor 
         const int lane_lo = s_i32_max(off[0], 0);
         const int lane_hi = s_i32_min(off[0] + sz[0], g_stride);
         if (lane_lo >= lane_hi) return;
-        // TODO(proof #1217): [floor(A*c/G), floor(A*(c+1)/G)) for c in 0..G partitions [0, A) exactly once.
-        my_begin = (int)(((unsigned)total_active * (unsigned)lane_lo) / (unsigned)g_stride);
-        my_end = (int)(((unsigned)total_active * (unsigned)lane_hi) / (unsigned)g_stride);
+        // Overflow-free exact floor(A * c / G) = q * c + (r * c) / G where A = q * G + r:
+        // for 1 <= G <= 65535 and 0 <= c <= G, r * c <= 65534 * 65535 < UINT32_MAX, and q * c <= A <= 131072.
+        // TODO(proof #1217): q*c + (r*c)/G equals floor(A*c/G) without u32 overflow and partitions [0, A) exactly once.
+        const unsigned u_act = (unsigned)total_active;
+        const unsigned u_g = (unsigned)g_stride;
+        const unsigned u_q = u_act / u_g;
+        const unsigned u_r = u_act - u_q * u_g;
+        const unsigned u_lo = (unsigned)lane_lo;
+        const unsigned u_hi = (unsigned)lane_hi;
+        my_begin = (int)(u_q * u_lo + (u_r * u_lo) / u_g);
+        my_end = (int)(u_q * u_hi + (u_r * u_hi) / u_g);
         if (my_begin >= my_end) return;
     }
 
