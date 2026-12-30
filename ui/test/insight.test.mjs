@@ -240,7 +240,7 @@ test('a saved long reply keeps the strip\'s tokens and each probe\'s share of th
 test('the panel has a tab for each part the model has, and a choice outlasts a model without that part', () => {
   const none = { radar: false, mind: null, steer: null, unavailable: [] };
   const ids = (offered, more = {}) => insightTabs({ offered, ...more }).map((t) => t.id);
-  assert.deepEqual(ids({ radar: true, mind: {}, steer: {}, unavailable: [{ feature: 'Observatory', why: 'x' }] }, { weights: {} }), ['radar', 'mind', 'steer', 'weights', 'off']);
+  assert.deepEqual(ids({ radar: true, mind: {}, steer: {}, unavailable: [{ feature: 'Observatory', why: 'x' }] }, { weights: {} }), ['radar', 'mind', 'steer', 'weights', 'observatory']);
   assert.deepEqual(ids({ ...none, radar: true, mind: {} }), ['radar', 'mind']);
   assert.deepEqual(ids(none, { mindInfo: {}, steerInfo: {} }), ['mind', 'steer']);   // a saved reply read by an earlier model
   assert.deepEqual(ids(none), []);
@@ -249,4 +249,31 @@ test('the panel has a tab for each part the model has, and a choice outlasts a m
   assert.equal(shownTab(tabs, 'steer'), 'radar');
   assert.equal(shownTab(tabs, null), 'radar');
   assert.equal(shownTab([], 'mind'), null);
+});
+
+test('a feature the model was loaded without keeps its tab, name and place, with the reason', () => {
+  const props = (mind) => ({ insight: { radar: { enabled: true }, mind_reader: mind, steer: { enabled: false, unavailable: 'no direction' } } });
+  const tabs = (mind, more = {}) => insightTabs({ offered: insightOffered(props(mind)), ...more });
+  const without = tabs({ enabled: false, unavailable: 'no probes' });
+  assert.deepEqual(without, [
+    { id: 'radar', title: 'Context radar', off: false, why: null },
+    { id: 'mind', title: 'Mind reader', off: true, why: 'no probes' },
+    { id: 'steer', title: 'Steering', off: true, why: 'no direction' },
+  ]);
+  assert.equal(shownTab(without, 'mind'), 'mind');   // it can be opened: the panel gives the reason
+  assert.equal(shownTab(without, 'off'), 'radar');   // a choice saved by an earlier page
+  assert.equal(shownTab(without.slice(1), null), 'mind');
+  // the next model has it: the same tab in the same place, now with the part
+  const withIt = tabs({ enabled: true, layer: 3, probes: [{ name: 'code' }] });
+  assert.deepEqual(withIt.map((t) => [t.id, t.off]), [['radar', false], ['mind', false], ['steer', true]]);
+  // a saved reply read by an earlier model has something to show, and the reason stays with it
+  assert.deepEqual(tabs({ enabled: false, unavailable: 'no probes' }, { mindInfo: {} })[1], { id: 'mind', title: 'Mind reader', off: false, why: 'no probes' });
+  // the first tab opened by itself is one the model has
+  assert.equal(shownTab(insightTabs({ offered: { radar: false, mind: {}, steer: null, unavailable: [{ feature: 'Context radar', why: 'x' }] } }), null), 'mind');
+});
+
+test('the name of every feature that can be missing has a tab', () => {
+  const off = { enabled: false, unavailable: 'x' };
+  const offered = insightOffered({ insight: { radar: off, mind_reader: off, steer: off }, options_off: [{ flag: '--observatory', why: 'x' }] });
+  assert.deepEqual(insightTabs({ offered }).map((t) => t.title), offered.unavailable.map((u) => u.feature));
 });
