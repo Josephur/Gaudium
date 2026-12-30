@@ -16,6 +16,7 @@ pub(super) struct Desk {
     data: Arena,
     pub(super) model: Span,
     pub(super) scratch: Span,
+    pub(super) sram: Span,
     pub(super) id_lines: Span,
     /// The route words of the plan's own steps, and room for those of others.
     pub(super) words: Span,
@@ -47,9 +48,11 @@ impl Desk {
         // the scheduler reads commands in its window 5, and code lies apart from the data
         let mut programs = Arena::hbm(0x1001_6000_5000_0000, 1 << 28)?;
         let mut data = Arena::hbm(0x1001_6000_6000_0000, 128 << 30)?;
+        let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing();
         Ok(Self {
             model: data.persistent(model, CACHE_LINE)?,
             scratch: data.persistent(scratch, CACHE_LINE)?,
+            sram,
             id_lines: data.persistent(line_bytes(p.rows), CACHE_LINE)?,
             commands: programs.persistent(128 << 20, 1 << 21)?,
             // (route words and run tables share one window of 256 MiB)
@@ -73,7 +76,10 @@ impl Desk {
         for name in auth.keys() {
             code.insert(*name, self.programs.persistent(KERNEL_BYTES, KERNEL_BYTES)?);
         }
-        let (buffers, owned) = ([self.data.backing(), self.words, self.routes], [self.data.backing(), self.programs.backing()]);
+        let (buffers, owned) = (
+            [self.data.backing(), self.sram, self.words, self.routes],
+            [self.data.backing(), self.sram, self.programs.backing()],
+        );
         let plain = auth.iter().filter(|(_, k)| !k.needs_h6()).map(|(n, _)| &lib.0[n]);
         let plain = plain.into_iter().find(|i| Kernel::elf(&i.1, ".text").is_ok_and(|k| i.0.spec.authenticate(k).is_ok()));
         let plain = plain.ok_or("no kernel without special functions")?;

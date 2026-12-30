@@ -921,6 +921,10 @@ struct Sequence {
     beside: bool,
     /// The recurrences of a wide tile: their operations, and the bytes those write again.
     recurrences: Vec<(std::ops::Range<usize>, Span)>,
+    /// SRAM-resident gathered attention cores: their operation ranges and rewritten SRAM spans.
+    core_reuse: Vec<(std::ops::Range<usize>, Vec<Span>)>,
+    /// Explicit ordering edges `(from, to)` between operations of `ops` (for SRAM reuse).
+    edges: Vec<(usize, usize)>,
 }
 impl Bound<'_> {
     // TODO(proof #1217): one word per physical MME descriptor.
@@ -983,6 +987,9 @@ impl Bound<'_> {
         let mut cursor = 0u32;
         let mut published = vec![];
         let mut recurrences = vec![];
+        let mut core_reuse = vec![];
+        let mut explicit_edges = vec![];
+        let sram_gather_on = self.uses_sram_gather(reach)?;
         let batches = route_batches(t) as u32;
         let mut dense: BTreeMap<_, _> = self.p.dense.iter().map(|d| (d.node.as_str(), d)).collect();
         let mut attn: BTreeSet<_> = self.p.attention.keys().map(String::as_str).collect();
@@ -1153,6 +1160,38 @@ impl Bound<'_> {
                     continue;
                 }
             }
+            if sram_gather_on {
+                if let Some((layer, kind)) = sram_gather::node(n) {
+                    if !ready.insert(n.name) {
+                        return Err("duplicate operation".into());
+                    }
+                    match kind {
+                        sram_gather::Node::Select => {
+                            let op = self.sram_select(n, layer)?;
+                            cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
+                            labels.push(n.name.to_owned());
+                            ops.push(op);
+                        }
+                        sram_gather::Node::Gather => {
+                            let base = ops.len();
+                            let lowered = self.sram_gather_core(n, layer)?;
+                            for op in &lowered.ops {
+                                cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
+                            }
+                            explicit_edges.extend(lowered.edges.into_iter().map(|(a, b)| (base + a, base + b)));
+                            let end = base + lowered.ops.len();
+                            core_reuse.push((base..end, lowered.reuse));
+                            labels.extend(lowered.labels);
+                            ops.extend(lowered.ops);
+                        }
+                        sram_gather::Node::Product => {
+                            attn.remove(n.name);
+                        }
+                        sram_gather::Node::Skip => {}
+                    }
+                    continue;
+                }
+            }
             let start = ops.len();
             if n.name == "sp_ids_cat" && self.p.slot_spec.is_some() {
                 let cfg = self.p.slot_spec.unwrap();
@@ -1269,6 +1308,8 @@ impl Bound<'_> {
             commits,
             beside: false,
             recurrences,
+            core_reuse,
+            edges: explicit_edges,
         })
     }
 
@@ -1554,9 +1595,11 @@ struct Section<'a> {
     beside: bool,
     /// The attention core of one layer or a part of it ([`Sequence::split`], [`Section::pieces`]).
     core: bool,
-    /// What its operations write more than once: the recurrences of wide tiles ([`direct_gdn`]).
-    /// Such a program holds nothing else.
+    /// What its operations write more than once: the recurrences of wide tiles ([`direct_gdn`])
+    /// or SRAM-resident gathered attention cores ([`sram_gather`]).
     reuse: Vec<Span>,
+    /// Explicit ordering edges `(from, to)` indexed into `ops`, added on top of [`Self::controls`].
+    explicit: Vec<(usize, usize)>,
 }
 
 impl Section<'_> {
@@ -1642,6 +1685,13 @@ impl Sequence {
                 )
                 .into());
             }
+            let sec_edges: Vec<(usize, usize)> = self
+                .edges
+                .iter()
+                .copied()
+                .filter(|&(a, b)| (start..end).contains(&a) && (start..end).contains(&b))
+                .map(|(a, b)| (a - start, b - start))
+                .collect();
             groups.push(Section {
                 ops,
                 pairs: pairs::within(&self.pairs, start..end),
@@ -1650,6 +1700,7 @@ impl Sequence {
                 beside: self.beside,
                 core: false,
                 reuse: vec![],
+                explicit: sec_edges,
             });
             start = end;
             prev_l = end_l;
@@ -1667,22 +1718,49 @@ impl Sequence {
     fn split(&self, plan: &RowsPlan, cores: bool) -> Result<Vec<Section<'_>>> {
         let launches = route_batches(plan.rows) as usize * 2;
         let mut out = Vec::new();
-        let (mut start, mut recurrences) = (0, self.recurrences.iter().peekable());
+        let (mut start, mut recurrences, mut sram_cores) = (
+            0,
+            self.recurrences.iter().peekable(),
+            self.core_reuse.iter().peekable(),
+        );
         for whole in self.sections(plan)? {
             let n = whole.ops.len();
-            // the parts to cut out, in order
-            let mut cuts: Vec<(std::ops::Range<usize>, Option<Span>)> = vec![];
+            // the parts to cut out, in order: (range, is_core, reuse_spans)
+            let mut cuts: Vec<(std::ops::Range<usize>, bool, Vec<Span>)> = vec![];
             while let Some((at, again)) = recurrences.next_if(|(at, _)| at.end <= start + n) {
-                cuts.push((at.start.checked_sub(start).ok_or("a recurrence in two sections")?..at.end - start, Some(*again)));
+                cuts.push((
+                    at.start.checked_sub(start).ok_or("a recurrence in two sections")?..at.end - start,
+                    false,
+                    vec![*again],
+                ));
             }
-            let mut from = 0;
-            while let Some(at) = whole.labels[from..].iter().position(|l| cores && l.contains("_qsa_dot")).map(|i| from + i) {
-                let (layer, _) = split_layer(&whole.labels[at]).ok_or("an index product outside a layer")?;
-                let end = format!("L{layer}_attn_post");
-                from = whole.labels[at..].iter().position(|l| l.starts_with(&end)).ok_or("an attention without its output")? + at;
-                cuts.push((at..from, None));
+            let mut core_ranges: Vec<(std::ops::Range<usize>, Vec<Span>)> = vec![];
+            while let Some((at, spans)) = sram_cores.next_if(|(at, _)| at.end <= start + n) {
+                core_ranges.push((
+                    at.start.checked_sub(start).ok_or("an SRAM core in two sections")?..at.end - start,
+                    spans.clone(),
+                ));
             }
-            cuts.sort_by_key(|(at, _)| at.start);
+            if cores {
+                let mut from = 0;
+                while let Some(at) = whole.labels[from..].iter().position(|l| l.contains("_qsa_dot")).map(|i| from + i) {
+                    let (layer, _) = split_layer(&whole.labels[at]).ok_or("an index product outside a layer")?;
+                    let end = format!("L{layer}_attn_post");
+                    from = whole.labels[at..].iter().position(|l| l.starts_with(&end)).ok_or("an attention without its output")? + at;
+                    let mut reuse = Vec::new();
+                    for (r, spans) in &core_ranges {
+                        if r.start >= at && r.end <= from {
+                            reuse.extend(spans.iter().copied());
+                        }
+                    }
+                    cuts.push((at..from, true, reuse));
+                }
+            } else {
+                for (r, spans) in core_ranges {
+                    cuts.push((r, false, spans));
+                }
+            }
+            cuts.sort_by_key(|(at, _, _)| at.start);
             start += n;
             if cuts.is_empty() {
                 out.push(whole);
@@ -1698,15 +1776,22 @@ impl Sequence {
                 Ok(())
             };
             let mut from = 0;
-            for (at, again) in cuts {
-                add(from..at.start, false, vec![])?;
+            for (at, is_core, reuse) in cuts {
+                if at.start > from {
+                    add(from..at.start, false, vec![])?;
+                }
                 from = at.end;
-                add(at, again.is_none(), again.into_iter().collect())?;
+                add(at, is_core, reuse)?;
             }
-            add(from..n, false, vec![])?;
+            if from < n {
+                add(from..n, false, vec![])?;
+            }
         }
         if recurrences.next().is_some() {
             return Err("a recurrence in two sections".into());
+        }
+        if sram_cores.next().is_some() {
+            return Err("an SRAM core in two sections".into());
         }
         Ok(out)
     }
@@ -1723,22 +1808,61 @@ fn too_long(e: &str) -> bool {
 }
 
 impl<'a> Section<'a> {
-    /// The operations `at` of this section, with their pairs.
-    fn part(&self, at: std::ops::Range<usize>) -> Section<'a> {
-        let (ops, labels) = (&self.ops[at.clone()], &self.labels[at.clone()]);
-        Section { ops, labels, pairs: pairs::within(&self.pairs, at), reuse: self.reuse.clone(), ..*self }
+    /// Whether `op` reads or writes any byte inside `spans`.
+    fn touches(op: &Work, spans: &[Span]) -> bool {
+        if spans.is_empty() || matches!(op, Work::Routed(..)) {
+            return false;
+        }
+        let [reads, writes] = op.operands();
+        reads
+            .into_iter()
+            .chain(writes)
+            .any(|r| spans.iter().any(|s| s.address() < r.end && r.start < s.address() + s.bytes()))
     }
 
-    /// The first operation that writes bytes an earlier one read or wrote, which the SDK takes in no
-    /// program.
+    /// The operations `at` of this section, with their pairs, touched reuse spans and explicit edges.
+    fn part(&self, at: std::ops::Range<usize>) -> Section<'a> {
+        let (ops, labels) = (&self.ops[at.clone()], &self.labels[at.clone()]);
+        let reuse: Vec<Span> = self
+            .reuse
+            .iter()
+            .copied()
+            .filter(|s| ops.iter().any(|op| Self::touches(op, std::slice::from_ref(s))))
+            .collect();
+        let explicit: Vec<(usize, usize)> = self
+            .explicit
+            .iter()
+            .copied()
+            .filter(|&(a, b)| at.contains(&a) && at.contains(&b))
+            .map(|(a, b)| (a - at.start, b - at.start))
+            .collect();
+        Section { ops, labels, pairs: pairs::within(&self.pairs, at), reuse, explicit, ..*self }
+    }
+
+    /// The first operation that writes non-reuse bytes an earlier one read or wrote, which the SDK
+    /// takes in no single program. For a section that also holds an SRAM reuse loop, backs the cut
+    /// up to the start of the reuse loop so no reuse span or explicit edge is split across programs.
     fn rewrites(&self) -> Option<usize> {
         let mut used: Vec<std::ops::Range<u64>> = Vec::new();
-        self.ops.iter().position(|op| {
+        let in_reuse = |w: &std::ops::Range<u64>| {
+            self.reuse.iter().any(|r| r.address() <= w.start && w.end <= r.address() + r.bytes())
+        };
+        let at = self.ops.iter().position(|op| {
             let [reads, writes] = op.operands();
-            let again = writes.iter().any(|w| used.iter().any(|o| o.start < w.end && w.start < o.end));
+            let again = writes
+                .iter()
+                .any(|w| !in_reuse(w) && used.iter().any(|o| o.start < w.end && w.start < o.end));
             used.extend(reads.into_iter().chain(writes));
             again
-        })
+        })?;
+        if !self.reuse.is_empty() {
+            if let Some(first) = self.ops[..=at].iter().position(|op| Self::touches(op, &self.reuse)) {
+                if first > 0 {
+                    return Some(first);
+                }
+            }
+        }
+        Some(at)
     }
 
     /// This section in consecutive parts of at most `tiles` launched tiles each. A product of one
@@ -1756,7 +1880,9 @@ impl<'a> Section<'a> {
             return [part(0, at), part(at, self.ops.len())].iter().flat_map(|s| s.pieces(tiles)).collect();
         }
         let weight = |op: &Work| if op.stock() > 1 { op.stock() } else { 0 };
-        if !self.core || self.ops.iter().map(weight).sum::<u32>() <= tiles {
+        // A section with SRAM reuse uses `prepare_tiled_windows_reusing`, which handles multi-window
+        // completion internally and must not be split across ping-pong edges.
+        if !self.core || !self.reuse.is_empty() || self.ops.iter().map(weight).sum::<u32>() <= tiles {
             return vec![part(0, self.ops.len())];
         }
         // the first and last writers of every range an operation reads
@@ -1896,6 +2022,15 @@ impl Section<'_> {
             let chains = if long.contains(product) { 1 } else { INDEX_CHAINS };
             if i.checked_sub(chains).is_some_and(|j| panel(&self.labels[j]) == Some(product)) {
                 mandatory[i].push(i - chains);
+            }
+        }
+        for &(from, to) in &self.explicit {
+            mandatory[to].push(from);
+        }
+        for deps in &mut mandatory {
+            if deps.len() > 1 {
+                deps.sort_unstable();
+                deps.dedup();
             }
         }
         mandatory
@@ -4558,6 +4693,7 @@ mod drafter;
 mod pairs;
 pub(super) mod in_place;
 pub(super) mod groups;
+pub(super) mod sram_gather;
 mod idle;
 pub(super) mod live;
 #[cfg(test)]

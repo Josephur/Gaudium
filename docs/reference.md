@@ -1715,6 +1715,10 @@ Qwen prefill environment variables:
                         of four 512-row tiles with BF16 KV and converted
                         weights using one final row (default 1, 0 disables).
                         Keep narrow tiles for cache stops, images and steering.
+  GAUDIUM_Q4_DIRECT_SRAM_GATHER  Run Qwen4 Direct wide-prompt gathered
+                        sparse attention (T >= 256, reaches <= 262,144) through
+                        on-chip SRAM instead of HBM (default 1, 0 disables).
+                        Same tokens either way.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)

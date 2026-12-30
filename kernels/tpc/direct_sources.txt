@@ -456,9 +456,12 @@ object qsa_flat_softmaxp_gaudi2.o qsa_flat_softmax_gaudi2.c
 object qsa_flat_values_gaudi2.o qsa_flat_values_gaudi2.c
 object qsa_flat_valuesv8_gaudi2.o qsa_flat_values_gaudi2.c
 object qsa_gather_gaudi2.o qsa_gather_gaudi2.c
+object qsa_gatherk_gaudi2.o qsa_gather_split_gaudi2.c
 object qsa_gatherp_gaudi2.o qsa_gather_gaudi2.c
 object qsa_gatherpv8_gaudi2.o qsa_gather_gaudi2.c
+object qsa_gatherv_gaudi2.o qsa_gather_split_gaudi2.c
 object qsa_gatherv8_gaudi2.o qsa_gather_gaudi2.c
+object qsa_gathervv8_gaudi2.o qsa_gather_split_gaudi2.c
 object qsa_near_gaudi2.o qsa_near_gaudi2.c
 object qsa_nearv8_gaudi2.o qsa_near_gaudi2.c
 object qsa_pack_gaudi2.o qsa_pack_gaudi2.c
@@ -769,3 +772,4 @@ source d0a85a253052fce2aebc6926cb9f7987c56eb1c66db3c55d097a3d6538725219 samp_blo
 source 88c072ce35b3e3a9946c6a541ac6ab3c8517198777dcd603a213dbaed5eec98b accept_three.h
 source 80fe774e58eecd5f92c40baeef0b0be04c2df20c4466348825603d2b7859f857 image_join_gaudi2.c
 source cf19372dfc2fe2fc32a554b6c3c0a0bb7e03cf17f9541608d89999c84334acae image_split_gaudi2.c
+source 7b71e5aa4748d300897f30547f05d24ba82e184f6ff55680a155930b2c813d94 qsa_gather_split_gaudi2.c

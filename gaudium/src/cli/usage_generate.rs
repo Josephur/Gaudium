@@ -291,6 +291,10 @@ pub(super) fn print_tail() {
          \x20                       of four 512-row tiles with BF16 KV and converted\n\
          \x20                       weights using one final row (default 1, 0 disables).\n\
          \x20                       Keep narrow tiles for cache stops, images and steering.\n\
+         \x20 GAUDIUM_Q4_DIRECT_SRAM_GATHER  Run Qwen4 Direct wide-prompt gathered\n\
+         \x20                       sparse attention (T >= 256, reaches <= 262,144) through\n\
+         \x20                       on-chip SRAM instead of HBM (default 1, 0 disables).\n\
+         \x20                       Same tokens either way.\n\
          \n\
          Inkling 2 environment variables (debugging; none changes a served stream unless noted):\n\
          \x20 GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)\n\
