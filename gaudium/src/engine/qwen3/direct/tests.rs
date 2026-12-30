@@ -802,7 +802,7 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
 /// Every program a load prepares, lowered in the runtime's order, must fit
 /// the code windows its command plan bills. A missing window refuses the
 /// whole load, so this covers both precisions, the long and the one-page
-/// context, and requests with and without images.
+/// context, requests with and without images, and a load that steers a layer.
 #[test]
 #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
 fn every_staged_kernel_has_a_billed_window() -> Result<()> {
@@ -811,8 +811,8 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
     let dir: &std::path::Path = dir.as_ref();
     let mut short = vec![];
     // (`wide`: with the 512-row tiles a long BF16 load may leave out)
-    for (fp8, long, images, kv8, wide, dflash2, own8) in (0..128).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0, m & 32 != 0, m & 64 != 0)) {
-        if (kv8 && !long) || (!wide && (fp8 || !long)) || dflash2 && !images || own8 && !dflash2 {
+    for (fp8, long, images, kv8, wide, dflash2, own8, steer) in (0..256).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0, m & 32 != 0, m & 64 != 0, m & 128 != 0)) {
+        if (kv8 && !long) || (!wide && (fp8 || !long)) || dflash2 && !images || own8 && !dflash2 || steer && (dflash2 || !images) {
             continue;
         }
         let (s, mut d) = model(fp8);
@@ -824,9 +824,9 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let mut gs = if dflash2 { drafter_graphs(&s, &block, program_context(ctx)) } else { graphs(&s, &d) };
         let drafter = if dflash2 { commands::DFLASH2_WINDOWS } else { 0 };
         gs.retain(|(t, _)| wide || *t != 512);
-        let l = layout::Layout::plan_ctx(&gs, true, ctx, kv8)?;
+        let l = layout::Layout::plan_ctx_steered(&gs, true, ctx, kv8, steer.then_some(20))?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, wide: 0, drafter, counted: None, steer: false, observatory: 0 }.for_context(l.paged_groups())?.last().unwrap();
+        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, wide: 0, drafter, counted: None, steer, observatory: 0 }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
@@ -898,12 +898,12 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
-        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide} dflash2={dflash2} own8={own8}: {} of {billed} windows", windows.len());
+        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide} dflash2={dflash2} own8={own8} steer={steer}: {} of {billed} windows", windows.len());
         for w in &windows {
             eprintln!("  {}", w.join(" "));
         }
         if windows.len() > billed {
-            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images} dflash2={dflash2} own8={own8}: {billed} billed for {windows:#?}"));
+            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images} dflash2={dflash2} own8={own8} steer={steer}: {billed} billed for {windows:#?}"));
         }
     }
     assert!(short.is_empty(), "{}", short.join("\n"));

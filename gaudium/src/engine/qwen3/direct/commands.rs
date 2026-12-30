@@ -622,9 +622,13 @@ impl Profile {
                     + paged
                     + tall
                     + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
+                    + if self.steer { STEER_PAGES } else { 0 }
                     + self.encoder_pages().command_pages
                     + self.observatory,
-                kernel_windows: KV8_WINDOWS[load] + self.drafter + self.encoder_pages().kernel_windows,
+                kernel_windows: KV8_WINDOWS[load]
+                    + self.drafter
+                    + if self.steer { STEER_WINDOWS } else { 0 }
+                    + self.encoder_pages().kernel_windows,
             };
         }
         // In the order they are worth their pages. A short tail saves most of the attention of a
@@ -1040,6 +1044,49 @@ mod tests {
         // Oversized observatory demand is refused upfront with command-page numbers.
         let err = Profile { observatory: 32_768, ..load(true, false, true) }.for_context(16).unwrap_err().to_string();
         assert!(err.contains("command pages"), "{err}");
+        Ok(())
+    }
+
+    /// What steering adds to a load, by whether its pages were counted, on one page of positions and
+    /// on a long context, over every form of the weights, the K/V, the tiles, images and kept prompts.
+    #[test]
+    fn steering_is_billed_once_in_every_uncounted_plan() -> Result<()> {
+        let (pages, windows) = (STEER_PAGES, STEER_WINDOWS);
+        // The first set has the required programs and the first forms alone.
+        let first = |p: Profile, groups| -> Result<CommandFootprint> { Ok(p.for_context(groups)?[0].plan.footprint()) };
+        let added = |p: Profile, groups| -> Result<(usize, usize)> {
+            let [off, on] = [first(p, groups)?, first(Profile { steer: true, ..p }, groups)?];
+            Ok((on.command_pages - off.command_pages, on.kernel_windows - off.kernel_windows))
+        };
+        for p in long_profiles() {
+            assert_eq!(added(p, 0)?, (pages, windows), "{p:?}");
+            for kv8 in [false, true] {
+                for drafter in [0, DFLASH2_WINDOWS] {
+                    let p = Profile { kv8, drafter, ..p };
+                    for groups in [2, 16, 32] {
+                        assert_eq!(added(p, groups)?, (pages, windows), "{groups} groups, {p:?}");
+                        let sets = Profile { steer: true, ..p }.for_context(groups)?;
+                        assert!(sets.iter().all(|c| c.plan.shared_bytes() <= MAX_STOCK_SHARED_BYTES));
+                    }
+                }
+            }
+            // The count of another model has the steering programs in it already.
+            let bill = super::super::step::Bill { required: 9000, groups: [100; 7], windows: 13, paged: [100; 5], routed: false };
+            let counted = Profile { counted: Some((bill, 0)), ..p };
+            assert_eq!([added(counted, 0)?, added(counted, 16)?], [(0, 0); 2]);
+        }
+        // Over FP8 K/V the last window of the bill is the steering kernel's: a load that prepares it is
+        // refused without steering in its bill, and taken with it.
+        for (fp8, tall) in [(false, false), (false, true), (true, true)] {
+            let p = load(fp8, true, tall);
+            let [off, on] = [false, true].map(|steer| Profile { steer, ..p }.for_context(16));
+            let (off, on) = (off?[0], on?[0]);
+            let full = off.plan.footprint();
+            let steered = CommandFootprint { command_pages: full.command_pages + pages, kernel_windows: full.kernel_windows + windows };
+            assert!(off.verify(full).is_ok() && off.verify(steered).is_err());
+            assert!(on.verify(steered).is_ok());
+            assert!(on.verify(CommandFootprint { kernel_windows: steered.kernel_windows + 1, ..steered }).is_err());
+        }
         Ok(())
     }
 
