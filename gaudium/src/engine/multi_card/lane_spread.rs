@@ -55,12 +55,22 @@ impl LaneSpread {
         }
     }
 
+    fn parse_env(result: Result<String, std::env::VarError>, stages: usize) -> Result<Self, String> {
+        match result {
+            Ok(v) => Self::parse_for_stages(Some(v.as_str()), stages),
+            Err(std::env::VarError::NotPresent) => Self::parse_for_stages(None, stages),
+            Err(std::env::VarError::NotUnicode(raw)) => {
+                Err(format!("{LANE_SPREAD_ENV} is 0 or 1, not {raw:?}"))
+            }
+        }
+    }
+
     pub fn from_env() -> Result<Self, String> {
-        Self::parse(std::env::var(LANE_SPREAD_ENV).ok().as_deref())
+        Self::parse_env(std::env::var(LANE_SPREAD_ENV), 1)
     }
 
     pub fn from_env_for_stages(stages: usize) -> Result<Self, String> {
-        Self::parse_for_stages(std::env::var(LANE_SPREAD_ENV).ok().as_deref(), stages)
+        Self::parse_env(std::env::var(LANE_SPREAD_ENV), stages)
     }
 
     pub fn is_on(self) -> bool {
@@ -278,6 +288,12 @@ mod tests {
             assert_eq!(LaneSpread::parse_for_stages(Some("0"), stages), Ok(LaneSpread::Off));
             assert_eq!(LaneSpread::parse_for_stages(Some("1"), stages), Ok(LaneSpread::On));
             assert!(LaneSpread::parse_for_stages(Some("auto"), stages).is_err());
+            let non_utf8 = LaneSpread::parse_env(
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad"))),
+                stages,
+            )
+            .unwrap_err();
+            assert!(non_utf8.contains(LANE_SPREAD_ENV) && non_utf8.contains("0 or 1"), "{non_utf8}");
         }
     }
 

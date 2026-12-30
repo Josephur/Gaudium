@@ -2613,7 +2613,8 @@ pub(crate) fn serve_lane_feed_with_vision(
                     let ready = (0..cfg.max_lanes).filter_map(|off| {
                         let idx = (next_decode_rr + off) % cfg.max_lanes;
                         let lane = lanes[idx].as_ref()?;
-                        lane.ready_for_decode_inject().then_some((idx, lane.pending_drafts.is_some()))
+                        lane.ready_for_decode_inject()
+                            .then_some((idx, lane.pending_drafts.as_ref().is_some_and(|d| !d.is_empty())))
                     });
                     waves::next_step(ready, entry_pace.as_ref(), now_us)
                 };
@@ -2891,11 +2892,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                         active.draft_started_at = None;
                         Vec::new()
                     } else if let Some(d) = active.pending_drafts.take() {
-                        let rep = if cohort != 0 { cohort.trailing_zeros() as usize } else { lane_idx };
-                        if packed {
-                            drafted_entry.get_or_insert(rep);
-                        } else if let Some(p) = entry_pace.as_mut() {
-                            p.entered(rep, pace_now());
+                        if !d.is_empty() {
+                            let rep = if cohort != 0 { cohort.trailing_zeros() as usize } else { lane_idx };
+                            if packed {
+                                drafted_entry.get_or_insert(rep);
+                            } else if let Some(p) = entry_pace.as_mut() {
+                                p.entered(rep, pace_now());
+                            }
                         }
                         d
                     } else if let Some(tokens) = lookup_min.and_then(|min| {
@@ -7911,6 +7914,100 @@ mod tests {
             cluster_b.close_all().unwrap();
             cluster_u.close_all().unwrap();
         }
+    }
+
+    #[test]
+    fn empty_draft_anchor_only_cohort_is_not_paced_by_entry_pace() {
+        let cfg = SchedulerConfig::for_cluster(8, 4096, 1024, 4).with_builtin_mtp(3, 0);
+        let mk_lane = |id: u64, drafts: Option<Vec<i32>>| -> Option<ActiveLane> {
+            let prompt = vec![10, 11, 12, 13];
+            Some(ActiveLane {
+                job: LaneJob {
+                    id,
+                    prompt: prompt.clone(),
+                    params: GenParams {
+                        spec_k: Some(3),
+                        max_new: 64,
+                        stop_on_eos: true,
+                        cache_prompt: false,
+                        ..Default::default()
+                    },
+                    images: None,
+                    audio: None,
+                    cancel: Arc::default(),
+                    out: Box::new(|_| {}),
+                },
+                exclusive: false,
+                host_report: Default::default(),
+                started_at: Instant::now(),
+                first_token_at: Some(Instant::now()),
+                prompt_injected: prompt.len(),
+                prompt_committed: prompt.len(),
+                reused_tokens: 0,
+                prefix_lcp: 0,
+                in_flight: 0,
+                draft_in_flight: false,
+                draft_started_at: None,
+                unread: None,
+                grouped: 0,
+                pending_drafts: drafts,
+                committed_pos: prompt.len() as u64,
+                committed_tokens: prompt.clone(),
+                last_token: Some(14),
+                history: prompt.clone(),
+                mtp_primed_until: 3,
+                lookup: SuffixLookup::new(&prompt),
+                lookup_step: false,
+                steps: LaneSteps::default(),
+                emitted_tokens: vec![14],
+                picker: None,
+                forks: Vec::new(),
+                lane_error: None,
+                had_rollback: false,
+                launches: 1,
+                drafted_total: 0,
+                accepted_total: 0,
+                cancelling: false,
+                finished: false,
+                end_told: None,
+                hit_eos: false,
+                pending_rollback: None,
+                saved_prompt_checkpoint: None,
+                saved_pre_end_pos: None,
+                saved_boundary: None,
+                suppress_pre_end_split: false,
+                image_digests: Vec::new(),
+                image_start_positions: Vec::new(),
+                vision_report: None,
+            })
+        };
+        let lanes = vec![
+            mk_lane(0, Some(vec![20, 21, 22])),
+            mk_lane(1, Some(vec![20, 21, 22])),
+            // EOS-first MTP batch yields Some(empty): anchor-only verify must not be paced.
+            mk_lane(2, Some(Vec::new())),
+            mk_lane(3, Some(Vec::new())),
+            mk_lane(4, Some(vec![20, 21, 22])),
+            mk_lane(5, Some(vec![20, 21, 22])),
+            mk_lane(6, Some(vec![20, 21, 22])),
+            mk_lane(7, Some(vec![20, 21, 22])),
+        ];
+        let mut groups = waves::Cohorts::decoding(&lanes, &cfg, 4).expect("8 lanes form 4 pairs");
+        let mut pace = crate::engine::multi_card::lane_spread::EntryPace::default();
+        pace.note_step(1e12);
+        pace.note_draft(1e12);
+        assert_eq!(pace.gap_us(), crate::engine::multi_card::lane_spread::MAX_GAP_US);
+        pace.entered(0, 100_000);
+        // Anchor-only pair (2, 3) enters immediately with 0 delay even under capped MAX_GAP_US.
+        assert_eq!(groups.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+        groups.take(2);
+        assert_eq!(groups.next_paced(2, Some(&pace), 105_000), (Some(3), None));
+        groups.take(3);
+        // True drafted verify pairs (4..7) remain paced after cohort 0's recent entry.
+        assert_eq!(groups.next_paced(4, Some(&pace), 105_000), (Some(0), None));
+        groups.take(0);
+        groups.take(1);
+        assert_eq!(groups.next_paced(4, Some(&pace), 105_000), (None, Some(95_000)));
     }
 
     mod mtp_prefix;

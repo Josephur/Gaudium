@@ -42,8 +42,18 @@ fn parse_wanted(value: Option<&str>, world_size: usize) -> Result<bool, String> 
     }
 }
 
+fn parse_env(result: Result<String, std::env::VarError>, world_size: usize) -> Result<bool, String> {
+    match result {
+        Ok(v) => parse_wanted(Some(v.as_str()), world_size),
+        Err(std::env::VarError::NotPresent) => parse_wanted(None, world_size),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            Err(format!("{PREPARE_AHEAD_ENV} is 0 or 1, not {raw:?}"))
+        }
+    }
+}
+
 pub(in crate::engine::nemochonk) fn wanted_for_stages(world_size: usize) -> Result<bool, String> {
-    parse_wanted(std::env::var(PREPARE_AHEAD_ENV).ok().as_deref(), world_size)
+    parse_env(std::env::var(PREPARE_AHEAD_ENV), world_size)
 }
 
 #[test]
@@ -59,6 +69,12 @@ fn prepare_ahead_defaults_on_for_multi_stage_and_honors_explicit_switch() {
         assert_eq!(parse_wanted(Some("true"), stages), Ok(true));
         let err = parse_wanted(Some("auto"), stages).unwrap_err();
         assert!(err.contains(PREPARE_AHEAD_ENV) && err.contains("0 or 1"), "{err}");
+        let non_utf8 = parse_env(
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad"))),
+            stages,
+        )
+        .unwrap_err();
+        assert!(non_utf8.contains(PREPARE_AHEAD_ENV) && non_utf8.contains("0 or 1"), "{non_utf8}");
     }
 }
 

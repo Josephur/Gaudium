@@ -56,6 +56,7 @@ impl DirectStageBackend {
     ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
         use crate::engine::nemochonk::runtime::engine;
         engine::wave_pack_from_env()?;
+        let prepares_ahead = ahead::wanted_for_stages(arena.world_size)?;
         let rows = arena.step_mem.as_ref().map_or(arena.border_rows, |step| step.border_rows);
         // Each rollback side must hold every writing row, even when tile memory is larger.
         let admitted = arena.lane_state.gdp_blocks.iter().fold(rows, |n, g| {
@@ -578,8 +579,7 @@ impl DirectStageBackend {
         let default_draft_head_mode = arena.mtp.as_ref().map_or(MtpDraftHeadMode::FullBf16, |(_, mp)| MtpDraftHeadMode::of(mp, spec.vocab_size));
 
         let (_, packed_pages) = trunk_page_shares(arena.lanes);
-        let mtp_capacity = MtpProgramKey::capacity_for_lanes(arena.lanes);
-        let prepares_ahead = ahead::wanted_for_stages(arena.world_size)?;
+        let mtp_capacity = MtpProgramKey::capacity_for_lanes_and_stages(arena.lanes, arena.world_size);
         let mut backend = Self {
             spec,
             arena,

@@ -9,6 +9,8 @@ use super::*;
 ///   [--cards PCI,...] [--max-ctx N] [--lanes N] [--gen N] [--dump-blocks] [--test-mtp] [--verify-transport]`
 pub fn run_ref_check(args: &[String]) -> Result<(), String> {
     let tiles = PrefillOptions::from_env()?.tiles;
+    let _ = ahead::wanted_for_stages(1)?;
+    let _ = crate::engine::multi_card::lane_spread::LaneSpread::from_env_for_stages(1)?;
     let mut model_dir: Option<PathBuf> = None;
     let mut kernels_dir: Option<PathBuf> = None;
     let mut h6_path: Option<PathBuf> = None;

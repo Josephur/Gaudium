@@ -98,7 +98,7 @@ impl Cohorts {
             live |= 1 << i;
             if a.ready_for_decode_inject() {
                 ready |= 1 << i;
-                if a.pending_drafts.is_some() {
+                if a.pending_drafts.as_ref().is_some_and(|d| !d.is_empty()) {
                     verified |= 1 << i;
                 }
                 // If a neural request is certain, issue it first. A peer with
@@ -529,6 +529,12 @@ mod tests {
         assert_eq!(k0.next_paced(2, Some(&pace), 105_000), (Some(2), None));
         let issuing = Cohorts::partition(0xff, 0xff, 0x0c, 0xf3, 4).unwrap();
         assert_eq!(issuing.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+
+        // Anchor-only cohort whose pending_drafts was Some(empty) (e.g., EOS-first MTP batch)
+        // must never enter `verified` or be delayed by EntryPace.
+        let anchor_only = Cohorts::partition(0xff, 0xff, 0, 0xf3, 4).unwrap();
+        assert_eq!(anchor_only.paced & 0x0c, 0);
+        assert_eq!(anchor_only.next_paced(2, Some(&pace), 105_000), (Some(2), None));
     }
 
     #[test]

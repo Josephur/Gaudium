@@ -176,14 +176,34 @@ pub(crate) struct MtpProgramKey {
 }
 
 impl MtpProgramKey {
-    /// Per-lane headroom for three `Prime(1..=3)` widths, two `PrimeFromHbm` prompt shapes
-    /// (full tile + tail), steady single-lane `DraftChain`s across context/sampling modes,
-    /// and `BatchDraftChain` cohort entries so entry limits do not evict live programs while
-    /// command pages remain free.
+    /// Three prime lengths, an online prompt prime and the two sampling modes of
+    /// a steady draft. Packed chains share a slot across their member lanes.
     // TODO(proof #1217): entry capacity grants no pages, every DAG still requires owner admission.
     pub(crate) fn capacity_for_lanes(lanes: usize) -> usize {
-        lanes.saturating_mul(MTP_CACHE_MAX_DEPTH as usize + 7).max(32)
+        lanes.saturating_mul(MTP_CACHE_MAX_DEPTH as usize + 3).max(32)
     }
+
+    /// Multi-card (`stages > 1`) pipelines hold per-lane primes, prompt primes, single-lane
+    /// drafts, and batched cohort chains simultaneously on the last stage; give multi-card
+    /// loads extra entry headroom while leaving single-card capacity unchanged.
+    // TODO(proof #1217): entry capacity grants no pages, every DAG still requires owner admission;
+    // single-card loads (`stages <= 1`) keep `capacity_for_lanes(lanes)` unchanged.
+    pub(crate) fn capacity_for_lanes_and_stages(lanes: usize, stages: usize) -> usize {
+        if stages > 1 {
+            lanes.saturating_mul(MTP_CACHE_MAX_DEPTH as usize + 7).max(32)
+        } else {
+            Self::capacity_for_lanes(lanes)
+        }
+    }
+}
+
+#[test]
+fn mtp_cache_capacity_leaves_single_card_unchanged_and_gives_multi_card_headroom() {
+    assert_eq!(MtpProgramKey::capacity_for_lanes_and_stages(1, 1), 32);
+    assert_eq!(MtpProgramKey::capacity_for_lanes_and_stages(4, 1), 32);
+    assert_eq!(MtpProgramKey::capacity_for_lanes_and_stages(8, 1), 48);
+    assert_eq!(MtpProgramKey::capacity_for_lanes_and_stages(4, 4), 40);
+    assert_eq!(MtpProgramKey::capacity_for_lanes_and_stages(8, 4), 80);
 }
 
 /// Fixed HBM control & carry layout at the front of `arena.scratch` shared across `Prime` and
