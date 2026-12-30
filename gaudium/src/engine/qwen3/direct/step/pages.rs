@@ -518,6 +518,45 @@ impl Scratch {
         Self::shaped(lib, dir, id, &x.params, &args)
     }
 
+    /// A full group on a routed owner already issues one matrix product per
+    /// query head. Keep just two heads' scores and probabilities in SRAM.
+    /// The MME can score the next head during this one's softmax.
+    // TODO(proof #1217): each product reads its own head, and each reuse waits for the last reader.
+    fn pipeline(&self, area: Span, lib: &mut Library, dir: &Path) -> Result<Section> {
+        let a = self.attend;
+        if !a.single || a.numbers != Numbers::Bf16 || self.compact {
+            return Err("unexpected layout of a BF16 prompt pipeline".into());
+        }
+        let heads = a.heads.queries * a.heads.kv;
+        let keys = KV_CHUNK as u32;
+        let mut slots = Slots::cut(area, HEAD_PARTS, 2)?;
+        let (mut calls, mut edges) = (vec![], vec![]);
+        let mut prior = None;
+        for i in 0..N * heads {
+            let (page, q) = (i / heads, i % heads);
+            let h = [q / a.heads.queries, 1];
+            let turn = i as usize % slots.len();
+            let [score, prob] = [0, 1].map(|k| slots.span(turn, k));
+            slots.write(turn, 0, calls.len(), &mut edges);
+            calls.push(Call::Project(a.score(h, 512, part(self.query, heads, q)?, part(self.k, N, page)?, keys, score)?));
+            slots.read(turn, 0, calls.len());
+            slots.write(turn, 1, calls.len(), &mut edges);
+            let views = [score, prob, part(self.stats, N * heads, i)?];
+            calls.push(self.softmax(512, 1, page * KV_CHUNK, [512, 1], views, lib, dir)?);
+            let value = a.value(h, 512, prob, part(self.v, N, page)?, keys, part(self.partial, N * heads, i)?)?;
+            if let Some((last, op)) = prior.replace((turn, value)) {
+                slots.read(last, 1, calls.len());
+                calls.push(Call::Project(op));
+            }
+        }
+        let (turn, op) = prior.ok_or("no query heads in a BF16 prompt pipeline")?;
+        slots.read(turn, 1, calls.len());
+        calls.push(Call::Project(op));
+        let section = Section::new("SRAM T512 P4".into(), calls, edges, vec![area]);
+        lib.remember(&section)?;
+        Ok(section)
+    }
+
     /// The first `pages` pages of a group. A shorter program scores and applies only those pages and
     /// writes only their partial slots.
     fn group(&self, t: u32, pages: u64, lib: &mut Library, dir: &Path) -> Result<Job> {
@@ -743,10 +782,18 @@ pub(in super::super) struct Bank<T> {
 }
 pub(in super::super) struct Plan(Bank<Job>);
 
+/// One query head's 512 rows by one page of FP32 scores and BF16 probabilities.
+const HEAD_PARTS: [u64; 2] = [512 * KV_CHUNK * 4, 512 * KV_CHUNK * 2];
+
 /// Optional BF16 programs, in group order. The normal bill and the kernel placement
 /// stay those of the full groups. Only command space left after decode is available.
 #[derive(Default)]
-pub(in super::super) struct ShortGroups(Vec<Vec<(Key, Section)>>);
+pub(in super::super) struct ShortGroups {
+    tails: Vec<Vec<(Key, Section)>>,
+    area: Option<Span>,
+    // Earlier groups serve more tiles. Try all their layers first.
+    full: BTreeMap<(u64, usize), Section>,
+}
 
 impl ShortGroups {
     pub(in super::super) fn enabled() -> bool {
@@ -754,9 +801,19 @@ impl ShortGroups {
         opt_out(&ON, "GAUDIUM_DIRECT_BF16_TAILS")
     }
 
+    /// Only the wide single-lane plan has room for the additional commands.
+    // TODO(proof #1217): both head slots fit in addition to the reset tile.
+    pub(in super::super) fn reserve(&mut self, s: &mut DagSession, reset: u64) -> Result<()> {
+        let bytes = Slots::bytes(HEAD_PARTS, 2).ok_or("invalid prompt head slots")?;
+        if bytes <= s.sram_remaining().saturating_sub(reset) {
+            self.area = Some(s.alloc_sram_aligned(bytes, LINE)?.span());
+        }
+        Ok(())
+    }
+
     fn add(&mut self, group: u64, key: Key, job: Job) -> Result<()> {
         let Job::Compute(section) = job else { return Err("a short attention group needs a compute program".into()) };
-        self.0.get_mut(usize::try_from(group)?).ok_or("short group past attention cache")?.push((key, section));
+        self.tails.get_mut(usize::try_from(group)?).ok_or("short group past attention cache")?.push((key, section));
         Ok(())
     }
 
@@ -771,7 +828,7 @@ impl ShortGroups {
         mut release: impl FnMut(&mut S, T) -> Result<()>,
     ) -> Result<usize> {
         let mut count = 0;
-        for group in self.0 {
+        for group in self.tails {
             let mut staged = Vec::with_capacity(group.len());
             for (key, section) in group {
                 let without = match prepare(state, section) {
@@ -791,13 +848,22 @@ impl ShortGroups {
             bank.jobs.extend(staged);
             count += 1;
         }
+        // Replace each full program only after its successor fits and
+        // passes verification. A shortage leaves all later originals live.
+        for ((group, layer), section) in self.full {
+            let key = Key::Resident(layer, 512, group, N);
+            let old = bank.jobs.get_mut(&key).ok_or("missing full attention program")?;
+            let Some(new) = prepare(state, section)? else { break };
+            release(state, std::mem::replace(old, new))?;
+        }
         Ok(count)
     }
 
     pub(in super::super) fn prepare(
         self, bank: &mut Bank<Compiled>, s: &mut DagSession, lib: &Ready<'_>, lease: &Lease, reserve: usize,
-    ) -> Result<usize> {
-        self.fill(bank, s, |s, section| {
+    ) -> Result<(usize, usize)> {
+        let mut replaced = 0;
+        let groups = self.fill(bank, s, |s, section| {
             lease.before_program()?;
             if s.free_command_pages() <= reserve {
                 return Ok(None);
@@ -809,8 +875,12 @@ impl ShortGroups {
                 }
                 return Ok(None);
             }
+            if !section.reuse.is_empty() && made.is_some() {
+                replaced += 1;
+            }
             Ok(made)
-        }, |s, c| Ok(s.release(c.program)?))
+        }, |s, c| Ok(s.release(c.program)?))?;
+        Ok((groups, replaced))
     }
 }
 
@@ -930,7 +1000,7 @@ impl Plan {
             // TODO(proof #1217): only the plain BF16 pipeline gains optional forms. No lookahead or compact statistics.
             let mut short = spare.as_deref_mut().filter(|_| shrinks(t) && a.numbers == Numbers::Bf16);
             if let Some(extra) = &mut short {
-                extra.0.resize_with(usize::try_from(groups)?, Vec::new);
+                extra.tails.resize_with(usize::try_from(groups)?, Vec::new);
             }
             x.compact = partial && compact(a, groups);
             if !resident {
@@ -1023,6 +1093,10 @@ impl Plan {
                             ..x
                         };
                         if let Some(extra) = &mut short {
+                            if let Some(area) = extra.area.filter(|_| g + 1 < groups) {
+                                let section = lib.alternative(|lib| group.pipeline(area, lib, dir))?;
+                                extra.full.insert((g, layer), section);
+                            }
                             for pages in 1..N {
                                 let job = lib.alternative(|lib| group.group(t, pages, lib, dir))?;
                                 extra.add(g, Key::Resident(layer, t, g, pages), job)?;
@@ -1269,6 +1343,49 @@ mod tests {
         let mut short = ShortGroups::default();
         let plan = Plan::lower(l, slab, &mut lib, "".as_ref(), None, Forms::NONE, Some(&mut short))?;
         Ok((plan.0, short, lib))
+    }
+
+    #[test]
+    fn full_bf16_pipeline_uses_two_places_and_keeps_later_groups_on_shortage() -> Result<()> {
+        use crate::engine::qwen3::direct::{program_context, seed_graphs, tests as models};
+        use g2cf_exec::arena::Arena;
+        let ctx = 3 * GROUP_ROWS;
+        let gs = seed_graphs(&models::model_35b(false), program_context(ctx));
+        let l = Layout::plan_seed_ctx(&gs, true, ctx, false)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let bytes = Slots::bytes(HEAD_PARTS, 2).unwrap();
+        let area = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing().subspan(0, bytes)?;
+        let mut lib = Library::unread();
+        let mut short = ShortGroups { area: Some(area), ..ShortGroups::default() };
+        let Plan(mut bank) = Plan::lower(&l, slab, &mut lib, "".as_ref(), None, Forms::NONE, Some(&mut short))?;
+        assert_eq!(short.full.len(), 2 * l.geom.attention.len());
+        let layer = l.geom.attention[0];
+        let first = &short.full[&(0, layer)];
+        let heads = l.attend().rows(1);
+        let units = (N * heads) as usize;
+        assert_eq!(first.calls.len(), 3 * units);
+        assert_eq!(first.reuse, [area]);
+        assert_eq!(first.edges.len(), 2 * (units - 2));
+        let mut staged = 0;
+        let count = short.fill(&mut bank, &mut staged, |n, s| {
+            if !s.reuse.is_empty() {
+                if *n != 0 { return Ok(None); }
+                *n += 1;
+            }
+            Ok(Some(Job::Compute(s)))
+        }, |_, old| {
+            let Job::Compute(old) = old else { unreachable!() };
+            assert_eq!(old.name, "paged T512 P4");
+            Ok(())
+        })?;
+        assert_eq!((count, staged), (3, 1));
+        let mut seen = Vec::new();
+        bank.visit(layer, 2 * GROUP_ROWS as u32, 512, false, false, |job| {
+            if let Job::Compute(s) = job { seen.push(s.name.clone()); }
+            Ok(())
+        })?;
+        assert_eq!(seen, ["SRAM T512 P4", "paged T512 P4", "paged T512 P1", "reduce T512 C9"]);
+        Ok(())
     }
 
     // The same resident sections and chronological fold as the full group after
