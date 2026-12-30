@@ -813,7 +813,7 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 
 | `type` | When | Content |
 |---|---|---|
-| `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui`, and `api` (the paths of `events`, `live`, `waterfall`, `engine`, `count_tokens`, protocol `version` 1) |
+| `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui` (`page`: the identity of the chat page's files, null without a Web UI), and `api` (the paths of `events`, `live`, `waterfall`, `engine`, `count_tokens`, protocol `version` 1) |
 | `engine` | connect, and every state change | the same object as `GET /gaudium/engine` |
 | `request` | a request is queued, starts its prefill, ends or is cancelled | `job`, `phase` (`queued`, `prefill`, then at the end its finish reason: `stop`, `length`, `tool_calls`, `cancelled`, or `error`), `method`, `greedy`, `prompt_tokens`, `images`, `max_new`, `queued_ms`; at the end also `timings` and `details` (the reply's `gaudium` object) |
 | `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (time split of a step and HBM traffic: `profiling.md`) |
