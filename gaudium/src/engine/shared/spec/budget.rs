@@ -30,6 +30,11 @@ pub struct StepTook {
 /// beforehand, so what drafts lose is counted: a step may draft only while the balance pays for keeping
 /// none of them. One count alone is a fixed one, without a limit.
 ///
+/// The limit is on priced time: what steps are charged at is what their kind usually takes, or a guess for a
+/// kind that was not timed yet, not what this one took by the clock. A step that a busy host held up, and the
+/// first one of a kind whose guess was too low, cost more than they are charged; the next choice knows the
+/// measured time. Preparations are beside the limit too.
+///
 /// Programs that are not prepared take longer to prepare than a short reply may lose. A request that can look
 /// ([`Self::looking`]) therefore has the drafter guess beside plain steps first, which costs little, and the
 /// guesses are compared with the tokens that come anyway. Only text that kept them has programs prepared.
@@ -241,8 +246,9 @@ impl DraftBudget {
 
     /// A step checked `n` drafts and kept the first `kept`. `took`: what it took of this request's time
     /// (`None`: other requests paid for it).
-    // TODO(proof #1217): what the steps of a request took beyond a plain step a token is at most
-    // START plain steps and SHARE of the whole; preparations are beside that.
+    // TODO(proof #1217): what the steps of a request are charged beyond a plain step a token is at most
+    // START plain steps and SHARE of all that was charged; time by the clock and preparations are not
+    // limited by that.
     pub fn saw(&mut self, n: u64, kept: usize, took: Option<StepTook>) {
         let kept = kept.min(n as usize);
         if n == 0 {
