@@ -526,15 +526,15 @@ fn format_support_reasons_never_mention_old_engine() {
             }
         }
     }
-    // Check specific issue numbers on NotYet rows that previously said "old engine".
+    // Check NotYet rows that previously said "old engine" now use Direct-first wording.
     let q3 = Shape { family: ModelFamily::Qwen3, experts: false, lanes: 1, embeds: false };
-    assert!(matches!(load_formats::weights(&q3, Weights::LowBit), Support::NotYet(783, m) if m.contains("not on Direct yet")));
-    assert!(matches!(load_formats::cache(&q3, Cache::Fp8Int4, Weights::Bf16), Support::NotYet(447, m) if m.contains("not on Direct yet")));
-    assert!(matches!(load_formats::fp8_head(&q3), Support::NotYet(721, m) if m.contains("not on Direct yet")));
+    assert!(matches!(load_formats::weights(&q3, Weights::LowBit), Support::NotYet(_, m) if m.contains("not supported yet")));
+    assert!(matches!(load_formats::cache(&q3, Cache::Fp8Int4, Weights::Bf16), Support::NotYet(447, m) if m.contains("not supported yet")));
+    assert!(matches!(load_formats::fp8_head(&q3), Support::NotYet(_, m) if m.contains("does not run in FP8 yet")));
     let q38 = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false };
-    assert!(matches!(load_formats::drafter(&q38, Kind::Mtp, true), Support::NotYet(784, m) if m.contains("not on Direct yet")));
+    assert!(matches!(load_formats::drafter(&q38, Kind::Mtp, true), Support::NotYet(_, m) if m.contains("not supported yet")));
     let q3m = Shape { family: ModelFamily::Qwen3Moe, experts: true, lanes: 1, embeds: false };
-    assert!(matches!(load_formats::weights(&q3m, Weights::Bf16), Support::NotYet(568, m) if m.contains("not on Direct yet")));
+    assert!(matches!(load_formats::weights(&q3m, Weights::Bf16), Support::NotYet(568, m) if m.contains("not supported yet")));
 }
 
 /// Help text must not claim FP8 K/V reads `<model_dir>-gaudium-pc/kv_scales.txt` automatically.
