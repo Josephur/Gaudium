@@ -159,9 +159,10 @@ impl DirectStageBackend {
                 .min(cache.max_len);
             if prefer_sram_stream(geom, stream_active_keys, sub_rows) {
                 let sram_arena = self.sram_arena()?;
+                let max_panel = DsaSramStreamPlan::max_panel_rows(geom);
                 let mut r0 = 0u32;
                 while r0 < sub_rows {
-                    let rt = (sub_rows - r0).min(DSA_STREAM_MAX_PANEL_ROWS);
+                    let rt = (sub_rows - r0).min(max_panel);
                     let s_iq_sub = s_iq
                         .subspan(
                             u64::from(r0) * u64::from(h_idx * DSA_IDX_HEAD_DIM) * q_el,

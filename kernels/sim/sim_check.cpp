@@ -10624,12 +10624,46 @@ static const Case CASES[] = {
             std::string e = simulate(g, "dsa_idx_stream_score", {&raw_t, &we, &ks_t, &cur, &meta}, {&tile_uk, &pass_bm, &pass_cnt}, {k_base, 0u, flags}, nullptr, false, 1, T);
             if (!e.empty()) return "stream_score ti=" + std::to_string(ti) + ": " + e;
             if (ti == 3) sc_cy = g_cycles;
+            {
+                const auto* tuk = reinterpret_cast<const uint32_t*>(tile_uk.bytes.data());
+                for (uint32_t j = 0; j < TILE_K; ++j)
+                    if (tuk[j] != gt_ukey[k_base + j])
+                        return "score tile_uk mismatch ti=" + std::to_string(ti) + " j=" + std::to_string(j);
+            }
             e = simulate(g, "dsa_idx_stream_sel", {&tile_uk, &pass_bm, &pass_cnt, &pool_uk, &cur}, {&buf_uk, &buf_pos, &meta, &merge_bm}, {K_top, k_base, 0u, flags}, nullptr, false, T);
             if (!e.empty()) return "stream_sel ti=" + std::to_string(ti) + ": " + e;
             if (ti == 3) sel_cy = g_cycles;
+            {
+                const auto* md = reinterpret_cast<const int32_t*>(meta.bytes.data());
+                const int nb = md[2];
+                const auto* buk = reinterpret_cast<const uint32_t*>(buf_uk.bytes.data());
+                const auto* bps = reinterpret_cast<const int32_t*>(buf_pos.bytes.data());
+                for (int j = int(K_top) - nb; j < int(K_top); ++j) {
+                    const int pos = bps[j];
+                    if (pos < 0 || pos >= int(TOTAL) || buk[j] != gt_ukey[pos])
+                        return "sel buf mismatch ti=" + std::to_string(ti) + " j=" + std::to_string(j) + " nb=" + std::to_string(nb) + " pos=" + std::to_string(pos) + " buk=" + std::to_string(buk[j]);
+                }
+            }
             e = simulate(g, "dsa_idx_stream_pack", {&tile_uk, &buf_uk, &buf_pos, &merge_bm, &meta}, {&pool_uk, &pool_pos, &out_pos}, {K_top, k_base, flags}, nullptr, false, T);
             if (!e.empty()) return "stream_pack ti=" + std::to_string(ti) + ": " + e;
             if (ti == 3) pk_cy = g_cycles;
+            {
+                const auto* md = reinterpret_cast<const int32_t*>(meta.bytes.data());
+                const int np = md[1];
+                const auto* puk = reinterpret_cast<const uint32_t*>(pool_uk.bytes.data());
+                const auto* pps = reinterpret_cast<const int32_t*>(pool_pos.bytes.data());
+                for (int j = 0; j < np; ++j) {
+                    const int pos = pps[j];
+                    if (pos < 0 || pos >= int(TOTAL) || puk[j] != gt_ukey[pos]) {
+                        std::string dbg = "pack pool mismatch ti=" + std::to_string(ti) + " j=" + std::to_string(j) +
+                            " pos=" + std::to_string(pos) + " puk=" + std::to_string(puk[j]) + " want=" + std::to_string(pos>=0&&pos<int(TOTAL)?gt_ukey[pos]:0u) + " | first8:";
+                        for (int k = 0; k < 8; ++k) dbg += " [" + std::to_string(pps[k]) + ":" + std::to_string(puk[k]) + "/" + std::to_string(gt_ukey[pps[k]]) + "]";
+                        // find which lane in tile_uk equals puk[j]
+                        for (int k = 0; k < 64; ++k) if (gt_ukey[k_base + k] == puk[j]) dbg += " match_lane=" + std::to_string(k);
+                        return dbg;
+                    }
+                }
+            }
         }
 
         // Verify ALL 5 tokens BIT-EXACT against exact global sort!
@@ -10645,9 +10679,16 @@ static const Case CASES[] = {
             });
             std::sort(ord.begin(), ord.begin() + K_top);
             for (uint32_t i = 0; i < K_top; ++i) {
-                if (pgot[size_t(t) * K_top + i] != int32_t(ord[i]))
-                    return "dsa_idx_stream mismatch t=" + std::to_string(t) + " rank=" + std::to_string(i) +
-                           " got=" + std::to_string(pgot[size_t(t) * K_top + i]) + " want=" + std::to_string(ord[i]);
+                if (pgot[size_t(t) * K_top + i] != int32_t(ord[i])) {
+                    std::string dbg = "dsa_idx_stream mismatch t=" + std::to_string(t) + " rank=" + std::to_string(i) +
+                           " got=" + std::to_string(pgot[size_t(t) * K_top + i]) + " want=" + std::to_string(ord[i]) +
+                           " pass=" + std::to_string(mdat[t * 64 + 3]) + " mrg=" + std::to_string(mdat[t * 64 + 4]) +
+                           " got[0..7]=";
+                    for (uint32_t k = 0; k < 8; ++k) dbg += std::to_string(pgot[size_t(t) * K_top + k]) + ",";
+                    dbg += " want[0..7]=";
+                    for (uint32_t k = 0; k < 8; ++k) dbg += std::to_string(ord[k]) + ",";
+                    return dbg;
+                }
             }
         }
         // Save 32K pass/merge counts before running short p=1300 check!
@@ -10680,10 +10721,129 @@ static const Case CASES[] = {
                     return "short dense stream mismatch t=" + std::to_string(t) + " rank=" + std::to_string(i);
             }
         }
-        g_note = "32K 5-tok (rand/rising/falling/32K-tie/needles + short p=1300) BIT-EXACT! pass(rand/rise/fall/tie)=" +
-                 std::to_string(pass_32k[0]) + "/" + std::to_string(pass_32k[1]) + "/" + std::to_string(pass_32k[2]) + "/" + std::to_string(pass_32k[3]) +
-                 " merges=" + std::to_string(merge_32k[0]) + "/" + std::to_string(merge_32k[1]) + "/" + std::to_string(merge_32k[2]) + "/" + std::to_string(merge_32k[3]) +
-                 " cy(ti=3): sc=" + std::to_string(sc_cy) + " sel=" + std::to_string(sel_cy) + " pk=" + std::to_string(pk_cy);
+        // Also test T=50, H_idx=4 (Nano geometry, cyclic pair-strided 24 cores: 48 paired + 2 tail rows)
+        // with realistic scattered passing keys (~500-900 pass/tile -> dense append + scattered merge+pack)!
+        uint32_t sc4_cy = 0, sel_app_cy = 0, sel_mrg_cy = 0, pk_mid_cy = 0, pk_last_cy = 0;
+        {
+            const uint32_t T4 = 50, H4 = 4, NT4 = 5, TOT4 = NT4 * TILE_K, CUR4 = TOT4 - T4 - 10;
+            std::vector<uint16_t> raw4(size_t(T4) * H4 * TOT4, 0);
+            Buf we4(DATA_F32, {64, T4}), ks4_all(DATA_F32, {TOT4});
+            std::fill(we4.bytes.begin(), we4.bytes.end(), 0);
+            auto* wf4 = reinterpret_cast<float*>(we4.bytes.data());
+            auto* kf4 = reinterpret_cast<float*>(ks4_all.bytes.data());
+            for (uint32_t j = 0; j < TOT4; ++j) kf4[j] = 1.0f;
+            for (uint32_t t = 0; t < T4; ++t) for (uint32_t h = 0; h < H4; ++h) wf4[t * 64 + h] = (h % 2 == 0) ? 0.6f : -0.15f;
+            for (uint32_t t = 0; t < T4; ++t)
+                for (uint32_t j = 0; j < TOT4; ++j)
+                    for (uint32_t h = 0; h < H4; ++h)
+                        raw4[(size_t(t) * H4 + h) * TOT4 + j] = f32_to_bf16(udist(rng) + 0.00004f * float(j));
+            std::vector<uint32_t> gt4(size_t(T4) * TOT4, 0);
+            for (uint32_t t = 0; t < T4; ++t) {
+                for (uint32_t j = 0; j < TOT4; ++j) {
+                    float acc = 0.0f;
+                    for (uint32_t h = 0; h < H4; ++h) {
+                        const float rv = bf16_to_f32(raw4[(size_t(t) * H4 + h) * TOT4 + j]);
+                        acc = std::fma(rv > 0.0f ? rv : 0.0f, wf4[t * 64 + h], acc);
+                    }
+                    gt4[size_t(t) * TOT4 + j] = host_ukey(acc, j <= CUR4 + t);
+                }
+            }
+            Buf cur4(DATA_I32, {1}); reinterpret_cast<int32_t*>(cur4.bytes.data())[0] = int32_t(CUR4);
+            Buf tuk4(DATA_I32, {TILE_K, T4}), pbm4(DATA_I32, {64, 2, T4}), pcnt4(DATA_I32, {64, 1, T4});
+            Buf puk4(DATA_I32, {K_top, T4}), ppos4(DATA_I32, {K_top, T4});
+            Buf buk4(DATA_I32, {K_top, T4}), bpos4(DATA_I32, {K_top, T4});
+            Buf meta4(DATA_I32, {64, T4}), mbm4(DATA_I32, {64, 4, T4}), opos4(DATA_I32, {K_top, T4});
+            for (Buf* b : {&tuk4, &pbm4, &pcnt4, &puk4, &ppos4, &buk4, &bpos4, &meta4, &mbm4, &opos4})
+                std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+            for (int ti = int(NT4) - 1; ti >= 0; --ti) {
+                const uint32_t k_base = uint32_t(ti) * TILE_K;
+                const uint32_t flags = (ti == int(NT4) - 1 ? 1u : 0u) | (ti == 0 ? 2u : 0u);
+                Buf rt4(DATA_BF16, {TILE_K, H4, T4}), kt4(DATA_F32, {TILE_K});
+                for (uint32_t t = 0; t < T4; ++t)
+                    for (uint32_t h = 0; h < H4; ++h)
+                        std::memcpy(rt4.bf16() + (size_t(t) * H4 + h) * TILE_K,
+                                    raw4.data() + (size_t(t) * H4 + h) * TOT4 + k_base, TILE_K * 2);
+                std::memcpy(kt4.bytes.data(), kf4 + k_base, TILE_K * 4);
+                std::string e = simulate(g, "dsa_idx_stream_score", {&rt4, &we4, &kt4, &cur4, &meta4}, {&tuk4, &pbm4, &pcnt4}, {k_base, 0u, flags}, nullptr, false, 1, T4);
+                if (!e.empty()) return "T50 stream_score ti=" + std::to_string(ti) + ": " + e;
+                if (ti == 2) sc4_cy = g_cycles;
+                e = simulate(g, "dsa_idx_stream_sel", {&tuk4, &pbm4, &pcnt4, &puk4, &cur4}, {&buk4, &bpos4, &meta4, &mbm4}, {K_top, k_base, 0u, flags}, nullptr, false, 24);
+                if (!e.empty()) return "T50 stream_sel ti=" + std::to_string(ti) + ": " + e;
+                if (ti == 2) sel_app_cy = g_cycles;
+                if (ti == 0) sel_mrg_cy = g_cycles;
+                e = simulate(g, "dsa_idx_stream_pack", {&tuk4, &buk4, &bpos4, &mbm4, &meta4}, {&puk4, &ppos4, &opos4}, {K_top, k_base, flags}, nullptr, false, 24);
+                if (!e.empty()) return "T50 stream_pack ti=" + std::to_string(ti) + ": " + e;
+                if (ti == 1) pk_mid_cy = g_cycles;
+                if (ti == 0) pk_last_cy = g_cycles;
+            }
+            const auto* pg4 = reinterpret_cast<const int32_t*>(opos4.bytes.data());
+            for (uint32_t t = 0; t < T4; ++t) {
+                const uint32_t p = CUR4 + t;
+                std::vector<uint32_t> ord(p + 1);
+                std::iota(ord.begin(), ord.end(), 0u);
+                std::partial_sort(ord.begin(), ord.begin() + K_top, ord.end(), [&](uint32_t a, uint32_t b) {
+                    uint32_t ua = gt4[size_t(t) * TOT4 + a], ub = gt4[size_t(t) * TOT4 + b];
+                    return (ua != ub) ? (ua > ub) : (a < b);
+                });
+                std::sort(ord.begin(), ord.begin() + K_top);
+                for (uint32_t i = 0; i < K_top; ++i) {
+                    if (pg4[size_t(t) * K_top + i] != int32_t(ord[i]))
+                        return "T50 dsa_idx_stream mismatch t=" + std::to_string(t) + " rank=" + std::to_string(i) +
+                               " got=" + std::to_string(pg4[size_t(t) * K_top + i]) + " want=" + std::to_string(ord[i]);
+                }
+            }
+        }
+        auto elf_text_bytes = [&](const char* name) -> uint64_t {
+            FILE* f = fopen((g_kdir + "/" + name).c_str(), "rb");
+            if (!f) return 0;
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz < 64) { fclose(f); return 0; }
+            std::vector<uint8_t> buf(sz);
+            if (fread(buf.data(), 1, sz, f) != size_t(sz)) { fclose(f); return 0; }
+            fclose(f);
+            const bool is64 = (buf[4] == 2);
+            uint64_t shoff = 0; uint16_t shentsize = 0, shnum = 0, shstrndx = 0;
+            if (is64) {
+                memcpy(&shoff, buf.data() + 40, 8);
+                memcpy(&shentsize, buf.data() + 58, 2);
+                memcpy(&shnum, buf.data() + 60, 2);
+                memcpy(&shstrndx, buf.data() + 62, 2);
+            } else {
+                uint32_t s32 = 0; memcpy(&s32, buf.data() + 32, 4); shoff = s32;
+                memcpy(&shentsize, buf.data() + 46, 2);
+                memcpy(&shnum, buf.data() + 48, 2);
+                memcpy(&shstrndx, buf.data() + 50, 2);
+            }
+            if (shstrndx >= shnum || shoff + uint64_t(shnum) * shentsize > uint64_t(sz)) return 0;
+            uint64_t stroff = 0;
+            const uint8_t* strsh = buf.data() + shoff + uint64_t(shstrndx) * shentsize;
+            if (is64) memcpy(&stroff, strsh + 24, 8);
+            else { uint32_t o32 = 0; memcpy(&o32, strsh + 16, 4); stroff = o32; }
+            for (uint16_t i = 0; i < shnum; ++i) {
+                const uint8_t* sh = buf.data() + shoff + uint64_t(i) * shentsize;
+                uint32_t nm = 0; uint64_t ssz = 0;
+                memcpy(&nm, sh, 4);
+                if (is64) memcpy(&ssz, sh + 32, 8);
+                else { uint32_t z32 = 0; memcpy(&z32, sh + 20, 4); ssz = z32; }
+                if (stroff + nm < uint64_t(sz) && strcmp(reinterpret_cast<const char*>(buf.data() + stroff + nm), ".text") == 0)
+                    return ssz;
+            }
+            return 0;
+        };
+        const uint64_t tb_sc = elf_text_bytes("dsa_idx_stream_score_gaudi2.o");
+        const uint64_t tb_sl = elf_text_bytes("dsa_idx_stream_sel_gaudi2.o");
+        const uint64_t tb_pk = elf_text_bytes("dsa_idx_stream_pack_gaudi2.o");
+        if (tb_sc >= 65536 || tb_sl >= 65536 || tb_pk >= 65536)
+            return "dsa_idx_stream .text >= 64 KiB: sc=" + std::to_string(tb_sc) + " sel=" + std::to_string(tb_sl) + " pk=" + std::to_string(tb_pk);
+        g_note = "32K 5-tok + T50 H4 BIT-EXACT! .text=" +
+                 std::to_string(tb_sc) + "/" + std::to_string(tb_sl) + "/" + std::to_string(tb_pk) + "B" +
+                 " pass(r/ri/fa/ti)=" + std::to_string(pass_32k[0]) + "/" + std::to_string(pass_32k[1]) + "/" + std::to_string(pass_32k[2]) + "/" + std::to_string(pass_32k[3]) +
+                 " mrg=" + std::to_string(merge_32k[0]) + "/" + std::to_string(merge_32k[1]) + "/" + std::to_string(merge_32k[2]) + "/" + std::to_string(merge_32k[3]) +
+                 " cy(ti=3): sc=" + std::to_string(sc_cy) + " sel=" + std::to_string(sel_cy) + " pk=" + std::to_string(pk_cy) +
+                 " | T50 H4: sc=" + std::to_string(sc4_cy) + " sel_app=" + std::to_string(sel_app_cy) +
+                 " sel_mrg=" + std::to_string(sel_mrg_cy) + " pk_mid=" + std::to_string(pk_mid_cy) + " pk_last=" + std::to_string(pk_last_cy);
         return std::string();
     }},
     // A full prefill attention slice uses three uneven gather partitions (683, 683, 682).

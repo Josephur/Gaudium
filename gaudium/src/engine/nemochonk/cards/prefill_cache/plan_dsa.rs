@@ -675,13 +675,14 @@ fn scan_parts(
     let stream_keys = keys.next_multiple_of(DSA_STREAM_TILE_K).min(site.cache.max_len);
     if let Some(sram) = sram.filter(|_| prefer_sram_stream(geom, stream_keys, rows)) {
         let split = options.split_scan.then(|| StreamSplit::of(stream_keys)).flatten();
-        for r0 in (0..rows).step_by(DSA_STREAM_MAX_PANEL_ROWS as usize) {
-            let rt = (rows - r0).min(DSA_STREAM_MAX_PANEL_ROWS);
+        let max_panel = DsaSramStreamPlan::max_panel_rows(geom);
+        for r0 in (0..rows).step_by(max_panel as usize) {
+            let rt = (rows - r0).min(max_panel);
             let [iq, weff, opos] = site.rows(geom, r0, rt)?;
             let plan = DsaSramStreamPlan::bind(sram, geom, rt).map_err(|e| e.to_string())?;
             // The head that holds the tile's newest key, then the tail; or the whole scan. A shorter
             // panel is the end of a prompt: it runs once and takes far more command pages.
-            let ranges = match split.clone().filter(|_| rt == DSA_STREAM_MAX_PANEL_ROWS) {
+            let ranges = match split.clone().filter(|_| rt >= DSA_STREAM_MAX_PANEL_ROWS) {
                 Some(s) => {
                     let heads = s.heads.into_iter().map(|(tiles, reach)| (tiles, true, Some(reach)));
                     heads.chain([(s.tail, false, None)]).collect()

@@ -152,7 +152,7 @@ use crate::engine::nemochonk::sparse::{
     lower_sparse_attention_tiled, parse_idx_fastpath_env, prefer_sram_stream, DsaAttnTiledWork,
     DsaGeometry, DsaIndexerWork, DsaLayerCache, DsaSramStreamPlan, DsaStep, DSA_ATTN_TILE_Q,
     DSA_ATTN_WAVE_Q, DSA_HEAD_DIM, DSA_IDX_HEAD_DIM, DSA_SRAM_ARENA_BYTES,
-    DSA_STAGE1_CHUNK, DSA_STREAM_MAX_PANEL_ROWS, DSA_STREAM_TILE_K, IDX_FASTPATH_ENV,
+    DSA_STAGE1_CHUNK, DSA_STREAM_TILE_K, IDX_FASTPATH_ENV,
 };
 use crate::engine::nemochonk::spec::{
     DsaSharing, FfnSpec, IndexerCacheFormat, KvCacheFormat, NemoChonkSpec,

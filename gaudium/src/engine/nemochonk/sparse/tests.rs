@@ -440,7 +440,17 @@ fn sram_stream_arena_fits_46m_and_passes_dag_reuse_for_8k_128k_1m() {
             dsa_fp8_mme_decode: false,
             dsa_contig_kv: false,
         };
-        for &rows in &[1u32, 4, 16, 64, 256] {
+        let max_panel = DsaSramStreamPlan::max_panel_rows(geom);
+        if idx_heads == 4 {
+            assert_eq!(max_panel, 384, "H_idx=4 must fit 384-row panels inside 46 MiB SRAM");
+        } else {
+            assert_eq!(max_panel, 256, "H_idx=8 must stay at 256-row panels inside 46 MiB SRAM");
+        }
+        let mut widths = vec![1u32, 4, 16, 64, 256];
+        if max_panel > 256 {
+            widths.push(max_panel);
+        }
+        for &rows in &widths {
             let plan = DsaSramStreamPlan::bind(sram_arena_span, geom, rows).unwrap();
             assert!(plan.used_bytes <= DSA_SRAM_ARENA_BYTES);
             // Verify all 12 spans are 256-byte aligned and pairwise disjoint.
@@ -500,8 +510,8 @@ fn sram_stream_arena_fits_46m_and_passes_dag_reuse_for_8k_128k_1m() {
             }
         }
     }
-    // Reject oversized panel_rows or tiny SRAM arena
-    assert!(DsaSramStreamPlan::bind(sram_arena_span, DsaGeometry {
+    // Reject oversized panel_rows (both H_idx=8 > 256 and H_idx=4 > 384) or tiny SRAM arena
+    let g_h8 = DsaGeometry {
         dim: 3072, q_heads: 32, kv_heads: 1, head_dim: 256, idx_heads: 8, idx_head_dim: 128,
         topk: 2048, idx_norm_eps: 1e-6, attn_scale: 0.0625, idx_weights_scale: 0.03125,
         kv_format: KvCacheFormat::Fp8Group128F32Scale, indexer_format: IndexerCacheFormat::Fp8Group128,
@@ -512,7 +522,11 @@ fn sram_stream_arena_fits_46m_and_passes_dag_reuse_for_8k_128k_1m() {
         dsa_fp8_mme: false,
         dsa_fp8_mme_decode: false,
         dsa_contig_kv: false,
-    }, 257).is_err());
+    };
+    assert!(DsaSramStreamPlan::bind(sram_arena_span, g_h8, 257).is_err());
+    let g_h4 = DsaGeometry { idx_heads: 4, ..g_h8 };
+    assert!(DsaSramStreamPlan::bind(sram_arena_span, g_h4, 384).is_ok());
+    assert!(DsaSramStreamPlan::bind(sram_arena_span, g_h4, 385).is_err());
 }
 
 #[test]
@@ -662,15 +676,15 @@ fn all_19_dsa_kernels_cover_exact_walked_grid_for_widths_1_to_1024() {
             let s = lower_out(g_fp8, rows, aop.subspan(0, 256 * u64::from(q_heads) * r * 4).unwrap(), st.subspan(0, 64 * 2 * u64::from(q_heads) * r * 4).unwrap(), ao.subspan(0, 256 * u64::from(q_heads) * r * 2).unwrap()).unwrap();
             record(&s, &mut seen_files); assert_step_grid(s, q_heads * rows, 1);
 
-            if rows <= DSA_STREAM_MAX_PANEL_ROWS {
+            if rows <= DsaSramStreamPlan::max_panel_rows(g_fp8) {
                 let plan = DsaSramStreamPlan::bind(sram, g_fp8, rows).unwrap();
                 let ks4 = iks.subspan(0, 4096 * 4).unwrap();
                 let s = lower_idx_stream_score(g_fp8, rows, 4096, plan.s_slices, 0, 0, 3, plan.raw_sram[0], weff.subspan(0, 64 * r * 4).unwrap(), ks4, cur, plan.meta, plan.tile_uk, plan.pass_bm, plan.pass_cnt).unwrap();
                 record(&s, &mut seen_files); assert_step_grid(s, plan.s_slices, rows);
                 let s = lower_idx_stream_sel(2048, rows, plan.s_slices, 0, 0, 3, plan.tile_uk, plan.pass_bm, plan.pass_cnt, plan.pool_uk, cur, plan.buf_uk, plan.buf_pos, plan.meta, plan.merge_bm).unwrap();
-                record(&s, &mut seen_files); assert_step_grid(s, rows, 1);
+                record(&s, &mut seen_files); assert_step_grid(s, rows.min(CORES), 1);
                 let s = lower_idx_stream_pack(2048, rows, 0, 3, plan.tile_uk, plan.buf_uk, plan.buf_pos, plan.merge_bm, plan.meta, plan.pool_uk, plan.pool_pos, opos.subspan(0, 2048 * r * 4).unwrap()).unwrap();
-                record(&s, &mut seen_files); assert_step_grid(s, rows, 1);
+                record(&s, &mut seen_files); assert_step_grid(s, rows.min(CORES), 1);
             }
         }
     }

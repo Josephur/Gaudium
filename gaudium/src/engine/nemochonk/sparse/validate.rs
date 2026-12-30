@@ -6,7 +6,7 @@ use super::{
 };
 use super::kernels::Checked;
 use super::steps::bitmap_groups;
-use crate::engine::direct_graph::exact;
+use crate::engine::direct_graph::{exact, CORES};
 use g2cf_exec::packets::PacketError;
 use g2cf_exec::tpc::{IndexSpace, Tensor};
 use g2cf_exec::tpc::Element::{Bf16, Fp8_143, F32, I32};
@@ -351,7 +351,7 @@ pub(super) fn validate_idx_stream_sel(t: &[Tensor], s: &[u32], sp: &IndexSpace) 
             (I32, &[64, 4, rows]),
         ],
         4,
-        [rows, 1],
+        [rows.min(CORES), 1],
         sp,
     )
 }
@@ -380,7 +380,7 @@ pub(super) fn validate_idx_stream_pack(t: &[Tensor], s: &[u32], sp: &IndexSpace)
             (I32, &[topk, rows]),
         ],
         3,
-        [rows, 1],
+        [rows.min(CORES), 1],
         sp,
     )
 }

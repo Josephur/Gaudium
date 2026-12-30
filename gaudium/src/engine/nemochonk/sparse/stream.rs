@@ -19,7 +19,8 @@ use std::ops::Range;
 
 /// Exact transient SRAM layout for descending 4K-tile exact streaming top-2,048 inside the N2+N3
 /// agreed `46 MiB` (`DSA_SRAM_ARENA_BYTES`) shared transient SRAM arena (0 B persistent across
-/// phases). Peak footprint for Flash `T_panel = 256, H_idx = 8` is `44.75 MiB <= 46.00 MiB`.
+/// phases). Peak footprint is `44.75 MiB` for `H_idx = 8, T_panel = 256` and `42.94 MiB` for
+/// `H_idx = 4, T_panel = 384` (both `<= 46.00 MiB`).
 #[derive(Debug, Clone, Copy)]
 pub struct DsaSramStreamPlan {
     pub panel_rows: u32,
@@ -39,22 +40,46 @@ pub struct DsaSramStreamPlan {
 }
 
 impl DsaSramStreamPlan {
+    /// Maximum query-row panel width that fits inside [`DSA_SRAM_ARENA_BYTES`] (`46 MiB`) for this
+    /// geometry, aligned to 128 rows (`256` when `idx_heads == 1`) so `idx_heads * panel_rows` is an
+    /// exact Gaudi 2 MME 256-row multiple (`384` for `H_idx = 4`, `256` for `H_idx = 8`).
+    // TODO(rusty-bends-overhaul): prove `max_panel_rows(geom) * bytes_per_row(geom) <= DSA_SRAM_ARENA_BYTES`
+    // and `(geom.idx_heads * max_panel_rows(geom)) % 256 == 0` for all `geom.idx_heads in 1..=8`.
+    pub const fn max_panel_rows(geom: DsaGeometry) -> u32 {
+        let h = geom.idx_heads as u64;
+        if h == 0 || h > 8 {
+            return DSA_STREAM_MAX_PANEL_ROWS;
+        }
+        let per_row = (DSA_IDX_HEAD_DIM as u64 + 2 * (DSA_STREAM_TILE_K as u64) * 2) * h
+            + (DSA_STREAM_TILE_K as u64 + 4 * (DSA_TOPK as u64) + 64 * (2 + 4 + 1 + 1)) * 4;
+        let raw = (DSA_SRAM_ARENA_BYTES / per_row) as u32;
+        let step = if h == 1 { 256 } else { 128 };
+        let aligned = (raw / step) * step;
+        if aligned < DSA_STREAM_MAX_PANEL_ROWS {
+            DSA_STREAM_MAX_PANEL_ROWS
+        } else {
+            aligned
+        }
+    }
+
     /// Carves all 12 pairwise-disjoint, 256-byte-aligned transient spans inside `sram_arena`
-    /// (`<= DSA_SRAM_ARENA_BYTES`, `panel_rows in 1..=256`).
+    /// (`<= DSA_SRAM_ARENA_BYTES`, `panel_rows in 1..=Self::max_panel_rows(geom)`).
     // TODO(rusty-bends-overhaul): prove all 12 spans are 256B-aligned, pairwise disjoint, and
     // lie within [sram_arena.address(), sram_arena.address() + DSA_SRAM_ARENA_BYTES) for all
-    // validated DsaGeometry (idx_heads <= 8, topk == 2048) and panel_rows in 1..=256.
+    // validated DsaGeometry (idx_heads <= 8, topk == 2048) and panel_rows in 1..=max_panel_rows(geom).
     pub fn bind(sram_arena: Span, geom: DsaGeometry, panel_rows: u32) -> Result<Self> {
-        if panel_rows == 0 || panel_rows > DSA_STREAM_MAX_PANEL_ROWS {
-            return Err(format!(
-                "DsaSramStreamPlan invalid panel_rows={panel_rows} (expected 1..={DSA_STREAM_MAX_PANEL_ROWS})"
-            )
-            .into());
-        }
         if geom.idx_heads == 0 || geom.idx_heads > 8 || geom.topk != DSA_TOPK {
             return Err(format!(
                 "DsaSramStreamPlan requires idx_heads in 1..=8 and topk={DSA_TOPK}, got {}/{}",
                 geom.idx_heads, geom.topk
+            )
+            .into());
+        }
+        let max_rows = Self::max_panel_rows(geom);
+        if panel_rows == 0 || panel_rows > max_rows {
+            return Err(format!(
+                "DsaSramStreamPlan invalid panel_rows={panel_rows} (expected 1..={max_rows} for idx_heads={})",
+                geom.idx_heads
             )
             .into());
         }
@@ -69,15 +94,20 @@ impl DsaSramStreamPlan {
         let mut off = 0u64;
         let mut alloc = |bytes: u64| -> Result<Span> {
             let aligned = bytes.next_multiple_of(256);
-            if off + aligned > DSA_SRAM_ARENA_BYTES {
-                return Err(format!(
+            let next_off = gaudium_base::rattle_bounds::checked_aligned_window(
+                off,
+                aligned,
+                256,
+                DSA_SRAM_ARENA_BYTES,
+            )
+            .ok_or_else(|| {
+                format!(
                     "DsaSramStreamPlan overflow: {} > {DSA_SRAM_ARENA_BYTES}",
-                    off + aligned
+                    off.saturating_add(aligned)
                 )
-                .into());
-            }
+            })?;
             let sp = sram_arena.subspan(off, bytes)?;
-            off += aligned;
+            off = next_off;
             Ok(sp)
         };
         let r = u64::from(panel_rows);
@@ -288,7 +318,7 @@ pub fn lower_idx_stream_sel(
             (merge_bm, &[64, 4, rows]),
         ],
         vec![topk, k_base, coff, flags],
-        rows_space(rows),
+        rows_space(rows.min(CORES)),
     )
 }
 
@@ -325,7 +355,7 @@ pub fn lower_idx_stream_pack(
             (out_pos, &[topk, rows]),
         ],
         vec![topk, k_base, flags],
-        rows_space(rows),
+        rows_space(rows.min(CORES)),
     )
 }
 

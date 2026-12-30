@@ -139,7 +139,7 @@ pub(super) const DSA_IDX_SELECT: Kernel = Kernel {
 
 pub(super) const DSA_IDX_STREAM_SCORE: Kernel = Kernel {
     file: "dsa_idx_stream_score_gaudi2.o",
-    pin: pin("f246d96ea6182a4eb2fda35d2b5abf3dcbf1e642ae6cc0f586aaf92b35fe209e08e86419a7140aa2b7f8fb6f570b6ad9"),
+    pin: pin("2c944812a81bd045c2cf4f5fbf34c14b70fca05882150420a0a57b2196019f77de2e25b657668adf55445b9bfea94218"),
     operands: &[
         Input(Bf16),
         Input(F32),
@@ -155,7 +155,7 @@ pub(super) const DSA_IDX_STREAM_SCORE: Kernel = Kernel {
 
 pub(super) const DSA_IDX_STREAM_SEL: Kernel = Kernel {
     file: "dsa_idx_stream_sel_gaudi2.o",
-    pin: pin("7bec40e6c6e944201b9d1f9357c802b6dfaec4e61f5900e3df22f438a2103e987d74455e281abf4eb942e717623d545d"),
+    pin: pin("6701cdb8c55d3f0df5f922bb92deff86930e0bf13ddcb43463544e4857672a52adf3e77c60e0c766c0357e23af7edccf"),
     operands: &[
         Input(I32),
         Input(I32),
@@ -172,7 +172,7 @@ pub(super) const DSA_IDX_STREAM_SEL: Kernel = Kernel {
 
 pub(super) const DSA_IDX_STREAM_PACK: Kernel = Kernel {
     file: "dsa_idx_stream_pack_gaudi2.o",
-    pin: pin("542386d3cf0b5d76824be22b0c6e85eeb7e672988c44dac3d9a9df28073547779ffc9ef3c85113f15c2048bfd5bdada1"),
+    pin: pin("9b7422795930db26a6fde6d95454ef4c6aed78f200c16b6ff2d2ef6a46526658b9d1baab93d33018c5785cde9fa94a47"),
     operands: &[
         Input(I32),
         Input(I32),

@@ -794,7 +794,7 @@ fn stock_profile_plans_all_prompt_widths_1_to_1024_for_nano_and_flash() {
 
                         for &active_keys in &[8_192u32, 32_768, 40_960, 65_536, 1_048_576] {
                             if prefer_sram_stream(dsa_geom, active_keys, sub_rows) {
-                                let rt = sub_rows.min(DSA_STREAM_MAX_PANEL_ROWS);
+                                let rt = sub_rows.min(DsaSramStreamPlan::max_panel_rows(dsa_geom));
                                 let sram_plan = DsaSramStreamPlan::bind(sram_arena, dsa_geom, rt).unwrap();
                                 let s_iq_sub = s_iq.subspan(0, u64::from(rt) * u64::from(h_idx * DSA_IDX_HEAD_DIM) * q_el).unwrap();
                                 let s_weff_sub = s_weff.subspan(0, u64::from(rt) * 64 * 4).unwrap();
@@ -1140,7 +1140,7 @@ fn indexer_and_attention_bind_every_context_border_2k_to_1m_for_1_4_32_1024() {
 
                 if prefer_sram_stream(dsa_geom, stream_active_keys, sub_rows) {
                     hit_sram_stream = true;
-                    let rt = sub_rows.min(DSA_STREAM_MAX_PANEL_ROWS);
+                    let rt = sub_rows.min(DsaSramStreamPlan::max_panel_rows(dsa_geom));
                     let sram_plan = DsaSramStreamPlan::bind(sram_arena, dsa_geom, rt).unwrap();
                     let s_iq_sub = s_iq
                         .subspan(0, u64::from(rt) * u64::from(h_idx * DSA_IDX_HEAD_DIM) * q_el)
@@ -1503,9 +1503,10 @@ fn flash_1m_partial_tail_991_indexer_dag_fits_shared_pool_and_recovers_from_frag
             let s_weff = csc.take(64, sub_rows, 4).unwrap();
 
             let mut max_panel_pages = 0usize;
+            let max_panel = DsaSramStreamPlan::max_panel_rows(dsa_geom);
             let mut r0 = 0u32;
             while r0 < sub_rows {
-                let rt = (sub_rows - r0).min(DSA_STREAM_MAX_PANEL_ROWS);
+                let rt = (sub_rows - r0).min(max_panel);
                 let sram_plan = DsaSramStreamPlan::bind(sram_arena, dsa_geom, rt).unwrap();
                 let s_iq_sub = s_iq
                     .subspan(
