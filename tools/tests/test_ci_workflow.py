@@ -134,6 +134,7 @@ def run_jobs(jobs, github, fails=()):
 @unittest.skipIf(yaml is None, "needs PyYAML")
 class WorkflowTests(unittest.TestCase):
     WHICH = "Which tests the changed files need"
+    TRAINING = "Drafter training tests with PyTorch for the CPU"
     VERSION_STEP = 'Version (a release tag must be "v" + the crate version, on a commit of main)'
 
     def setUp(self):
@@ -217,9 +218,9 @@ class WorkflowTests(unittest.TestCase):
         job = self.quick["jobs"]["quick"]
         every = [label(s) for s in job["steps"]]
         page_steps = ["Node for the page tests", "Page tests"]
-        self.assertEqual(every[-4:], [self.WHICH, *page_steps, "Tool tests"])
-        names = every[:-4]
-        commands = [s["run"] for s in job["steps"][1:-4]]
+        self.assertEqual(every[-5:], [self.WHICH, *page_steps, "Tool tests", self.TRAINING])
+        names = every[:-5]
+        commands = [s["run"] for s in job["steps"][1:-5]]
         self.assertEqual(commands[:2], ["tools/hygiene.sh --self-test", "tools/hygiene.sh"])
         for part in ("pip\" install ./cli", "unittest discover -s cli/tests", "gaudium-chat\" --help"):
             self.assertIn(part, commands[2])
@@ -232,9 +233,10 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(event=event, failed=failed):
                     self.assertEqual(run_steps(job, github, fails=failed), names + [self.WHICH] * pull)
                     for page in (True, False):
-                        for tools in (True, False):
-                            outputs = {"changed": {"page": "yes" if page else "", "tools": "yes" if tools else ""}}
-                            more = [self.WHICH] + page_steps * page + ["Tool tests"] * tools
+                        for tools, training in ((True, True), (True, False), (False, False)):
+                            outputs = {"changed": {"page": "yes" if page else "", "tools": "yes" if tools else "",
+                                                   "training": "yes" if training else ""}}
+                            more = [self.WHICH] + page_steps * page + ["Tool tests"] * tools + [self.TRAINING] * training
                             self.assertEqual(run_steps(job, github, fails=failed, outputs=outputs), names + (more if pull else []))
             self.assertEqual(run_steps(job, github, fails=names[0]), names[:1])
             self.assertEqual(run_steps(job, github, cancel=names[1]), names[:2])
@@ -257,7 +259,8 @@ class WorkflowTests(unittest.TestCase):
         for changed, expected in [
             (["ui/js/app.js"], {"page"}), (["tools/rapid"], {"tools"}), (["packaging/engine.py", "gaudium/src/main.rs"], {"tools"}),
             ([".github/workflows/ci.yml"], {"tools"}), (["ui/index.html", "tools/steer/dimmer.py"], {"page", "tools"}),
-            (["docs/rapid.md"], {"tools"}), (["docs/server.md", "README.md"], set()), (["gaudium/tools/x", "cli/ui/x"], set()), ([], set()),
+            (["docs/rapid.md"], {"tools"}), (["tools/draft_distill/models.py"], {"tools", "training"}),
+            (["docs/measurements/draft-distill-294/RESULTS.md"], set()), (["docs/server.md", "README.md"], set()), (["gaudium/tools/x", "cli/ui/x"], set()), ([], set()),
         ]:
             with self.subTest(changed=changed):
                 self.assertEqual(self.needed(changed), expected)
@@ -272,6 +275,15 @@ class WorkflowTests(unittest.TestCase):
         # tests in tools/tests ask cargo about the crates with --offline
         for script in ("\n".join(full), steps["Tool tests"]["run"]):
             self.assertLess(script.index("cargo fetch --locked"), script.index("-s tools/tests" if "-s tools/tests" in script else "for folder in"))
+        # PyTorch is installed in that one step only, into its own environment, and is there before the tests that need it
+        training = steps[self.TRAINING]["run"].splitlines()
+        self.assertEqual(training[0], 'python3 -m venv "$RUNNER_TEMP/training"')
+        for line, part in zip(training[1:], ("/pip\" install -r tools/draft_distill/requirements-test.txt",
+                                             "/python\" -c 'import safetensors.torch, torch;",
+                                             "/python\" -B -m unittest discover -s tools/draft_distill -p 'test_*.py' -v"), strict=True):
+            self.assertTrue(line.startswith('"$RUNNER_TEMP/training/bin' + part), line)
+        self.assertFalse([n for n, s in steps.items() if n != self.TRAINING and "requirements-test" in s.get("run", "")])
+        self.assertFalse([run for run in full if "requirements-test" in run])
         self.assertEqual((steps["Page tests"]["run"], steps["Page tests"]["working-directory"]), ("node --test test/", "ui"))
         self.assertEqual(steps["actions/checkout@v7"]["with"], {"fetch-depth": 2})
         pinned = self.workflow["env"]["NODE_VERSION"]
