@@ -36,7 +36,8 @@ $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/attn_shape.h $$(TPC_SRC)/si
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 $(subst +, ,$(3)) -x c++ -c $(2) -o $$@
 endef
 $(foreach k,$(SIM_SHAPES),$(eval $(call SIM_SHAPE_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
-sim-run: $(KDIR)/gdn_gate_gaudi2.o $(KDIR)/gdn_gate_rows_gaudi2.o $(KDIR)/gdn_post_widez_gaudi2.o $(KDIR)/gdn_post_wide_fp8_gaudi2.o $(KDIR)/gdn_post_wide_gaudi2.o $(KDIR)/gdn_post_wide_k16r2_gaudi2.o $(KDIR)/gdn_postd_k16r2_gaudi2.o $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_postdpz_gaudi2.o \
+sim-run: $(KDIR)/attn_softmax_chunkx_gaudi2.o $(KDIR)/attn_softmax_chunkxs_gaudi2.o \
+  $(KDIR)/gdn_gate_gaudi2.o $(KDIR)/gdn_gate_rows_gaudi2.o $(KDIR)/gdn_post_widez_gaudi2.o $(KDIR)/gdn_post_wide_fp8_gaudi2.o $(KDIR)/gdn_post_wide_gaudi2.o $(KDIR)/gdn_post_wide_k16r2_gaudi2.o $(KDIR)/gdn_postd_k16r2_gaudi2.o $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_postdpz_gaudi2.o \
          $(ATTN_COLS_OBJS) $(VIT_OBJS) $(ATTN_ROWS_OBJS) $(KDIR)/attn_prep_g2q8_gaudi2.o \
          $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_attn_prep_vp_gaudi2.o $(KDIR)/mg_attn_prep_v8_gaudi2.o \
          $(KDIR)/attn_softmax16_bf_gaudi2.o $(KDIR)/attn_softmax16_ring_gaudi2.o $(KDIR)/attn_softmax8_gaudi2.o $(KDIR)/attn_softmax8_ring_gaudi2.o $(KDIR)/attn_softmax16poly_gaudi2.o \
