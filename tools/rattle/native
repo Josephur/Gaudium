@@ -42,6 +42,7 @@ ASSEMBLY = {
     "gaudium_stream": (STREAM_ASM,),
     ENGINE_LIB: (
         "src/prompt_store/crc_x86_64.S",
+        "src/engine/fp8_pack/encode_x86_64.S",
         "src/engine/w4/pack/tile_x86_64.S",
         "src/vision/cpu_x86_64.S",
         "src/vision/resize_x86_64.S",

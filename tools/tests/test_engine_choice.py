@@ -188,12 +188,17 @@ class Staging(unittest.TestCase):
                 good = getattr(self, name)
                 path = self.program(name, "")
                 path.write_text("#!/bin/sh\nfor v in 2.4 2.38 2.34; do echo \"$0: /lib/libc.so.6: version "
-                                "\\`GLIBC_$v' not found (required by $0)\" >&2; done\nexit 1\n")
+                                "\\`GLIBC_$v' not found (required by $0)\" >&2; done\n"
+                                "echo \"$0: /lib/libc.so.6: weak version \\`GLIBC_2.39' not found (required by $0)\" >&2\nexit 1\n")
                 if name == "native":
                     self.record(path)
                 self.refuse(rf"the {name} executable needs glibc 2\.38 or later, and this system has glibc \d")
                 self.assertEqual(path, good)
                 self.program(name, f"0.0.3 ({COMMIT}{', OpenRattle, unproved link' if name == 'native' else ''})")
+        # A weak version is a warning of the loader, and the program runs.
+        self.cargo.write_text(self.cargo.read_text().replace("echo", "echo \"$0: libc.so.6: weak version \\`GLIBC_2.39' not found\" >&2\necho", 1))
+        self.stage(use="cargo")
+        self.assertEqual(self.active(), self.cargo.read_bytes())
 
     def test_a_native_executable_needs_the_cargo_one_of_its_commit(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

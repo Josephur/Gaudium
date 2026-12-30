@@ -116,8 +116,9 @@ committed=$(git -C "$root" log -1 --format=%ct "$commit")
 epoch=${SOURCE_DATE_EPOCH:-$committed} # the date of the packed files
 first_line() { { "$@" 2>/dev/null || true; } | head -n 1; }
 or_unknown() { local v; v=$(cat); echo "${v:-unknown}"; }
-# the newest glibc symbol version the binary asks for: it runs on that glibc or a later one
-glibc_min=$({ objdump -T "$stage/bin/gaudium" 2>/dev/null || true; } | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
+# the newest glibc symbol version the binary asks for: it runs on that glibc or a later one. It runs without a weak
+# symbol (` w `), for which the loader only prints a warning.
+glibc_min=$({ objdump -T "$stage/bin/gaudium" 2>/dev/null || true; } | { grep -vE '^[0-9a-f]+ +w ' || true; } | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
   | sort -Vu | tail -n 1 | sed 's/^GLIBC_//' | or_unknown)
 os_name=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") | or_unknown)
 if [[ $builder == native ]]; then

@@ -88,10 +88,10 @@ def check_processor(level, cpuinfo=Path("/proc/cpuinfo")):
 
 
 def check_glibc(builder, answer):
-    """The loader's own refusal names every missing version, one per line."""
+    """The loader's own refusal names every missing version, one per line. A weak one is only a warning."""
     needs = [tuple(map(int, version.split("."))) for version in
-             re.findall(r"version `GLIBC_(\d+(?:\.\d+)+)' not found", answer)]
-    if needs:
+             re.findall(r": version `GLIBC_(\d+(?:\.\d+)+)' not found", answer.stderr)]
+    if needs and answer.returncode:
         raise Refused(f"the {builder} executable needs glibc {'.'.join(map(str, max(needs)))} or later, "
                       f"and this system has {os.confstr('CS_GNU_LIBC_VERSION')}")
 
@@ -114,7 +114,7 @@ def inspect(builder, binary):
         check_processor(info.get("processor"))
         facts.update(link=identity.NATIVE_LINK, processor=info["processor"], record_sha256=identity.sha256_file(record))
     answer = subprocess.run([binary.absolute(), "--version"], capture_output=True, text=True, timeout=60)
-    check_glibc(builder, answer.stderr)
+    check_glibc(builder, answer)
     found = VERSION.fullmatch(answer.stdout.strip())
     if answer.returncode or not found:
         raise Refused(f"{binary} does not start or names no commit: exit {answer.returncode}, "

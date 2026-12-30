@@ -354,7 +354,7 @@ class ClientBuild(unittest.TestCase):
                 self.assertFalse(Path(command[-1]).is_absolute())
             host = next(cmd for cmd in calls if "-pie" in cmd)
             leaves = [arg for arg in host if arg.endswith((".S", ".s", ".c")) and arg.startswith("gaudium/")]
-            self.assertEqual(len(leaves), 9)
+            self.assertEqual(len(leaves), 10)
             self.assertEqual(sorted(leaves), sorted({
                 "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)

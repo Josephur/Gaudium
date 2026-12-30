@@ -163,7 +163,7 @@ class CargoArchive(Packaging):
         """A stand-in for nfpm names its file as nfpm does: an Arch release is a plain number there."""
         tools = self.root / "tools"
         tools.mkdir()
-        for name, body in (("objdump", "echo ' GLIBC_2.34 '"), ("nfpm", """
+        for name, body in (("objdump", "echo '0000  w   DF *UND* 0000 (GLIBC_2.39) pidfd_getpid'; echo '0000  DF *UND* 0000 (GLIBC_2.35) hypot'"), ("nfpm", """
             while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
             release=$(sed -n 's/^release: "\\(.*\\)"$/\\1/p' "$config"); [ "$release" = 1.cargo ] || exit 3
             cd "${config%/*}/stage" && tar --zstd -cf "$target/gaudium-0-1-x86_64.pkg.tar.zst" etc usr """)):
@@ -177,6 +177,8 @@ class CargoArchive(Packaging):
             return subprocess.run([self.checkout / "packaging/build-packages.sh", "--archive", path, "--formats", "archlinux"],
                                   env=env, capture_output=True, text=True, timeout=120)
 
+        # The program runs without a weak symbol.
+        self.assertIn("needs glibc 2.35 or later", self.contents(archive)["BUILD-INFO.txt"].decode())
         done = build(archive)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue((archive.parent / "gaudium-0-1.cargo-x86_64.pkg.tar.zst").is_file())
