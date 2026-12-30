@@ -1141,6 +1141,23 @@ pub fn serve_worker() -> Reply<()> {
     serve(&mut link)
 }
 
+/// The load that a worker reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Reply<EngineConfig> {
+    let spec = super::descriptor(cfg)?;
+    if cfg.lanes > 1 {
+        return direct_batch_worker::told(BATCH, cfg, &spec);
+    }
+    let (mode, dir) = super::engine::mode_of(cfg)?;
+    let drafter = super::engine::drafter_of(cfg, mode);
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut parent, mut child) = (Link::new(a).map_err(|e| e.to_string())?, Link::new(b).map_err(|e| e.to_string())?);
+    send_one_lane_open(&mut parent, direct_owner::OPEN, cfg, (0, 0), mode, drafter, dir.as_deref(), None, &taps::Ask::default(), &spec)
+        .map_err(|e| e.to_string())?;
+    let version = child.code().and_then(|_| child.recv_u64()).map_err(|e| e.to_string())?;
+    recv_one_lane_open(&mut child, version).map_err(|e| e.to_string())?.map(|(cfg, ..)| cfg)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_one_lane_open(
     link: &mut Link,

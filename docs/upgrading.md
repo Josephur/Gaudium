@@ -68,9 +68,11 @@ has one model or several.
 
 ### Name every number format
 
-No part of a load follows another part, the number of slots, the cards or the free memory any more. The weights
-have the format the checkpoint is stored in, everything else is BF16, and `--precision`, `--kv-cache` and
-`--draft-fp8` change exactly the part they name. A combination that cannot run is refused at the start.
+With Muse Glimmer, the Qwen3 family and Gemma 4 no part of a load follows another part, the number of slots, the
+card or the free memory any more. The weights have the format the checkpoint is stored in, everything else is
+BF16, and `--precision`, `--kv-cache` and `--draft-fp8` change exactly the part they name. A combination that
+cannot run is refused at the start. NemoChonk still chooses formats by its layout
+([#1203](https://github.com/Josephur/Gaudium/issues/1203)).
 
 These starts had more in FP8 than their options said. Add the option to keep what they ran:
 
@@ -84,6 +86,11 @@ These starts had more in FP8 than their options said. Add the option to keep wha
 On a server with several models, put the model's name in front: `--kv-cache <id>=bf16-fp8`. The variable
 `GAUDIUM_DIRECT_FP8_VALUES` is gone: `--kv-cache` names the values. A choice saved on the model screen names all
 its formats and stays as it is.
+
+`GAUDIUM_DRAFT_FP8` now reaches the DSpine drafters of Qwen3-8B and Qwen3.8-27B on a server too. The server used to
+drop it there. It holds for every model with a DFlash2 or DSpine drafter; `--draft-fp8 <id>=0` or `=1` sets one
+model apart. A DSpine drafter beside BF16 weights has no FP8 yet, so such a model needs `--draft-fp8 <id>=0` where
+the variable says 1.
 
 ### Good to know
 
