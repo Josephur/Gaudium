@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_CARDS: usize = 8;
 pub const MAX_ROUNDS: usize = 16;
 
-// TODO(rusty-bends-overhaul): a complete group contains exactly one distinct physical device per requested rank.
+// TODO(proof #1217): a complete group contains exactly one distinct physical device per requested rank.
 pub fn check_cards<T: Ord>(count: usize, devices: &[T]) -> Result<(), String> {
     if !(1..=MAX_CARDS).contains(&count)
         || devices.len() != count
@@ -19,14 +19,14 @@ pub fn check_cards<T: Ord>(count: usize, devices: &[T]) -> Result<(), String> {
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): a barrier completes only after exactly one matching acknowledgement per live worker, in rank order.
+// TODO(proof #1217): a barrier completes only after exactly one matching acknowledgement per live worker, in rank order.
 pub fn receipt<'a>(raw: &'a str, rank: usize, pid: u32, step: u64) -> Result<&'a str, String> {
     raw.strip_prefix(&format!("{rank} {pid} {step}\t"))
         .filter(|_| pid != 0 && step != 0 && rank < MAX_CARDS)
         .ok_or_else(|| format!("stale or wrong Rapid reply from rank {rank}, operation {step}"))
 }
 
-// TODO(rusty-bends-overhaul): each block through the last readout is assigned exactly once, with no empty stage or gap.
+// TODO(proof #1217): each block through the last readout is assigned exactly once, with no empty stage or gap.
 pub fn coverage(count: usize, blocks: usize, ranges: &[(usize, usize)]) -> Result<(), String> {
     if !(1..=MAX_CARDS).contains(&count)
         || ranges.len() != count
@@ -43,7 +43,7 @@ pub fn coverage(count: usize, blocks: usize, ranges: &[(usize, usize)]) -> Resul
 /// The committed bytes of every recurrent block, read through its current convolution side.
 /// The engine flips that side once per wave, so its index depends on the tile size. The next
 /// replay restores the index together with both sides.
-// TODO(rusty-bends-overhaul): two replays compare equal exactly when every block's current contents do, whichever side holds them.
+// TODO(proof #1217): two replays compare equal exactly when every block's current contents do, whichever side holds them.
 pub fn committed(
     sides: &[u32],
     blocks: usize,
@@ -60,7 +60,7 @@ pub fn committed(
 }
 
 /// The program a round measures against, when it is not the engine default.
-// TODO(rusty-bends-overhaul): a baseline is one plain program of the engine, with no replaced kernel, order or priority.
+// TODO(proof #1217): a baseline is one plain program of the engine, with no replaced kernel, order or priority.
 pub fn baseline(raw: &str) -> Result<Trial, String> {
     let mut lines = raw.lines();
     let (Some(line), None) = (lines.next(), lines.next()) else {
@@ -77,7 +77,7 @@ pub fn baseline(raw: &str) -> Result<Trial, String> {
 }
 
 /// Refuse the plan column of a switch the engine no longer has.
-// TODO(rusty-bends-overhaul): a plan flag without a matching engine switch never runs as if it had one.
+// TODO(proof #1217): a plan flag without a matching engine switch never runs as if it had one.
 fn known_switches(t: &Trial) -> Result<(), String> {
     if t.merge {
         return Err(format!(
@@ -91,7 +91,7 @@ fn known_switches(t: &Trial) -> Result<(), String> {
 /// The writing and prompt orders of a program. The plan's time flag selects time order for both.
 /// Without it the orders of the site stay, so a control can be the program serving runs. A site that
 /// serves both in time order is named by the flag, which leaves the listed order for a plan without it.
-// TODO(rusty-bends-overhaul): one of the two flag values always issues exactly the site's pair of orders.
+// TODO(proof #1217): one of the two flag values always issues exactly the site's pair of orders.
 pub fn issue_orders<T: PartialEq>(time: bool, site: T, listed: T, by_time: T) -> T {
     if time {
         by_time
@@ -112,7 +112,7 @@ pub struct Resolved<T> {
 
 /// The chain switch and the orders a program is built with. A named switch is absolute: `time` off
 /// means the engine's listed order, whatever schedule the session has.
-// TODO(rusty-bends-overhaul): a program that names nothing is built with exactly what the engine resolved.
+// TODO(proof #1217): a program that names nothing is built with exactly what the engine resolved.
 pub fn program<T: PartialEq>(t: &Trial, engine: Resolved<T>, listed: T, by_time: T) -> Resolved<T> {
     let Some(open) = t.inherit else {
         return Resolved {
@@ -131,7 +131,7 @@ pub fn program<T: PartialEq>(t: &Trial, engine: Resolved<T>, listed: T, by_time:
 }
 
 /// A control that leaves its program to the engine must also cut the prompt as the engine does.
-// TODO(rusty-bends-overhaul): a control that names nothing runs the tile width the engine gives this prompt.
+// TODO(proof #1217): a control that names nothing runs the tile width the engine gives this prompt.
 pub fn check_width(control: &Trial, engine: usize) -> Result<(), String> {
     if control.phase == Phase::Prefill && control.tile != engine.min(control.rows) {
         return Err(format!(
@@ -191,7 +191,7 @@ fn differences(a: &str, b: &str) -> Result<Vec<String>, String> {
 }
 
 /// The settings line of a group from the lines of its ranks.
-// TODO(rusty-bends-overhaul): no round starts unless every rank resolved the same well-formed settings.
+// TODO(proof #1217): no round starts unless every rank resolved the same well-formed settings.
 pub fn agreed(ranks: &[String]) -> Result<&str, String> {
     let first = ranks.first().ok_or("no worker reported its settings")?;
     settings(first)?;
@@ -211,7 +211,7 @@ pub fn agreed(ranks: &[String]) -> Result<&str, String> {
 const TIMING_ONLY: [&str; 1] = ["prewarm"];
 
 /// Refuse orders made from graphs of a session with another engine program.
-// TODO(rusty-bends-overhaul): a captured order is bound only under the settings its graphs were captured with.
+// TODO(proof #1217): a captured order is bound only under the settings its graphs were captured with.
 pub fn check_capture(captured: &str, session: &str) -> Result<(), String> {
     let changes = differences(captured.trim_end_matches('\n'), session)?
         .into_iter()
@@ -227,7 +227,7 @@ pub fn check_capture(captured: &str, session: &str) -> Result<(), String> {
 }
 
 /// A round's control and candidates.
-// TODO(rusty-bends-overhaul): the control runs the candidates' own workload and its depth fits the loaded cards.
+// TODO(proof #1217): the control runs the candidates' own workload and its depth fits the loaded cards.
 pub fn batch(
     raw: &str,
     baseline: Option<Trial>,
@@ -256,7 +256,7 @@ pub fn batch(
 
 /// Seconds a round can still use. The queue stops allowing attempts this long before the
 /// deadline the runner was given, which leaves time to drain.
-// TODO(rusty-bends-overhaul): no projection counts on time in which the queue refuses to begin an attempt.
+// TODO(proof #1217): no projection counts on time in which the queue refuses to begin an attempt.
 pub fn seconds_left(deadline: u64, now: u64) -> u64 {
     deadline.saturating_sub(90).saturating_sub(now)
 }
@@ -267,7 +267,7 @@ pub fn slot(root: &Path, round: usize) -> PathBuf {
 
 /// Close a round slot with a regular file. A directory cannot be renamed onto it, so a late
 /// batch is refused at submission. False means a batch already holds the slot.
-// TODO(rusty-bends-overhaul): a round slot is either closed or holds one submitted batch, never an accepted batch that no one reads.
+// TODO(proof #1217): a round slot is either closed or holds one submitted batch, never an accepted batch that no one reads.
 pub fn retire(slot: &Path) -> Result<bool, String> {
     match std::fs::OpenOptions::new()
         .write(true)
@@ -281,7 +281,7 @@ pub fn retire(slot: &Path) -> Result<bool, String> {
 }
 
 /// Close every slot from `round` on that holds no batch.
-// TODO(rusty-bends-overhaul): once no further round is read, a batch submitted later is refused.
+// TODO(proof #1217): once no further round is read, a batch submitted later is refused.
 pub fn close_free(root: &Path, round: usize) -> Result<(), String> {
     (round..=MAX_ROUNDS).try_for_each(|n| retire(&slot(root, n)).map(drop))
 }
@@ -298,7 +298,7 @@ pub trait Rounds {
 
 /// Run the planned rounds, then every batch that takes the next slot before it is closed.
 /// Returns why no further round is read.
-// TODO(rusty-bends-overhaul): a session ends well only after closing its next slot, so every batch that slot accepts is run unless the lease is too short.
+// TODO(proof #1217): a session ends well only after closing its next slot, so every batch that slot accepts is run unless the lease is too short.
 pub fn session<R: Rounds>(
     r: &mut R,
     root: &Path,
@@ -331,7 +331,7 @@ pub fn session<R: Rounds>(
 
 /// Why one replay fails the exactness check, if it does. The reference is none only for the
 /// control pass that sets it.
-// TODO(rusty-bends-overhaul): every sample passes only with a named token per row, finite scores and all reference tokens and score bits.
+// TODO(proof #1217): every sample passes only with a named token per row, finite scores and all reference tokens and score bits.
 pub fn verdict(
     tokens: &[i32],
     scores: &[f32],
@@ -376,7 +376,7 @@ struct Reference {
 pub struct References(Vec<Reference>);
 
 impl References {
-    // TODO(rusty-bends-overhaul): one workload has one control output for as long as the weights stay loaded.
+    // TODO(proof #1217): one workload has one control output for as long as the weights stay loaded.
     pub fn check(
         &mut self,
         round: usize,
@@ -486,7 +486,7 @@ fn top(scores: &[f32]) -> Vec<(u32, f32)> {
 /// How far a row of scores is from the control's: the divergence of the control's distribution
 /// from this one in nats, over the control's likeliest tokens with all others as one. It never
 /// exceeds the divergence over every token.
-// TODO(rusty-bends-overhaul): the figure is zero for an equal row, never negative, and never above the full divergence.
+// TODO(proof #1217): the figure is zero for an equal row, never negative, and never above the full divergence.
 fn divergence(control: &Near, scores: &[f32], own: f64) -> Option<f64> {
     let (mut sum, mut p_in) = (0f64, 0f64);
     let mut ids = Vec::with_capacity(control.top.len());
@@ -647,7 +647,7 @@ pub struct Route<'a> {
 /// control's token is the candidate's own for as long as it is exact, so one wrong token does
 /// not hide what comes after it. A stretch starts on an empty lane at position zero, or from
 /// the position the control kept.
-// TODO(rusty-bends-overhaul): a replay fills every position of its stretches exactly once, in rising order within a stretch, and reads the stream only at the positions it does not generate.
+// TODO(proof #1217): a replay fills every position of its stretches exactly once, in rising order within a stretch, and reads the stream only at the positions it does not generate.
 pub fn walk(
     s: &mut impl Stream,
     tokens: &[i32],
@@ -753,7 +753,7 @@ pub fn walk(
 
 /// How a replay compares with the control's record: its status, the number of wrong picks and
 /// the block and check of the first of them.
-// TODO(rusty-bends-overhaul): a replay is exact only when every pick and every score digest equals the record's at the same place.
+// TODO(proof #1217): a replay is exact only when every pick and every score digest equals the record's at the same place.
 pub fn against(
     record: &Walk,
     got: &Walk,
@@ -917,7 +917,7 @@ impl Kind {
 pub type Issued<'a> = (usize, Kind, u64, &'a [usize]);
 
 /// Append one graph in its final issue order to the program signature.
-// TODO(rusty-bends-overhaul): every graph that reaches issue adds a self-delimiting record, so equal signatures mean equal graph sequences.
+// TODO(proof #1217): every graph that reaches issue adds a self-delimiting record, so equal signatures mean equal graph sequences.
 pub fn sign<'a>(out: &mut Vec<u8>, nodes: impl ExactSizeIterator<Item = Issued<'a>>) {
     out.extend_from_slice(&nodes.len().to_le_bytes());
     for (source, kind, bytes, after) in nodes {
@@ -941,7 +941,7 @@ pub struct Window {
 }
 
 impl Window {
-    // TODO(rusty-bends-overhaul): only grant-sized, bounded windows with at least one real tile can issue.
+    // TODO(proof #1217): only grant-sized, bounded windows with at least one real tile can issue.
     pub fn new(tiles: usize, cards: usize, depth: usize) -> Result<Self, String> {
         if !(1..=MAX_CARDS).contains(&cards)
             || !(1..=256).contains(&tiles)
@@ -960,7 +960,7 @@ impl Window {
     pub fn done(&self) -> bool {
         self.retired == self.masks.len()
     }
-    // TODO(rusty-bends-overhaul): issued but unretired tiles never exceed the selected depth.
+    // TODO(proof #1217): issued but unretired tiles never exceed the selected depth.
     pub fn issue(&mut self) -> Option<usize> {
         if self.sent < self.masks.len() && self.sent - self.retired < self.depth {
             self.sent += 1;
@@ -969,7 +969,7 @@ impl Window {
             None
         }
     }
-    // TODO(rusty-bends-overhaul): only distinct replies for outstanding work advance the fully acknowledged prefix.
+    // TODO(proof #1217): only distinct replies for outstanding work advance the fully acknowledged prefix.
     pub fn ack(&mut self, tile: usize, rank: usize) -> Result<(), String> {
         if tile < self.retired
             || tile >= self.sent

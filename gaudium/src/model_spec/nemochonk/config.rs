@@ -136,7 +136,7 @@ pub struct WideResidualConfig {
 
 impl WideResidualConfig {
     /// Bytes per token to represent all `num_residuals` residual streams at width `dim`.
-    // TODO(rusty-bends-overhaul): prove stream_bytes_per_token equals inter-card activation bytes.
+    // TODO(proof #1217): prove stream_bytes_per_token equals inter-card activation bytes.
     pub fn stream_bytes_per_token(&self, dim: u64, dtype: TensorDtype) -> Result<u64, SpecError> {
         let elems = cmul(self.num_residuals, dim, "wide_residual elems/token")?;
         cmul(elems, dtype.elem_bytes(), "wide_residual bytes/token")

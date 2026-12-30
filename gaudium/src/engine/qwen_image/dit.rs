@@ -89,7 +89,7 @@ impl Prompt {
         Ok(Self { ids, layout })
     }
 
-    // TODO(rusty-bends-overhaul): request memory covers every layer's two prefix arrays, the largest live activation pass and staging.
+    // TODO(proof #1217): request memory covers every layer's two prefix arrays, the largest live activation pass and staging.
     pub fn host_bytes(&self, layers: usize, r: &Request) -> Result<u64> {
         let prefix = self.ids.len() - self.layout.image_tokens()
             + r.images

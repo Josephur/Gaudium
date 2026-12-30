@@ -98,7 +98,7 @@ pub(super) fn word_at(data: &[u8], pos: usize) -> &[u8] {
 
 /// Refuses a string or name of `len` bytes about to grow by one past the room.
 fn grow(len: usize, room: u64) -> Result<(), u8> {
-    if gaudium_base::verified::pdf_below(len as u64, room) {
+    if gaudium_base::decisions::pdf_below(len as u64, room) {
         Ok(())
     } else {
         Err(OVER)
@@ -155,7 +155,7 @@ impl Ahead {
     }
 
     /// The leaf at `pos` of `data`, when it was read ahead.
-    // TODO(rusty-bends-overhaul): a leaf that was read ahead is taken only where reading at the cursor gives the
+    // TODO(proof #1217): a leaf that was read ahead is taken only where reading at the cursor gives the
     // same leaf: in the same data, from where it was read or where it begins, and with room for all its bytes.
     fn leaf_at(&mut self, data: &[u8], pos: usize, room: u64) -> Option<Leaf> {
         while self.next < self.n && self.data == (data.as_ptr() as usize, data.len()) {
@@ -193,7 +193,7 @@ impl Reader {
     }
 
     /// What stands at `pos` of `data`. A name or a string may have `room` bytes.
-    // TODO(rusty-bends-overhaul): a leaf lies in `at..end` with `pos <= at <= end <= data.len()` (or nothing is
+    // TODO(proof #1217): a leaf lies in `at..end` with `pos <= at <= end <= data.len()` (or nothing is
     // read), and a name or a string never holds `room` bytes or more (`leaf_at` in
     // gaudium/rattle/rt/src/media/pdf_lex.rt proves the first of the Rattle text; the second is compared with Rust).
     #[inline]

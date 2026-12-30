@@ -44,14 +44,14 @@ impl Submission {
     }
 
     /// Buffer and row to read, only for the submission ending this prompt.
-    // TODO(rusty-bends-overhaul): the selected row is len - 1 in the last tile's coordinates.
+    // TODO(proof #1217): the selected row is len - 1 in the last tile's coordinates.
     pub(super) fn readout(self, len: usize) -> Option<(usize, usize)> {
         (self.last().end == len).then(|| (usize::from(self.second.is_some()), self.last().last_row()))
     }
 }
 
 impl Plan {
-    // TODO(rusty-bends-overhaul): a full tile fits at last_start, and a pair consumes two padded widths.
+    // TODO(proof #1217): a full tile fits at last_start, and a pair consumes two padded widths.
     pub(super) fn new(width: usize, capacity: usize, paired: bool, tail: Tail) -> Self {
         assert!(width > 0 && width <= capacity);
         Self { width, pair: width.checked_mul(2).filter(|_| paired), last_start: capacity - width, tail }
@@ -59,7 +59,7 @@ impl Plan {
 
     /// The caller has admitted the prompt. `cut` may shorten the next interval at a media
     /// boundary. `together` tests the resulting two intervals against the family's pairing rules.
-    // TODO(rusty-bends-overhaul): at < end <= len for each tile, the second continues at the
+    // TODO(proof #1217): at < end <= len for each tile, the second continues at the
     // first end, and the padded writes stay inside the allocation even at its last row.
     pub(super) fn next(
         self,

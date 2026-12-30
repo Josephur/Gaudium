@@ -50,7 +50,7 @@
 
 use super::{err, GgmlType, Gguf, GgufError, TensorInfo};
 use crate::fp8::f32_to_bf16_rne;
-use crate::verified as v;
+use crate::decisions as v;
 
 /// IEEE binary16 -> binary32, exact.
 #[inline]

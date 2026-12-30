@@ -213,10 +213,10 @@ impl G4Dims {
                     )
                 })?
             };
-            let src = crate::verified::g4l_kv_source(l as u64, first_shared as u64, donor as u64)
+            let src = crate::decisions::g4l_kv_source(l as u64, first_shared as u64, donor as u64)
                 as usize;
             let same_kind = src < n_layers && global[l] == global[src];
-            if !crate::verified::g4l_kv_source_valid(
+            if !crate::decisions::g4l_kv_source_valid(
                 l as u64,
                 first_shared as u64,
                 src as u64,
@@ -233,7 +233,7 @@ impl G4Dims {
         while ring < need {
             ring *= 2;
         }
-        if !crate::verified::g4l_ring_ok(
+        if !crate::decisions::g4l_ring_ok(
             ring,
             g4.sliding_window,
             max_pass_rows.max(1),
@@ -287,7 +287,7 @@ impl G4Dims {
             g_theta: g4.g_theta,
             fp8: spec.fp8_weights,
             bf16_sites: spec.bf16_sites.clone(),
-            kv8: crate::verified::kv_is_fp8(spec.kv_dtype),
+            kv8: crate::decisions::kv_is_fp8(spec.kv_dtype),
             global,
         })
     }
@@ -325,7 +325,7 @@ impl G4Dims {
         } else {
             self.src_s.unwrap_or(0)
         };
-        crate::verified::g4l_kv_source(l as u64, self.first_shared as u64, donor as u64) as usize
+        crate::decisions::g4l_kv_source(l as u64, self.first_shared as u64, donor as u64) as usize
     }
 }
 
@@ -469,7 +469,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_layer_without_keys_reads_an_earlier_layer_of_its_kind() {
-        use crate::verified::g4l_kv_source_valid;
+        use crate::decisions::g4l_kv_source_valid;
         for (label, s) in [("e2b", e2b()), ("12b", b12()), ("31b", b31())] {
             let d = G4Dims::from_spec(&s, 256).unwrap();
             let first = d.first_shared as u64;
@@ -490,7 +490,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_ring_holds_the_window_and_the_pass_to_the_row() {
-        use crate::verified::g4l_ring_ok;
+        use crate::decisions::g4l_ring_ok;
         // `window + max(rows, 1) - 1` rows, and two more with the assistant (`window + rows + 1`)
         for (ring, window, rows, assistant, ok) in [
             (512, 512, 1, false, true),
@@ -517,7 +517,7 @@ pub(crate) mod tests {
 
     #[test]
     fn lanes_take_every_drafter_and_media_runs_alone() {
-        use crate::verified::{g4l_job_exclusive, g4l_lanes_allowed, G4LaneDrafter};
+        use crate::decisions::{g4l_job_exclusive, g4l_lanes_allowed, G4LaneDrafter};
         for drafter in [G4LaneDrafter::G4LdNone, G4LaneDrafter::G4LdAssist, G4LaneDrafter::G4LdDFlash] {
             assert!(g4l_lanes_allowed(false, drafter));
         }

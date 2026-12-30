@@ -239,7 +239,7 @@ fn pooling_order_is_a_permutation_of_whole_blocks() {
             let blk = i / 9;
             assert_eq!((y / 3, x / 3), (blk / (gw / 3), blk % (gw / 3)));
             // and the row is recovered from the patch's position
-            let row = crate::verified::g4v_pool_row(y as u64, x as u64, (gw / 3) as u64, 3);
+            let row = crate::decisions::g4v_pool_row(y as u64, x as u64, (gw / 3) as u64, 3);
             assert_eq!(row, i as u64);
         }
     }

@@ -140,7 +140,7 @@ impl Request {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): both encoders use one positive, merge-aligned grid inside the tower pixel budget.
+    // TODO(proof #1217): both encoders use one positive, merge-aligned grid inside the tower pixel budget.
     fn reference_grid(&self, v: &VisionSpec, iw: usize, ih: usize) -> Result<(usize, usize)> {
         let cap = REFERENCE_PIXELS.min(v.max_pixels);
         let factor = v.resize_factor() as usize;
@@ -202,7 +202,7 @@ impl Request {
     }
 }
 
-// TODO(rusty-bends-overhaul): all latent and pixel sizes are positive exact grids bounded before multiplication.
+// TODO(proof #1217): all latent and pixel sizes are positive exact grids bounded before multiplication.
 fn dimensions(size: &str) -> Result<(usize, usize)> {
     let (w, h) = size.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
     let parse = |s: &str| {

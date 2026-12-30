@@ -45,7 +45,7 @@ impl Pick {
 
 /// Whether the button of the page sent this. The browser itself adds the header and lets no page set it; a tool that
 /// talks to the server directly does not send it. It tells people from programs and grants nothing.
-// TODO(rusty-bends-overhaul): a load without the browser's own mark never changes what a later start loads.
+// TODO(proof #1217): a load without the browser's own mark never changes what a later start loads.
 pub(super) fn by_person(headers: &HashMap<String, String>, v: &JsonValue) -> bool {
     client_tag(v.get("client").and_then(JsonValue::as_str)).is_some()
         && headers.get("sec-fetch-site").is_some_and(|s| s == "same-origin")
@@ -61,7 +61,7 @@ pub(super) struct First {
 static FIRST: Mutex<Option<First>> = Mutex::new(None);
 
 /// Reads the registry in `base`, before a change waiting there is tried.
-// TODO(rusty-bends-overhaul): a choice loads at one start at most: it is gone before that start goes on.
+// TODO(proof #1217): a choice loads at one start at most: it is gone before that start goes on.
 pub(super) fn read(base: &Path) -> First {
     let text = |name: &str| fs::read_to_string(base.join(name)).ok();
     // (one left behind by a change that was never written counts for nothing)
@@ -107,7 +107,7 @@ pub(super) enum After {
 impl AppState {
     /// The model this start loads, noted as asked for; `None` where loads wait for a request (`lazy`) and no
     /// change asks for one.
-    // TODO(rusty-bends-overhaul): an unknown or refused model changes nothing of a start.
+    // TODO(proof #1217): an unknown or refused model changes nothing of a start.
     pub(super) fn ask_first_load(&self, first: First, lazy: bool) -> Option<Ask> {
         let served = |p: &Pick| self.model_named(&p.model).filter(|&i| self.refusal(i).is_none());
         let take = |idx: usize, p: &Pick, by: By, client: Option<&str>| {
@@ -139,7 +139,7 @@ impl AppState {
     }
 
     /// What follows after the remembered model, `failed`, did not load.
-    // TODO(rusty-bends-overhaul): the start takes the card a second time only after a load that failed by itself,
+    // TODO(proof #1217): the start takes the card a second time only after a load that failed by itself,
     // and only while nobody parked it, picked a model or waits for one.
     pub(super) fn after_failure(&self, failed: usize) -> After {
         let start = self.start_model();
@@ -174,7 +174,7 @@ impl AppState {
 
     /// Runs a load of the start. It gives way to a pick, a park or an unload that comes before it has the card, and
     /// the first model after `failed` also to any other load.
-    // TODO(rusty-bends-overhaul): a load of the start never drops an engine that somebody asked for after it.
+    // TODO(proof #1217): a load of the start never drops an engine that somebody asked for after it.
     pub(super) fn load_at_start(&self, idx: usize, number: u64, failed: Option<usize>) -> bool {
         // `again`: a request that tries the failed model once more counts as nothing yet
         let still = |s: &EngineSlot, again: bool| {

@@ -73,7 +73,7 @@ wide! {
     /// The place of each block's largest entry that is not NaN, or that of a NaN below all numbers.
     // (the NaNs above plus infinity go round to the other end: a test for them in the loop keeps the
     // compiler from seeing a largest value, and it then takes one entry at a time)
-    // TODO(rusty-bends-overhaul): the largest `place` of a block that is at most TOP, else `i16::MIN`.
+    // TODO(proof #1217): the largest `place` of a block that is at most TOP, else `i16::MIN`.
     block_tops(row: &[u16], tops: &mut [i16]) {
         const ROUND: i16 = i16::MAX - TOP;
         for (top, block) in tops.iter_mut().zip(row.chunks(BLOCK)) {
@@ -100,7 +100,7 @@ wide! {
     /// The entries at or above place `floor` that are not NaN, of blocks from number `first` on, in the
     /// order of their ids: written to the front of `ids` and `logits`, which have room for all. Their
     /// number.
-    // TODO(rusty-bends-overhaul): at most as many are written as the blocks have entries.
+    // TODO(proof #1217): at most as many are written as the blocks have entries.
     take(blocks: &[u16], first: usize, tops: &[i16], floor: i16, ids: &mut [u32], logits: &mut [f32]) -> usize {
         let hit = |b: u16| { let p = place(b); (p >= floor) & (p <= TOP) };
         let mut n = 0;
@@ -159,7 +159,7 @@ fn collect(row: &[u16], tops: &[i16], floor: i16, near: &mut Near) {
 }
 
 /// The first of the largest entries of a row of numbers, +0 above -0.
-// TODO(rusty-bends-overhaul): no entry is above it, and none before it is equal.
+// TODO(proof #1217): no entry is above it, and none before it is equal.
 pub fn largest(row: &[u16]) -> u32 {
     let mut tops = Vec::new();
     tops_into(row, &mut tops);
@@ -195,7 +195,7 @@ impl Near {
 wide! {
     /// Moves the entries that are at least `floor` to the front, with their values in `beside`, if it
     /// has any. Their number.
-    // TODO(rusty-bends-overhaul): the kept entries keep their order, and none is dropped or doubled.
+    // TODO(proof #1217): the kept entries keep their order, and none is dropped or doubled.
     keep(ids: &mut [u32], logits: &mut [f32], beside: &mut [f32], floor: f32) -> usize {
         let mut n = 0;
         for at in (0..logits.len()).step_by(PART) {
@@ -260,7 +260,7 @@ impl<'a> Row<'a> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every entry that compares at or above `floor` is listed once, in
+    // TODO(proof #1217): every entry that compares at or above `floor` is listed once, in
     // ascending order of its id, and no other entry is.
     /// The entries that are at least `floor`, a BF16 value.
     pub fn from(&self, floor: f32) -> Near {

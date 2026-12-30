@@ -10,7 +10,7 @@
 //! time but for the convolutions' one frame of look-ahead, which is zero at the end of a clip.
 //!
 //! `gemma4/direct/audio.rs` runs it on the card. The sizes and limits come from
-//! `verified/gemma4_audio.bend`.
+//! `gaudium/decisions/src/gemma4_audio.rs`.
 
 #[path = "gemma4_audio_run.rs"]
 pub mod run;
@@ -18,7 +18,7 @@ pub mod run;
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::vision::media::Refusal;
-use crate::verified::{
+use crate::decisions::{
     af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_half, g4a_raw_tokens, g4a_s2_positions, ikv_rows_match, vis_rows_fit,
 };
 
@@ -127,7 +127,7 @@ const ROUNDING: u64 = crate::audio::HOP as u64;
 /// resampled to the model's rate, then log-mel frames (the encoder) or frames of samples (the raw
 /// form). A clip longer than the budget's longest one is refused with both lengths. The E sizes' own
 /// processor would cut it at 30 s; an answer from a part of the clip would not say so.
-// TODO(rusty-bends-overhaul): an accepted clip has at most the budget's clip tokens and loses at most
+// TODO(proof #1217): an accepted clip has at most the budget's clip tokens and loses at most
 // ROUNDING samples.
 pub fn clip_from_wav(d: &G4aDims, budget: &AudioBudget, bytes: &[u8]) -> Result<crate::audio::ClipFeatures, Refusal> {
     let w = crate::audio::wav::decode(bytes).map_err(Refusal::Invalid)?;
@@ -489,7 +489,7 @@ pub fn media_runs(prompt_ids: &[i32], image_pads: &[i32], audio_pad: Option<i32>
 
 /// [`media_runs`] of a request with images and clips of these soft tokens, in prompt order;
 /// refused unless every one has its own run of that length.
-// TODO(rusty-bends-overhaul): run i of a kind has the soft tokens of input i of that kind, and no
+// TODO(proof #1217): run i of a kind has the soft tokens of input i of that kind, and no
 // placeholder row or input is left over.
 pub fn paired_runs(prompt_ids: &[i32], image_pads: &[i32], audio_pad: Option<i32>, images: &[u64], clips: &[u64]) -> Result<Vec<MediaRun>, String> {
     let runs = media_runs(prompt_ids, image_pads, audio_pad);

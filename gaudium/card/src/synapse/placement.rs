@@ -204,7 +204,7 @@ pub fn violations(placed: &[Placed], kept: &[String]) -> Result<Vec<Violation>, 
     let mut out = Vec::new();
     for t in placed.iter().filter(|p| !p.persistent && !p.alias) {
         for &(h, is_kept) in &hosts {
-            if crate::verified::gc_place_refused(t.offset, t.bytes, h.offset, h.bytes, is_kept) {
+            if crate::decisions::gc_place_refused(t.offset, t.bytes, h.offset, h.bytes, is_kept) {
                 out.push(Violation {
                     tensor: t.name.clone(),
                     kept: h.name.clone(),

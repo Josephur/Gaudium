@@ -70,7 +70,7 @@ pub(crate) trait Resident {
     // them: whole tiles first, the readout behind the last row. `pos` is the position of the
     // first of them. The state of the request is kept, so the next call continues at
     // `pos + ids.len()`.
-    // TODO(rusty-bends-overhaul): a replay never reads a row at or past the context of the load.
+    // TODO(proof #1217): a replay never reads a row at or past the context of the load.
     fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
         if pos == 0 && ids.len() <= plan::MAX_ROWS {
             self.forward(ids, 0, false)
@@ -122,7 +122,7 @@ impl std::fmt::Display for RebindError {
 impl std::error::Error for RebindError {}
 
 /// The greedy token of one row of scores: the first position of the largest score.
-// TODO(rusty-bends-overhaul): the result indexes the row, or is -1 for a row without a comparable score.
+// TODO(proof #1217): the result indexes the row, or is -1 for a row without a comparable score.
 pub(crate) fn greedy(scores: &[f32]) -> i32 {
     let mut best = (-1i32, f32::NEG_INFINITY);
     for (i, &v) in scores.iter().enumerate() {
@@ -291,7 +291,7 @@ pub(crate) fn replaying() -> bool {
 // Whether a call runs the programs the bound candidates change. A timed round runs one kind. In a
 // token replay one request reads its rows wide and makes reply steps, and the binding names the
 // kind the candidates change: prompt programs for more than one row, the step for one.
-// TODO(rusty-bends-overhaul): in a replay a candidate's order reaches the programs of one kind only.
+// TODO(proof #1217): in a replay a candidate's order reaches the programs of one kind only.
 pub(crate) fn measures(replaying: bool, rows: usize, decode: bool) -> bool {
     !replaying || (rows == 1) == decode
 }
@@ -304,7 +304,7 @@ pub(crate) fn bound<T>(candidate: bool, f: impl FnOnce() -> T) -> T {
     }
 }
 // The slot of a mark, where it is one a replay has.
-// TODO(rusty-bends-overhaul): no mark is kept or looked for outside the slots of a replay.
+// TODO(proof #1217): no mark is kept or looked for outside the slots of a replay.
 pub(crate) fn mark_slot(slot: usize) -> Result<usize, String> {
     if slot < plan::MAX_MARKS {
         Ok(slot)
@@ -315,7 +315,7 @@ pub(crate) fn mark_slot(slot: usize) -> Result<usize, String> {
         ))
     }
 }
-// TODO(rusty-bends-overhaul): unsubmitted shapes contribute no matches, moves or signature bytes.
+// TODO(proof #1217): unsubmitted shapes contribute no matches, moves or signature bytes.
 pub(crate) fn issue_if(
     nodes: Vec<Node>,
     visible: impl FnOnce(usize, usize) -> bool,
@@ -334,7 +334,7 @@ pub(crate) fn trace_edges(nodes: Vec<Node>, what: &str) -> Result<Vec<Node>, Str
     })
 }
 
-// TODO(rusty-bends-overhaul): an unsuccessful prepare attempt cannot change order coverage or signature.
+// TODO(proof #1217): an unsuccessful prepare attempt cannot change order coverage or signature.
 pub(crate) fn checkpoint() -> usize {
     ACTIVE.with_borrow(|a| a.as_ref().map_or(0, |b| b.issued.len()))
 }
@@ -382,7 +382,7 @@ pub(crate) fn emitted() -> usize {
 }
 // A program the control's build emitted and found no room for keeps its number in a build that
 // follows it and does not emit it.
-// TODO(rusty-bends-overhaul): a build that follows the control's numbers each program as the control's did.
+// TODO(proof #1217): a build that follows the control's numbers each program as the control's did.
 pub(crate) fn pass() {
     ACTIVE.with_borrow_mut(|a| {
         if let Some(b) = a {
@@ -413,7 +413,7 @@ pub(crate) fn native<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-// TODO(rusty-bends-overhaul): every issued operation keeps its original predecessors and occurs exactly once.
+// TODO(proof #1217): every issued operation keeps its original predecessors and occurs exactly once.
 pub(crate) fn issue(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
     issue_with_fixed(nodes, &BTreeSet::new()).map_err(|e| e.cause().to_string())
 }
@@ -447,7 +447,7 @@ fn issue_with_fixed(
                 RebindError::Fatal(e.into())
             }
         })?;
-        // TODO(rusty-bends-overhaul): an identity schedule preserves the serving builder's exact nodes, edges and layout.
+        // TODO(proof #1217): an identity schedule preserves the serving builder's exact nodes, edges and layout.
         if order.len() == nodes.len() && order.iter().copied().eq(0..nodes.len()) {
             b.issued.push(Graph { key, shape, order });
             return Ok(nodes);
@@ -507,7 +507,7 @@ pub(crate) fn record(nodes: Vec<Node>, mode: impl FnOnce() -> Mode) -> Vec<Node>
     nodes
 }
 impl Programs {
-    // TODO(rusty-bends-overhaul): a newly prepared program owns its span even when an earlier attempt released it.
+    // TODO(proof #1217): a newly prepared program owns its span even when an earlier attempt released it.
     fn replace(&mut self, key: u64, tracked: bool) {
         self.recipes.remove(&key);
         if let Some(recipe) = self.next.take().filter(|_| tracked) {
@@ -530,7 +530,7 @@ pub(crate) fn remember(dag: &PreparedDag) {
     });
 }
 
-// TODO(rusty-bends-overhaul): never move a companion away from its primary or change any routed descriptor slot.
+// TODO(proof #1217): never move a companion away from its primary or change any routed descriptor slot.
 fn ordered(recipe: &Recipe) -> Result<Vec<Node>, RebindError> {
     let mut fixed = BTreeSet::new();
     if let Mode::Parallel(pairs) = &recipe.mode {
@@ -545,7 +545,7 @@ fn ordered(recipe: &Recipe) -> Result<Vec<Node>, RebindError> {
     issue_with_fixed(recipe.nodes.clone(), &fixed)
 }
 
-// TODO(rusty-bends-overhaul): replacements keep the native route kind and every completion window fits the counter.
+// TODO(proof #1217): replacements keep the native route kind and every completion window fits the counter.
 fn valid_completion(windows: &[u32], increments: u32, routed: bool, expected: bool) -> bool {
     routed == expected
         && !windows.is_empty()
@@ -556,7 +556,7 @@ fn valid_completion(windows: &[u32], increments: u32, routed: bool, expected: bo
 // A candidate's program on the card beside the load's own: prepared from the candidate's order, its
 // image read back and its completion windows checked. With `paging`, programs of the candidate that
 // were used longest ago leave the card while this one finds no room ([`overlay::Overlay`]).
-// TODO(rusty-bends-overhaul): no candidate's program runs before its image and its windows were checked.
+// TODO(proof #1217): no candidate's program runs before its image and its windows were checked.
 fn place(
     s: &mut DagSession,
     held: &mut overlay::Overlay<PreparedDag>,
@@ -609,7 +609,7 @@ fn place(
     }
     Ok(())
 }
-// TODO(rusty-bends-overhaul): only SDK planning errors that leave pages and device images untouched permit a capacity refusal.
+// TODO(proof #1217): only SDK planning errors that leave pages and device images untouched permit a capacity refusal.
 pub(super) fn prepare_error(e: Box<dyn std::error::Error>) -> RebindError {
     let e = match e.downcast::<RebindError>() {
         Ok(e) => return *e,
@@ -637,7 +637,7 @@ fn leave(s: &mut DagSession, dag: PreparedDag) -> CardResult<()> {
 // a candidate that does not fit beside the load. A token replay is not timed and meets the
 // programs of every tile width: there each is prepared and checked once here, and those that do
 // not fit together take turns on the card ([`submit`]).
-// TODO(rusty-bends-overhaul): cover only native submissions, preserve the owner's native programs, and account for every replacement on error.
+// TODO(proof #1217): cover only native submissions, preserve the owner's native programs, and account for every replacement on error.
 pub(crate) fn bind_selected(
     s: &mut DagSession,
     before: impl Fn() -> CardResult<()>,
@@ -775,7 +775,7 @@ impl Session {
         self.gate("begin")?;
         combine(f(), self.gate("end"))
     }
-    // TODO(rusty-bends-overhaul): a directory that wins the slot is run unless a stop or queue error intervenes.
+    // TODO(proof #1217): a directory that wins the slot is run unless a stop or queue error intervenes.
     fn wait_for(&self, n: usize) -> Result<Option<&'static str>, String> {
         if self.wait == 0 {
             return Ok(group::retire(&self.dir(n))?.then_some("done"));
@@ -804,7 +804,7 @@ impl Session {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
-    // TODO(rusty-bends-overhaul): a round inherits the session count or supplies exactly one bounded count.
+    // TODO(proof #1217): a round inherits the session count or supplies exactly one bounded count.
     fn samples_for(&self, n: usize) -> Result<usize, String> {
         let path = self.dir(n).join("samples");
         match path.symlink_metadata() {
@@ -869,7 +869,7 @@ pub(crate) fn combine<T>(
     }
 }
 
-// TODO(rusty-bends-overhaul): drained requires successful teardown, even after a failed replay.
+// TODO(proof #1217): drained requires successful teardown, even after a failed replay.
 pub(crate) fn drained(failed: bool, closed: bool) {
     if failed && closed {
         event("drained");
@@ -881,7 +881,7 @@ pub(crate) fn finish(work: Result<(), String>, close: Result<(), String>) -> Res
     combine(work, close)
 }
 
-// TODO(rusty-bends-overhaul): every prompt token must index an embedding before acquiring the card.
+// TODO(proof #1217): every prompt token must index an embedding before acquiring the card.
 pub(crate) fn check_tokens(ids: &[i32], vocab: u64) -> Result<(), String> {
     if ids.iter().any(|&id| id < 0 || id as u64 >= vocab) {
         return Err("Rapid prompt token outside the vocabulary".into());
@@ -892,7 +892,7 @@ pub(crate) fn check_tokens(ids: &[i32], vocab: u64) -> Result<(), String> {
 const MAX_ROUNDS: usize = group::MAX_REFERENCES;
 use group::References;
 
-// TODO(rusty-bends-overhaul): the session anchor must be finite and have at least two different scores.
+// TODO(proof #1217): the session anchor must be finite and have at least two different scores.
 fn reference(refs: &mut References, n: usize, t: &Trial, bits: &[u32]) -> Result<(), String> {
     if !bits.iter().all(|&v| f32::from_bits(v).is_finite())
         || !bits
@@ -1123,7 +1123,7 @@ impl Round<'_> {
             .count();
         if control {
             if let Some(free) = a.control_pages() {
-                // TODO(rusty-bends-overhaul): the control's free pages are compared only between walks over the same stretches.
+                // TODO(proof #1217): the control's free pages are compared only between walks over the same stretches.
                 check_pages(&mut self.pages[usize::from(part != Part::Record)], free)?;
             }
             if part == Part::Twin {
@@ -1203,10 +1203,10 @@ impl Round<'_> {
         Ok(found)
     }
 }
-// TODO(rusty-bends-overhaul): a candidate is compared only when it submitted the programs the control submitted.
+// TODO(proof #1217): a candidate is compared only when it submitted the programs the control submitted.
 const OTHER_PROGRAMS: &str = "with this candidate the load ran other programs than with the control, so nothing of it is compared";
 impl Round<'_> {
-    // TODO(rusty-bends-overhaul): a captured order that violates a control graph's dependencies is refused before any candidate work.
+    // TODO(proof #1217): a captured order that violates a control graph's dependencies is refused before any candidate work.
     fn check_orders(&self, orders: &plan::Orders) -> Result<(), RebindError> {
         let graphs = self.twin.as_ref().map_or(&self.graphs, |twin| &twin.graphs);
         for (key, order) in orders {
@@ -1219,7 +1219,7 @@ impl Round<'_> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a failed rebind clears the active binding, and only a candidate refusal reaches another arm.
+    // TODO(proof #1217): a failed rebind clears the active binding, and only a candidate refusal reaches another arm.
     fn rebound(
         &mut self,
         id: &str,
@@ -1243,7 +1243,7 @@ impl Round<'_> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a refused arm advances sequence once and contributes no timings or bindings.
+    // TODO(proof #1217): a refused arm advances sequence once and contributes no timings or bindings.
     fn rejected(&mut self, id: &str, status: &str, why: &str) -> String {
         self.seq += 1;
         let n = self.n;
@@ -1307,7 +1307,7 @@ impl Round<'_> {
                 a.reset(&c.tokens[..t.prefix])?;
                 c.live.set_phase(phase, format!("Rapid {id}"));
                 let begin = Instant::now();
-                // TODO(rusty-bends-overhaul): every measured step has one untimed exactness read, even on a wrong result.
+                // TODO(proof #1217): every measured step has one untimed exactness read, even on a wrong result.
                 a.forward(&c.tokens[t.prefix..t.prefix + t.rows], t.prefix, decode)?;
                 let elapsed = begin.elapsed().as_nanos();
                 let begin = Instant::now();
@@ -1578,7 +1578,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
         let arm = Instant::now();
         s.attempt(|| r.arm(c, a, &base, true))?;
         let arm_us = arm.elapsed().as_micros();
-        // TODO(rusty-bends-overhaul): admit a whole bracketed round before the queue's last attempt, or retire all free slots.
+        // TODO(proof #1217): admit a whole bracketed round before the queue's last attempt, or retire all free slots.
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -1613,7 +1613,7 @@ fn adapter(family: &str) -> Result<(Check, Run), String> {
         _ => Err("unsupported Direct family".into()),
     }
 }
-// TODO(rusty-bends-overhaul): one single-device plan must fit before any weight upload.
+// TODO(proof #1217): one single-device plan must fit before any weight upload.
 fn budget(b: Budget) -> Result<u64, String> {
     let total = b.arena.checked_add(b.overhead).ok_or("memory overflow")?;
     if b.blocks == 0 || b.weights == 0 || b.weights > b.arena || total > b.usable {
@@ -1726,7 +1726,7 @@ pub fn command() -> Result<(), String> {
     };
     let count =
         (1..=c.session.rounds).try_fold(0, |sum, i| c.batch(i).map(|(_, v, _)| sum + v.len()))?;
-    // TODO(rusty-bends-overhaul): only a host check may substitute the advertised capacity for the owner's actual card limit.
+    // TODO(proof #1217): only a host check may substitute the advertised capacity for the owner's actual card limit.
     if mode == "check" {
         super::direct_hbm::assume(c.usable + super::direct_hbm::SCAL_OVERHEAD);
     }
@@ -1760,7 +1760,7 @@ pub fn command() -> Result<(), String> {
     result
 }
 
-// TODO(rusty-bends-overhaul): dropping a program returns all command pages before rebind.
+// TODO(proof #1217): dropping a program returns all command pages before rebind.
 pub(crate) fn check_pages(previous: &mut Option<usize>, free: usize) -> Result<(), String> {
     if *previous.get_or_insert(free) != free {
         return Err("command page count changed after program release".into());

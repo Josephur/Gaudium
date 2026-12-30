@@ -7,7 +7,7 @@
 use std::fmt;
 
 use gaudium_base::core::hbm::HbmLedgerGuard;
-use gaudium_base::verified::HbmCat;
+use gaudium_base::decisions::HbmCat;
 use gaudium_base::core::vdec::{
     plan_vdec_pool, VdecPoolPlanResult, VdecSlotError, VdecSlotGuard, VDEC_POOL_ALIGN_BYTES,
 };
@@ -308,7 +308,7 @@ impl MediaSurface {
 pub type HostDeviceMapper<'a> =
     &'a dyn Fn(*mut u8, usize) -> Result<(u64, UnmapHook), String>;
 
-/// Split HBM + Host-RAM media pool planned and guarded by `verified/vdec.bend`.
+/// Split HBM + Host-RAM media pool planned and guarded by `gaudium/decisions/src/vdec.rs`.
 #[derive(Debug)]
 pub struct SplitMediaPool {
     plan: VdecPoolPlanResult,

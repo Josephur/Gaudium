@@ -206,7 +206,7 @@ pub struct ParsedNemoParams {
 }
 
 /// Parses and validates a NemoChonk `params.json` string in Rattle with proven layer bounds.
-// TODO(rusty-bends-overhaul): no buffer is read past the lengths counted and bounded by `gr_nemochonk_params`.
+// TODO(proof #1217): no buffer is read past the lengths counted and bounded by `gr_nemochonk_params`.
 pub fn parse_params(json: &str, max_layers: u64) -> Result<ParsedNemoParams, String> {
     parse_params_inner(json.as_bytes(), true, Text::Checked(json), max_layers)
 }

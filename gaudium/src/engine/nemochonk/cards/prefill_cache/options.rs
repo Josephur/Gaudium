@@ -37,7 +37,7 @@ impl PrefillOptions {
         Self::from_env_with_default(false)
     }
 
-    // TODO(rusty-bends-overhaul): only a single lane on one card with V2 experts defaults to
+    // TODO(proof #1217): only a single lane on one card with V2 experts defaults to
     // masking: with 1,024 rows, or with a wider tile the engine takes by itself (up to 4,096 rows)
     // that keeps 1,024 rows resident for the rest of a prompt. No such load builds a program for
     // the last rows of a prompt. The scheduler and each worker use the same formats and tiles.
@@ -137,7 +137,7 @@ pub(super) struct Reordered {
 impl WaveOrder {
     /// `nodes`, whose edges are all written out, as this order issues them. Every order but
     /// the listed one adds a line to `done`.
-    // TODO(rusty-bends-overhaul): the result holds each node once, with the same predecessors.
+    // TODO(proof #1217): the result holds each node once, with the same predecessors.
     pub(super) fn issue(self, nodes: Vec<Node>, done: &mut Vec<Reordered>) -> Result<Vec<Node>, String> {
         if self == Self::Listed {
             return Ok(nodes);

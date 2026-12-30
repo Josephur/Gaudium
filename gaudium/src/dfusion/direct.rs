@@ -8,7 +8,7 @@ use crate::{
     model_spec::ModelFamily,
 };
 
-// TODO(rusty-bends-overhaul): every selected width fits the runner's verified
+// TODO(proof #1217): every selected width fits the runner's verified
 // block, including its anchor. Adaptive widths use a reproducible fixed exam.
 fn width(family: ModelFamily, seed: bool, widths: &[u64]) -> Result<u64, String> {
     use ModelFamily::*;
@@ -35,7 +35,7 @@ pub(super) fn admit(o: &mut Options, cfg: &EngineConfig) -> Result<Backend, Stri
     let seed = matches!(spec.method, SpecMethod::DFusion);
     let k = width(model.family, seed, &spec.draft_k)?;
     // The target's own engine settles the weight formats, so a head learns over each it loads.
-    // TODO(rusty-bends-overhaul): no format its engine refuses is admitted here. The binding of the
+    // TODO(proof #1217): no format its engine refuses is admitted here. The binding of the
     // saved head names the format, so a head learned over one never resumes over another.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     match model.family {
@@ -97,7 +97,7 @@ pub(super) fn admit_lanes(o: &mut Options, cfg: &EngineConfig) -> Result<Backend
     let model = crate::engine::model_spec(&cfg.model_dir)?;
     // The standalone batch tools can also run the K=0 owner with one lane.
     if !(1..=64).contains(&cfg.lanes)
-        || !matches!(cfg.kv_dtype, crate::verified::KvDtype::KvBf16)
+        || !matches!(cfg.kv_dtype, crate::decisions::KvDtype::KvBf16)
         || !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16)
         || cfg.spec.is_some()
     {

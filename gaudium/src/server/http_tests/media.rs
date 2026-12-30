@@ -1007,8 +1007,8 @@ mod cases {
         };
         // plain decode and the drafters that passed the vision suite on this (dense) family: the
         // server-wide tower
-        let card = crate::verified::VisDevice::VisCard;
-        let host = crate::verified::VisDevice::VisHost;
+        let card = crate::decisions::VisDevice::VisCard;
+        let host = crate::decisions::VisDevice::VisHost;
         for id in ["plain", "ds", "mtp", "block"] {
             assert_eq!(
                 vision_plan_of(&cfg, id, &dir, 262_144),
@@ -1462,7 +1462,7 @@ mod cases {
         for opts in [
             ModelRunOptions { cards: Some("auto".into()), ..Default::default() },
             ModelRunOptions { nemochonk_transport: Some(Default::default()), ..Default::default() },
-            ModelRunOptions { indexer_kv_dtype: Some(crate::verified::KvDtype::KvFp8), ..Default::default() },
+            ModelRunOptions { indexer_kv_dtype: Some(crate::decisions::KvDtype::KvFp8), ..Default::default() },
         ] {
             cfg.per_model = vec![(id.clone(), opts)];
             let error = images::Service::new(cfg.clone(), false).err().unwrap();

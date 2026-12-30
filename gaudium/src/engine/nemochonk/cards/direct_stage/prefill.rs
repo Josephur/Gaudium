@@ -10,13 +10,13 @@ use super::super::lossless::programs::compile_cached_prefill_program;
 /// the experts.
 const OTHER_LANE_RESERVE_PAGES: usize = AUTO_CACHE_RESERVE_PAGES as usize;
 
-// TODO(rusty-bends-overhaul): leave the compile watermark and the decode reserve
+// TODO(proof #1217): leave the compile watermark and the decode reserve
 // untouched. Additional lanes also need space for packed and per-lane programs.
 fn room_for_full_only(free: usize, lanes: usize) -> bool {
     free >= MIN_FREE_CMD_PAGES_FOR_COMPILE + if lanes == 1 { 4096 } else { OTHER_LANE_RESERVE_PAGES }
 }
 
-// TODO(rusty-bends-overhaul): select the unmasked program only for a full physical
+// TODO(proof #1217): select the unmasked program only for a full physical
 // tile and only on a cache hit. Never build the optional variant during a request.
 pub(super) fn select_prompt(
     key: PrefillProgramKey,
@@ -55,7 +55,7 @@ fn masked_prefill_uses_an_optional_program_only_for_resident_full_tiles() {
 
 // Both lanes' steady decode programs are already resident. For the shared masked width,
 // count the compile watermark inside the reserve instead of holding those pages twice.
-// TODO(rusty-bends-overhaul): leave at least the compile watermark plus 1,024 pages for new keys.
+// TODO(proof #1217): leave at least the compile watermark plus 1,024 pages for new keys.
 fn masked_pair_fits(free: usize) -> bool {
     free >= OTHER_LANE_RESERVE_PAGES.max(MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_024)
 }
@@ -74,7 +74,7 @@ fn masked_prefill_two_lanes_keep_room_for_decode() {
 /// command pages left. `floor` is what a build of the first lane asks for, `cost` what that build
 /// took for the same context length: a later lane has the same programs on other state, also where
 /// it takes most of them from its own shorter context length.
-// TODO(rusty-bends-overhaul): a lane behind the first builds only at a known cost, and only if
+// TODO(proof #1217): a lane behind the first builds only at a known cost, and only if
 // OTHER_LANE_RESERVE_PAGES beyond the compile watermark stay free after it.
 fn prewarm_fits(lane: usize, free: usize, floor: usize, cost: Option<usize>) -> bool {
     match (lane, cost) {
@@ -88,7 +88,7 @@ fn prewarm_fits(lane: usize, free: usize, floor: usize, cost: Option<usize>) -> 
 
 /// Builds with `donor` once. If that fails the donor goes back through `release` at once, so that
 /// whatever is evicted next to make room frees all its pages, and the next attempt builds alone.
-// TODO(rusty-bends-overhaul): no donor outlives a failed attempt, and each donated program is
+// TODO(proof #1217): no donor outlives a failed attempt, and each donated program is
 // released once, by its last holder.
 fn one_attempt<S, D, P, E>(
     donor: &mut Option<D>,
@@ -156,7 +156,7 @@ fn a_later_lane_is_prepared_only_with_room_to_spare() {
 
 // Share the first full tile's program with the next three. Two distinct large
 // programs plus their expert programs can force eviction during prewarm.
-// TODO(rusty-bends-overhaul): enlarge only the scan bound, never the live cursor, and stay within capacity.
+// TODO(proof #1217): enlarge only the scan bound, never the live cursor, and stay within capacity.
 pub(super) fn full_tile_bucket(rows: u32, bucket: u32, capacity: u32) -> u32 {
     if rows == 2_048 && bucket == 2_048 && capacity >= 8_192 {
         8_192
@@ -191,7 +191,7 @@ impl DirectStageBackend {
     /// Copies every non-zero GDP conv ring slot back to slot `0` via one on-card EDMA DAG so
     /// wide cached prefill segments (`prefill_cache`) always look up `conv_slot_in = 0` under
     /// `GAUDIUM_NEMO_PREFILL_BUCKETS=1`. No-op when all conv slots are already `0`.
-    // TODO(rusty-bends-overhaul): for every GDP block with `cur != 0`, `conv_slot(cur)` and
+    // TODO(proof #1217): for every GDP block with `cur != 0`, `conv_slot(cur)` and
     // `conv_slot(0)` are disjoint equal-size FP32 spans; copying them preserves bit-exact conv
     // state while keeping `PrefillProgramKey::conv_slot_in == 0`.
     pub(super) fn normalize_conv_slots_to_zero(&mut self, lane: usize) -> Result<(), String> {
@@ -615,7 +615,7 @@ impl DirectStageBackend {
         }
         // Beside a wider full tile the resident narrow width reads short prompts and the rest of
         // long ones. Its whole tiles get the same optional program, where the pool can spare it.
-        // TODO(rusty-bends-overhaul): the optional program of the narrow width is built only
+        // TODO(proof #1217): the optional program of the narrow width is built only
         // beside its resident masked one and never displaces a program.
         if let Some((rows, lengths)) = narrow.filter(|_| self.prefill_options.mask_tail && !self.checked_tiles()) {
             compiled_count += self.prewarm_prompt_width(rows, &lengths, true, true)?.0;
@@ -803,7 +803,7 @@ impl DirectStageBackend {
     ///
     /// Programs a step pushed out of the cache may get other route words when they are compiled
     /// again, so the pass then starts over: nothing it reads has been written yet.
-    // TODO(rusty-bends-overhaul): every program of a pass that writes its output belongs to the
+    // TODO(proof #1217): every program of a pass that writes its output belongs to the
     // same compilation as the one that wrote its route words.
     #[allow(clippy::too_many_arguments)]
     fn run_wide_moe_programs(
@@ -901,7 +901,7 @@ impl DirectStageBackend {
         };
 
         // Experts of a second width only take room that other prompt programs give up.
-        // TODO(rusty-bends-overhaul): `Beside` releases no expert and no decode program.
+        // TODO(proof #1217): `Beside` releases no expert and no decode program.
         if keep == Keep::Beside {
             let gone = Released::default();
             let made = gone.behind(reclaim_prefill_only_for_pool_pin(
@@ -995,7 +995,7 @@ impl DirectStageBackend {
     }
 
     /// Physical program width. All positions and transport lengths stay logical.
-    // TODO(rusty-bends-overhaul): padding fits the same border bank and never applies to a writing step.
+    // TODO(proof #1217): padding fits the same border bank and never applies to a writing step.
     pub(super) fn prompt_width(&self, rows: u32, offset: u32, class: ExpertClass) -> u32 {
         if self.prefill_options.mask_tail && class == ExpertClass::Reading && rows > 16 {
             masked_width(rows, self.arena.border_rows.saturating_sub(offset))
@@ -1351,7 +1351,7 @@ impl DirectStageBackend {
         if is_last_stage {
             // Read `last_head` (`s_h1`, `s_l1` at start of `block_work`) FIRST before online MTP
             // priming reuses `block_work` while `s_hall` (strictly before `block_work`) stays live.
-            // TODO(rusty-bends-overhaul): `s_h1`/`s_l1` downloads complete before `prime_mtp_from_hbm`
+            // TODO(proof #1217): `s_h1`/`s_l1` downloads complete before `prime_mtp_from_hbm`
             // writes `block_work`, and `s_hall` is strictly disjoint from `block_work`.
             let mut last_row_h: Option<Vec<u16>> = None;
             if let Some((s_h1, s_l1)) = last_head {
@@ -1421,7 +1421,7 @@ impl DirectStageBackend {
     }
 }
 
-// TODO(rusty-bends-overhaul): a canonical bucket covers all real rows without crossing a border.
+// TODO(proof #1217): a canonical bucket covers all real rows without crossing a border.
 pub(in crate::engine::nemochonk::cards) fn masked_width(rows: u32, capacity: u32) -> u32 {
     CANONICAL_WIDE_PREFILL_BUCKETS
         .iter()

@@ -70,7 +70,7 @@ pub(super) struct Loads {
     asks: u64,
 }
 
-// TODO(rusty-bends-overhaul): at most one load is active, and it is the one of the model the
+// TODO(proof #1217): at most one load is active, and it is the one of the model the
 // slot is loading.
 impl Loads {
     pub(super) fn ask(&mut self, model: usize, by: By, client: Option<&str>) {
@@ -80,7 +80,7 @@ impl Loads {
     }
 
     /// Somebody asks for `model` by hand.
-    // TODO(rusty-bends-overhaul): an ask of the start is noted only while its load stands.
+    // TODO(proof #1217): an ask of the start is noted only while its load stands.
     pub(super) fn picked(&mut self, model: usize) {
         if self.start != Some(model) {
             self.withdraw_start();

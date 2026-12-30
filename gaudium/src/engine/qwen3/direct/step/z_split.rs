@@ -16,7 +16,7 @@ pub(super) struct Bindings {
 
 impl Bindings {
     /// The split of the projections of these sizes, or none for a model of other sizes.
-    // TODO(rusty-bends-overhaul): only the two named consumers may read a split projection.
+    // TODO(proof #1217): only the two named consumers may read a split projection.
     pub(super) fn checked(
         nodes: &[NodeIoView<'_>],
         t: u32,
@@ -103,7 +103,7 @@ impl Bindings {
     }
 }
 
-// TODO(rusty-bends-overhaul): dense QKV and Z subspans partition the old scratch without padding.
+// TODO(proof #1217): dense QKV and Z subspans partition the old scratch without padding.
 fn split_span(s: Span, rows: u32, z: bool) -> Result<Span> {
     let row_bytes = 2 * u64::from(rows);
     if s.bytes() != row_bytes * u64::from(TOTAL) || !s.address().is_multiple_of(128) {

@@ -46,7 +46,7 @@ pub(super) fn req_pos_u64(v: &JsonValue, key: &str, ctx: &str) -> Result<u64, Sp
 }
 
 /// A count of layers that sizes lists and ends loops: at least one, and within the bound of every model file.
-// TODO(rusty-bends-overhaul): the layers of the encoder and of the MTP drafter are counted by this, before
+// TODO(proof #1217): the layers of the encoder and of the MTP drafter are counted by this, before
 // anything is kept per layer. Those of the trunk are as many as the pattern has symbols.
 pub(super) fn req_layers(v: &JsonValue, key: &str, ctx: &str) -> Result<u64, SpecError> {
     Ok(checked_layers(&format!("{ctx}.{key}"), req_pos_u64(v, key, ctx)?)?)

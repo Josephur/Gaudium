@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
-use crate::verified::{vis_plan_raise, vis_request_tokens};
+use crate::decisions::{vis_plan_raise, vis_request_tokens};
 use crate::vision::mrope::expand_image_pads;
 use crate::vision::preprocess::{prepare_image, PreparedImage, RgbImage};
 use crate::vision::{VisionReport, VisionSpec};
@@ -152,7 +152,7 @@ pub fn expand_requests(
 /// Plans the tower for the images of several requests of one run: its largest image (or the
 /// larger explicit patch cap), the image tokens of the request that holds the most, and a
 /// recipe for every image size. The counts and the plan are the verified
-/// `vis_request_tokens` / `vis_plan_raise` (`verified/vision_budget.bend`).
+/// `vis_request_tokens` / `vis_plan_raise` (`gaudium/decisions/src/vision_budget.rs`).
 pub fn configure_requests(requests: &[&CliImages], cfg: &mut EngineConfig, max_patches: u64) {
     let mut ns: Vec<u64> = Vec::new();
     let (mut patches, mut tokens) = (max_patches, 0u64);
@@ -224,7 +224,7 @@ fn timing_line(tag: &str, r: &GenReport) -> String {
 /// must give the tokens it gives on an engine that never saw an image. Each run prints its
 /// tokens as `REPEAT<n> TOKENS:` / `AFTER TOKENS:` lines. All of them generate freely: a forced
 /// reference belongs to the first request alone. Returns whether a cancellation ended them early.
-// TODO(rusty-bends-overhaul): no request made here carries forced tokens, and none starts after a
+// TODO(proof #1217): no request made here carries forced tokens, and none starts after a
 // cancelled one.
 pub fn run_extra_requests(
     engine: &mut dyn GenEngine,

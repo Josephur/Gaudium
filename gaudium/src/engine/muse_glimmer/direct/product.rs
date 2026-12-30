@@ -142,7 +142,7 @@ impl Dense {
 
     /// Whether a product may have these rows: up to `few`, those of the drafted steps of up to sixteen
     /// lanes, or those of a prompt tile.
-    // TODO(rusty-bends-overhaul): a row of a dense product does not depend on how many rows share it, for
+    // TODO(proof #1217): a row of a dense product does not depend on how many rows share it, for
     // every height accepted here (`direct_dense`: 1..=256 rows, and whole panels).
     fn takes_rows(self, few: u32) -> bool {
         (1..=few).contains(&self.m) || self.m <= MAX_JOINT_ROWS && self.m.is_multiple_of(ROWS) && self.m > 0 || self.m == PREFILL_ROWS
@@ -151,7 +151,7 @@ impl Dense {
     fn validate_shape(self) -> Result<()> {
         match self.kind {
             Format::Bf16Nk => {
-                // TODO(rusty-bends-overhaul): BF16 dense projections cover 1..=64 lanes or PREFILL_ROWS.
+                // TODO(proof #1217): BF16 dense projections cover 1..=64 lanes or PREFILL_ROWS.
                 if self.batches != 1 || !self.takes_rows(64) {
                     return Err(format!("unsupported Muse Glimmer Bf16Nk shape {self:?}").into());
                 }
@@ -171,7 +171,7 @@ impl Dense {
                 }
             }
             Format::Fp8Nk => {
-                // TODO(rusty-bends-overhaul): FP8 projections cover exactly the target's
+                // TODO(proof #1217): FP8 projections cover exactly the target's
                 // dense matrices (never the BF16 readout) at 1..=64 or PREFILL_ROWS rows, and blocks of
                 // PF_MLP_BLOCK columns of the MLP's.
                 if self.batches != 1 || !self.takes_rows(64) {
@@ -205,7 +205,7 @@ impl Dense {
                 }
             }
             Format::DraftFp8Nk => {
-                // TODO(rusty-bends-overhaul): drafter FP8 projections cover only the 16-row draft
+                // TODO(proof #1217): drafter FP8 projections cover only the 16-row draft
                 // pass (`o_proj`, MLP, and the drafter-only FP8 `lm_head`), never the target readout.
                 if self.batches != 1 || !self.takes_rows(16) || self.m == PREFILL_ROWS {
                     return Err(format!("unsupported DFlash2 FP8 draft shape {self:?}").into());

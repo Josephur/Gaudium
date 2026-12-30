@@ -198,7 +198,7 @@ impl RopeScaling {
     }
 
     /// The setting of [`Self::words`] (`None`: no such setting).
-    // TODO(rusty-bends-overhaul): the worker runs exactly the positions its parent planned.
+    // TODO(proof #1217): the worker runs exactly the positions its parent planned.
     pub fn of_words([kind, factor]: [u64; 2]) -> Option<Self> {
         match (kind, f64::from_bits(factor)) {
             (0, _) => Some(Self::Auto),
@@ -454,7 +454,7 @@ impl RopeRows {
     /// write returned; a failed write leaves it to be written again. Returns the rows written. Pictures of a `request` with a number
     /// (not 0) are written once: the blocks that hold them stay as they are until another request
     /// takes them.
-    // TODO(rusty-bends-overhaul): two requests with pictures never have the same number.
+    // TODO(proof #1217): two requests with pictures never have the same number.
     pub fn update_of(
         &mut self,
         request: u64,

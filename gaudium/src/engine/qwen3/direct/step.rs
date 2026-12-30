@@ -201,7 +201,7 @@ fn element(g: &GraphBuilder, v: &TensorView<'_>) -> Result<Element> {
         _ => return Err(format!("invalid element {}", v.name).into()),
     })
 }
-// TODO(rusty-bends-overhaul): a call takes the one catalog program whose signature it meets; when
+// TODO(proof #1217): a call takes the one catalog program whose signature it meets; when
 // one without extent dimensions and others with them meet it, the one without them. Only where
 // none is listed, its rule gives the program for the call's own shapes.
 fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> {
@@ -339,7 +339,7 @@ struct Lower<'a> {
     experts: Vec<experts::Waiting>,
 }
 impl Lower<'_> {
-    // TODO(rusty-bends-overhaul): a fused quantizer only consumes the two
+    // TODO(proof #1217): a fused quantizer only consumes the two
     // bare products of this layer. All replaced BF16 temporaries must be
     // private to this chain. Preserve the original rounding after each op.
     /// A 512-row paged FP8 prompt tile whose row-wise steps can be halved.
@@ -354,7 +354,7 @@ impl Lower<'_> {
     /// Whether `n` starts the next program of a wide tile that routes experts. The matrix engines
     /// take the recurrence of such a tile as batched products, which the SDK keeps out of a program
     /// with experts. A recurrent layer stays whole from its projection on (`order::schedule_gates`).
-    // TODO(rusty-bends-overhaul): no program holds both batched products and routed experts.
+    // TODO(proof #1217): no program holds both batched products and routed experts.
     fn other_pipeline(&self, n: &NodeIoView<'_>) -> bool {
         if u64::from(self.v.t) < direct_gdn::WIDE || self.v.layout.geom.experts == 0 {
             return false;
@@ -568,7 +568,7 @@ impl Lower<'_> {
     }
     /// The attention prep of a tile of packed texts: a row's position comes from its own text, its
     /// key and value go to the tile's row of the first page, and the rest of the view is zeroed.
-    // TODO(rusty-bends-overhaul): the page is private to the tile while it runs: it writes every
+    // TODO(proof #1217): the page is private to the tile while it runs: it writes every
     // key the tile's scores read, so no key of an earlier text is ever read.
     fn packed_prep(&mut self, guid: &str, mut args: Vec<Arg<'_>>) -> Result<()> {
         let keys = self.v.keys();
@@ -580,7 +580,7 @@ impl Lower<'_> {
     }
     /// The probabilities of a tile of packed texts, by one launch for every two K/V heads: those of
     /// the first heads run while the matrix engines still score the last ones.
-    // TODO(rusty-bends-overhaul): the launches cover every K/V head once, each with its own part of
+    // TODO(proof #1217): the launches cover every K/V head once, each with its own part of
     // the scores, the probabilities and the statistics.
     fn packed_softmax(&mut self, params: &[u32], args: &[Arg<'_>]) -> Result<()> {
         let heads = args[0].dims[2];
@@ -672,7 +672,7 @@ impl Lower<'_> {
             }
         }
         if self.v.shortlist && n.guid == "gaudium_df_topk1" {
-            // TODO(rusty-bends-overhaul): the top-k reader and its only producer
+            // TODO(proof #1217): the top-k reader and its only producer
             // have the same tight row stride, including the final proposal.
             let rows = self.v.layout.geom.draft_rows;
             let arg = args.first_mut().ok_or("missing proposal logits")?;
@@ -751,7 +751,7 @@ impl Lower<'_> {
     /// The convolution of a recurrent layer in a whole step: with both sides of the kept rows, and the
     /// word that says which row of which side it goes on behind, in place of the side read and the
     /// side written. The step is then the same program in either direction.
-    // TODO(rusty-bends-overhaul): the operand is exactly the side the step would read and the one it
+    // TODO(proof #1217): the operand is exactly the side the step would read and the one it
     // would write, and no other call of the program has a byte of it.
     fn either_side(&mut self, n: &NodeIoView<'_>, params: &[u32], mut args: Vec<Arg<'_>>) -> Result<()> {
         let name = n.name;
@@ -787,7 +787,7 @@ impl Lower<'_> {
     /// The front end of a target layer's attention over K/V rows that hold every head: the queries of
     /// the tile's products, in the numbers and the unit of the load's attention, and the keys and
     /// values of its tokens at their positions in the layer's caches.
-    // TODO(rusty-bends-overhaul): the two stores address the whole extent of the layer's own caches
+    // TODO(proof #1217): the two stores address the whole extent of the layer's own caches
     // and nothing else, and every program of a load writes them in the same numbers.
     fn front(&mut self, name: &str, mut args: Vec<Arg<'_>>) -> Result<()> {
         let (l, t) = (self.v.layout, self.v.t);
@@ -824,7 +824,7 @@ impl Lower<'_> {
         };
         q.elem = Operand::Output(a.numbers.query());
         q.dims = vec![(joint * width).try_into()?, a.rows(t).try_into()?];
-        // TODO(rusty-bends-overhaul): with FP8 K/V every program reads the layer's own scale table, so
+        // TODO(proof #1217): with FP8 K/V every program reads the layer's own scale table, so
         // all its keys and queries share one pair of multipliers.
         if l.kv8() {
             let table = self.v.part(&format!("L{layer}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), super::layout::KV8_TABLE)?;
@@ -841,7 +841,7 @@ impl Lower<'_> {
     /// The attention of a target layer between its front and back ends: the scores of every head,
     /// their probabilities, the values and the fold, and which calls each of the graph's four nodes
     /// `group` became. `fold` are the parameters of the last of them.
-    // TODO(rusty-bends-overhaul): no other node reads what the four hand to each other.
+    // TODO(proof #1217): no other node reads what the four hand to each other.
     fn attention(&mut self, layer: usize, group: &[NodeIoView<'_>], fold: &[u32]) -> Result<[std::ops::Range<usize>; 4]> {
         let (l, t) = (self.v.layout, self.v.t);
         let a = l.attend();
@@ -917,7 +917,7 @@ impl Lower<'_> {
         self.kernel(x.guid, &x.params, &args)
     }
 
-    // TODO(rusty-bends-overhaul): strict SSA steering at L{sl}_out — every output span is written
+    // TODO(proof #1217): strict SSA steering at L{sl}_out — every output span is written
     // once; L{sl}_out holds the unsteered residual, #steer_out holds the steered residual, and the
     // downstream next_h / next_h_f8 outputs receive the exact RMSNorm of #steer_out.
     fn steered_add_norm(&mut self, guid: &str, params: &[u32], args: &[Arg<'_>]) -> Result<()> {
@@ -1061,7 +1061,7 @@ impl Lower<'_> {
         } else {
             c
         };
-        // TODO(rusty-bends-overhaul): limit only the proposal projection.
+        // TODO(proof #1217): limit only the proposal projection.
         // All target rows, including verification, still use the full head.
         let small = self.v.shortlist && y.name == "blk_logits";
         let (cols, b, raw, c) = if small {
@@ -1276,7 +1276,7 @@ pub(super) struct Compiled {
 impl Compiled {
     /// Whether a run completed every descriptor of the program, the routed ones by their words.
     /// The firmware skips the slots of a list that a route table leaves empty.
-    // TODO(rusty-bends-overhaul): no run counts as done with a descriptor missing, or skipped or
+    // TODO(proof #1217): no run counts as done with a descriptor missing, or skipped or
     // routed where the program has a plain one.
     pub(super) fn check(&self, r: &RunReport) -> Result<()> {
         let routed = match self.pass {
@@ -1336,14 +1336,14 @@ impl Section {
         Self { order: GateOrder::default(), name, calls, edges, reuse, cost: vec![], list: false, pass: None }
     }
     /// This program with the calls of `next` behind its own. Neither rewrites scratch.
-    // TODO(rusty-bends-overhaul): every call and edge of the two is in the result once.
+    // TODO(proof #1217): every call and edge of the two is in the result once.
     pub(super) fn append(&mut self, next: Self) {
         debug_assert!([&*self, &next].iter().all(|p| p.reuse.is_empty() && p.cost.is_empty() && p.pass.is_none()));
         let by = self.calls.len();
         self.calls.extend(next.calls);
         self.edges.extend(next.edges.into_iter().map(|(a, b)| (a + by, b + by)));
     }
-    // TODO(rusty-bends-overhaul): compare every input to ordered() before
+    // TODO(proof #1217): compare every input to ordered() before
     // sharing a prepared section. Callers use a single immutable library
     // and session. A slot then identifies code, grid and scalar values.
     pub(super) fn identical(&self, other: &Self) -> bool {
@@ -1379,7 +1379,7 @@ impl Section {
     }
 
     /// The same program with each of its kernels in the slot `to` gives it.
-    // TODO(rusty-bends-overhaul): a kernel in its new slot is the one the call was made with.
+    // TODO(proof #1217): a kernel in its new slot is the one the call was made with.
     pub(super) fn moved(&self, to: impl Fn(Slot) -> Result<Slot>) -> Result<Self> {
         let call = |c: &Call| Ok::<_, Box<dyn std::error::Error>>(match c {
             Call::Project(op) => Call::Project(op.clone()),
@@ -1428,7 +1428,7 @@ impl Section {
     }
     /// The address ranges of the buffers its calls read, and of those they write. A routed product has
     /// weights and activations alone, which no tile leaves for the next.
-    // TODO(rusty-bends-overhaul): every buffer of the recurrent state and of the caches is among them.
+    // TODO(proof #1217): every buffer of the recurrent state and of the caches is among them.
     pub(super) fn uses(&self, lib: &Library) -> Result<crate::engine::multi_card::rotation::Uses> {
         let mut all: crate::engine::multi_card::rotation::Uses = Default::default();
         for call in &self.calls {
@@ -1505,7 +1505,7 @@ impl Section {
         Ok(nodes)
     }
     fn prepare(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<PreparedDag> {
-        // TODO(rusty-bends-overhaul): a program that routes experts rewrites no scratch, and none of
+        // TODO(proof #1217): a program that routes experts rewrites no scratch, and none of
         // its completion windows overflows. (Any other is split into windows, on either owner.)
         let routes = self.routed() > 0;
         if routes && !self.reuse.is_empty() {
@@ -1608,7 +1608,7 @@ pub(super) fn lower(
             }
         }
         // An FP8 bank has no slice for the feed-forward block of a layer that stays in BF16.
-        // TODO(rusty-bends-overhaul): every layer writes each of its sites once, and a layer writes
+        // TODO(proof #1217): every layer writes each of its sites once, and a layer writes
         // one site less than the others only if its own feed-forward weights are BF16.
         let mut kept = 0;
         for w in nodes.iter().filter(|_| bank.fp8()).flat_map(|n| &n.inputs) {
@@ -1704,7 +1704,7 @@ pub(super) fn lower(
                 u32::from_le_bytes(b)
             })
             .collect();
-        // TODO(rusty-bends-overhaul): an image replaces the gathered
+        // TODO(proof #1217): an image replaces the gathered
         // embeddings after the first drain. Drafting observes committed
         // target choices after the last target window has drained.
         let grouping = if v.local.is_some() || (v.pair && v.t == 512) {
@@ -1761,7 +1761,7 @@ pub(super) fn lower(
             first = j;
         }
         let start = l.calls.len();
-        // TODO(rusty-bends-overhaul): the only read of the BF16 output
+        // TODO(proof #1217): the only read of the BF16 output
         // is the immediately following cast, using this layer's scalar.
         let one = n.guid == GDN_ONE;
         if (one || n.guid == "gaudium_gdn_post")
@@ -1805,7 +1805,7 @@ pub(super) fn lower(
         }
         // The input norm of plain weights comes as a norm by ones and a product by the weight. The
         // norm takes the weight itself, as the fused norms of the later layers do.
-        // TODO(rusty-bends-overhaul): the two values between the three nodes have no other reader.
+        // TODO(proof #1217): the two values between the three nodes have no other reader.
         if n.name == "L0_h_norm" && n.inputs.get(1).is_some_and(|w| w.name == "norm_ones") {
             let group = nodes.get(j..j + 3).ok_or("short input norm")?;
             let ([_, ones], [y, _], [w], [w2], [p, q], [out]) = (
@@ -1955,9 +1955,9 @@ pub(super) fn lower(
             return Err(format!("oversized section {} {}", p.name, p.len()).into());
         }
     }
-    // TODO(rusty-bends-overhaul): the block starts at df_ids in the program of its own width.
+    // TODO(proof #1217): the block starts at df_ids in the program of its own width.
     // The cuts of split rings occur strictly after the start of the block.
-    // TODO(rusty-bends-overhaul): a seed program holds target sections only.
+    // TODO(proof #1217): a seed program holds target sections only.
     if target && v.layout.seed {
         if parts
             .iter()
@@ -1973,7 +1973,7 @@ pub(super) fn lower(
             return Err("unexpected order of the drafter's sections".into());
         }
     } else if v.own.is_some() {
-        // TODO(rusty-bends-overhaul): the context pass is the first part, the block all behind it.
+        // TODO(proof #1217): the context pass is the first part, the block all behind it.
         let shape = parts.split_last().is_some_and(|(head, before)| head.is_readout() && before.iter().map(|p| &*p.name).take(2).eq(["ctx_concat", "df_ids"]));
         if !shape {
             return Err("unexpected order of a lane's drafter".into());
@@ -2031,7 +2031,7 @@ pub(super) fn lower(
 /// The sections of the drafter at the end of a program of `t` rows, before its readout: its context
 /// pass at every width but the first, and the parts of its block at a verify width, which the
 /// program of the block's own width runs apart from the context.
-// TODO(rusty-bends-overhaul): `lower` cuts a program at exactly these names.
+// TODO(proof #1217): `lower` cuts a program at exactly these names.
 pub(super) fn draft_sections(geom: &Geometry, t: u32) -> Vec<String> {
     let mut out = vec![];
     if t > 1 && geom.draft_layers > 0 {

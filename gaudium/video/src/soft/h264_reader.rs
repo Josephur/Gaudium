@@ -278,7 +278,7 @@ struct Reader<'a, C> {
 ///
 /// The work is bounded by the time limit, by the size of the picture, and by the data: a macroblock
 /// that ends past the end of the data is the last one that is looked at.
-// TODO(rusty-bends-overhaul): a slice that passes uses only contexts 0 to 459, ends where its data
+// TODO(proof #1217): a slice that passes uses only contexts 0 to 459, ends where its data
 // ends, and holds only macroblocks of the picture.
 pub(crate) fn slice(
     data: &[u8],

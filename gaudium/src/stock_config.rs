@@ -15,7 +15,7 @@ const CHOSEN: [&str; 4] = [NAMED, "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static WRITTEN: OnceLock<PrivateDir> = OnceLock::new();
 
-// TODO(rusty-bends-overhaul): a configuration or an image folder that is set, even to nothing, is never replaced.
+// TODO(proof #1217): a configuration or an image folder that is set, even to nothing, is never replaced.
 fn chosen(get: impl Fn(&str) -> Option<OsString>) -> bool {
     CHOSEN.into_iter().any(|name| get(name).is_some())
 }

@@ -1,7 +1,7 @@
 //! PDF objects and their syntax (ISO 32000-1, section 7.2 and 7.3): the lexer and the object
 //! parser shared by the file reader, content streams and CMaps.
 //!
-//! Every recursion is bounded through the verified core (`pdf_below`), and the parser never
+//! Every recursion is bounded through the decision crate (`pdf_below`), and the parser never
 //! indexes past its slice: a truncated or corrupt file ends in an `Err`, never in a panic.
 //!
 //! Every lexer is given a room for the memory its objects may take (an estimate: the bytes of
@@ -214,7 +214,7 @@ impl<'a> Lexer<'a> {
 
     /// The memory the objects read so far take.
     pub fn spent(&self) -> u64 {
-        gaudium_base::verified::pdf_budget_spent(self.from, self.mem.used())
+        gaudium_base::decisions::pdf_budget_spent(self.from, self.mem.used())
     }
 
     /// Starts the count again from (a copy of) `mem`, the document's budget as it is now: the
@@ -281,7 +281,7 @@ impl<'a> Lexer<'a> {
     /// The next token. `ops`: bare keywords are operators (content streams, CMaps) instead of
     /// an error. `None` at the end of the data.
     pub fn token(&mut self, depth: u64, ops: bool) -> Result<Option<Token>, Fail> {
-        if !gaudium_base::verified::pdf_below(depth, MAX_NEST) {
+        if !gaudium_base::decisions::pdf_below(depth, MAX_NEST) {
             return Err(Fail::damaged(format!(
                 "objects nested more than {MAX_NEST} deep"
             )));

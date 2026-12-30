@@ -11,7 +11,7 @@ use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::synapse::recipe_cache::Sha256;
 use crate::synapse::upload::ChunkHeads;
-use crate::verified::LookupMode;
+use crate::decisions::LookupMode;
 
 /// The configuration of the 27B model's DSpine drafter.
 pub(crate) const DSPINE_27B: &str = r#"{
@@ -425,7 +425,7 @@ fn a_full_vocabulary_readout_reads_the_matrix_itself_and_a_subset_a_copy() {
 
 #[test]
 fn draft_readout_rows_follow_the_request_and_the_fp8_copy() {
-    use crate::verified::{ds_draft_mapped, ds_draft_rows};
+    use crate::decisions::{ds_draft_mapped, ds_draft_rows};
     let v = 248_320u64;
     // no subset asked: every row with an FP8 copy of the readout, the plain readout without
     assert_eq!(ds_draft_rows(0, v, true), v);

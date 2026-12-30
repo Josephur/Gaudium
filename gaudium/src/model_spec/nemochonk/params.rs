@@ -246,7 +246,7 @@ pub(super) fn parse_params_in_rust(params_json: &str) -> Result<ParsedParams, Sp
     )?;
 
     let dim = req_pos_u64(root, "dim", "params.json")?;
-    // TODO(rusty-bends-overhaul): trunk n_layers is bounded by MAX_LAYERS before hybrid pattern expansion.
+    // TODO(proof #1217): trunk n_layers is bounded by MAX_LAYERS before hybrid pattern expansion.
     let n_sublayers = usize::try_from(req_layers(root, "n_layers", "params.json")?)
         .map_err(|_| SpecError("params.json.n_layers overflows usize".into()))?;
     let head_dim = req_pos_u64(root, "head_dim", "params.json")?;

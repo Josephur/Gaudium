@@ -35,7 +35,7 @@ pub(super) const END: Duration = Duration::from_secs(30);
 
 /// Waits for `thread`, which only asks the drive and has memory of its own, but no longer than `most`. One
 /// that hangs is left alone; whether it ended.
-// TODO(rusty-bends-overhaul): a thread left alone holds neither the card nor memory that a copy of the
+// TODO(proof #1217): a thread left alone holds neither the card nor memory that a copy of the
 // card uses.
 pub(super) fn end_of(thread: JoinHandle<()>, most: Duration) -> bool {
     end_of_with_clock(thread, most, Instant::now, std::thread::sleep)
@@ -69,7 +69,7 @@ pub(super) struct ReadSpeed {
 
 impl ReadSpeed {
     /// Adds what a load like this one measured before (`text`), older than all that is there.
-    // TODO(rusty-bends-overhaul): never more than [`SEEN`], and none measured since goes for one.
+    // TODO(proof #1217): never more than [`SEEN`], and none measured since goes for one.
     fn recall(&self, text: &str) {
         let line = |l: &str| {
             let mut n = l.split(' ').map(|n| n.parse::<u64>().ok());
@@ -130,7 +130,7 @@ impl ReadSpeed {
 
 /// Whether to go on waiting for a file on which the drive has spent `now`, with `left` bytes of it to come
 /// (`None`: not known yet) and `lately` in the last moment, when its rows take `read` to read.
-// TODO(rusty-bends-overhaul): never no before a moment has passed; always no once a moment brought nothing
+// TODO(proof #1217): never no before a moment has passed; always no once a moment brought nothing
 // while something is to come.
 fn go_on(now: Duration, left: Option<u64>, lately: u64, read: Duration) -> bool {
     let moment = read / MOMENT;
@@ -192,7 +192,7 @@ pub(super) struct Drive {
 
 /// One end of the pair of a thread that reads a file and the one who waits for it: the second to go finds
 /// the first gone. While the waiting one alone is gone the thread counts as `hanging`.
-// TODO(rusty-bends-overhaul): the count is that of the threads that run with nobody waiting for them.
+// TODO(proof #1217): the count is that of the threads that run with nobody waiting for them.
 struct End {
     one_gone: Arc<Mutex<bool>>,
     waits: bool,
@@ -270,7 +270,7 @@ impl Incoming {
     }
 
     /// Whether to go on waiting ([`go_on`]) after `waited` for the block that is outstanding; if not, why.
-    // TODO(rusty-bends-overhaul): time in which nobody waits and no block is read counts for nothing.
+    // TODO(proof #1217): time in which nobody waits and no block is read counts for nothing.
     fn worth(&mut self, waited: Duration, read: Duration) -> std::result::Result<(), Fault> {
         let (now, moment) = (self.spent + waited, read / MOMENT);
         while self.came.front().is_some_and(|c| c.0 + moment < now) {
@@ -291,7 +291,7 @@ impl Incoming {
     }
 
     /// What comes next, as long as that is worth waiting for: reading the prompt takes `read`.
-    // TODO(rusty-bends-overhaul): it waits no longer than a moment for a part.
+    // TODO(proof #1217): it waits no longer than a moment for a part.
     fn next(&mut self, read: Duration, gone: &dyn Fn() -> bool) -> std::result::Result<Part, Fault> {
         let (began, nap) = (self.clock.now(), (read / MOMENT / 4).clamp(Duration::from_micros(200), Duration::from_millis(20)));
         loop {
@@ -338,7 +338,7 @@ pub(super) struct Offer {
 impl Offer {
     /// Passes the file on to `card`, block by block, as long as that is worth it ([`Fault::Slow`]). What
     /// `card` got by the time of an error is a true part of the file from its start on.
-    // TODO(rusty-bends-overhaul): `Ok` only behind the last block's checksum, and no block after an `Err`.
+    // TODO(proof #1217): `Ok` only behind the last block's checksum, and no block after an `Err`.
     pub(super) fn copy(mut self, card: &mut dyn Card, gone: &dyn Fn() -> bool) -> std::result::Result<PathBuf, Fault> {
         for block in std::mem::take(&mut self.first) {
             card.write(&block).map_err(Fault::Card)?;
@@ -378,7 +378,7 @@ impl Drive {
 
     /// A thread of its own asks the drive for the names of the files and the speeds measured before: the
     /// caller has the card open. After `most` it goes on without them; they count from when they come.
-    // TODO(rusty-bends-overhaul): it returns after `most`, whatever the drive does.
+    // TODO(proof #1217): it returns after `most`, whatever the drive does.
     fn within(stores: Vec<Store>, most: Duration) -> Self {
         let own = Self { clock: Clock::of(&stores), stores: Arc::new(stores), speed: Arc::default(), hanging: Arc::default(), owed: Arc::default(), aside: Arc::default() };
         own.aside(|own| {
@@ -413,7 +413,7 @@ impl Drive {
     }
 
     /// Lets a thread ask the drive for something no request waits for; not when one still does.
-    // TODO(rusty-bends-overhaul): at most one such thread runs, whatever the drive does.
+    // TODO(proof #1217): at most one such thread runs, whatever the drive does.
     fn aside(&self, job: impl FnOnce(&Self) + Send + 'static) {
         if self.aside.swap(true, Relaxed) {
             return;
@@ -431,7 +431,7 @@ impl Drive {
     /// Whether a file can serve `prompt` past `above` rows, as far as this program knows without asking the
     /// drive. If not, the files are listed again beside the request: another process may have written one,
     /// which serves the next.
-    // TODO(rusty-bends-overhaul): it waits for no thread.
+    // TODO(proof #1217): it waits for no thread.
     pub(super) fn may_have(&self, form: usize, prompt: &[i32], above: u64, tile: u64) -> bool {
         let last = (prompt.len() as u64).saturating_sub(1) / tile.max(1) * tile.max(1);
         let Some(store) = self.stores.get(form).filter(|_| last > above) else { return false };
@@ -444,7 +444,7 @@ impl Drive {
 
     /// Whether the drive has given back every thread that nobody waits for any more. One request waits a
     /// moment for that; the ones behind it do not wait at all until it has.
-    // TODO(rusty-bends-overhaul): between two times without such a thread one request waits, for a moment.
+    // TODO(proof #1217): between two times without such a thread one request waits, for a moment.
     fn answers(&self, moment: Duration, gone: &dyn Fn() -> bool) -> bool {
         let began = self.clock.now();
         while self.hanging.load(Relaxed) > 0 {

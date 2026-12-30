@@ -55,7 +55,7 @@ impl Tile<'_> {
         u64::from(self.d) * u64::from(self.s) * 2
     }
 
-    // TODO(rusty-bends-overhaul): the pieces of a buffer are equal, disjoint and cover it.
+    // TODO(proof #1217): the pieces of a buffer are equal, disjoint and cover it.
     fn piece(&self, full: Span, i: u32) -> Result<Span, String> {
         let (n, bytes) = (u64::from(self.pieces), full.bytes());
         if i >= self.pieces || !bytes.is_multiple_of(n) {
@@ -79,7 +79,7 @@ const fn staged(full: Span, piece: Span, kind: Element) -> Staged {
 
 /// `body` once for each piece. With `cursor` the position the kernels read moves with the pieces and
 /// is back at the start of the tile afterwards.
-// TODO(rusty-bends-overhaul): pass i reads piece i of every input, writes piece i of every output and
+// TODO(proof #1217): pass i reads piece i of every input, writes piece i of every output and
 // sees position cursor + i * 1024; after the last pass the cursor is the one the tile started with.
 fn split_loop(tile: &Tile, into: &[Staged], out: &[Staged], cursor: bool, body: Vec<PlannedPrefillDag>) -> Result<PlannedPrefillDag, String> {
     let line = |i: u32| SplitCopySpec { src: tile.ctrl.s_chunk_cur_lines[i as usize], dst: tile.ctrl.s_cur_line, kind: Element::F32 };
@@ -113,7 +113,7 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    // TODO(rusty-bends-overhaul): the parts are disjoint and inside `block_work`.
+    // TODO(proof #1217): the parts are disjoint and inside `block_work`.
     pub(super) fn take(block_work: Span, d: u32, s: u32, topk: u32) -> Result<Self, String> {
         let mut sc = ScratchBump::new(block_work);
         Ok(Self {
@@ -168,7 +168,7 @@ pub(super) fn emit_gdp_loop(
 }
 
 /// A pass must leave the recurrent state where the next one, with the same addresses, looks for it.
-// TODO(rusty-bends-overhaul): 1,024 rows advance the state by a multiple of its slots, and an even
+// TODO(proof #1217): 1,024 rows advance the state by a multiple of its slots, and an even
 // number of waves ends in the convolution slot the first one read.
 fn same_state(block: &StageBlockPlan, state: BoundGdpBlock, key: PrefillProgramKey, parity: u32, conv: u32) -> Result<(), String> {
     let first = u32::from(key.state_parity) % state.slots;
@@ -275,7 +275,7 @@ fn gdp_nodes(launcher: &dyn PinnedLauncher, on_pinned: OnPinned, steps: &[GdpSte
 
 /// A recurrent mixer whose products run over the whole tile. Only the recurrence runs piece after
 /// piece. The products give each row the same bits at any tile width.
-// TODO(rusty-bends-overhaul): the tile's buffers, a piece's buffers and the work space are disjoint.
+// TODO(proof #1217): the tile's buffers, a piece's buffers and the work space are disjoint.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_gdp_hoisted(
     launcher: &dyn PinnedLauncher,
@@ -357,7 +357,7 @@ struct Recurrence<'a> {
 
 impl Recurrence<'_> {
     /// `after` keeps the edges of the first piece. The others have the same steps on other rows.
-    // TODO(rusty-bends-overhaul): the waves cover the piece in order and each one starts from the
+    // TODO(proof #1217): the waves cover the piece in order and each one starts from the
     // state and the convolution rows the one before it left.
     fn plan(
         &self,
@@ -436,7 +436,7 @@ impl Recurrence<'_> {
 
 /// A sparse attention mixer whose products and index queries are computed over the whole tile. The
 /// index scan and the attention run piece after piece.
-// TODO(rusty-bends-overhaul): the tile's buffers, a piece's buffers and the work space are disjoint,
+// TODO(proof #1217): the tile's buffers, a piece's buffers and the work space are disjoint,
 // and the scan of piece i masks the keys of later pieces, which the tile has already stored.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_sparse_hoisted(

@@ -46,7 +46,7 @@ pub(super) enum Part {
 /// One lane goes on with what serves every long prompt, then with what saves most of a step: the fronts
 /// (the index product over a long context), the shortest first, as most replies are short, and only then
 /// the steps that read in place, which save up to 3 % of a step.
-// TODO(rusty-bends-overhaul): every width, step and front of a load is in the list once, 64 rows
+// TODO(proof #1217): every width, step and front of a load is in the list once, 64 rows
 // before any wider tile, and the front that no other program replaces before every part a load can miss.
 pub(super) fn order(widths: &[u64], lanes: Option<[&[u64]; 2]>, fronts: &[u64], behind: bool) -> Vec<Part> {
     let mut wide = widths.to_vec();

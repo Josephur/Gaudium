@@ -73,7 +73,7 @@ pub(crate) fn supported_shape(spec: &ModelSpec) -> bool {
 }
 
 /// Width of a layer's wide MLP: every routed expert block plus the shared expert's block
-/// (`verified/qwen4.bend`: `q4_moe_wide_inter`).
+/// (`gaudium/decisions/src/qwen4.rs`: `q4_moe_wide_inter`).
 ///
 /// Panics when the width overflows `u64`: `ModelSpec::validate` bounds the checkpoint's sizes
 /// long before that.
@@ -87,7 +87,7 @@ pub fn wide_inter(spec: &ModelSpec) -> u64 {
 }
 
 /// Width of the MLP a layer's dense GEMMs run on the device: the wide MLP (dense-masked form) or
-/// the shared expert's block alone (routed form) (`verified/qwen4.bend`: `q4_moe_device_inter`).
+/// the shared expert's block alone (routed form) (`gaudium/decisions/src/qwen4.rs`: `q4_moe_device_inter`).
 pub fn device_inter(spec: &ModelSpec) -> u64 {
     crate::core::qwen4::moe_device_inter_checked(
         spec.moe_routed,
@@ -145,7 +145,7 @@ const MOE_FLAGS_CALC_AMAX: u32 = 1 << 2;
 /// Most rows one expert-select node carries in a decode-step pass (see the module docs).
 pub const MOE_GROUP_ROWS: u64 = 8;
 /// Preferred chunk size for Qwen4-MoE prefill `moe_bf16` / `moe_hf8` passes (validated through
-/// `verified::q4_moe_chunk_size` so `chunk <= rows` and `ceil(rows / chunk) <= max_ratio`).
+/// `decisions::q4_moe_chunk_size` so `chunk <= rows` and `ceil(rows / chunk) <= max_ratio`).
 pub const Q4_MOE_PREFILL_CHUNK: u64 = 64;
 /// Upper bound on `ceil(rows / chunk_size)` per expert for Qwen4-MoE vendor MoE chunking.
 pub const Q4_MOE_MAX_CHUNKS_PER_EXPERT: u64 = 32;
@@ -299,7 +299,7 @@ fn append_slot_gate(
     // the pass's ids fit the gate block and its experts the slots (`ms_pass_fits_block`,
     // `ms_need_covers_pass`, `ms_plan_slots_cover_need`)
     assert!(
-        crate::verified::ms_pass_ok(t, ms.rows),
+        crate::decisions::ms_pass_ok(t, ms.rows),
         "slot gate of {t} rows: the slot plan holds passes of at most {} rows",
         ms.rows
     );
@@ -343,10 +343,10 @@ fn append_expand(
     let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
     // the numbering kernel's table holds the pass's assignments (`mp_pass_within_table`)
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "a packed pass of {t} rows of {ek} experts: the numbering kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
     let sid = gb.add_intermediate(format!("{apfx}xsid"), SynDataType::Int32, &[ek, t]);
     let src = gb.add_intermediate(format!("{apfx}xsrc"), SynDataType::Int32, &[u]);
     let who = gb.add_intermediate(format!("{apfx}xwho"), SynDataType::Int32, &[u]);
@@ -371,15 +371,15 @@ fn append_hot(gb: &mut NeutralGraph, spec: &ModelSpec, rid: TensorId, wpfx: &str
     // the slots hold the experts of one pass (`mp_hot_holds_pass`) and the kernel's table its
     // assignments (`mp_pass_within_table`)
     assert!(
-        crate::verified::ms_pass_ok(t, spec.moe_slots.hot_rows),
+        crate::decisions::ms_pass_ok(t, spec.moe_slots.hot_rows),
         "hot experts of {t} rows: the slots hold passes of at most {} rows",
         spec.moe_slots.hot_rows
     );
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "a hot pass of {t} rows of {ek} experts: the kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
     let state = gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), SynDataType::Int32, &[HOT_STATE_ELEMS]);
     gb.mark_kept(state);
     let sid = gb.add_intermediate(format!("{apfx}hsid"), SynDataType::Int32, &[ek, t]);
@@ -408,7 +408,7 @@ fn append_hot(gb: &mut NeutralGraph, spec: &ModelSpec, rid: TensorId, wpfx: &str
 /// matrix.
 #[allow(clippy::too_many_arguments)]
 fn packed_pair(gb: &mut NeutralGraph, spec: &ModelSpec, wpfx: &str, codes: &str, scales: &str, d0: u64, d1: u64, slots: u64) -> (TensorId, TensorId) {
-    use crate::verified::mp_blocks;
+    use crate::decisions::mp_blocks;
     let ne = spec.n_experts;
     let c = gb.get_or_add_persistent_tensor(format!("{wpfx}{codes}"), SynDataType::Uint8, &[d0, d1, slots]);
     let s = gb.get_or_add_persistent_tensor(
@@ -434,9 +434,9 @@ fn ar_packed_triplet(
     mat: crate::engine::moe_autoround::ArMatSpec,
 ) -> (TensorId, TensorId, TensorId) {
     let ne = spec.n_experts;
-    let packed_d0 = crate::verified::ar_packed_row_bytes(d0, mat.bits)
+    let packed_d0 = crate::decisions::ar_packed_row_bytes(d0, mat.bits)
         .expect("autoround packed row bytes checked by ArPlan");
-    let ng = crate::verified::ar_groups_per_row(d0, mat.group_size);
+    let ng = crate::decisions::ar_groups_per_row(d0, mat.group_size);
     let c = gb.get_or_add_persistent_tensor(
         format!("{wpfx}{codes}"),
         SynDataType::Uint8,
@@ -473,10 +473,10 @@ fn append_ar_expand(
     use crate::engine::moe_pack::MAX_PASS_IDS;
     let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "an AutoRound pass of {t} rows of {ek} experts: the numbering kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
     let sid = gb.add_intermediate(format!("{apfx}xsid"), SynDataType::Int32, &[ek, t]);
     let src = gb.add_intermediate(format!("{apfx}xsrc"), SynDataType::Int32, &[u]);
     let who = gb.add_intermediate(format!("{apfx}xwho"), SynDataType::Int32, &[u]);
@@ -519,14 +519,14 @@ fn append_ar_hot(
     use crate::engine::moe_pack::{HOT_STATE_ELEMS, MAX_PASS_IDS};
     let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
     assert!(
-        crate::verified::ms_pass_ok(t, hot_rows),
+        crate::decisions::ms_pass_ok(t, hot_rows),
         "AutoRound hot experts of {t} rows: the slots hold passes of at most {hot_rows} rows"
     );
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "an AutoRound hot pass of {t} rows of {ek} experts: the kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
     let state =
         gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), SynDataType::Int32, &[HOT_STATE_ELEMS]);
     gb.mark_kept(state);
@@ -714,7 +714,7 @@ fn append_routed_experts(
         let ex = if per_group_expand { &own } else { &experts };
         let n_exp = (ex.len() / 2) as u64;
         let chunk_size = if spec.family == ModelFamily::Qwen4Moe && !per_group_expand && !stage {
-            crate::verified::q4_moe_chunk_size(
+            crate::decisions::q4_moe_chunk_size(
                 rows,
                 n_exp,
                 Q4_MOE_PREFILL_CHUNK,
@@ -869,16 +869,16 @@ fn append_routed_experts_fp8(
     let s12 = stacked_views_1d_typed(gb, wpfx, "EW12_scale", SynDataType::Float, 2 * ef, ne);
     let s3 = stacked_views_1d_typed(gb, wpfx, "EW3_scale", SynDataType::Float, hid, ne);
 
-    let _cap = crate::verified::q4_moe_group_cap(t, group_rows);
-    let n_groups = crate::verified::q4_moe_group_count(t, group_rows)
+    let _cap = crate::decisions::q4_moe_group_cap(t, group_rows);
+    let n_groups = crate::decisions::q4_moe_group_count(t, group_rows)
         .expect("q4_moe_group_count overflow");
     debug_assert_eq!(
-        crate::verified::q4_moe_group_start(n_groups, t, group_rows),
+        crate::decisions::q4_moe_group_start(n_groups, t, group_rows),
         Some(t)
     );
     let sizes: Vec<u64> = (0..n_groups)
         .map(|i| {
-            crate::verified::q4_moe_group_len(i, t, group_rows)
+            crate::decisions::q4_moe_group_len(i, t, group_rows)
                 .expect("q4_moe_group_len overflow")
         })
         .collect();
@@ -902,7 +902,7 @@ fn append_routed_experts_fp8(
         (xs, rids, rwbs, outs)
     };
     let chunk_size = if spec.family == ModelFamily::Qwen4Moe {
-        crate::verified::q4_moe_chunk_size(
+        crate::decisions::q4_moe_chunk_size(
             t,
             ne,
             Q4_MOE_PREFILL_CHUNK,
@@ -1113,7 +1113,7 @@ pub(crate) fn append_moe_sublayer(
         include_routed,
         routed_group,
         intermediates,
-        crate::verified::Q4MoeMode::Q4MoeBf16,
+        crate::decisions::Q4MoeMode::Q4MoeBf16,
         false,
         None,
     )
@@ -1134,7 +1134,7 @@ pub(crate) fn append_moe_sublayer_with(
     include_routed: bool,
     routed_group: u64,
     intermediates: bool,
-    moe_mode: crate::verified::Q4MoeMode,
+    moe_mode: crate::decisions::Q4MoeMode,
     keep_cal: bool,
     layer_node_start: Option<usize>,
 ) -> TensorId {
@@ -1167,7 +1167,7 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
     lpfx: &str,
     grouped: crate::engine::mme_moe::DirectGrouped,
     routed_group: u64,
-    moe_mode: crate::verified::Q4MoeMode,
+    moe_mode: crate::decisions::Q4MoeMode,
     layer_node_start: Option<usize>,
 ) -> TensorId {
     append_moe_sublayer_inner(
@@ -1198,7 +1198,7 @@ fn append_moe_sublayer_inner(
     include_routed: bool,
     routed_group: u64,
     intermediates: bool,
-    moe_mode: crate::verified::Q4MoeMode,
+    moe_mode: crate::decisions::Q4MoeMode,
     keep_cal: bool,
     layer_node_start: Option<usize>,
     direct_grouped: Option<crate::engine::mme_moe::DirectGrouped>,
@@ -1269,7 +1269,7 @@ fn append_moe_sublayer_inner(
     // Router and shared-expert gate logits from the unquantised rows. The router's stay in f32 until
     // the experts are picked: rounded to the model dtype, scores that differ become equal, and the
     // choice between them falls to the lower number.
-    // TODO(rusty-bends-overhaul): no rounding stands between the router's sums and the choice.
+    // TODO(proof #1217): no rounding stands between the router's sums and the choice.
     let rl = {
         let w = gb.get_or_add_persistent_tensor(format!("{wpfx}W_router"), SynDataType::Bf16, &[hid, ne]);
         let y = buf(gb, format!("{lpfx}rlogit"), SynDataType::Float, &[ne, t]);
@@ -1351,7 +1351,7 @@ fn append_moe_sublayer_inner(
     };
 
     if routed && include_routed {
-        let fp8_routed = crate::verified::q4_moe_is_hf8(moe_mode);
+        let fp8_routed = crate::decisions::q4_moe_is_hf8(moe_mode);
         let align = if fp8_routed { 256 } else { 128 };
         let all_resident = spec.moe_slots.spill(ne).is_none()
             && !trunk_layer(wpfx).is_some_and(|l| {
@@ -1362,7 +1362,7 @@ fn append_moe_sublayer_inner(
                         .is_some_and(|p| p.layer(l).is_some())
             });
         let use_tpc_idx = spec.family == ModelFamily::Qwen4Moe
-            && crate::verified::q4_use_tpc_indexed_moe(
+            && crate::decisions::q4_use_tpc_indexed_moe(
                 routed,
                 all_resident,
                 keep_cal,
@@ -1501,13 +1501,13 @@ fn append_moe_sublayer_inner(
         }
         let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
         match moe_mode {
-            crate::verified::Q4MoeMode::Q4MoeHf8Static => {
+            crate::decisions::Q4MoeMode::Q4MoeHf8Static => {
                 append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
             }
-            crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
+            crate::decisions::Q4MoeMode::Q4MoeBf16Amax => {
                 append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
             }
-            crate::verified::Q4MoeMode::Q4MoeBf16 => {
+            crate::decisions::Q4MoeMode::Q4MoeBf16 => {
                 append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
             }
         }
@@ -1914,7 +1914,7 @@ pub(crate) mod tests {
         // layer's worth of them comes back as the staging tensors)
         let budget = 40 * per_layer - 5 * per_layer / 2;
         let p = crate::engine::moe_slots::SlotPlan::new(&spec, budget, u64::MAX, 5).unwrap();
-        assert_eq!(p.plan, crate::verified::MsPlan::MsSpill(40, 239));
+        assert_eq!(p.plan, crate::decisions::MsPlan::MsSpill(40, 239));
         assert!(p.device_bytes() <= budget && p.host_bytes() == 40 * per_layer);
         // what the load allocates: every layer's slots and the staging tensors, within the cap
         let ms0 = p.moe_slots();
@@ -1963,10 +1963,10 @@ pub(crate) mod tests {
         assert_eq!(n.inputs.len(), 3 + 2 * 256);
         // a cap that holds every expert spills nothing
         let all = crate::engine::moe_slots::SlotPlan::new(&spec, 40 * per_layer, 0, 5).unwrap();
-        assert_eq!(all.plan, crate::verified::MsPlan::MsAll);
+        assert_eq!(all.plan, crate::decisions::MsPlan::MsAll);
         // host memory for 20 layers only: 20 layers give up 34 slots each
         let half = crate::engine::moe_slots::SlotPlan::new(&spec, budget, 20 * per_layer, 5).unwrap();
-        assert_eq!(half.plan, crate::verified::MsPlan::MsSpill(20, 222));
+        assert_eq!(half.plan, crate::decisions::MsPlan::MsSpill(20, 222));
         assert_eq!(half.spilled_layers(), (20..40).collect::<Vec<_>>());
         // too little host memory for the spill: refused with the numbers, and with the cap this
         // host memory allows and the host memory this cap needs
@@ -1991,7 +1991,7 @@ pub(crate) mod tests {
     #[test]
     fn packed_layers_expand_the_experts_of_a_pass_and_the_prefill_whole() {
         use crate::engine::qwen3::spec::build_spec_step_graph;
-        use crate::verified::MpPlan;
+        use crate::decisions::MpPlan;
         let mut spec = qwen36_moe_spec();
         spec.moe_routed = true;
         spec.moe_slots.pack = MpPlan::MpPacked(2);
@@ -2056,7 +2056,7 @@ pub(crate) mod tests {
     #[test]
     fn hot_slots_serve_every_row_group_of_a_pass() {
         use crate::engine::qwen3::spec::build_spec_step_graph;
-        use crate::verified::MpPlan;
+        use crate::decisions::MpPlan;
         let mut spec = qwen36_moe_spec();
         spec.moe_routed = true;
         spec.moe_slots.pack = MpPlan::MpPacked(2);
@@ -2097,7 +2097,7 @@ pub(crate) mod tests {
     #[test]
     fn packed_slots_gate_number_and_expand_the_experts_of_a_pass() {
         use crate::engine::qwen3::spec::build_spec_step_graph;
-        use crate::verified::{MpPlan, MsPlan};
+        use crate::decisions::{MpPlan, MsPlan};
         let mut spec = qwen36_moe_spec();
         spec.moe_routed = true;
         let cb = crate::engine::moe_pack::code_bytes(&spec).unwrap();
@@ -2165,7 +2165,7 @@ pub(crate) mod tests {
 
     #[test]
     fn q4_moe_chunk_size_pins_current_tuning() {
-        use crate::verified::q4_moe_chunk_size;
+        use crate::decisions::q4_moe_chunk_size;
         // Today's preferred 64-row prefill chunk on Qwen4-35B-A3B (T=2048, NE=256, max_ratio=32).
         assert_eq!(q4_moe_chunk_size(2048, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);
         assert_eq!(q4_moe_chunk_size(64, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);

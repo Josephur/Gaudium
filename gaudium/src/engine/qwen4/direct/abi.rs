@@ -69,7 +69,7 @@ impl Signature {
         }
     }
 
-    // TODO(rusty-bends-overhaul): Each pinned program accepts only its exact dense views, scalar words and partition.
+    // TODO(proof #1217): Each pinned program accepts only its exact dense views, scalar words and partition.
     pub(super) fn check(
         &self,
         args: &[Tensor],

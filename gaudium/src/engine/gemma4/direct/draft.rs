@@ -76,7 +76,7 @@ impl Drafter {
 /// The drafter a load runs, checked against the target. One with ordered embeddings is read out over
 /// its whole table, like the others: its clusters only narrow the search for the same token. `fp8`: its
 /// layers' matrices run in FP8; its own table and projections stay in BF16.
-// TODO(rusty-bends-overhaul): an admitted drafter reads caches of the target's own head shapes, and
+// TODO(proof #1217): an admitted drafter reads caches of the target's own head shapes, and
 // has one global layer at most, whose partials no other layer of its pass writes.
 pub(super) fn admit(cfg: &G4SpecCfg, d: &G4Dims, fp8: bool) -> std::result::Result<Drafter, String> {
     let a = match &cfg.drafter {
@@ -180,7 +180,7 @@ impl<P> Steps<P> {
 
     /// The largest count of `maker`'s drafts that a step at `pos` of `ctx` positions has room and programs
     /// for, `k` at most.
-    // TODO(rusty-bends-overhaul): a step of the returned count and its draft passes write positions below the context.
+    // TODO(proof #1217): a step of the returned count and its draft passes write positions below the context.
     pub(super) fn room(&self, ctx: u32, pos: u32, maker: Maker, k: u32) -> Option<u32> {
         let dr = self.with(maker)?;
         dr.draft.serving(chunks_of(pos)).filter(|_| pos + dr.reach <= ctx)?;
@@ -189,7 +189,7 @@ impl<P> Steps<P> {
     }
 
     /// The counts of `maker`'s drafts that have programs, in the order they were asked for.
-    // TODO(rusty-bends-overhaul): exactly the counts that `room` returns for some position.
+    // TODO(proof #1217): exactly the counts that `room` returns for some position.
     pub(super) fn drafts(&self, maker: Maker) -> Vec<u64> {
         let Some(dr) = self.with(maker).filter(|dr| !dr.draft.widths().is_empty()) else { return Vec::new() };
         dr.ks.iter().zip(&dr.verify).filter(|x| !x.1.widths().is_empty()).map(|x| u64::from(*x.0)).collect()

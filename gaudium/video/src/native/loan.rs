@@ -55,7 +55,7 @@ pub fn offer(pid: u32) {
 
 /// Takes the card of `pid` back: running decodes end at their next picture, and this process's hold
 /// on the card is gone when this returns. Call it before the worker is told to close.
-// TODO(rusty-bends-overhaul): no core, mapping or descriptor of the card is left in this process
+// TODO(proof #1217): no core, mapping or descriptor of the card is left in this process
 // when `withdraw` returns.
 pub fn withdraw(pid: u32) {
     let mut t = table();
@@ -115,7 +115,7 @@ pub fn borrow(mask: u32) -> Result<Borrow, String> {
         Some(d) => Arc::clone(d),
         None => {
             // (the copy is a card that this process holds: a thread parked with it would never give it back)
-            // TODO(rusty-bends-overhaul): this process has no copy of a card's descriptor while a call may be in Rattle.
+            // TODO(proof #1217): this process has no copy of a card's descriptor while a call may be in Rattle.
             gaudium_both::before_a_card()?;
             let d = Arc::new(NativeVdec::borrowed(card_of(o.pid)?, mask)?);
             Arc::clone(o.dev.insert(d))
@@ -126,7 +126,7 @@ pub fn borrow(mask: u32) -> Result<Borrow, String> {
 }
 
 /// A copy of the descriptor that process `pid` has on its card.
-// TODO(rusty-bends-overhaul): the copy refers to a card, and it is the only one the process has.
+// TODO(proof #1217): the copy refers to a card, and it is the only one the process has.
 fn card_of(pid: u32) -> Result<OwnedFd, String> {
     let name = pid.to_string();
     let found = handles(&name).map_err(|e| format!("files of worker {pid}: {e}"))?;

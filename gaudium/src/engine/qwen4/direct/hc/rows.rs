@@ -35,7 +35,7 @@ impl Kind {
         .collect()
     }
 
-    // TODO(rusty-bends-overhaul): One round covers every (member, row) point once with at most 24 boxes.
+    // TODO(proof #1217): One round covers every (member, row) point once with at most 24 boxes.
     fn row_space(self, rows: Rows) -> IndexSpace {
         match (self, rows.get()) {
             // Eight 256-channel members by four rows exceed 24 single boxes.
@@ -53,7 +53,7 @@ impl Kind {
         }
     }
 
-    // TODO(rusty-bends-overhaul): A row program accepts only whole cache-aligned rows, the one-row scalars and its complete grid.
+    // TODO(proof #1217): A row program accepts only whole cache-aligned rows, the one-row scalars and its complete grid.
     fn row_check(
         self,
         rows: Rows,
