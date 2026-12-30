@@ -4,9 +4,9 @@ use super::{
     abi, device, read_capture, rows, tensors, ACT, DOWN, EXPERTS, EXPERT_MAGIC, HEADER,
     MATRIX, OUT, PAYLOAD, POISON, ROW,
 };
+use crate::engine::direct_abi::admit_object;
 use crate::engine::shared::weight_pack::transpose_bf16;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
-use g2cf_exec::kernel::Kernel;
 use g2cf_exec::packets::{self, Group, Job, MmeTpcMme, PacketError};
 use g2cf_exec::tpc::{Authenticated, Cache, Element, IndexSpace, KernelSpec, Operand, Tensor};
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
@@ -105,15 +105,7 @@ pub(super) fn checked<'a>(
     name: &str,
     spec: KernelSpec<'static>,
 ) -> Result<Authenticated<'a>> {
-    Kernel::elf(data, ".text")
-        .and_then(|k| {
-            if name == super::point::PLAN {
-                spec.authenticate_u32_slice(k, super::point::SLICE)
-            } else {
-                spec.authenticate(k)
-            }
-        })
-        .map_err(|e| format!("expected pinned BF16 {name}: {e}"))
+    admit_object(name, spec, data, (name == super::point::PLAN).then_some(super::point::SLICE))
 }
 
 /// Only these two pinned images have been audited here for use without TPC
@@ -419,6 +411,23 @@ pub(super) fn tpc_page(page: Span, launch: &g2cf_exec::tpc::Launch) -> Result<(J
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::direct_abi::fixtures::{is_pin_mismatch, object_of};
+    use g2cf_exec::kernel::Kernel;
+
+    #[test]
+    fn a_kernel_of_another_build_is_named_with_its_pin() {
+        let object = object_of(&[0; 32]);
+        for (name, spec) in [("one.o", SWIGLU), (super::super::point::PLAN, SWIGLU)] {
+            let why = checked(&object, name, spec).err().unwrap();
+            // The contract of a route publisher is refused first, but its text is another one too.
+            assert!(is_pin_mismatch(&why, name), "{why}");
+        }
+        let mut own = SWIGLU;
+        own.text_sha384 = g2cf_proto::crypto::sha384(&[0; 32]);
+        assert!(checked(&object, "one.o", own).is_ok());
+        let why = checked(&object, super::super::point::PLAN, own).err().unwrap();
+        assert!(!is_pin_mismatch(&why, super::super::point::PLAN), "{why}");
+    }
 
     #[test]
     fn replay_weights_transpose_each_expert_without_moving_it() {

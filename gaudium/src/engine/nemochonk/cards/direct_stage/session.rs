@@ -361,9 +361,7 @@ impl KernelBank {
         }
         let text = Object::elf(&raw, ".text")
             .map_err(|e| format!("extract .text from {file}: {e}"))?;
-        let auth = spec
-            .authenticate(text)
-            .map_err(|e| format!("authenticate {file}: {e}"))?;
+        let auth = crate::engine::direct_abi::admit(file, *spec, text, None)?;
         let handle = session
             .stage_kernel(&auth)
             .map_err(|e| PrepareError::kernel(file, &e.to_string()))?;
