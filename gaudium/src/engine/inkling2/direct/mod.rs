@@ -118,6 +118,8 @@ mod tests {
                         c.tiles += u64::from(tiles);
                     }
                 }
+                // (their programs are checked with the parts of the application they belong to)
+                lower::Work::Pages(_) => {}
                 lower::Work::Experts(e) => {
                     let storage = arena.persistent(1 << 20, bind::ALIGN).unwrap();
                     let steps = e.steps(op, &spans, storage, 0).unwrap();
@@ -682,7 +684,7 @@ mod tests {
                         had.extend(prog.ops.clone());
                         if let (Part::Pages(first), lower::Work::Pages(w)) = (part, &l.ops[prog.ops.start].work) {
                             let (pieces, order) = w.group(&l.ops[prog.ops.start], &spans, first, sram).unwrap();
-                            let node = |piece| match piece {
+                            let mut node = |piece| match piece {
                                 Piece::Product(o) => o,
                                 Piece::Softmax(call, t) => {
                                     stats.push((t[4].buffer.address(), t[4].buffer.bytes()));

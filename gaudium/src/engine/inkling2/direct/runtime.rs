@@ -641,7 +641,8 @@ pub(super) fn prompt_graph(d: &IkDims, drafter: Option<&MtpGeom>, max_ctx: u64, 
             if a >= d.n_apps || d.apps[a].sliding || !d.pages(t, all) {
                 return Err(format!("application {a} has no pages for {t} rows"));
             }
-            let l = plan::prompt_lower(&try_build_app_graph(d, prompt::kind(d, a), t, max_ctx, all, &[])?)?;
+            let g = try_build_app_graph(d, prompt::kind(d, a), t, max_ctx, all, &[])?;
+            let l = plan::prompt_lower(&g)?;
             let l = if let Part::Merge(nch) = part { pages::merging(l, nch)? } else { l };
             return Ok((l, format!("application {a} T={t} {part:?}")));
         }
@@ -1382,7 +1383,7 @@ impl Engine {
                 link.pool(|pool| places.into_iter().zip(data).try_for_each(|((name, dst), data)| pool.copy(name, dst, data)))
             });
             sent.map_err(s)?;
-            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", None)?;
+            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", None, None)?;
             let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "expert banks");
             both(ran, made.release(session, &mut self.routes)).map_err(s)?;
         }
@@ -1393,7 +1394,7 @@ impl Engine {
                 for (name, width) in [("W_head", 2 * g.c.hid), ("mtw_fold", 2 * g.c.rank)] {
                     names.insert(name.into(), bufs[name].subspan(rows.start * width, (rows.end - rows.start) * width).map_err(s)?);
                 }
-                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", None)?;
+                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", None, None)?;
                 let ran = owner.lease.before_program().map_err(Failed::from)
                     .and_then(|()| run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold"));
                 both(ran, made.release(session, routes)).map_err(s)
