@@ -72,7 +72,20 @@ fn or_none<T>(f: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
 
 /// Both answers to one question: a difference fails the test in `both::compare`.
 fn alike<T: PartialEq>(rust: impl Fn() -> T, rattle: impl Fn() -> T) {
-    both::compare(Part::SafetyCore, 8, || Same(rust()), || Same(rattle()));
+    let (_, same) = both::compare(Part::SafetyCore, 8, || Same(rust()), || Same(rattle()));
+    assert!(same);
+}
+
+#[test]
+fn refusal_depends_on_the_rounded_address_and_both_row_products() {
+    let last = u64::MAX - 3;
+    for x in [last - 1, last, last + 1] {
+        assert_eq!(mem::align_up(x, 4), or_none(|| v::align_up(x, 4)));
+    }
+    // No cache format has zero-byte elements, but the numeric border accepts that input.
+    assert_eq!(mem::kv_row_bytes(1, 1, 0), Some(0));
+    assert_eq!(mem::kv_row_bytes(u64::MAX, 2, 0), None);
+    assert_eq!(mem::kv_row_bytes(u64::MAX, 1, 2), None);
 }
 
 /// The memory of a plan: what is usable, what fits, and how much of it.

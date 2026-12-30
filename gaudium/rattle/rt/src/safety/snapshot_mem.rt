@@ -95,7 +95,8 @@ pub(crate) fn align_up(x: u64, align: u64) -> Option<u64>
     ensures near { (r : ℕ) → result ≡ Some r → 0 < align → r < x + align }
     ensures whole { (r : ℕ) → result ≡ Some r → 0 < align → r % align ≡ 0 }
     ensures plain { (r : ℕ) → result ≡ Some r → align ≡ 0 → r ≡ x }
-    ensures none { result ≡ None → (0 < align) × (18446744073709551615 < x + align) }
+    ensures unaligned { result ≡ None → (0 < align) × (0 < x % align) }
+    ensures none { result ≡ None → 18446744073709551615 + x % align < x + align }
 {
     if align == 0 {
         return Some(x);
@@ -110,7 +111,8 @@ pub(crate) fn align_up(x: u64, align: u64) -> Option<u64>
 /// `kv_row_bytes`: a row of `heads` heads of `width` elements of `elem` bytes.
 pub(crate) fn kv_row_bytes(heads: u64, width: u64, elem: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ heads * width * elem }
-    ensures none { result ≡ None → 0 < elem → 18446744073709551615 < heads * width * elem }
+    ensures elements_fit { (r : ℕ) → result ≡ Some r → heads * width ≤ 18446744073709551615 }
+    ensures none { result ≡ None → heads * width ≤ 18446744073709551615 → 18446744073709551615 < heads * width * elem }
 {
     let Some(elements) = product(heads, width) else { return None };
     product(elements, elem)
