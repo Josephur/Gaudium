@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use crate::synapse::recipe_cache::sha256_hex;
+use crate::sha256::sha256_hex;
 
 mod mme_decode;
 mod parse;

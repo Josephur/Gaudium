@@ -2566,6 +2566,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `heap_meter.rs`: A count of the heap one thread holds while a metered task runs (the PDF reader)
 - `host_clock.rs`: Asks for the full clock of the cores this process runs on
 - `hw_block.rs`: Shared `hlthunk_get_hw_block` + `mmap` helper for Gaudi 2 engine ARC DCCM mappings
+- `kernel_hash.rs`: The digest of a TPC kernel object, independent of the folder it was built in
 - `lib.rs`: Gaudium base crate: the engine's states and plans, host memory, clocks and counters, TLS
 - `log_behind.rs`: Lines of the log that no request waits for
 - `logit_row.rs`: One row of BF16 logits, read in plain loops the compiler turns into wide lanes
@@ -2573,6 +2574,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `own_files.rs`: A folder that belongs to one process among several that work in the same place, and to a program it starts for as long as that runs
 - `prefix_park.rs`: `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy`: prefix parking, off by default
 - `rattle_bounds.rs`: Proved Gaudi 2 HBM, DMA window, alignment, and step-position bounds
+- `sha256.rs`: SHA-256 (FIPS 180-4) without dependencies
 - `signals.rs`: The process's signals (`gaudium_both::signals`), and the two calls that need the SDK
 - `tls.rs`: TLS through the system's OpenSSL, loaded at run time
 - `tls_cert.rs`: The certificate of the server's HTTPS listener: `gaudium --make-cert <dir>`
@@ -2852,9 +2854,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/card/src/synapse/recipe_cache/`
 
 - `bindings.rs`: Checks a launch's tensors against what its compiled recipe expects
-- `elf.rs`: The digest of a TPC kernel object: independent of the folder it was built in, or of its code alone
-- `mod.rs`: Compiled-recipe cache, zero-dependency SHA-256, build-path-independent TPC ELF hashing, and recipe placement / binding guards
-- `sha256.rs`: SHA-256 without dependencies
+- `mod.rs`: Compiled-recipe cache and recipe placement / binding guards
 - `store.rs`: The folder of compiled recipes on disk: lookup, atomic writes and the lock of a writer
 
 ### `gaudium/card/src/synapse/upload/`

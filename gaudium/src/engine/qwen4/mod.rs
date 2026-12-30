@@ -123,7 +123,7 @@ pub(in crate::engine) fn record_pick(
         // in the vocabulary. Hash only on an explicit, untimed sample check.
         if params.sample_check {
             let bytes: Vec<_> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let digest = crate::synapse::recipe_cache::sha256_hex(&bytes);
+            let digest = crate::sha256::sha256_hex(&bytes);
             crate::log_behind!("[gaudium] qwen4 row sha256 @{gen_pos}: {digest}");
         }
     }

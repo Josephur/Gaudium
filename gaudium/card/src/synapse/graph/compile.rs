@@ -11,7 +11,8 @@ use crate::synapse::ffi::{
     SynapseError, HABANA_DIM_MAX,
 };
 use crate::synapse::placement;
-use crate::synapse::recipe_cache::{self, RecipeCache, Sha256};
+use crate::sha256::Sha256;
+use crate::synapse::recipe_cache::{self, RecipeCache};
 
 use super::*;
 

@@ -423,7 +423,7 @@ pub(super) fn draft_group_table(
         &select_draft_shortlist_ids(Some(model_dir), vocab, plan.shape.fixed)?,
         vocab,
     )?;
-    let mut source = crate::synapse::recipe_cache::Sha256::new();
+    let mut source = crate::sha256::Sha256::new();
     let index = if model_dir.join("consolidated.safetensors.index.json").is_file() {
         "consolidated.safetensors.index.json"
     } else {
@@ -590,7 +590,7 @@ pub struct StageUploadReport {
 #[test]
 #[ignore = "CPU-only grouped draft head preparation, requires GAUDIUM_NEMOCHONK_DIR"]
 fn checkpoint_grouped_head_matches_uncached_pack() {
-    use crate::synapse::recipe_cache::Sha256;
+    use crate::sha256::Sha256;
 
     fn digest(plan: &groups::GroupsPlan, packed: &groups::PackedGroups) -> String {
         let mut h = Sha256::new();

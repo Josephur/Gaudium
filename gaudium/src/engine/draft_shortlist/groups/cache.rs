@@ -2,7 +2,7 @@
 //! Rebuild the host's token-to-tile index from the token lanes instead of storing
 //! two independently mutable descriptions of a row's position.
 use super::{entry, lane, pack_measured, GroupsPlan, PackedGroups, COUNT_BITS, TILE};
-use crate::{fp8::f32_to_bf16_rne, synapse::recipe_cache::Sha256};
+use crate::{fp8::f32_to_bf16_rne, sha256::Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},

@@ -165,7 +165,7 @@ fn checked_digest(bytes: &[u8]) -> Result<String, String> {
     if !has_magic {
         return Err("it does not carry the G2M1 magic of G2CF_MME_INDIRECT_V1 firmware".into());
     }
-    let digest = crate::synapse::recipe_cache::sha256_hex(bytes);
+    let digest = crate::sha256::sha256_hex(bytes);
     // TODO(proof #1217): A tagged V2 image must match the complete measured binary.
     // V1 leaves this IVT-to-text gap zero. The digest covers the V2 and optional compact tags
     // (G2M2, capabilities and both strides), including corruption of the tag itself.

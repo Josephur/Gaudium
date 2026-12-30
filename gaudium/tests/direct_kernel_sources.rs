@@ -14,7 +14,7 @@
 //!    source and has a pinned text.
 
 use g2cf_proto::crypto::sha384;
-use gaudium::synapse::recipe_cache::sha256_hex;
+use gaudium::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};

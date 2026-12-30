@@ -213,7 +213,7 @@ pub fn prepare(image: &Path) -> Result<&'static Started, String> {
     let bins = bin_path(&dir, std::env::var(BIN_PATH_ENV).ok().as_deref());
     // SAFETY: exclusive CLI startup before loading the runtime library.
     let previous_env = unsafe { scal_fw::install(&patch, &bins)? };
-    let sha256 = crate::synapse::recipe_cache::sha256_hex(&bytes);
+    let sha256 = crate::sha256::sha256_hex(&bytes);
     eprintln!(
         "[gaudium] NIC firmware ({FLAG}): {} (sha256 {}, interface version {}) for the {CLUSTER_NAME} cluster; {linked} stock images linked beside it",
         image.display(),

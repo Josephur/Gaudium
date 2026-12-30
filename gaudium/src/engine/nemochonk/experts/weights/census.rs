@@ -1,7 +1,7 @@
 //! A versioned, checkpoint-bound bitmap of exactly the expert rows retained by V2.
 use super::*;
 use crate::checkpoint_id::{hash_shard, hash_text};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::{
     fs,
     io::{Read, Write},

@@ -18,7 +18,7 @@
 //! under a size limit ([`FLAG_LIMIT`]) and leave [`RESERVE`] bytes of the disk free: the oldest
 //! make room for a new one.
 use crate::engine::qwen4_ple::{advise, FileAdvice};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::CString,
@@ -1047,7 +1047,7 @@ pub fn kernels_id(dir: &Path) -> Result<String, String> {
     files.sort();
     let mut all = String::new();
     for path in files {
-        let hash = crate::synapse::recipe_cache::hash_tpc_elf_normalized(&fs::read(&path).map_err(fail)?);
+        let hash = crate::kernel_hash::hash_tpc_elf_normalized(&fs::read(&path).map_err(fail)?);
         all += &format!("{} {hash}\n", path.file_name().unwrap_or_default().to_string_lossy());
     }
     Ok(digest(all.as_bytes()))

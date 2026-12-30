@@ -6,7 +6,7 @@
 
 use crate::engine::{inkling2, mme_moe, qwen3, qwen4, shared::drafts};
 use crate::graph::{GraphBuilder, NodeId};
-use crate::synapse::{graph::GraphBuilder as SynapseGraph, recipe_cache::sha256_hex};
+use crate::{sha256::sha256_hex, synapse::graph::GraphBuilder as SynapseGraph};
 use std::fmt::Debug;
 
 // The views and lowering outputs use ordered sequences and BTreeMaps. Hash their

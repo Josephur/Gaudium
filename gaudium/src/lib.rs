@@ -10,8 +10,8 @@
 static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
 pub use gaudium_base::{
-    base64, child_program, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json, log_behind,
-    own_files, prefix_park, safetensors, signals, tls, tls_cert, decisions, verified,
+    base64, child_program, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json, kernel_hash, log_behind,
+    own_files, prefix_park, safetensors, sha256, signals, tls, tls_cert, decisions, verified,
 };
 pub use gaudium_pictures::{audio, image, pdf};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

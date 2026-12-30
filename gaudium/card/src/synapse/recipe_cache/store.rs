@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use super::sha256::Sha256;
+use crate::sha256::Sha256;
 
 // ============================================================================
 // 4. On-Disk Compiled-Recipe Cache Directory

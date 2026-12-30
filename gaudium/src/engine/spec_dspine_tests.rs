@@ -9,7 +9,7 @@ use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::GraphBuilder;
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::decisions::LookupMode;
 

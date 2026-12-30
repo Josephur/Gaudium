@@ -133,7 +133,7 @@ impl PromptFormat {
         {
             let effort = template.brief_effort();
             if effort != "none" {
-                let mut hash = crate::synapse::recipe_cache::Sha256::new();
+                let mut hash = crate::sha256::Sha256::new();
                 hash.update(&base);
                 hash.update_str(effort);
                 if *exam_tokens != OUTPUT {

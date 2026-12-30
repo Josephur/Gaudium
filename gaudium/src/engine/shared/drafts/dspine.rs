@@ -37,7 +37,7 @@ use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as Neu
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::decisions::{
     ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, lane256, LookupMode,

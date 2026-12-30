@@ -1530,7 +1530,7 @@ pub(crate) fn open_live_for_alias(
     }
     let reuse = cfg.prefix_slots > 0 || cfg.prompt_store.is_some();
     let host = if reuse && (cfg.host_cache.is_some() || cfg.prompt_store.is_some()) {
-        let mut hash = crate::synapse::recipe_cache::Sha256::new();
+        let mut hash = crate::sha256::Sha256::new();
         let index = if cfg.model_dir.join("consolidated.safetensors.index.json").is_file() {
             "consolidated.safetensors.index.json"
         } else {
