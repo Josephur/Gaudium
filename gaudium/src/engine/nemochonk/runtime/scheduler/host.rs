@@ -843,7 +843,9 @@ impl Host {
             let mut s = self.persistence.lock().unwrap_or_else(|e| e.into_inner());
             s.restore_h2d_ms = h2d.as_secs_f64() * 1e3;
             s.restore_h2d_gbps = gbps(total, s.restore_h2d_ms);
-            eprintln!("[gaudium] NemoChonk restore rows={pos} restore_h2d_ms={:.3} restore_h2d_gbps={:.3}", s.restore_h2d_ms, s.restore_h2d_gbps);
+            let (ms, rate) = (s.restore_h2d_ms, s.restore_h2d_gbps);
+            drop(s);
+            crate::log_behind!("[gaudium] NemoChonk restore rows={pos} restore_h2d_ms={ms:.3} restore_h2d_gbps={rate:.3}");
         }
         if streaming {
             let mut s = self.persistence.lock().unwrap_or_else(|e| e.into_inner());
@@ -853,7 +855,7 @@ impl Host {
             s.pinned_restores += u64::from(transfer == prefetch::Transfer::Prefetched);
             let gbps = s.streaming_restore_gbps();
             drop(s);
-            eprintln!("[gaudium] NemoChonk streaming restore {total} bytes via {transfer:?}, streaming_restore_gbps={gbps:.3}");
+            crate::log_behind!("[gaudium] NemoChonk streaming restore {total} bytes via {transfer:?}, streaming_restore_gbps={gbps:.3}");
         }
         Ok(Restore::Hit(pos, valid))
     }

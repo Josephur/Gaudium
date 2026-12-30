@@ -167,7 +167,7 @@ use turn_queue::{TurnLimits, TurnQueue, ResidentState, WaitTicket, drive_lanes};
 use handlers::{handle_events_sse, MODEL_CREATED, MODEL_CREATED_AT, api_of, models_page_of, models_page_json, handle_models_sse, CARD_WAIT_NOTICE, SSE_HEARTBEAT_MS, handle_streams_lookup, handle_patch_control, handle_engine_action, handle_model_load, handle_tokenize, handle_insight_passage, handle_detokenize, handle_count_tokens, handle_chat_control, handle_chat_completions, handle_messages, handle_messages_count, handle_responses, handle_responses_count, handle_stored_response, handle_apply_template, handle_completions, handle_static_ui};
 use prompt_prep::{THINK_RESUME_CARRIES_PENALTIES, THINK_RESUME_CARRIES_GRAMMAR, think_marker_banned, THINK_RESUME_PER_CHOICE, CancelEntry, Api, CancelSlot, end_response, stream_fail_events, prepare_prompt, render_prompt, tokenize_prompt_with_media, ids_with_media, expand_documents, DocShape, forward_controls, resumed_report, set_token_rates, LaneEvents, join_lanes, refuse, run_chat};
 use prompt_run::{PreparedPrompt, run_prompt};
-use wait_stages::{Stage, WaitStages};
+use wait_stages::{ReplyTimes, Stage, WaitStages};
 pub use prompt_fmt::{build_gemma4_chat_prompt, build_chat_prompt, OneTurnTemplate, apply_chat_template, parse_model_arg};
 pub(crate) use prompt_fmt::render_messages;
 use prompt_fmt::{assistant_message_json, logprob_request, LpSrc, logprob_entry, build_model_chat_prompt, builtin_format, ids_json, jq, dir_name, percent_decode, parse_query};

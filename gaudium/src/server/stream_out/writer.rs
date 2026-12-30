@@ -277,6 +277,11 @@ impl StreamOut {
             .map(|t| t.duration_since(self.started).as_secs_f64() * 1e3)
     }
 
+    /// When the first and the last token so far came.
+    pub fn token_times(&self) -> (Option<Instant>, Option<Instant>) {
+        (self.first_token_at, self.last_token_at)
+    }
+
     /// The request's cumulative timings as of the newest complete launch.
     pub fn timings(&self) -> Timings {
         match (&self.last, self.feed) {

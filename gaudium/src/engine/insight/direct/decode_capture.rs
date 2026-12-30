@@ -280,7 +280,7 @@ impl<W: Write> Capture<W> {
 }
 
 fn disabled(path: &Path, error: io::Error) {
-    eprintln!(
+    crate::log_behind!(
         "[{CAPTURE_FLAG}] disabled capture at {}: {error}",
         path.display()
     );

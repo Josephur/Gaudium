@@ -608,7 +608,7 @@ pub(super) fn decode<T: Target>(
             return Err(Fail::Device("target token outside the vocabulary".into()));
         }
         if timing && out.blocks <= 4 {
-            eprintln!(
+            crate::log_behind!(
                 "[mg-timing] cycle {}: propose={:.2}ms verify={:.2}ms",
                 out.blocks,
                 (t1 - t0).as_secs_f64() * 1e3,
@@ -616,7 +616,7 @@ pub(super) fn decode<T: Target>(
             );
         }
         if debug && out.blocks <= 6 {
-            eprintln!("[mg-draft] cycle {} pos={pos} sure={known:?} {block:?} {said:?}", out.blocks);
+            crate::log_behind!("[mg-draft] cycle {} pos={pos} sure={known:?} {block:?} {said:?}", out.blocks);
         }
 
         // Accepted proposals, then the target's own token at the first
@@ -679,7 +679,7 @@ pub(super) fn decode<T: Target>(
         }
     }
     if timing && lookup_hits > 0 {
-        eprintln!(
+        crate::log_behind!(
             "[mg-timing] prompt_lookup: hits={lookup_hits}/{} blocks",
             out.blocks
         );

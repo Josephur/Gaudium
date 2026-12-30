@@ -309,7 +309,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                 let reused;
                 (of_clips, reused) = soft_rows(&mut x.encoded, clips, &spans(runs, MediaKind::Audio), resume, |clips| clips.iter().map(|c| r.encode_clip(eps, c, lease).map_err(|e| format!("encode an audio clip: {e}"))).collect())?;
                 x.last = of_clips.iter().cloned().collect::<Option<_>>().unwrap_or_default();
-                eprintln!("[g4-direct] audio: {n} clips of {tokens} soft tokens, {reused} reused, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+                crate::log_behind!("[g4-direct] audio: {n} clips of {tokens} soft tokens, {reused} reused, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
             }
         }
         Ok(Placed { spans: runs.iter().map(|r| (r.start, r.len)).collect(), rows: in_order(runs, of_images, of_clips)?, blocks: both_ways })

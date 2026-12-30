@@ -295,7 +295,7 @@ impl McpProxy {
 
     fn note(&self, counter: &AtomicU64, line: String, entry: String) {
         counter.fetch_add(1, Ordering::Relaxed);
-        eprintln!("[mcp-proxy] {line}");
+        crate::log_behind!("[mcp-proxy] {line}");
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());

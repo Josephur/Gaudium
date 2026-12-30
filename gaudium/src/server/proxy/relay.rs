@@ -158,7 +158,7 @@ impl McpProxy {
         };
         self.read_body(up, buf, &head, started, &fetched, sink)
             .map_err(|why| {
-                eprintln!("[mcp-proxy] {} (server): answer cut: {why}", target.shown());
+                crate::log_behind!("[mcp-proxy] {} (server): answer cut: {why}", target.shown());
                 format!("proxy error: {}: {why}", target.authority())
             })?;
         Ok(fetched)
@@ -371,7 +371,7 @@ impl McpProxy {
         };
         if let Framing::Length(n) = framing {
             if rule::resp_cut(0, n, self.limits.max_response) {
-                eprintln!(
+                crate::log_behind!(
                     "[mcp-proxy] {}: response of {n} bytes exceeds the limit of {} bytes",
                     target.shown(),
                     self.limits.max_response
@@ -519,11 +519,11 @@ impl McpProxy {
             }
             // A body that did not end as its framing says is not ended cleanly towards the page
             // either: the page sees a cut answer, not a short one that looks whole.
-            Ok(false) => eprintln!(
+            Ok(false) => crate::log_behind!(
                 "[mcp-proxy] {}: the target closed the connection in the middle of its answer",
                 target.shown()
             ),
-            Err(why) => eprintln!("[mcp-proxy] {}: answer cut: {why}", target.shown()),
+            Err(why) => crate::log_behind!("[mcp-proxy] {}: answer cut: {why}", target.shown()),
         }
     }
 

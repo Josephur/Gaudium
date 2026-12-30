@@ -1521,7 +1521,7 @@ impl Engine {
             let step = Step { used: self.ran, ..step };
             let session = self.session.as_ref().expect("an open engine has a session");
             if self.verbose {
-                eprintln!(
+                crate::log_behind!(
                     "[ik2-direct] {what}{}: {} operations, {} nodes in {} programs, lowered in {:.0} ms, prepared in {:.0} ms ({} command pages free)",
                     match lane { Some(Place::Lane(j)) => format!(" of lane {j}"), _ => String::new() },
                     l.ops.len(),
