@@ -291,8 +291,8 @@ def validate_work(phase, rows, prefix, context, generate=None):
         raise ValueError(f"need at least {prefix+rows} tokens. Increase --context to a multiple of 1024")
 
 
-def machine_text(blob):
-    """Identify actual TPC instructions. Metadata and paths do not make distinct kernels."""
+def elf_text_section(blob):
+    """Return raw bytes of the unique SHT_PROGBITS .text section from a bounded little-endian ELF."""
     if (not 64 <= len(blob) <= 2 << 20 or blob[:4] != b"\x7fELF" or blob[4] not in (1, 2)
             or blob[5:7] != b"\x01\x01"):
         raise ValueError("expected a bounded little-endian ELF kernel object")
@@ -317,7 +317,12 @@ def machine_text(blob):
             found.append(section(i)[2])
     if len(found) != 1:
         raise ValueError(f"expected exactly one .text section, found {len(found)}")
-    text = found[0]
+    return found[0]
+
+
+def machine_text(blob):
+    """Identify actual TPC instructions. Metadata and paths do not make distinct kernels."""
+    text = elf_text_section(blob)
     size = len(text)
     if size == 0:
         raise ValueError(".text section is empty")

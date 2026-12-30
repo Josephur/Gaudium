@@ -180,7 +180,7 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 | `next` / `status` / `finish` | Add batches to an open session, inspect progress (`--until-ready`), or drain after queued rounds. |
 | `attach` / `collect` / `cancel` | Reconnect to a detached run, fetch an unfollowed finished run, or withdraw/stop a session. |
 | `report` | Print ranked report from a session ID or directory (`--json` for machine output). |
-| `live` | Open-ended real-time Nano session: `start`, `workload`, `try`, `control`, `status`, `stop` (1 JSON line in/out). |
+| `live` | Open-ended real-time Nano session: `start`, `check` (off-card `-S` audit), `workload`, `try`, `control`, `status`, `stop`. |
 | `build` | Compile a runner (`--target rapid-stage\|rapid-family`, `--build auto\|native\|cargo`, `--sdk`). |
 
 **Key options:** `--kv bf16|fp8` (NemoChonk), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
@@ -206,16 +206,21 @@ tools/rapid live workload <SID> decode --prefix 1024 --rows 1 --samples 5 --cont
 tools/rapid live workload <SID> prefill --prefix 245760 --rows 1024 --samples 3 --control-every 5
 ```
 
-**3. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.o` kernel — combinable):
+**3. Audit `.c` kernel edits off card before spending a try** (`tpc-clang -S` with exact `kernels.mk` `-x c++` flags: checks `.text` bytes vs 64 KiB cap, VLM local-memory `st_l_v`/`ld_l_v` counts separated by immediate vs register addressing, `set_indx`, `nop`, hardware loop depth `>= 4` `#1321` risk, and Small-VLM 16 KiB errors; pass a directory to `--save-asm` when checking multiple kernels):
+```bash
+tools/rapid live check v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c [--save-asm /tmp/asm] [--json]
+```
+
+**4. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.o` kernel — combinable):
 ```bash
 tools/rapid live try <SID> --id pri-m128 --priority '{"matrix":128,"depth":32}'
 tools/rapid live try <SID> --id ord-1 --order path/to/plan.order
 tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c
 ```
 
-**4. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Kernel tries also record a structured `kernels` provenance array (`target`, `source`, `source_sha256`, `object`, `object_sha256`, `text_sha384`, `text_bytes`, and any `-D` `defines`) on the reply and in `client-ledger.jsonl`, and order tries record `order` (`path`, `sha384`). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
+**5. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Kernel tries also record a structured `kernels` provenance array (`target`, `source`, `source_sha256`, `object`, `object_sha256`, `text_sha384`, `text_bytes`, and any `-D` `defines`) on the reply and in `client-ledger.jsonl`, and order tries record `order` (`path`, `sha384`). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
 
-**5. Explicit control check, status, and clean stop:**
+**6. Explicit control check, status, and clean stop:**
 ```bash
 tools/rapid live control <SID>
 tools/rapid live status <SID>

@@ -198,6 +198,16 @@ Use order, kernel or changes to generate lists for code experiments."""
     ls.add_argument("--build", dest="builder", choices=adapter.BUILDERS, default="auto")
     ls.add_argument("--prepare-only", action="store_true")
     ls.add_argument("--reload", action="store_true", help="automatically reload after clean queue yields (exit 75/143) when health passes")
+    lc = lcmds.add_parser("check", help="off-card TPC assembly audit (spills, NOPs, set_indx, .text size, loop depth, Small-VLM)")
+    lc.add_argument("specs", nargs="*", metavar="TARGET.o:SOURCE.c",
+                    help="one or more TARGET.o:SOURCE.c kernel edits to compile and audit off card")
+    lc.add_argument("--kernel", "-k", action="append", default=[], metavar="TARGET.o:SOURCE.c",
+                    help="additional TARGET.o:SOURCE.c kernel spec (repeatable)")
+    lc.add_argument("--define", action="append", default=[], metavar="KEY=VAL",
+                    help="extra -D compiler define(s)")
+    lc.add_argument("--engine", help="engine revision for kernel headers and recipes")
+    lc.add_argument("--save-asm", metavar="PATH", help="save generated .s assembly to this file or directory")
+    lc.add_argument("--json", action="store_true", help="print machine-readable JSON audit summary")
     for name, help_text in (
         ("workload", "set phase, prefix, rows, prompt and control cadence on a live session"),
         ("try", "send one candidate (order, switch or kernel) and print one JSON line"),
@@ -391,6 +401,33 @@ def main():
             if facts_path.is_file():
                 print(facts.startup_banner(facts_path), flush=True)
             return site(args, "-")
+        if args.live_cmd == "check":
+            raw_specs = [*args.specs, *args.kernel]
+            if not raw_specs:
+                raise ValueError("provide at least one TARGET.o:SOURCE.c kernel to check")
+            tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
+            defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools() / "rapid-site").is_file() else {}
+            rev = adapter.revision(tree, args.engine or defaults.get("engine", "HEAD"))
+            helper = local_tools() / "rapid-compile"
+            compiler = helper if helper.is_file() else None
+            defines = [f"-D{d}" for d in args.define]
+            parsed_specs = [live.parse_kernel_arg(spec) for spec in raw_specs]
+            save_paths = live.resolve_asm_save_paths([t for t, _ in parsed_specs], args.save_asm)
+            reports = []
+            for (k_target, k_path), asm_dest in zip(parsed_specs, save_paths):
+                reports.append(
+                    live.check_kernel(
+                        tree, rev, k_target, k_path,
+                        compiler=compiler, defines=defines, save_asm=asm_dest,
+                    )
+                )
+            if args.json:
+                out = reports[0] if len(reports) == 1 else reports
+                print(json.dumps(out, separators=(",", ":")))
+            else:
+                for rep in reports:
+                    print(live.format_check_report(rep))
+            return 0 if all(r["ok"] for r in reports) else 1
         target = args.target
         is_sock = "/" in target or target.endswith(".sock") or Path(target).is_socket()
         if args.live_cmd == "status":
