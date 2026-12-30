@@ -186,7 +186,8 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         args.extend_from_slice(mode);
         let said = f.stderr(&args);
         assert!(
-            !said.contains("without global runtime options") && !said.contains("--prefix-park"),
+            !said.contains("without global runtime options")
+                && !said.contains("apply to --serve only"),
             "{label}: 1-model and 2-model serve must accept prefix parking, got: {said}"
         );
     }
@@ -250,9 +251,34 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         let said = f.stderr(&args);
         assert!(
             said.contains("--mme-firmware")
+                && said.contains("GAUDIUM_DIRECT_ROUTED_PROFILE")
                 && said.contains("--direct-nic")
                 && said.contains("--q4-direct-nic"),
             "{label}: expected named --mme-firmware refusal with replacements, got: {said}"
+        );
+    }
+
+    // `run` with no family selector and a missing checkpoint hits the named front refusal before
+    // `ModelText::open`.
+    for (front, expected) in [
+        (&["--prefix-park-gb", "1"][..], "--prefix-park-gb"),
+        (&["--nic-firmware", "missing"][..], "--nic-firmware"),
+        (&["--mme-firmware", "missing"][..], "GAUDIUM_DIRECT_ROUTED_PROFILE"),
+    ] {
+        let mut args = front.to_vec();
+        args.extend_from_slice(&[
+            "run",
+            "--model",
+            "/nonexistent-gaudium-checkpoint",
+            "--kernels",
+            "/nonexistent-kernels",
+            "--prompt-ids",
+            "1",
+        ]);
+        let said = f.stderr(&args);
+        assert!(
+            said.contains(expected) && !said.contains("no config.json"),
+            "run missing-checkpoint {front:?}: expected named refusal before checkpoint read, got: {said}"
         );
     }
 
@@ -319,7 +345,7 @@ fn qwen3_owner_refusals_name_setting_and_family() {
     cfg.prefix_slots = 2;
     let err = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap_err();
     assert!(
-        err.contains("Direct Qwen3") && err.contains("--prefix-cache"),
+        err.contains("Direct Qwen3") && err.contains("got 2 slots") && err.contains("--prefix-cache 1"),
         "q36 1-lane prefix_slots=2: {err}"
     );
     assert!(!err.contains("Qwen3.8"), "q36 must not say Qwen3.8: {err}");
@@ -526,4 +552,63 @@ fn help_text_does_not_claim_kv_scales_txt_is_auto_loaded() {
         !help.contains("default: <model_dir>-gaudium-pc/kv_scales.txt"),
         "stale --kv-scales help text still mentions kv_scales.txt"
     );
+}
+
+/// Setup-level regression for Rows 1–3 on `--serve` and `serve`: a registry-only server needs no
+/// H6 table, so it reaches `turn.begin_as(true)` and prints the actual no-op notices for
+/// `--no-comm-layer` and `--busy-wait` plus the real `[gaudium] prefix parking on` log line before
+/// failing on an invalid bind host (never opening a card).
+#[test]
+fn server_setup_prints_notices_and_configures_prefix_parking() {
+    let f = Scratch::new("serve-setup");
+    let reg = f.0.join("registry");
+    fs::create_dir_all(&reg).unwrap();
+    let kernels = f.0.join("kernels");
+    for (label, mode) in [
+        (
+            "serve-flag",
+            ["--serve", "--kernels", s(&kernels), "--host", "256.256.256.256", "--port", "0"],
+        ),
+        (
+            "serve-sub",
+            ["serve", "--kernels", s(&kernels), "--host", "256.256.256.256", "--port", "0"],
+        ),
+    ] {
+        let mut args = vec![
+            "--no-comm-layer",
+            "--busy-wait",
+            "50",
+            "--prefix-park-gb",
+            "2.7",
+            "--prefix-park-rows",
+            "2048",
+        ];
+        args.extend_from_slice(&mode);
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &f.0)
+            .env("TMPDIR", &f.0)
+            .env("HABANA_VISIBLE_DEVICES", "")
+            .env("GAUDIUM_MODEL_REGISTRY", &reg)
+            .env("GAUDIUM_KERNELS", &kernels)
+            .env("GAUDIUM_CARD_CONTROL", f.0.join("missing-card-control"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{label} unexpectedly succeeded");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            said.contains("--no-comm-layer has no effect: the Direct engines do not start that layer"),
+            "{label}: missing --no-comm-layer notice at server setup: {said}"
+        );
+        assert!(
+            said.contains("--busy-wait has no effect: the Direct engines do not wait through Synapse"),
+            "{label}: missing --busy-wait notice at server setup: {said}"
+        );
+        assert!(
+            said.contains("[gaudium] prefix parking on (--prefix-park-gb): up to 2.70 GiB of device memory, slots of 2048 rows"),
+            "{label}: missing prefix parking setup log on server start: {said}"
+        );
+    }
 }

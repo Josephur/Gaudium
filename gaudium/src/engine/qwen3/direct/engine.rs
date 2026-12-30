@@ -371,7 +371,10 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         return Err("Direct Qwen3 does not support --kv-scales: Direct computes FP8 K/V scales analytically and reads no K/V scale table (#785)".into());
     }
     if cfg.lanes <= 1 && cfg.prefix_slots > 1 {
-        return Err(format!("Direct Qwen3 keeps at most one resident prefix on one lane (--prefix-cache {})", cfg.prefix_slots));
+        return Err(format!(
+            "Direct Qwen3 keeps at most one resident prefix on one lane (got {} slots; pass --prefix-cache 1 or use multiple lanes)",
+            cfg.prefix_slots
+        ));
     }
     if cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
         return Err("Direct Qwen3 does not support weight patches here".into());

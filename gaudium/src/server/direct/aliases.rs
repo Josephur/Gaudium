@@ -1721,6 +1721,16 @@ fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen
     }
     let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
     if par > 1 {
+        if plan.lanes <= 1 && plan.prefix_slots > 1 && own.is_some_and(|o| !o.moe_lanes) {
+            let slots_desc = if plan.prefix_cache_asked {
+                format!("--prefix-cache {}", plan.prefix_slots)
+            } else {
+                format!("default --prefix-cache {}", plan.prefix_slots)
+            };
+            return Err(told(format!(
+                "--moe-lanes {id}=off leaves one lane (overriding --parallel {par}), and Direct Qwen3 keeps at most one resident prefix on one lane ({slots_desc}); omit --moe-lanes {id}=off or pass --parallel {id}=1 / --prefix-cache 1"
+            )));
+        }
         configure_block(&mut plan);
         validate_q3_batch(&plan).map_err(told)?;
     } else {

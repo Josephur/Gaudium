@@ -500,7 +500,10 @@ Usage:
 
 Options for every mode (first, before the mode, in any order:
 gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
-  --no-comm-layer       Start the SynapseAI runtime without its collective-communication
+  --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or
+                        --generate, which print a notice and do not start that layer;
+                        still applies to --doctor and card self-tests). Starts the
+                        SynapseAI runtime without its collective-communication
                         (multi-card) layer, which Gaudium does not use, so the device
                         memory that layer holds is free for the model. Sets
                         ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in
@@ -514,7 +517,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         process may use less one, at most 32). Each takes up to 16 MiB of
                         host memory. Overrides GAUDIUM_LOAD_THREADS for the command
                         and its Direct load workers
-  --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step
+  --busy-wait <us>      Legacy Synapse option (has no effect on Direct --serve or
+                        --generate, which print a notice and do not wait through
+                        Synapse; still applies to legacy Synapse waits). Opt-in
+                        (default: 0, off). The stream and event waits of a step
                         first poll the runtime's query call, which reads the counter
                         the driver maps into the process and never sleeps, for up to
                         <us> microseconds (at most 250000), then calls the blocking wait
@@ -1286,10 +1292,9 @@ Serve options:
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
   --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per
-                        position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
-                        INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8
-                        hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its
-                        drafter. Direct engines compute FP8 K/V scales analytically and
+                        position), or bf16-fp8 (BF16 keys and FP8 values; default with
+                        FP8 weights). k8v4 is not supported on Direct engines yet (#447).
+                        Direct engines compute FP8 K/V scales analytically and
                         read no K/V scale table. A Direct
                         Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,
                         on one lane or several, and no table. With FP8 weights its
@@ -2882,10 +2887,8 @@ Generate options:
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
   --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V
-                        bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
-                        packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense
-                        Qwen3.5 / 3.8 hybrids, K=0, DSpine or DFlash2; its K=0 stream is the
-                        reference of its speculation; prefill runs 256-row tiles.
+                        bytes), or bf16-fp8 (BF16 keys and FP8 values; default with FP8
+                        weights). k8v4 is not supported on Direct engines yet (#447).
                         A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,
                         without a table, and keeps its 512-row prompt tiles. With
                         FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.

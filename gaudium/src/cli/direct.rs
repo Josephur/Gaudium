@@ -50,7 +50,7 @@ pub const UNWATCHED: &str =
 pub const DIRECT_NIC_FIRMWARE: &str =
     "--nic-firmware is not used by Direct engines: stage a profile and pass --direct-nic <dir> (or --q4-direct-nic <dir> for Qwen4) for --context-radar, --mind-reader and --observatory; --steer needs no firmware";
 pub const DIRECT_MME_FIRMWARE: &str =
-    "--mme-firmware is not used by Direct engines: verified MME firmware comes from the staged profile (--direct-nic <dir>, or --q4-direct-nic <dir> for Qwen4; see docs/g2cfirm.md)";
+    "--mme-firmware is not used by Direct engines: set SCAL_CFG_OVERRIDE_PATH / HABANA_SCAL_BIN_PATH or GAUDIUM_DIRECT_ROUTED_PROFILE for routed-expert MME images, --q4-direct-nic <dir> for Qwen4 readers, and --direct-nic <dir> for stock-MME readers (see docs/g2cfirm.md)";
 pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
     "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
 pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =

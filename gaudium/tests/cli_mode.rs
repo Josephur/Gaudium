@@ -1058,11 +1058,12 @@ fn a_missing_checkpoint_publishes_no_score_file() {
     ];
     let record = ["--flight-recorder", recorder.to_str().unwrap()];
     let retired = ["--check-placement", placement.to_str().unwrap()];
-    // `run` looks at the checkpoint first. `--generate` cannot, and refuses the option by itself.
+    // `run` refuses retired front options before reading the checkpoint; other front options
+    // reach checkpoint validation first on `run`, while `--generate` refuses them up front.
     for (front, mode, by) in [
         (&record[..], "run", "no config.json or params.json in"),
         (&record, "--generate", "without global runtime options"),
-        (&retired, "run", "no config.json or params.json in"),
+        (&retired, "run", "--check-placement has been retired"),
         (&retired, "--generate", "--check-placement has been retired"),
         (&[], "--generate", "no config.json or params.json in"),
     ] {
