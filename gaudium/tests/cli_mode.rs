@@ -43,6 +43,13 @@ fn assert_refused(args: &[&str], by: &str) {
 }
 
 #[test]
+fn no_arguments_runs_the_core_self_check() {
+    let result = output(&[]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Gaudium decision functions OK"), "{result:?}");
+}
+
+#[test]
 fn command_names_in_prompts_and_system_messages_are_data() {
     for option in ["--prompt", "--system"] {
         let run = |value: &str| output(&["--generate", option, value, "--invalid-test-argument"]);
