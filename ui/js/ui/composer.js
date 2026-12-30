@@ -109,7 +109,7 @@ function CtxPanel({ ring, used, draft, onCompact, onSettings, onClose }) {
   </div>`;
 }
 
-export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer, thinkingWhy }) {
+export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer, thinkingWhy, onWritten }) {
   const [text, setText] = useState(() => { try { return sessionStorage.getItem('gaudium-ui.draft.' + draftKey) || ''; } catch { return ''; } });
   const [atts, setAtts] = useState([]);
   const [drag, setDrag] = useState(false);
@@ -143,6 +143,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
   useEffect(() => { if (ta.current) ta.current.focus(); }, [focusKey]);
   useEffect(() => { try { const d = sessionStorage.getItem('gaudium-ui.draft.' + draftKey); setText(d || ''); } catch { setText(''); } setAtts([]); }, [draftKey]);
   useEffect(size, [text]);
+  useEffect(() => { if (onWritten) onWritten({ text, files: atts.length }); }, [text, atts]);
   useEffect(() => { if (docked) size(); }, [docked]);
   const saveDraft = (t) => { try { sessionStorage.setItem('gaudium-ui.draft.' + draftKey, t); } catch { /* no storage */ } };
   const add = async (files) => {

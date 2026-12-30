@@ -30,6 +30,12 @@ the card, then loading the new model, with the seconds), a load, a park, the car
 the new model's name replaces the old one as soon as its load starts. **Engine & Model** shows the engine state and its actions
 (load a model, release the card, hold the card while idle) and the model's description.
 
+The server writes the identity of the page's files into the page and names it in every `hello`. A page left open over an
+update sees at its next connection that the two differ and shows **A new version of this page is ready** with **Reload**
+and **Later** (hidden until the next version). It never reloads by itself, and **Reload** waits for a running reply. The
+open chat and the text in the message box are there again after the reload. If attached files or an edit in progress would
+be lost, the page names them and asks first. An update that leaves the page's files alone shows no notice.
+
 Choose a model and, for a Direct model, exactly what is loaded: the format of its weights, of the cache's keys and
 of its values, the drafter (or none) and the drafter's format. The server lists them; every format that Gaudium runs
 anywhere is always shown. A grey one says which of two things it is, and tells the reason when you tap it or open

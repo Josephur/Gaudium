@@ -427,6 +427,7 @@ pub(super) mod inner {
             tier: Arc::clone(&tier),
         };
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -693,6 +694,7 @@ pub(super) mod inner {
         edit(&mut model);
         let engine = h.state.slot.lock().unwrap().engine.take();
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -859,6 +861,7 @@ pub(super) mod inner {
         };
         let engine = h.state.slot.lock().unwrap().engine.take();
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -1411,6 +1414,7 @@ pub(super) mod inner {
         let mut cfg = h.state.cfg.clone();
         cfg.parallel = n as u64;
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),

@@ -519,6 +519,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         direct::install_selection(selection);
     }
     let state = Arc::new(AppState {
+        ui_page: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         images,
         dfusion,
