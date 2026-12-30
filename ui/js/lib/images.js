@@ -1,3 +1,4 @@
+// One image request to the server, with its progress.
 import { authHeaders } from './api.js';
 import { request } from './net.js';
 import { readSSE } from './stream.js';

@@ -623,6 +623,29 @@ impl LaneEvents {
     }
 }
 
+pub(super) fn lane_output(
+    state: Arc<AppState>,
+    idx: usize,
+    generation: usize,
+    tx: std::sync::mpsc::Sender<(usize, LaneOut)>,
+) -> impl FnMut(LaneOut) + Send + 'static {
+    move |event| {
+        if let LaneOut::Done(done) = &event {
+            if let Some(prefix) = done.prefix {
+                let mut slot = state.slot.lock().unwrap();
+                // The lane session owns the engine while sending completion. A request writer
+                // may consume this snapshot much later, after another reply or model load.
+                if matches!(slot.lifecycle, Lifecycle::Ready(model) if model == idx)
+                    && slot.engine.is_none()
+                {
+                    slot.prefix = Some(prefix);
+                }
+            }
+        }
+        let _ = tx.send((generation, event));
+    }
+}
+
 /// Puts `jobs` (generations `0..`, queued together: the first prefills the prompt, the ones that
 /// find a lane beside it copy it from there) in the model's lane session, starting the session
 /// when it is not running, and waits for the first one's lane: the jobs' events then come tagged
@@ -643,10 +666,7 @@ pub(super) fn join_lanes(
         .into_iter()
         .enumerate()
         .map(|(r, mut job)| {
-            let tx = tx.clone();
-            job.out = Box::new(move |ev| {
-                let _ = tx.send((r, ev));
-            });
+            job.out = Box::new(lane_output(Arc::clone(state), idx, r, tx.clone()));
             job
         })
         .collect();

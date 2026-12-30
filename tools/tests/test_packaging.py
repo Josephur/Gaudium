@@ -27,7 +27,7 @@ spec.loader.exec_module(native_record)
 
 VERSION = subprocess.run([ROOT / "packaging/crate-version.sh"], check=True, capture_output=True, text=True).stdout.strip()
 NAME = f"gaudium-{VERSION}-linux-x86_64"
-ORDINARY_ONLY = {"rustc", "bend", "lean"}
+ORDINARY_ONLY = {"rustc"}
 
 
 def build_record(binary, commit):
@@ -153,7 +153,7 @@ class CargoArchive(Packaging):
             self.assertIn(f"[{library}]", notices)
 
     def test_the_packages_do_not_depend_on_when_the_archive_was_written(self):
-        """A stand-in for nfpm writes down every date that it is given."""
+        """A stand-in for nfpm writes down every date that it is given, and one for rpm lists the files from that."""
         tools = self.root / "tools"
         tools.mkdir()
         readelf_body = """cat <<'EOF'
@@ -163,7 +163,8 @@ Version needs section '.gnu.version_r' contains 1 entry:
 EOF"""
         for name, body in (("readelf", readelf_body), ("nfpm", """
             while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
-            { echo "$SOURCE_DATE_EPOCH"; find "${config%/*}/stage" -printf '%T@ /%P\\n' | sort; } > "$target/package.rpm" """)):
+            { echo "$SOURCE_DATE_EPOCH"; find "${config%/*}/stage" -printf '%T@ /%P\\n' | sort; } > "$target/package.rpm" """),
+                           ("rpm", """sed -n 's|^[^ ]* /|/|p' "$2" """)):
             (tools / name).write_text(f"#!/bin/sh\n{body}\n")
             (tools / name).chmod(0o755)
         path = f"{tools}:{os.environ['PATH']}"
@@ -179,6 +180,11 @@ EOF"""
             self.assertEqual(epoch, commit)
             self.assertGreater(len(files), 100)
             self.assertEqual({float(line.split()[0]) for line in files}, {float(commit)})
+        (tools / "rpm").write_text("#!/bin/sh\necho not an rpm package >&2\nexit 254\n")
+        done = subprocess.run([self.checkout / "packaging/build-packages.sh", "--archive", archive, "--formats", "rpm", "--nfpm", tools / "nfpm"],
+                              env={**os.environ, "PATH": path}, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("not an rpm package\nbuild-packages: rpm cannot read package.rpm", done.stderr)
 
     def test_the_packages_of_the_two_builds_have_names_of_their_own(self):
         """A stand-in for nfpm names its file as nfpm does: an Arch release is a plain number there."""

@@ -294,6 +294,8 @@ mod client;
 mod protocol;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::told;
 mod worker;
 pub use self::protocol::*;
 pub(crate) use self::{client::*, worker::*};

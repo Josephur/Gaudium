@@ -1,3 +1,5 @@
+//! The activations of a dense or expert block kept in SRAM, where they fit.
+//!
 //! Transient FFN views. The ordinary scratch layout stays intact for HBM fallback.
 use super::weights::SpanSlice;
 use super::wide::{V2WidePlan, EXPERT_SRAM_ARENA_BYTES};

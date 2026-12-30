@@ -1,3 +1,5 @@
+//! Packs 4-bit experts from safetensors or GGUF files into the tiles the card reads.
+
 use super::{mxfp4_value_bf16_bits, NibbleOrder, W4Format, W4TiledExtents};
 use crate::safetensors::SafetensorsStore;
 

@@ -1,3 +1,5 @@
+//! The bytes of a Qwen3 load on their way to the card: weights, scales and tables.
+//!
 //! Model-byte adapters. Reuse the standard loader's activation scales,
 //! per-channel weight tables, vocabulary map, and serial table cache.
 use super::{

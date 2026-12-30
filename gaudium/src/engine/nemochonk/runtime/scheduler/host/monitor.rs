@@ -1,3 +1,5 @@
+//! The counters of the kept prompts, for the server's status pages.
+//!
 //! An engine can be away from its server slot while running a lane feed.
 //! Hand off a weak counter handle at load, keyed by the unique cluster
 //! lifetime already exposed through GenEngine. No model names or addresses.

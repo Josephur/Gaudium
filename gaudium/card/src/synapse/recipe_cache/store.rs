@@ -1,3 +1,5 @@
+//! The folder of compiled recipes on disk: lookup, atomic writes and the lock of a writer.
+
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};

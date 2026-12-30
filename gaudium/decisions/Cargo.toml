@@ -1,0 +1,19 @@
+[package]
+name = "gaudium-decisions"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "The decision functions that every crate of the engine shares"
+
+[lib]
+# The comments quote formulas and layouts, not Rust.
+doctest = false
+
+[features]
+default = []
+rattle = ["dep:gaudium-rattle", "dep:gaudium-both", "gaudium-both/rattle"]
+rattle-trial = ["rattle", "gaudium-both/rattle-trial"]
+
+[dependencies]
+gaudium-both = { path = "../both", optional = true }
+gaudium-rattle = { path = "../rattle", optional = true }

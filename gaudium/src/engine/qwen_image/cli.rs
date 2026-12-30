@@ -1,3 +1,5 @@
+//! The image command: one prompt from the command line to a PNG file.
+
 use super::*;
 
 struct Command {

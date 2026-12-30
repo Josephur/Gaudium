@@ -1,3 +1,5 @@
+//! One record of the observatory: the times and counts of a step.
+//!
 //! One clock domain for host intervals. Doorbell is a subset of submit to
 //! drain. The per-ARC descriptor counts are independent of elapsed time.
 use super::{

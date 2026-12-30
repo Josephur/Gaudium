@@ -1,3 +1,5 @@
+//! Tests of the top-64 readout against the whole row.
+
 use super::*;
 use crate::sampler::SampleResult;
 use crate::{

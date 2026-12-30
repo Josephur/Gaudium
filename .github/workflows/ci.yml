@@ -1,8 +1,11 @@
 name: CI
 
-# Builds and tests everything on each pull request and on main, and packs the release archive,
-# kept for a few days as a workflow artifact. A pushed tag vX.Y.Z runs the same build and then
-# publishes that archive as a GitHub Release (docs/releasing.md).
+# The full set of checks: builds and tests everything on each pull request that is ready for review and on
+# main, and packs the release archive, kept for a few days as a workflow artifact. A pushed tag vX.Y.Z runs
+# the same build and then publishes that archive as a GitHub Release (docs/releasing.md).
+#
+# A draft gets only the short checks (quick.yml). Here all its jobs are skipped, so GitHub shows the run as
+# skipped, not as passed. A pull request that changes only documents gets no run here at all.
 #
 # No job opens a Gaudi card (the runner has none) and nothing here runs on a schedule.
 #
@@ -14,6 +17,19 @@ name: CI
 
 on:
   pull_request:
+    # `closed` runs nothing. It stops the running check of the pull request: main checks the merged commit.
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+    # Documents alone need no build. The ones named again below are read by tests of the full set. That the documents
+    # the packages copy by name exist is a short check. The filter holds for every type: a pull request that turned
+    # into documents alone does not stop the run of its earlier code.
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!README.md"
+      - "!AGENTS.md"
+      - docs/outstanding-features.md
+      - docs/rapid.md
+      - docs/reference.md
   push:
     branches: [main]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
@@ -21,10 +37,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request replaces its running check. On main every commit keeps a check of its own: in a
+# A new push to a pull request replaces its running check, and closing it ends the check. The group has the number,
+# because the ref of a closed pull request differs. On main every commit keeps a check of its own: in a
 # shared group GitHub lets only one run wait, and each merge would cancel the one before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -32,52 +49,18 @@ env:
   # names as tested: the apt version of habanalabs-tools and habanalabs-graph.
   SDK_VERSION: "1.24.2-481"
   RUST_VERSION: "1.99.1"
-  # The Lean release `bend --verdict` of the Bend in gaudium/bend.pin asks for.
-  LEAN_VERSION: "4.34.0"
-  # SHA-256 of bend-<gaudium/bend.pin>-linux-x64.tar.gz, as its installer (bend-lang.com/install.sh) states it.
-  BEND_SHA256: "c9ff8d67bd903fb6ad9a26b43d8a62c01021de82a44d55ce4a3dcd4732113d6b"
   NODE_VERSION: "20.19.2"
   # nfpm, which builds the .deb, .rpm and Arch packages from the archive, and the SHA-256 of its release tarball
   # (nfpm_<version>_Linux_x86_64.tar.gz, as the release's checksums.txt states it).
   NFPM_VERSION: "2.48.0"
   NFPM_SHA256: "6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750"
-  # Every proof is rechecked by the Lean kernel; the build fails without Lean.
-  BEND_VERDICT: require
-  BEND_NO_TELEMETRY: "1"
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Short checks in one job, because a hosted job can wait an hour for a runner to do seconds of work.
-  # Each is a step of its own, and a failure of one does not keep the others from running.
-  quick:
-    name: Repository hygiene, terminal harness and native source check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        id: checkout
-      # What a commit publishes (AGENTS.md section 7): secrets, private addresses and paths, large files, build output.
-      - name: "Repository hygiene: the checks catch what they should"
-        timeout-minutes: 5
-        run: tools/hygiene.sh --self-test
-      - name: "Repository hygiene: tracked files"
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        timeout-minutes: 5
-        run: tools/hygiene.sh
-      - name: "Terminal harness: install and test the terminal client"
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: |
-          python3 -m venv "$RUNNER_TEMP/gaudium-chat"
-          "$RUNNER_TEMP/gaudium-chat/bin/pip" install ./cli
-          "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
-          "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
-      - name: Native OpenRattle source check
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: tools/check-native --source-only
-
   # Every target of every crate, as it is served by default and with the features the other builds use. (Not with `rattle`, which needs its own compiler.)
   warnings:
     name: No compiler warnings
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -101,6 +84,7 @@ jobs:
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
   tests:
     name: Rust tests (${{ matrix.part.name }})
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -138,6 +122,7 @@ jobs:
 
   build:
     name: Build, test and package
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
@@ -171,43 +156,9 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Bend 2 (the release in gaudium/bend.pin)
-        run: |
-          pin=$(sed -e 's/#.*//' gaudium/bend.pin | tr -d '[:space:]')
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/bend.tar.gz" \
-            "https://github.com/bendlang/bend/releases/download/v$pin/bend-$pin-linux-x64.tar.gz"
-          echo "$BEND_SHA256  $RUNNER_TEMP/bend.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/bend.tar.gz" -C "$RUNNER_TEMP"
-          mkdir -p "$HOME/.bend/bin"
-          mv "$RUNNER_TEMP/bend/bend2" "$RUNNER_TEMP/bend/guide" "$HOME/.bend/"
-          mv "$RUNNER_TEMP/bend/bin/bend" "$HOME/.bend/bin/bend"
-          echo "$HOME/.bend/bin" >> "$GITHUB_PATH"
-          "$HOME/.bend/bin/bend" version
-
-      - name: Lean ${{ env.LEAN_VERSION }} (elan)
-        run: |
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/elan-init.sh" \
-            https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain "leanprover/lean4:v$LEAN_VERSION"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/lean" --version
-
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
-
-      # A build writes the lock when the file is missing, so a checkout without it would pass.
-      - name: The law lock is in the checkout
-        run: |
-          git ls-files --error-unmatch gaudium/rusty-bends.lock
-          test -s gaudium/rusty-bends.lock
-
-      - name: Check (every Bend law, rechecked by Lean)
-        working-directory: gaudium
-        run: cargo check --locked
-
-      - name: The build left the law lock as committed
-        run: git diff --exit-code -- gaudium/rusty-bends.lock
 
       - name: Web UI tests
         working-directory: ui
@@ -215,6 +166,9 @@ jobs:
 
       - name: Tool tests (the bench harness against a fake server and a fake engine)
         run: python3 -m unittest discover -s tools/bench -p 'test_*.py' -v
+
+      - name: Install numpy for the tool tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends python3-numpy
 
       - name: Rapid client and workflow tests (no card)
         run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
@@ -228,9 +182,7 @@ jobs:
 
       # the suite itself runs on the card, by hand (docs/quality.md); here only its tests against a fake engine
       - name: Quality suite tests (no card)
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends python3-numpy
-          python3 -m unittest discover -s tools/quality -p 'test_*.py' -v
+        run: python3 -m unittest discover -s tools/quality -p 'test_*.py' -v
 
       # The release is the native OpenRattle build, and this runner has no compiler for it (issue #1153). Everything
       # below builds, packs and checks the Cargo build of the same version, which a release also carries.

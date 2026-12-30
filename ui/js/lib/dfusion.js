@@ -1,3 +1,4 @@
+// The words and numbers of the DFusion panel (no DOM).
 export const modes = ['passive', 'idle', 'autonomous'];
 
 export function toggleMode(current, mode) {

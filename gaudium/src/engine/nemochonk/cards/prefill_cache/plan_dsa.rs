@@ -1,3 +1,5 @@
+//! The sparse attention of a prompt tile: its index scan and its attention.
+
 use super::mask::{stage_cache, Control};
 use super::compile::{append_dsa_steps, emit_mixer_write_boundary};
 use super::layout::{

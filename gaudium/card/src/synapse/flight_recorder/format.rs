@@ -1,3 +1,5 @@
+//! The flight recorder's file format and front options, and the sync objects it follows.
+
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;

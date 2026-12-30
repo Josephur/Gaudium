@@ -1,3 +1,5 @@
+//! Tests that a worker gets every setting its engine reads.
+//!
 //! Keep the worker's explicit environment in step with production reads. Match whole
 //! literals, including names held in constants and passed to helpers, as the help test does.
 use super::{settings_from, LOCAL_DIAGNOSTICS};
