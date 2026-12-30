@@ -1516,6 +1516,7 @@ mod tests {
                 let settings = FormatSettings {
                     stage_balance: balance.map(str::to_string),
                     full_fp8: full.then(|| "1".to_string()),
+                    draft_head: Some("full-fp8".to_string()),
                     ..FormatSettings::default()
                 };
                 let (formats, _) = StageFormats::of_load(&spec, WeightPrecision::Fp8, settings).unwrap();
