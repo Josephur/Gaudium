@@ -2520,27 +2520,49 @@ mod direct_binding {
         let (ok, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":65536,"slots":4,"images":"on""#);
         assert!(ok, "{body}");
         assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "{\"context\":65536,\"slots\":4,\"images\":\"on\",\"id\":\"glim\"}\n");
-        // the start takes the trial; then one step puts all of the earlier state back, once, and only if nothing came between
+        // the start takes the trial; then one step puts back what this change replaced, once, and nothing that came after it
+        let text = |name: &str| fs::read_to_string(reg.join(name)).unwrap();
+        let start_takes_it = || fs::rename(reg.join("pending"), reg.join("active")).unwrap();
         let model = r#"{"id":"other","path":"/models/other","draft":"","context":8192}"#;
-        let trial = fs::read_to_string(reg.join("pending")).unwrap();
-        let (ok, why) = ask(TEST_CARD_BYTES, "undo", "");
-        assert!(!ok && why.contains("in between"), "a change that no start has taken is not undone: {why}");
-        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), trial);
-        publish(&reg, "active", &trial).unwrap();
-        let (ok, body) = ask(TEST_CARD_BYTES, "undo", r#","disabled_taps":2"#);
-        assert!(ok, "{body}");
-        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "");
-        for later in ["", model] {
-            publish(&reg, "active", later).unwrap();
-            assert!(!ask(TEST_CARD_BYTES, "undo", "").0, "it goes back one step, not two, and over nobody's change");
-        }
-        // a draft that was changed with it goes back with it
+        let trial = text("pending");
+        let size = |ctx: u64, name: &str| {
+            let (ok, body) = ask(TEST_CARD_BYTES, "set_context", &format!(r#","context":{ctx},"change":"{name}""#));
+            assert!(ok && body.contains(&format!(r#""change":"{name}""#)), "{body}");
+        };
+        let undo = |name: &str| ask(TEST_CARD_BYTES, "undo", &format!(r#","change":"{name}""#));
         publish(&reg, "active", model).unwrap();
-        let (ok, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":32768,"slots":2"#);
-        assert!(ok, "{body}");
-        fs::rename(reg.join("pending"), reg.join("active")).unwrap();
-        assert!(ask(TEST_CARD_BYTES, "undo", "").0);
-        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), model);
+        size(32_768, "a");
+        let (ok, why) = undo("a");
+        assert!(!ok && why.contains("in between"), "a change that no start has taken is not undone: {why}");
+        start_takes_it();
+        assert!(!ask(TEST_CARD_BYTES, "undo", "").0 && !undo("b").0 && !undo("no name").0, "only by its name");
+        assert!(undo("a").0);
+        assert_eq!(text("pending"), model);
+        start_takes_it();
+        assert!(!undo("a").0, "once");
+        // a late undo of the first change after a second one, of the same model or of another, or one with the same result
+        size(32_768, "a");
+        start_takes_it();
+        size(16_384, "b");
+        start_takes_it();
+        let second = text("active");
+        assert!(!undo("a").0 && !reg.join("pending").exists());
+        assert!(undo("b").0 && text("pending").contains("32768"));
+        publish(&reg, "active", &second).unwrap();
+        fs::remove_file(reg.join("pending")).unwrap();
+        size(16_384, "c");
+        start_takes_it();
+        assert!(!undo("b").0, "the second one was replaced by a third with the same result");
+        let added = format!("{}{{\"context\":8192,\"id\":\"other\"}}\n", text("active"));
+        publish(&reg, "active", &added).unwrap();
+        assert!(!undo("c").0, "another model was changed since");
+        assert_eq!(text("active"), added);
+        // a change without a name gets one, which the answer tells
+        let (_, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":32768"#);
+        start_takes_it();
+        let name = json::parse_json(&body).unwrap().get("change").unwrap().as_str().unwrap().to_string();
+        assert!(undo(&name).0);
+        assert_eq!(text("pending"), added);
         publish(&reg, "active", "").unwrap();
         publish(&reg, "pending", &trial).unwrap();
 

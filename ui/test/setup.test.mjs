@@ -362,7 +362,9 @@ test('new slots, images and draft go to the server in one change, and all of it 
   await s.jobs.start({ ...plan });
   assert.match(s.jobs.get().error, /^needs more memory The model is back at its earlier settings\./);
   assert.deepEqual(s.row, { slotsSet:null, imagesSet:'off', head:'old.dfusion', context:8192 }, 'the draft goes back too');
-  assert.deepEqual(s.posts.filter(p => p[0] === 'undo').map(p => p[1]), [{ id:'B', disabled_taps:6 }], 'one step, with the features it had');
+  assert.deepEqual(s.posts.filter(p => p[0] === 'undo').map(p => p[1]), [{ id:'B', change:s.posts[0][1].change, disabled_taps:6 }], 'one step, with the features it had');
+  assert.match(s.posts[0][1].change, /^[a-z0-9]{9,64}$/, 'a name that the server takes');
+  const first = s.posts[0][1].change; await s.jobs.start({ ...plan }); assert.notEqual(s.jobs.get().plan.change, first, 'each press has its own');
   // it is said only when it is so
   s = wire({ ...full, stuck:true });
   await s.jobs.start({ ...plan });

@@ -414,14 +414,22 @@ fn active(base: &Path) -> Result<String, String> {
     }
 }
 
-/// The registry as it was before the last change, all of it at once. Refused when something else was changed since then.
-// TODO(proof #1217): only the state right after the last change goes back, and to the one state before it.
-fn earlier(base: &Path) -> Result<String, String> {
-    let text = |name: &str| fs::read_to_string(base.join(name));
-    if text("after").ok() != Some(active(base)?) {
-        return Err("The settings were changed again in between, so the earlier ones are not put back.".into());
+/// Keeps the registry as it is before the change `name` makes it `lines`, in one file.
+fn remember(base: &Path, name: &str, lines: &str) -> Result<(), String> {
+    let text = format!(r#"{{"change":{},"before":{},"after":{}}}"#, jq(name), jq(&active(base)?), jq(lines));
+    publish(base, "change", &text).map_err(|e| e.to_string())
+}
+
+/// The registry as it was before the change `name`, all of it at once. Refused when that is not the last change that
+/// the server took, whoever made the later one and for whichever model.
+// TODO(proof #1217): what goes back is the state before the named change, and only while its own result is in force.
+fn earlier(base: &Path, name: &str) -> Result<String, String> {
+    let kept = fs::read_to_string(base.join("change")).ok().and_then(|t| json::parse_json(&t).ok());
+    let text = |k: &str| kept.as_ref().and_then(|v| v.get(k)).and_then(JsonValue::as_str);
+    match text("before") {
+        Some(before) if text("change") == Some(name) && text("after") == Some(&active(base)?) => Ok(before.into()),
+        _ => Err("The settings were changed again in between, so the earlier ones are not put back.".into()),
     }
-    text("before").map_err(|e| e.to_string())
 }
 
 /// Replace `name` in the registry with `text`, private to the server's user. A power cut leaves
@@ -1304,6 +1312,10 @@ pub(super) fn handle_in(
         };
     }
     let (mut refused, mut notice) = (400, None);
+    // (the name that a page gives its change, so that it takes back this one and no other)
+    let named = client_tag(v.get("change").and_then(JsonValue::as_str));
+    let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()).to_string();
+    let change = named.unwrap_or(&made);
     let _edit = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> Result<Option<String>, String> {
         let id = label(field(v, "id"))?;
@@ -1346,7 +1358,7 @@ pub(super) fn handle_in(
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else if action == "undo" {
-            lines = earlier(base)?;
+            lines = earlier(base, named.ok_or("Name the change to take back.")?)?;
             String::new()
         } else {
             let saved = heads(state, id, asked(id)?.as_ref(), &roots)?;
@@ -1417,7 +1429,7 @@ pub(super) fn handle_in(
         let _slot = idle().inspect_err(|_| refused = 409)?;
         publish(base, CHOSEN, &chosen).map_err(|e| e.to_string())?;
         if action != "undo" {
-            publish(base, "before", &active(base)?).and_then(|()| publish(base, "after", &lines)).map_err(|e| e.to_string())?;
+            remember(base, change, &lines)?;
         }
         publish(base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
@@ -1426,7 +1438,7 @@ pub(super) fn handle_in(
         Err(msg) => write_error(stream, refused, "invalid_request_error", &msg),
         Ok(Some(data)) => write_json(stream, 200, &data),
         Ok(None) => {
-            write_json(stream, 200, &format!(r#"{{"restarting":true,"notice":{}}}"#, notice.as_deref().map_or("null".into(), jq)));
+            write_json(stream, 200, &format!(r#"{{"restarting":true,"change":{},"notice":{}}}"#, jq(change), notice.as_deref().map_or("null".into(), jq)));
             crate::signals::term_flag().store(true, Ordering::Release);
         }
     }

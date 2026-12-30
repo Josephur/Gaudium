@@ -65,8 +65,8 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   // again the server is asked whether it is there already. Resolves with the new server process.
   async function configure(plan) {
     let base = plan.instance, lost = false, sent = 0;
-    const change = () => (plan.undo ? api.change('undo', { id: plan.target, disabled_taps: plan.disabled }) : plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
-      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, disabled_taps: plan.disabled,
+    const change = () => (plan.undo ? api.change('undo', { id: plan.target, change: plan.change, disabled_taps: plan.disabled }) : plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
+      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, change: plan.change, disabled_taps: plan.disabled,
         ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...plan.room, ...(plan.formats && { formats: plan.formats }) }));
     tell({ step: 'Checking the configuration…' });
     await hold(async () => {
@@ -153,7 +153,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
         const was = size ? `${tokens(earlier.context)} tokens` : 'its earlier settings';
         tell({ step: `This ${size ? 'size' : 'choice'} did not load. Going back to ${was}…` });
         try {
-          const old = { target: plan.target, label: plan.label, instance: plan.instance, edits: plan.edits, undo: true, disabled: earlier.disabled, context: earlier.context,
+          const old = { target: plan.target, label: plan.label, instance: plan.instance, edits: plan.edits, change: plan.change, undo: true, disabled: earlier.disabled, context: earlier.context,
             formats: earlier.formats, room: earlier.room, head: plan.head ? earlier.head : undefined };
           await configure(old); await load(old, true);
           error += ` The model is back at ${was}.`;
@@ -169,6 +169,8 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     // Resolves when the job has ended; a second start while one runs is refused.
     start(plan) {
       if (job && !job.ended) return null;
+      // (each press names its change: what goes back later is this one, not one that somebody made after it)
+      plan = { ...plan, change: Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => b.toString(36)).join('') };
       stop = false; job = { plan, step: '', waiting: '', stops: '', since: '', restart: 0, ended: '', error: '' };
       return run(plan);
     },

@@ -52,7 +52,7 @@ const plan = { target:'M', label:'M', disabled:0, instance:1, edits:{}, formats:
 test('the job sends the choice, checks that the server runs it, and goes back when it does not load', async () => {
   let s = server();
   await s.jobs.start({ ...plan });
-  assert.deepEqual([s.jobs.get().ended, s.posts], ['ok', [['set_formats', { id:'M', disabled_taps:plan.disabled, formats:{ weights:'new' } }]]]);
+  assert.deepEqual([s.jobs.get().ended, s.posts], ['ok', [['set_formats', { id:'M', change:s.jobs.get().plan.change, disabled_taps:plan.disabled, formats:{ weights:'new' } }]]]);
 
   s = server({ takes:false });
   await s.jobs.start({ ...plan });
@@ -61,7 +61,7 @@ test('the job sends the choice, checks that the server runs it, and goes back wh
 
   s = server({ loads:f => (f.weights === 'new' ? 'no room' : '') });
   await s.jobs.start({ ...plan });
-  assert.deepEqual(s.posts.map(p => p[0]), ['set_formats', 'undo']); assert.deepEqual(s.posts[1][1], { id:'M', disabled_taps:2 }, 'with the features it had');
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_formats', 'undo']); assert.deepEqual(s.posts[1][1], { id:'M', change:s.posts[0][1].change, disabled_taps:2 }, 'this change, with the features it had');
   assert.match(s.jobs.get().error, /no room The model is back at its earlier settings/);
   assert.deepEqual(s.formats, { weights:'old' });
 });
