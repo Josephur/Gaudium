@@ -2768,6 +2768,7 @@ mod direct_binding {
             alias: "nano".into(), h6: common_h6.clone(), profile: None, bytes: 1, per_card_bytes: vec![1, 1],
             per_card_usable: vec![1, 1],
             formats: crate::engine::nemochonk::cards::stage_loader::StageFormats::BF16, cards: two,
+            defer_reply_export: false,
             transport: crate::engine::nemochonk::cards::transport::TransportConfig::default().kind, options_off: Vec::new(),
         };
         let mut engine = crate::engine::EngineConfig::new(nano, PathBuf::new());

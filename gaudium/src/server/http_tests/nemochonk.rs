@@ -740,6 +740,7 @@ mod cases {
                     crate::engine::nemochonk::cards::pci::PciAddr::parse("02:00.0").unwrap(),
                 ],
                 transport: crate::engine::nemochonk::cards::transport::TransportKind::NicWtd,
+                defer_reply_export: false,
                 options_off: dec2.options_off.clone(),
             },
         );

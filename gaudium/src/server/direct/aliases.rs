@@ -118,6 +118,8 @@ pub(in crate::server) enum Route {
         formats: crate::engine::nemochonk::cards::stage_loader::StageFormats,
         cards: Vec<crate::engine::nemochonk::cards::pci::PciAddr>,
         transport: crate::engine::nemochonk::cards::transport::TransportKind,
+        /// A single-lane text reply may finish while its host checkpoint export retains the card.
+        defer_reply_export: bool,
         /// See [`Route::options_off`].
         options_off: Vec<crate::nic::options::Unavailable>,
     },
@@ -1857,6 +1859,9 @@ pub(in crate::server) fn routes_of(
 ) -> Result<Routes, String> {
     use crate::engine::qwen4::direct;
     let q4_options = validate_q4_options(cfg, q4.as_ref(), reader, schedule)?;
+    let reply_before_save = nc.is_some()
+        && std::env::var_os("GAUDIUM_NEMO_REPLY_BEFORE_SAVE").as_deref()
+            != Some(std::ffi::OsStr::new("0"));
     let mut routes = Routes::new();
     crate::nic::options::set_several_models(cfg.models.len() > 1);
     let owner_refs: PerFamily<Option<&DirectAliases<'_>>> = [
@@ -2080,6 +2085,11 @@ pub(in crate::server) fn routes_of(
                         None
                     };
                     Route::NemoChonk {
+                        defer_reply_export: reply_before_save
+                            && qcfg.lanes == 1
+                            && qcfg.prefix_slots > 0
+                            && placed.cards > 1
+                            && placed.formats.v2_experts,
                         formats: placed.formats,
                         alias: id.clone(),
                         h6: h6.clone(),
@@ -2982,6 +2992,7 @@ mod tests {
                 formats: StageFormats::BF16,
                 cards,
                 transport: TransportConfig::default().kind,
+                defer_reply_export: false,
                 options_off: Vec::new(),
             }
         };

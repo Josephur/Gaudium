@@ -116,14 +116,10 @@ impl Comparison {
         Some(*formats)
     }
 
-    /// The multi-card V2 FP8 pipeline qualifies for finishing single-lane text replies
-    /// while the lane session owns a pending host checkpoint export.
+    /// Whether this alias can finish a lone text reply while its lane session exports a checkpoint.
     pub(super) fn can_defer_single_lane_export(&self, id: &str) -> bool {
         let Self::Aliases(routes) = self else { return false };
-        matches!(routes.get(id), Some(aliases::Route::NemoChonk { cards, formats, .. })
-            if cards.len() > 1 && formats.v2_experts)
-            && std::env::var_os("GAUDIUM_NEMO_REPLY_BEFORE_SAVE").as_deref()
-                != Some(std::ffi::OsStr::new("0"))
+        matches!(routes.get(id), Some(aliases::Route::NemoChonk { defer_reply_export: true, .. }))
     }
 
     pub(super) fn options_off(&self, id: &str) -> Option<&[crate::nic::options::Unavailable]> {
