@@ -1,7 +1,7 @@
 # Flight recorder (`--flight-recorder`)
 
 > **Not available now (#1133).** The host recorder read the counters of the graph engines' launches,
-> which are removed. Direct `--serve`, `serve`, `--generate`, `run`, `--embed`, `--fp8-calibrate`,
+> which are removed. Direct `--serve`, `serve`, `--generate`, `run`, `--embed`, `embed`, `--fp8-calibrate`,
 > `--kv-calibrate` and `--vision-suite` starts (one model or several) refuse `--flight-recorder`
 > (and `--flight-recorder-sleep-us` / `--flight-recorder-mib`) by name before opening the card.
 > `--flight-recorder-nic` is also refused ([#1127](https://github.com/Josephur/Gaudium/issues/1127)).

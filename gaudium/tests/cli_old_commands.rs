@@ -316,6 +316,16 @@ fn front_options_behave_consistently_across_one_and_several_models() {
             &["--fp8-calibrate", "--model", s(&m1)][..],
         ),
         (
+            "fr-fp8-cal-missing",
+            &["--flight-recorder", s(&rec)],
+            &["--fp8-calibrate", "--model", "/nonexistent-gaudium-checkpoint"][..],
+        ),
+        (
+            "fr-kv-cal",
+            &["--flight-recorder", s(&rec)],
+            &["--kv-calibrate", "--model", s(&m1)][..],
+        ),
+        (
             "fr-vision-suite",
             &["--flight-recorder", s(&rec)],
             &["--vision-suite", "missing.json"][..],
@@ -327,7 +337,8 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         assert!(
             said.contains("--flight-recorder is not supported by Direct engines")
                 && said.contains("#1133")
-                && said.contains("tools/flight_recorder.py"),
+                && said.contains("tools/flight_recorder.py")
+                && !said.contains("no config.json"),
             "{label}: expected named #1133 --flight-recorder refusal, got: {said}"
         );
         assert!(!rec.exists(), "{label}: must not create recording file");

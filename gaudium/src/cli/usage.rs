@@ -328,7 +328,7 @@ pub(super) fn print_operator_reference() {
          \x20                       drains, transfer-ring drops and MoE expert-slot waits always\n\
          \x20                       block\n\
          \x20 --flight-recorder <file>\n\
-         \x20                       Legacy Synapse device diagnostic, refused on Direct text starts\n\
+         \x20                       Legacy Synapse device diagnostic, refused on Direct starts\n\
          \x20                       (#1133). Only the legacy Synapse device starts this host\n\
          \x20                       recorder thread; Direct engines do not. Omit it on Direct\n\
          \x20                       --serve, --generate, --embed, calibration and --vision-suite.\n\

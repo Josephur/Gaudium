@@ -552,7 +552,7 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         drains, transfer-ring drops and MoE expert-slot waits always
                         block
   --flight-recorder <file>
-                        Legacy Synapse device diagnostic, refused on Direct text starts
+                        Legacy Synapse device diagnostic, refused on Direct starts
                         (#1133). Only the legacy Synapse device starts this host
                         recorder thread; Direct engines do not. Omit it on Direct
                         --serve, --generate, --embed, calibration and --vision-suite.

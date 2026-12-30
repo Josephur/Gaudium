@@ -251,6 +251,7 @@ pub(super) fn run_fp8_calibrate_with(
     if check.is_some() && out.is_some() {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
+    turn.front().check_mode("--fp8-calibrate", true);
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
@@ -270,7 +271,6 @@ pub(super) fn run_fp8_calibrate_with(
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
     };
-    turn.front().check_mode("--fp8-calibrate", true);
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
     let q3_direct = selected.target.engine == DirectEngine::Qwen3;
     let source = (q3_direct && check.is_none())

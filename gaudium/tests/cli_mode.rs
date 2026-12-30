@@ -1748,14 +1748,14 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
         assert!(!placement.exists(), "{front:?} {cmd:?} created placement dir");
     }
 
-    // 3. Calibration conflicts fail before process state install (never creating placement state).
+    // 3. Calibration conflicts fail before process state install (never creating store state).
     for (args, expected) in [
         (
-            vec!["--check-placement", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q4-direct", "absent"],
+            vec!["--prompt-store", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--q4-direct", "absent"],
             "conflicts with the checkpoint",
         ),
         (
-            vec!["--check-placement", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--ik2-direct", "absent"],
+            vec!["--prompt-store", place_s, "--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--ik2-direct", "absent"],
             "has no FP8 activation scale collector",
         ),
         (
