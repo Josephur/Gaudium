@@ -1,5 +1,9 @@
 # Opt-in FP8 readout matrix (`--lm-head`)
 
+> **Not available now.** The graph engines had this format, and they are removed. No Direct engine has it yet, so
+> `--lm-head fp8` is refused before the card is opened ([#721](https://github.com/Josephur/Gaudium/issues/721)).
+> The text below describes it as it was built.
+
 The readout matrix (`lm_head`, `[vocabulary, hidden]`) of an untied model is the largest single
 matrix every decode step reads in full. By default it stays BF16. `--lm-head fp8` (generate) or
 `--lm-head <id>=fp8` (serve) replaces it on the card by `fp8_143` codes read by the matrix
@@ -62,7 +66,8 @@ cannot run is refused at load with the reason, never run with the BF16 matrix in
 | untied Qwen3-family model (dense or mixture of experts) with FP8 weights | runs the FP8 readout |
 | tied embeddings (Gemma 4) | refused: the token lookup reads the same table in BF16 |
 | BF16 weights | refused: the FP8 readout goes with FP8 weights (`--precision fp8`, or a block-FP8 checkpoint under `auto`) |
-| Qwen4, Gemma 4, Inkling 2 engines | refused: these engines do not build the FP8 readout (Qwen4's readout input is not a plain final norm, so the bound above does not hold for it) |
+| Qwen4-35B-A3B with FP8 experts (`--precision hybrid-moe-fp8`) | runs the FP8 readout, with a cast scale of its own (its readout input is an average over streams) |
+| Gemma 4, Inkling 2 engines | refused: these engines do not build the FP8 readout |
 
 ## Exactness
 
