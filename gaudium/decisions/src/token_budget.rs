@@ -44,12 +44,6 @@ pub fn remaining_budget(sent: u64, max_new: u64) -> u64 {
     (max_new).saturating_sub(sent)
 }
 
-/// Policy gate: greedy requests are always allowed; sampled requests require method capability.
-#[inline]
-pub fn sampling_request_admitted(method_can_sample: bool, wants_sampling: bool) -> bool {
-    (((!(wants_sampling))) || (method_can_sample))
-}
-
 #[inline]
 pub fn clamp_top_k(top_k: u64, vocab: u64) -> u64 {
     (top_k).min(vocab)

@@ -11,12 +11,12 @@ pub enum CgPlan {
 /// The server's two files may be written: neither exists, or the operator asked for them to be
 /// replaced.
 #[inline]
-pub fn cg_server_free(srv_cert: bool, srv_key: bool, overwrite: bool) -> bool {
+pub(crate) fn cg_server_free(srv_cert: bool, srv_key: bool, overwrite: bool) -> bool {
     ((overwrite) || ((!(((srv_cert) || (srv_key))))))
 }
 
 #[inline]
-pub fn cg_plan_server(free: bool, write: CgPlan) -> CgPlan {
+pub(crate) fn cg_plan_server(free: bool, write: CgPlan) -> CgPlan {
     match free {
         true => write,
         false => CgPlan::CgServerExists,

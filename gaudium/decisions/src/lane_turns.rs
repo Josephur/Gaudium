@@ -20,34 +20,10 @@ pub enum LaneTurn {
     LtDecode,
 }
 
-#[inline]
-pub fn lt_is_idle(t: LaneTurn) -> bool {
-    match t {
-        LaneTurn::LtIdle => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn lt_is_prefill(t: LaneTurn) -> bool {
-    match t {
-        LaneTurn::LtPrefill => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn lt_is_decode(t: LaneTurn) -> bool {
-    match t {
-        LaneTurn::LtDecode => true,
-        _ => false,
-    }
-}
-
 /// The turn while lanes prefill and lanes decode: the decoding lanes step until the decode time
 /// owed (`owed`) is paid, then a prefilling lane runs a slice.
 #[inline]
-pub fn lt_turn_shared(owed: u64) -> LaneTurn {
+pub(crate) fn lt_turn_shared(owed: u64) -> LaneTurn {
     match owed {
         0_u64 => LaneTurn::LtPrefill,
         __rb_n0 @ 1_u64..=u64::MAX => { let p = __rb_n0 - 1_u64; LaneTurn::LtDecode },
@@ -56,7 +32,7 @@ pub fn lt_turn_shared(owed: u64) -> LaneTurn {
 
 /// The turn with no decode step in flight.
 #[inline]
-pub fn lt_turn_free(prefilling: bool, decoding: bool, owed: u64) -> LaneTurn {
+pub(crate) fn lt_turn_free(prefilling: bool, decoding: bool, owed: u64) -> LaneTurn {
     match (prefilling, decoding) {
         (false, false) => LaneTurn::LtIdle,
         (false, true) => LaneTurn::LtDecode,
@@ -74,13 +50,6 @@ pub fn lt_turn(prefilling: bool, decoding: bool, ahead: bool, owed: u64) -> Lane
         true => LaneTurn::LtDecode,
         false => lt_turn_free(prefilling, decoding, owed),
     }
-}
-
-/// The share of a slice of `slice` time units the decoding lanes are given: every busy lane the
-/// same time (`decoding` lanes decode, `prefilling` lanes prefill).
-#[inline]
-pub fn lt_owed_share(slice: u64, decoding: u64, prefilling: u64) -> u64 {
-    { let __a = (slice).checked_mul(decoding).expect("a number past 64 bits"); let __b = (1_u64).max(prefilling); if __b == 0_u64 { 0_u64 } else { __a / __b } }
 }
 
 #[inline]
@@ -121,7 +90,7 @@ pub fn lt_prefill_overdue(stamp: u64, now: u64, patience: u64) -> bool {
 /// prompt is not held behind a long one, and of two equal prompts the one that started keeps
 /// going instead of both ending last); between equals, the older stamp.
 #[inline]
-pub fn lt_prefill_fewer(a_left: u64, a_stamp: u64, b_left: u64, b_stamp: u64) -> bool {
+pub(crate) fn lt_prefill_fewer(a_left: u64, a_stamp: u64, b_left: u64, b_stamp: u64) -> bool {
     ((((a_left) < (b_left))) || (((((a_left) == (b_left))) && (((a_stamp) < (b_stamp))))))
 }
 
@@ -143,18 +112,4 @@ pub fn lt_prefill_before(a_over: bool, b_over: bool, a_left: u64, a_stamp: u64, 
 #[inline]
 pub fn lt_drain_before(in_flight: bool, same: bool) -> bool {
     ((in_flight) && ((!(same))))
-}
-
-/// Is the next tile of a prefill of `total` tiles, `done` of them run, its last? The readout of
-/// the prompt's last row and the request's first token follow it in the same slice.
-#[inline]
-pub fn lt_slice_last(done: u64, total: u64) -> bool {
-    (((total).saturating_sub(done)) <= (1_u64))
-}
-
-/// Is queueing a decode step ahead held back? While a request waits for a lane (`waiting`), and
-/// while a lane prefills (`prefilling`): its next tile must not start under a step in flight.
-#[inline]
-pub fn lt_ahead_held(waiting: bool, prefilling: bool) -> bool {
-    ((waiting) || (prefilling))
 }

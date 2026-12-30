@@ -28,25 +28,6 @@ pub fn vdec_plan_total(p: VdecPoolPlan) -> u64 {
     }
 }
 
-/// Overflow-safe rational share `floor(units * min(ratio_num, ratio_den) / ratio_den)`.
-/// Returns 0 when `ratio_den == 0`. Rust passes `(hbm_bps, 10000)`.
-#[inline]
-pub fn vdec_ratio_share(units: u64, ratio_num: u64, ratio_den: u64) -> u64 {
-    match ratio_den {
-        0_u64 => 0_u64,
-        __rb_n0 @ 1_u64..=u64::MAX => { let dp = __rb_n0 - 1_u64; {
-        let clamped = (ratio_num).min((1_u64).checked_add(dp).expect("a number past 64 bits"));
-        {
-        let q = { let __a = units; let __b = (1_u64).checked_add(dp).expect("a number past 64 bits"); if __b == 0_u64 { 0_u64 } else { __a / __b } };
-        {
-        let r = { let __a = units; let __b = (1_u64).checked_add(dp).expect("a number past 64 bits"); if __b == 0_u64 { __a } else { __a % __b } };
-        ((q).checked_mul(clamped).expect("a number past 64 bits")).checked_add({ let __a = (r).checked_mul(clamped).expect("a number past 64 bits"); let __b = (1_u64).checked_add(dp).expect("a number past 64 bits"); if __b == 0_u64 { 0_u64 } else { __a / __b } }).expect("a number past 64 bits")
-    }
-    }
-    } },
-    }
-}
-
 #[inline]
 fn vdec_ratio_share_or_none(units: u64, ratio_num: u64, ratio_den: u64) -> Option<u64> {
     Some(match ratio_den {
@@ -62,20 +43,6 @@ fn vdec_ratio_share_or_none(units: u64, ratio_num: u64, ratio_den: u64) -> Optio
     }
     } },
     })
-}
-
-#[inline]
-pub fn vdec_plan_pool_units(total_units: u64, ratio_num: u64, ratio_den: u64, margin_units: u64, align: u64) -> VdecPoolPlan {
-    {
-        let req = vdec_ratio_share(total_units, ratio_num, ratio_den);
-        {
-        let hbm_u = (req).min(margin_units);
-        {
-        let host_u = (total_units).saturating_sub(hbm_u);
-        VdecPoolPlan::VdecPoolPlan((hbm_u).checked_mul(align).expect("a number past 64 bits"), (host_u).checked_mul(align).expect("a number past 64 bits"))
-    }
-    }
-    }
 }
 
 #[inline]
@@ -174,7 +141,7 @@ pub fn vdec_codec_hw_supported(codec: VdecCodec) -> bool {
 }
 
 #[inline]
-pub fn vdec_auto_codec_hw_supported(codec: VdecCodec) -> bool {
+pub(crate) fn vdec_auto_codec_hw_supported(codec: VdecCodec) -> bool {
     match codec {
         VdecCodec::VdecCodecH264 => true,
         VdecCodec::VdecCodecHevc => true,
@@ -211,7 +178,7 @@ pub fn vdec_dims_ok(w: u64, h: u64, min_w: u64, min_h: u64, max_w: u64, max_h: u
 }
 
 #[inline]
-pub fn vdec_route_if(allow: bool) -> VdecRoute {
+pub(crate) fn vdec_route_if(allow: bool) -> VdecRoute {
     match allow {
         true => VdecRoute::VdecHw,
         false => VdecRoute::VdecCpuFallback,
@@ -265,7 +232,7 @@ pub fn vdec_slot_can_release(p: VdecSlotPool, rel: u64) -> bool {
 }
 
 #[inline]
-pub fn vdec_slot_acquire_if(a: u64, f: u64, req: u64, ok: bool) -> VdecSlotPool {
+pub(crate) fn vdec_slot_acquire_if(a: u64, f: u64, req: u64, ok: bool) -> VdecSlotPool {
     match ok {
         true => VdecSlotPool::VdecSlotPool((a).checked_add(req).expect("a number past 64 bits"), (f).saturating_sub(req)),
         false => VdecSlotPool::VdecSlotPool(a, f),
@@ -280,7 +247,7 @@ pub fn vdec_slot_acquire(p: VdecSlotPool, req: u64) -> VdecSlotPool {
 }
 
 #[inline]
-pub fn vdec_slot_release_if(a: u64, f: u64, rel: u64, ok: bool) -> VdecSlotPool {
+pub(crate) fn vdec_slot_release_if(a: u64, f: u64, rel: u64, ok: bool) -> VdecSlotPool {
     match ok {
         true => VdecSlotPool::VdecSlotPool((a).saturating_sub(rel), (f).checked_add(rel).expect("a number past 64 bits")),
         false => VdecSlotPool::VdecSlotPool(a, f),
