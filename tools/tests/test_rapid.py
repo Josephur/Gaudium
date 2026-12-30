@@ -19,7 +19,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
     os.environ.pop(name, None)
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, orders, placement, plans, results, scope
+from rapid_lib import adapter, captures, live, orders, placement, plans, results, scope
 
 
 def run(*args, success=True):
@@ -32,12 +32,12 @@ def run(*args, success=True):
 
 def elf(bits=32, symbol=b".text", code=b"Z"*64):
     n, width = (52,40) if bits == 32 else (64,64)
-    table = 192
+    names = b"\0"+symbol+b"\0"
+    table = (112 + len(code) + 15) & ~15
     data = bytearray(table+width*3)
     data[:7] = b"\x7fELF" + bytes([1 if bits == 32 else 2, 1, 1])
     struct.pack_into("<I" if bits==32 else "<Q",data,32 if bits==32 else 40,table)
     struct.pack_into("<HHH",data,n-6,width,3,1)
-    names = b"\0"+symbol+b"\0"
     for index, (start, content) in enumerate([(80,names),(112,code)],1):
         data[start:start+len(content)] = content
         offset = table+index*width
@@ -438,6 +438,14 @@ class RapidTest(unittest.TestCase):
         self.assertEqual(plans.machine_text(elf(32)),plans.machine_text(elf(64)))
         for bad in (b"",elf(symbol=b"else"),elf(code=b"Z"*31),elf()[:-1]):
             with self.assertRaises(ValueError):plans.machine_text(bad)
+        # #1380: 64 KiB .text refusal reports exact byte size and bytes over limit.
+        self.assertEqual(len(plans.machine_text(elf(code=b"Z"*65504))), 65504)
+        with self.assertRaisesRegex(ValueError, r"65,536 bytes.*trim at least 32 B"):
+            plans.machine_text(elf(code=b"Z"*65536))
+        with self.assertRaisesRegex(ValueError, r"66,432 bytes.*896 bytes over"):
+            plans.machine_text(elf(code=b"Z"*66432))
+        with self.assertRaisesRegex(ValueError, r"empty"):
+            plans.machine_text(elf(code=b""))
         src, obj = self.temp/"x.c",self.temp/"x.o"
         src.write_bytes(b"source")
         obj.write_bytes(elf())
@@ -1475,6 +1483,207 @@ sys.stdin.readline()
         err = run("kernel", "nc_relu2_gaudi2.o", src, "--engine", "HEAD", "--out", out, success=False)
         self.assertNotIn("unknown Rapid runner target", err)
         self.assertIn("already exists", err)
+
+    def test_deep_prefix_validation_supports_long_context(self):
+        plans.validate_work("prefill", 1024, 245760, 262144)
+        plans.validate_work("decode", 1, 245760, 262144)
+        with self.assertRaises(ValueError):
+            plans.validate_work("prefill", 1024, 262144, 262144)
+        with self.assertRaises(ValueError):
+            plans.validate_work("prefill", 1024, 15, 8192)
+
+    def test_live_socket_protocol_and_fault_isolation(self):
+        import socket
+        import threading
+
+        sock_path = self.temp / "live.sock"
+        seen = []
+        stop_evt = threading.Event()
+
+        def serve():
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(5.0)
+            try:
+                while not stop_evt.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        break
+                    with conn:
+                        line = conn.recv(65536).decode("utf-8").strip()
+                        req = json.loads(line)
+                        seen.append(req)
+                        cmd = req.get("cmd")
+                        if cmd == "status":
+                            rep = {"ok": True, "state": "ready", "code_slots_left": 1200}
+                        elif cmd == "workload":
+                            rep = {"ok": True, "cmd": "workload", "prefix_fill_s": 12.3, "code_slots_left": 1200}
+                        elif cmd == "try" and req.get("id") == "bad":
+                            rep = {"ok": False, "id": "bad", "status": "refused", "exact": False, "session_alive": True}
+                        elif cmd == "try":
+                            rep = {"ok": True, "id": req["id"], "status": "ok", "exact": True,
+                                   "med_ms": 240.0, "control_ms": 250.0, "delta_pct": 4.0,
+                                   "session_alive": True, "yield_after": False}
+                        elif cmd == "control":
+                            rep = {"ok": True, "cmd": "control", "exact": True, "drift_pct": 0.4}
+                        elif cmd == "stop":
+                            rep = {"ok": True, "cmd": "stop", "status": "stopping"}
+                            stop_evt.set()
+                        else:
+                            rep = {"ok": False, "status": "refused"}
+                        conn.sendall((json.dumps(rep) + "\n").encode("utf-8"))
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        for _ in range(50):
+            if sock_path.exists():
+                break
+            time.sleep(0.02)
+
+        st = json.loads(run("live", "status", sock_path))
+        self.assertEqual((st["ok"], st["code_slots_left"]), (True, 1200))
+
+        wl = json.loads(run("live", "workload", sock_path, "prefill", "--prefix", "65536", "--rows", "1024", "--samples", "3"))
+        self.assertTrue(wl["ok"])
+        self.assertEqual(seen[-1]["prefix"], 65536)
+
+        bad_out = subprocess.run([sys.executable, str(TOOLS / "rapid"), "live", "try", str(sock_path),
+                                  "--id", "bad", "--chain"], text=True, capture_output=True)
+        self.assertEqual(bad_out.returncode, 1)
+        self.assertTrue(json.loads(bad_out.stdout)["session_alive"])
+
+        good = json.loads(run("live", "try", sock_path, "--id", "cand-1", "--priority", '{"matrix":128}', "--force"))
+        self.assertEqual((good["ok"], good["exact"], good["delta_pct"]), (True, True, 4.0))
+        self.assertTrue(seen[-1]["force"])
+
+        ctrl = json.loads(run("live", "control", sock_path))
+        self.assertTrue(ctrl["exact"])
+
+        stopped = json.loads(run("live", "stop", sock_path))
+        self.assertEqual(stopped["status"], "stopping")
+        t.join(timeout=3.0)
+
+    def test_live_reload_policy_enforces_health_gate_and_backoff(self):
+        pol = live.ReloadPolicy(min_wait_s=10, max_failures=3)
+        self.assertEqual(pol.min_wait_s, 30)  # never shorter than 30s
+        ok, wait, _ = pol.record_session(75, True, load_s=54.0, prefix_fill_s=100.0, tries=120, wall_s=500.0)
+        self.assertEqual((ok, wait, pol.reloads), (True, 30, 1))
+        self.assertGreater(pol.effective_tries_per_hour(), 800.0)
+        ok, wait, reason = pol.record_session(75, False, wall_s=60.0)
+        self.assertEqual((ok, wait), (False, 0))
+        self.assertIn("health", reason)
+        ok, wait, _ = pol.record_session(0, True)
+        self.assertEqual((ok, wait), (False, 0))
+        p2 = live.ReloadPolicy()
+        self.assertTrue(p2.record_session(1, True)[0])
+        self.assertTrue(p2.record_session(1, True)[0])
+        self.assertFalse(p2.record_session(1, True)[0])
+
+    def test_live_prepare_order_validates_raw_order_files(self):
+        d = self.temp / "ord"
+        d.mkdir()
+        body = "M10;V20;M30,0"
+        key = orders.sha(body.encode())
+        (d / "graphs.tsv").write_text(f"{key}\t1\t{body}\n")
+        good = d / "good.order"
+        good.write_text(f"{key}\t1,0,2\n")
+        pin, path = live.prepare_order(good)
+        self.assertEqual((pin, path), (orders.sha(good.read_bytes()), str(good.resolve())))
+        bad = d / "bad.order"
+        bad.write_text(f"{key}\t2,0,1\n")  # violates dependency 2 after 0
+        with self.assertRaisesRegex(ValueError, "needs 0 first"):
+            live.prepare_order(bad)
+        orphan = self.temp / "standalone.order"
+        orphan.write_text(f"{key}\t1,0,2\n")
+        self.assertEqual(live.prepare_order(orphan)[0], orders.sha(orphan.read_bytes()))
+        not_perm = self.temp / "badperm.order"
+        not_perm.write_text(f"{key}\t0,0,1\n")
+        with self.assertRaisesRegex(ValueError, "permutation"):
+            live.prepare_order(not_perm)
+
+    def test_live_top20_ranks_distinct_exact_programs_and_excludes_wrong_or_dups(self):
+        ledger = self.temp / "ledger.jsonl"
+        top20 = self.temp / "top20.md"
+        rows = [
+            {"ok": True, "cmd": "workload", "workload": {"phase": "decode", "prefix": 1024, "rows": 1}, "control_ms": 7.8, "code_slots_left": 1200},
+            {"ok": True, "cmd": "try", "id": "slow", "change": "priority(matrix=-64)", "phase": "decode", "prefix": 1024, "rows": 1,
+             "status": "ok", "exact": True, "med_ms": 8.0, "control_ms": 7.8, "delta_pct": -2.56, "compute_delta_pct": -2.5,
+             "drift_pct": 0.2, "signature": "aaaa111122223333", "effective_tries_per_hour": 600.0, "code_slots_left": 1200},
+            {"ok": True, "cmd": "try", "id": "noisy", "change": "order=deadbeef", "phase": "decode", "prefix": 1024, "rows": 1,
+             "status": "ok", "exact": True, "med_ms": 7.75, "control_ms": 7.8, "delta_pct": 0.64, "compute_delta_pct": 0.7,
+             "drift_pct": 1.5, "control_checked": True, "signature": "dddd111122223333", "effective_tries_per_hour": 620.0, "code_slots_left": 1200},
+            {"ok": True, "cmd": "try", "id": "fast", "change": "priority(matrix=128)", "phase": "decode", "prefix": 1024, "rows": 1,
+             "status": "ok", "exact": True, "med_ms": 7.2, "control_ms": 7.8, "delta_pct": 7.69, "compute_delta_pct": 7.8,
+             "drift_pct": 0.3, "signature": "bbbb111122223333", "effective_tries_per_hour": 650.0, "code_slots_left": 1200},
+            {"ok": True, "cmd": "try", "id": "fast-dup", "change": "priority(matrix=128)", "phase": "decode", "prefix": 1024, "rows": 1,
+             "status": "duplicate-fast", "exact": True, "med_ms": 0.0, "control_ms": 7.8, "delta_pct": 0.0, "compute_delta_pct": 0.0,
+             "drift_pct": 0.3, "signature": "bbbb111122223333", "effective_tries_per_hour": 680.0, "code_slots_left": 1200},
+            {"ok": True, "cmd": "try", "id": "wrong", "change": "kernel=bad.o", "phase": "decode", "prefix": 1024, "rows": 1,
+             "status": "wrong-score", "exact": False, "med_ms": 6.0, "control_ms": 7.8, "delta_pct": 23.0, "compute_delta_pct": 23.0,
+             "drift_pct": 0.1, "signature": "cccc111122223333", "effective_tries_per_hour": 700.0, "code_slots_left": 1199},
+        ]
+        ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        live.update_top20(ledger, top20, session_label="rapid-test")
+        text = top20.read_text()
+        self.assertIn("**Distinct exact programs:** 3", text)
+        self.assertIn("duplicates=1, wrong=1", text)
+        self.assertNotIn("`wrong`", text)
+        self.assertNotIn("`fast-dup`", text)
+        self.assertIn("above drift — repeat", text)
+        self.assertIn("<= drift (1.5%)", text)
+        self.assertIn("| slower |", text)
+        self.assertLess(text.index("`fast`"), text.index("`noisy`"))
+        self.assertLess(text.index("`noisy`"), text.index("`slow`"))
+
+    def test_live_top20_counts_refused_tries_and_handles_concurrent_refreshes(self):
+        import concurrent.futures
+        ledger = self.temp / "refused-ledger.jsonl"
+        top20 = self.temp / "refused-top20.md"
+        # #1354: code-budget-full (with and without cmd) and locally refused tries all count; yielding does not.
+        rows = [
+            {"ok": False, "cmd": "try", "id": "k-budget", "status": "code-budget-full", "exact": False,
+             "reason": "code-budget-full: no free 64 KiB kernel slots", "session_alive": True, "code_slots_left": 0},
+            {"ok": False, "id": "k-budget-legacy", "status": "code-budget-full", "exact": False,
+             "reason": "code-budget-full: no free 64 KiB kernel slots", "session_alive": True, "code_slots_left": 0},
+            {"ok": False, "cmd": "try", "id": "bad-try", "status": "refused", "exact": False,
+             "reason": "tile must divide rows", "session_alive": True, "code_slots_left": 0},
+            {"ok": False, "cmd": "try", "id": "yielded", "status": "yielding", "exact": False,
+             "reason": "queue requested card", "session_alive": True, "code_slots_left": 0},
+        ]
+        ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        live.update_top20(ledger, top20, session_label="rapid-refuse")
+        text = top20.read_text()
+        self.assertIn("**Total tries:** 3 (exact=0, duplicates=0, wrong=0, refused=3)", text)
+        self.assertIn("**Code slots left:** 0", text)
+
+        # #1355: simultaneous refreshes never collide on a shared .part path and always reflect latest ledger.
+        def refresh(idx):
+            live.update_top20(ledger, top20, session_label=f"rapid-r{idx}")
+            return top20.read_text()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(refresh, range(24)))
+        self.assertEqual(len(results), 24)
+        self.assertTrue(all("refused=3" in body for body in results))
+        # Append a newer exact try and confirm concurrent refreshes converge cleanly with no leftover .tmp files.
+        with ledger.open("a") as f:
+            f.write(json.dumps({
+                "ok": True, "cmd": "try", "id": "winner", "change": "order=abcd1234",
+                "phase": "prefill", "prefix": 0, "rows": 1024, "status": "ok", "exact": True,
+                "med_ms": 240.0, "control_ms": 255.0, "delta_pct": 5.88, "compute_delta_pct": 5.9,
+                "drift_pct": 0.1, "signature": "eeee111122223333", "effective_tries_per_hour": 500.0,
+                "code_slots_left": 10,
+            }) + "\n")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(refresh, range(16)))
+        final = top20.read_text()
+        self.assertIn("`winner`", final)
+        self.assertIn("**Total tries:** 4 (exact=1, duplicates=0, wrong=0, refused=3)", final)
+        self.assertEqual(list(self.temp.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

@@ -942,9 +942,10 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_DIRECT_PROMPT_LOOKUP minimum. Its value 0 disables\n\
          \x20                       lookup. Each hit skips neural drafting. The anchor and drafts\n\
          \x20                       must fit the admitted verify rows on every stage.\n\
-         \x20                       GAUDIUM_NEMO_WAVE_PACK=0|1 (default 0) groups five or more\n\
-         \x20                       decoding lanes into stable batches of up to four. Smaller\n\
-         \x20                       multi-card sets use stage balancing and measured pacing.\n\
+         \x20                       GAUDIUM_NEMO_WAVE_PACK=0|1 (default 1 on multi-card\n\
+         \x20                       pipelines, 0 on one card) balances decoding lanes across\n\
+         \x20                       all pipeline stages into stable waves of up to four, with\n\
+         \x20                       stage balancing and measured pacing for smaller sets.\n\
          \x20                       Other values are refused before opening.\n\
          \x20                       GAUDIUM_NEMO_PACKED_STEP=0 disables automatic packed trunk steps\n\
          \x20                       (2..=4 ready lanes, <=16 rows). GAUDIUM_NEMO_BATCHED_DRAFT=0\n\
@@ -1008,6 +1009,9 @@ pub(super) fn print_tail() {
          \x20                       prompt tile with its engine and times, and prints the time of\n\
          \x20                       that step; --profile-at <pos> takes the step at another\n\
          \x20                       position (its result is meaningless, its work is not).\n\
+         \x20                       --time-at <pos,...> times the widest prompt tile at\n\
+         \x20                       each position, its graphs by kind and the steps by draft\n\
+         \x20                       count, without reading up to there.\n\
          \x20                       --score-last <n> scores the last n tokens of every prompt as\n\
          \x20                       its forced continuation and prints their mean NLL.\n\
          \x20                       --draft writes with the checkpoint's block drafter\n\
@@ -1016,6 +1020,9 @@ pub(super) fn print_tail() {
          \x20                       tokens. --draft-k <list> names the draft counts a step\n\
          \x20                       chooses between by acceptance and time (1 to 7, default\n\
          \x20                       7,3,1; one count is fixed).\n\
+         \x20                       --draft-trace prints, behind every token of a greedy\n\
+         \x20                       reply, how many of a whole block's drafts would have\n\
+         \x20                       been kept, to compare rules for the draft count.\n\
          \x20                       --precision hybrid-moe-fp8 runs the experts in FP8 (default\n\
          \x20                       BF16).\n\
          \x20                       --plan-only prints the memory plan and packs every weight\n\
@@ -1189,6 +1196,10 @@ pub(super) fn print_tail() {
          \x20                       acceptance (mtp: every step then drafts the widest listed block;\n\
          \x20                       --parallel lanes: each lane at the narrowest or the widest\n\
          \x20                       listed in the replay form, else at the narrowest)\n\
+         \x20 --draft-tokens <n>    Draft tokens a step may use: auto (default), off, a number\n\
+         \x20                       such as 3, or max:3 (the engine chooses, never above 3). A\n\
+         \x20                       number runs in the narrowest loaded --draft-k step that\n\
+         \x20                       covers it. The output is unchanged. Needs --spec\n\
          \x20 --sweep-draft-k       Measurement: with several --draft-k widths, run every request once\n\
          \x20                       per listed width as a fixed-width run, then once with the width\n\
          \x20                       policy (one engine load for a whole width sweep)\n\

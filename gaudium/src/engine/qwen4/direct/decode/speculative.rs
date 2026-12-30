@@ -4,7 +4,8 @@ use super::super::multi::live::{Parked, Setup, Taps};
 use crate::engine::multi_card::relay::Group;
 use super::*;
 use crate::core::budget::SequenceBudget;
-use crate::engine::shared::spec::SpecMethod;
+use crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS;
+use crate::engine::shared::spec::{DraftTokens, SpecMethod};
 
 #[derive(Debug)]
 enum Source {
@@ -219,16 +220,17 @@ fn verifier_setup(
 
 #[cfg(test)]
 fn admit(prompt: &[i32], p: &GenParams, k: usize) -> Reply<(usize, SequenceBudget)> {
-    admit_for(prompt, p, k, false, KV_CHUNK)
+    admit_for(prompt, p, k, false, KV_CHUNK).map(|(k, _, budget)| (k, budget))
 }
 
+/// The widest step a request runs, whether it may take narrower ones, and its budget.
 pub(super) fn admit_for(
     prompt: &[i32],
     p: &GenParams,
     k: usize,
     remote: bool,
     max_ctx: u64,
-) -> Reply<(usize, SequenceBudget)> {
+) -> Reply<(usize, bool, SequenceBudget)> {
     // (a worker's parent owns the picks and what is read off a row; a local request picks and
     // reads its rows itself: `Readout`)
     let reads = p.force_tokens.is_some() || p.logprobs.is_some() || p.sample_check;
@@ -246,6 +248,14 @@ pub(super) fn admit_for(
     // for the 1-row diagnostic engine.
     base.steer = None;
     let budget = step::admit_at(prompt, &base, max_ctx)?;
+    // TODO(proof #1217): a named number of drafts runs in the narrowest step that covers it.
+    p.draft_tokens.check(k as u64)?;
+    let named = matches!(p.draft_tokens, DraftTokens::Fixed(_) | DraftTokens::UpTo(_));
+    if named && (p.spec_k.is_some() || p.force_draft_k.is_some()) {
+        return Err("a pinned DFlash2 width beside a number of draft tokens".into());
+    }
+    let wide = || p.draft_tokens.widths(&DIRECT_DFLASH2_WIDTHS).map(|w| w.into_iter().max().map_or(0, |w| w.min(k as u64) as usize));
+    let adaptive = p.spec_k.is_none() && p.force_draft_k.is_none() && !matches!(p.draft_tokens, DraftTokens::Fixed(_));
     if remote {
         // TODO(proof #1217): the parent owns the sampling parameters.
         // A worker receives a width and asks for one target pick per committed row.
@@ -254,18 +264,22 @@ pub(super) fn admit_for(
         }
         let pin = if p.non_speculative {
             0
+        } else if named {
+            wide()? as u64
         } else {
             p.spec_k.unwrap_or(k as u64)
         };
         if !matches!(pin, 0 | 1 | 3 | 7) || pin > k as u64 {
             return Err("invalid Direct DFlash2 worker width".into());
         }
-        return Ok((pin as usize, budget));
+        return Ok((pin as usize, adaptive, budget));
     }
     // TODO(proof #1217): a host-picked local request keeps the drafter; its reader picks each verified row in order.
     // (a reference stream and the argmax check read one row a step)
-    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.force_tokens.is_some() || p.sample_check {
+    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.force_tokens.is_some() || p.sample_check || p.draft_tokens == DraftTokens::Off {
         0
+    } else if named {
+        wide()?
     } else {
         if p.spec_k.is_some_and(|x| x != k as u64) || p.force_draft_k.is_some_and(|x| x != k as u64)
         {
@@ -273,7 +287,7 @@ pub(super) fn admit_for(
         }
         k
     };
-    Ok((width, budget))
+    Ok((width, adaptive, budget))
 }
 
 fn finish_readouts(
@@ -415,7 +429,7 @@ pub(super) fn run(
         }
         let mut left = Left::Whole;
         while let Some(request) = crate::engine::direct_host::next_request(&requests, |stop| owner.idle(stop))? {
-            let (k, budget) = match admit_for(
+            let (k, adaptive, budget) = match admit_for(
                 &request.prompt,
                 &request.params,
                 cfg.max_k(),
@@ -423,7 +437,10 @@ pub(super) fn run(
                 cfg.max_ctx,
             ).map_err(Into::into).and_then(|plan| {
                 owner.before_request(&mut on)?;
-                Ok(plan)
+                let (k, adaptive, budget) = plan;
+                // (a load of one width runs a named number of drafts in that one)
+                let one = cfg.pinned.filter(|_| k != 0 && request.params.draft_tokens != DraftTokens::Auto);
+                Ok((one.unwrap_or(k), adaptive, budget))
             }) {
                 Ok(plan) => plan,
                 Err(e) => {
@@ -442,8 +459,7 @@ pub(super) fn run(
                     k,
                     cfg.pinned.is_none()
                         && k != 0
-                        && request.params.force_draft_k.is_none()
-                        && request.params.spec_k.is_none(),
+                        && adaptive,
                     budget,
                     remote,
                     taps.as_mut(),

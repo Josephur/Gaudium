@@ -7,6 +7,7 @@ import { Attachment } from './message.js';
 import { readAttachment, textAttachment, VIDEO_TYPES } from '../lib/attachments.js';
 import { methodInfo, greedyOnly, fmtInt } from '../lib/stats.js';
 import { methodPickLabel } from '../lib/methods.js';
+import { DraftPick } from './drafts.js';
 import { userContent } from '../lib/tree.js';
 import { ringLevel, ringFrac, ringLabel, estimateText, estimateImage, estimateVideo } from '../lib/context.js';
 import { estimateAudio, fmtDuration, recordUnavailable, startRecording, recordingToClip, audioMaxS, SILENT_DB } from '../lib/audio.js';
@@ -109,7 +110,7 @@ function CtxPanel({ ring, used, draft, onCompact, onSettings, onClose }) {
   </div>`;
 }
 
-export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer, thinkingWhy, onFiles }) {
+export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer, drafts, onDrafts, thinkingWhy, onFiles, changed = [], openReplies }) {
   const [text, setText] = useState(() => { try { return sessionStorage.getItem('gaudium-ui.draft.' + draftKey) || ''; } catch { return ''; } });
   const [atts, setAtts] = useState([]);
   const [drag, setDrag] = useState(false);
@@ -205,9 +206,12 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
             ${methods.map((m) => html`<option value=${m}>${methodPickLabel(m)}${greedyOnly(m, greedyOnlyList) ? ' · greedy' : ''}</option>`)}
           </select></label>`
           : methods.length === 1 || defaultMethodName ? html`<span class="badge" title="The only speculative method this model's engine runs">${methodInfo(methods[0] || defaultMethodName).label}</span>` : null}
+        ${drafts && drafts.range && drafts.range.max ? html`<label class="select-chip" title=${drafts.why || 'Draft tokens: how many tokens the drafter guesses ahead in a step. The reply is the same at every number, only the speed changes.'}><span class="sr">Draft tokens</span>
+          <${DraftPick} plan=${drafts} onPick=${onDrafts} prefix="drafts: " /></label>` : null}
         ${methodPlan ? html`<span class="greedy-chip" title=${methodPlan.kind === 'greedy'
           ? `${methodInfo(methodPlan.method).label} is greedy-only: these requests run it at temperature 0 (greedy). Set a positive temperature to use the engine’s sampled method.`
           : `${methodInfo(methodPlan.method).label} is greedy-only and the temperature is set to ${settings.temperature}: these requests sample with ${methodInfo(methodPlan.used).label} instead. Clear the temperature (or set 0) to run ${methodInfo(methodPlan.method).label}.`}>${methodPlan.kind === 'greedy' ? 'greedy' : `sampled: ${methodInfo(methodPlan.used).label}`}</span>` : null}
+        ${changed.length ? html`<button type="button" class="chip changed-chip" title=${`Not at the default: ${changed.map((o) => (o.kind ? o.label : `${o.label} ${o.choices ? o.choices.find(([v]) => v === settings[o.key])?.[1].toLowerCase() : settings[o.key]}`)).join(', ')}. Click to see or reset them.`} onClick=${openReplies}><${Icon} name="sliders" />${changed.length} changed</button>` : null}
         ${engineStatus ? html`<span class=${cx('engine-chip', engineStatus.phase === 'failed' && 'bad')} role="status" title="The engine's state (Engine & Model has the details)">${engineStatus.phase !== 'failed' && engineStatus.phase !== 'parked' ? html`<span class="dot warn pulse"></span>` : null}${engineStatus.chip}</span>` : null}
         ${toolCount ? html`<span class="badge" title="Tools offered to the model"><${Icon} name="tool" />${toolCount}</span>` : null}
         <span class="grow"></span>

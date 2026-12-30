@@ -2,10 +2,11 @@
 import { html, cx } from './h.js';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { Icon } from './icons.js';
-import { methodInfo, greedyOnly, fmtInt, fmt1 } from '../lib/stats.js';
+import { methodInfo, fmtInt, fmt1 } from '../lib/stats.js';
 import { profileLines } from '../lib/profile.js';
-import { methodPickLabel } from '../lib/methods.js';
-import { placementOf, drafterNames, thinkingFixed } from '../lib/model.js';
+import { Field, Seg } from './fields.js';
+import { ReplyOptions } from './options.js';
+import { placementOf, drafterNames } from '../lib/model.js';
 import { busyInfo, telemetryLine } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
 import { ModelSetup } from './setup.js';
@@ -21,7 +22,7 @@ function Dialog({ title, onClose, children, foot, narrow, tabs }) {
   close.current = onClose;
   useEffect(() => {
     const prev = document.activeElement;
-    const f = ref.current && ref.current.querySelector('input, select, textarea, button:not(.dlg-close)');
+    const f = ref.current && (ref.current.querySelector('.tab.on') || ref.current.querySelector('input, select, textarea, button:not(.dlg-close)'));
     if (f) f.focus();
     const k = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close.current(); } };
     window.addEventListener('keydown', k, true);
@@ -37,29 +38,24 @@ function Dialog({ title, onClose, children, foot, narrow, tabs }) {
   </div>`;
 }
 
-const Field = ({ label, help, children, id }) => html`<div class="field">${label ? html`<label for=${id}>${label}</label>` : null}${children}${help ? html`<div class="help">${help}</div>` : null}</div>`;
-
-function Seg({ value, options, onChange, label, disabled = false }) {
-  return html`<div class="seg-ctl" role="radiogroup" aria-label=${label}>${options.map(([v, t]) => html`<button type="button" role="radio" disabled=${disabled} aria-checked=${value === v} class=${value === v ? 'on' : ''} onClick=${() => onChange(v)}>${t}</button>`)}</div>`;
-}
-
-export function SettingsDialog({ settings, vision = true, video = false, set, onClose, props, methods, efforts, mcp, mcpAct, proxyEnabled, tab0, greedyOnlyList, greedyMethod, sampledMethod }) {
+export function SettingsDialog({ settings, vision = true, video = false, set, onClose, props, reply, mcp, mcpAct, proxyEnabled, tab0 }) {
   const [tab, setTab] = useState(tab0 || 'general');
   const s = settings;
-  const def = (props && props.default_generation_settings && props.default_generation_settings.params) || {};
   const a2uiOffered = !!(props && props.a2ui && props.a2ui.enabled);
   const insightOffered = !!(props && props.weight_patch) || !!(props && props.insight && ((props.insight.radar && props.insight.radar.enabled) || (props.insight.mind_reader && props.insight.mind_reader.enabled) || (props.insight.steer && props.insight.steer.enabled)));
   const xrayOffered = !!(props && props.xray === true);   // the server was started with --xray
   const num = (k, label, help, step = 'any', ph) => html`<${Field} id=${'s-' + k} label=${label} help=${help}>
     <input id=${'s-' + k} type="number" step=${step} value=${s[k]} placeholder=${ph != null ? `server default: ${ph}` : 'server default'} onInput=${(e) => set(k, e.target.value)} /></${Field}>`;
   let customOk = true; if (s.custom.trim()) { try { JSON.parse(s.custom); } catch { customOk = false; } }
-  const T = [['general', 'General'], ['sampling', 'Sampling'], ['reasoning', 'Reasoning'], ['context', 'Context'], ['tools', 'Tools and MCP'], ['advanced', 'Advanced']];
+  const T = [['general', 'General'], ['replies', 'Replies'], ['context', 'Context'], ['tools', 'Tools and MCP'], ['advanced', 'Advanced']];
   const tabs = html`<div class="tabs" role="tablist">${T.map(([k, t]) => html`<button role="tab" class=${cx('tab', tab === k && 'on')} aria-selected=${tab === k} onClick=${() => setTab(k)}>${t}</button>`)}</div>`;
   return html`<${Dialog} title="Settings" onClose=${onClose} tabs=${tabs} foot=${html`<span class="notice" style="margin-right:auto">Saved in this browser as you change them.</span><button class="btn primary" onClick=${onClose}>Done</button>`}>
     ${tab === 'general' ? html`
       <${Field} id="s-system" label="System prompt" help="Sent first in every chat. Leave empty for none.">
         <textarea id="s-system" rows="4" value=${s.system} onInput=${(e) => set('system', e.target.value)} style="font-family:var(--font-ui);font-size:14px"></textarea></${Field}>
       <div class="field"><span class="lbl">Theme</span><${Seg} label="Theme" value=${s.theme} onChange=${(v) => set('theme', v)} options=${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']]} /></div>
+      <div class="field"><span class="lbl">Reasoning block</span><${Seg} label="Reasoning block" value=${s.showReasoning} onChange=${(v) => set('showReasoning', v)} options=${[['stream', 'Open while thinking'], ['always', 'Always open'], ['never', 'Folded']]} /></div>
+      <label class="check"><input type="checkbox" checked=${s.sendReasoning} onChange=${(e) => set('sendReasoning', e.target.checked)} /><span>Send earlier reasoning back with the conversation (the chat template renders it; the engine's prefix cache then reuses the whole conversation)</span></label>
       <div class="grid2">
         ${vision ? html`<${Field} id="s-pdf" label="PDFs" help="Text uses the PDF's text layer; images send up to 8 pages to the vision tower (a scan has no text layer and always goes as images).">
           <select id="s-pdf" value=${s.pdfMode} onChange=${(e) => set('pdfMode', e.target.value)}><option value="text">as text</option><option value="images">as page images</option></select></${Field}>`
@@ -82,23 +78,7 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
         <span>Ghost drafts: while a reply streams, the drafter's guesses for the next tokens show in grey ahead of the text; the ones the model keeps become text, the rest fade (this server has them on). The tokens are the same either way.</span></label>` : null}
       <${Field} id="s-key" label="API key" help="Only if the server was started with --api-key. Kept in this browser.">
         <input id="s-key" type="password" value=${s.apiKey} autocomplete="off" onInput=${(e) => set('apiKey', e.target.value)} /></${Field}>` : null}
-    ${tab === 'sampling' ? html`
-      <p class="notice" style="margin:0">Empty fields use the server's defaults (the model's generation_config: T ${def.temperature ?? 1}, top-k ${def.top_k ?? 20}, top-p ${def.top_p ?? 0.95}, min-p ${def.min_p ?? 0}). Temperature 0 is greedy: the engine then uses its greedy method${greedyMethod ? ` (${methodInfo(greedyMethod).label})` : ''}, otherwise its sampled method${sampledMethod ? ` (${methodInfo(sampledMethod).label})` : ''}.</p>
-      <div class="grid2">
-        ${num('temperature', 'Temperature', '0 = greedy.', '0.05', def.temperature)}
-        ${num('top_k', 'Top-k', '0 = off.', '1', def.top_k)}
-        ${num('top_p', 'Top-p', '1 = off.', '0.01', def.top_p)}
-        ${num('min_p', 'Min-p', '0 = off.', '0.001', def.min_p)}
-        ${num('seed', 'Seed', 'Empty = a new random seed per message. The same seed gives the same reply, with or without speculation.', '1')}
-        ${num('max_tokens', 'Max tokens', 'Empty = until the context is full.', '1')}
-      </div>
-      <${Field} id="s-method" label="Speculative method" help="Which of the engine's loaded runs serves the request (gaudium_method). The default picks the greedy or the sampled default. Off runs the request without speculation (plain decoding, the reference every speculative run is exact to). Greedy-only runs (external drafters, trees, auto) run greedy (temperature 0) when picked, shown by a “greedy” chip next to the method.">
-        ${methods.length > 1 ? html`<select id="s-method" value=${s.method} onChange=${(e) => set('method', e.target.value)}><option value="default">engine default</option>${methods.map((m) => html`<option value=${m}>${methodPickLabel(m)} (${m})${greedyOnly(m, greedyOnlyList) ? ' · greedy only' : ''}</option>`)}</select>` : html`<div class="notice">This model's engine runs one method: ${methodInfo(methods[0] || greedyMethod || sampledMethod || '').label}.</div>`}</${Field}>` : null}
-    ${tab === 'reasoning' ? html`
-      <div class="field"><span class="lbl">Thinking</span><${Seg} label="Thinking" value=${s.thinking} onChange=${(v) => set('thinking', v)} options=${[['on', 'On'], ['off', 'Off']]} disabled=${!!thinkingFixed(props)} /><div class="help">${thinkingFixed(props) || 'Off renders the template with enable_thinking: false.'}</div></div>
-      ${efforts.length ? html`<div class="field"><span class="lbl">Effort</span><${Seg} label="Effort" value=${s.effort} onChange=${(v) => set('effort', v)} options=${[['default', 'Default'], ...efforts.map((l) => [l, l[0].toUpperCase() + l.slice(1)])]} /></div>` : null}
-      <div class="field"><span class="lbl">Reasoning block</span><${Seg} label="Reasoning block" value=${s.showReasoning} onChange=${(v) => set('showReasoning', v)} options=${[['stream', 'Open while thinking'], ['always', 'Always open'], ['never', 'Folded']]} /></div>
-      <label class="check"><input type="checkbox" checked=${s.sendReasoning} onChange=${(e) => set('sendReasoning', e.target.checked)} /><span>Send earlier reasoning back with the conversation (the chat template renders it; the engine's prefix cache then reuses the whole conversation)</span></label>` : null}
+    ${tab === 'replies' ? html`<${ReplyOptions} settings=${s} set=${set} props=${props} ...${reply} />` : null}
     ${tab === 'context' ? html`
       <p class="notice" style="margin:0">The ring around the send button shows the context the next turn would use: the conversation as it is sent (counted by the server), plus the message you are typing. Green up to 80 %, yellow up to 90 %, red above.</p>
       <label class="check"><input type="checkbox" id="s-autocompact" checked=${s.autoCompact} onChange=${(e) => set('autoCompact', e.target.checked)} /><span>Compact automatically: before a turn (or the next pass of a tool loop) that would pass the threshold, the model first summarises the conversation, and the turn is sent with the summary in place of the earlier messages. A request the server refuses as too long is compacted and sent again once.</span></label>
