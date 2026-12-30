@@ -2538,6 +2538,9 @@ Generate options:
                         prompt tile with its engine and times, and prints the time of
                         that step; --profile-at <pos> takes the step at another
                         position (its result is meaningless, its work is not).
+                        --time-at <pos,...> times the widest prompt tile at
+                        each position, its graphs by kind and the steps by draft
+                        count, without reading up to there.
                         --score-last <n> scores the last n tokens of every prompt as
                         its forced continuation and prints their mean NLL.
                         --draft writes with the checkpoint's block drafter
@@ -2546,6 +2549,9 @@ Generate options:
                         tokens. --draft-k <list> names the draft counts a step
                         chooses between by acceptance and time (1 to 7, default
                         7,3,1; one count is fixed).
+                        --draft-trace prints, behind every token of a greedy
+                        reply, how many of a whole block's drafts would have
+                        been kept, to compare rules for the draft count.
                         --precision hybrid-moe-fp8 runs the experts in FP8 (default
                         BF16).
                         --plan-only prints the memory plan and packs every weight
