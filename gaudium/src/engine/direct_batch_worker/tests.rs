@@ -349,6 +349,7 @@ fn proxy_on(profile: WorkerProfile, link: Link, lanes: usize) -> Proxy {
         homes: LaneHomes::new(lanes),
         ahead: None,
         tapped: true,
+        capture: false,
         drafter: None,
         steer: None,
         images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
@@ -2216,4 +2217,225 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
         assert_eq!(verdicts_sent.load(Ordering::Relaxed), 0);
         assert!(tap.drain().is_empty(), "cancelled request before verdict must emit no prompt frame");
     }
+}
+
+#[test]
+fn proxy_generate_and_serve_lanes_answer_row_logprob_for_unmasked_and_masked_requests() {
+    use crate::logprobs::LogprobTap;
+    use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+
+    const PROFILE: WorkerProfile = WorkerProfile {
+        version: 1,
+        worker_arg: "--test-batch-worker",
+        long_name: "Test Direct batch",
+        short_name: "TEST",
+        environment: Environment::Inherited,
+        dense_conversion: false,
+        predicted_position: false,
+    };
+
+    struct CaptureMock {
+        captured: Arc<Mutex<Vec<f32>>>,
+    }
+    impl LaneServer for CaptureMock {
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn clear_all(&mut self) {}
+        fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Stepped {
+            assert_eq!(admits.len(), 1);
+            let row: Vec<u8> = [0.0f32, 3.0, 2.0, 1.0]
+                .iter()
+                .flat_map(|&x| crate::fp8::f32_to_bf16_rne(x).to_le_bytes())
+                .collect();
+            let mut lps = Vec::new();
+            let mut scoped = HostRows {
+                mask: host.mask,
+                lists: host.lists,
+                link: host.link.as_deref_mut(),
+                logprobs: Some(&mut lps),
+            };
+            let tok = scoped.pick_row_with_logprob(0, 0, &row, 4, 4).map_err(|e| e.to_string())?.unwrap();
+            self.captured.lock().unwrap().extend(lps);
+            let report = GenReport { generated_tokens: vec![tok], ..Default::default() };
+            Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones: vec![(0, report)], ..Default::default() })
+        }
+    }
+
+    struct Once(Option<LaneJob>);
+    impl LaneFeed for Once {
+        fn head(&mut self, _idle: bool) -> FeedHead {
+            if self.0.is_some() { FeedHead::Job { exclusive: false } } else { FeedHead::End }
+        }
+        fn take(&mut self) -> Option<LaneJob> {
+            self.0.take()
+        }
+        fn lanes(&mut self, _: &[LaneView]) {}
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap_worker = Arc::clone(&captured);
+    let (parent, child) = UnixStream::pair().unwrap();
+    let worker = std::thread::spawn(move || {
+        serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut CaptureMock { captured: cap_worker })
+    });
+    let mut link = Link::new(parent).unwrap();
+    assert_eq!(link.code().unwrap(), READY);
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
+    link.recv_prefix().unwrap();
+    link.recv_widths().unwrap();
+    assert_eq!(link.code().unwrap(), 0);
+    let mut proxy = proxy_on(PROFILE, link, 1);
+    proxy.capture = true;
+
+    // 1. Single-request HOST_GENERATE (unmasked greedy with logprobs: true): matches API LogprobTap.
+    let tap1 = LogprobTap::new(0);
+    let p1 = GenParams { max_new: 1, temperature: 0.0, logprobs: Some(tap1.clone()), ..Default::default() };
+    let r1 = proxy.generate_cancellable(&[1, 2], &p1, None, &mut |_| {}).unwrap();
+    assert_eq!(r1.generated_tokens, vec![1]);
+    let api1 = tap1.pop().unwrap();
+    let got1 = captured.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(got1.len(), 1);
+    assert_eq!(got1[0].to_bits(), (api1.logprob as f32).to_bits());
+
+    // 2. Single-request HOST_GENERATE (masked logit_bias + logprobs: true): API gets post-mask
+    //    logprob while capture receives NaN.
+    let tap2 = LogprobTap::new(0);
+    let p2 = GenParams {
+        max_new: 1,
+        temperature: 0.0,
+        penalties: Penalties { bias: TokenMask::new(vec![(1, Bias::Ban)]), ..Penalties::for_vocab(4) },
+        logprobs: Some(tap2.clone()),
+        ..Default::default()
+    };
+    let r2 = proxy.generate_cancellable(&[1, 2], &p2, None, &mut |_| {}).unwrap();
+    assert_eq!(r2.generated_tokens, vec![2]);
+    let api2 = tap2.pop().unwrap();
+    assert!(api2.logprob.is_finite());
+    let got2 = captured.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(got2.len(), 1);
+    assert!(got2[0].is_nan());
+
+    // 3. One-lane routed server HOST_STEP (unmasked seeded with logprobs: true): matches API LogprobTap.
+    let tap3 = LogprobTap::new(0);
+    let p3 = GenParams { max_new: 1, temperature: 0.8, seed: 5, logprobs: Some(tap3.clone()), ..Default::default() };
+    let done = Arc::new(Mutex::new(None));
+    let done_cb = Arc::clone(&done);
+    let job = LaneJob {
+        id: 1,
+        prompt: vec![1, 2],
+        params: p3,
+        images: None,
+        audio: None,
+        cancel: Arc::default(),
+        out: Box::new(move |ev| {
+            if let LaneOut::Done(d) = ev {
+                *done_cb.lock().unwrap() = Some(d.report.unwrap().generated_tokens);
+            }
+        }),
+    };
+    proxy.serve_lanes(&mut Once(Some(job))).unwrap();
+    let api3 = tap3.pop().unwrap();
+    assert_eq!(*done.lock().unwrap(), Some(vec![api3.token]));
+    let got3 = captured.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(got3.len(), 1);
+    assert_eq!(got3[0].to_bits(), (api3.logprob as f32).to_bits());
+
+    drop(proxy);
+    let _ = worker.join().unwrap().unwrap();
+
+    // 4. Capture-off proxy (`capture == false`) never checks for ROW_LOGPROB on ordinary rows:
+    //    if a peer sends ROW_LOGPROB on a capture-off connection, both HOST_GENERATE and
+    //    HOST_STEP refuse it as an unexpected frame.
+    for routed in [false, true] {
+        let cap_off = Arc::new(Mutex::new(Vec::new()));
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut CaptureMock { captured: cap_off })
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        for _ in 0..6 {
+            link.recv_u64().unwrap();
+        }
+        link.recv_prefix().unwrap();
+        link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
+        let mut proxy = proxy_on(PROFILE, link, 1);
+        assert!(!proxy.capture);
+        let p = GenParams { max_new: 1, temperature: 0.0, logprobs: Some(LogprobTap::new(0)), ..Default::default() };
+        let err = if !routed {
+            proxy.generate_cancellable(&[1, 2], &p, None, &mut |_| {}).unwrap_err()
+        } else {
+            let job = LaneJob {
+                id: 2,
+                prompt: vec![1, 2],
+                params: p,
+                images: None,
+                audio: None,
+                cancel: Arc::default(),
+                out: Box::new(|_| {}),
+            };
+            proxy.serve_lanes(&mut Once(Some(job))).unwrap_err()
+        };
+        assert!(err.contains("unexpected"), "routed={routed}: expected unexpected-frame refusal, got {err}");
+        drop(proxy);
+        let _ = worker.join();
+    }
+}
+
+/// A mismatch between parent and worker wire versions (for example G4DRAW04 vs G4DRAW05) is
+/// refused in both directions at the start, before any card is opened, with a clear message naming
+/// both versions.
+#[test]
+fn wire_version_mismatch_is_refused_in_both_directions_before_card_open() {
+    let old_profile = WorkerProfile {
+        version: u64::from_le_bytes(*b"G4DRAW04"),
+        ..crate::engine::gemma4::direct::worker::PROFILE
+    };
+    let new_profile = crate::engine::gemma4::direct::worker::PROFILE;
+    assert_eq!(new_profile.version, u64::from_le_bytes(*b"G4DRAW05"));
+
+    // Both open-frame directions: old parent -> new worker, and new parent -> old worker.
+    for (label, parent_prof, worker_prof, want_got, want_exp) in [
+        ("old-parent-new-worker", old_profile, new_profile, "G4DRAW04", "G4DRAW05"),
+        ("new-parent-old-worker", new_profile, old_profile, "G4DRAW05", "G4DRAW04"),
+    ] {
+        let (a, b) = UnixStream::pair().unwrap();
+        let opened = Arc::new(AtomicBool::new(false));
+        let opened_worker = Arc::clone(&opened);
+        let worker = std::thread::spawn(move || {
+            let mut link = Link::new(b).unwrap();
+            let _open_tag = link.code().unwrap();
+            let version = link.recv_u64().unwrap();
+            serve_open_in(worker_prof, &mut link, None, version, |_, _| {
+                opened_worker.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        let mut parent = Link::new(a).unwrap();
+        parent.tag(direct_owner::OPEN).unwrap();
+        parent.send_u64(parent_prof.version).unwrap();
+        parent.flush().unwrap();
+        assert_eq!(parent.code().unwrap(), ERROR, "{label}: worker must reply ERROR on version mismatch");
+        let msg = parent.recv_text().unwrap();
+        let worker_err = worker.join().unwrap().unwrap_err();
+        assert!(!opened.load(Ordering::SeqCst), "{label}: card open must never run on version mismatch");
+        for text in [&msg, &worker_err] {
+            assert!(
+                text.contains("incompatible") && text.contains(want_got) && text.contains(want_exp),
+                "{label}: expected clear mismatch text with {want_got} and {want_exp}, got: {text}"
+            );
+        }
+    }
+
+    // Also cover the parent's READY check if a mismatched peer ever replies READY with an old version.
+    let err = check_wire_version(new_profile, old_profile.version).unwrap_err();
+    assert!(
+        err.contains("incompatible") && err.contains("G4DRAW04") && err.contains("G4DRAW05"),
+        "READY version check mismatch text unclear: {err}"
+    );
+    assert!(check_wire_version(new_profile, new_profile.version).is_ok());
 }
