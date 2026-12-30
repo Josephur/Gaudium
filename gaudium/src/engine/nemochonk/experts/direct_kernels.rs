@@ -459,7 +459,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "v2_split_2row_gaudi2.o",
-        pin("71a08b3ebc69c7848f0f42132f025811a6940b64be22e782b2220127cd162599052f237f5dc1218a1eea2b3c3bd6dcd6"),
+        pin("a42ab625b3800b6fc6d7087664319a87269648ce0fc365d4eb1017b8efd3ef7092432f8ed7da2dde5653b4e23da39623"),
         &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
         1,
         validate_v2_split_2row,
