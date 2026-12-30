@@ -1260,7 +1260,7 @@ fn recv_one_lane_open(
     // (what the parent planned and admitted: nothing else is parked here)
     cfg.park_told = Some(park);
     cfg.prompt_store = crate::prompt_store::from_frame(store);
-    // TODO(rusty-bends-overhaul): a load without a drafter names no format of one, and one with a drafter the
+    // TODO(proof #1217): a load without a drafter names no format of one, and one with a drafter the
     // format its parent admitted.
     if draft_fp8 && !mode.has_drafter() {
         return Ok(Err("the Muse Glimmer Direct open frame names the format of a drafter it has not".into()));
