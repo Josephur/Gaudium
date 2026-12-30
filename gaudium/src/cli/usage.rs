@@ -32,7 +32,8 @@ fn print_run() {
          \n\
          \x20 --model <path>      Checkpoint directory (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
-         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
+         \x20 --h6 <file>         Direct coefficient file, or auto to take it from the vendor's\n\
+         \x20                     installed libSynapse.so (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Text input (default: \"The capital of France is\")\n\
          \x20 --prompt-file <file>  Read prompt text from a file\n\
          \x20 --chat              Apply the checkpoint's chat format\n\
@@ -53,7 +54,8 @@ fn print_serve() {
          \n\
          \x20 --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)\n\
          \x20 --kernels <dir>         Built kernels (GAUDIUM_KERNELS)\n\
-         \x20 --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)\n\
+         \x20 --h6 <file>             Direct coefficient file for every alias, or auto to take\n\
+         \x20                         it from the vendor's installed libSynapse.so (GAUDIUM_H6)\n\
          \x20 --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)\n\
          \x20 --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)\n\
          \x20 --max-ctx <N>           Default context capacity (4096 tokens)\n\
@@ -73,7 +75,8 @@ fn print_embed() {
          \n\
          \x20 --model <path>      Embedding checkpoint (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
-         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
+         \x20 --h6 <file>         Direct coefficient file, or auto to take it from the vendor's\n\
+         \x20                     installed libSynapse.so (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Input text (repeat to batch several inputs)\n\
          \x20 --max-ctx <N>       Context capacity (default: 4096 tokens)\n\
          \x20 --embed-batch <N>   Packed token budget (default: 512)\n\
@@ -285,6 +288,15 @@ pub(super) fn print_operator_reference() {
          \x20                       names them. Opt-in (default: the layer starts and the environment\n\
          \x20                       is left as it is). Processes the engine starts (--vision-suite\n\
          \x20                       rows) inherit the setting\n\
+         \x20 --own-card-lock       For a machine without a card queue, where nothing else hands out\n\
+         \x20                       the card: this process takes a lock of its own on its one card\n\
+         \x20                       and keeps it until it ends. Without it a load that no queue\n\
+         \x20                       started is refused. Refused itself where a queue is installed or\n\
+         \x20                       one of its variables is set (GAUDI_CARD_OWNER,\n\
+         \x20                       GAUDI_CARDLOCK_DIR, GAUDI_LIVE_DIR, GAUDIUM_LIVE_ROOT,\n\
+         \x20                       GAUDIUM_QUEUE_CONFIG), with --card-queue, with --cards,\n\
+         \x20                       GAUDIUM_CARDS or IG_PCI, and while another program has the card\n\
+         \x20                       open. A card that was just given back is waited for up to 60 s\n\
          \x20 --load-threads <n>    Threads that read and convert the weights of a Direct model\n\
          \x20                       while they are uploaded, 1 to 256 (default: the cores this\n\
          \x20                       process may use less one, at most 32). Each takes up to 16 MiB of\n\
@@ -494,7 +506,13 @@ pub(super) fn print_operator_reference() {
          \x20                       Direct Qwen3, Gemma 4 and Muse Glimmer capture L<l>_out.\n\
          \x20                       Direct Qwen4 captures L<l>_R_out and Inkling 2 captures A<a>_out.\n\
          \x20                       These captures require one lane with BF16 weights and K/V.\n\
-         \x20                       A file error disables capture for that load and is logged.\n\
+         \x20                       Gemma 4 Direct also records unmasked selected-token\n\
+         \x20                       log-probabilities (greedy T=1 softmax or sampled 1/T support\n\
+         \x20                       softmax before any request bias, penalties, or grammar; NaN\n\
+         \x20                       when a request mask is active, whereas API logprobs report\n\
+         \x20                       the post-mask distribution) by reading committed logits rows\n\
+         \x20                       to host, which slows decode. A file error disables capture\n\
+         \x20                       for that load and is logged.\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture, each by the model's own name:\n\
          \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\
@@ -509,13 +527,13 @@ pub(super) fn print_operator_reference() {
          \x20                       prompt_logits writes <dir>/logits-<n>.bf16 for each request\n\
          \x20                       with logprobs: the BF16 logits row of its first token.\n\
          \x20                       tools/steer/dimmer.py reads both\n\
-         \x20 --circuit-breaker     Not available, a start with it is refused: no Direct engine lets it\n\
-         \x20                       watch a request for NaNs and repetition loops yet\n\
-         \x20                       (docs/circuit-breaker.md). A server ends a reply that repeats\n\
-         \x20                       itself without it (--loop-guard)\n\
+         \x20 --circuit-breaker     Retired, a start with it is refused. The logits of every request\n\
+         \x20                       are checked for NaN and infinity without it. A server ends a\n\
+         \x20                       reply that repeats itself with --loop-guard (default on;\n\
+         \x20                       --loop-guard 8,128 is as strict as the breaker was)\n\
          \x20 --circuit-breaker-nic, --circuit-breaker-repeat <N>, --circuit-breaker-span <N>,\n\
          \x20 --circuit-breaker-nudges <N>, --circuit-breaker-snapshot <file>\n\
-         \x20                       Its settings, refused with it\n\
+         \x20                       Its settings, retired with it\n\
          \x20 --prefix-park-gb <GiB|id=GiB>\n\
          \x20                       Prefix parking, opt-in (default: off). An engine with one lane,\n\
          \x20                       and several lanes of a Direct engine, keep up to <GiB> of\n\
@@ -1032,15 +1050,14 @@ pub(super) fn print_operator_reference() {
          \x20                       gaudi2 is proven safe for damaged files: headers and references\n\
          \x20                       are checked first, but not the data inside a picture, and a\n\
          \x20                       damaged video can make the card reset. Use them only for files\n\
-         \x20                       from people you trust. Direct models drive the decoder cores\n\
-         \x20                       themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)\n\
+         \x20                       from people you trust. The server drives the card's decoder cores\n\
+         \x20                       directly\n\
          \x20 --vdec-cpu-hevc       Let the processor decode HEVC as well (off by default): in cpu mode\n\
          \x20                       all of it, otherwise what no card can take\n\
-         \x20 --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM\n\
+         \x20 --vdec-pool <SIZE>    Total VDEC surface buffer pool in host RAM\n\
          \x20                       (e.g. 512M, 2G, 16G; default: 512M)\n\
-         \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
-         \x20                       0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%\n\
-         \x20                       HBM within remaining margin; default: 0,1)\n\
+         \x20 --vdec-split <h,r>    Retired. The built-in decoder keeps its buffers in host RAM and\n\
+         \x20                       reserves no HBM\n\
          \x20 --draft-beside <id=dir>\n\
          \x20                       A second drafter for a Direct Gemma 4 model on one lane: a block\n\
          \x20                       drafter beside the -assistant checkpoint of --draft-model, or the\n\
@@ -1049,11 +1066,10 @@ pub(super) fn print_operator_reference() {
          \x20                       partly easy to guess. Against always having the better of the\n\
          \x20                       two, 14 other texts took 3% more time on average, at worst 11%\n\
          \x20                       (12B in FP8)\n\
-         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a\n\
-         \x20                       graph model, the Inkling 2 MTP head, Muse Glimmer Direct\n\
-         \x20                       (default: its target's format), DFlash2 of a Direct Qwen3 model\n\
-         \x20                       and the assistant of a Direct Gemma 4 one (default BF16). The\n\
-         \x20                       output is unchanged. A Direct\n\
+         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): the Inkling\n\
+         \x20                       2 MTP head, DFlash2 of Muse Glimmer (default: its target's\n\
+         \x20                       format) or of a Qwen3 model, and the assistant of a Gemma 4 one\n\
+         \x20                       (default BF16). The output is unchanged. A\n\
          \x20                       DSpine drafter takes its format from the model: the option is\n\
          \x20                       refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
          \x20                       server but the Direct Qwen3 ones, which ignore the variable\n\

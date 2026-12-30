@@ -518,17 +518,15 @@ fn a_stream_is_told_that_its_prompt_is_read_in_every_mode() {
 /// they became, if the request asks. The reply is the same, and nobody else's stream says anything.
 #[test]
 fn a_lane_s_stream_shows_the_drafts_of_its_steps_when_it_asks() {
-    let served = |direct: bool, extra: &str| {
+    let served = |offered: bool, extra: &str| {
         let mut h = step_harness(ModelFamily::Gemma4, Mode::LanesBatched, 4);
         let state = Arc::get_mut(&mut h.state).unwrap();
         let id = state.models[0].id.clone();
-        state.cfg.ghost_drafts = true;
+        state.cfg.ghost_drafts = offered;
         state.cfg.per_model = vec![(id.clone(), ModelRunOptions { draft_model: Some("test-dflash2".into()), ..Default::default() })];
-        if direct {
-            let route = direct::Route::Gemma4 { h6: "unused".into(), profile: None, bytes: 1, beside: None };
-            state.comparison = Some(direct::Comparison::Aliases([(id, route)].into()));
-        }
-        assert_eq!(state.offers_ghosts(0), direct);
+        let route = direct::Route::Gemma4 { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+        state.comparison = Some(direct::Comparison::Aliases([(id, route)].into()));
+        assert_eq!(state.offers_ghosts(0), offered);
         h.script(REPLY);
         h.script(REPLY);
         let (status, body) = h.post("/v1/chat/completions", &CHAT.replacen('{', &format!("{{{extra}"), 1));
@@ -568,9 +566,42 @@ fn a_lane_s_stream_shows_the_drafts_of_its_steps_when_it_asks() {
     }
     assert!(open.is_none() && steps > 3 && kept >= 3 * (steps - 1), "{steps} steps, {kept} kept: {shown}");
     // a request that cannot have them is told so
-    for (direct, extra) in [(false, asks.to_string()), (true, format!(r#"{asks}"n":2,"temperature":0.7,"#))] {
-        let body = served(direct, &extra);
+    for (offered, extra) in [(false, asks.to_string()), (true, format!(r#"{asks}"n":2,"temperature":0.7,"#))] {
+        let body = served(offered, &extra);
         assert!(body.contains("gaudium_ghost (not applied") && !body.contains(r#""gaudium_ghost":"#), "{body}");
+    }
+}
+
+/// With `--ghost-drafts` enabled, a model without a Direct preview route or without a drafter
+/// offers no ghost drafts in `/props` and reports `gaudium_ghost` as not applied.
+#[test]
+fn ghost_drafts_stay_off_without_a_route_or_drafter() {
+    let asks = r#""gaudium_ghost":true,"#;
+    for (has_route, has_drafter) in [(false, false), (false, true), (true, false)] {
+        let mut h = step_harness(ModelFamily::Gemma4, Mode::LanesBatched, 4);
+        let state = Arc::get_mut(&mut h.state).unwrap();
+        let id = state.models[0].id.clone();
+        state.cfg.ghost_drafts = true;
+        if has_drafter {
+            state.cfg.per_model = vec![(
+                id.clone(),
+                ModelRunOptions { draft_model: Some("test-dflash2".into()), ..Default::default() },
+            )];
+        }
+        if has_route {
+            let route = direct::Route::Gemma4 { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+            state.comparison = Some(direct::Comparison::Aliases([(id, route)].into()));
+        }
+        assert!(!state.offers_ghosts(0), "route={has_route} drafter={has_drafter}");
+        let props = state.props_json(0, false);
+        assert!(!props.contains("ghost_drafts"), "route={has_route} drafter={has_drafter}: {props}");
+        h.script(REPLY);
+        let (status, body) = h.post("/v1/chat/completions", &CHAT.replacen('{', &format!("{{{asks}"), 1));
+        assert_eq!(status, 200, "route={has_route} drafter={has_drafter}: {body}");
+        assert!(
+            body.contains("gaudium_ghost (not applied") && !body.contains(r#""gaudium_ghost":"#),
+            "route={has_route} drafter={has_drafter}: {body}"
+        );
     }
 }
 

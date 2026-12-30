@@ -102,24 +102,7 @@ impl Plan {
         if planes.is_empty() {
             return Err(format!("{CAPTURE_FLAG}: no bound decode width"));
         }
-        let mut path = self.dir;
-        let opened = fs::create_dir_all(&path)
-            .and_then(|()| tap_file::open_numbered(&path))
-            .and_then(|(file_path, file)| {
-                path = file_path;
-                let tensors = self
-                    .tensors
-                    .iter()
-                    .map(|(name, unit)| (name, TapKind::Hidden, *unit));
-                tap_file::Writer::new(file, self.geometry, tensors)
-            });
-        let writer = match opened {
-            Ok(writer) => Some(writer),
-            Err(error) => {
-                disabled(&path, error);
-                None
-            }
-        };
+        let (path, writer) = open_writer(self.dir, self.geometry, &self.tensors);
         Ok(Capture {
             writer,
             request_open: false,
@@ -129,6 +112,28 @@ impl Plan {
             stride: self.hidden_stride,
         })
     }
+}
+
+fn open_writer(
+    mut path: PathBuf,
+    geometry: tap_file::Geometry,
+    tensors: &[(String, u32)],
+) -> (PathBuf, Option<tap_file::Writer<File>>) {
+    let opened = fs::create_dir_all(&path)
+        .and_then(|()| tap_file::open_numbered(&path))
+        .and_then(|(file_path, file)| {
+            path = file_path;
+            let tensors = tensors.iter().map(|(name, unit)| (name, TapKind::Hidden, *unit));
+            tap_file::Writer::new(file, geometry, tensors)
+        });
+    let writer = match opened {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            disabled(&path, error);
+            None
+        }
+    };
+    (path, writer)
 }
 
 // TODO(rusty-bends-overhaul): the visible bytes of every bound row lie within both the tensor
@@ -191,6 +196,33 @@ impl<W: Write> Capture<W> {
             row_bytes: 4,
             stride: 4,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_for_test(dir: &Path, name: &str, unit: u32) -> Capture<File> {
+        let geometry = tap_file::Geometry {
+            hidden: 2,
+            kv_heads: 1,
+            query_heads_per_kv_head: 1,
+            head_dim: 2,
+            kv_elem_bytes: 2,
+        };
+        let tensors = [(name.to_owned(), unit)];
+        let (path, writer) = open_writer(dir.to_path_buf(), geometry, &tensors);
+        Capture {
+            writer,
+            request_open: false,
+            path,
+            planes: BTreeMap::new(),
+            row_bytes: 4,
+            stride: 4,
+        }
+    }
+
+    /// Whether the capture file is open and still accepting records (false if opening failed or a
+    /// later write disabled capture for this load).
+    pub(crate) fn is_active(&self) -> bool {
+        self.writer.is_some()
     }
 
     pub(crate) fn begin(&mut self, prompt: &[i32]) {
@@ -409,7 +441,6 @@ mod tests {
             kv_dtype: kv_cache::KvDtype::KvBf16,
             kv_chunk: 4096,
             default_radar_unit: Some(1),
-            watchdog_unit: 3,
             hidden_name: |i| format!("L{i}_out"),
             query_name: |i| format!("L{i}_qb"),
             kcache_name: |i| format!("L{i}_kcache"),

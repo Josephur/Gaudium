@@ -69,6 +69,7 @@ mod card_queue;
 pub use direct::check_q4_choice;
 pub use direct::check_routed_options;
 pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
+pub(crate) use card_queue::{device_state as card_state, DevState as CardState};
 mod anthropic;
 pub mod batches;
 mod audio_in;
@@ -281,8 +282,13 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("GET", "/health") | ("GET", "/v1/health") => {
             let stopping = state.fault_exit.stopping().map(|since| (since, state.waits()));
             // (a server that stops waits for no lock here)
-            let closed = stopping.is_none() && state.slot.lock().unwrap_or_else(|p| p.into_inner()).teardown_failed.is_some();
-            let (status, json) = health(closed, stopping);
+            let (closed, failed) = if stopping.is_some() {
+                (false, false)
+            } else {
+                let slot = state.slot.lock().unwrap_or_else(|p| p.into_inner());
+                (slot.teardown_failed.is_some(), slot.worker_failed())
+            };
+            let (status, json) = health(closed, failed, stopping);
             write_json(&mut stream, status, &json);
         }
         ("GET", "/props") => {
@@ -449,7 +455,7 @@ fn _keep_btree(_: BTreeMap<String, String>) {}
 mod http_tests;
 
 /// Runs the process of a test of the panic guard, if `arg` names one.
-#[cfg(all(test, feature = "rattle-trial", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn panic_peer(arg: &str) {
     http_tests::panics::peer(arg);
 }

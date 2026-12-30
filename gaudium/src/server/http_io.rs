@@ -214,10 +214,10 @@ pub(super) fn write_json(stream: &mut Conn, status: u16, json: &str) {
 }
 
 /// What `GET /health` says. A server that loads, or loads again behind a failed request, is well: only
-/// one whose card stays closed until it starts again is not. Answered without a key, so it says nothing
-/// of the fault itself. One that stops, since when, says what it waits for.
-// TODO(rusty-bends-overhaul): a server is unwell exactly while it stops or its card is closed for good.
-pub(super) fn health(closed_for_good: bool, stopping: Option<(Instant, fault_exit::Waits)>) -> (u16, String) {
+/// one whose card stays closed until it starts again is not, and one whose worker has failed. Answered without a key,
+/// so it says nothing of the fault itself. One that stops, since when, says what it waits for.
+// TODO(rusty-bends-overhaul): a server is unwell exactly while it stops, its card is closed for good or its worker has failed.
+pub(super) fn health(closed_for_good: bool, worker_failed: bool, stopping: Option<(Instant, fault_exit::Waits)>) -> (u16, String) {
     let unwell = |status, reason, message: &str, more: String| {
         (503, format!(r#"{{"status":"{status}","reason":"{reason}"{more},"error":{{"message":"{message}","type":"server_error","code":503}}}}"#))
     };
@@ -228,6 +228,9 @@ pub(super) fn health(closed_for_good: bool, stopping: Option<(Instant, fault_exi
     }
     if closed_for_good {
         return unwell("error", "card_closed", "the card is closed after a fault; restart the server", String::new());
+    }
+    if worker_failed {
+        return unwell("error", "worker_failed", super::state::WORKER_FAILED, String::new());
     }
     (200, r#"{"status":"ok"}"#.into())
 }

@@ -16,7 +16,6 @@ fn model() -> TapModel {
         kv_dtype: KvDtype::KvBf16,
         kv_chunk: 4096,
         default_radar_unit: default_radar_unit(64, &(0..64).filter(|l| l % 4 == 3).collect::<Vec<_>>()),
-        watchdog_unit: 63,
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),
@@ -51,9 +50,6 @@ fn a_description_outside_its_trunk_is_refused() {
     m.hidden_stride = 100;
     assert!(m.check().is_ok());
     assert!(!v::it_wd_ok(m.hidden_bf16, m.hidden, m.units, m.hidden_stride, fw::MAX_WD_ELEMS));
-    let mut m = model();
-    m.watchdog_unit = 64;
-    assert!(m.check().is_err());
 }
 
 #[test]

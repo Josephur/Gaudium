@@ -210,7 +210,7 @@ impl DirectPlan {
         model: TapModel, max_ctx: u64, lanes: Lanes, probes_file: Option<&Path>, captures: bool,
     ) -> Result<Option<Self>, String> {
         let o = options::get();
-        if o.watchdog || o.recorder || (!captures && o.capture_dir.is_some()) {
+        if o.recorder || (!captures && o.capture_dir.is_some()) {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );

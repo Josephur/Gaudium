@@ -432,9 +432,9 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
         (&retired, "--serve", &serve, "--check-placement has been retired"),
         (&record, "--generate", &prompt, "FAIL: Direct requires --generate first"),
         (&retired, "--generate", &prompt, "--check-placement has been retired"),
-        // the watchdog no Direct engine feeds, with a setting of its own
-        (&watched, "--serve", &serve, "--circuit-breaker is not available"),
-        (&watched, "--generate", &prompt, "--circuit-breaker is not available"),
+        // the first of them is named, with what the command has in its place
+        (&watched, "--serve", &serve, "--circuit-breaker-nudges has been retired"),
+        (&watched, "--generate", &prompt, "--circuit-breaker-nudges has been retired"),
         (&[], "--generate", &prompt, "GENERATE FAIL: read --prompt-file absent"),
     ] {
         let args = [front, &[mode], &whole[..], rest].concat();
@@ -2318,7 +2318,8 @@ fn serve_accepts_registry_only_models_and_validates_their_options() {
     }
 }
 
-fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u64)]) {
+/// Starts the mock server of `cmd` and returns the parsed reply of `GET <path>`.
+fn mock_reply(model: &Checkpoint, mut cmd: Command, path: &str) -> gaudium::json::JsonValue {
     let log = model.0.join("mock-server.log");
     let mut server = MockServer(
         cmd.args(["--host", "127.0.0.1", "--port", "0", "--mock-engine", "--lazy"])
@@ -2338,13 +2339,62 @@ fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u
         .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     stream
-        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
         .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
-    let parsed = gaudium::json::parse_json(body).unwrap();
+    gaudium::json::parse_json(body).unwrap()
+}
+
+/// What ends a reply that repeats itself since `--circuit-breaker` is retired: a server's guard
+/// is on without an option, `--loop-guard` sets it, and a single generation has none and says so.
+#[test]
+fn a_server_guards_against_loops_by_itself_and_a_generation_does_not() {
+    let model = Checkpoint::qwen3("loop-guard-default");
+    for (options, on, repeats, tokens) in [
+        (&[][..], true, 4, 2048),
+        (&["--loop-guard", "8,128"], true, 8, 128),
+        (&["--loop-guard", "off"], false, 0, 0),
+    ] {
+        let args = [&["--serve", "--model", model.path()][..], options].concat();
+        let props = mock_reply(&model, command(&args), "/props");
+        let guard = props.get("loop_guard").unwrap();
+        assert_eq!(guard.get("enabled").and_then(|v| v.as_bool()), Some(on), "{options:?}");
+        if on {
+            let number = |name: &str| guard.get(name).and_then(|v| v.as_u64());
+            assert_eq!((number("repeats"), number("tokens")), (Some(repeats), Some(tokens)), "{options:?}");
+        }
+    }
+    let run = ["--generate", "--prompt", "x", "--max-new", "1", "--model", model.path()];
+    let unknown = output(&[&run[..], &["--loop-guard", "8,128"]].concat());
+    let said = String::from_utf8_lossy(&unknown.stderr);
+    assert!(!unknown.status.success() && said.contains("--loop-guard"), "{said}");
+    for breaker in [
+        &["--circuit-breaker"][..],
+        &["--circuit-breaker-nic"],
+        &["--circuit-breaker-repeat", "8"],
+        &["--circuit-breaker-span", "128"],
+        &["--circuit-breaker-nudges", "0"],
+        &["--circuit-breaker-snapshot", "absent"],
+    ] {
+        let named = format!("{} has been retired", breaker[0]);
+        for (mode, there, not_there) in [
+            (&run[..], "ends at --max-new", "--loop-guard"),
+            (&["--serve", "--mock-engine", "--model", model.path()], "--loop-guard 8,128", "--max-new"),
+        ] {
+            let result = output(&[breaker, mode].concat());
+            let said = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success() && said.contains(&named), "{breaker:?}: {said}");
+            assert!(said.contains(there) && !said.contains(not_there), "{breaker:?}: {said}");
+            assert!(said.contains("checked for NaN and infinity"), "{breaker:?}: {said}");
+        }
+    }
+}
+
+fn assert_mock_models(model: &Checkpoint, cmd: Command, expected: &[(&str, u64)]) {
+    let parsed = mock_reply(model, cmd, "/v1/models");
     let models = parsed.get("data").and_then(|v| v.as_array()).unwrap();
     assert_eq!(models.len(), expected.len());
     for (entry, &(id, ctx)) in models.iter().zip(expected) {

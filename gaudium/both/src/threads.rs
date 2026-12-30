@@ -284,6 +284,8 @@ pub fn recv<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::
             if crate::panic_guard::hit().is_some() {
                 return rx.try_recv().map_err(|_| RecvError);
             }
+            // The library's `recv` ends only by a sender of its own, and behind a panic none leaves. So look every
+            // 20 ms, for 0.2 to 0.3 % of a core per idle worker (#1103).
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(value) => return Ok(value),
                 Err(RecvTimeoutError::Disconnected) => return Err(RecvError),

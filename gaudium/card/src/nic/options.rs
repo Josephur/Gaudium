@@ -83,9 +83,6 @@ pub struct Options {
     pub capture_tensors: Vec<String>,
     /// The prompt rows of the capture. `capture_dir` is unset where no step tensor is asked for.
     pub prompt_capture: Option<PromptCapture>,
-    /// The circuit breaker's scan on a NIC core (`--circuit-breaker-nic`; set by `main` from the
-    /// breaker's options).
-    pub watchdog: bool,
     /// The flight recorder on a NIC core (`--flight-recorder-nic`): a feature of the device, not
     /// of a model's decode steps.
     pub recorder: bool,
@@ -94,7 +91,7 @@ pub struct Options {
 impl Options {
     /// Does any option ask an engine to tap its decode steps?
     pub fn any(&self) -> bool {
-        self.radar || self.asks_probes() || self.asks_steer() || self.capture_dir.is_some() || self.watchdog
+        self.radar || self.asks_probes() || self.asks_steer() || self.capture_dir.is_some()
     }
 
     /// Whether steering was asked for, for some model.
@@ -583,7 +580,7 @@ fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: b
 }
 
 /// Refuses or disables NIC decode-step features (`--context-radar`, `--mind-reader`, `--steer`,
-/// `--circuit-breaker-nic`, `--tap-capture`) for an engine that does not emit step taps.
+/// `--tap-capture`) for an engine that does not emit step taps.
 ///
 /// Beside other models (`SEVERAL_MODELS == true`), non-capture flags record a load note and turn
 /// off for this model; on a single-model process they fail the load cleanly. The observatory is
@@ -644,13 +641,6 @@ pub fn untapped_reason_with(
         on_feature(
             STEER_FLAG,
             format!("{STEER_FLAG} is not supported by the {engine} engine: {why_suffix}"),
-        )?;
-    }
-    if o.watchdog {
-        let flag = crate::circuit_breaker::NIC_FLAG;
-        on_feature(
-            flag,
-            format!("{flag} is not supported by the {engine} engine: {why_suffix}"),
         )?;
     }
     if o.capture_dir.is_some() {
@@ -908,8 +898,7 @@ mod tests {
 
     #[test]
     fn untapped_reason_refuses_solo_and_disables_beside_other_models() {
-        let (mut o, _) = take_all(v(&["gaudium", RADAR_FLAG, PROBES_FLAG, "/m/probes.json", STEER_FLAG, "/m/patch.json"])).unwrap();
-        o.watchdog = true;
+        let (o, _) = take_all(v(&["gaudium", RADAR_FLAG, PROBES_FLAG, "/m/probes.json", STEER_FLAG, "/m/patch.json"])).unwrap();
         let solo = untapped_reason_with(&o, "embedding", "no decode steps", |flag, why| {
             decide_with(false, flag, v::NcFeature::NfEngine, true, why).map(|u| u.is_none())
         });
@@ -928,7 +917,7 @@ mod tests {
         assert!(multi.is_ok());
         assert_eq!(
             noted,
-            vec![RADAR_FLAG, PROBES_FLAG, STEER_FLAG, crate::circuit_breaker::NIC_FLAG]
+            vec![RADAR_FLAG, PROBES_FLAG, STEER_FLAG]
         );
 
         let (cap_o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/tmp/out", CAPTURE_TENSORS_FLAG, "L0_out"])).unwrap();

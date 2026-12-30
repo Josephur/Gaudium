@@ -12,17 +12,18 @@ runs on its Direct engine. Most start commands go on working as they are. This p
 
 ## What a machine needs
 
-**Known gap:** a public archive or package of this version cannot open the card on a machine of your own yet
-([#1132](https://github.com/Josephur/Gaudium/issues/1132)). The start is refused with a message. Stay on the
-previous release until that issue is closed. These are the parts a Direct engine asks for:
+**Known gap:** a public archive or package of this version cannot open the card on most machines yet
+([#1132](https://github.com/Josephur/Gaudium/issues/1132)). The vendor's package compiles the driver library on
+each machine, and this version knows only two builds of it. Any other one is refused with a message that names it.
+Stay on the previous release until that issue is closed. These are the parts a Direct engine asks for:
 
 | Part | Where it comes from | In the package |
 |---|---|---|
 | Kernels built for this version | `make -C kernels` or `gaudium-build-kernels`. **Build them again for every version**: each program is compared with the digest the engine was built for. | sources only |
-| The coefficient table (H6), named with `--h6 FILE` or `GAUDIUM_H6` | your Intel Gaudi SDK. The engine checks its digest. | no, and no tool extracts it yet |
-| A grant for the card: the variables `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR` | a card queue that hands out the card | no |
-| The scheduler configuration, named in `SCAL_CFG_OVERRIDE_PATH` | the G2CFirm SDK | no |
-| The driver library (`libhl-thunk.so`) and `libscal.so` in a build the engine knows | your Intel Gaudi SDK, at the release this version was tested with | no |
+| The coefficient table (H6), named with `--h6 FILE` or `GAUDIUM_H6` | your Intel Gaudi SDK: `--h6 auto` takes it from the installed `libSynapse.so`, which it reads as a file and never loads. The engine checks its digest. | no |
+| A grant for the card: the variables `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR` | a card queue that hands out the card. On a machine without one, put [`--own-card-lock`](server.md#a-machine-without-a-card-queue) in front of the command. | the service file has the option |
+| The scheduler configuration | the program has it. It writes the file itself and names it in `SCAL_CFG_OVERRIDE_PATH`, unless that variable, `HABANA_SCAL_BIN_PATH`, `HABANA_SCAL_DEBUG_BIN_PATH` or `GAUDIUM_DIRECT_STOCK_CONFIG` is set. | in the program |
+| The driver library (`libhl-thunk.so`) and `libscal.so` in a build the engine knows | your Intel Gaudi SDK, at the release this version was tested with. `libhl-thunk.so` is compiled on each machine, see above. With `--own-card-lock` an unknown build is refused at the start with its SHA-256. | no |
 | Gaudium's own firmware image, for Qwen3.6-35B-A3B, Qwen4-35B-A3B, Inkling 2 and NemoChonk | G2CFirm | no |
 
 ## Try a start command without a card
@@ -40,7 +41,7 @@ no card. The command is good when it ends with
 the card's HBM size is unknown: the driver did not answer on /nonexistent
 ```
 
-Any other message names what to change. A good end here means that **the start is accepted**. It is no result of a
+Leave out `--own-card-lock` here, because it asks for the card first. Any other message names what to change. A good end here means that **the start is accepted**. It is no result of a
 card. What this cannot tell: whether the model fits on the card, whether every
 kernel is the right one, and whether the grant and the firmware are in order. A NIC profile has a check of its
 own: `gaudium --direct-nic-profile preflight DIR`. `--mock-engine` is no check of a command:
@@ -53,14 +54,14 @@ server with two or more models is less strict: see [below the table](#good-to-kn
 
 | Old | Now |
 |---|---|
-| no `--h6` | Add `--h6 FILE` or set `GAUDIUM_H6`. |
+| no `--h6` | Add `--h6 auto` or `--h6 FILE`, or set `GAUDIUM_H6` to one of them. |
 | `--no-comm-layer` before `--serve` or `--generate` | Leave it out. The Direct engines do not start that layer. `--no-comm-layer --doctor` and the card tests (`--nic-selftest`, `--mme-selftest`, `--probe-copy`, `--probe-park-copy`) still take it. |
 | `--nic-firmware IMAGE` with `--context-radar`, `--mind-reader` or `--observatory` | Stage a profile once and name it with `--direct-nic DIR`. Qwen4 needs `--q4-direct-nic DIR --q4-direct-plan token --q4-direct-g2r1 reports` instead. See [Direct NIC profiles](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). |
 | `--nic-firmware IMAGE` with `--steer` | Leave out `--nic-firmware`. |
 | `--busy-wait N` | Leave it out. |
 | `--build-cache`, `--build-cache-chunks`, `--build-cache-only`, `--prepare-recipes` | Leave them out. Nothing is compiled at a start. |
 | `--trim-cache`, `--cache-max-gb`, `--cache-keep-days`, `--cache-trim-every` | Leave them out and [delete the old recipes](#files-that-stay-and-files-that-do-not) by hand. |
-| `--circuit-breaker` and its settings | A server watches for repeated text by itself: [`--loop-guard`](server.md#79-the-repetition-guard---loop-guard). For `--generate`, limit the reply with `--max-new`. |
+| `--circuit-breaker` and its settings | Leave them out. A server watches for repeated text by itself: [`--loop-guard`](server.md#79-the-repetition-guard---loop-guard). For `--generate`, limit the reply with `--max-new`. |
 | `--check-placement`, `--mme-buckets-v2`, `--q4-step-prefill`, `--prefill-warm`, `--request-reset` | Leave them out. |
 | `--prefill` with its tuning words, `--draft-vocab`, `--draft-ring`, `--vision-gelu-bf16` | Leave them out. |
 | `--profile-steps` | Qwen4 with `--generate` still takes it. Elsewhere leave it out: [Rapid](rapid.md) measures the steps of a Direct engine. |

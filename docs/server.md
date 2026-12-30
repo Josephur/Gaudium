@@ -132,8 +132,9 @@ a worker that needs longer is then killed. If the log says that the worker still
 end, look at that process before you start the server again: until it has left, a new one cannot open the
 card.
 
-**A build with Rattle** (feature `rattle`, off by default) has two more exit codes. When a part written in
-Rattle panics, its thread stays parked and the server stops as above. Requests under way are cut.
+**After a fault signal** (SIGILL, SIGTRAP, SIGABRT: a processor instruction that is not there, `abort()`, a panic of
+Rattle code, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
+server stops as above, and requests under way are cut. This holds for every build for Linux on x86-64.
 
 | Code | Meaning | May it be started again by itself? |
 |---|---|---|
@@ -145,6 +146,23 @@ within 30 minutes. Without that option nothing counts them, and the code is 71. 
 `RestartPreventExitStatus=71`; other service managers need the same rule. In both cases the process ends only once no
 worker is left, however long that takes, and it never ends a worker. When it cannot ask a worker to close the card any
 more, it ends the connection, and the worker drains and closes the card by itself. Do not kill either of them.
+
+A worker that gets such a signal closes the card and ends with the same two codes; its server goes on. That card stays
+closed for the server until the server is started again, also behind code 70. From the signal on `GET /health` answers 503
+with the reason `worker_failed` (`card_closed` once a request has met it), and the model is shown as `failed`.
+
+**When a process keeps the card.** A process that cannot close its card does not end, not even at the limit of its stop:
+to end it with work under way can reset the card. This happens when the thread that drives the card is itself the parked
+one, or waits for it. The log then says every minute `NOT IN ORDER`, why, the number of the process and its card
+(`/dev/accel/accel<N>`), and a server's `/health` is 503. What to do:
+
+1. Let nothing else open that card: no second server, no test, no tool that runs work on it.
+2. Wait at least as long as `--stop-limit`. A process that only needs longer closes the card and ends by itself.
+3. If it is still there, see with the vendor's monitoring tool that the card does no work, ahead of the next step: a service
+   manager kills by itself what is left at its own stop limit (`TimeoutStopSec`, 360 s in the packaged unit).
+4. Stop the server (SIGTERM, `systemctl stop`), then end the process that the log names with SIGKILL if it is still there.
+   The card may reset itself now.
+5. Wait until the process is gone and the monitoring tool shows the card as well, without new ECC errors. Only then start the server.
 
 ## 3. Chat completions
 
@@ -277,9 +295,7 @@ no decoder library is needed. If the model is loaded, a request's media is
 decoded as soon as the request arrives, while the model writes other
 replies; one request decodes at a time. The decoder keeps up to 2 GiB of pinned
 host memory for the next video until the model closes. Otherwise the request decodes in
-its turn, after the model is loaded. Other models lend their Synapse device
-to the vendor's decoder library, under the lock used for inference and
-release. The server checks that the decoded inputs still have the admitted
+its turn, after the model is loaded. The server checks that the decoded inputs still have the admitted
 prompt IDs and tower dimensions. With `--parallel`, a request that decodes
 in its turn returns the turn before joining the model's lanes.
 
@@ -597,9 +613,14 @@ context ends it. The server watches every reply for this and cuts it. The guard 
   `tokens`, `max_period`).
 
 The rules are verified (`gaudium/verified/loop_guard.bend`: when a run of repeats counts and trips, and
-that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends). The thresholds use
-the same rule as the circuit breaker's loop detector (`cb_loop_need`, `circuit-breaker.md`), which is a
-separate engine feature, not available on the Direct engines yet.
+that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends; `cb_loop_need` in
+`circuit_breaker.bend`: the threshold of each period).
+
+**In place of `--circuit-breaker`**, which is retired: `--loop-guard 8,128` ends a loop at the breaker's thresholds.
+The logits of every request are checked for NaN and infinity without an option, and a request with such a value ends
+with an error. Three things have no successor: the nudges (a higher temperature before a loop was ended), the file
+with a line per trip, and a loop that ends as an error. The guard is part of the server. A reply of `--generate` that
+repeats itself ends at `--max-new`.
 
 ## 8. Models and the engine
 
@@ -703,6 +724,29 @@ job, which is never interrupted. While it waits:
 back; `hold` beats every idle rule. An eager start (no `--lazy`) queues for the card once at start-up.
 A server that stops answering the queue (a crash, SIGKILL) loses its place: the kernel stops its
 waiter, and the queue reaps its lock once the device is free.
+
+#### A machine without a card queue
+
+A load is refused unless something hands it the card. On a machine where nothing does that, say so with
+`--own-card-lock` in front of the command:
+
+```bash
+gaudium --own-card-lock --serve --model <model_dir> --kernels <kernel_dir> --h6 auto
+```
+
+The program then takes a lock of its own on the machine's one card and keeps it until it ends, also while the model
+is parked. The system gives the lock back however the program ends, and a second program with the option is refused.
+First it asks the driver whether another program has the card open: then it refuses to start. A card that was just
+given back is waited for, up to 60 seconds. It also compares the driver library with the builds it knows and refuses
+another one with its SHA-256 ([what a machine needs](upgrading.md#what-a-machine-needs)).
+
+The option holds one card. With several cards in the machine, name the one to use in `GAUDIUM_CARD_CONTROL`. A model
+on several cards is refused (`--cards`, `GAUDIUM_CARDS`, `IG_PCI`). It is refused as well on a machine with a card queue:
+with `--card-queue`, where `/etc/gaudium-live` is installed, or where `GAUDI_CARD_OWNER`, `GAUDI_CARDLOCK_DIR`,
+`GAUDI_LIVE_DIR`, `GAUDIUM_LIVE_ROOT` or `GAUDIUM_QUEUE_CONFIG` is set.
+
+A container that has the same card may not see the lock of the host. There the question to the driver is the only guard,
+so do not start two programs at the same moment.
 
 ### 8.2 Card power, temperature and utilization (`--card-telemetry`)
 

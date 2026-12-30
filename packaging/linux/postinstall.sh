@@ -5,11 +5,11 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then syst
 if ! why=$(/usr/bin/gaudium --version 2>&1); then
   printf 'gaudium: WARNING: the engine does not start on this machine:\n%s\n' "$why"
 fi
-if [ ! -e /var/lib/gaudium/kernels/libgaudium_tpc.so ]; then
+if [ ! -e /var/lib/gaudium/kernels/add_norm_gaudi2.o ]; then
   cat <<'NOTE'
 gaudium: the TPC kernels are not built yet. With the Intel Gaudi SDK installed, run:
   sudo gaudium-build-kernels
-then set GAUDIUM_H6 and the model in /etc/gaudium/gaudium.env and start the server with
+then set the model in /etc/gaudium/gaudium.env and start the server with
   sudo systemctl enable --now gaudium
 (/usr/share/doc/gaudium/PACKAGES.md)
 NOTE

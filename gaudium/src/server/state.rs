@@ -158,8 +158,8 @@ pub struct ServerConfig {
     /// `--turn-prefill`: after a reply and a pause, read the opening of the conversation's next turn
     /// ahead while the card is idle (`turn_prefill.rs`).
     pub turn_prefill: bool,
-    /// Hardware/CPU media decoder & split buffer pool configuration (`--vdec`, `--vdec-pool`,
-    /// `--vdec-split`).
+    /// Hardware/CPU media decoder & buffer pool configuration (`--vdec`, `--vdec-cpu-hevc`,
+    /// `--vdec-pool`).
     pub vdec: crate::media::VdecConfig,
     /// The repetition guard (`--loop-guard`, `loop_guard.rs`): a reply that repeats a passage
     /// over and over is cut. On by default; a request may set its own (`gaudium_loop_guard`).
@@ -175,7 +175,7 @@ pub struct ServerConfig {
 /// Largest accepted `--switch-hold` duration in seconds (24 hours; avoids `Instant` overflow).
 pub const MAX_SWITCH_HOLD_SECS: u64 = 86_400;
 
-/// Token ids an own-MTP drafter reads out per draft (the old engine's measured default: the same
+/// Token ids an own-MTP drafter reads out per draft (a measured default: the same
 /// acceptance as the full vocabulary at about 1 ms less per launch).
 pub(super) const OWN_MTP_DRAFT_VOCAB: u64 = 98_304;
 
@@ -495,6 +495,27 @@ pub(super) struct EngineSlot {
     /// refusing automatic card handoff/reuse until operator intervention.
     pub(super) teardown_failed: Option<String>,
 }
+
+impl EngineSlot {
+    /// Where the engine stands, for whoever asks the server how it is. A model whose worker has
+    /// failed is not ready, whether idle, tearing down mid-request, or waiting for `teardown_failed`
+    /// to be recorded.
+    pub(super) fn shown(&self) -> Lifecycle {
+        if self.teardown_failed.is_none() && self.worker_failed() {
+            return Lifecycle::Failed(WORKER_FAILED.into());
+        }
+        self.lifecycle.clone()
+    }
+
+    // TODO(rusty-bends-overhaul): `worker_failed` holds whenever any Direct worker of this server
+    // has failed, regardless of lifecycle state transitions during teardown.
+    pub(super) fn worker_failed(&self) -> bool {
+        crate::engine::direct_left::one_failed()
+    }
+}
+
+/// What a person has to know while a worker has failed and nothing has closed it yet.
+pub(super) const WORKER_FAILED: &str = "the worker of the model has failed and may still hold the card; let nothing else open the card and read the log";
 
 pub(super) struct EventHubState {
     pub(super) seq: u64,

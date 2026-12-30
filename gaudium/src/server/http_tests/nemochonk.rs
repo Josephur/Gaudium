@@ -744,7 +744,6 @@ mod cases {
         let member = crate::engine::option_support::props_member(Some(&dec2.options_off));
         for expected in [
             "--observatory",
-            "--circuit-breaker-nic",
             "--flight-recorder-nic",
             "--nic-firmware",
             "--nic-selftest",

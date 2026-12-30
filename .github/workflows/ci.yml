@@ -273,9 +273,9 @@ jobs:
           tpc-clang --version
 
       # A compile check: what it writes (build/kernels/) is never packed or uploaded.
-      - name: Kernels and glue libraries compile
+      - name: TPC kernel objects compile
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        run: make -C kernels -j"$(nproc)" HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
+        run: make -C kernels -j"$(nproc)"
 
       # A few kernels run on the SDK's TPC simulator against host references (docs/kernel-sim.md): no card.
       - name: Kernels on the TPC simulator
@@ -298,11 +298,11 @@ jobs:
           name="${{ steps.version.outputs.artifact }}"
           mkdir "$RUNNER_TEMP/unpacked"
           tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP/unpacked"
-          make -C "$RUNNER_TEMP/unpacked/$name/kernels" -j"$(nproc)" \
-            HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs" > "$RUNNER_TEMP/unpacked/make.log" 2>&1 \
+          make -C "$RUNNER_TEMP/unpacked/$name/kernels" -j"$(nproc)" > "$RUNNER_TEMP/unpacked/make.log" 2>&1 \
             || { tail -n 50 "$RUNNER_TEMP/unpacked/make.log"; exit 1; }
           ls "$RUNNER_TEMP/unpacked/$name/build/kernels" | sed 's/.*\.//' | sort | uniq -c
-          test -f "$RUNNER_TEMP/unpacked/$name/build/kernels/libgaudium_tpc.so"
+          test -f "$RUNNER_TEMP/unpacked/$name/build/kernels/add_norm_gaudi2.o"
+          test -z "$(find "$RUNNER_TEMP/unpacked/$name/build/kernels" -name '*.so' -print)"
 
       # The same files as the archive, laid out for the system (packaging/build-packages.sh): kernel sources only.
       - name: Linux packages (.deb, .rpm, Arch) from the archive
@@ -325,8 +325,9 @@ jobs:
           test -f /etc/gaudium/gaudium.env && test -d /var/lib/gaudium && test -f /usr/share/gaudium/ui/index.html
           sudo systemd-analyze verify /usr/lib/systemd/system/gaudium.service
           systemctl is-enabled gaudium.service || true
-          gaudium-build-kernels "$RUNNER_TEMP/pkgk/kernels" qwen3 HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
-          test -f "$RUNNER_TEMP/pkgk/kernels/libgaudium_tpc.so"
+          gaudium-build-kernels "$RUNNER_TEMP/pkgk/kernels" qwen3
+          test -f "$RUNNER_TEMP/pkgk/kernels/add_norm_gaudi2.o"
+          test -z "$(find "$RUNNER_TEMP/pkgk/kernels" -name '*.so' -print)"
           test -z "$(find /usr/share/gaudium \( -name '*.o' -o -name '*.so' -o -name build \) -print)"
           sudo apt-get remove -y gaudium
 

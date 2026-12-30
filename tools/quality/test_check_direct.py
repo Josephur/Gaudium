@@ -13,29 +13,11 @@ ROWS = "".join(f"[gaudium] qwen4 row sha256 @{i}: {str(i)*64}\n" for i in (0, 1)
 
 
 class TestComparison(unittest.TestCase):
-    def test_fresh_prefill_checks_commands_inputs_state_and_predictions(self):
+    def test_a_transfer_checks_the_state_of_its_prompt(self):
         prompt = "PROMPT_IDS: [11, 12, 13]\n[gaudium] request 0: prompt_tokens=3 sampling: greedy\n"
         fingerprint = "[gaudium] qwen4 prefill sha256: " + "e" * 64 + "\n"
-        step = "[gaudium] qwen4 step prefill: 3 prompt rows, 3 K=0 launches\n"
         log = prompt + SAVE + fingerprint + TOKENS + HOST
-        wave, direct = step + log, CARD + log
-        self.assertIn("200 state bytes and 2 greedy", compare(wave, direct, fresh=1))
-        for bad in (wave + FORCE, wave + RESTORE, wave + SAVE, wave.replace(SAVE, ""),
-                    wave.replace("3 K=0", "2 K=0"), wave.replace("3 prompt", "4 prompt"),
-                    wave.replace("11, 12", "12, 11"), wave.replace("greedy", "sampled"),
-                    wave.replace(HOST, ""), wave.replace("200", "199"), wave.replace(step, ""),
-                    wave.replace(fingerprint, ""), wave.replace("e" * 64, "d" * 64)):
-            with self.subTest(wave=bad), self.assertRaises(ValueError):
-                compare(bad, direct, fresh=1)
-        for bad in (direct + RESTORE, direct + step, direct.replace(HOST, ""),
-                    direct.replace("1, 2]", "2, 1]"), direct.replace("0 mismatches", "1 mismatches")):
-            with self.subTest(direct=bad), self.assertRaises(ValueError):
-                compare(wave, bad, fresh=1)
-        with self.assertRaises(ValueError):
-            compare(wave * 2, direct * 2, fresh=2)
-        with self.assertRaises(ValueError):
-            compare(wave, direct, fresh=1, prompts=1)
-        restored = direct.replace(SAVE, RESTORE)
+        wave, restored = log, CARD + log.replace(SAVE, RESTORE)
         self.assertIn("prefill transfer", compare(wave, restored, prompts=1))
         with self.assertRaises(ValueError):
             compare(wave, restored.replace("e" * 64, "c" * 64), prompts=1)

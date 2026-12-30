@@ -31,7 +31,6 @@ use self::picture::{Raster, Shape, Window, MAX_SIDE};
 use self::regs::Regs;
 use self::thunk::Thunk;
 use self::vcmd::{Core, Packer};
-pub(crate) use self::h264::refuse_cabac;
 pub use self::h264::{check_h264, for_card as takes_h264};
 pub use self::track::decode_track;
 use super::{Colour, MediaCodec, MediaDecoder, MediaError, MediaFrame};

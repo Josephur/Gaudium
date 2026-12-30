@@ -17,8 +17,7 @@
 #   RELEASE_NOTES.md                                        the text of the GitHub release, the same for both builds
 #
 # The archive holds the engine binary, the Web UI, the documents, and the SOURCES of the
-# kernels (`kernels/`). It holds no compiled kernel and no glue library: those are the output
-# of the Intel Gaudi SDK's compiler, which puts code of its own into them, so every user
+# kernels (`kernels/`). The Intel Gaudi SDK's compiler puts code of its own into the kernel objects, so every user
 # builds them with their own SDK installation (INSTALL.md says how). `--sdk-version` only names
 # the SDK release this build was tested with.
 #
@@ -102,13 +101,13 @@ mkdir -p "$stage/bin"
 install -m 0755 "$bin" "$stage/bin/gaudium"
 
 # --- tracked files only: the kernel sources, the Web UI without its tests, the documents ---
-git -C "$root" ls-files -z -- kernels ui ':(exclude)ui/test' docs LICENSE THIRD_PARTY_NOTICES.md README.md \
+git -C "$root" ls-files -z -- kernels ':(exclude)kernels/sim' ui ':(exclude)ui/test' docs LICENSE THIRD_PARTY_NOTICES.md README.md \
   | tar -C "$root" --null -T - -cf - | tar -C "$stage" -xf -
 # the licence files that THIRD_PARTY_NOTICES.md names outside those folders
 git -C "$root" ls-files -z -- ':(glob)third_party/**/LICENSE*' \
   | tar -C "$root" --null -T - -cf - | tar -C "$stage" -xf -
 [[ -f $stage/ui/index.html ]] || die "the Web UI bundle is missing from the checkout"
-[[ -f $stage/kernels/Makefile && -d $stage/kernels/tpc && -d $stage/kernels/glue ]] \
+[[ -f $stage/kernels/Makefile && -d $stage/kernels/tpc ]] \
   || die "the kernel sources are missing from the checkout"
 
 # --- facts about this build ---
@@ -159,7 +158,7 @@ sed -e "s|@VERSION@|$version|g" -e "s|@SDK_VERSION@|$sdk_version|g" -e "s|@SDK_R
 if grep -n '@[A-Z_]*@' "$stage/INSTALL.md"; then die "INSTALL.md.in has a placeholder this script does not fill"; fi
 
 # --- what must never ship ---
-# compiled kernels, glue libraries or any other object code, compiled recipes, SDK files
+# compiled kernels or any other object code, compiled recipes, SDK files
 bad=$(find "$stage" \( -iname '*.o' -o -iname '*.elf' -o -iname '*.so' -o -iname '*.so.*' -o -iname '*.a' \
   -o -iname '*.recipe' -o -iname '*.habana_recipe' -o -iname '*.bc' -o -iname 'libSynapse*' \
   -o -iname 'libtpc_kernels*' -o -iname 'tpc-clang*' -o -iname 'tpc-llvm*' -o -iname '*habana*' \

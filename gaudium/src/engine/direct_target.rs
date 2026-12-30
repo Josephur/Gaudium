@@ -5,11 +5,20 @@ use crate::model_spec::ModelFamily;
 use crate::model_text::ModelText;
 use std::path::{Path, PathBuf};
 
-/// Common H6 coefficient path configured in the environment (`GAUDIUM_H6`), when non-empty.
+/// Common H6 coefficient path configured in the environment (`GAUDIUM_H6`), when non-empty. For `auto` it is the file
+/// of [`h6_file`]. If that finds none, it stays `auto`, and the load says why.
 pub fn default_h6() -> Option<PathBuf> {
     std::env::var_os("GAUDIUM_H6")
         .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
+        .map(|p| h6_file(PathBuf::from(&p)).unwrap_or_else(|_| p.into()))
+}
+
+/// The H6 file that `path` means: itself, or for `auto` the table of the vendor's library on this machine.
+pub fn h6_file(path: PathBuf) -> Result<PathBuf, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return super::direct_h6::resolve(path);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    Ok(path)
 }
 
 /// Validates that `path` exists as a regular file before calibration or device acquisition.
@@ -26,7 +35,8 @@ pub fn check_h6_file(path: &Path) -> Result<(), String> {
 /// Shared refusal diagnostic when no H6 file was supplied for a Direct load.
 pub fn missing_h6_message(target: DirectTarget) -> String {
     format!(
-        "Direct needs an H6 file. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted)",
+        "Direct needs an H6 file. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted). \
+         --h6 auto takes the table from the vendor's library on this machine",
         target.flag
     )
 }

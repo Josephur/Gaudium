@@ -123,7 +123,7 @@ compiled kernel: install the Intel Gaudi driver and SDK from Intel, then build t
 packages with a systemd unit (not enabled); after installing one, `sudo gaudium-build-kernels`
 builds the kernels. The release is built with OpenRattle for x86-64-v3 processors, and the link of
 its executable is unproved. The files with `cargo` in their names are the same version built with
-Cargo, for any x86-64 processor. **A machine of your own cannot run a model with these packages yet**
+Cargo, for any x86-64 processor. **Most machines cannot run a model with these packages yet**
 ([#1132](https://github.com/Josephur/Gaudium/issues/1132)): [Upgrading](docs/upgrading.md#what-a-machine-needs)
 lists what is missing. [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
 

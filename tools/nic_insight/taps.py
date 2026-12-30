@@ -10,9 +10,12 @@ File layout (little endian):
     1  request begins: u32 prompt length, i32 ids
     2  one decode step: u32 path (0 non-speculative, 1 verify), u32 step parity, u32 rows of the step,
        u32 accepted rows, u64 position of row 0; per accepted row: i32 token read, i32 token given,
-       f32 log-probability of the token given (NaN: not asked); per tensor: u32 bytes, then the accepted
-       rows (output rows: [row][hidden] BF16, kept here as their bit patterns; query block:
-       [row][kv head][query head][head dim], decoded to float32)
+       f32 unmasked log-probability ln p(token given) before any request bias, penalties, or grammar
+       (greedy T<=0: whole-row T=1 softmax; sampled T>0: tempered 1/T softmax over sampler support;
+       NaN: unrecorded or picked after a request mask, so masked rows are never mixed with unmasked
+       rows; note that HTTP/CLI API `logprobs` reports the post-mask distribution); per tensor: u32
+       bytes, then the accepted rows (output rows: [row][hidden] BF16, kept here as their bit
+       patterns; query block: [row][kv head][query head][head dim], decoded to float32)
     3  request ends: u32 key dumps; per dump: u32 layer, u32 positions, u32 bytes per element, then the
        layer's keys as [position][kv head][head dim]
 """

@@ -1,16 +1,16 @@
 //! Configuration and CLI parsers for hardware/CPU media decode and buffer split planning.
 
-use gaudium_base::core::vdec::{VdecMode, VDEC_BPS_SCALE};
+use gaudium_base::core::vdec::VdecMode;
 
 /// Default total VDEC media pool capacity (512 MiB).
 pub const DEFAULT_VDEC_POOL_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Default HBM split ratio in basis points (`0` = `0,1`, 100% host-RAM / HMMU so
+/// Default HBM split ratio in basis points (`0` = 100% host-RAM / HMMU so
 /// tight-HBM serving loses 0 KV tokens).
 pub const DEFAULT_VDEC_HBM_BPS: u64 = 0;
 
 /// Configuration for Gaudium's hardware/CPU media codec subsystem (`--vdec`, `--vdec-cpu-hevc`,
-/// `--vdec-pool`, `--vdec-split`).
+/// `--vdec-pool`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VdecConfig {
     pub mode: VdecMode,
@@ -18,11 +18,8 @@ pub struct VdecConfig {
     pub cpu_hevc: bool,
     pub pool_bytes: u64,
     /// Fraction of the media pool placed in HBM, in basis points (`0..=10_000`).
-    /// The remainder is placed in pinned/mapped host RAM (accessed via HMMU).
+    /// Always `0` for Direct serving, which keeps media surfaces in host RAM.
     pub hbm_bps: u64,
-    /// Whether to look for the vendor's decoder library. It opens its own Synapse device, so a
-    /// server whose model runs in a Direct worker leaves it out and uses the native driver.
-    pub library: bool,
 }
 
 impl Default for VdecConfig {
@@ -35,7 +32,6 @@ impl Default for VdecConfig {
             cpu_hevc: false,
             pool_bytes: DEFAULT_VDEC_POOL_BYTES,
             hbm_bps: DEFAULT_VDEC_HBM_BPS,
-            library: true,
         }
     }
 }
@@ -114,46 +110,6 @@ pub fn parse_vdec_pool_size(raw: &str) -> Result<u64, String> {
     Ok(bytes)
 }
 
-/// Parses `--vdec-split <hbm,host>` into an HBM ratio in basis points (`0..=10_000`).
-///
-/// Examples:
-/// - `0,1` -> `0` bps (100% host RAM / HMMU)
-/// - `0.5,0.5` -> `5000` bps (50% HBM / 50% host RAM)
-/// - `1,0` -> `10000` bps (100% HBM, subject to usable HBM margin)
-/// - `1,3` -> `2500` bps (25% HBM / 75% host RAM)
-pub fn parse_vdec_split(raw: &str) -> Result<u64, String> {
-    let parts: Vec<&str> = raw.split(',').collect();
-    if parts.len() != 2 {
-        return Err(format!(
-            "invalid vdec split '{raw}' (expected '<hbm>,<host>', e.g. '0,1' or '0.5,0.5')"
-        ));
-    }
-    let parse_part = |s: &str| -> Result<f64, String> {
-        let v: f64 = s
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid weight '{s}' in vdec split '{raw}'"))?;
-        if !v.is_finite() || v < 0.0 {
-            return Err(format!(
-                "vdec split weights must be finite and non-negative in '{raw}'"
-            ));
-        }
-        Ok(v)
-    };
-
-    let hbm_w = parse_part(parts[0])?;
-    let host_w = parse_part(parts[1])?;
-    let sum = hbm_w + host_w;
-    if !sum.is_finite() || sum <= 0.0 {
-        return Err(format!(
-            "vdec split '{raw}' must have at least one positive weight"
-        ));
-    }
-
-    let bps = ((hbm_w / sum) * (VDEC_BPS_SCALE as f64)).round();
-    Ok((bps as u64).min(VDEC_BPS_SCALE))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,21 +145,5 @@ mod tests {
         assert!(parse_vdec_pool_size("0M").is_err());
         assert!(parse_vdec_pool_size("512X").is_err());
         assert!(parse_vdec_pool_size("100000000T").is_err());
-    }
-
-    #[test]
-    fn split_parsing_normalizes_weights_to_bps() {
-        assert_eq!(parse_vdec_split("0,1").unwrap(), 0);
-        assert_eq!(parse_vdec_split("0.5,0.5").unwrap(), 5000);
-        assert_eq!(parse_vdec_split("1,0").unwrap(), 10_000);
-        assert_eq!(parse_vdec_split("1,3").unwrap(), 2500);
-        assert_eq!(parse_vdec_split(" 2.5 , 7.5 ").unwrap(), 2500);
-
-        assert!(parse_vdec_split("0,0").is_err());
-        assert!(parse_vdec_split("-1,1").is_err());
-        assert!(parse_vdec_split("0.5").is_err());
-        assert!(parse_vdec_split("1,2,3").is_err());
-        assert!(parse_vdec_split("NaN,1").is_err());
-        assert!(parse_vdec_split("inf,1").is_err());
     }
 }

@@ -10,11 +10,11 @@
 static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
 pub use gaudium_base::{
-    base64, child_program, circuit_breaker, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json, log_behind,
+    base64, child_program, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json, log_behind,
     own_files, prefix_park, safetensors, signals, tls, tls_cert, verified,
 };
 pub use gaudium_pictures::{audio, image, pdf};
-#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use gaudium_base::panic_guard;
 #[allow(unused_imports)]
 pub(crate) use gaudium_base::{card_meter, logit_row, wide};
@@ -41,7 +41,7 @@ mod video_decoder_test_entry {
         if cmdline.split(|&b| b == 0).any(|a| a == crate::media::soft::process::ARGUMENT.as_bytes()) {
             crate::media::soft::process::serve();
         }
-        #[cfg(all(feature = "rattle-trial", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle-trial", not(feature = "openrattle-native")), target_arch = "x86_64"))]
         if let Some(arg) = cmdline.split(|&b| b == 0).nth(1).and_then(|a| std::str::from_utf8(a).ok()) {
             crate::server::panic_peer(arg);
         }
@@ -67,13 +67,14 @@ pub mod model_text;
 pub mod moe_cache;
 pub mod nic;
 pub mod observatory;
+pub mod own_card;
 pub mod prompt_capture;
 pub mod prompt_store;
-pub mod proto;
 pub mod sampler;
 pub mod sampler_penalty;
 pub mod server;
 pub mod steer;
+pub mod stock_config;
 pub mod weight_patch;
 pub mod tokenizer;
 pub mod weight_compare;

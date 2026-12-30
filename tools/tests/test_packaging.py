@@ -109,11 +109,25 @@ class Packaging(unittest.TestCase):
             return {m.name.partition("/")[2]: tar.extractfile(m).read() for m in tar if m.isfile()}
 
 
+class Service(unittest.TestCase):
+    def test_the_service_takes_the_card_by_itself_and_a_setting_can_switch_that_off(self):
+        linux = ROOT / "packaging/linux"
+        unit = (linux / "gaudium.service").read_text().splitlines()
+        self.assertIn("Environment=GAUDIUM_CARD_LOCK=--own-card-lock", unit)
+        # an unquoted variable that is empty is no argument at all (systemd.service(5))
+        self.assertIn("ExecStart=/usr/bin/gaudium $GAUDIUM_CARD_LOCK --serve $GAUDIUM_SERVE_ARGS", unit)
+        settings = [line for line in (linux / "gaudium.env").read_text().splitlines() if not line.startswith("#")]
+        self.assertIn("GAUDIUM_H6=auto", settings)
+        self.assertFalse([line for line in settings if line.startswith("GAUDIUM_CARD_LOCK")])
+
+
 class CargoArchive(Packaging):
     def test_the_cargo_archive_says_what_it_is_and_holds_every_licence_it_names(self):
         done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"))
         self.assertEqual(done.returncode, 0, done.stderr)
         files = self.contents(archive)
+        self.assertIn("kernels/tpc/add_norm_gaudi2.c", files)
+        self.assertFalse(any(name.startswith(("kernels/glue/", "kernels/sim/")) for name in files))
         with tarfile.open(archive) as tar:  # whatever umask made this checkout
             self.assertEqual({oct(m.mode) for m in tar if m.isdir() or m.mode & 0o100}, {"0o755"})
             self.assertEqual({oct(m.mode) for m in tar if m.isfile() and not m.mode & 0o100}, {"0o644"})

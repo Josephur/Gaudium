@@ -52,8 +52,8 @@ pub(super) fn print_tail() {
          \x20                       figures, again at every further deadline (default: 60). Report\n\
          \x20                       only: the engine goes on waiting. A pinned region of 1 GiB or\n\
          \x20                       more, or with a slow piece, gets one [pin] line with its times\n\
-         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook of --circuit-breaker: no effect while that\n\
-         \x20                       is refused\n\
+         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Retired with --circuit-breaker: a start that has it says\n\
+         \x20                       so and goes on\n\
          \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
          \x20                       --tap-capture <dir> --tap-capture-tensors prompt_logits\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
@@ -83,6 +83,10 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and\n\
          \x20                       steered residual rows at the steering layer after each decode\n\
          \x20                       step and verify every BF16 element against host arithmetic\n\
+         \x20 SCAL_CFG_OVERRIDE_PATH  The scheduler configuration of a Direct load. Unset,\n\
+         \x20                       and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH\n\
+         \x20                       or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for\n\
+         \x20                       the vendor's own firmware images and names it here\n\
          \x20 GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8\n\
          \x20                       and Muse Glimmer server workers alongside Qwen4.\n\
          \x20                       Overrides the inherited SCAL patch and clears the private\n\
@@ -187,11 +191,6 @@ pub(super) fn print_tail() {
          \x20                       scale table while a Muse Glimmer --precision fp8 load uploads.\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
-         \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue\n\
-         \x20                       libraries, as in the kernel simulator (docs/kernel-sim.md). No\n\
-         \x20                       engine loads the glue, a Direct load reads the pinned objects\n\
-         \x20 GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels\n\
-         \x20                       prints the tensor shapes of a node it refuses\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
          \x20                       version (release builds set it; unset = the version alone).\n\
@@ -322,7 +321,7 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch\n\
          \x20 GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with\n\
          \x20                       --ik2-direct-batch\n\
-         \x20 GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM  Nothing replaces them\n\
+         \x20 GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM, GAUDIUM_VDEC_LIB  Nothing replaces them\n\
          \n\
          Generate options:\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,\n\

@@ -169,9 +169,9 @@ it. For a tag, a second job repeats the verification on a fresh runner, and the 
 
 ## No compiled kernel and no Intel Gaudi SDK file is shipped
 
-The kernels (`*.o`) and the glue libraries (`libgaudium_*.so`) are compiled by the Intel Gaudi
-SDK: `tpc-clang` puts its own code for built-in functions into a kernel, and the glue is
-compiled against an SDK header. The SDK's licence does not allow redistribution. So:
+`tpc-clang` compiles the kernel objects and puts SDK code for built-in functions into
+them. The SDK's licence does not allow redistribution. The release ships the runtime
+kernel sources. Simulator fixtures are available from a source checkout.
 
 - a release has the kernel sources, and `INSTALL.md` tells users to install the driver, the
   firmware and the SDK from Intel and to run `make -C kernels` in the unpacked archive;

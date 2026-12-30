@@ -85,7 +85,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if !matches!(spec.family, ModelFamily::Gemma4) {
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
     }
-    // As on the graph path, a scale table asks for FP8 where the precision is left open. So does an
+    // A scale table asks for FP8 where the precision is left open. So does an
     // FP8 checkpoint.
     let fp8 = cfg.precision.dense_fp8(cfg.fp8_act.is_some() || spec.fp8_quantized);
     spec.fp8_weights = fp8.ok_or_else(|| match cfg.precision {

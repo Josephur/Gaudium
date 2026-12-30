@@ -1,6 +1,6 @@
 //! Parse coefficient overrides in one place. Only parsed option names reach
 //! this module. A prompt, system message or file name cannot select a backend.
-use gaudium::engine::direct_target::{default_h6, missing_h6_message as missing, DirectTarget, FAMILIES};
+use gaudium::engine::direct_target::{default_h6, h6_file, missing_h6_message as missing, DirectTarget, FAMILIES};
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
 use std::path::{Path, PathBuf};
@@ -44,9 +44,18 @@ pub const RETIRED_PREFILL: &str =
     "--prefill has been retired: a Direct engine chooses its prompt tiles by itself, and tools/rapid times other programs for them (docs/rapid.md). Omit it";
 pub const RETIRED_PREFILL_WARM: &str =
     "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
-/// (the detector is there, its watch on a request went with the graph engines)
-pub const UNWATCHED: &str =
-    "--circuit-breaker is not available: no Direct engine lets it watch a request yet. Omit it and its settings. A server ends a reply that repeats itself without it (--loop-guard)";
+pub const RETIRED_VDEC_SPLIT: &str =
+    "--vdec-split has been retired: the built-in decoder keeps its buffers in host memory and reserves no HBM. Omit --vdec-split";
+
+/// `flag`: `--circuit-breaker` or the one of its settings that was given.
+pub fn retired_breaker(flag: &str, mode: &str) -> String {
+    let loops = match mode {
+        "--serve" => " A server also ends a reply that repeats itself: --loop-guard is on by default, and --loop-guard 8,128 is as strict as the breaker was.",
+        "--generate" => " A reply that repeats itself ends at --max-new.",
+        _ => "",
+    };
+    format!("{flag} has been retired: the logits of every request are checked for NaN and infinity without it.{loops} Omit --circuit-breaker and its settings")
+}
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -196,11 +205,11 @@ impl DirectArgs {
                 })
             })
         {
-            return Ok(selected);
+            return Ok(Selection { h6: h6_file(selected.h6)?, ..selected });
         }
         let target = detect()?;
         let h6 = self.default_h6().ok_or_else(|| missing(target))?;
-        Ok(Selection { target, h6 })
+        Ok(Selection { target, h6: h6_file(h6)? })
     }
 
     /// Fill in every unassigned text alias. Preserve the two standalone
@@ -211,7 +220,10 @@ impl DirectArgs {
         standalone_q3: bool,
         diagnostic_q4: bool,
     ) -> Result<(), String> {
-        let common = self.default_h6();
+        for file in self.h6.iter_mut().chain([&mut self.common]).flatten() {
+            *file = h6_file(std::mem::take(file))?;
+        }
+        let common = self.default_h6().map(h6_file).transpose()?;
         let single = models.len() == 1
             && self.ids.iter().all(Vec::is_empty)
             && !models[0].dir.join("model_index.json").is_file();
@@ -337,7 +349,8 @@ fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
 }
 
 fn refuse_front(front: &DirectFront) -> ! {
-    front.refuse_retired();
+    // (a server has refused a retired option before it reads its Direct ones)
+    front.refuse_retired("--generate");
     eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
     std::process::exit(2);
 }

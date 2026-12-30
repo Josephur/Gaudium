@@ -48,11 +48,11 @@ scripts:
 overrides:
   deb:
     depends: ["libc6 (>= @GLIBC_MIN@)"]
-    recommends: [make, g++, habanalabs-graph, habanalabs-tools]
+    recommends: [make, habanalabs-graph, habanalabs-tools]
     suggests: [libssl3]
   rpm:
     depends: ["glibc >= @GLIBC_MIN@"]
-    recommends: [make, gcc-c++, habanalabs-graph, habanalabs-tools]
+    recommends: [make, habanalabs-graph, habanalabs-tools]
     suggests: [openssl-libs]
   archlinux:
     depends: ["glibc>=@GLIBC_MIN@"]
