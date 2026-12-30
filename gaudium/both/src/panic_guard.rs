@@ -1889,6 +1889,14 @@ pub fn hold_the_process() {
     STATE.safe_to_exit.store(0, SeqCst);
     let mut turns = 0u32;
     while let Some(why) = may_have_a_card() {
+        // Signal the parent server that this worker's panic guard has exhausted its drain path and
+        // is now holding the process indefinitely so teardown waits need not sit out their 300 s
+        // close window.
+        // TODO(rusty-bends-overhaul): STUCK is written only once a worker enters the hold loop
+        // with a card still open, never while a clean drain can still complete.
+        if turns == 0 && WORKER.load(SeqCst) {
+            tell_name(STUCK);
+        }
         went_wrong();
         let_go();
         collect();
@@ -1986,21 +1994,30 @@ fn no_way_out() -> Option<&'static str> {
         .then_some("the parked thread is the program's first, which nobody else can end in order")
 }
 
-/// The name of a worker's process behind a panic, by which its server sees that it is not well (Linux keeps 15 bytes).
+/// The name of a worker's process behind a panic while draining, by which its server sees that it is not well (Linux keeps 15 bytes).
 pub const NAME: &str = "gaudium-panic";
+/// The name of a worker's process once its panic guard has given up on closing the card and is
+/// holding the process indefinitely so nothing else opens the card (Linux keeps 15 bytes).
+pub const STUCK: &str = "gaudium-stuck";
 
 /// Takes no lock and no memory.
 #[allow(unsafe_code)]
-fn tell_by_name() {
+fn tell_name(name: &str) {
     const O_WRONLY: i32 = 1;
     // SAFETY: a path that ends in a zero, and the bytes of a constant.
     unsafe {
         let fd = open(c"/proc/self/comm".as_ptr(), O_WRONLY | O_CLOEXEC);
         if fd >= 0 {
-            write(fd, NAME.as_ptr().cast(), NAME.len());
+            write(fd, name.as_ptr().cast(), name.len());
             close(fd);
         }
     }
+}
+
+/// Takes no lock and no memory.
+#[allow(unsafe_code)]
+fn tell_by_name() {
+    tell_name(NAME);
 }
 
 /// The guard's thread. Behind the panic it takes no lock and no memory, since the parked thread may hold either.

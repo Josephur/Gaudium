@@ -26,6 +26,12 @@ const FAULT: &str = "gaudium-fault";
 const PANIC: &str = crate::panic_guard::NAME;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const PANIC: &str = FAULT;
+/// The process name of a worker whose panic guard exhausted its drain path and entered the
+/// indefinite hold loop with a card still open.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const STUCK: &str = crate::panic_guard::STUCK;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const STUCK: &str = FAULT;
 /// How long the server waits for a worker that told no error. Longer than [`LEAVES`]: a healthy one still
 /// finishes the step under way, drains the card, closes it and gives its memory back, and a wrong verdict
 /// keeps the card closed until the server starts again.
@@ -625,7 +631,21 @@ pub(super) fn told_fault(pid: u32) -> Option<&'static str> {
     let comm = of(pid, "comm")?;
     match comm.trim_end() {
         FAULT => Some("ended with an error"),
-        PANIC => Some("stopped behind a fault signal"),
+        PANIC | STUCK => Some("stopped behind a fault signal"),
+        _ => None,
+    }
+}
+
+/// Reason text if worker `pid` is past any clean drain and will not exit cleanly: either it
+/// announced `FAULT` right before exiting with an error, or its panic guard entered `STUCK`
+/// (`hold_the_process`) after exhausting its drain path. Unlike those two, `PANIC` is set at the
+/// start of a panic drain while the card owner thread may still be draining and closing cleanly, so
+/// [`wait_within`] continues waiting while the worker is in `PANIC`.
+fn told_done(pid: u32) -> Option<&'static str> {
+    let comm = of(pid, "comm")?;
+    match comm.trim_end() {
+        FAULT => Some("ended with an error"),
+        STUCK => Some("stopped behind a fault signal"),
         _ => None,
     }
 }
@@ -701,17 +721,20 @@ fn wait_within(worker: &mut Launched, asked: Instant, closes: impl Fn(Instant) -
                 return Err(format!("exit={left:?}"));
             }
         }
-        let why = told_fault(pid);
+        let done_why = told_done(pid);
         if quiet && asked.elapsed() >= leaves {
             quiet = false;
             tell(format_args!("[gaudium] Direct worker {pid} is still closing after {} s; the server waits for it up to {} s", leaves.as_secs(), closes.as_secs()));
         }
-        if why.is_some() || asked.elapsed() >= closes {
+        if done_why.is_some() || asked.elapsed() >= closes {
             FAILED_CLOSE.store(true, Ordering::Release);
             look_after(worker, leaves);
-            return Err(match why {
+            return Err(match done_why {
                 Some(why) => format!("worker {pid} {why}"),
-                None => format!("worker {pid} has not left within {} s", closes.as_secs()),
+                None => match told_fault(pid) {
+                    Some(why) => format!("worker {pid} {why} (has not left within {} s)", closes.as_secs()),
+                    None => format!("worker {pid} has not left within {} s", closes.as_secs()),
+                },
             });
         }
         std::thread::sleep(Duration::from_millis(if asked.elapsed().as_millis() < 100 { 1 } else { 20 }));
@@ -732,7 +755,7 @@ pub(crate) fn wait_for_test(worker: &mut Launched) -> Result<(), String> {
 
 /// Whether [`wait`] would end now, for a server that reads the worker's last word meanwhile.
 pub(super) fn left_or_told(child: &mut Child) -> bool {
-    !matches!(child.try_wait(), Ok(None)) || faulted(child.id())
+    !matches!(child.try_wait(), Ok(None)) || told_done(child.id()).is_some()
 }
 
 /// Tells in the log when `worker` has left, or that it stays. The card is closed for good by now, so
@@ -961,7 +984,11 @@ mod tests {
         // both PeerSocket and PeerStream fail promptly without killing the worker.
         // (`read -r _` is a bash builtin so bash stays in-process without `exec` overwriting
         // `/proc/self/comm`, and exits cleanly as soon as stdin closes or the child is killed.)
-        for (name, expected) in [(PANIC, "stopped behind a fault signal"), (FAULT, "ended with an error")] {
+        for (name, expected) in [
+            (PANIC, "stopped behind a fault signal"),
+            (STUCK, "stopped behind a fault signal"),
+            (FAULT, "ended with an error"),
+        ] {
             let (parent, child_sock) = UnixStream::pair().unwrap();
             let mut child = Launched::for_test(
                 Command::new("bash")
