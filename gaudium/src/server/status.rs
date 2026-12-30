@@ -836,12 +836,12 @@ impl AppState {
 
     pub(super) fn offers_ghosts(&self, idx: usize) -> bool {
         self.cfg.ghost_drafts
-            && (!self.is_direct(idx)
-                || self.run_facts(idx).drafter.is_some()
-                    && self
-                        .comparison
-                        .as_ref()
-                        .is_some_and(|c| c.preview_worker(&self.models[idx].id)))
+            && self.is_direct(idx)
+            && self.run_facts(idx).drafter.is_some()
+            && self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.preview_worker(&self.models[idx].id))
     }
 
     pub(super) fn props_json(&self, idx: usize, include_router: bool) -> String {
