@@ -40,10 +40,11 @@
 #define M_DROP(x_, k_) v_f32_max_b((x_) - m##k_, -87.0f)
 #define M_FIRST(k_) { const float128 st = M_PAIR(k_, 0, stats); float128 d; d.v1 = M_DROP(sk##k_, k_); d.v2 = M_DROP(st.v1, k_); \
     const float128 e = mg_exp(d); S##k_ = MAC1(e.v2, st.v2, e.v1); o##k_ = MUL2(M_PART(k_, 0), e.v2, e.v2); }
-#define M_LOAD(k_) a##k_ = M_PAIR(k_, 0, stats); b##k_ = M_PAIR(k_, 1, stats);
+#define M_LOAD(k_) a##k_.v1 = v_f32_ld_tnsr_b(M_AT(k_, 0, 0, 0), stats); b##k_.v1 = v_f32_ld_tnsr_b(M_AT(k_, 1, 0, 0), stats);
 #define M_EXP(k_) { float128 d; d.v1 = M_DROP(a##k_.v1, k_); d.v2 = M_DROP(b##k_.v1, k_); e##k_ = mg_exp(d); }
-#define M_ADD(k_) S##k_ = MAC1(e##k_.v1, a##k_.v2, S##k_); o##k_ = MAC2(M_PART(k_, 0), e##k_.v1, e##k_.v1, o##k_); \
-    S##k_ = MAC1(e##k_.v2, b##k_.v2, S##k_); o##k_ = MAC2(M_PART(k_, 1), e##k_.v2, e##k_.v2, o##k_);
+#define M_SUM(k_, dch_) v_f32_ld_tnsr_b(M_AT(k_, dch_, 0, 1), stats)
+#define M_ADD(k_) S##k_ = MAC1(e##k_.v1, M_SUM(k_, 0), S##k_); o##k_ = MAC2(M_PART(k_, 0), e##k_.v1, e##k_.v1, o##k_); \
+    S##k_ = MAC1(e##k_.v2, M_SUM(k_, 1), S##k_); o##k_ = MAC2(M_PART(k_, 1), e##k_.v2, e##k_.v2, o##k_);
 #define M_LAST(k_) { const float128 st = M_PAIR(k_, 0, stats); float128 d; d.v1 = M_DROP(st.v1, k_); d.v2 = d.v1; \
     const float128 e = mg_exp(d); S##k_ = MAC1(e.v1, st.v2, S##k_); o##k_ = MAC2(M_PART(k_, 0), e.v1, e.v1, o##k_); }
 #define M_OUT(k_) OUT(o##k_, S##k_, t + k_)
