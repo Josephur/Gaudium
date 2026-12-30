@@ -926,7 +926,7 @@ pub fn serve_card_worker<B: CardStageBackend, T: CardTransport>(
     mut backend: B,
     mut transport: T,
 ) -> Result<(), String> {
-    match LaneSpread::from_env() {
+    match LaneSpread::from_env_for_stages(spec.world_size) {
         Ok(spread) => serve_card_worker_with(sock, spec, live_tag, backend, transport, spread),
         Err(e) => {
             let e = format!("card {} {e}", spec.pci);

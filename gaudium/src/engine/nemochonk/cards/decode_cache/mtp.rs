@@ -176,11 +176,13 @@ pub(crate) struct MtpProgramKey {
 }
 
 impl MtpProgramKey {
-    /// Three prime lengths, an online prompt prime and the two sampling modes of
-    /// a steady draft. Packed chains share a slot across their member lanes.
+    /// Per-lane headroom for three `Prime(1..=3)` widths, two `PrimeFromHbm` prompt shapes
+    /// (full tile + tail), steady single-lane `DraftChain`s across context/sampling modes,
+    /// and `BatchDraftChain` cohort entries so entry limits do not evict live programs while
+    /// command pages remain free.
     // TODO(proof #1217): entry capacity grants no pages, every DAG still requires owner admission.
     pub(crate) fn capacity_for_lanes(lanes: usize) -> usize {
-        lanes.saturating_mul(MTP_CACHE_MAX_DEPTH as usize + 3).max(32)
+        lanes.saturating_mul(MTP_CACHE_MAX_DEPTH as usize + 7).max(32)
     }
 }
 

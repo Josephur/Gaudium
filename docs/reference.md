@@ -2309,8 +2309,10 @@ Generate options:
                         chain-siblings also requires GAUDIUM_NEMO_PREFILL_CHAIN=1. It uses
                         chain-polish-v2 wide prefill. In writing and cached MTP it groups siblings
                         even across unequal start estimates before applying the same passes,
-                        GAUDIUM_NEMO_PREPARE_AHEAD=1 to let a card prepare the programs of its
-                        next tile or step while the card before it still works on the input,
+                        GAUDIUM_NEMO_PREPARE_AHEAD=0|1 (default 1 on multi-card pipelines,
+                        0 on one card) lets a card prepare the programs of its next tile or
+                        step while the card before it still works on the input. Other values
+                        are refused before opening,
                         GAUDIUM_NEMO_FINE_SCAN=1 for context buckets at 192K, 384K and 768K and
                         evenly filled cores in the attention index of decode steps,
                         GAUDIUM_NEMO_V2_COMPACT_HBM=0|1|speed|decode-speed (default 0).
@@ -2450,12 +2452,12 @@ Generate options:
                         Sparse in compact SplitLoop, auto = full GDP+Sparse at <=8K and page-delta
                         capped <=3,500 pages at >8K so Nano 32K..1M has zero page bloat while
                         preserving the 8K win and Flash GDP_PP=1 keeps GDP zero-eDMA across 8K..1M),
-                        GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last
-                        card drafts for one user while another user's step is still on its
-                        way, drafted steps of different users enter one last-card cycle
-                        apart, and a prompt that waits on a card busy with steps gets its
-                        turn after four of them (same tokens; default 0, anything but 0
-                        and 1 is refused),
+                        GAUDIUM_LANE_SPREAD=0|1 (default 1 on multi-card pipelines, 0 on one
+                        card): on several cards the last card drafts for one user while
+                        another user's step is still on its way, drafted steps of different
+                        users enter one last-card cycle apart, and a prompt that waits on a
+                        card busy with steps gets its turn after four of them (same tokens;
+                        anything other than 0 and 1 is refused before opening),
                         --parallel accepts 1..=16 lanes subject to per-card memory.
                         GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary
                         halfway to the last reusable tile (default 0). Other values

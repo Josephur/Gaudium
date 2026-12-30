@@ -73,12 +73,14 @@ pub(super) struct Cohorts {
     groups: [u16; u16::BITS as usize],
     cohort_of: [u16; u16::BITS as usize],
     eligible: u16,
+    paced: u16,
     current: u16,
 }
 
 impl Cohorts {
     pub fn decoding(lanes: &[Option<ActiveLane>], cfg: &SchedulerConfig, stages: usize) -> Option<Self> {
         let mut draft = 0;
+        let mut verified = 0;
         let mut draining = false;
         let mut live = 0u16;
         let mut ready = 0;
@@ -96,6 +98,9 @@ impl Cohorts {
             live |= 1 << i;
             if a.ready_for_decode_inject() {
                 ready |= 1 << i;
+                if a.pending_drafts.is_some() {
+                    verified |= 1 << i;
+                }
                 // If a neural request is certain, issue it first. A peer with
                 // only its final anchor left can then verify in the same step.
                 if cfg.batched_draft
@@ -113,22 +118,22 @@ impl Cohorts {
         }
         let stages = stages.max(1);
         if cfg.prefill_interleave {
-            return Self::by_slot(live, ready, draft, stages);
+            return Self::by_slot(live, ready, draft, verified, stages);
         }
         let threshold = if stages > 1 { stages } else { PACKED_MAX_LANES };
         if !draining && live.count_ones() as usize <= threshold {
             return None;
         }
         if stages > 1 {
-            Self::partition_sticky(lanes, live, ready, draft, stages)
+            Self::partition_sticky(lanes, live, ready, draft, verified, stages)
         } else {
-            Self::partition(live, ready, draft, 1)
+            Self::partition(live, ready, draft, verified, 1)
         }
     }
 
     // TODO(proof #1217): each full slot range survives churn elsewhere unless it would
     // strand one lane on a single stage or starve pipeline stages.
-    fn by_slot(mut live: u16, ready: u16, draft: u16, stages: usize) -> Option<Self> {
+    fn by_slot(mut live: u16, ready: u16, draft: u16, verified: u16, stages: usize) -> Option<Self> {
         let n = live.count_ones() as usize;
         if n < 2 {
             return None;
@@ -154,13 +159,13 @@ impl Cohorts {
                     rem != 1
                 };
                 if live & slots == slots && fits {
-                    out.admit(slots, ready, draft);
+                    out.admit(slots, ready, draft, verified);
                     live ^= slots;
                     used += 1;
                 }
             }
         }
-        out.balance(live, ready, draft, stages.saturating_sub(used).max(1));
+        out.balance(live, ready, draft, verified, stages.saturating_sub(used).max(1));
         Some(out)
     }
 
@@ -169,11 +174,12 @@ impl Cohorts {
             groups: [0; u16::BITS as usize],
             cohort_of: [0; u16::BITS as usize],
             eligible: 0,
+            paced: 0,
             current: 0,
         }
     }
 
-    fn admit(&mut self, mask: u16, ready: u16, draft: u16) {
+    fn admit(&mut self, mask: u16, ready: u16, draft: u16, verified: u16) {
         let mut bits = mask;
         while bits != 0 {
             let lane = bits.trailing_zeros() as usize;
@@ -189,6 +195,9 @@ impl Cohorts {
             let first = issuing.trailing_zeros();
             self.eligible |= 1 << first;
             self.groups[first as usize] = issuing;
+            if mask & draft == 0 && mask & verified != 0 {
+                self.paced |= 1 << first;
+            }
         }
     }
 
@@ -201,6 +210,7 @@ impl Cohorts {
         live: u16,
         ready: u16,
         draft: u16,
+        verified: u16,
         stages: usize,
     ) -> Option<Self> {
         let mut prior = [0u16; u16::BITS as usize];
@@ -209,7 +219,7 @@ impl Cohorts {
                 prior[i] = a.grouped;
             }
         }
-        Self::partition_sticky_masks(&prior, live, ready, draft, stages)
+        Self::partition_sticky_masks(&prior, live, ready, draft, verified, stages)
     }
 
     fn partition_sticky_masks(
@@ -217,6 +227,7 @@ impl Cohorts {
         mut live: u16,
         ready: u16,
         draft: u16,
+        verified: u16,
         stages: usize,
     ) -> Option<Self> {
         if live.count_ones() < 2 {
@@ -244,29 +255,29 @@ impl Cohorts {
                 m &= m - 1;
             }
             if agreed {
-                out.admit(mask, ready, draft);
+                out.admit(mask, ready, draft, verified);
                 live &= !mask;
                 seen |= mask;
                 used += 1;
             }
         }
-        out.balance(live, ready, draft, stages.saturating_sub(used).max(1));
+        out.balance(live, ready, draft, verified, stages.saturating_sub(used).max(1));
         Some(out)
     }
 
     // TODO(proof #1217): balanced disjoint groups cover all live lanes, with each group
     // width in `1..=PACKED_MAX_LANES` and wave count `>= min(live, stages)` (and no singleton
     // remainder when `stages == 1`).
-    fn partition(live: u16, ready: u16, draft: u16, stages: usize) -> Option<Self> {
+    fn partition(live: u16, ready: u16, draft: u16, verified: u16, stages: usize) -> Option<Self> {
         if live.count_ones() < 2 {
             return None;
         }
         let mut out = Self::empty();
-        out.balance(live, ready, draft, stages);
+        out.balance(live, ready, draft, verified, stages);
         Some(out)
     }
 
-    fn balance(&mut self, mut live: u16, ready: u16, draft: u16, stages: usize) {
+    fn balance(&mut self, mut live: u16, ready: u16, draft: u16, verified: u16, stages: usize) {
         let n = live.count_ones() as usize;
         if n == 0 {
             return;
@@ -278,19 +289,39 @@ impl Cohorts {
                 mask |= 1 << live.trailing_zeros();
                 live &= live - 1;
             }
-            self.admit(mask, ready, draft);
+            self.admit(mask, ready, draft, verified);
         }
     }
 
-    pub fn next(&self, rr: usize) -> Option<usize> {
+    /// Selects the next lane to emit, applying [`EntryPace`] at cohort boundaries for cohorts
+    /// entering with verified drafts while never stalling mid-cohort or holding draft-issuing
+    /// / undrafted cohorts.
+    // TODO(proof #1217): mid-cohort emission never stalls; new cohorts follow `waves::next_step`
+    // and return either an eligible cohort head or a finite wakeup delay.
+    pub fn next_paced(
+        &self,
+        rr: usize,
+        pace: Option<&EntryPace>,
+        now_us: u64,
+    ) -> (Option<usize>, Option<u64>) {
         if self.current != 0 {
-            return Some(self.current.trailing_zeros() as usize);
+            return (Some(self.current.trailing_zeros() as usize), None);
         }
         if self.eligible == 0 {
-            return None;
+            return (None, None);
         }
-        let rotated = self.eligible.rotate_right(rr as u32);
-        Some((rr + rotated.trailing_zeros() as usize) % self.groups.len())
+        let n = self.groups.len();
+        let ready = (0..n).filter_map(|off| {
+            let rep = (rr + off) % n;
+            let bit = 1u16 << rep;
+            (self.eligible & bit != 0).then_some((rep, self.paced & bit != 0))
+        });
+        next_step(ready, pace, now_us)
+    }
+
+    #[cfg(test)]
+    pub fn next(&self, rr: usize) -> Option<usize> {
+        self.next_paced(rr, None, 0).0
     }
 
     pub fn take(&mut self, lane: usize) -> u16 {
@@ -387,7 +418,7 @@ mod tests {
     #[test]
     fn replenishing_a_slot_preserves_unaffected_program_keys() {
         for live in 0..=u16::MAX {
-            let Some(groups) = Cohorts::by_slot(live, live, 0, 1) else {
+            let Some(groups) = Cohorts::by_slot(live, live, 0, 0, 1) else {
                 assert!(live.count_ones() < 2);
                 continue;
             };
@@ -402,8 +433,8 @@ mod tests {
         }
         for slot in 0..16 {
             let live = u16::MAX ^ (1 << slot);
-            let reduced = Cohorts::by_slot(live, live, 0, 1).unwrap();
-            let restored = Cohorts::by_slot(u16::MAX, u16::MAX, 0, 1).unwrap();
+            let reduced = Cohorts::by_slot(live, live, 0, 0, 1).unwrap();
+            let restored = Cohorts::by_slot(u16::MAX, u16::MAX, 0, 0, 1).unwrap();
             for (i, mask) in restored.groups.iter().copied().enumerate() {
                 if mask & (1 << slot) == 0 && mask != 0 {
                     assert_eq!(reduced.groups[i], mask);
@@ -414,7 +445,7 @@ mod tests {
         for stages in [2usize, 4] {
             for n in 2..=16usize {
                 let live = ((1u32 << n) - 1) as u16;
-                let groups = Cohorts::by_slot(live, live, 0, stages).unwrap();
+                let groups = Cohorts::by_slot(live, live, 0, 0, stages).unwrap();
                 let mut covered = 0;
                 let mut count = 0;
                 for &g in groups.groups.iter().filter(|&&g| g != 0) {
@@ -457,16 +488,16 @@ mod tests {
 
     #[test]
     fn final_anchors_wait_for_their_own_drafts_only() {
-        let mut pending = Cohorts::partition(0xff, 0xff, 0x06, 1).unwrap();
+        let mut pending = Cohorts::partition(0xff, 0xff, 0x06, 0, 1).unwrap();
         for lane in [1, 2, 4, 5, 6, 7] {
             assert_eq!(pending.next(0), Some(lane));
             pending.take(lane);
         }
         assert_eq!(pending.next(0), None);
-        let done = Cohorts::partition(0xff, 0x0f, 0, 1).unwrap();
+        let done = Cohorts::partition(0xff, 0x0f, 0, 0, 1).unwrap();
         assert_eq!(done.groups[0], 0x0f);
         // Four-stage pipeline splits 8 live lanes into 4 balanced pairs (one wave per card).
-        let four = Cohorts::partition(0xff, 0xff, 0, 4).unwrap();
+        let four = Cohorts::partition(0xff, 0xff, 0, 0, 4).unwrap();
         assert_eq!(
             [four.groups[0], four.groups[2], four.groups[4], four.groups[6]],
             [0x03, 0x0c, 0x30, 0xc0]
@@ -474,14 +505,41 @@ mod tests {
     }
 
     #[test]
+    fn cohorts_pace_drafted_verify_waves_without_stalling_mid_cohort_or_draft_issue() {
+        let mut pace = EntryPace::default();
+        pace.note_step(12_000.0);
+        pace.note_draft(6_000.0);
+        assert_eq!(pace.gap_us(), 15_000);
+        pace.entered(0, 100_000);
+
+        // Four pairs of 8 lanes: all 4 pairs carry verified drafts.
+        let mut all_verified = Cohorts::partition(0xff, 0xff, 0, 0xff, 4).unwrap();
+        // Cohort 0 (same rep as last entered) enters immediately; cohorts 2/4/6 wait.
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 105_000), (Some(0), None));
+        all_verified.take(0);
+        // Mid-cohort member 1 emits immediately with zero wait.
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 105_000), (Some(1), None));
+        all_verified.take(1);
+        // Remaining cohorts (2, 4, 6) are held for the remaining 10_000 us until deadline.
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 105_000), (None, Some(10_000)));
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 115_000), (Some(2), None));
+
+        // Undrafted (K=0) and draft-issuing cohorts are never held by EntryPace.
+        let k0 = Cohorts::partition(0xff, 0xff, 0, 0, 4).unwrap();
+        assert_eq!(k0.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+        let issuing = Cohorts::partition(0xff, 0xff, 0x0c, 0xf3, 4).unwrap();
+        assert_eq!(issuing.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+    }
+
+    #[test]
     fn groups_survive_out_of_order_replies_and_holes() {
         for live in 1..=u16::MAX {
             let n = live.count_ones() as usize;
             if n < 2 {
-                assert!(Cohorts::partition(live, live, 0, 1).is_none());
+                assert!(Cohorts::partition(live, live, 0, 0, 1).is_none());
                 continue;
             }
-            let mut all = Cohorts::partition(live, live, 0, 1).unwrap();
+            let mut all = Cohorts::partition(live, live, 0, 0, 1).unwrap();
             let mut covered = 0;
             let mut count = 0;
             let mut rr = 13;
@@ -491,7 +549,7 @@ mod tests {
                 assert_eq!(covered & mask, 0);
                 covered |= mask;
                 count += 1;
-                let delayed = Cohorts::partition(live, live ^ (1 << start), 0, 1).unwrap();
+                let delayed = Cohorts::partition(live, live ^ (1 << start), 0, 0, 1).unwrap();
                 assert_eq!(delayed.eligible & (1 << start), 0);
                 assert_eq!(delayed.eligible != 0, n > PACKED_MAX_LANES);
                 for i in 0..16 {
@@ -510,7 +568,7 @@ mod tests {
         for stages in [2usize, 4] {
             for n in 2..=16usize {
                 let live = ((1u32 << n) - 1) as u16;
-                let mut all = Cohorts::partition(live, live, 0, stages).unwrap();
+                let mut all = Cohorts::partition(live, live, 0, 0, stages).unwrap();
                 let mut covered = 0;
                 let mut count = 0;
                 while let Some(start) = all.next(0) {
@@ -546,18 +604,18 @@ mod tests {
         };
         for (n, width) in [(8usize, 2usize), (16, 4)] {
             let mut live = ((1u32 << n) - 1) as u16;
-            let (init, prior) = collect(Cohorts::partition_sticky_masks(&[0; 16], live, live, 0, 4).unwrap());
+            let (init, prior) = collect(Cohorts::partition_sticky_masks(&[0; 16], live, live, 0, 0, 4).unwrap());
             assert_eq!(init.len(), 4);
             assert!(init.iter().all(|m| m.count_ones() as usize == width));
             // Retire waves one by one: remaining intact waves never split.
             for retired in 0..3 {
                 live &= !init[retired];
-                let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, live, live, 0, 4).unwrap());
+                let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, live, live, 0, 0, 4).unwrap());
                 assert_eq!(kept, init[(retired + 1)..]);
             }
             // Retiring one member of wave 0 preserves waves 1..3 intact.
             let partial = (((1u32 << n) - 1) as u16) ^ 1;
-            let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, partial, partial, 0, 4).unwrap());
+            let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, partial, partial, 0, 0, 4).unwrap());
             assert_eq!(kept[0], init[0] ^ 1);
             assert_eq!(&kept[1..], &init[1..]);
         }

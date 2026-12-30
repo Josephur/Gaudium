@@ -43,8 +43,24 @@ impl LaneSpread {
         }
     }
 
+    /// Resolves [`LANE_SPREAD_ENV`] for a pipeline of `stages` cards: unset defaults to
+    /// [`Self::On`] when `stages > 1` and [`Self::Off`] on a single card; explicit `0` or `1`
+    /// always wins and any other value is refused.
+    // TODO(proof #1217): multi-card pipelines enable spread by default, single-card stays off,
+    // and any explicit value other than `0` or `1` is refused before opening cards.
+    pub fn parse_for_stages(value: Option<&str>, stages: usize) -> Result<Self, String> {
+        match value {
+            None => Ok(if stages > 1 { Self::On } else { Self::Off }),
+            Some(_) => Self::parse(value),
+        }
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::parse(std::env::var(LANE_SPREAD_ENV).ok().as_deref())
+    }
+
+    pub fn from_env_for_stages(stages: usize) -> Result<Self, String> {
+        Self::parse_for_stages(std::env::var(LANE_SPREAD_ENV).ok().as_deref(), stages)
     }
 
     pub fn is_on(self) -> bool {
@@ -249,6 +265,19 @@ mod tests {
         for bad in ["", "on", "true", "2", " 1"] {
             let err = LaneSpread::parse(Some(bad)).unwrap_err();
             assert!(err.contains(LANE_SPREAD_ENV) && err.contains("0 or 1"), "{err}");
+        }
+    }
+
+    #[test]
+    fn multi_stage_pipelines_default_lane_spread_on_with_explicit_opt_out() {
+        assert_eq!(LaneSpread::parse_for_stages(None, 0), Ok(LaneSpread::Off));
+        assert_eq!(LaneSpread::parse_for_stages(None, 1), Ok(LaneSpread::Off));
+        assert_eq!(LaneSpread::parse_for_stages(None, 2), Ok(LaneSpread::On));
+        assert_eq!(LaneSpread::parse_for_stages(None, 4), Ok(LaneSpread::On));
+        for stages in [1, 2, 4] {
+            assert_eq!(LaneSpread::parse_for_stages(Some("0"), stages), Ok(LaneSpread::Off));
+            assert_eq!(LaneSpread::parse_for_stages(Some("1"), stages), Ok(LaneSpread::On));
+            assert!(LaneSpread::parse_for_stages(Some("auto"), stages).is_err());
         }
     }
 

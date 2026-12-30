@@ -579,6 +579,7 @@ impl DirectStageBackend {
 
         let (_, packed_pages) = trunk_page_shares(arena.lanes);
         let mtp_capacity = MtpProgramKey::capacity_for_lanes(arena.lanes);
+        let prepares_ahead = ahead::wanted_for_stages(arena.world_size)?;
         let mut backend = Self {
             spec,
             arena,
@@ -626,7 +627,7 @@ impl DirectStageBackend {
             packed_step_enabled,
             stage_order,
             prefill_chain,
-            prepares_ahead: ahead::wanted_by_env(),
+            prepares_ahead,
             bf16_join,
             prefill_options,
             prefill_buckets,

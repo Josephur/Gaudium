@@ -25,11 +25,41 @@ fn only_a_failed_release_ends_a_preparation_ahead() {
     assert_eq!(told(Err(left.clone())), Err(left));
 }
 
-/// Turns [`CardStageBackend::prepare_ahead`] on.
+/// Controls [`CardStageBackend::prepare_ahead`]. Unset defaults to on for multi-card pipelines
+/// (`world_size > 1`) and off on a single card; explicit `0`/`false` disables it.
 const PREPARE_AHEAD_ENV: &str = "GAUDIUM_NEMO_PREPARE_AHEAD";
 
-pub(super) fn wanted_by_env() -> bool {
-    std::env::var(PREPARE_AHEAD_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+// TODO(proof #1217): multi-card pipelines prepare ahead by default, single-card stays off,
+// and any explicit value outside 0/1/false/true is refused before opening cards.
+fn parse_wanted(value: Option<&str>, world_size: usize) -> Result<bool, String> {
+    match value {
+        None => Ok(world_size > 1),
+        Some("1") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+        Some("0") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+        Some(other) => Err(format!("{PREPARE_AHEAD_ENV} is 0 or 1, not {other:?}")),
+    }
+}
+
+pub(in crate::engine::nemochonk) fn wanted_for_stages(world_size: usize) -> Result<bool, String> {
+    parse_wanted(std::env::var(PREPARE_AHEAD_ENV).ok().as_deref(), world_size)
+}
+
+#[test]
+fn prepare_ahead_defaults_on_for_multi_stage_and_honors_explicit_switch() {
+    assert_eq!(parse_wanted(None, 0), Ok(false));
+    assert_eq!(parse_wanted(None, 1), Ok(false));
+    assert_eq!(parse_wanted(None, 2), Ok(true));
+    assert_eq!(parse_wanted(None, 4), Ok(true));
+    for stages in [1, 2, 4] {
+        assert_eq!(parse_wanted(Some("0"), stages), Ok(false));
+        assert_eq!(parse_wanted(Some("false"), stages), Ok(false));
+        assert_eq!(parse_wanted(Some("1"), stages), Ok(true));
+        assert_eq!(parse_wanted(Some("true"), stages), Ok(true));
+        let err = parse_wanted(Some("auto"), stages).unwrap_err();
+        assert!(err.contains(PREPARE_AHEAD_ENV) && err.contains("0 or 1"), "{err}");
+    }
 }
 
 impl DirectStageBackend {

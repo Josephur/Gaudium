@@ -2599,7 +2599,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             // How long the first held step still waits, as the last choice below saw it.
             let mut wake = None;
             while pending_vision_job.is_none() {
-                let now_us = if entry_pace.is_some() && groups.is_none() { pace_now() } else { 0 };
+                let now_us = if entry_pace.is_some() { pace_now() } else { 0 };
                 let pick_decode = || {
                     #[cfg(test)]
                     if cfg.synchronize_first_decode && stats.total_decode_steps == 0
@@ -2608,7 +2608,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         return (None, None);
                     }
                     if let Some(g) = &groups {
-                        return (g.next(next_decode_rr), None);
+                        return g.next_paced(next_decode_rr, entry_pace.as_ref(), now_us);
                     }
                     let ready = (0..cfg.max_lanes).filter_map(|off| {
                         let idx = (next_decode_rr + off) % cfg.max_lanes;
@@ -2708,7 +2708,9 @@ pub(crate) fn serve_lane_feed_with_vision(
                 };
                 // Flush before any tile. A group enters as one physical step for lane pacing.
                 if decode_cand.is_none() || flush {
+                    let mut flushed_step = false;
                     if let Some(step) = ready.take_step() {
+                        flushed_step = true;
                         if wave_pack { decode_waves_in_flight.enter(&step, &mut stats); }
                         if interleave { turns.step(); }
                         if let Err(e) = broadcast_all(step, &stage_txs) {
@@ -2725,7 +2727,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             break 'main;
                         }
                     }
-                    if decode_cand.is_some() {
+                    if decode_cand.is_some() || (flushed_step && wake.is_some()) {
                         continue;
                     }
                 }
@@ -2889,10 +2891,11 @@ pub(crate) fn serve_lane_feed_with_vision(
                         active.draft_started_at = None;
                         Vec::new()
                     } else if let Some(d) = active.pending_drafts.take() {
+                        let rep = if cohort != 0 { cohort.trailing_zeros() as usize } else { lane_idx };
                         if packed {
-                            drafted_entry = Some(lane_idx);
+                            drafted_entry.get_or_insert(rep);
                         } else if let Some(p) = entry_pace.as_mut() {
-                            p.entered(lane_idx, pace_now());
+                            p.entered(rep, pace_now());
                         }
                         d
                     } else if let Some(tokens) = lookup_min.and_then(|min| {

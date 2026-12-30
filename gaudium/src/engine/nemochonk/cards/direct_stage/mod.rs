@@ -11,6 +11,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod ahead;
+pub(in crate::engine::nemochonk) use ahead::wanted_for_stages as prepare_ahead_for_stages;
 mod backend;
 mod decode;
 #[cfg(test)]

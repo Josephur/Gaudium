@@ -253,9 +253,7 @@ fn wave_pack_paces_batched_drafts_with_unsynchronized_arrivals() {
         };
         let users = cohort(lanes);
         let out = compare_schedule(cfg, &users, false);
-        if lanes == 4 {
-            assert!(out.stats.paced_waits > 0, "{:?}", out.stats);
-        }
+        assert!(out.stats.paced_waits > 0, "lanes={lanes} {:?}", out.stats);
         assert!((1..=4).contains(&out.stats.peak_wave_depth));
         assert_eq!(out.replies.len(), lanes);
         eprintln!(
