@@ -130,7 +130,7 @@ Use order, kernel or changes to generate lists for code experiments."""
                            help="runner builder: auto (native OpenRattle when RATTLE_HOME and --sdk/GAUDIUM_RAPID_SDK are set, else cargo), native, or cargo")
             a.add_argument("--sdk", help="prebuilt G2CFirm OpenRattle SDK directory for native builds (or set GAUDIUM_RAPID_SDK)")
         if name == "build":
-            a.add_argument("--target", choices=adapter.TARGETS, default="rapid-stage",
+            a.add_argument("--target", dest="runner_target", choices=adapter.TARGETS, default="rapid-stage",
                            help="runner binary to build (default: rapid-stage)")
         if name == "kernel":
             a.add_argument("target", help="original filename, for example gdp_gate_gaudi2.o")
@@ -216,7 +216,7 @@ def main():
         tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
         defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools()/"rapid-site").is_file() else {}
         rev = adapter.revision(tree, args.engine or defaults.get("engine","HEAD"))
-        target = getattr(args, "target", "rapid-stage")
+        target = getattr(args, "runner_target", "rapid-stage")
         adapter.compatible(tree, rev, target=target)
         env_sdk = os.environ.get(adapter.SDK_ENV, "").strip() or None
         env_native_cache = os.environ.get(adapter.NATIVE_CACHE_ENV, "").strip() or None

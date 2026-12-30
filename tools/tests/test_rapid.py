@@ -1414,6 +1414,17 @@ sys.stdin.readline()
             (d/"plan").write_text(bad)
             with self.assertRaises(ValueError):results.parse(raw,expected=bundle)
 
+    def test_kernel_subcommand_target_does_not_collide_with_build_runner_target(self):
+        # `tools/rapid kernel <target.o> ...` uses positional `target` for the TPC object,
+        # which must not be passed as the runner target to adapter.compatible (#1197).
+        out = self.temp / "already-exists"
+        out.mkdir()
+        src = self.temp / "edit.c"
+        src.write_text("void main(void) {}\n")
+        err = run("kernel", "nc_relu2_gaudi2.o", src, "--engine", "HEAD", "--out", out, success=False)
+        self.assertNotIn("unknown Rapid runner target", err)
+        self.assertIn("already exists", err)
+
 
 if __name__ == "__main__":
     unittest.main()
