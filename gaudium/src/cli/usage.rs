@@ -300,6 +300,14 @@ pub(super) fn print_operator_reference() {
          \x20                       GAUDIUM_QUEUE_CONFIG), with --card-queue, with --cards,\n\
          \x20                       GAUDIUM_CARDS or IG_PCI, and while another program has the card\n\
          \x20                       open. A card that was just given back is waited for up to 60 s\n\
+         \x20 --accept-thunk-sha256 <sha256>\n\
+         \x20                       Accept a host-compiled libhl-thunk.so build by its 64-character\n\
+         \x20                       lowercase SHA-256 digest (repeatable or comma-separated; merged\n\
+         \x20                       with GAUDIUM_ACCEPT_THUNK_SHA256 and inherited by Direct workers).\n\
+         \x20                       The digest is the trust: verify the file comes from your installed\n\
+         \x20                       habanalabs-thunk package. The SDK still requires the tested\n\
+         \x20                       version string, all expected libhl-thunk.so exports and a pinned\n\
+         \x20                       libscal.so build\n\
          \x20 --load-threads <n>    Threads that read and convert the weights of a Direct model\n\
          \x20                       while they are uploaded, 1 to 256 (default: the cores this\n\
          \x20                       process may use less one, at most 32). Each takes up to 16 MiB of\n\

@@ -2178,12 +2178,20 @@ fn the_own_card_lock_is_no_option_of_an_engine() {
         (args, front)
     };
     let lock = gaudium::own_card::FLAG;
-    for line in [&["gaudium", lock, "--serve"][..], &["gaudium", lock, "--load-threads", "4", lock, "--serve"]] {
+    let accept = gaudium::own_card::ACCEPT_THUNK_FLAG;
+    let digest = "0123456789abcdef".repeat(4);
+    for line in [
+        &["gaudium", lock, "--serve"][..],
+        &["gaudium", lock, "--load-threads", "4", lock, "--serve"],
+        &["gaudium", lock, accept, digest.as_str(), "--serve"],
+        &["gaudium", accept, digest.as_str(), "--load-threads", "4", "--serve"],
+    ] {
         let (args, front) = front(line);
         assert_eq!(args, ["gaudium", "--serve"]);
-        assert!(front.own_card() && front.standalone() && front.routed() && front.load_only());
+        assert!(front.standalone() && front.routed() && front.load_only());
+        assert_eq!(front.own_card(), line.contains(&lock));
     }
-    let (_, other) = front(&["gaudium", lock, "--flight-recorder", "absent", "--serve"]);
+    let (_, other) = front(&["gaudium", lock, accept, digest.as_str(), "--flight-recorder", "absent", "--serve"]);
     assert!(other.own_card() && !other.standalone() && !other.routed() && !other.load_only());
     let (args, plain) = front(&["gaudium", "--generate", lock]);
     assert!(!plain.own_card() && args.len() == 3);

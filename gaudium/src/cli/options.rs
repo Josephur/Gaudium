@@ -247,11 +247,23 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut park = gaudium::prefix_park::FrontOptions::default();
     let mut prompts = gaudium::prompt_store::FrontOptions::default();
     let mut own_card_args = 0;
+    let mut accept_thunk_args = 0;
+    let mut accept_thunk = Vec::new();
     loop {
         let before = args.len();
         if args.get(1).is_some_and(|arg| arg == gaudium::own_card::FLAG) {
             args.remove(1);
             own_card_args += 1;
+            continue;
+        }
+        if args.get(1).is_some_and(|arg| arg == gaudium::own_card::ACCEPT_THUNK_FLAG) {
+            let Some(digest) = args.get(2).filter(|v| !v.starts_with("--")).cloned() else {
+                eprintln!("FAIL: {} requires a 64-character lowercase hex SHA-256", gaudium::own_card::ACCEPT_THUNK_FLAG);
+                process::exit(2);
+            };
+            args.drain(1..3);
+            accept_thunk_args += 2;
+            accept_thunk.push(digest);
             continue;
         }
         if gaudium::synapse::comm_layer::take_flag(args) {
@@ -436,7 +448,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    let front_count = original_count - args.len() - own_card_args;
+    let front_count = original_count - args.len() - own_card_args - accept_thunk_args;
     let front = DirectFront {
         count: front_count,
         taps: direct_tap_args,
@@ -588,15 +600,38 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             gaudium::prompt_store::configure(cfg);
         }
         let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"));
+        let opens_or_probes = opens || matches!(
+            mode,
+            Some("--hpu-smoke" | "--doctor" | "--probe-copy" | "--probe-park-copy")
+        ) || mode.is_some_and(|m| m == gaudium::nic::selftest::FLAG || m == gaudium::mme::selftest::FLAG);
         // the last steps: for a line that has passed every other check, and in a process that still has one thread
         let ready = if own_card_args > 0 && !opens {
             Err(gaudium::own_card::no_card_command())
+        } else if !accept_thunk.is_empty() && !opens_or_probes {
+            Err(gaudium::own_card::no_card_thunk_command())
+        } else if !accept_thunk.is_empty() && !live {
+            gaudium::own_card::parse_thunk_digests(&accept_thunk, None).map(drop)
         } else if opens && live {
-            // Install all process environment variables while single-threaded and before any vendor library is loaded;
-            // only then inspect the driver library (with signal dispositions saved and restored).
-            let card = if own_card_args > 0 { gaudium::own_card::take() } else { Ok(()) };
-            card.and_then(|()| gaudium::stock_config::supply())
-                .and_then(|()| if own_card_args > 0 { gaudium::own_card::check_driver_library() } else { Ok(()) })
+            // Validate digests before taking any lock, then install all process environment variables while
+            // single-threaded and before any vendor library is loaded; only then inspect the driver library
+            // (with signal dispositions saved and restored).
+            gaudium::own_card::parse_thunk_digests(
+                &accept_thunk,
+                std::env::var_os(gaudium::own_card::ACCEPT_THUNK_ENV).as_deref(),
+            )
+            .and_then(|digests| {
+                if own_card_args > 0 {
+                    gaudium::own_card::take()?;
+                }
+                gaudium::stock_config::supply()?;
+                gaudium::own_card::install_parsed_thunks(&digests)?;
+                if own_card_args > 0 {
+                    gaudium::own_card::check_driver_library()?;
+                }
+                Ok(())
+            })
+        } else if opens_or_probes && live {
+            gaudium::own_card::install_accepted_thunks(&accept_thunk)
         } else {
             Ok(())
         };

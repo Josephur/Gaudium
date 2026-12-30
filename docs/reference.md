@@ -525,6 +525,14 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         GAUDIUM_QUEUE_CONFIG), with --card-queue, with --cards,
                         GAUDIUM_CARDS or IG_PCI, and while another program has the card
                         open. A card that was just given back is waited for up to 60 s
+  --accept-thunk-sha256 <sha256>
+                        Accept a host-compiled libhl-thunk.so build by its 64-character
+                        lowercase SHA-256 digest (repeatable or comma-separated; merged
+                        with GAUDIUM_ACCEPT_THUNK_SHA256 and inherited by Direct workers).
+                        The digest is the trust: verify the file comes from your installed
+                        habanalabs-thunk package. The SDK still requires the tested
+                        version string, all expected libhl-thunk.so exports and a pinned
+                        libscal.so build
   --load-threads <n>    Threads that read and convert the weights of a Direct model
                         while they are uploaded, 1 to 256 (default: the cores this
                         process may use less one, at most 32). Each takes up to 16 MiB of
@@ -1595,6 +1603,11 @@ Engine environment variables:
                         and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH
                         or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for
                         the vendor's own firmware images and names it here
+  GAUDIUM_ACCEPT_THUNK_SHA256  Comma-separated 64-character lowercase SHA-256
+                        digests of host-compiled libhl-thunk.so builds to accept in
+                        addition to the built-in digests (same as --accept-thunk-sha256;
+                        inherited by Direct workers). The SDK still checks the version
+                        string, exported functions and pinned libscal.so build
   GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8
                         and Muse Glimmer server workers alongside Qwen4.
                         Overrides the inherited SCAL patch and clears the private
