@@ -106,7 +106,7 @@ The engine builds its own command lists for the card and launches them through t
 | Part | Where | What |
 |---|---|---|
 | Engine, server and command line | `gaudium/src/` | Model families, scheduling, sampling, speculative decoding, the HTTP server and the CLI |
-| Shared crates | `gaudium/{both,snapshot,files,text,base,pictures,video,card}/` | Processes, file formats, tokenizers and grammars, memory plans, media, card access. No crates from outside the project at run time except the SDK |
+| Shared crates | `gaudium/{both,decisions,files,text,base,pictures,video,card}/` | Processes, file formats, tokenizers and grammars, memory plans, media, card access. No crates from outside the project at run time except the SDK |
 | OpenRattle parts | `gaudium/rattle/` | Parsers and safety decisions with proofs. The proofs cover these modules, not the linked program ([details](docs/rattle.md)) |
 | Card programs | `kernels/` | TPC kernels in C and assembly, compiled with `tpc-clang` |
 | Web UI | `ui/` | A self-contained browser UI served by `gaudium --serve` |

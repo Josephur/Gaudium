@@ -1,8 +1,8 @@
-//! The decisions of [`crate::verified`] that a load makes while it plans its memory, and that exist in Rattle too
+//! The decisions that a load makes while it plans its memory, and that exist in Rattle too
 //! (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` and `snapshot_slots.rt`). There each is proved never to panic and
 //! to keep what its contract says: bytes add up, what is granted fits, and one more would not.
 //!
-//! With the feature `rattle` the snapshot's function asks here, and `GAUDIUM_RATTLE` says which language answers
+//! With the feature `rattle` the function of the topic asks here, and `GAUDIUM_RATTLE` says which language answers
 //! ([`gaudium_both::both`]). Without the feature its `_in_rust` twin answers alone, as it does from the moment the process
 //! takes a card. Only decisions of a plan are here, each made a few times in a load: none that a decode loop makes
 //! for each token.
@@ -10,12 +10,12 @@
 #[cfg(feature = "rattle")]
 mod asked {
     use gaudium_both::both::{self, Part, Same};
-    use crate::verified as v;
+    use crate as v;
     use gaudium_rattle::safety::{snapshot_mem as mem, snapshot_slots as slots};
 
     /// What the Rust functions say where a number does not fit 64 bits. The library in Rattle answers that there is
     /// none, and this side ends the process as Rust does.
-    const NO_NUMBER: &str = "rusty-bends: Nat overflow";
+    const NO_NUMBER: &str = "a number past 64 bits";
 
     pub fn hbm_usable(total: u64, driver_base: u64, spare: u64) -> u64 {
         both::run(Part::SafetyCore, 24, || Same(v::hbm_usable_in_rust(total, driver_base, spare)), || Same(mem::usable(total, driver_base, spare).expect(NO_NUMBER))).0
@@ -57,7 +57,7 @@ pub use asked::*;
 /// that is the language `GAUDIUM_RATTLE` names.
 #[cfg(test)]
 mod tests {
-    use crate::verified::{self as v, HbmFit};
+    use crate::{self as v, HbmFit};
 
     const MOST: u64 = u64::MAX;
 

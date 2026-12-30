@@ -110,7 +110,7 @@ struct Found {
 fn scan_sources(manifest: &Path) -> Found {
     let mut files = Vec::new();
     source_files(&manifest.join("src"), &["rs"], &mut files);
-    for below in ["both/src", "snapshot/src", "files/src", "text/src", "base/src", "pictures/src", "video/src"] {
+    for below in ["both/src", "decisions/src", "files/src", "text/src", "base/src", "pictures/src", "video/src"] {
         source_files(&manifest.join(below), &["rs"], &mut files);
     }
     source_files(&manifest.join("card/src"), &["rs"], &mut files);

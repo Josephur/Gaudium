@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card", "rattle"]
-default-members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card"]
+members = [".", "both", "decisions", "files", "text", "base", "pictures", "video", "card", "rattle"]
+default-members = [".", "both", "decisions", "files", "text", "base", "pictures", "video", "card"]
 
 [workspace.dependencies]
 g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "0b5d0ef47e6d874b604bff136b9f01815bbc16f9" }
