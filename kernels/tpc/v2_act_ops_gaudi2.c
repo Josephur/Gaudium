@@ -95,8 +95,10 @@ static inline void v2_store_split(tensor out, int5 high, int5 low, float256 x)
 
 #if defined(OP_SPLIT)
 
-#define MAX_K_BF128 32 // up to K = 4096 (16 KiB F32 VLM)
+#define MAX_K_BF128 32 // up to K = 4096 (16 KiB VLM, fits small_vlm)
 #define MAX_SPLIT_SLOTS 2048 // matches V2_MAX_SLOTS (8 KiB <= 16 KiB SLM; covers T=4096 wide tiles!)
+// Share one 16 KiB VLM allocation between the compact T<=16 BF16 fast path (8 KiB)
+// and the balanced T>=17 F32 prefill path (16 KiB) so the kernel stays strictly <= 16 KiB VLM.
 __local__ float64 Z_F32[2 * MAX_K_BF128];
 __local__ int SPLIT_SLOT_USED[MAX_SPLIT_SLOTS];
 
@@ -112,7 +114,7 @@ static inline float64 v2_split_max_reduce64(float64 v, uchar256 P8, uchar256 P4,
     return v;
 }
 
-static inline void v2_split_process_row(
+static inline void v2_split_process_row_wide(
     tensor z_bf16, tensor row_map, tensor a_fp8, tensor s_x,
     const int m, const int nb, const int ng,
     uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
@@ -181,11 +183,13 @@ static inline void v2_split_process_row(
         const float128 xd23 = v_f32_mul_x2_b(d23, inv_s, inv_s);
         const float128 xe01 = v_f32_mul_x2_b(e01, inv_s, inv_s);
         const float128 xe23 = v_f32_mul_x2_b(e23, inv_s, inv_s);
+
         float256 xf0, xf1, xf2, xf3;
         xf0.v1 = xa01.v1; xf0.v2 = xa01.v2; xf0.v3 = xa23.v1; xf0.v4 = xa23.v2;
         xf1.v1 = xb01.v1; xf1.v2 = xb01.v2; xf1.v3 = xb23.v1; xf1.v4 = xb23.v2;
         xf2.v1 = xd01.v1; xf2.v2 = xd01.v2; xf2.v3 = xd23.v1; xf2.v4 = xd23.v2;
         xf3.v1 = xe01.v1; xf3.v2 = xe01.v2; xf3.v3 = xe23.v1; xf3.v4 = xe23.v2;
+
         const minifloat256 hi0 = v_convert_f32_to_f8_all_b(xf0, SW_RHNE | SW_CLIP_FP);
         const minifloat256 hi1 = v_convert_f32_to_f8_all_b(xf1, SW_RHNE | SW_CLIP_FP);
         const minifloat256 hi2 = v_convert_f32_to_f8_all_b(xf2, SW_RHNE | SW_CLIP_FP);
@@ -194,23 +198,27 @@ static inline void v2_split_process_row(
         v_f8_st_tnsr(c_hi, a_fp8, hi1, pack); c_hi[0] += 256;
         v_f8_st_tnsr(c_hi, a_fp8, hi2, pack); c_hi[0] += 256;
         v_f8_st_tnsr(c_hi, a_fp8, hi3, pack); c_hi[0] += 256;
+
         const float256 bk0 = v_convert_f8_to_f32_all_b(hi0);
         const float256 bk1 = v_convert_f8_to_f32_all_b(hi1);
+        const float256 bk2 = v_convert_f8_to_f32_all_b(hi2);
+        const float256 bk3 = v_convert_f8_to_f32_all_b(hi3);
+
         const float128 ra01 = v_f32_mul_x2_b(v_f32_sub_x2_b(xa01, bk0.v1, bk0.v2), 16.0f, 16.0f);
         const float128 ra23 = v_f32_mul_x2_b(v_f32_sub_x2_b(xa23, bk0.v3, bk0.v4), 16.0f, 16.0f);
-        const float256 bk2 = v_convert_f8_to_f32_all_b(hi2);
         const float128 rb01 = v_f32_mul_x2_b(v_f32_sub_x2_b(xb01, bk1.v1, bk1.v2), 16.0f, 16.0f);
         const float128 rb23 = v_f32_mul_x2_b(v_f32_sub_x2_b(xb23, bk1.v3, bk1.v4), 16.0f, 16.0f);
-        const float256 bk3 = v_convert_f8_to_f32_all_b(hi3);
         const float128 rd01 = v_f32_mul_x2_b(v_f32_sub_x2_b(xd01, bk2.v1, bk2.v2), 16.0f, 16.0f);
         const float128 rd23 = v_f32_mul_x2_b(v_f32_sub_x2_b(xd23, bk2.v3, bk2.v4), 16.0f, 16.0f);
         const float128 re01 = v_f32_mul_x2_b(v_f32_sub_x2_b(xe01, bk3.v1, bk3.v2), 16.0f, 16.0f);
         const float128 re23 = v_f32_mul_x2_b(v_f32_sub_x2_b(xe23, bk3.v3, bk3.v4), 16.0f, 16.0f);
+
         float256 rf0, rf1, rf2, rf3;
         rf0.v1 = ra01.v1; rf0.v2 = ra01.v2; rf0.v3 = ra23.v1; rf0.v4 = ra23.v2;
         rf1.v1 = rb01.v1; rf1.v2 = rb01.v2; rf1.v3 = rb23.v1; rf1.v4 = rb23.v2;
         rf2.v1 = rd01.v1; rf2.v2 = rd01.v2; rf2.v3 = rd23.v1; rf2.v4 = rd23.v2;
         rf3.v1 = re01.v1; rf3.v2 = re01.v2; rf3.v3 = re23.v1; rf3.v4 = re23.v2;
+
         const minifloat256 lo0 = v_convert_f32_to_f8_all_b(rf0, SW_RHNE | SW_CLIP_FP);
         const minifloat256 lo1 = v_convert_f32_to_f8_all_b(rf1, SW_RHNE | SW_CLIP_FP);
         const minifloat256 lo2 = v_convert_f32_to_f8_all_b(rf2, SW_RHNE | SW_CLIP_FP);
@@ -220,7 +228,6 @@ static inline void v2_split_process_row(
         v_f8_st_tnsr(c_lo, a_fp8, lo2, pack); c_lo[0] += 256;
         v_f8_st_tnsr(c_lo, a_fp8, lo3, pack); c_lo[0] += 256;
     }
-#pragma nounroll
     for (; g + 1 < ng; g += 2) {
         const int v0 = 4 * g;
         float128 a01, a23, b01, b23;
@@ -295,89 +302,99 @@ void main(tensor z_bf16, tensor row_map, tensor slot_meta, tensor a_fp8, tensor 
     // Exact active-row load balancing across all g_stride cores for prefill tiles (H >= 32,
     // h_shift >= 5, starting at T = 17), eliminating gcd(24, H) core skew while keeping all
     // decode, MTP verify, and wider inline MTP widths (T = 1..=16, h_shift <= 4) on the
-    // zero-scan, zero-division direct path.
-    int my_begin = 0, my_end = -1;
-    if (h_shift >= 5 && off[1] == 0 && n_slots_used > 0 && n_slots_used <= MAX_SPLIT_SLOTS
-        && (n_slots_used << h_shift) == M_out && n_slots_used <= n_slots)
-    {
-        const int n_blk = (M_out - 1) / g_stride + 1;
-        if (sz[1] >= n_blk) {
-            int total_active = 0;
-            int sc = 0;
-#pragma nounroll
-            for (; sc + 3 < n_slots_used; sc += 4) {
-                const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-                const int u1 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 1, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-                const int u2 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 2, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-                const int u3 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 3, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-                SPLIT_SLOT_USED[sc] = u0; SPLIT_SLOT_USED[sc + 1] = u1;
-                SPLIT_SLOT_USED[sc + 2] = u2; SPLIT_SLOT_USED[sc + 3] = u3;
-                total_active += (u0 + u1) + (u2 + u3);
-            }
-            for (; sc < n_slots_used; ++sc) {
-                const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-                SPLIT_SLOT_USED[sc] = u0;
-                total_active += u0;
-            }
-            if (total_active == 0) return;
-            const int lane_lo = s_i32_max(off[0], 0);
-            const int lane_hi = s_i32_min(off[0] + sz[0], g_stride);
-            if (lane_lo >= lane_hi) return;
-            // Overflow-free exact floor(A * c / G) = q * c + (r * c) / G where A = q * G + r:
-            // for 1 <= G <= 65535 and 0 <= c <= G, r * c <= 65534 * 65535 < UINT32_MAX, and q * c <= A <= 131072.
-            // TODO(proof #1217): q*c + (r*c)/G equals floor(A*c/G) without u32 overflow and partitions [0, A) exactly once.
-            const unsigned u_act = (unsigned)total_active;
-            const unsigned u_g = (unsigned)g_stride;
-            const unsigned u_q = u_act / u_g;
-            const unsigned u_r = u_act - u_q * u_g;
-            const unsigned u_lo = (unsigned)lane_lo;
-            const unsigned u_hi = (unsigned)lane_hi;
-            my_begin = (int)(u_q * u_lo + (u_r * u_lo) / u_g);
-            my_end = (int)(u_q * u_hi + (u_r * u_hi) / u_g);
-            if (my_begin >= my_end) return;
-        }
-    }
+    // compact hardware-LOOP zero-scan, zero-division direct path (placed first for hot I-cache).
+    const int can_balance = (h_shift >= 5 && off[1] == 0 && n_slots_used > 0
+        && n_slots_used <= MAX_SPLIT_SLOTS && (n_slots_used << h_shift) == M_out
+        && n_slots_used <= n_slots);
 
-    int cur_s = 0, cur_r_base = 0, cur_prefix = 0, cur_j = 0, cur_to = 0;
-    int cur_blk = off[1], cur_lane = off[0];
-    const int blk_end = off[1] + sz[1];
-    const int lane_end = off[0] + sz[0];
+    if (!can_balance || sz[1] < ((M_out - 1) / g_stride + 1)) {
+        __local__ bfloat128* const z_bf = (__local__ bfloat128*)Z_F32;
+        for (int blk = off[1]; blk < off[1] + sz[1]; ++blk) {
+            for (int lane = off[0]; lane < off[0] + sz[0]; ++lane) {
+                const int m = lane + g_stride * blk;
+                if (m >= M_out) continue;
+                const int s = m >> h_shift;
+                const int j = m & h_mask;
+                const int used = (int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, s, 0, 0, 0}), slot_meta))) & 0x7Fu);
+                if (j >= used) continue;
 
-#pragma nounroll
-    for (;;) {
-        int m = 0;
-        if (my_end > 0) {
-            while (cur_j >= cur_to) {
-                if (cur_s >= n_slots_used || cur_prefix >= my_end) return;
-                const int s_loc = cur_s;
-                cur_s = s_loc + 1;
-                const int u = SPLIT_SLOT_USED[s_loc];
-                const int from = s_i32_max(my_begin - cur_prefix, 0);
-                const int to = s_i32_min(my_end - cur_prefix, u);
-                cur_prefix += u;
-                if (from < to) {
-                    cur_r_base = s_loc << h_shift;
-                    cur_j = from;
-                    cur_to = to;
-                    break;
+                const int src_r = s_i32_ld_g(gen_addr(((int5){m, 0, 0, 0, 0}), row_map));
+                float64 amax = 0.0f;
+#pragma unroll 6
+                for (int b = 0; b < nb; ++b) {
+                    const bfloat128 v = v_bf16_ld_tnsr_b(((int5){128 * b, src_r, 0, 0, 0}), z_bf16);
+                    z_bf[b] = v;
+                    const float128 xf = v_convert_bf16_to_f32_all_b(v);
+                    amax = v_f32_max_b(amax, v_f32_abs_b(xf.v1));
+                    amax = v_f32_max_b(amax, v_f32_abs_b(xf.v2));
+                }
+                amax = v2_max_reduce64(amax, P8, P4, P2, P1);
+                const float128 sc = v2_pow2_fp8_scale(amax);
+                v_f32_st_tnsr(((int5){0, m, 0, 0, 0}), s_x, sc.v1);
+                const float64 inv_s = sc.v2;
+#pragma unroll 3
+                for (int g = 0; g < ng; ++g) {
+                    const float128 f01 = convert_bfloat128_to_float128(z_bf[2 * g], SW_LINEAR);
+                    const float128 f23 = convert_bfloat128_to_float128(z_bf[2 * g + 1], SW_LINEAR);
+                    float256 x;
+                    x.v1 = f01.v1 * inv_s;
+                    x.v2 = f01.v2 * inv_s;
+                    x.v3 = f23.v1 * inv_s;
+                    x.v4 = f23.v2 * inv_s;
+                    v2_store_split(a_fp8, (int5){256 * g, 2 * m}, (int5){256 * g, 2 * m + 1}, x);
                 }
             }
-            m = cur_r_base + cur_j;
-            cur_j += 1;
-        } else {
-            for (;;) {
-                if (cur_lane >= lane_end) { cur_lane = off[0]; cur_blk += 1; }
-                if (cur_blk >= blk_end) return;
-                const int cand_m = cur_lane + g_stride * cur_blk;
-                cur_lane += 1;
-                if (cand_m >= M_out) continue;
-                const int s = cand_m >> h_shift;
-                const int j = cand_m & h_mask;
-                const int used = (int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, s, 0, 0, 0}), slot_meta))) & 0x7Fu);
-                if (j < used) { m = cand_m; break; }
-            }
         }
-        v2_split_process_row(z_bf16, row_map, a_fp8, s_x, m, nb, ng, P8, P4, P2, P1);
+        return;
+    }
+
+    int total_active = 0;
+    int sc = 0;
+#pragma nounroll
+    for (; sc + 3 < n_slots_used; sc += 4) {
+        const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+        const int u1 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 1, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+        const int u2 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 2, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+        const int u3 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 3, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+        SPLIT_SLOT_USED[sc] = u0; SPLIT_SLOT_USED[sc + 1] = u1;
+        SPLIT_SLOT_USED[sc + 2] = u2; SPLIT_SLOT_USED[sc + 3] = u3;
+        total_active += (u0 + u1) + (u2 + u3);
+    }
+    for (; sc < n_slots_used; ++sc) {
+        const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+        SPLIT_SLOT_USED[sc] = u0;
+        total_active += u0;
+    }
+    if (total_active == 0) return;
+    const int lane_lo = s_i32_max(off[0], 0);
+    const int lane_hi = s_i32_min(off[0] + sz[0], g_stride);
+    if (lane_lo >= lane_hi) return;
+    // Overflow-free exact floor(A * c / G) = q * c + (r * c) / G where A = q * G + r:
+    // for 1 <= G <= 65535 and 0 <= c <= G, r * c <= 65534 * 65535 < UINT32_MAX, and q * c <= A <= 131072.
+    // TODO(proof #1217): q*c + (r*c)/G equals floor(A*c/G) without u32 overflow and partitions [0, A) exactly once.
+    const unsigned u_act = (unsigned)total_active;
+    const unsigned u_g = (unsigned)g_stride;
+    const unsigned u_q = u_act / u_g;
+    const unsigned u_r = u_act - u_q * u_g;
+    const unsigned u_lo = (unsigned)lane_lo;
+    const unsigned u_hi = (unsigned)lane_hi;
+    const int my_begin = (int)(u_q * u_lo + (u_r * u_lo) / u_g);
+    const int my_end = (int)(u_q * u_hi + (u_r * u_hi) / u_g);
+    if (my_begin >= my_end) return;
+
+    int prefix = 0;
+#pragma nounroll
+    for (int s_loc = 0; s_loc < n_slots_used && prefix < my_end; ++s_loc) {
+        const int u = SPLIT_SLOT_USED[s_loc];
+        const int from = s_i32_max(my_begin - prefix, 0);
+        const int to = s_i32_min(my_end - prefix, u);
+        prefix += u;
+        if (from >= to) continue;
+        const int r_base = s_loc << h_shift;
+#pragma nounroll
+        for (int j = from; j < to; ++j) {
+            v2_split_process_row_wide(z_bf16, row_map, a_fp8, s_x, r_base + j, nb, ng, P8, P4, P2, P1);
+        }
     }
 }
 
@@ -1028,23 +1045,23 @@ __local__ int COUNTS[MAX_TOP_K];
 static inline float128 v2_load_y(tensor y_f32, tensor r2_scale, int k, int c128)
 {
     const int v_off = 2 * c128;
-    const int y_hi_v = S_YHI[k] + v_off;
-    const int y_lo_v = S_YLO[k] + v_off;
+    const float64 lo_w = (float64)0.0625f;
+    const int y_hi_v = S_YHI[k];
+    const int y_lo_v = S_YLO[k];
     const int e = S_E[k];
     const float64 sa = S_SA[k];
     const float128 r2 = convert_bfloat128_to_float128(
         v_bf16_ld_tnsr_b(((int5){128 * c128, e, 0, 0, 0}), r2_scale), SW_LINEAR);
-    int5 ch = {0, y_hi_v, 0, 0, 0};
-    int5 cl = {0, y_lo_v, 0, 0, 0};
-    float128 hi, lo;
-    hi.v1 = v_f32_ld_tnsr_b(ch, y_f32, SW_L0CS); ch[1] += 1;
-    lo.v1 = v_f32_ld_tnsr_b(cl, y_f32, SW_L0CS); cl[1] += 1;
-    hi.v2 = v_f32_ld_tnsr_b(ch, y_f32, SW_L0CS);
-    lo.v2 = v_f32_ld_tnsr_b(cl, y_f32, SW_L0CS);
-    const float128 lo_s = v_f32_mul_x2_b(lo, 0.0625f, 0.0625f);
-    const float128 rs = v_f32_mul_x2_b(r2, sa, sa);
-    const float128 sum = v_f32_add_x2_b(hi, lo_s.v1, lo_s.v2);
-    return v_f32_mul_x2_b(sum, rs.v1, rs.v2);
+    float64 y0 = (v_f32_ld_tnsr_b(((int5){0, y_hi_v + v_off, 0, 0, 0}), y_f32)
+                + v_f32_ld_tnsr_b(((int5){0, y_lo_v + v_off, 0, 0, 0}), y_f32) * lo_w)
+                * (r2.v1 * sa);
+    float64 y1 = (v_f32_ld_tnsr_b(((int5){0, y_hi_v + v_off + 1, 0, 0, 0}), y_f32)
+                + v_f32_ld_tnsr_b(((int5){0, y_lo_v + v_off + 1, 0, 0, 0}), y_f32) * lo_w)
+                * (r2.v2 * sa);
+    float128 y;
+    y.v1 = y0;
+    y.v2 = y1;
+    return y;
 }
 
 void main(
@@ -1088,15 +1105,14 @@ void main(
             S_W[k] = s_f32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rw));
             S_SA[k] = v_f32_ld_tnsr_b(((int5){0, sa_idx, 0, 0, 0}), s_a);
         }
-        int5 c_out = {128 * off[0], t, 0, 0, 0};
         for (int c128 = off[0]; c128 < c_end; ++c128) {
-            float128 acc; acc.v1 = 0.0f; acc.v2 = 0.0f;
+            float64 acc0 = 0.0f, acc1 = 0.0f;
             if (!has_ovf) {
 #pragma unroll 5
                 for (int k = 0; k < top_k; ++k) {
-                    const float128 y0 = v2_load_y(y_f32, r2_scale, k, c128);
-                    const float w0 = S_W[k];
-                    acc = v_f32_mac_x2_b(y0, w0, w0, acc, 0, 1, 0);
+                    const float128 y = v2_load_y(y_f32, r2_scale, k, c128);
+                    acc0 = MAC1(y.v1, (float64)S_W[k], acc0);
+                    acc1 = MAC1(y.v2, (float64)S_W[k], acc1);
                 }
             } else {
                 // Pipeline count loads alongside the two rows. Most column
@@ -1151,12 +1167,13 @@ void main(
 #pragma unroll 5
                 for (int k = 0; k < top_k; ++k) {
                     const float w_s = S_W[k];
-                    float128 yk; yk.v1 = Y0[k]; yk.v2 = Y1[k];
-                    acc = v_f32_mac_x2_b(yk, w_s, w_s, acc, 0, 1, 0);
+                    const float64 y0 = Y0[k], y1 = Y1[k];
+                    acc0 = MAC1(y0, (float64)w_s, acc0);
+                    acc1 = MAC1(y1, (float64)w_s, acc1);
                 }
             }
-            v_bf16_st_tnsr(c_out, y_lat, convert_float128_to_bfloat128(acc, SW_LINEAR | SW_RHNE));
-            c_out[0] += 128;
+            float128 af; af.v1 = acc0; af.v2 = acc1;
+            v_bf16_st_tnsr(((int5){128 * c128, t, 0, 0, 0}), y_lat, convert_float128_to_bfloat128(af, SW_LINEAR | SW_RHNE));
         }
     }
 }

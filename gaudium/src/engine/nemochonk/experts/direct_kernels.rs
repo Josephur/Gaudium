@@ -459,7 +459,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "v2_split_2row_gaudi2.o",
-        pin("12ae94a78e8fb5dd15ad22b2d7b4ce35de84d722ddf7f9afbead4f3f3a7662edc883905e7038b1d63d50de7aebe86eae"),
+        pin("a42ab625b3800b6fc6d7087664319a87269648ce0fc365d4eb1017b8efd3ef7092432f8ed7da2dde5653b4e23da39623"),
         &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
         1,
         validate_v2_split_2row,
@@ -473,7 +473,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "v2_comb_2row_gaudi2.o",
-        pin("bb47261f1c019b34ab504574dd21b7be5ca8e99f401d2b5672b8c401dbe0adee83f8ae38085a0d7566d68d103edbbf30"),
+        pin("4c054e15f2ffd3382b764afa4546e02562d9fe89db95dff490b99066d145040b93bf4e99ccc524ae51e824dc447c2905"),
         &[
             Input(F32),
             Input(Bf16),
