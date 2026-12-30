@@ -1147,7 +1147,7 @@ fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectA
 }
 
 /// The settings of a load of model `id` before its memory is planned: enough for the family's own check of
-/// the formats, and quick. `None`: it runs on the old engine.
+/// the formats, and quick. `None`: no Direct selection names it.
 pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Result<Qwen3Config, String>> {
     let sel = selection_snapshot()?;
     let one = owner_of(&sel, id)?;
@@ -2307,10 +2307,8 @@ fn run_routed_server_inner(
         for (id, cap) in capacities {
             cap.map_err(|e| format!("Direct alias {id}: {e}"))?;
         }
-        // Only a model on the graph runtime can use the vendor's decoder library.
-        cfg.vdec.library &= cfg.models.iter().any(|m| {
-            !m.dir.join("model_index.json").is_file() && !routes.contains_key(&m.id)
-        });
+        // (the vendor's decoder library would open a Synapse device beside the Direct workers)
+        cfg.vdec.library = false;
         super::super::shutdown::run_server_with_selection(
             cfg, Some(super::Comparison::Aliases(routes)), Some(selection),
         )
