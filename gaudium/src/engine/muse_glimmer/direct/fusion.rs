@@ -335,6 +335,7 @@ pub(super) trait Fusion {
 
 /// The device side of one block-verified request.
 pub(super) trait Target {
+    const CAPTURE: bool = false;
     /// Device drafter: the block after `anchor` at position `pos`. The tokens `sure` open it. `side`: rows beside the chain are
     /// of use.
     fn draft(&mut self, anchor: u32, pos: u32, sure: &[u32], side: bool) -> Result<Rows>;
@@ -349,6 +350,9 @@ pub(super) trait Target {
     /// The step hook: of the `width`-row pass at `pos`, the first `rows`
     /// rows are final (their inputs are the anchor and emitted tokens).
     fn committed(&mut self, _pos: u32, _width: u32, _rows: usize) -> Result<()> {
+        Ok(())
+    }
+    fn capture(&mut self, _pos: u32, _width: u32, _input: &[i32], _output: &[i32]) -> Result<()> {
         Ok(())
     }
 }
@@ -432,8 +436,8 @@ impl Emitter<'_> {
 
 /// Decode after the prefill: emit `plan.first`, then verify 16-row blocks
 /// until the budget, an end token, a cancel or the context limit.
-pub(super) fn decode(
-    target: &mut dyn Target,
+pub(super) fn decode<T: Target>(
+    target: &mut T,
     fusion: &mut dyn Fusion,
     plan: &Plan<'_>,
     live: &crate::live_report::LiveReporter,
@@ -530,6 +534,10 @@ pub(super) fn decode(
             }
             .push(next);
             target.committed(pos, 1, 1).map_err(Fail::device)?;
+            if T::CAPTURE {
+                let end = out.generated.len();
+                target.capture(pos, 1, &out.generated[end - 2..end - 1], &out.generated[end - 1..]).map_err(Fail::device)?;
+            }
             live.step(1, 0, 0);
             match plan.source {
                 Source::Seed => fusion.call(Call::SeedProgress {
@@ -600,7 +608,7 @@ pub(super) fn decode(
             return Err(Fail::Device("target token outside the vocabulary".into()));
         }
         if timing && out.blocks <= 4 {
-            eprintln!(
+            crate::log_behind!(
                 "[mg-timing] cycle {}: propose={:.2}ms verify={:.2}ms",
                 out.blocks,
                 (t1 - t0).as_secs_f64() * 1e3,
@@ -608,7 +616,7 @@ pub(super) fn decode(
             );
         }
         if debug && out.blocks <= 6 {
-            eprintln!("[mg-draft] cycle {} pos={pos} sure={known:?} {block:?} {said:?}", out.blocks);
+            crate::log_behind!("[mg-draft] cycle {} pos={pos} sure={known:?} {block:?} {said:?}", out.blocks);
         }
 
         // Accepted proposals, then the target's own token at the first
@@ -642,6 +650,9 @@ pub(super) fn decode(
         // least one token, and its first `emitted` rows read only the anchor
         // and emitted tokens.
         target.committed(pos, ROWS, emitted).map_err(Fail::device)?;
+        if T::CAPTURE {
+            target.capture(pos, ROWS, &out.generated[before - 1..out.generated.len() - 1], &out.generated[before..]).map_err(Fail::device)?;
+        }
         let accepted = a.min(emitted);
         out.accepted += accepted as u64;
         for slot in out.accepted_at_pos.iter_mut().take(accepted) {
@@ -668,7 +679,7 @@ pub(super) fn decode(
         }
     }
     if timing && lookup_hits > 0 {
-        eprintln!(
+        crate::log_behind!(
             "[mg-timing] prompt_lookup: hits={lookup_hits}/{} blocks",
             out.blocks
         );
@@ -690,6 +701,7 @@ mod tests {
     struct Toy {
         kv: Vec<u32>,
         verifies: Vec<(u32, Rows)>,
+        captured: Vec<(u32, u32, Vec<i32>, Vec<i32>)>,
         steps: usize,
         drafts: usize,
         absorbs: usize,
@@ -717,6 +729,7 @@ mod tests {
             Self {
                 kv: prompt.to_vec(),
                 verifies: Vec::new(),
+                captured: Vec::new(),
                 steps: 0,
                 drafts: 0,
                 absorbs: 0,
@@ -752,6 +765,8 @@ mod tests {
     }
 
     impl Target for Toy {
+        const CAPTURE: bool = true;
+
         fn draft(&mut self, anchor: u32, pos: u32, sure: &[u32], side: bool) -> Result<Rows> {
             self.drafts += 1;
             self.sure += sure.len();
@@ -811,6 +826,11 @@ mod tests {
         }
         fn context(&self) -> u32 {
             self.limit
+        }
+
+        fn capture(&mut self, pos: u32, width: u32, input: &[i32], output: &[i32]) -> Result<()> {
+            self.captured.push((pos, width, input.to_vec(), output.to_vec()));
+            Ok(())
         }
     }
 
@@ -934,6 +954,27 @@ mod tests {
         active: false,
         limit: 0,
     };
+
+    #[test]
+    fn capture_records_the_selected_prefix_of_blocks_and_the_plain_tail() {
+        let prompt = [11, 12, 13, 14, 15];
+        let mut toy = Toy::new(&prompt);
+        toy.limit = prompt.len() as u32 + 22;
+        let mut head = Head::new(&prompt, 3);
+        let out = run(&mut toy, &mut head, Source::Seed, Some(ACTIVE), 22, &Stops::default(), None).unwrap();
+        assert_eq!(out.generated, Toy::reference(&prompt, 22));
+        assert!(toy.captured.iter().any(|(_, width, input, _)| *width == ROWS && input.len() < ROWS as usize));
+        assert!(toy.captured.iter().any(|(_, width, _, _)| *width == 1));
+        let mut from = 0;
+        for (pos, _, input, output) in toy.captured {
+            let end = from + input.len();
+            assert_eq!(pos as usize, prompt.len() + from);
+            assert_eq!(input, out.generated[from..end]);
+            assert_eq!(output, out.generated[from + 1..=end]);
+            from = end;
+        }
+        assert_eq!(from, out.generated.len() - 1);
+    }
 
     #[test]
     fn seed_blocks_emit_exactly_the_k0_stream_for_any_proposal_quality() {

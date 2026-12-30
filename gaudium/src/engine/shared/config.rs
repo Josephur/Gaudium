@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use crate::engine::shared::kv::TILE_MAX;
 use crate::engine::rope;
 use crate::engine::shared::kv::KV_CHUNK;
 use crate::engine::shared::moe_cache_tier::MoeCacheTier;
@@ -14,10 +13,6 @@ pub struct Qwen3Config {
     /// Private prompt state for standalone Qwen4 decode comparisons.
     pub q4_save_prefill: Option<PathBuf>,
     pub q4_resume_prefill: Option<PathBuf>,
-    /// Use the Wave K=0 graph for each prompt token in a standalone comparison.
-    pub q4_step_prefill: bool,
-    /// The mixed server has a separate Qwen4 target for --mme-buckets-v2.
-    pub mixed_bucket_server: bool,
     pub ple_tier: Option<crate::engine::shared::ple_tier::PleTier>,
     /// Unused host prompt-cache budget (bytes) reserved beside Direct PLE RAM (`None` = use default).
     pub ple_prefix_reserve: Option<u64>,
@@ -26,10 +21,6 @@ pub struct Qwen3Config {
     pub max_ctx: u64,
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
-    pub prefill_tile: u64,
-    /// [prefill] Prefill levers, `k=v[,k=v..]` (`engine/qwen3/prefill.rs`); `None`:
-    /// `GAUDIUM_PREFILL`, else the defaults.
-    pub prefill: Option<String>,
     pub verbose: bool,
     /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
     pub probes_file: Option<PathBuf>,
@@ -170,8 +161,6 @@ impl Qwen3Config {
             prefix_ram_reservation: None,
             q4_save_prefill: None,
             q4_resume_prefill: None,
-            q4_step_prefill: false,
-            mixed_bucket_server: false,
             ple_tier: None,
             ple_prefix_reserve: None,
             model_dir,
@@ -179,8 +168,6 @@ impl Qwen3Config {
             max_ctx: KV_CHUNK,
             cache_dir: None,
             no_cache: false,
-            prefill_tile: TILE_MAX,
-            prefill: None,
             verbose: false,
             probes_file: crate::nic::options::get().probes_for(None),
             live_patches: Vec::new(),

@@ -119,13 +119,13 @@ pub(in crate::engine) fn record_pick(
             .iter()
             .map(|&i| format!("{i}:{}", logits[i]))
             .collect();
-        eprintln!("[gaudium] qwen4 top20 @{gen_pos}: {}", top.join(" "));
+        crate::log_behind!("[gaudium] qwen4 top20 @{gen_pos}: {}", top.join(" "));
         // A forced ID or a matching top-20 can hide differences elsewhere
         // in the vocabulary. Hash only on an explicit, untimed sample check.
         if params.sample_check {
             let bytes: Vec<_> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
             let digest = crate::synapse::recipe_cache::sha256_hex(&bytes);
-            eprintln!("[gaudium] qwen4 row sha256 @{gen_pos}: {digest}");
+            crate::log_behind!("[gaudium] qwen4 row sha256 @{gen_pos}: {digest}");
         }
     }
     if let (Some(f), Some(r)) = (forced, row) {
@@ -477,7 +477,7 @@ impl HostPle {
             if d.ram_rows == 0 && d.disk_rows == 0 {
                 continue;
             }
-            eprintln!(
+            crate::log_behind!(
                 "[gaudium] PLE L{layer} req: ram_rows={} disk_rows={} disk_wait={:.2}ms (ram={:.2}/{:.2} GiB chunks={}/{})",
                 d.ram_rows,
                 d.disk_rows,
@@ -1295,69 +1295,12 @@ pub(in crate::engine) mod tests {
     }
 
     #[test]
-    fn qwen4_vision_rope_hi_and_tower_plan_bounds() {
+    fn qwen4_vision_rope_hi_bounds() {
         use crate::core::qwen4::q4_vision_rope_hi_checked;
-        use crate::vision::vit::{VisionMemoryPlan, VisionTower};
-        use crate::vision::VisionSpec;
 
         assert_eq!(q4_vision_rope_hi_checked(100, 48, 64, 4096), Some(212));
         assert_eq!(q4_vision_rope_hi_checked(4000, 96, 64, 4096), Some(4096));
         assert_eq!(q4_vision_rope_hi_checked(u64::MAX, 1, 0, 4096), None);
-
-        let cfg = r#"{
-          "architectures": ["Qwen4MoeForConditionalGeneration"],
-          "model_type": "qwen4_moe",
-          "image_token_id": 248056,
-          "video_token_id": 248057,
-          "vision_start_token_id": 248053,
-          "vision_end_token_id": 248054,
-          "text_config": {
-            "rope_parameters": {
-              "mrope_interleaved": true,
-              "mrope_section": [11, 11, 10],
-              "partial_rotary_factor": 0.25,
-              "rope_theta": 10000000
-            }
-          },
-          "vision_config": {
-            "deepstack_visual_indexes": [],
-            "depth": 27,
-            "hidden_act": "gelu_pytorch_tanh",
-            "hidden_size": 1152,
-            "in_channels": 3,
-            "intermediate_size": 4304,
-            "num_heads": 16,
-            "num_position_embeddings": 2304,
-            "out_hidden_size": 2048,
-            "patch_size": 16,
-            "spatial_merge_size": 2,
-            "temporal_patch_size": 2
-          }
-        }"#;
-        let vs = VisionSpec::from_json(cfg, None).unwrap();
-        let spec = spec_35b();
-        let tower = VisionTower::plan(vs.clone(), spec.hidden, 8192, 16_384, &[8192]).unwrap();
-        assert_eq!(tower.max_patches(), 8192);
-        assert_eq!(tower.max_tokens(), 16_384);
-        let mp = VisionMemoryPlan::new(&vs, 8192, 16_384);
-        assert_eq!(mp.weights["V_m_fc2_W"], 4608 * 2048 * 2);
-        assert_eq!(mp.emb_bytes, 2048 * 16_384 * 2);
-
-        // Host-vision mode reserves ZERO HBM (matches text-only plan byte for byte).
-        let host_tower = VisionTower::plan_with_device(
-            vs,
-            spec.hidden,
-            65_536,
-            16_384,
-            &[8192],
-            crate::verified::VisDevice::VisHost,
-            0,
-        )
-        .unwrap();
-        assert!(host_tower.is_host());
-        assert_eq!(host_tower.hbm_weights_bytes(), 0);
-        assert_eq!(host_tower.hbm_act_bytes(), 0);
-        assert_eq!(host_tower.embeddings_addr(), None);
     }
 
     #[test]

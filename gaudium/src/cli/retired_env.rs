@@ -3,6 +3,9 @@
 
 const HALFPROBE: &str = "tools/rapid times the parts of a Direct prompt tile (docs/rapid.md)";
 
+const IK2_CHECK: &str = "--ik2-direct-batch --draft-check checks the drafts of a prompt";
+const GRAPH: &str = "it steered the old graph engine, and nothing replaces it";
+
 /// Each retired variable and what to use now. A line of `--help` names it too.
 const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_Q4_CAPTURE_HOT", "no build records these files any more (issue #1074), --q4-direct-hot and --q4-direct-hc still replay an existing one"),
@@ -23,7 +26,15 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_HALFPROBE_NCH", HALFPROBE),
     ("GAUDIUM_HALFPROBE_SEQS_ATTN", HALFPROBE),
     ("GAUDIUM_HALFPROBE_SEQS_LIN", HALFPROBE),
+    ("GAUDIUM_PREFILL", "a Direct engine chooses its prompt tiles by itself; tools/rapid times other programs for them (docs/rapid.md)"),
+    ("GAUDIUM_IK_STEP_PREFILL", "--ik2-direct-batch --step-prompt runs a prompt through the decode step"),
+    ("GAUDIUM_IK_VERIFY_CHECK", IK2_CHECK),
+    ("GAUDIUM_IK_MTP_DUMP", IK2_CHECK),
+    ("GAUDIUM_IKV_DUMP", GRAPH),
+    ("GAUDIUM_IK_AMAX_BF16", GRAPH),
+    ("GAUDIUM_G4_NORM", GRAPH),
     ("GAUDIUM_REQUEST_RESET", "a Direct engine clears the state a request starts from by itself"),
+    ("GAUDIUM_CIRCUIT_BREAKER_TEST_NAN", "it tested --circuit-breaker, which is retired; the logits of every request are checked for NaN and infinity"),
     ("GAUDIUM_SPEC_DEFER", "a Direct engine orders its steps by itself; there is no setting"),
 ];
 

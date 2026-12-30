@@ -1,10 +1,10 @@
-//! Model-wide weight changes use the same exclusive card operation as a whole
-//! generation session. They never enter the per-token activation control path.
+//! Model-wide weight changes load the model again. They never enter the per-token activation
+//! control path.
 use super::*;
-use crate::weight_patch::{options, view, LiveError, Selection, LIVE};
+use crate::weight_patch::{options, view, Selection, LIVE};
 
-/// `reload`: whether a change loads the model again.
-fn status(id: &str, reload: bool, selection: Option<&Selection>) -> String {
+/// `reload`: a change loads the model again.
+fn status(id: &str, selection: Option<&Selection>) -> String {
     let files = options();
     let base = files.for_model(Some(id));
     let live = files.live_for(id);
@@ -16,7 +16,7 @@ fn status(id: &str, reload: bool, selection: Option<&Selection>) -> String {
     let active = selection.and_then(|s| s.name.as_deref());
     let json_name = |name: Option<&str>| name.map_or_else(|| "null".into(), jq);
     format!(
-        r#"{{"loaded":{},"available":[{names}],"reload":{reload},"resident":{},"name":{},"strength":{}}}"#,
+        r#"{{"loaded":{},"available":[{names}],"reload":true,"resident":{},"name":{},"strength":{}}}"#,
         json_name(base.as_ref().map(|p| p.name.as_str())),
         selection.is_some(),
         json_name(active),
@@ -33,11 +33,10 @@ pub(super) fn props(state: &AppState, idx: usize, out: &mut String) {
     let resident =
         matches!(slot.lifecycle,Lifecycle::Ready(i) if i==idx) && slot.resident_idx == Some(idx);
     out.push_str(",\"weight_patch\":");
-    out.push_str(&status(id, state.is_direct(idx), resident.then_some(&slot.weight_selection.selection)));
+    out.push_str(&status(id, resident.then_some(&slot.weight_selection.selection)));
 }
 
-// TODO(rusty-bends-overhaul): exclusive card_op + a ready inactive resident excludes all
-// lane sessions, model switches, prefill and idle DFusion throughout the transaction.
+/// Checks a selection against the files this server was started with, then loads the model with it.
 fn apply(state: &AppState, idx: usize, selection: Selection) -> Result<String, (u16, String)> {
     let id = &state.models[idx].id;
     let available = options().live_for(id);
@@ -58,38 +57,10 @@ fn apply(state: &AppState, idx: usize, selection: Selection) -> Result<String, (
     } else {
         selection
     };
-    let busy = || {
-        (
-            409,
-            "weight changes require an idle resident model".to_string(),
-        )
-    };
-    if state.is_direct(idx) {
-        return reload(state, idx, selection);
+    if !state.is_direct(idx) {
+        return Err((400, "live weight patches are unavailable on this engine".into()));
     }
-    let _op = state.card_op.try_lock().map_err(|_| busy())?;
-    let mut slot = state.slot.lock().unwrap();
-    if slot.active_requests != 0
-        || slot.resident_idx != Some(idx)
-        || !matches!(slot.lifecycle,Lifecycle::Ready(i) if i==idx)
-    {
-        return Err(busy());
-    }
-    let engine = slot.engine.as_mut().ok_or_else(busy)?;
-    match engine.patch_weights(&selection) {
-        Ok(()) => {
-            slot.weight_selection.selection = selection;
-            slot.last_activity = Instant::now();
-            Ok(reply(id, false, &slot.weight_selection.selection))
-        }
-        Err(LiveError::Rejected(e)) => Err((400, e)),
-        Err(LiveError::Device(e)) => {
-            let engine = slot.engine.take().expect("engine checked under slot lock");
-            drop(slot);
-            let reason = state.dispose_poisoned_engine(engine, e, false);
-            Err((500, reason))
-        }
-    }
+    reload(state, idx, selection)
 }
 
 /// A Direct model takes other weights by a load from its checkpoint: whatever the card and the host
@@ -111,7 +82,7 @@ fn reload(state: &AppState, idx: usize, selection: Selection) -> Result<String, 
         let slot = state.slot.lock().unwrap();
         idle(&slot)?;
         if slot.weight_selection.selection == selection {
-            return Ok(reply(id, true, &selection));
+            return Ok(reply(id, &selection));
         }
     }
     let files = options();
@@ -130,7 +101,7 @@ fn reload(state: &AppState, idx: usize, selection: Selection) -> Result<String, 
         // (a load that never began did not take its folder)
         slot.weight_selection.ready = None;
         if loaded.is_ok() {
-            return Ok(reply(id, true, &selection));
+            return Ok(reply(id, &selection));
         }
         change(&mut slot, former.clone());
         slot.engine.is_some() && slot.resident_idx == Some(idx) && slot.weight_selection.selection == former
@@ -146,8 +117,8 @@ fn reload(state: &AppState, idx: usize, selection: Selection) -> Result<String, 
     }))
 }
 
-fn reply(id: &str, reload: bool, selection: &Selection) -> String {
-    format!(r#"{{"model":{},"weight_patch":{}}}"#, jq(id), status(id, reload, Some(selection)))
+fn reply(id: &str, selection: &Selection) -> String {
+    format!(r#"{{"model":{},"weight_patch":{}}}"#, jq(id), status(id, Some(selection)))
 }
 
 pub(super) fn handle(state: &AppState, idx: usize, val: &json::JsonValue, stream: &mut Conn) {

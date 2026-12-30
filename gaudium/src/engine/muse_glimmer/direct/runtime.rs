@@ -4277,6 +4277,7 @@ pub(super) struct ResidentModel {
 pub(super) struct Tapping<'a> {
     /// What the readers take. Needs `profile`.
     pub(super) plan: Option<DirectPlan>,
+    pub(super) capture: Option<&'a crate::engine::insight::direct::decode_capture::Plan>,
     /// A staged NIC profile on the stock compute firmware.
     pub(super) profile: Option<&'a Path>,
     pub(super) lease: Option<&'a Lease>,
@@ -4286,6 +4287,7 @@ impl Tapping<'_> {
     pub(super) fn none() -> Self {
         Tapping {
             plan: None,
+            capture: None,
             profile: None,
             lease: None,
         }
@@ -4476,11 +4478,8 @@ impl ResidentModel {
 
         // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
-        let retain = tapping
-            .plan
-            .as_ref()
-            .map(super::taps::retain)
-            .or_else(|| retain_for_verify.then_some(super::layout::Retain { query: None }));
+        let retain = super::taps::retain_for(tapping.plan.as_ref(), tapping.capture)
+            .or_else(|| retain_for_verify.then_some(super::layout::Retain::all(None)));
         let steer_layer = steer.map(|s| s.layer);
         let req_hbm = ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, formats, retain, max_ctx, steer_layer);
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
@@ -4981,7 +4980,7 @@ impl ResidentModel {
         let out = self.session.download_range(self.hbm, self.layout.offset(out_span), bytes)?;
         let doses = vec![dose; rows];
         direct_steer::verify_rows_exact("mg-direct", &raw, &out, HIDDEN as usize, dir, &doses)?;
-        eprintln!("[mg-direct] STEER VERIFY OK layer={} rows={rows} dose={dose:.4} (0 mismatches)", st.layer);
+        crate::log_behind!("[mg-direct] STEER VERIFY OK layer={} rows={rows} dose={dose:.4} (0 mismatches)", st.layer);
         Ok(())
     }
 

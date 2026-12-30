@@ -460,8 +460,58 @@ enum Pretok {
     TekkenV15,
 }
 
+/// Which ASCII bytes may precede a cut before a space or newline in character BPE.
+/// A merge spells the concatenation of its operands. The first merge across
+/// any cut must therefore have that exact suffix and prefix, even if both
+/// sides have already merged. Ranks and left-to-right ties within each piece
+/// keep their order when merges in other pieces are omitted.
+struct FallbackCuts([u8; 128]);
+
+impl FallbackCuts {
+    const SPACE: u8 = 1;
+    const LINE: u8 = 2;
+
+    // TODO(rusty-bends-overhaul): each side of a cut starts as one known character
+    // token and no merge can join the two, even via longer operands.
+    fn new(vocab: &HashMap<String, i32>, pieces: &[String], flags: &[u8]) -> Option<Self> {
+        // An id with two spellings would break the concatenation argument.
+        if vocab.iter().any(|(s, &id)| s.is_empty() || pieces.get(id as usize) != Some(s)) {
+            return None;
+        }
+        let ordinary = |s: &str| vocab.get(s).is_some_and(|&id| flags[id as usize] & FLAG_ADDED == 0);
+        let mut following = 0;
+        if ordinary("▁") {
+            following |= Self::SPACE;
+        }
+        if ordinary("\n") {
+            following |= Self::LINE;
+        }
+        let mut cuts = Self([0; 128]);
+        for b in 0..=127u8 {
+            // A space is normalized to ▁. Never separate a run of spaces.
+            if b != b' ' && ordinary(&(b as char).to_string()) {
+                cuts.0[b as usize] = following;
+            }
+        }
+        Some(cuts)
+    }
+
+    fn exclude(&mut self, left: &str, right: &str) {
+        if let Some(&b) = left.as_bytes().last() {
+            if b.is_ascii() {
+                if right.starts_with('▁') {
+                    self.0[b as usize] &= !Self::SPACE;
+                } else if right.starts_with('\n') {
+                    self.0[b as usize] &= !Self::LINE;
+                }
+            }
+        }
+    }
+}
+
 pub struct Tokenizer {
     byte_fallback: bool,
+    cuts: Option<FallbackCuts>,
     /// The normalizer is Unicode NFC (applied to the text between added tokens).
     nfc: bool,
     pretok: Pretok,
@@ -664,6 +714,11 @@ impl Tokenizer {
             .get("merges")
             .and_then(|v| v.as_array())
             .ok_or_else(|| TokenizerError::Format("missing model.merges".into()))?;
+        let mut cuts = if byte_fallback {
+            FallbackCuts::new(&vocab, &id_piece, &id_flags)
+        } else {
+            None
+        };
         let mut merges = HashMap::with_capacity(merges_arr.len());
         let mut joined = String::new();
         for (rank, entry) in merges_arr.iter().enumerate() {
@@ -689,6 +744,9 @@ impl Tokenizer {
             joined.push_str(right);
             if let Some(&ab) = vocab.get(&joined) {
                 merges.insert(pair_key(a, b), (rank as i32, ab));
+                if let Some(cuts) = &mut cuts {
+                    cuts.exclude(left, right);
+                }
             }
         }
 
@@ -741,6 +799,7 @@ impl Tokenizer {
         });
         Ok(Self {
             byte_fallback,
+            cuts,
             nfc,
             pretok: if letter_case {
                 Pretok::LetterCase
@@ -893,6 +952,41 @@ impl Tokenizer {
             return;
         }
         if self.byte_fallback {
+            let mut start = 0;
+            if let Some(cuts) = &self.cuts {
+                for (i, pair) in seg.as_bytes().windows(2).enumerate() {
+                    let bit = match pair[1] {
+                        b' ' => FallbackCuts::SPACE,
+                        b'\n' => FallbackCuts::LINE,
+                        _ => continue,
+                    };
+                    if pair[0].is_ascii() && cuts.0[pair[0] as usize] & bit != 0 {
+                        self.fallback_piece(&seg[start..=i], out);
+                        start = i + 1;
+                    }
+                }
+            }
+            self.fallback_piece(&seg[start..], out);
+            return;
+        }
+
+        // ByteLevel BPE: the normalizer, then the pre-tokenization
+        let normalized = if self.nfc {
+            nfc::nfc(seg)
+        } else {
+            std::borrow::Cow::Borrowed(seg)
+        };
+        let seg: &str = &normalized;
+        let ends = char_classes::split_piece_ends(seg, self.pretok);
+        let mut start = 0usize;
+        for end in ends {
+            self.bpe_piece(&seg[start..end], out);
+            start = end;
+        }
+    }
+
+    fn fallback_piece(&self, seg: &str, out: &mut Vec<i32>) {
+        self.cached_piece(seg, out, || {
             let mut ids = Vec::with_capacity(seg.len());
             let mut ch_buf = String::with_capacity(4);
             for ch in seg.chars() {
@@ -917,23 +1011,8 @@ impl Tokenizer {
                 }
             }
             self.merge_all(&mut ids);
-            out.extend_from_slice(&ids);
-            return;
-        }
-
-        // ByteLevel BPE: the normalizer, then the pre-tokenization
-        let normalized = if self.nfc {
-            nfc::nfc(seg)
-        } else {
-            std::borrow::Cow::Borrowed(seg)
-        };
-        let seg: &str = &normalized;
-        let ends = char_classes::split_piece_ends(seg, self.pretok);
-        let mut start = 0usize;
-        for end in ends {
-            self.bpe_piece(&seg[start..end], out);
-            start = end;
-        }
+            ids
+        });
     }
 
     fn bpe_piece(&self, piece: &str, out: &mut Vec<i32>) {
@@ -951,16 +1030,7 @@ impl Tokenizer {
                 }
             }
         }
-        let cacheable = raw.len() <= 64;
-        if cacheable {
-            if let Ok(guard) = self.piece_cache.lock() {
-                if let Some(cached) = guard.get(piece) {
-                    out.extend_from_slice(cached);
-                    return;
-                }
-            }
-        }
-        let ids = match &self.tiktoken {
+        self.cached_piece(piece, out, || match &self.tiktoken {
             Some(ranks) => {
                 let mut ids = Vec::with_capacity(raw.len());
                 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
@@ -979,7 +1049,20 @@ impl Tokenizer {
                 self.merge_all(&mut ids);
                 ids
             }
-        };
+        });
+    }
+
+    fn cached_piece(&self, piece: &str, out: &mut Vec<i32>, merge: impl FnOnce() -> Vec<i32>) {
+        let cacheable = piece.len() <= 64;
+        if cacheable {
+            if let Ok(guard) = self.piece_cache.lock() {
+                if let Some(cached) = guard.get(piece) {
+                    out.extend_from_slice(cached);
+                    return;
+                }
+            }
+        }
+        let ids = merge();
         out.extend_from_slice(&ids);
         if cacheable {
             if let Ok(mut guard) = self.piece_cache.lock() {
@@ -1451,6 +1534,65 @@ mod tests {
         assert_eq!(tok.media_tokens().count(), 0);
         let tok = test_tokenizer(&[("<|vid_start|>", true), ("<image|>", true), ("<|video_pad|>", true), ("<|im_start|>", true), ("<divide>", true)]);
         assert_eq!(tok.media_tokens().collect::<Vec<_>>(), ["<|vid_start|>", "<|video_pad|>", "<image|>"]);
+    }
+
+    // A crossing merge only becomes visible after both operands have grown.
+    const FALLBACK: &str = r#"{
+        "model":{"type":"BPE","byte_fallback":true,
+            "vocab":{"a":0,"b":1,"▁":2,"\n":3,"ab":4,"▁a":5,"ab▁a":6,
+                     "▁▁":7,"\n\n":8,"b\n":9,"<0xC3>":10,"<0xA9>":11,"<m>":12},
+            "merges":[["a","b"],["▁","a"],["ab","▁a"],["▁","▁"],["\n","\n"],["b","\n"]]},
+        "added_tokens":[{"id":12,"content":"<m>","special":true}]
+    }"#;
+
+    #[test]
+    fn character_cuts_exclude_crossing_merges_and_missing_or_aliased_characters() {
+        let t = Tokenizer::from_json_str(FALLBACK).unwrap();
+        assert_eq!(t.encode("ab a", false), [6]);
+        assert_eq!(t.encode("ab? a", false), [6]); // no token for '?'
+        assert_eq!(t.encode("b\n", false), [9]);
+        assert_eq!(t.encode("  \n\né", false), [7, 8, 10, 11]);
+        assert_eq!(t.encode("a a a\na", false), [0, 5, 5, 3, 0]);
+        let cache = t.piece_cache.lock().unwrap();
+        assert_eq!(cache[" a"], [5]);
+        assert_eq!(cache["\na"], [3, 0]);
+        let alias = FALLBACK.replace("\"a\":0", "\"x\":1,\"a\":0");
+        let t = Tokenizer::from_json_str(&alias).unwrap();
+        assert!(t.cuts.is_none());
+        assert_eq!(t.encode("ax a", false), [6]);
+    }
+
+    #[test]
+    fn character_pieces_match_one_heap_across_edits_and_special_tokens() {
+        let t = Tokenizer::from_json_str(FALLBACK).unwrap();
+        let mut whole = Tokenizer::from_json_str(FALLBACK).unwrap();
+        whole.cuts = None;
+        let mut state = 2026u32;
+        for n in 0..128 {
+            let mut text = String::new();
+            for _ in 0..n {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                match state >> 28 {
+                    0 => text.push(char::from_u32(state % 0x110000).unwrap_or('�')),
+                    1 => text.push_str("<m>"),
+                    2 => text.push_str("ab a"),
+                    3 => text.push_str("é▁"),
+                    4..=6 => text.push('\n'),
+                    7..=9 => text.push(' '),
+                    10..=12 => text.push('a'),
+                    _ => text.push('b'),
+                }
+            }
+            for special in [false, true] {
+                assert_eq!(t.encode(&text, special), whole.encode(&text, special));
+            }
+            text.push_str(" a<m>ab a");
+            let plain = [text.len() - 7..text.len()];
+            assert_eq!(t.encode_around(&text, &plain), whole.encode_around(&text, &plain));
+        }
+        for text in [" ".repeat(4097), "\n".repeat(4097), "ab a".repeat(1024)] {
+            assert_eq!(t.encode(&text, true), whole.encode(&text, true));
+        }
     }
 
     fn synthetic_byte_level_tokenizer() -> Tokenizer {

@@ -25,7 +25,6 @@ pub(super) fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDty
         kv_dtype,
         kv_chunk: KV_CHUNK,
         // the hidden state the head reads (a NaN or an infinity any layer makes reaches it)
-        watchdog_unit: spec.n_layers.saturating_sub(1),
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),

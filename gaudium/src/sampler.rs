@@ -10,6 +10,9 @@ use crate::wide::wide;
 
 pub const BLK: usize = 1024; // vocab block (8 bf16 vectors of 128 lanes)
 pub const NTH: usize = 16; // test thresholds per search round
+// Two independent thresholds per pass, one from each half of the search.
+const HALF: usize = NTH / 2;
+const _: () = assert!(NTH == 2 * HALF);
 pub const NIT: usize = 4; // rounds per phase (16-ary over 16-bit bf16 keys)
 pub const DELTA: f32 = 20.5;
 pub const NEG: f32 = -1e30;
@@ -305,11 +308,18 @@ pub struct SampleResult {
 wide! {
     /// How many of the entries each threshold lets through.
     counts(logits: &[f32], tv: &[f32; NTH]) -> [f32; NTH] {
+        // Each threshold gets a contiguous reduction the host compilers can vectorize.
+        // TODO(rusty-bends-overhaul): each count visits every logit once, including ties.
         let mut n = [0i32; NTH];
-        for &l in logits {
-            for (n, &t) in n.iter_mut().zip(tv) {
-                *n += i32::from(l >= t);
+        for i in 0..HALF {
+            let (a, b) = (tv[i], tv[i + HALF]);
+            let (mut left, mut right) = (0, 0);
+            for &l in logits {
+                left += i32::from(l >= a);
+                right += i32::from(l >= b);
             }
+            n[i] = left;
+            n[i + HALF] = right;
         }
         n.map(|n| n as f32)
     }
@@ -371,8 +381,12 @@ wide! {
                     break;
                 }
                 let lane = if at < whole { at / 2 } else { at - whole } % 64;
-                for (sum, &t) in acc[lane].iter_mut().zip(tv) {
-                    *sum += if l >= t { w } else { 0.0 };
+                // Visit both halves together. Each threshold still sees entries in
+                // token order, and the lane and block reductions are unchanged.
+                for j in 0..HALF {
+                    for k in [j, j + HALF] {
+                        acc[lane][k] += if l >= tv[k] { w } else { 0.0 };
+                    }
                 }
                 i += 1;
             }
@@ -665,8 +679,9 @@ fn draw_with(near: &Near, dev: &DevSampleParams, seq_pos: u32, noise: bool, st: 
 /// `{16, T}` (`[t][k]`), `cs` = the card's per-row scale (`alpha / rms_t`, its fourth output),
 /// `base` = the block anchor's sequence index. Returns the `S` drafts. Without `F_COUPLED` it is
 /// the greedy walk on the raw scores.
+#[cfg(test)]
 #[allow(clippy::needless_range_loop)] // lane-indexed on purpose: mirrors the kernel's lanes
-pub fn ds_cwalk(
+fn ds_cwalk(
     scores: &[f32],
     cand: &[i32],
     cs: &[f32],
@@ -776,6 +791,24 @@ pub(crate) mod whole;
 mod tests {
     use super::*;
     use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
+
+    #[test]
+    fn threshold_counts_match_the_entry_first_scan() {
+        let row: Vec<_> = (0..=u16::MAX).map(bf16_to_f32).collect();
+        let mut tv = [PINF; NTH];
+        tv[..9].copy_from_slice(&[
+            f32::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, 1.0, f32::INFINITY, f32::NAN, -f32::NAN,
+        ]);
+        for n in [0, 1, 15, 16, 17, 63, 64, 65, 511, 513, row.len()] {
+            let mut want = [0i32; NTH];
+            for &l in &row[..n] {
+                for (count, &t) in want.iter_mut().zip(&tv) {
+                    *count += i32::from(l >= t);
+                }
+            }
+            assert_eq!(counts(&row[..n], &tv), want.map(|x| x as f32));
+        }
+    }
 
     #[test]
     fn bf16_order_keys_strictly_monotone() {

@@ -9,14 +9,11 @@
 pub const MAX_LANES: u64 = 16;
 
 use crate::verified::{
-    lane_can_admit, ln_admission_blocked, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain,
-    ln_is_free, ln_k0_can_sample, ln_k0_on_card_sampled, ln_lanes_fit, ln_lanes_fit_with_extra,
-    ln_passes_over, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall, ln_prefill_err_ends_session,
-    ln_prefix_per_lane, ln_route_better, ln_route_eligible, ln_run_done, ln_session_ends,
-    ln_session_next, ln_session_starts, ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks,
-    lt_ahead_held, lt_drain_before, lt_owed_after_slice, lt_owed_after_step, lt_prefill_before,
-    lt_prefill_overdue, lt_slice_clock, lt_slice_last, lt_turn, turn_due, LaneEvent, LaneState, LaneTurn,
-    LnPrefillErr, SessionMove,
+    lane_can_admit, ln_admission_blocked, ln_allows, ln_in_batch, ln_is_drain,
+    ln_is_free, ln_lanes_fit,
+    ln_passes_over, ln_route_better, ln_route_eligible, ln_run_done, ln_session_ends,
+    ln_session_next, ln_session_starts, ln_step, ln_step_chunks, lt_drain_before, lt_owed_after_slice, lt_owed_after_step, lt_prefill_before,
+    lt_prefill_overdue, lt_slice_clock, lt_turn, turn_due, LaneEvent, LaneState, LaneTurn, SessionMove,
 };
 
 /// Splits a slot-prefixed tensor name `s{j}_<rest>` into `(j, rest)`.
@@ -370,81 +367,14 @@ impl LaneSched {
     }
 }
 
-/// Is the next tile of a prefill of `total` tiles, `done` of them run, its last (the readout of
-/// the prompt's last row follows it in the same slice)?
-pub fn slice_last(done: u64, total: u64) -> bool {
-    lt_slice_last(done, total)
-}
-
-/// Is queueing a decode step ahead held back (a request `waiting` for a lane, or a lane
-/// `prefilling`)?
-pub fn ahead_held(waiting: bool, prefilling: bool) -> bool {
-    lt_ahead_held(waiting, prefilling)
-}
-
-/// The device plan of `n` lanes of `lane_bytes` each beside `shared` bytes: `Ok(total)` when it
-/// fits in `usable` bytes, `Err(shortfall)` otherwise.
-pub fn plan_check(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> Result<u64, u64> {
-    if ln_plan_fits(n, lane_bytes, shared, usable) {
-        Ok(ln_plan_bytes(n, lane_bytes, shared))
-    } else {
-        Err(ln_plan_shortfall(n, lane_bytes, shared, usable))
-    }
-}
-
-/// Chunks of `chunk` rows a batched step must cover for slots writing rows up to
-/// `cursor + rows` (exclusive) each: at least one.
-pub fn batch_chunks(slots: &[(u64, u64)], chunk: u64) -> u64 {
-    slots
-        .iter()
-        .fold(0, |acc, &(c, r)| ln_batch_chunks(acc, c, r, chunk))
-}
-
 /// Chunks a batched step covers when its slots need `need` (a lane owns `lane_chunks`).
 pub fn step_chunks(need: u64, lane_chunks: u64) -> u64 {
     ln_step_chunks(need, lane_chunks)
 }
 
-/// Every chunk count a batched step can cover in a lane of `lane_chunks` (one recipe each).
-pub fn step_chunk_counts(lane_chunks: u64) -> Vec<u64> {
-    let mut v: Vec<u64> = (1..=lane_chunks)
-        .map(|need| ln_step_chunks(need, lane_chunks))
-        .collect();
-    v.dedup();
-    v
-}
-
 /// Lanes of `lane_bytes` that fit beside `shared` bytes in `usable` bytes.
 pub fn lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64 {
     ln_lanes_fit(lane_bytes, shared, usable)
-}
-
-/// Lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0 whenever
-/// `ln_use_per_lane_rope(n, min_lanes, has_vision, has_rope)` enables per-lane RoPE) that fit
-/// beside `shared` bytes (the n-lane shared part excluding per-lane extra bytes) in `usable` bytes.
-pub fn lanes_fit_with_extra(
-    lane_bytes: u64,
-    extra_per_lane: u64,
-    shared: u64,
-    usable: u64,
-    min_lanes: u64,
-    has_vision: bool,
-    has_rope: bool,
-) -> u64 {
-    ln_lanes_fit_with_extra(
-        lane_bytes,
-        extra_per_lane,
-        shared,
-        usable,
-        min_lanes,
-        has_vision,
-        has_rope,
-    )
-}
-
-/// Kept prefix positions per lane when `granted` fit for all `n` lanes.
-pub fn prefix_per_lane(granted: u64, n: u64) -> u64 {
-    ln_prefix_per_lane(granted, n)
 }
 
 /// Has a lane's request ended (end-of-sequence token, cancelled, or no budget left)?
@@ -516,96 +446,6 @@ pub fn stage_cursor(b: u64, j: u64) -> u64 {
     crate::verified::ln_stage_cursor(b, j)
 }
 
-/// The draft width lanes step at, of the widths asked for (`None`: none was).
-pub fn lane_width(widths: impl IntoIterator<Item = u64>) -> Option<u64> {
-    widths
-        .into_iter()
-        .reduce(crate::verified::ln_lane_width_pick)
-}
-
-/// The widest draft width a lane may step at, of the widths asked for (`None`: none was).
-pub fn lane_width_wide(widths: impl IntoIterator<Item = u64>) -> Option<u64> {
-    widths
-        .into_iter()
-        .reduce(crate::verified::ln_lane_width_wide)
-}
-
-/// The verify rows a lane's state rings and step buffers hold, of its narrow and wide rows
-/// (`replay`: the replay form of the DeltaNet verify rows).
-pub fn lane_ring_rows(narrow: u64, wide: u64, replay: bool) -> u64 {
-    crate::verified::ln_lane_ring_rows(narrow, wide, replay)
-}
-
-/// The extra time of a lane's wide step, in microseconds (`None`: not known, or too large for the
-/// arithmetic): its wide slot's `extra` and, when its wide rows take the step from the `nch`
-/// chunks of its narrow step to `nch_wide`, the extra time of the narrow step at `nch_wide`
-/// (`chunk`; `None`: not measured).
-pub fn wide_cost(
-    extra: u64,
-    nch: u64,
-    nch_wide: u64,
-    chunk: Option<u64>,
-) -> Option<crate::verified::WideCost> {
-    crate::verified::ln_wide_cost(extra, nch, nch_wide, chunk.is_some(), chunk.unwrap_or(0))
-}
-
-/// Does a lane go wide in its next step? `gain`: its expected extra tokens from the wide step,
-/// in thousandths; `cost`: the step's extra time with it wide ([`wide_cost`]); `total` /
-/// `step`: the batch's expected tokens (thousandths) and its time (microseconds). A cost not
-/// known, and values too large for the arithmetic, keep the lane narrow.
-pub fn lane_goes_wide(
-    gain: u64,
-    cost: Option<crate::verified::WideCost>,
-    total: u64,
-    step: u64,
-) -> bool {
-    cost.is_some_and(|c| {
-        crate::verified::ln_lane_goes_wide_at(gain, c, total, step).unwrap_or(false)
-    })
-}
-
-/// The widest draft width a lane is given, of the `narrow` and `wide` widths asked, when its
-/// state rings hold `ring` rows.
-pub fn lane_wide_held(narrow: u64, wide: u64, ring: u64) -> u64 {
-    crate::verified::ln_lane_wide_held(narrow, wide, ring)
-}
-
-/// May the next step of a group of speculative lanes be queued ahead of the one in flight?
-/// (`waiting`: a request waits for a lane; `same`: the group is every decoding lane and the step
-/// in flight's; `fits`: every lane's next rows fit its context from the furthest cursor.)
-pub fn queue_ahead(waiting: bool, same: bool, fits: bool) -> bool {
-    crate::verified::ln_queue_ahead(waiting, same, fits)
-}
-
-/// Does the step queued ahead land before the lanes are released? (`ended`: a request of one of
-/// its lanes ended in the step before it.)
-pub fn ahead_lands(ended: bool) -> bool {
-    crate::verified::ln_ahead_lands(ended)
-}
-
-/// The rows a speculative lane verifies in its next batched step (`go`: it goes wide) of its
-/// `narrow` and `wide` rows, its rings of `ring` rows, at `cursor` in a context of `max_ctx`.
-pub fn lane_step_rows(go: bool, narrow: u64, wide: u64, ring: u64, cursor: u64, max_ctx: u64) -> u64 {
-    crate::verified::ln_lane_step_rows(go, narrow, wide, ring, cursor, max_ctx)
-}
-
-/// Does a speculative lane at `cursor` take the batched step of `rows` rows in a context of
-/// `max_ctx` rows (or single-row steps to the end of its request)?
-pub fn spec_batched(cursor: u64, rows: u64, max_ctx: u64) -> bool {
-    ln_spec_batched(cursor, rows, max_ctx)
-}
-
-/// May a slot (`cursor`, `rows`) run in a step over `nch` chunks of a lane of `lane_chunks`?
-pub fn slot_fits(cursor: u64, rows: u64, nch: u64, chunk: u64, lane_chunks: u64) -> bool {
-    ln_slot_fits(cursor, rows, nch, chunk, lane_chunks)
-}
-
-/// Whether a batched K=0 decode slot requires D2H logits readout on the host (because penalties /
-/// `logit_bias` / grammar pick the token on host, or because the client requested `logprobs`).
-pub fn slot_needs_host_pick(penalised: bool, want_logprobs: bool) -> bool {
-    crate::verified::ln_slot_needs_host_pick(penalised, want_logprobs)
-}
-
 /// Whether a lane slot runs a speculative verify step (`true`) or batched `K=0` (`false`).
 pub fn slot_uses_spec(
     drafter_loaded: bool,
@@ -645,41 +485,6 @@ pub fn slot_uses_spec_req(
         want_logprobs,
         spec_logprobs_ok,
     )
-}
-
-/// Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
-pub fn shared_buf_bytes(a: u64, b: u64) -> u64 {
-    crate::verified::ln_shared_buf_bytes(a, b)
-}
-
-/// Whether a `K = 0` lane joins the on-card sampled step group rather than greedy or host-picked.
-pub fn k0_on_card_sampled(sampled: bool, host_picked: bool) -> bool {
-    ln_k0_on_card_sampled(sampled, host_picked)
-}
-
-/// Whether a lane can serve a sampled request (`on_card_sampled` compiled in, or `host_picked`).
-pub fn k0_can_sample(on_card_sampled: bool, host_picked: bool) -> bool {
-    ln_k0_can_sample(on_card_sampled, host_picked)
-}
-
-/// Whether a prefill failure `kind` on one lane ends the whole lane session (`true`) or isolates
-/// to failing and releasing only that lane (`false`, allowed only when `drain_ok` is `true` for
-/// a request-local error).
-pub fn prefill_err_ends_session(kind: LnPrefillErr, drain_ok: bool) -> bool {
-    ln_prefill_err_ends_session(kind, drain_ok)
-}
-
-/// Byte `(offset, len)` of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`, or
-/// `None` when `slot >= batch`, `vocab == 0`, the `batch * vocab * 2` span would overflow `u64`,
-/// or `len` overflows `usize`.
-pub fn logits_col_span(slot: u64, batch: u64, vocab: u64) -> Option<(u64, usize)> {
-    if !crate::verified::ln_logits_col_fits(slot, batch, vocab) {
-        return None;
-    }
-    crate::verified::ln_logits_col_offset(batch, vocab)?;
-    let off = crate::verified::ln_logits_col_offset(slot, vocab)?;
-    let len = usize::try_from(crate::verified::ln_logits_col_bytes(vocab)?).ok()?;
-    Some((off, len))
 }
 
 #[cfg(test)]
@@ -986,11 +791,8 @@ mod tests {
         assert_eq!(sched.owed(), 1);
         sched.step_ended(0);
         assert_eq!(sched.owed(), 0, "a step too short to measure still pays");
-        // a step queued ahead lands before any slice; no step is queued ahead while one may run
+        // a step queued ahead lands before any slice
         assert_eq!(sched.turn(true, true, true), LaneTurn::LtDecode);
-        assert!(ahead_held(false, true) && ahead_held(true, false) && !ahead_held(false, false));
-        assert!(!queue_ahead(ahead_held(false, true), true, true));
-        assert!(slice_last(0, 1) && slice_last(4, 5) && !slice_last(3, 5));
     }
 
     #[test]
@@ -1072,90 +874,9 @@ mod tests {
     }
 
     #[test]
-    fn lanes_step_at_the_narrowest_width_asked_for() {
-        assert_eq!(lane_wide_held(7, 15, 16), 15);
-        assert_eq!(lane_wide_held(7, 15, 8), 7);
-        assert!(queue_ahead(false, true, true));
-        assert!(!queue_ahead(true, true, true));
-        assert!(ahead_lands(true) && !ahead_lands(false));
-        assert_eq!(lane_width_wide([7, 15]), Some(15));
-        assert_eq!(lane_width_wide([7]), Some(7));
-        assert_eq!(lane_ring_rows(8, 16, true), 16);
-        assert_eq!(lane_ring_rows(8, 16, false), 8);
-        assert_eq!(lane_width([15, 7]), Some(7));
-        assert_eq!(lane_width([7]), Some(7));
-        assert_eq!(lane_width([]), None);
-    }
-
-    #[test]
-    fn a_lane_goes_wide_when_its_gain_beats_the_batch_rate_and_its_rows_fit() {
-        // today's rule: gain / delta against the batch's tokens per time
-        let at = |us: u64| wide_cost(us, 1, 1, None);
-        assert!(lane_goes_wide(2000, at(1500), 30_000, 40_000)); // 1.33 / ms > 0.75 / ms
-        assert!(!lane_goes_wide(500, at(1500), 30_000, 40_000));
-        assert!(!lane_goes_wide(0, at(0), 30_000, 40_000));
-        assert!(lane_goes_wide(1, at(0), 30_000, 40_000)); // a wide step that costs nothing more
-        // overflow keeps it narrow
-        assert!(!lane_goes_wide(u64::MAX, at(2), 1, u64::MAX));
-        // a wide step that adds K/V chunks pays for them (today: their measured time on top),
-        // and never goes wide into chunks not measured yet
-        assert!(lane_goes_wide(
-            2000,
-            wide_cost(1500, 2, 4, Some(0)),
-            30_000,
-            40_000
-        ));
-        assert!(!lane_goes_wide(
-            2000,
-            wide_cost(1500, 2, 4, Some(2500)),
-            30_000,
-            40_000
-        ));
-        assert!(!lane_goes_wide(
-            2000,
-            wide_cost(1500, 2, 4, None),
-            30_000,
-            40_000
-        ));
-        assert!(lane_goes_wide(
-            2000,
-            wide_cost(1500, 4, 4, None),
-            30_000,
-            40_000
-        ));
-        assert_eq!(
-            wide_cost(1500, 2, 4, Some(2500)),
-            Some(crate::verified::WideCost::WcKnown(4000))
-        );
-        assert_eq!(
-            wide_cost(u64::MAX, 2, 4, Some(1)),
-            None,
-            "overflow: not known"
-        );
-        // the rows: wide only when chosen, inside the rings and the context
-        assert_eq!(lane_step_rows(true, 8, 16, 16, 100, 32768), 16);
-        assert_eq!(lane_step_rows(false, 8, 16, 16, 100, 32768), 8);
-        assert_eq!(lane_step_rows(true, 8, 16, 8, 100, 32768), 8);
-        assert_eq!(lane_step_rows(true, 8, 16, 16, 32760, 32768), 8);
-        assert_eq!(lane_step_rows(true, 8, 16, 16, 32752, 32768), 16);
-    }
-
-    #[test]
-    fn speculative_lanes_step_batched_only_while_the_rows_fit() {
-        assert!(spec_batched(0, 8, 8));
-        assert!(!spec_batched(1, 8, 8));
-        assert!(spec_batched(32760, 8, 32768));
-        assert!(!spec_batched(32761, 8, 32768));
-        assert!(spec_batched(32767, 1, 32768));
-    }
-
-    #[test]
-    fn plan_and_slot_checks() {
-        assert_eq!(plan_check(4, 10, 20, 60), Ok(60));
-        assert_eq!(plan_check(4, 10, 20, 59), Err(1));
+    fn lanes_fit_and_sessions_start_and_end() {
         assert_eq!(lanes_fit(10, 20, 59), 3);
         assert_eq!(lanes_fit(10, 70, 59), 0);
-        assert_eq!(prefix_per_lane(17, 4), 4);
         assert!(
             run_done(false, false, 0) && run_done(true, false, 9) && !run_done(false, false, 1)
         );
@@ -1163,23 +884,9 @@ mod tests {
         assert!(
             session_ends(true, false) && !session_ends(true, true) && !session_ends(false, false)
         );
-        assert_eq!(batch_chunks(&[], 4096), 0);
-        assert_eq!(batch_chunks(&[(0, 1)], 4096), 1);
-        assert_eq!(batch_chunks(&[(4095, 1), (10, 1)], 4096), 1);
-        assert_eq!(batch_chunks(&[(4095, 2), (10, 1)], 4096), 2);
-        assert_eq!(batch_chunks(&[(100, 16), (8191, 1)], 4096), 2);
         assert_eq!(
             (1..=9).map(|n| step_chunks(n, 8)).collect::<Vec<_>>(),
             vec![1, 2, 4, 4, 8, 8, 8, 8, 8]
-        );
-        assert_eq!(step_chunk_counts(8), vec![1, 2, 4, 8]);
-        assert_eq!(step_chunk_counts(6), vec![1, 2, 4, 6]);
-        assert_eq!(step_chunk_counts(1), vec![1]);
-        assert!(slot_fits(4095, 1, 1, 4096, 4));
-        assert!(!slot_fits(4096, 1, 1, 4096, 4));
-        assert!(
-            !slot_fits(0, 1, 5, 4096, 4),
-            "the step reaches past the lane"
         );
         assert!(!crate::verified::ln_vision_shares_rope(false, false));
         assert!(!crate::verified::ln_vision_shares_rope(false, true));

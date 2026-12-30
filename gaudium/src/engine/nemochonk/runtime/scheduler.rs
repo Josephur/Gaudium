@@ -1304,7 +1304,7 @@ impl WaitSplit {
             return;
         }
         let [step, draft, other, held] = [0, 1, 2, 3].map(|i| (self.count[i], self.blocked[i].as_secs_f64() * 1e3));
-        eprintln!(
+        crate::log_behind!(
             "[PROFILE wait] lane={lane} total={total_ms:.2}ms first_token={ttft_ms:.2}ms | blocked on steps={:.2}ms ({}) drafts={:.2}ms ({}) other={:.2}ms ({}) held={:.2}ms ({})",
             step.1, step.0, draft.1, draft.0, other.1, other.0, held.1, held.0,
         );
@@ -2200,7 +2200,7 @@ pub(crate) fn serve_lane_feed_with_vision(
 
                     let vision_report =
                         VisionReport::of(&imgs, prefix_reused_imgs + kept_reused_imgs, encode_ms);
-                    eprintln!(
+                    crate::log_behind!(
                         "[nemochonk-vision] lane={lane_idx} match={matched:?} imgs={} prefix_reused={prefix_reused_imgs} kept_reused={kept_reused_imgs} tower_ms={encode_ms:.1} staged_rows={} embed_digests={embed_digests:016x?}",
                         imgs.len(),
                         stage_positions.len()

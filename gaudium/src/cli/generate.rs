@@ -92,7 +92,6 @@ pub(super) fn run_generate_with(
     let mut moe_cache_mb = 0u64;
     let mut moe_cache_host_mb = 0u64;
     let mut moe_cache_tier = gaudium::engine::qwen3::MoeCacheTier::Auto;
-    let mut prefill_opts: Option<String> = None;
     let mut params = Qwen3GenParams::default();
     // (request, raw RGB8?, path / WxH:path): an image belongs to request 0 unless it follows a
     // flag that adds a further request
@@ -702,10 +701,8 @@ pub(super) fn run_generate_with(
                     })?;
             }
             "--prefill" => {
-                let s = options.value()?;
-                gaudium::engine::qwen3::prefill::PrefillOpts::parse(&s)
-                    .map_err(|e| format!("--prefill: {e}"))?;
-                prefill_opts = Some(s);
+                options.value()?;
+                retired.get_or_insert(super::direct::RETIRED_PREFILL);
             }
             "--embeddings" => embed_mode = true,
             "--embed-batch" => {
@@ -1471,7 +1468,6 @@ pub(super) fn run_generate_with(
         cfg.step.draft_vocab = Some(draft_vocab);
         draft_vocab = 0;
     }
-    cfg.prefill = prefill_opts;
     let with_images: Vec<&gaudium::vision::cli::CliImages> = request_images.iter().flatten().collect();
     if df_options.is_some() && !audio_clips.is_empty() {
         return Err("DFusion supports text generation and Direct host images".into());

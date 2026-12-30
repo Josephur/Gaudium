@@ -69,6 +69,10 @@ impl Plan {
         }))
     }
 
+    pub(crate) fn units(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tensors.iter().map(|(_, unit)| *unit as usize)
+    }
+
     pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
         let width_bytes = u64::from(self.geometry.hidden) * 2;
         if width_bytes == 0 || width_bytes > self.hidden_stride {
@@ -98,24 +102,7 @@ impl Plan {
         if planes.is_empty() {
             return Err(format!("{CAPTURE_FLAG}: no bound decode width"));
         }
-        let mut path = self.dir;
-        let opened = fs::create_dir_all(&path)
-            .and_then(|()| tap_file::open_numbered(&path))
-            .and_then(|(file_path, file)| {
-                path = file_path;
-                let tensors = self
-                    .tensors
-                    .iter()
-                    .map(|(name, unit)| (name, TapKind::Hidden, *unit));
-                tap_file::Writer::new(file, self.geometry, tensors)
-            });
-        let writer = match opened {
-            Ok(writer) => Some(writer),
-            Err(error) => {
-                disabled(&path, error);
-                None
-            }
-        };
+        let (path, writer) = open_writer(self.dir, self.geometry, &self.tensors);
         Ok(Capture {
             writer,
             request_open: false,
@@ -125,6 +112,28 @@ impl Plan {
             stride: self.hidden_stride,
         })
     }
+}
+
+fn open_writer(
+    mut path: PathBuf,
+    geometry: tap_file::Geometry,
+    tensors: &[(String, u32)],
+) -> (PathBuf, Option<tap_file::Writer<File>>) {
+    let opened = fs::create_dir_all(&path)
+        .and_then(|()| tap_file::open_numbered(&path))
+        .and_then(|(file_path, file)| {
+            path = file_path;
+            let tensors = tensors.iter().map(|(name, unit)| (name, TapKind::Hidden, *unit));
+            tap_file::Writer::new(file, geometry, tensors)
+        });
+    let writer = match opened {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            disabled(&path, error);
+            None
+        }
+    };
+    (path, writer)
 }
 
 // TODO(rusty-bends-overhaul): the visible bytes of every bound row lie within both the tensor
@@ -167,6 +176,55 @@ pub(crate) struct Capture<W: Write = File> {
 }
 
 impl<W: Write> Capture<W> {
+    #[cfg(test)]
+    pub(crate) fn for_test(output: W, name: &str, unit: u32) -> io::Result<Self> {
+        Ok(Self {
+            writer: Some(tap_file::Writer::new(
+                output,
+                tap_file::Geometry {
+                    hidden: 2,
+                    kv_heads: 1,
+                    query_heads_per_kv_head: 1,
+                    head_dim: 2,
+                    kv_elem_bytes: 2,
+                },
+                [(name, TapKind::Hidden, unit)].into_iter(),
+            )?),
+            request_open: false,
+            path: "taps.bin".into(),
+            planes: BTreeMap::new(),
+            row_bytes: 4,
+            stride: 4,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_for_test(dir: &Path, name: &str, unit: u32) -> Capture<File> {
+        let geometry = tap_file::Geometry {
+            hidden: 2,
+            kv_heads: 1,
+            query_heads_per_kv_head: 1,
+            head_dim: 2,
+            kv_elem_bytes: 2,
+        };
+        let tensors = [(name.to_owned(), unit)];
+        let (path, writer) = open_writer(dir.to_path_buf(), geometry, &tensors);
+        Capture {
+            writer,
+            request_open: false,
+            path,
+            planes: BTreeMap::new(),
+            row_bytes: 4,
+            stride: 4,
+        }
+    }
+
+    /// Whether the capture file is open and still accepting records (false if opening failed or a
+    /// later write disabled capture for this load).
+    pub(crate) fn is_active(&self) -> bool {
+        self.writer.is_some()
+    }
+
     pub(crate) fn begin(&mut self, prompt: &[i32]) {
         self.write(|file| file.begin_request(prompt));
         self.request_open = self.writer.is_some();
@@ -254,8 +312,8 @@ impl<W: Write> Capture<W> {
 }
 
 fn disabled(path: &Path, error: io::Error) {
-    eprintln!(
-        "[{CAPTURE_FLAG}] stopped writing {}: {error}",
+    crate::log_behind!(
+        "[{CAPTURE_FLAG}] disabled capture at {}: {error}",
         path.display()
     );
 }
@@ -308,9 +366,10 @@ mod tests {
 
     #[test]
     fn a_failed_file_flush_disables_only_capture() -> io::Result<()> {
-        struct FullDisk;
-        impl Write for FullDisk {
+        struct FullDisk<'a>(&'a std::cell::Cell<u32>);
+        impl Write for FullDisk<'_> {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.set(self.0.get() + 1);
                 Err(io::Error::other("disk full"))
             }
 
@@ -318,32 +377,20 @@ mod tests {
                 Ok(())
             }
         }
-        let writer = tap_file::Writer::new(
-            FullDisk,
-            tap_file::Geometry {
-                hidden: 2,
-                kv_heads: 1,
-                query_heads_per_kv_head: 1,
-                head_dim: 2,
-                kv_elem_bytes: 2,
-            },
-            [("L0_out", TapKind::Hidden, 0)].into_iter(),
-        )?;
-        let mut capture = Capture {
-            writer: Some(writer),
-            request_open: false,
-            path: "taps.bin".into(),
-            planes: BTreeMap::new(),
-            row_bytes: 4,
-            stride: 4,
-        };
+
+        let attempts = std::cell::Cell::new(0);
+        let mut capture = Capture::for_test(FullDisk(&attempts), "L0_out", 0)?;
         capture.begin(&[7]);
         assert!(capture.writer.is_some());
         capture.end();
         assert!(capture.writer.is_none());
+        let failed = attempts.get();
+        assert!(failed > 0);
         capture.begin(&[8]);
         capture.end();
+        capture.abort();
         assert!(capture.writer.is_none());
+        assert_eq!(attempts.get(), failed);
         Ok(())
     }
 
@@ -352,25 +399,7 @@ mod tests {
         fn records(name: &str, unit: u32, complete: bool) -> io::Result<Vec<u8>> {
             let mut bytes = Vec::new();
             {
-                let writer = tap_file::Writer::new(
-                    &mut bytes,
-                    tap_file::Geometry {
-                        hidden: 2,
-                        kv_heads: 1,
-                        query_heads_per_kv_head: 1,
-                        head_dim: 2,
-                        kv_elem_bytes: 2,
-                    },
-                    [(name, TapKind::Hidden, unit)].into_iter(),
-                )?;
-                let mut capture = Capture {
-                    writer: Some(writer),
-                    request_open: false,
-                    path: "taps.bin".into(),
-                    planes: BTreeMap::new(),
-                    row_bytes: 4,
-                    stride: 4,
-                };
+                let mut capture = Capture::for_test(&mut bytes, name, unit)?;
                 capture.end();
                 capture.begin(&[7, 8]);
                 if complete {
@@ -412,7 +441,6 @@ mod tests {
             kv_dtype: kv_cache::KvDtype::KvBf16,
             kv_chunk: 4096,
             default_radar_unit: Some(1),
-            watchdog_unit: 3,
             hidden_name: |i| format!("L{i}_out"),
             query_name: |i| format!("L{i}_qb"),
             kcache_name: |i| format!("L{i}_kcache"),

@@ -15,7 +15,7 @@ use gaudium_base::process::{Child, ExitStatus};
 use gaudium_base::presence::Presence;
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -417,9 +417,20 @@ impl Drop for Launched {
         // collector: once the owner is gone, keeping that copy open would keep a socket or
         // listener alive and prevent the worker from exiting.
         self.unnote();
-        owned().retain(|w| w.0 != self.id);
-        let Some(mut held) = self.held.take() else { return };
-        if gone(&held.try_wait()) {
+        let Some(mut held) = self.held.take() else {
+            owned().retain(|w| w.0 != self.id);
+            return;
+        };
+        let seen = {
+            let mut own = owned();
+            let res = held.try_wait();
+            if matches!(&res, Ok(Some(status)) if !status.success()) {
+                FAILED_CLOSE.store(true, Ordering::Release);
+            }
+            own.retain(|w| w.0 != self.id);
+            res
+        };
+        if gone(&seen) {
             return unlist(self.id);
         }
         // (its pipes end with its owner, as those of any child do)
@@ -472,6 +483,9 @@ static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 static OWNED: Mutex<Vec<(u64, u32, Presence)>> = Mutex::new(Vec::new());
 /// The closes under way ([`Closing`]).
 static CLOSING: AtomicUsize = AtomicUsize::new(0);
+/// Once any Direct worker fails to close cleanly (or is reaped with a non-zero exit), `one_failed()`
+/// stays true without a gap across `try_wait()` reap and `Launched::drop` before `teardown_failed` is set.
+static FAILED_CLOSE: AtomicBool = AtomicBool::new(false);
 
 // TODO(rusty-bends-overhaul): a worker leaves this list only once the kernel says that it has ended or was collected.
 // What cannot be found out keeps it there.
@@ -530,18 +544,27 @@ fn owned() -> MutexGuard<'static, Vec<(u64, u32, Presence)>> {
 #[cfg(test)]
 pub(crate) static ONE_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a worker of this server has failed: it says so by its name while it is there, or it ended with an error and
-/// its owner does not know yet. For the server's status between two requests; a request finds out by itself.
-// TODO(rusty-bends-overhaul): a worker that runs or has ended with code 0 has never failed.
+/// Whether a worker of this server has failed: it says so by its name while it is there, it ended with an error and
+/// its owner does not know yet, or a worker close already failed. For the server's status between two requests and
+/// during teardown before `teardown_failed` is recorded.
+// TODO(rusty-bends-overhaul): a worker that runs or has ended with code 0 has never failed; once a worker fails or
+// closes with an error, `one_failed` stays true without a gap across reap and drop.
 pub(crate) fn one_failed() -> bool {
     // (the workers of all tests are in one list, and most tests let theirs fail)
     #[cfg(test)]
     if !ONE_SERVER.load(Ordering::Relaxed) {
         return false;
     }
+    // Check `FAILED_CLOSE` while holding `owned()` so `wait_within` reaping a failed child and latching
+    // `FAILED_CLOSE` under `owned()` leaves no gap.
+    let own = owned();
+    if FAILED_CLOSE.load(Ordering::Acquire) {
+        return true;
+    }
     // (the number of a worker is its own until its owner has collected it)
-    owned().iter().any(|(_, pid, p)| if p.there() { faulted(*pid) } else { p.failed() })
-        || workers().iter().any(|w| w.failed || w.held.is_some() && faulted(w.pid))
+    let owned_failed = own.iter().any(|(_, pid, p)| if p.there() { faulted(*pid) } else { p.failed() });
+    drop(own);
+    owned_failed || workers().iter().any(|w| w.failed || w.held.is_some() && faulted(w.pid))
 }
 
 /// A worker that was [`started`] with the listener it finds this process by has connected.
@@ -659,8 +682,17 @@ fn wait_within(worker: &mut Launched, asked: Instant, closes: impl Fn(Instant) -
     loop {
         // (asked each time: a stop may come meanwhile)
         let closes = closes(asked);
-        // (asked first: a worker that has left tells its exit code)
-        match worker.held().try_wait() {
+        // (asked first: a worker that has left tells its exit code; latch `FAILED_CLOSE` under `owned()`
+        // so reaping a failed child leaves no gap in `one_failed()`)
+        let seen = {
+            let _own = owned();
+            let res = worker.held().try_wait();
+            if !matches!(&res, Ok(None)) && !matches!(&res, Ok(Some(status)) if status.success()) {
+                FAILED_CLOSE.store(true, Ordering::Release);
+            }
+            res
+        };
+        match seen {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(None) => {}
             left => {
@@ -676,6 +708,7 @@ fn wait_within(worker: &mut Launched, asked: Instant, closes: impl Fn(Instant) -
             tell(format_args!("[gaudium] Direct worker {pid} is still closing after {} s; the server waits for it up to {} s", leaves.as_secs(), closes.as_secs()));
         }
         if why.is_some() || asked.elapsed() >= closes {
+            FAILED_CLOSE.store(true, Ordering::Release);
             look_after(worker, leaves);
             return Err(match why {
                 Some(why) => format!("worker {pid} {why}"),

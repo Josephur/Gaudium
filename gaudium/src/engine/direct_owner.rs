@@ -653,18 +653,12 @@ pub(crate) fn routed_nic_root() -> Option<PathBuf> {
     std::env::var_os(ROUTED_PROFILE).map(PathBuf::from).filter(|p| super::qwen4::direct::nic_profile::holds_nic(p))
 }
 
-/// Refuses at the server's start a routed worker that would inherit the image of
-/// `--mme-buckets-v2`, which only the graph engine of Qwen4 uses.
-// TODO(rusty-bends-overhaul): a routed worker beside --mme-buckets-v2 never inherits the parent's image.
+/// Refuses at the server's start a staged directory no routed worker can open on.
 pub(crate) fn check_routed_images() -> Result<(), String> {
-    let buckets = crate::mme::start::started().is_some_and(|s| s.buckets_requested);
-    routed_images(buckets, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new))
+    routed_images(std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new))
 }
 
-fn routed_images(buckets: bool, root: Option<&Path>) -> Result<(), String> {
-    if buckets && root.is_none() {
-        return Err(format!("beside --mme-buckets-v2 it needs {ROUTED_PROFILE}, the directory of its own MME image"));
-    }
+fn routed_images(root: Option<&Path>) -> Result<(), String> {
     routed_profile(&mut Command::new("worker"), root)?;
     let Some(root) = root else { return Ok(()) };
     if root.join(WIDE_PATCH).exists() && super::qwen4::direct::nic_profile::holds_nic(root) {
@@ -1028,14 +1022,13 @@ mod tests {
         let mut cmd = Command::new("worker");
         routed_profile(&mut cmd, None).unwrap();
         assert_eq!(cmd.get_envs().count(), 0);
-        routed_images(false, None).unwrap();
-        assert!(routed_images(true, None).unwrap_err().contains(ROUTED_PROFILE));
+        routed_images(None).unwrap();
         let root = std::env::temp_dir().join(format!("gaudium-routed-{}", std::process::id()));
         std::fs::create_dir_all(root.join("images")).unwrap();
         for bad in [Path::new("relative"), &root] {
             let e = routed_profile(&mut cmd, Some(bad)).unwrap_err();
             assert!(e.contains(ROUTED_PROFILE) && cmd.get_envs().count() == 0, "{e}");
-            assert_eq!(routed_images(true, Some(bad)), Err(e));
+            assert_eq!(routed_images(Some(bad)), Err(e));
         }
         std::fs::write(root.join("config.json"), "{}").unwrap();
         // refused at the start, not at each load: no MME image, one of other bytes, and one of
@@ -1044,10 +1037,8 @@ mod tests {
             if let Some(name) = image {
                 std::fs::write(root.join("images").join(name), "other").unwrap();
             }
-            for buckets in [false, true] {
-                let e = routed_images(buckets, Some(&root)).unwrap_err();
-                assert!(e.starts_with(ROUTED_PROFILE), "{e}");
-            }
+            let e = routed_images(Some(&root)).unwrap_err();
+            assert!(e.starts_with(ROUTED_PROFILE), "{e}");
         }
         // several lanes alone get more room for commands, by a copy or by the file
         let nic = root.join("images").join(crate::engine::insight::direct::profile::NAME);
@@ -1057,7 +1048,7 @@ mod tests {
         std::fs::write(root.join(WIDE_PATCH), "{}").unwrap();
         assert!(widens(4, Some(&root)) && !widens(1, Some(&root)));
         std::fs::write(&nic, "other").unwrap();
-        assert!(routed_images(false, Some(&root)).unwrap_err().contains(&format!("takes no {WIDE_PATCH}")));
+        assert!(routed_images(Some(&root)).unwrap_err().contains(&format!("takes no {WIDE_PATCH}")));
         routed_profile(&mut cmd, Some(&root)).unwrap();
         let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         assert_eq!(vars[OsStr::new("HABANA_SCAL_BIN_PATH")], Some(root.join("images").as_os_str()));

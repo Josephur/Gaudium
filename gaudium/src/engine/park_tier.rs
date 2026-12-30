@@ -503,7 +503,7 @@ impl ParkTier {
                 self.stats.parks += 1;
                 self.stats.park_bytes += st.bytes;
                 if self.verbose {
-                    eprintln!(
+                    crate::log_behind!(
                         "[gaudium] prefix park: parked {} rows in slot {i} (tiles {first}..{tiles} copied, {:.1} MiB in {:.2} ms, {} ranges by {}: submit {:.3} ms, wait {:.3} ms)",
                         pc_boundary(tiles, tile),
                         st.bytes as f64 / (1u64 << 20) as f64,
@@ -584,7 +584,7 @@ impl ParkTier {
                 self.stats.restores += 1;
                 self.stats.restore_bytes += st.bytes;
                 if self.verbose {
-                    eprintln!(
+                    crate::log_behind!(
                         "[gaudium] prefix park: restored {pos} rows from slot {i} (tiles {from}..{tiles} copied, {:.1} MiB in {:.2} ms, {} ranges by {}: submit {:.3} ms, wait {:.3} ms; the device alone offered row {own})",
                         st.bytes as f64 / (1u64 << 20) as f64,
                         ms,

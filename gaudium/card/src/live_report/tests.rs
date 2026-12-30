@@ -13,10 +13,12 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
     hold(&root, OWNER);
 
     let record_path;
+    let writer;
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         assert!(rep.is_enabled());
         record_path = rep.path().unwrap().to_path_buf();
+        writer = writer_of(&rep);
         rep.flush_for_test();
         assert!(record_path.exists());
 
@@ -75,12 +77,31 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
         assert!(holder_txt.contains("since=1\nlease_until=2\n"), "{holder_txt}");
     }
 
-    LiveReporter::wait_for_removal_for_test(&record_path);
+    writer.wait_retired_for_test();
+    assert!(!record_path.exists(), "live writer did not remove its record");
     // the lock is the tool's: an engine that ends leaves the record, the stamp and the log alone
     assert!(holder_path.exists(), "the holder record stays when the engine ends");
     assert!(!last_release_path.exists());
     assert!(!log_path.exists(), "an engine writes no lock log line");
     let _ = fs::remove_dir_all(&root);
+}
+
+fn writer_of(rep: &LiveReporter) -> Arc<writer::Writer> {
+    Arc::clone(rep.shared.as_ref().unwrap().writer.as_ref().unwrap())
+}
+
+fn drop_and_retire(rep: LiveReporter) {
+    let writer = writer_of(&rep);
+    drop(rep);
+    writer.wait_retired_for_test();
+}
+
+struct ReleaseFlush(Arc<writer::Writer>);
+
+impl Drop for ReleaseFlush {
+    fn drop(&mut self) {
+        self.0.release_flush_for_test();
+    }
 }
 
 fn read_record(rep: &LiveReporter, path: &Path) -> json::JsonValue {
@@ -97,6 +118,7 @@ fn model_load_reuses_the_opening_writer_through_device_release() {
     dev.live = Arc::new(LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false));
     dev.live.set_phase("loading", "opening device");
     let path = dev.live.path().unwrap().to_owned();
+    let writer = writer_of(&dev.live);
     let record = read_record(&dev.live, &path);
     assert_eq!(record.get("notes").unwrap().as_str(), Some("opening device"));
     let model = LiveReporter::for_device(Some(&dev), Path::new("models/example"));
@@ -105,7 +127,8 @@ fn model_load_reuses_the_opening_writer_through_device_release() {
     drop(model);
     assert!(path.is_file());
     drop(dev);
-    LiveReporter::wait_for_removal_for_test(&path);
+    writer.wait_retired_for_test();
+    assert!(!path.exists());
     fs::remove_dir(dir).unwrap();
 }
 
@@ -124,8 +147,9 @@ fn the_record_names_what_pictures_take_of_the_hosts_memory() {
     let part = r.get("host_ram").unwrap().get("parts").unwrap().get("pictures and clips of the requests").unwrap();
     assert!(part.get("gb").unwrap().as_f64().unwrap() >= 3.0);
     let path = live.path().unwrap().to_owned();
-    drop((held, live));
-    LiveReporter::wait_for_removal_for_test(&path);
+    drop(held);
+    drop_and_retire(live);
+    assert!(!path.exists());
     fs::remove_dir(dir).unwrap();
 }
 
@@ -152,8 +176,8 @@ fn device_owner_reports_completed_weight_chunks_and_retires_its_record() {
     progress.completed(2 << 30);
     let r = read_record(&live, &path);
     assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 3 GiB of weights"));
-    drop(live);
-    LiveReporter::wait_for_removal_for_test(&path);
+    drop_and_retire(live);
+    assert!(!path.exists());
     fs::remove_dir(dir).unwrap();
 }
 
@@ -222,6 +246,7 @@ fn record_carries_progress_and_the_oldest_running_operation() {
     let t_step = wall_now_s() - 0.002;
     rep.step(1, 0, 0);
     assert!(progress_at_s().unwrap() >= t_step, "a decode launch is progress");
+    drop_and_retire(rep);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -259,10 +284,12 @@ fn a_holder_record_of_another_owner_is_left_alone_and_refuses_the_device() {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
         rep.set_model("Qwen3.8-27B");
         rep.set_phase("loading", "opening device");
+        rep.flush_for_test();
         assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
         let why = lock_refusal_in(&root, Some(OWNER)).expect("another owner holds the card");
         assert!(why.contains("dev/first"), "{why}");
         assert_eq!(lock_refusal_in(&root, Some("dev/first")), None);
+        drop_and_retire(rep);
     }
     assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
     assert!(!root.join("log").exists() && !root.join("last_release").exists());
@@ -276,15 +303,18 @@ fn an_engine_that_ends_leaves_the_record_to_the_lock() {
     hold(&root, OWNER);
     let a = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
     a.flush_for_test();
+    let b_writer;
     {
         let b = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
+        b_writer = writer_of(&b);
         b.set_model("Qwen3-8B");
     }
     assert!(root.join("holder").exists());
     a.set_model("Qwen3.8-27B");
     a.flush_for_test();
     assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=Qwen3.8-27B"));
-    drop(a);
+    drop_and_retire(a);
+    b_writer.wait_retired_for_test();
     assert!(root.join("holder").exists());
     let _ = fs::remove_dir_all(&root);
 }
@@ -298,6 +328,8 @@ fn a_missing_or_stuck_record_is_never_written() {
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         rep.set_model("Qwen3.8-27B");
+        rep.flush_for_test();
+        drop_and_retire(rep);
     }
     assert!(!root.join("holder").exists());
     assert_eq!(lock_refusal_in(&root, Some(OWNER)), None);
@@ -307,6 +339,8 @@ fn a_missing_or_stuck_record_is_never_written() {
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         rep.set_model("Qwen3.8-27B");
+        rep.flush_for_test();
+        drop_and_retire(rep);
     }
     assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), stuck);
     let _ = fs::remove_dir_all(&root);
@@ -327,6 +361,8 @@ fn a_damaged_record_refuses_the_open_and_is_never_noted() {
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         rep.set_model("Qwen3.8-27B");
+        rep.flush_for_test();
+        drop_and_retire(rep);
     }
     assert_eq!(fs::read(root.join("holder")).unwrap(), bytes);
     let _ = fs::remove_dir_all(&root);
@@ -358,6 +394,8 @@ fn a_process_without_an_owner_owns_no_record() {
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, None, false);
         rep.set_model("Qwen3.8-27B");
+        rep.flush_for_test();
+        drop_and_retire(rep);
     }
     assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
     let _ = fs::remove_dir_all(&root);
@@ -413,6 +451,8 @@ fn the_note_keeps_every_other_line() {
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         rep.set_model("Qwen3.8-27B");
+        rep.flush_for_test();
+        drop_and_retire(rep);
     }
     let after = fs::read_to_string(root.join("holder")).unwrap();
     let kept = |t: &str| t.lines().filter(|l| !l.starts_with("note=") && !l.starts_with("progress=")).map(str::to_string).collect::<Vec<_>>();
@@ -439,6 +479,7 @@ fn the_note_is_written_only_under_the_tools_meta_lock() {
         rep.set_model("Qwen3-8B");
         rep.flush_for_test();
         assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=Qwen3-8B"));
+        drop_and_retire(rep);
     }
     fs::remove_file(root.join(".meta")).unwrap();
     hold(&root, OWNER);
@@ -447,6 +488,8 @@ fn the_note_is_written_only_under_the_tools_meta_lock() {
     {
         let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
         rep.set_model("Qwen3.8-27B");
+        rep.flush_for_test();
+        drop_and_retire(rep);
     }
     assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
     let _ = fs::remove_dir_all(&root);
@@ -517,9 +560,8 @@ fn device_child() {
     assert_eq!(copy.exists(), env::var("GAUDI_LIVE").as_deref() == Ok("1"));
     if copy.exists() { assert_eq!(fs::read(path).unwrap(), fs::read(&copy).unwrap()); }
     let path = path.to_owned();
-    drop(rep);
-    LiveReporter::wait_for_removal_for_test(&path);
-    LiveReporter::wait_for_removal_for_test(&copy);
+    drop_and_retire(rep);
+    assert!(!path.exists() && !copy.exists());
 }
 
 #[test]
@@ -554,7 +596,7 @@ fn joining_lanes_keep_decode_samples_count_all_first_tokens_and_model_the_batch(
     let pr = v.get("profile").unwrap();
     assert!(pr.get("hbm").unwrap().get("gbps").unwrap().as_f64().unwrap() > 0.0);
     assert_eq!(pr.get("prefill").unwrap().get("launches").unwrap().as_u64(), Some(1));
-    drop(rep);
+    drop_and_retire(rep);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -813,7 +855,7 @@ fn request_lifecycle_reports_prefill_progress_decode_rates_and_idle() {
     assert_eq!(u(&v, "gen_tokens"), Some(0));
     assert!(v.get("ttft_ms").unwrap().as_f64().is_none());
 
-    drop(rep);
+    drop_and_retire(rep);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1072,20 +1114,8 @@ fn engines_without_progress_reports_keep_the_base_protocol_fields() {
         "no launch marks, no profile block"
     );
     assert!(rep.profile_snapshot().is_none());
-    drop(rep);
+    drop_and_retire(rep);
     let _ = fs::remove_dir_all(&root);
-}
-
-/// Polls `cond` for up to 5 s: the writer thread writes shortly after it is woken.
-fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
-    let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(5) {
-        if cond() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    cond()
 }
 
 #[test]
@@ -1096,8 +1126,9 @@ fn startup_and_request_updates_are_written_by_the_worker() {
 
     let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
     let path = rep.path().unwrap().to_path_buf();
-    let writer = rep.shared.as_ref().unwrap().writer.as_ref().unwrap().clone();
-    assert!(wait_for(|| path.is_file()), "the worker publishes the first record");
+    let writer = writer_of(&rep);
+    writer.wait_flushes_for_test(1);
+    assert!(path.is_file(), "the worker publishes the first record");
     assert_ne!(writer.last_writer(), Some(me));
 
     // one whole request, every call of it on this thread
@@ -1110,23 +1141,19 @@ fn startup_and_request_updates_are_written_by_the_worker() {
     rep.end_request();
 
     // the newest state reaches the file, and it was not this thread that wrote it
-    let newest = || {
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return false;
-        };
-        let Ok(v) = json::parse_json(&raw) else {
-            return false;
-        };
-        v.get("model").and_then(|x| x.as_str()) == Some("Qwen3.8-27B")
-            && v.get("phase").and_then(|x| x.as_str()) == Some("idle")
-            && v.get("request_seq").and_then(|x| x.as_u64()) == Some(1)
-            && v.get("outcome").and_then(|x| x.as_str()) == Some("done")
-    };
-    assert!(wait_for(newest), "the writer thread writes the newest state");
+    let target = writer.requested_for_test();
+    writer.wait_completed_for_test(target);
+    let raw = fs::read_to_string(&path).unwrap();
+    let v = json::parse_json(&raw).expect("valid JSON record");
+    assert_eq!(v.get("model").and_then(|x| x.as_str()), Some("Qwen3.8-27B"));
+    assert_eq!(v.get("phase").and_then(|x| x.as_str()), Some("idle"));
+    assert_eq!(v.get("request_seq").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.get("outcome").and_then(|x| x.as_str()), Some("done"));
     assert_ne!(writer.last_writer(), Some(me), "a request's thread does no file write");
 
     drop(rep);
-    LiveReporter::wait_for_removal_for_test(&path);
+    writer.wait_retired_for_test();
+    assert!(!path.exists(), "the writer removed the record on drop");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1156,14 +1183,15 @@ fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state
     use std::sync::mpsc;
 
     let (root, dir) = stalled_metadata("stall-request");
-    let (opened, path) = mpsc::channel();
+    let (opened, path_and_writer) = mpsc::channel();
     let (begin, wait) = mpsc::channel();
     let (answered, answer) = mpsc::channel();
     let (stop, retire) = mpsc::channel();
     let writer_root = root.clone();
     let caller = thread::spawn(move || {
         let rep = LiveReporter::in_dir_as(&dir, &writer_root, Some(OWNER), false);
-        if opened.send(rep.path().unwrap().to_owned()).is_err() || wait.recv().is_err() {
+        let msg = (rep.path().unwrap().to_owned(), writer_of(&rep));
+        if opened.send(msg).is_err() || wait.recv().is_err() {
             return;
         }
         rep.begin_request(39, "K=0 BF16", "superseded");
@@ -1174,29 +1202,32 @@ fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state
         let _ = retire.recv();
     });
 
-    let started = path.recv_timeout(Duration::from_secs(2));
-    let Ok(path) = started else {
+    let started = path_and_writer.recv_timeout(writer::TEST_WATCHDOG);
+    let Ok((path, writer)) = started else {
         drop(begin);
         let _reader = read_metadata_fifo(&root);
         caller.join().unwrap();
         panic!("reporter construction waited for the destination");
     };
-    assert!(wait_for(|| path.is_file()), "the writer reached the slow destination");
+    writer.wait_path_writes_for_test(1);
     begin.send(()).unwrap();
-    let result = answer.recv_timeout(Duration::from_secs(2));
+    let result = answer.recv_timeout(writer::TEST_WATCHDOG);
     let old = fs::read_to_string(&path).unwrap();
+    let target = writer.requested_for_test();
     let _reader = read_metadata_fifo(&root);
     assert!(result.is_ok(), "the reporting caller waited for the destination");
     assert!(!old.contains(r#""request_seq":1"#), "the writer was still in its first write");
 
-    assert!(wait_for(|| {
-        fs::read_to_string(&path).is_ok_and(|s| {
-            s.contains(r#""outcome":"done""#) && s.contains(r#""gen_tokens":2"#)
-        })
-    }), "the final state was stranded after the destination recovered");
+    writer.wait_completed_for_test(target);
+    let final_raw = fs::read_to_string(&path).unwrap();
+    assert!(
+        final_raw.contains(r#""outcome":"done""#) && final_raw.contains(r#""gen_tokens":2"#),
+        "the final state was stranded after the destination recovered: {final_raw}"
+    );
     stop.send(()).unwrap();
     caller.join().unwrap();
-    assert!(wait_for(|| !path.exists()));
+    writer.wait_retired_for_test();
+    assert!(!path.exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1205,24 +1236,27 @@ fn a_stalled_destination_does_not_block_reporter_teardown() {
     use std::sync::mpsc;
 
     let (root, dir) = stalled_metadata("stall-drop");
-    let (opened, path) = mpsc::channel();
+    let (opened, path_and_writer) = mpsc::channel();
     let (stop, retire) = mpsc::channel();
     let (closed, done) = mpsc::channel();
     let writer_root = root.clone();
     let caller = thread::spawn(move || {
         let rep = LiveReporter::in_dir_as(&dir, &writer_root, Some(OWNER), true);
-        if opened.send(rep.path().unwrap().to_owned()).is_ok() && retire.recv().is_ok() {
+        let msg = (rep.path().unwrap().to_owned(), writer_of(&rep));
+        if opened.send(msg).is_ok() && retire.recv().is_ok() {
             rep.set_phase("closing", "device released");
             drop(rep);
             let _ = closed.send(());
         }
     });
 
-    let path = path.recv_timeout(Duration::from_secs(2));
-    let result = if let Ok(path) = &path {
-        assert!(wait_for(|| path.is_file()));
+    let started = path_and_writer.recv_timeout(writer::TEST_WATCHDOG);
+    let result = if let Ok((_, writer)) = &started {
+        writer.wait_path_writes_for_test(1);
         stop.send(()).unwrap();
-        done.recv_timeout(Duration::from_millis(250))
+        // The FIFO has no reader yet, so the writer stays blocked until `read_metadata_fifo`
+        // below; returning before then proves teardown detached rather than waiting for I/O.
+        done.recv_timeout(writer::TEST_WATCHDOG)
     } else {
         drop(stop);
         Err(mpsc::RecvTimeoutError::Timeout)
@@ -1230,8 +1264,9 @@ fn a_stalled_destination_does_not_block_reporter_teardown() {
     let _reader = read_metadata_fifo(&root);
     caller.join().unwrap();
     assert!(result.is_ok(), "reporter teardown waited for the blocked writer");
-    let path = path.unwrap();
-    assert!(wait_for(|| !path.exists()), "the writer never removed the closed record");
+    let (path, writer) = started.unwrap();
+    writer.wait_retired_for_test();
+    assert!(!path.exists(), "the writer never removed the closed record");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1250,19 +1285,22 @@ fn a_detached_writer_removes_the_hbm_sidecar_before_releasing_the_owner() {
     let rep = LiveReporter {
         worker: Some(gaudium_base::threads::spawn(move || run.run())),
         shared: Some(Arc::new(Shared {
-            state, writer: Some(w), sink: Mutex::new(None), model: Mutex::new(None), meter: Mutex::new(None),
+            state, writer: Some(Arc::clone(&w)), sink: Mutex::new(None), model: Mutex::new(None), meter: Mutex::new(None),
         })),
     };
     rep.set_hbm_bytes(5, 0, 0, 0, 0);
     rep.flush_for_test();
     assert!(shm.is_file());
+    let before = w.path_writes_for_test();
     block_metadata(&root);
     rep.set_phase("closing", "test cleanup");
-    assert!(wait_for(|| fs::read_to_string(&path).is_ok_and(|s| s.contains("test cleanup"))));
+    w.wait_path_writes_for_test(before + 1);
+    assert!(fs::read_to_string(&path).unwrap().contains("test cleanup"));
     drop(rep);
     let removed_at_drop = !shm.exists();
     let _reader = read_metadata_fifo(&root);
-    LiveReporter::wait_for_removal_for_test(&path);
+    w.wait_retired_for_test();
+    assert!(!path.exists());
     assert!(removed_at_drop && !shm.exists(), "the old sidecar outlived its opener");
     fs::remove_dir_all(root).unwrap();
 }
@@ -1273,40 +1311,47 @@ fn the_writer_recovers_a_poisoned_state_and_removes_the_record() {
     let rep = LiveReporter::in_dir(&dir, "engine", "test", "engine", true);
     rep.flush_for_test();
     let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
+    let before = writer.flushes_for_test();
     let state = Arc::clone(&rep.shared.as_ref().unwrap().state);
     assert!(thread::spawn(move || {
         let mut s = state.lock().unwrap();
         s.model = "poisoned state".into();
         panic!("made-up state owner panic");
     }).join().is_err());
-    assert!(wait_for(|| fs::read_to_string(&path).is_ok_and(|s| s.contains("poisoned state"))));
+    writer.wait_flushes_for_test(before + 1);
+    assert!(fs::read_to_string(&path).unwrap().contains("poisoned state"));
     drop(rep);
-    LiveReporter::wait_for_removal_for_test(&path);
+    writer.wait_retired_for_test();
+    assert!(!path.exists());
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn a_panicked_writer_removes_its_record_and_the_replacement_can_publish() {
     let (root, dir) = lock_root("poison-writer");
-    let rep = LiveReporter::in_dir(&dir, "engine", "test", "engine", true);
+    let mut rep = LiveReporter::in_dir(&dir, "engine", "test", "engine", true);
     rep.flush_for_test();
     let path = rep.path().unwrap().to_owned();
     // Keep the first writer's gate alive and poisoned for the replacement to take.
     let _gate = writer::record_gate(&path);
-    let w = Arc::clone(rep.shared.as_ref().unwrap().writer.as_ref().unwrap());
+    let w = writer_of(&rep);
+    let w_poison = Arc::clone(&w);
     assert!(thread::spawn(move || {
-        let _last = w.last_writer.lock().unwrap();
+        let _last = w_poison.last_writer.lock().unwrap();
         panic!("made-up writer failure");
     }).join().is_err());
     rep.set_model("wake panicking writer");
-    assert!(wait_for(|| rep.worker.as_ref().unwrap().is_finished()));
+    w.wait_retired_for_test();
+    assert!(threads::wait(rep.worker.take().unwrap()).is_err());
     assert!(!path.exists(), "the panicked writer left its record");
 
     let next = LiveReporter::in_dir(&dir, "engine", "test", "engine", true);
     next.set_model("replacement");
     assert_eq!(read_record(&next, &path).get("model").unwrap().as_str(), Some("replacement"));
-    drop((rep, next));
-    LiveReporter::wait_for_removal_for_test(&path);
+    drop(rep);
+    drop_and_retire(next);
+    assert!(!path.exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1316,10 +1361,13 @@ fn stalled_exit_child() {
     let Some(root) = env::var_os("GAUDIUM_TEST_STALLED_EXIT").map(PathBuf::from) else { return };
     let rep = LiveReporter::in_dir_as(&root.join("live"), &root, Some(OWNER), true);
     let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
     rep.flush_for_test();
+    let before = writer.path_writes_for_test();
     block_metadata(&root);
     rep.set_phase("closing", "blocked child");
-    assert!(wait_for(|| fs::read_to_string(&path).is_ok_and(|s| s.contains("blocked child"))));
+    writer.wait_path_writes_for_test(before + 1);
+    assert!(fs::read_to_string(&path).unwrap().contains("blocked child"));
     drop(rep);
 }
 
@@ -1332,7 +1380,17 @@ fn a_blocked_writer_does_not_hold_the_process_open() {
         .env("GAUDIUM_TEST_STALLED_EXIT", &root)
         .stdout(std::process::Stdio::piped())
         .spawn().unwrap();
-    if !wait_for(|| child.try_wait().unwrap().is_some()) {
+    let start = Instant::now();
+    let exited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if start.elapsed() >= writer::TEST_WATCHDOG {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if !exited {
         let _ = child.kill();
         let _ = child.wait();
         panic!("the child waited for the blocked writer");
@@ -1353,22 +1411,199 @@ fn a_blocked_writer_does_not_hold_the_process_open() {
 
 #[test]
 fn a_forced_write_still_waiting_at_drop_is_written_first() {
-    let root = env::temp_dir().join(format!("gaudium_live_drop_{}", std::process::id()));
+    use writer::{configure_next_writer_for_test, TestDropMode, TestEvent, TestWriterConfig};
+
+    let (root, dir) = lock_root("drop");
+
+    // 1. Healthy (non-detached) drop: hold the worker after its initial flush, queue a forced
+    //    update, confirm stop is requested while that write is still pending, then release and
+    //    verify from events that both the JSON record and the holder note are published strictly
+    //    before cleanup unlinks the record. Neither the pause nor Drop uses a clock to choose
+    //    the branch.
+    hold(&root, OWNER);
+    let model = "Qwen3.8-27B-pending";
+    configure_next_writer_for_test(TestWriterConfig {
+        hold_after_flush: true,
+        drop_mode: TestDropMode::WaitForWorker,
+    });
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
+    let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
+    let _release = ReleaseFlush(Arc::clone(&writer));
+
+    writer.wait_until_held_after_flush_for_test();
+    assert!(
+        !fs::read_to_string(root.join("holder")).unwrap().contains(model),
+        "initial flush unexpectedly saw the later model"
+    );
+
+    rep.set_model(model);
+    assert_eq!(writer.pending_for_test(), 1, "forced write must be pending before drop");
+
+    let dropper = thread::spawn(move || drop(rep));
+    writer.wait_until_stop_requested_for_test();
+    assert_eq!(writer.pending_for_test(), 1, "forced write must still be pending when stop is requested");
+
+    writer.release_flush_for_test();
+    dropper.join().unwrap();
+    writer.wait_retired_for_test();
+
+    let events = writer.events_for_test();
+    let published_at = events.iter().position(|ev| {
+        matches!(
+            ev,
+            TestEvent::Published {
+                record_json: Some(json),
+                holder_text: Some(holder),
+                detached: false,
+            } if json.contains(model) && holder.contains(&format!("note={model} "))
+        )
+    });
+    let cleaned_at = events.iter().position(|ev| {
+        matches!(ev, TestEvent::CleaningUp { record_existed: true })
+    });
+    assert!(
+        matches!((published_at, cleaned_at), (Some(p), Some(c)) if p < c),
+        "expected pending forced write and holder note to publish before cleanup: {events:?}"
+    );
+    assert!(
+        fs::read_to_string(root.join("holder")).unwrap().contains(&format!("note={model} ")),
+        "holder record missed the pending note"
+    );
+    assert!(!path.exists(), "cleanup must unlink the record after publishing");
+
+    // 2. Detached drop (selected by event while the worker is paused): Drop detaches without
+    //    waiting on a clock, and once released the worker still publishes the pending JSON
+    //    record before cleanup while leaving the holder file untouched after detach.
+    hold(&root, OWNER);
+    let detached_model = "Qwen3.8-27B-detached";
+    configure_next_writer_for_test(TestWriterConfig {
+        hold_after_flush: true,
+        drop_mode: TestDropMode::DetachWhileRunning,
+    });
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
+    let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
+    let _release_detached = ReleaseFlush(Arc::clone(&writer));
+
+    writer.wait_until_held_after_flush_for_test();
+    rep.set_model(detached_model);
+    assert_eq!(writer.pending_for_test(), 1, "forced write must be pending before detached drop");
+
+    drop(rep);
+    assert!(writer.is_detached_for_test(), "drop must have detached while the worker was paused");
+    assert_eq!(writer.pending_for_test(), 1, "forced write must still be pending after detach");
+
+    writer.release_flush_for_test();
+    writer.wait_retired_for_test();
+
+    let events = writer.events_for_test();
+    let published_at = events.iter().position(|ev| {
+        matches!(
+            ev,
+            TestEvent::Published {
+                record_json: Some(json),
+                detached: true,
+                ..
+            } if json.contains(detached_model)
+        )
+    });
+    let cleaned_at = events.iter().position(|ev| {
+        matches!(ev, TestEvent::CleaningUp { record_existed: true })
+    });
+    assert!(
+        matches!((published_at, cleaned_at), (Some(p), Some(c)) if p < c),
+        "expected detached worker to still publish pending JSON before cleanup: {events:?}"
+    );
+    assert!(
+        !fs::read_to_string(root.join("holder")).unwrap().contains(detached_model),
+        "detached worker must not touch the holder record after detach"
+    );
+    assert!(!path.exists(), "detached worker must still unlink its record");
+
     let _ = fs::remove_dir_all(&root);
-    let dir = root.join("live");
-    fs::create_dir_all(&dir).unwrap();
-    for i in 0..20 {
-        hold(&root, OWNER);
-        let model = format!("Qwen3.8-27B-{i}");
-        let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
-        let path = rep.path().unwrap().to_owned();
-        rep.set_model(model.clone());
-        drop(rep);
-        assert!(wait_for(|| {
-            fs::read_to_string(root.join("holder")).is_ok_and(|h| h.contains(&format!("note={model} ")))
-        }), "the worker did not publish the pending note");
-        LiveReporter::wait_for_removal_for_test(&path);
-    }
+}
+
+#[test]
+fn the_writer_recovers_a_poisoned_mailbox_and_publishes_the_pending_write() {
+    use writer::{configure_next_writer_for_test, TestDropMode, TestEvent, TestWriterConfig};
+
+    let (root, dir) = lock_root("poison-mailbox");
+
+    // 1. Poison `wake` while the worker is paused right before reacquiring it after a flush,
+    //    then queue a forced update and drop: stop, request, and run must all recover the
+    //    poisoned mailbox, publish the pending update before cleanup, and unlink the record.
+    hold(&root, OWNER);
+    let model = "Qwen3.8-27B-poison-mailbox";
+    configure_next_writer_for_test(TestWriterConfig {
+        hold_after_flush: true,
+        drop_mode: TestDropMode::WaitForWorker,
+    });
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
+    let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
+    let _release = ReleaseFlush(Arc::clone(&writer));
+
+    writer.wait_until_held_after_flush_for_test();
+    writer.poison_wake_for_test();
+
+    rep.set_model(model);
+    assert_eq!(writer.pending_for_test(), 1, "forced write must be queued on poisoned mailbox");
+
+    let dropper = thread::spawn(move || drop(rep));
+    writer.wait_until_stop_requested_for_test();
+    assert_eq!(writer.pending_for_test(), 1, "forced write must stay pending until worker resumes");
+
+    writer.release_flush_for_test();
+    dropper.join().unwrap();
+    writer.wait_retired_for_test();
+
+    let events = writer.events_for_test();
+    let published_at = events.iter().position(|ev| {
+        matches!(
+            ev,
+            TestEvent::Published {
+                record_json: Some(json),
+                holder_text: Some(holder),
+                detached: false,
+            } if json.contains(model) && holder.contains(&format!("note={model} "))
+        )
+    });
+    let cleaned_at = events.iter().position(|ev| {
+        matches!(ev, TestEvent::CleaningUp { record_existed: true })
+    });
+    assert!(
+        matches!((published_at, cleaned_at), (Some(p), Some(c)) if p < c),
+        "expected poisoned mailbox writer to publish pending update before cleanup: {events:?}"
+    );
+    assert!(
+        fs::read_to_string(root.join("holder")).unwrap().contains(&format!("note={model} ")),
+        "holder record missed the update after mailbox poison"
+    );
+    assert!(!path.exists(), "cleanup must unlink the record after mailbox poison");
+
+    // 2. Poison `wake` while the worker is already waiting in `changed.wait_timeout`, then queue
+    //    a forced update and retire cleanly.
+    hold(&root, OWNER);
+    let idle_model = "Qwen3.8-27B-poison-idle";
+    configure_next_writer_for_test(TestWriterConfig {
+        hold_after_flush: false,
+        drop_mode: TestDropMode::WaitForWorker,
+    });
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
+    let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    writer.poison_wake_for_test();
+
+    rep.set_model(idle_model);
+    let target = writer.requested_for_test();
+    writer.wait_completed_for_test(target);
+    assert!(fs::read_to_string(&path).unwrap().contains(idle_model));
+    assert!(fs::read_to_string(root.join("holder")).unwrap().contains(&format!("note={idle_model} ")));
+    drop_and_retire(rep);
+    assert!(!path.exists(), "idle poisoned-mailbox writer must unlink its record");
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1416,6 +1651,6 @@ fn step_timed_with_records_busy_pct_and_clamps_queue_ahead() {
         .expect("busy_pct");
     assert!(dev_ms > 0.0 && dev_ms <= step_ms + 0.05, "dev_ms={dev_ms} step_ms={step_ms}");
     assert!(busy_pct > 0.0 && busy_pct <= 100.0, "busy_pct={busy_pct}");
-    drop(rep);
+    drop_and_retire(rep);
     let _ = fs::remove_dir_all(&root);
 }

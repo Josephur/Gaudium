@@ -9,17 +9,16 @@ Opt-in and off by default. Without the flag nothing changes: no extra buffer, th
 
 For Qwen4 Direct-SCAL, follow the [NIC profile and active readout
 example](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). It uses
-the Reports token schedule and adds synchronous work. For Wave, use
-the process flags below.
+the Reports token schedule and adds synchronous work.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.json --serve ...
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.json --generate ...   # prints a summary per request
+gaudium --mind-reader probes.json --serve --model <dir> --direct-nic <profile dir> ...
+gaudium --mind-reader probes.json --generate --model <dir> --direct-nic <profile dir> ...   # prints a summary per request
 ```
 
 | Option | Meaning |
 |---|---|
-| `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model it was made for (needs `--nic-firmware`); taken before the mode |
+| `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model it was made for (needs `--direct-nic`, or `--q4-direct-nic` for Qwen4); taken before the mode |
 | `--mind-reader <model id>=<probes file>` | give the model `<model id>` probes of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it has the mind reader off and `/props` says why |
 | `--mind-reader` or `--mind-reader auto` | no file: every Direct-SCAL model makes its own probes at its first load and keeps them beside the model ("Automatic probes" below) |
 | `--mind-reader <model id>=auto` | the same for one model (repeatable; other models may name files) |
@@ -30,7 +29,7 @@ server decides which those are from each checkpoint before it plans the model's 
 
 - the file does not fit (another row length, or a layer the model does not have), or it records that it was
   calibrated for another checkpoint or precision: a one-lane Direct-SCAL model makes its own probes at its first
-  load, as with `auto`, and the start log says which model and why. A Wave model runs without the mind reader;
+  load, as with `auto`, and the start log says which model and why;
 - a file made by hand records no checkpoint and is taken wherever it fits;
 - a file named for one model (`<model id>=<file>`) is never replaced. If it does not fit, the mind reader is
   off for that model.
@@ -106,8 +105,19 @@ The repository holds no probes file: it is made from captures of the model it is
 1. Write the prompts: `tools/nic_insight/make_prompts.py <dir>`.
 2. Capture hidden states on the card, once without and once with reasoning (no firmware needed):
    `gaudium --tap-capture <dir> --tap-capture-tensors L23_out,L35_out,L47_out,L59_out --generate --chat --spec dspine ...`
-   with every prompt. The capture file holds, per accepted token, the layers' rows and the log-probability of
-   the token the verify step chose. The capture slows decode; the tokens are those of a run without it.
+   with every prompt. The capture file (`GDMTAPS1`) holds, per committed decode token, the layers' rows and
+   the unmasked selected-token log-probability `ln p(tok_out)` (computed after model soft-cap and model
+   suppression, before any request-level bias, penalties, or grammar: whole-row temperature-1 softmax for
+   unmasked greedy `temperature <= 0`, and tempered `1 / T` support-truncated softmax for unmasked sampled
+   `temperature > 0` — the same unmasked definition NemoChonk Synapse captures use). Rows where no
+   probability was recorded (such as NemoChonk Direct today) or where a request mask (penalties,
+   `logit_bias`, or grammar) was active store `NaN`, so masked rows are never mixed with unmasked rows
+   without a mark and `train_probes.py` skips them (`tools/draft_distill/data.py` keeps the `float32`
+   column, including `NaN`, verbatim). By contrast, HTTP/CLI API `logprobs` always reports the post-mask distribution the sampler drew from: it agrees bit-for-bit (`logprob as f32`) with `GDMTAPS1`
+   for unmasked greedy and unmasked seeded requests, while masked requests keep their post-mask API values
+   and write `NaN` to the capture. The capture slows decode (on Gemma 4 Direct it downloads committed logits
+   rows to host and runs a vocabulary-wide log-probability pass, which is logged once at startup); the
+   tokens are those of a run without it.
 3. Train on the CPU (numpy only, a few minutes):
    `train_probes.py --model <model dir> --prompts <prompt dir> --out probes.json --report report.md --uncertain-below 0.9 <capture dir> ...`
 
@@ -227,34 +237,24 @@ same rows" scores an older file on the held-out rows of the calibration above it
 
 ## How it works
 
-- **No compiled graph changes.** A layer's output rows (`L<l>_out`) are a tensor every decode step already
-  writes into its own buffer. The engine gives that tensor three more buffers and has the steps write the
-  four in turn, so a step's rows stay readable while the next steps run. Recipes and their cache entries are
-  those of an engine without the flag, except on Qwen4-MoE (below) and in the batched lane steps of Inkling 2
-  and Gemma 4, which keep their tapped tensors in buffers of their own (Inkling 2's is a recipe of its own;
-  `docs/context-radar.md`, "How it works"). On Inkling 2 the probes read the output rows of an application
+- **The model computes nothing more.** A layer's output rows (`L<l>_out`) are kept until they have been read
+  (`docs/context-radar.md`, "How it works"). On Inkling 2 the probes read the output rows of an application
   of the looped trunk (`A<a>_out`; the probes file's `layer` is the application's number).
 - **Qwen4-MoE.** Its row is a layer's whole hyper-connection residual (`L<l>_R_out`: four streams of the
   hidden size, 8,192 BF16 values on the 35B-A3B, which is the firmware's limit), not one stream or the
   streams' mean: a linear probe over the four streams can weigh them as it likes, so it separates at least as
-  well as either. That tensor is a compiler intermediate in the decode graphs; a load with the mind reader
-  makes it persistent (`docs/context-radar.md`, "Qwen4-MoE"). Probes for it are trained from a
+  well as either. Probes for it are trained from a
   `--tap-capture` of the layer's output as for any model, by the model's own name
   (`--tap-capture-tensors L31_R_out`); `tools/nic_insight/train_probes.py` reads the name from the capture.
 - **The probes' rows** are written once at load to a small device buffer (one byte per weight; 40 KiB for
   eight probes of the 27B) that is in the memory plan.
 - **Per step.** After a step is collected and its tokens are handed over, the engine sends the core the rows
-  of the tokens it handed over (a step's accepted rows past the request's token limit, after its end-of-text
-  token or where the circuit breaker stopped it give no readout, and so do the rows of one step past the
-  firmware's 32, which only a step that accepts more than 32 tokens has: the panel shows "no value yet" for
-  those tokens); the core turns each hidden state into fixed point and multiplies it with every probe's row. The engine never waits: the
-  report is a channel send, and a step's values are dropped and counted when the launch that writes its
-  buffer again had been made before the core finished reading (`docs/context-radar.md`, "Scores").
-- **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): every
-  engine whose step taps are described (the Qwen3, Qwen4-MoE, Gemma 4 and Inkling 2 engines;
-  no family is pending today): every decode loop of one stream, drafters, trees and prompt lookup included, and the lanes' batched
-  steps (`--parallel` above 1), where each lane's request gets the values of its own rows. A model that
-  cannot take it (a pending engine, probes made for another shape, no probes file for it) is handled as for
+  of the tokens it handed over, at most 32 for a step. The core turns each hidden state into fixed point and
+  multiplies it with every probe's row. With several lanes no lane waits for the core, and a readout that comes
+  too late is dropped (`docs/context-radar.md`, "Scores").
+- **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): on every model
+  family and with every drafter; on several lanes each request gets the values of its own rows. A model that
+  cannot take it (probes made for another shape, no probes file for it) is handled as for
   the radar: on a server of several models it loads with the mind reader off and `/props` says why
   (`"mind_reader": {"enabled": false, "unavailable": "<why>"}`), while a process that serves that model alone
   refuses the load with the message. A probes file that cannot be read fails the start. The readouts cover

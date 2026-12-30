@@ -29,6 +29,10 @@ change, and this is not a stable release.
   compiler and header, so the archive has their sources and you build them once with your SDK
   installation.
 
+- **What a model start needs besides:** a grant for the card, the scheduler configuration and, for some
+  models, Gaudium's own firmware. **A machine of your own cannot run a model with this archive yet**
+  (<https://github.com/Josephur/Gaudium/issues/1132>). `docs/upgrading.md` lists every part.
+
 ## Requirements
 
 - A host with an Intel Gaudi 2 card.
@@ -44,9 +48,8 @@ change, and this is not a stable release.
 - **Linux kernel 6.8+:** boot with `iommu=pt` (`intel_iommu=on` or `amd_iommu=on`) so Gaudi 2's
   host-resident PMMU page tables (`hl_mmu_hr_init`) use an `identity` IOMMU domain rather than a
   translated `DMA`/`DMA-FQ` domain (see `docs/host-tuning.md`).
-- **Containers and RDMA verbs:** unless `--no-comm-layer` is passed, SynapseAI initializes
-  HCCL/RDMA verbs (`/dev/infiniband/uverbs*`) at `synDeviceAcquire` even for single-card runs.
-  Expose `/dev/infiniband` into containers (or pass `--no-comm-layer` for single-card inference).
+- **Containers:** expose `/dev/accel`. Inference needs no RDMA verbs. The card tests, such as
+  `--hpu-smoke`, open `/dev/infiniband/uverbs*` unless `--no-comm-layer` is passed before them.
 - A model checkpoint directory (see "Status" in `README.md` for the supported models).
 
 ## Install
@@ -60,7 +63,8 @@ cd @NAME@
 make -C kernels -j"$(nproc)"
 ```
 
-Build the kernels again after installing another SDK release.
+Build the kernels again after installing another SDK release and for every version of Gaudium.
+Coming from an older version? `docs/upgrading.md` lists the options that changed and the way back.
 
 ## Run
 
@@ -94,7 +98,7 @@ bin/gaudium --serve ... --tls-cert <dir>/server.crt --tls-key <dir>/server.key
 kind of device (once per device). For a new name or address later, run it again with
 `--cert-overwrite`: the devices need nothing new. `docs/mcp-proxy-https.md` has the details.
 
-The engine loads `libSynapse.so` from `/usr/lib/habanalabs/` or the loader's search path
+The card tests (`--hpu-smoke` and others) load `libSynapse.so` from `/usr/lib/habanalabs/` or the loader's search path
 (set `GAUDIUM_SYNAPSE_LIB` to use another file). Only one process may open the card at a time.
 Always stop Gaudium cleanly with `SIGTERM` (`Ctrl-C` / `systemctl stop`) rather than `SIGKILL`
 (`kill -9` / `docker rm -f`): force-killing during `habanalabs` teardown can wedge a process in

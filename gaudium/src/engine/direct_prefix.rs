@@ -1361,7 +1361,7 @@ pub(crate) fn note(line: String) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     last.retain(|(t, _)| t.elapsed().as_secs() < 60);
     if !last.iter().any(|(_, l)| *l == line) {
-        eprintln!("{line}");
+        crate::log_behind!("{line}");
         last.push((Instant::now(), line));
     }
 }
@@ -1868,11 +1868,11 @@ impl Snapshots {
             Ok(line) => {
                 self.table.restore_done(rows / tile);
                 self.came = true;
-                eprintln!("[gaudium] saved prompts: {line}");
+                crate::log_behind!("[gaudium] saved prompts: {line}");
                 Ok(Some((rows + 1, rows + 1)))
             }
             Err(Fault::File(why) | Fault::Slow(why)) => {
-                eprintln!("[gaudium] saved prompts: {rows} rows not restored, the prompt is read from row {own}: {why}");
+                crate::log_behind!("[gaudium] saved prompts: {rows} rows not restored, the prompt is read from row {own}: {why}");
                 Ok(None)
             }
             Err(Fault::Card(why)) => {

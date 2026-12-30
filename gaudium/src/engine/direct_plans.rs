@@ -34,11 +34,14 @@ impl<T: Clone> Plans<T> {
 
 /// What a plan of `cfg` is made of: the configuration without what belongs to one load of it (its
 /// stop, its teardown error, the host memory other prompts hold then), the features on the NIC
-/// cores, the size of the card's memory, and the state of every file of the checkpoint, the drafter
+/// cores, whether the process serves other models too (a feature this one lacks is left off beside
+/// them and refused alone), the size of the card's memory, and the state of every file of the checkpoint, the drafter
 /// and the kernels, of the probes and of `files`. The memory that is free on the card is no part of
 /// a plan: each load asks for it when it opens the card (`direct_hbm::check_free`).
+// TODO(rusty-bends-overhaul): a plan made beside other models is never handed to a load that is alone.
 pub(crate) fn made_of(cfg: &EngineConfig, files: &[PathBuf]) -> String {
-    made_on(cfg, files, &format!("{:?} {:?}", crate::nic::options::get(), super::direct_hbm::limit_opt_for(cfg)))
+    use crate::nic::options;
+    made_on(cfg, files, &format!("{:?} {} {:?}", options::get(), options::several_models(), super::direct_hbm::limit_opt_for(cfg)))
 }
 
 // TODO(rusty-bends-overhaul): no field left out here changes a plan.
@@ -97,6 +100,18 @@ fn a_load_asks_for_the_plan_of_the_start() {
     let start = EngineConfig::new("/m".into(), "/k".into());
     let load = EngineConfig { teardown_err: Some(Default::default()), ple_prefix_reserve: Some(1), cache_ram_asked: true, ..start.clone() };
     assert_eq!(made_of(&load, &[]), made_of(&start, &[]));
+}
+
+#[test]
+fn a_plan_made_beside_other_models_is_not_the_plan_of_a_model_alone() {
+    use crate::nic::options;
+    let cfg = EngineConfig::new("/m".into(), "/k".into());
+    let of = |several| options::planned_apart(|| {
+        options::set_several_models(several);
+        made_of(&cfg, &[])
+    });
+    assert_ne!(of(true), of(false));
+    assert_eq!(of(true), of(true));
 }
 
 /// A plan is never handed out after the settings, a file of the checkpoint, the kernels of the

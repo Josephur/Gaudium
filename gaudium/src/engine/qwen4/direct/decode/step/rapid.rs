@@ -29,6 +29,7 @@ fn load(c: &Config) -> Result<(ModelSpec, Load, EngineConfig)> {
         vision: None,
         remote: None,
         taps: None,
+        capture: None,
         prefix_slots: cfg.prefix_slots,
         store: None,
         stats: Default::default(),

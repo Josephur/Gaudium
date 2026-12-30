@@ -964,7 +964,7 @@ impl HostTier {
         store.stats_mut().late_saves += 1;
         self.cache.publish(&store);
         if self.verbose {
-            eprintln!("[cache-ram] the held prompt is not saved whole: reading it again is as fast as waiting for it longer");
+            crate::log_behind!("[cache-ram] the held prompt is not saved whole: reading it again is as fast as waiting for it longer");
         }
     }
 
@@ -1011,7 +1011,7 @@ impl HostTier {
         lost.truncate(LOST - 1);
         lost.push_front(Lost { ids, digest });
         if self.verbose {
-            eprintln!(
+            crate::log_behind!(
                 "[cache-ram] a prompt of {rows} rows left the card unsaved: saving it is {:.1} MiB at {:.2} GiB/s, reading it again takes about {:.1} s; {}",
                 self.copy_bytes(rows) as f64 / (1u64 << 20) as f64,
                 self.rates.to_host as f64 / (1u64 << 30) as f64,
@@ -1138,6 +1138,7 @@ impl HostTier {
         all.commands += st.commands;
         all.wall_s += st.wall_s;
         all.sum_s += st.sum_s;
+        all.wait_s += st.wait_s;
         Ok(())
     }
 
@@ -1363,7 +1364,7 @@ impl HostTier {
                 self.note_rate(false, &st);
                 (self.last.restore_ms, self.last.restore_bytes) = (ms, st.bytes);
                 if self.verbose {
-                    eprintln!("[cache-ram] entry {}: {:.1} MiB came back in {ms:.0} ms, and reading its {gained} rows takes no longer: the prompt is read from its start", found.entry, st.bytes as f64 / (1u64 << 20) as f64);
+                    crate::log_behind!("[cache-ram] entry {}: {:.1} MiB came back in {ms:.0} ms, and reading its {gained} rows takes no longer: the prompt is read from its start", found.entry, st.bytes as f64 / (1u64 << 20) as f64);
                 }
                 self.torn(table);
                 Ok(None)
@@ -1387,6 +1388,7 @@ impl HostTier {
                     st.bytes += back.bytes;
                     st.wall_s += back.wall_s;
                     st.sum_s += back.sum_s;
+                    st.wait_s += back.wait_s;
                 }
                 let s = store.stats_mut();
                 s.restores += 1;
@@ -1399,8 +1401,8 @@ impl HostTier {
                 self.last.restore_bytes = st.bytes;
                 self.last.restore_rows = gained;
                 if self.verbose {
-                    eprintln!(
-                        "[cache-ram] restored entry {}: resume at row {} ({} of {} tiles copied last, {:.1} MiB in {:.1} ms, {:.2} GiB/s, {:.0} ms of thread time for checksums; the device alone offered row {})",
+                    crate::log_behind!(
+                        "[cache-ram] restored entry {}: resume at row {} ({} of {} tiles copied last, {:.1} MiB in {:.1} ms, {:.2} GiB/s, {:.0} ms of thread time for checksums, {:.0} ms in transfers; the device alone offered row {})",
                         found.entry,
                         found.pos,
                         copy_tiles.len(),
@@ -1409,6 +1411,7 @@ impl HostTier {
                         ms,
                         st.rate() as f64 / (1u64 << 30) as f64,
                         st.sum_s * 1e3,
+                        st.wait_s * 1e3,
                         peek.resume,
                     );
                 }
@@ -1796,7 +1799,7 @@ impl HostTier {
         if self.verbose && !sliced && (rep.bytes > 0 || !rep.complete) {
             // (with the slices before this one)
             let (bytes, ms, sum_ms) = (self.ahead.bytes + rep.bytes, self.ahead.ms + rep.ms, self.ahead.sum_ms + rep.sum_ms);
-            eprintln!(
+            crate::log_behind!(
                 "[cache-ram] saved into entry {entry}: {} rows, {} kept position(s){}; {:.1} MiB copied in {:.1} ms ({:.2} GiB/s, {:.0} ms of thread time for checksums){}; the cache holds {:.2} of {:.2} GiB in {} entr{}",
                 pc_boundary(store.tiles_of(entry), tile),
                 store.states_of(entry).len(),
@@ -4121,10 +4124,10 @@ mod tests {
     #[test]
     fn today_s_tuning_values() {
         // pinned here, not in a law: each may change with measurements
-        use crate::synapse::xfer::{COPY_THREADS, RING_BUFS, RING_BUF_BYTES, SAVE_THREADS};
+        use crate::synapse::xfer::{COPY_THREADS, RING_BUFS, RING_BUF_BYTES};
         assert_eq!(IDLE_GRACE, std::time::Duration::from_millis(30));
         assert_eq!((RING_BUFS, RING_BUF_BYTES), (4, 64 << 20));
-        assert_eq!((COPY_THREADS, SAVE_THREADS), (2, 6));
+        assert_eq!(COPY_THREADS, 2);
         assert_eq!(
             (ROUND_TILES, RATE_MIN_BYTES, CALIBRATE_BYTES),
             (64, 32 << 20, 128 << 20)

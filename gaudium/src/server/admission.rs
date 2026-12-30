@@ -5,39 +5,71 @@ use super::*;
 /// The host-RAM tier's store of a server with this configuration (`None`: off): its budget
 /// from `--cache-ram`, or the default share of the host memory available now, checked against
 /// what the host and its control groups can give beside what a loaded engine takes for its
-/// copies (the pinned transfer ring, and the buffer of its first copies at each load). A
-/// budget that was asked for and cannot be honoured is an error with the numbers. This is the
-/// plan; each of those allocations is asked for again when it is made
-/// (`hostmem::Admitted`).
+/// copies (the pinned transfer ring, the buffers it keeps between two copies, and the buffer of
+/// its first copies at each load), on every card of a model that is loaded on several. A budget
+/// that was asked for and cannot be honoured is an error with the numbers. This is the plan; the
+/// ring, the first copies and the store are asked for again when they are made (`hostmem::Admitted`).
 pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::SharedCache>>, String> {
-    use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
     if cfg.prefix_slots == 0 {
         if cfg.cache_ram_bytes.is_some_and(|b| b > 0) {
             eprintln!("[server] cache-ram: off (--prefix-cache 0: no engine keeps a position to resume a prefill from)");
         }
         return Ok(None);
     }
-    let ring = XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES);
-    let first_copies = crate::engine::qwen3::host_tier::first_copies_bytes();
+    let copies = CopyMemory::of(cfg);
     let mem = crate::hostmem::HostMemory::read();
-    let (budget, how) =
-        crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, ring + first_copies, &mem)?;
+    let (budget, how) = crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, copies.bytes(), &mem)?;
+    let CopyMemory { ring, kept, first_copies, cards } = copies;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if budget == 0 {
         eprintln!("[server] cache-ram: {how}");
         return Ok(None);
     }
     eprintln!(
-        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers while a model is loaded and {} MiB for the first copies at each load",
+        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers and {} MiB of ordinary ones while a model is loaded and {} MiB for the first copies at each load{}",
         gib(budget),
         ring >> 20,
+        kept >> 20,
         first_copies >> 20,
+        if cards > 1 { format!(", each on {cards} cards") } else { String::new() },
     );
     // a budget the operator named stays theirs when a limit stops being readable later
     Ok(Some(Arc::new(
         crate::cache_ram::SharedCache::new(budget, ring, cfg.verbose, true)
             .budget_named(cfg.cache_ram_bytes.is_some()),
     )))
+}
+
+/// Host memory that a loaded engine takes for its copies, beside the budget: bytes on each card, and the cards.
+pub(super) struct CopyMemory {
+    ring: u64,
+    kept: u64,
+    first_copies: u64,
+    cards: u64,
+}
+
+impl CopyMemory {
+    pub(super) fn of(cfg: &ServerConfig) -> Self {
+        use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
+        Self {
+            ring: XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES),
+            kept: crate::engine::direct_host::KEPT_BYTES,
+            first_copies: crate::engine::qwen3::host_tier::first_copies_bytes(),
+            cards: copying_cards(cfg),
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): covers every buffer of the copies, on every card.
+    pub(super) fn bytes(&self) -> u64 {
+        (self.ring + self.kept + self.first_copies) * self.cards
+    }
+}
+
+/// The most cards that copy prompts at once: each card of a model on several has a worker with buffers of
+/// its own, and one model is loaded at a time. A list that is refused counts as one card, its load says why.
+// TODO(rusty-bends-overhaul): no model of the configuration is loaded on more cards than this.
+pub(super) fn copying_cards(cfg: &ServerConfig) -> u64 {
+    cfg.models.iter().filter_map(|m| cards_of(cfg, &m.id).ok()).max().unwrap_or(1).max(1) as u64
 }
 
 /// Starts the Gaudium HTTP/SSE + Web UI server (blocks until terminated).
@@ -342,16 +374,6 @@ pub(super) fn served_lanes_with_opts(
     let draft_kind = method.as_ref().map(|m| m.lane_kind());
     let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
-    let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
-        (
-            crate::engine::inkling2::step_prefill_from_env(),
-            crate::engine::inkling2::verify_check_from_env(),
-            crate::engine::inkling2::dump_dir_from_env().is_some(),
-            crate::engine::inkling2::mtp_dump_dir_from_env().is_some(),
-        )
-    } else {
-        (false, 0, false, false)
-    };
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
         routed: planned_moe_routed(spec, form),
@@ -363,10 +385,6 @@ pub(super) fn served_lanes_with_opts(
         ),
         fp8_calibrate: false,
         draft_fp8_calibrate: false,
-        step_prefill,
-        verify_check,
-        dump_on,
-        mtp_dump_on,
         draft_kind,
     };
     let mut engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
@@ -412,18 +430,7 @@ pub(super) fn served_lanes_with_opts(
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
     let why = (parallel > 1 && n <= 1).then_some(
-        if spec.family == ModelFamily::Inkling2
-            && crate::verified::ikl_single_stream_only(
-                false,
-                false,
-                step_prefill,
-                verify_check,
-                dump_on,
-                mtp_dump_on,
-            )
-        {
-            "GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP requires one lane"
-        } else if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
+        if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.family == ModelFamily::Qwen4Moe {
         if !moe.asked {
@@ -672,7 +679,7 @@ pub(super) fn engine_runs_tower(family: ModelFamily) -> bool {
 }
 
 /// Whether a model family's vision tower supports host-CPU execution (`VisDevice::VisHost`):
-/// Qwen4-MoE and Qwen3.5 / 3.8 (all of which share `vision::vit::VisionTower`).
+/// Qwen4-MoE and Qwen3.5 / 3.8 (all of which share `engine::direct_vit::qwen_vl`).
 pub(super) fn engine_supports_host_vision(family: ModelFamily) -> bool {
     matches!(
         family,
@@ -842,7 +849,6 @@ pub(super) fn engine_config_of(
     qcfg.weight_patch = None;
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
-    qcfg.mixed_bucket_server = serves_several_models(cfg);
     qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
     qcfg.steer_file = crate::nic::options::get().steer_for(Some(id));
     qcfg.park = crate::prefix_park::config_for(Some(id));
@@ -1070,42 +1076,4 @@ pub(super) type Refusals = std::collections::BTreeMap<String, String>;
 /// (`nic::options::set_several_models`).
 pub(super) fn serves_several_models(cfg: &ServerConfig) -> bool {
     cfg.models.len() > 1
-}
-
-// Validate the entire model set before a lazy server start.
-pub(super) fn check_bucket_targets(cfg: &ServerConfig) -> Result<(), String> {
-    if !crate::mme::start::started().is_some_and(|s| s.buckets_requested) {
-        return Ok(());
-    }
-    let ids = bucket_targets(cfg)?;
-    eprintln!("[server] --mme-buckets-v2 targets {}", ids.join(", "));
-    Ok(())
-}
-
-/// Whether a Direct worker process serves `id` (`server/direct/aliases.rs`, `prepare`), never a graph engine.
-// TODO(rusty-bends-overhaul): an alias passes the V2 geometry check unchecked only if no graph engine can load it.
-pub(super) fn is_direct_alias(cfg: &ServerConfig, id: &str) -> bool {
-    cfg.per_model.iter().any(|(own, o)| own == id && o.direct_family.is_some())
-}
-
-pub(super) fn bucket_targets(cfg: &ServerConfig) -> Result<Vec<&str>, String> {
-    use crate::engine::mme_moe::{bucket_target_allowed, v2_model};
-    if cfg.mock_engine.is_some() {
-        return Err("--mme-buckets-v2 cannot run on a mock engine".into());
-    }
-    let mut ids = Vec::new();
-    for m in &cfg.models {
-        let spec = crate::engine::model_spec(&m.dir).map_err(|e| format!("model '{}': {e}", m.id))?;
-        // A Direct worker takes neither this flag nor the graph path's expert windows.
-        if !is_direct_alias(cfg, &m.id) && !bucket_target_allowed(&spec, serves_several_models(cfg)) {
-            return Err(format!("model '{}': incompatible with --mme-buckets-v2", m.id));
-        }
-        if v2_model(&spec) {
-            ids.push(m.id.as_str());
-        }
-    }
-    if ids.is_empty() {
-        return Err("--mme-buckets-v2 requires a served Qwen4-35B-A3B model".into());
-    }
-    Ok(ids)
 }

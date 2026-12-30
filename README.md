@@ -1,8 +1,8 @@
 # Gaudium
 
 Gaudium is an inference engine for the **Intel Gaudi 2** (HL-225 HPU), built from scratch
-for that chip: its MME matrix engines, TPC vector cores, HBM, DMA engines and SynapseAI's
-compiled-recipe launch model. It has its own speculative decoding, whose output is
+for that chip: its MME matrix engines, TPC vector cores, HBM and DMA engines. Its own programs
+run there directly, without a graph compiler. It has its own speculative decoding, whose output is
 token-identical to plain one-token-at-a-time decoding, and an OpenAI-compatible HTTP/SSE
 server with a bundled Web UI. The [terminal harness](cli/README.md) supports inline vision input,
 streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
@@ -17,10 +17,9 @@ streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 What the engine does today:
 
 - Runs the Qwen3, Qwen3.5 / 3.8, Qwen3.6 MoE and Qwen4 MoE models, Muse Glimmer, Gemma 4 and Inkling 2
-  ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8, and
-  from GGUF files for Qwen3.5 / 3.8 and Inkling 2.
-- Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, a model's
-  own MTP head or assistant drafter), always token-identical to the non-speculative run.
+  ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8.
+- Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, an
+  assistant drafter, Inkling 2's own drafter), always token-identical to the non-speculative run.
 - [DFusion](docs/dfusion.md) learns a small proposal head from verified tokens on one
   selected model. Direct Qwen3.8, Qwen4 and Muse Glimmer can start from the target
   alone or use a matching drafter. Training supports local checkpoints, passive and
@@ -29,11 +28,8 @@ What the engine does today:
   passed the vision regression suite ([`docs/vision-suite.md`](docs/vision-suite.md)).
 - Long contexts with up to 1,048,576 positions on single-lane Direct Qwen4 and
   Muse Glimmer. The engine checks the device memory plan before loading.
-- An FP8 K/V cache for the Qwen3.5 / 3.8 hybrids (`--kv-cache fp8`, scale tables from
-  `--kv-calibrate`): half the K/V bytes per position, so a longer context fits.
-- An opt-in FP8 readout matrix for the untied Qwen3-family models running FP8 weights
-  (`--lm-head fp8`, off by default and not yet measured on the card:
-  [`docs/lm-head-fp8.md`](docs/lm-head-fp8.md)).
+- An FP8 K/V cache for Qwen3, Qwen3.5 / 3.8 and the global layers of Gemma 4 (`--kv-cache fp8`,
+  without a table of scales): half the K/V bytes per position, so a longer context fits.
 - Prefix reuse between consecutive Qwen requests, and from host memory when the card no longer
   holds a conversation (another conversation or model in between, the idle release of the
   card): `--cache-ram`.
@@ -42,11 +38,9 @@ What the engine does today:
   compatible group (speculative verify or K = 0) stepped together in one launch that reads the
   weights once, every stream token-identical to the same request run alone. Dense Qwen3 /
   Qwen3.5 / Qwen3.8 models (including concurrent text and image requests when the engine gives
-  each lane private decode RoPE; without a drafter or with DSpine, DFlash2 or their own MTP
-  head), Qwen3.6 mixture-of-experts models (text and images, without a drafter or with their
-  MTP head or DFlash2), Qwen4 mixture-of-experts models (text and images, without a drafter or
-  with their MTP head or DFlash2), Gemma 4 models (K = 0, `-assistant`, or text-only DFlash;
-  media requests run exclusively, without cross-request prefix reuse), and Inkling 2 models
+  each lane private decode RoPE; without a drafter or with DSpine or DFlash2), Qwen3.6 and
+  Qwen4 mixture-of-experts models (text and images, without a drafter or with DFlash2),
+  Gemma 4 models (without a drafter or with their `-assistant`), and Inkling 2 models
   (text and images, without a drafter or with `--draft-model <id>=mtp`), for now. Qwen lanes
   also serve per-request sampling penalties, `logit_bias`, structured output / grammars,
   and per-token `logprobs` alongside speculative lanes on plain requests.
@@ -65,22 +59,22 @@ What the engine does today:
 
 ## Supported models
 
-The engine reads a checkpoint's `config.json` (or a GGUF file's metadata) and picks the model
-family from it. The Checkpoints column names the ones the engine is developed and measured with.
+The engine reads a checkpoint's `config.json` and picks the model family from it. The Checkpoints column names the ones the engine is developed and measured with.
 
 For Direct, see the [DFusion compatibility table](docs/dfusion.md#choose-a-starting-point)
 for the supported target weights, drafters, context sizes and seed options.
-Some combinations in the engine-wide list below require another backend.
+The engines of older versions could do some things these cannot do yet, GGUF files among them:
+see [Features that are still missing](docs/outstanding-features.md) and [Upgrading](docs/upgrading.md).
 
 | Family | Checkpoints | Weights | Speculative decoding | Images | Several requests at once (`--parallel`) |
 |---|---|---|---|---|---|
-| Qwen3.5 / Qwen3.8 (hybrid DeltaNet + attention, dense) | Qwen3.8-27B | BF16, FP8 (also an FP8 K/V cache), GGUF | DSpine, DFlash2, own MTP head | yes, and video | yes: text, images and video (on Direct at K = 0) |
-| Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8, GGUF | own MTP head, DFlash2 | yes | yes: dense or routed form, text and images, K = 0, MTP head or DFlash2 (`--moe-lanes <id>=off` for one lane; a host-spilled expert cache stays at one lane). Direct: text and images on 1, 2, 3 (BF16 weights only), 4 or 8 lanes at K = 0, on 1, 2, 4 or 8 with DFlash2 |
-| Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 (on Direct also the model's own FP8 release) | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head. Direct supports greedy and sampled DFlash2 on one or more lanes, with BF16 or FP8 weights. | yes | yes: text and images, K = 0, MTP head, or DFlash2 (uncached experts only; BF16 card-verified, FP8 unit-tested) |
-| Muse Glimmer | Muse-Glimmer-1.5-30B | BF16 or FP8 dense weights (`--precision fp8`, batched FP8 experimental) | Direct DFlash2 assistant or DFusion seed on one lane | on the card or the host | text and images at K = 0, including DFusion teacher mode |
+| Qwen3.5 / Qwen3.8 (hybrid DeltaNet + attention, dense) | Qwen3.8-27B | BF16, FP8 (also an FP8 K/V cache) | DSpine, DFlash2 | yes, and video | yes: text, images and video |
+| Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8 | DFlash2 | yes | yes: text and images on up to 8 lanes, without a drafter or with DFlash2 |
+| Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 (also the model's own FP8 release) | DFlash2, for greedy and sampled requests | yes | yes: text and images, without a drafter or with DFlash2 |
+| Muse Glimmer | Muse-Glimmer-1.5-30B | BF16 or FP8 dense weights (`--precision fp8`, batched FP8 experimental) | DFlash2 assistant or DFusion seed on one lane | on the card or the host | text and images at K = 0, including DFusion teacher mode |
 | Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
-| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` | yes, and video on Direct, and audio on E2B / E4B / 12B | yes: K = 0, `-assistant`, or text-only DFlash (image and audio requests run exclusively; no cross-request prefix reuse). Direct: text, images, video and audio at K = 0 or `-assistant`, with prefix reuse in every lane |
-| Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, K = 0 or own MTP drafter (`--draft-model <id>=mtp`). Direct: the same on one or more lanes, with prefix reuse in every lane |
+| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` (one lane) | yes, and video, and audio on E2B / E4B / 12B | yes: text, images, video and audio, without a drafter or with `-assistant`, with prefix reuse in every lane |
+| Inkling 2 | Inkling-2-Mini | BF16, or FP8 experts (`--precision hybrid-moe-fp8`) | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, without a drafter or with its own, with prefix reuse in every lane |
 
 Notes:
 
@@ -95,11 +89,10 @@ Notes:
   or without a drafter (`--model-ctx <id>=<N>`): the block selection ranks up to 2,490,368
   positions. A context the card cannot hold is refused when the server starts, with the memory
   figures.
-- **Images with a drafter.** DSpine, the Qwen models' DFlash2 drafters and MTP heads,
+- **Images with a drafter.** DSpine, the Qwen models' DFlash2 drafters,
   Inkling 2's own drafter and Gemma 4's `-assistant` drafter all run with image input. A model
   with any other drafter is served text only.
-- **Sampled requests on Qwen4 MoE.** Direct can verify proposals
-  with the seeded host sampler. Other backends use K = 0 for sampled requests.
+- **Sampled requests on Qwen4 MoE.** Proposals are verified with the seeded host sampler.
 - **More detail.** `gaudium --help-all` ([`docs/reference.md`](docs/reference.md)) has every option
   per family. `gaudium --inspect-model <dir|file.gguf>` checks a checkpoint without opening the
   card.
@@ -128,7 +121,9 @@ compiled kernel: install the Intel Gaudi driver and SDK from Intel, then build t
 `make -C kernels` in the unpacked archive. `INSTALL.md` in the archive has the steps, and
 `gaudium --version` prints the version. The same files also come as `.deb`, `.rpm` and Arch
 packages with a systemd unit (not enabled); after installing one, `sudo gaudium-build-kernels`
-builds the kernels. [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
+builds the kernels. **A machine of your own cannot run a model with these packages yet**
+([#1132](https://github.com/Josephur/Gaudium/issues/1132)): [Upgrading](docs/upgrading.md#what-a-machine-needs)
+lists what is missing. [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
 
 ## Building
 
@@ -173,7 +168,7 @@ gaudium --version                   # the version
 gaudium                             # verified-core self-check
 gaudium --hpu-smoke                 # small live test on the card
 gaudium --serve --model <model_dir> --kernels <kernel_build_dir> --ui-dir ui \
-        --max-ctx 32768             # API + Web UI on port 8090
+        --h6 <h6_file> --max-ctx 32768   # API + Web UI on port 8090
 gaudium --make-cert <dir> --cert-names <host>,<address>   # a certificate for HTTPS (below)
 ```
 

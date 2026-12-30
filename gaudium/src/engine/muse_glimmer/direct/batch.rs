@@ -3033,7 +3033,7 @@ impl BatchLaneServer {
         let profile = crate::engine::direct_owner::staged_profile();
         let load = LaneLoad::of(&check_cfg, profile.is_some())?;
         let (_, draft_dir) = super::engine::mode_of(&check_cfg)?;
-        let tapping = Tapping { plan: load.taps(&check_cfg, profile.is_some())?, profile: profile.as_deref(), lease: None };
+        let tapping = Tapping { plan: load.taps(&check_cfg, profile.is_some())?, capture: None, profile: profile.as_deref(), lease: None };
         // (ahead of the grant, as every refusal)
         let vision = image_spec(&check_cfg, &spec)
             .map(|vs| Early::load(&cfg.model_dir, load.images.as_ref().and_then(Option::as_ref)).map(|early| (vs, early)))

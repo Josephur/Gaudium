@@ -96,7 +96,9 @@ single-card inference.
   containers pass `/dev/infiniband` (via `habana-container-runtime` or
   `--device /dev/infiniband`). Missing or inaccessible `uverbs*` devices cause
   `synDeviceAcquire` to fail.
-- **Single-card inference without RDMA/HCCL:** pass `gaudium --no-comm-layer ...` before the mode
+- **Inference** does not start that layer: the Direct engines open the card without SynapseAI's runtime, and
+  a start with `--no-comm-layer` and one model is refused. Leave the option out.
+- **Card tests and `--doctor` without RDMA/HCCL:** pass `gaudium --no-comm-layer ...` before the mode
   flag (which sets `ENABLE_EXPERIMENTAL_FLAGS=true` and `INIT_HCCL_ON_ACQUIRE=false`). This skips
   HCCL device initialization, removes the `/dev/infiniband/uverbs*` dependency, and frees
   communication-layer HBM.

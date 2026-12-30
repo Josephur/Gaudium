@@ -82,7 +82,6 @@ impl Presence {
             By::Gone => None,
         }
     }
-
     fn look(&self) -> Look {
         // WNOHANG | WEXITED | WNOWAIT | __WALL
         const LOOK: i32 = 1 | 4 | 0x0100_0000 | 0x4000_0000;

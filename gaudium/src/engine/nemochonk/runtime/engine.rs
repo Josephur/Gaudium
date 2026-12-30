@@ -1533,7 +1533,7 @@ pub(crate) fn open_live_for_alias(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "nemochonk".to_owned());
 
-    let (cluster, placement, sock_dir) =
+    let (cluster, placement) =
         crate::engine::nemochonk::cards::direct_stage::spawn_with_readers(
             &crate::engine::nemochonk::cards::direct_stage::LiveClusterLaunch {
                 model_dir: cfg.model_dir.clone(),
@@ -1561,10 +1561,6 @@ pub(crate) fn open_live_for_alias(
             readers,
             grant,
         )?;
-    // All workers have connected and reported Ready; the temporary listener directory is no
-    // longer needed.
-    let _ = std::fs::remove_dir_all(&sock_dir);
-
 
     let ledger = NemoChonkLaunchPlan::ledger_of(&placement);
 
@@ -1870,7 +1866,7 @@ impl GenEngine for NemoChonkEngine {
             .unwrap_or_else(|| (Err("NemoChonk generation ended without a Done event".into()), None));
         if self.profile_exact {
             if let Ok(r) = &out {
-                eprintln!(
+                crate::log_behind!(
                     "[PROFILE decode] steps={} drafted={} accepted={} mean_accepted={:.4} tokens_per_step={:.4} ms_per_step={:.4}",
                     r.launches, r.drafted, r.draft_accepted,
                     r.draft_accepted as f64 / r.launches.max(1) as f64, r.tokens_per_launch, r.ms_per_step,

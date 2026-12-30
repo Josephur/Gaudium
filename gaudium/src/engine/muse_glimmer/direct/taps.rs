@@ -5,7 +5,7 @@
 use super::{
     batch::BatchLayout,
     is_full_layer,
-    layout::{ModelLayout, Retain, ATTENTION_BLOCKS},
+    layout::{Formats, ModelLayout, Retain, ATTENTION_BLOCKS},
     HEAD_DIM, HIDDEN, KV_CHUNK, N_KV_HEADS, N_LAYERS, Q_DIM, ROWS,
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
         insight::{
             self as shared,
             direct::{
-                lanes::LaneTaps,
+                decode_capture, lanes::LaneTaps,
                 observer::{Model, Source},
                 Blocks, DirectPlan, Lanes, TapSource, Taps, VerifiedArcs, View,
             },
@@ -54,7 +54,6 @@ pub(super) fn model() -> TapModel {
         query_order: QueryOrder::HeadGroupRows,
         kv_dtype: KvDtype::KvBf16,
         kv_chunk: u64::from(KV_CHUNK),
-        watchdog_unit: N_LAYERS as u64 - 1,
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_q"),
         kcache_name: |l| format!("L{l}_k"),
@@ -69,7 +68,7 @@ pub(super) fn plan(
     probes: Option<&Path>,
     profile: bool,
 ) -> Result<Option<DirectPlan>, String> {
-    let plan = DirectPlan::new(model(), max_ctx, 1, probes)?;
+    let plan = DirectPlan::select(model(), max_ctx, Lanes::ONE, probes, true)?;
     shared::direct::stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     Ok(plan)
 }
@@ -92,9 +91,21 @@ pub(super) fn plan_lanes(
 
 /// The planes the layout keeps for `plan`.
 pub(super) fn retain(plan: &DirectPlan) -> Retain {
-    Retain {
-        query: plan.radar_unit().map(|unit| unit as usize),
+    Retain::all(plan.radar_unit().map(|unit| unit as usize))
+}
+
+pub(super) fn capture_plan(formats: Formats, lanes: u64) -> Result<Option<decode_capture::Plan>, String> {
+    if crate::nic::options::get().capture_dir.is_none() {
+        return Ok(None);
     }
+    decode_capture::Plan::selected(&model(), lanes, !formats.fp8() && !formats.weights.is_lbf16())
+}
+
+pub(super) fn retain_for(readers: Option<&DirectPlan>, capture: Option<&decode_capture::Plan>) -> Option<Retain> {
+    readers.map(retain).or_else(|| capture.map(|plan| Retain {
+        query: None,
+        outputs: plan.units().fold(0, |bits, layer| bits | (1 << layer)),
+    }))
 }
 
 // TODO(rusty-bends-overhaul): every view is a kept plane of the step
@@ -138,6 +149,10 @@ struct Rows<'a> {
     hbm: ResidentBuffer,
     block: bool,
     max_ctx: u64,
+}
+
+pub(super) fn bind_capture(plan: decode_capture::Plan, layout: &ModelLayout, hbm: ResidentBuffer, block: bool, max_ctx: u64) -> Result<decode_capture::Capture, String> {
+    plan.bind(&Rows { layout, hbm, block, max_ctx })
 }
 
 impl TapSource for Rows<'_> {
@@ -319,7 +334,7 @@ mod tests {
             256 << 30,
             drafter,
             super::super::layout::WeightMode::Lbf16,
-            Some(Retain { query: Some(39) }),
+            Some(Retain::all(Some(39))),
             max_ctx,
         )
         .unwrap();
@@ -327,10 +342,31 @@ mod tests {
         assert!(lbf16.block.kept.is_some());
     }
 
+    #[test]
+    fn capture_retains_just_the_named_layers_in_both_decode_programs() {
+        let base = 0x1001_6000_8000_0000;
+        let plain = ModelLayout::build_with(base, 256 << 30, false, false, None).unwrap();
+        let retain = Retain { query: None, outputs: (1 << 4) | (1 << 26) };
+        let kept = ModelLayout::build_with(base, 256 << 30, false, false, Some(retain)).unwrap();
+        assert_eq!(kept.kept_bytes, 2 * 2 * u64::from(HIDDEN) * u64::from(ROWS));
+        for (width, rows) in [(1, kept.scratch.kept.unwrap()), (ROWS, kept.block.kept.unwrap())] {
+            for layer in 0..N_LAYERS {
+                assert_eq!(rows.output(layer).is_some(), [4, 26].contains(&layer));
+                assert_eq!(rows.query(layer), None);
+            }
+            for layer in [4, 26] {
+                assert_eq!(hidden_span(&kept, layer, width).unwrap().bytes(), 2 * u64::from(HIDDEN) * u64::from(width));
+            }
+        }
+        assert_eq!(plain.prefill.res_a, kept.prefill.res_a);
+        assert_eq!(plain.layers[51].k_cache, kept.layers[51].k_cache);
+        assert_eq!(plain.block.residual(2), kept.block.residual(2));
+    }
+
     fn kept_planes(fp8: bool) {
         let base = 0x1001_6000_8000_0000;
         let plain = ModelLayout::build_with(base, 256 << 30, false, fp8, None).unwrap();
-        let retain = Retain { query: Some(39) };
+        let retain = Retain::all(Some(39));
         let kept = ModelLayout::build_with(base, 256 << 30, false, fp8, Some(retain)).unwrap();
         assert_eq!(plain.kept_bytes, 0);
         assert!(plain.scratch.kept.is_none() && plain.block.kept.is_none());
@@ -385,7 +421,7 @@ mod tests {
         assert_eq!(plain.block.query(39), plain.block.q_grouped);
         assert!(kept.kept_bytes >= 52 * row * 16 + 8192 + 131072 && kept.kept_bytes < 12 << 20);
         // a sliding-window layer has no query block a reader can take
-        assert!(ModelLayout::build_with(base, 256 << 30, false, fp8, Some(Retain { query: Some(38) }))
+        assert!(ModelLayout::build_with(base, 256 << 30, false, fp8, Some(Retain::all(Some(38))))
             .is_err());
     }
 
@@ -399,7 +435,7 @@ mod tests {
             let plan = DirectPlan::planned(model(), max_ctx, true, true, true).unwrap();
             let (radar, probe) = (plan.radar_unit().unwrap(), plan.probe_unit().unwrap());
             assert_eq!((radar, probe), (39, 48));
-            assert_eq!(retain(&plan), Retain { query: Some(39) });
+            assert_eq!(retain(&plan), Retain::all(Some(39)));
             let layout =
                 ModelLayout::build_with(base, 256 << 30, false, false, Some(retain(&plan))).unwrap();
             let (query_row, hidden_row) = plan.row_bytes();
@@ -426,7 +462,7 @@ mod tests {
         assert_eq!(workspace_bytes(None), Ok(0));
         // The observatory alone plans only its cell-gather staging buffer.
         let only = DirectPlan::planned(model(), 4096, false, false, true).unwrap();
-        assert_eq!((retain(&only), only.hbm_bytes()), (Retain { query: None }, only.cells_hbm_bytes()));
+        assert_eq!((retain(&only), only.hbm_bytes()), (Retain::all(None), only.cells_hbm_bytes()));
         assert!(only.cells_hbm_bytes() > 0 && only.workspace_hbm_bytes() == 0);
     }
 }

@@ -1,23 +1,19 @@
 //! Every engine family describes its step taps for the shared layer (`engine/insight`), so that
-//! `--context-radar`, `--mind-reader`, `--circuit-breaker-nic` and `--tap-capture` work for every
-//! model, or the family is listed as pending in `engine::insight::PENDING` (one place, with the
-//! issue that tracks it).
+//! `--context-radar`, `--mind-reader`, `--observatory` and `--tap-capture` can work for every model.
 //!
 //! This test fails `cargo test` when:
-//! 1. A `ModelFamily` variant is added without a tap description or a pending entry (an exhaustive
-//!    `match` with no wildcard arm fails compilation).
+//! 1. A `ModelFamily` variant is added without a tap description (an exhaustive `match` with no
+//!    wildcard arm fails compilation).
 //! 2. A described family's `TapModel` is refused by `TapModel::check` (tensor names, head shape,
-//!    hidden rows), or a family is both described and listed as pending.
+//!    hidden rows).
 //! 3. A live engine (`impl GenEngine for ...` under `src/engine/`, excluding `mock.rs` and test
-//!    modules) neither runs the shared taps (`insight::Taps` or `insight::direct::DirectTaps`) nor is listed as pending, or a
-//!    pending engine does not refuse a feature through `options::untapped_engine`.
+//!    modules) neither runs the shared taps (`insight::direct`) nor refuses the features.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use gaudium::core::kv_cache::KvDtype;
-use gaudium::engine::insight::{self, Unit, PENDING};
+use gaudium::engine::insight::{self, Unit};
 use gaudium::engine::{gemma4, inkling2, muse_glimmer, nemochonk, qwen3, qwen4};
 use gaudium::model_spec::{ModelFamily, ModelSpec};
 
@@ -162,10 +158,6 @@ fn assert_described(label: &str, family: ModelFamily, spec: &ModelSpec) {
 
 fn assert_models(label: &str, family: ModelFamily, spec: &ModelSpec, models: &[insight::TapModel]) {
     assert_eq!(spec.family, family, "{label}: spec family");
-    assert!(
-        insight::pending(family).is_none(),
-        "{label}: described and also listed as pending in engine::insight::PENDING"
-    );
     for m in models {
         let kv = m.kv_dtype;
         assert!(!m.family.is_empty(), "{label}: tap description without a name");
@@ -173,7 +165,6 @@ fn assert_models(label: &str, family: ModelFamily, spec: &ModelSpec, models: &[i
         assert!(m.units > 0 && !m.attention_units.is_empty(), "{label}: no units");
         let radar = m.default_radar_unit.unwrap_or_else(|| panic!("{label}: no radar unit"));
         assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
-        assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
         assert_eq!(m.unit, Unit::Layer, "{label}: a trunk step is a layer");
         assert_names_parse(label, &m);
     }
@@ -211,30 +202,20 @@ fn inkling2_mini_spec() -> ModelSpec {
 /// The Inkling 2 description: an application of the looped trunk is the unit.
 fn assert_described_inkling2(label: &str, spec: &ModelSpec) {
     assert_eq!(spec.family, ModelFamily::Inkling2, "{label}: spec family");
-    assert!(insight::pending(spec.family).is_none(), "{label}: described and also listed as pending");
     for kv_fp8 in [false, true] {
         let m = inkling2::tap_model(spec, kv_fp8).unwrap();
         m.check().unwrap_or_else(|e| panic!("{label} (FP8 K/V {kv_fp8}): tap description refused: {e}"));
         assert_eq!(m.unit, Unit::Application, "{label}: a looped trunk's step is an application");
         let radar = m.default_radar_unit.unwrap_or_else(|| panic!("{label}: no radar unit"));
         assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
-        assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
         assert_eq!(m.kv_dtype, if kv_fp8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 });
         assert_names_parse(label, &m);
     }
 }
 
-/// A family listed in `engine::insight::PENDING` (none today) names itself and its issue.
-#[allow(dead_code)]
-fn assert_pending(label: &str, family: ModelFamily) {
-    let (name, issue) = insight::pending(family)
-        .unwrap_or_else(|| panic!("{label}: neither described nor listed in engine::insight::PENDING"));
-    assert!(!name.is_empty() && issue > 0, "{label}: pending entry without a name or an issue");
-}
-
-/// Every `ModelFamily` is described or pending; adding a variant fails compilation here.
+/// Every `ModelFamily` is described; adding a variant fails compilation here.
 #[test]
-fn every_model_family_describes_its_step_taps_or_is_pending() {
+fn every_model_family_describes_its_step_taps() {
     for family in ALL {
         match family {
             ModelFamily::Qwen3 => assert_described("Qwen3", family, &qwen3_dense_spec()),
@@ -253,7 +234,6 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
             ModelFamily::Gemma4Assistant => {
                 // Drafter-only checkpoint, loaded beside a Gemma 4 model: it serves no request of
                 // its own, so it has no step taps.
-                assert!(insight::pending(family).is_none());
             }
             ModelFamily::Inkling2 => assert_described_inkling2("Inkling2", &inkling2_mini_spec()),
             ModelFamily::MuseGlimmer => {
@@ -272,9 +252,6 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
             }
         }
     }
-    // the pending list names each family once and nothing that is described
-    let listed: BTreeSet<String> = PENDING.iter().map(|(f, _, _)| format!("{f:?}")).collect();
-    assert_eq!(listed.len(), PENDING.len(), "a family listed twice in PENDING");
 }
 
 #[path = "support/live_engines.rs"]
@@ -283,20 +260,6 @@ mod engines;
 mod ownership_tokens;
 #[path = "support/production_code.rs"]
 mod production_code;
-
-/// The engine modules a pending family's models load into.
-fn pending_module(family: ModelFamily) -> &'static str {
-    match family {
-        ModelFamily::Qwen4Moe => "qwen4",
-        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => "gemma4",
-        ModelFamily::Inkling2 => "inkling2",
-        ModelFamily::MuseGlimmer => "muse_glimmer",
-        ModelFamily::NemoChonk => "nemochonk",
-        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            "qwen3"
-        }
-    }
-}
 
 /// A Direct engine is on the one tap interface (`engine/insight/direct/source.rs`): `binding`
 /// says where its rows live and binds the shared readers, and `owners` (its request loop) reach
@@ -397,15 +360,12 @@ fn lane_tap_close_guard_skips_whole_test_only_items() {
     }
 }
 
-/// A live engine runs the shared taps, or every family it loads is pending and refuses a feature
-/// at load (`options::untapped_engine` in `load_engine`).
+/// A live engine runs the shared taps, or refuses the features at load.
 #[test]
-fn every_live_engine_runs_the_shared_taps_or_is_pending() {
+fn every_live_engine_runs_the_shared_taps_or_refuses_them() {
     let engine_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
     let live = engines::live_engines(&engine_dir);
     assert!(live.len() >= 4, "expected at least 4 live engines, found {live:?}");
-    let pending: BTreeSet<&str> = PENDING.iter().map(|(f, _, _)| pending_module(*f)).collect();
-    let loader = fs::read_to_string(engine_dir.join("mod.rs")).expect("read engine/mod.rs");
 
     for module in live.iter().filter(|m| !engines::over_cards(&engine_dir, m)) {
         let file = engine_dir.join(format!("{module}.rs"));
@@ -446,7 +406,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
         if module == "direct_worker" {
             let owner = fs::read_to_string(engine_dir.join(module).join("owner.rs")).expect("Direct worker");
             let blocks = fs::read_to_string(engine_dir.join(module).join("dspine.rs")).expect("Direct block protocol");
-            assert!(src.contains("DirectPlan::new(") && blocks.contains("tap.push(frame)"));
+            assert!(src.contains("DirectPlan::select(") && blocks.contains("tap.push(frame)"));
             assert!(owner.contains("load_with_transport(") && blocks.contains("w.send_frames("));
             let delivery = fs::read_to_string(engine_dir.join(module).join("delivery.rs"))
                 .expect("Direct readout delivery");
@@ -457,6 +417,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let taps = fs::read_to_string(live.join("taps.rs")).expect("DFlash2 taps");
             let request = fs::read_to_string(live.join("request.rs")).expect("DFlash2 owner");
             assert!(taps.contains("self.active.stage(") && taps.contains("delivery.settle()"));
+            assert!(src.contains("Ask::with_decode_capture") && request.contains("capture.step("));
             assert_on_shared_taps(module, &taps, &[&taps]);
             assert!(request.contains("host.while_delivering(") && request.contains("host.block("));
             continue;
@@ -467,7 +428,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let dir = engine_dir.join(module);
             let taps = fs::read_to_string(dir.join("taps.rs")).expect("Direct tap binding");
             let step = fs::read_to_string(dir.join("step.rs")).expect("Direct decode step");
-            assert!(src.contains("DirectPlan::new(") && src.contains("Schedule::Token"));
+            assert!(src.contains("DirectPlan::select(") && src.contains("Schedule::Token"));
             assert!(src.contains("taps::bind(") && step.contains("taps.begin("));
             assert_on_shared_taps(module, &taps, &[&step, &src]);
             continue;
@@ -549,22 +510,10 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             }
             continue;
         }
-        let tapped = src.contains("insight::Taps");
-        if pending.contains(module.as_str()) {
-            assert!(!tapped, "live engine `{module}` runs the shared taps: take it off engine::insight::PENDING");
-        } else {
-            assert!(
-                tapped,
-                "live engine `{module}` ({}) neither runs the shared step taps (engine::insight::Taps) nor is \
-                 listed in engine::insight::PENDING",
-                src_path.display()
-            );
-        }
-    }
-    for (family, _, _) in PENDING {
-        assert!(
-            loader.contains(&format!("untapped_engine(ModelFamily::{family:?})")),
-            "load_engine does not refuse a feature for pending family {family:?} (options::untapped_engine)"
+        panic!(
+            "live engine `{module}` ({}) is not known to this test: say here how it reaches the shared taps \
+             (engine::insight::direct), or that it refuses them (nic::options::untapped_reason)",
+            src_path.display()
         );
     }
 }
