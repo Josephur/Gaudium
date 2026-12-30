@@ -58,6 +58,7 @@
 .equ .LPARKED_TIDS_CAP,       64
 .equ .LOFF_ADDRESS,           (.LOFF_PARKED_TIDS + .LPARKED_TIDS_CAP * 4)
 .equ .LOFF_CODE,              (.LOFF_ADDRESS + 8)
+.equ .LOFF_LATER,             (.LOFF_ADDRESS + 12)
 .equ .LSIZE_PARK_STATE,       (.LOFF_ADDRESS + 16)
 
 /* struct ActiveEntry / ActivePage layout (align 8) */
@@ -99,7 +100,7 @@
 
 .p2align 3
 .Labi_layout:
-    .long 35                    /* field_count */
+    .long 36                    /* field_count */
     .long .LOFF_TAKEN
     .long .LOFF_THREAD
     .long .LOFF_OWN
@@ -135,6 +136,7 @@
     .long .LEXIT_NOT_IN_ORDER
     .long .LOFF_ADDRESS
     .long .LOFF_CODE
+    .long .LOFF_LATER
 
 .bss
 .p2align 3
@@ -319,7 +321,12 @@ gaudium_panic_park:
     movl  $1, %eax
     xchgl %eax, .LOFF_TAKEN(%rbx)   /* taken.swap(1, SeqCst) */
     testl %eax, %eax
-    jnz   .Lrecord_parked
+    jz    .Lclaim_first
+    movl  %r12d, %ecx
+    movl  $1, %eax
+    shll  %cl, %eax
+    lock orl %eax, .LOFF_LATER(%rbx) /* later |= 1 << signal */
+    jmp   .Lrecord_parked
 
 .Lclaim_first:
     movl  %r14d, .LOFF_THREAD(%rbx) /* thread = tid */

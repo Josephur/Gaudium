@@ -464,6 +464,8 @@ fn a_fault_signal_ends_the_program_in_order() {
             ("ABRT", false, 71, "nothing counts how often"),
             ("BUS", false, 71, "nothing counts how often"),
             ("FPE", true, 70, "went well: no card is open"),
+            ("SEGV", true, 70, "went well: no card is open"),
+            ("SEGV", false, 71, "nothing counts how often"),
             ("TERM", false, 0, ""),
             ("HUP", false, 0, ""),
             ("QUIT", false, 0, ""),

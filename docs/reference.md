@@ -3121,6 +3121,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
 | `GAUDIUM_TEST_LONG_WORKER_TMPDIR` | `engine::multi_card::worker_sockets::tests` | Set by the parent test for the process it starts with a temporary folder whose path is longer than a socket address allows. |
 | `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
+| `GAUDIUM_TEST_PROMPT_BEHIND_A_FAULT` | `prompt_store::tests::behind_a_fault_of_memory_no_prompt_gets_its_name` | Set by the test itself for its child process: the signal number raised before attempting a prompt-store write. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
 | `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
 | `GAUDIUM_FIRST_SCALES_OUTPUT_TEST` | `engine::first_scales::tests::a_measured_table_gets_its_name_only_after_a_run_that_ended_well` | Set by the test for the processes that stand for a calibration: how each ends, and the table's place. |
