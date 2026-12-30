@@ -57,7 +57,7 @@ function Room({ room, text, view, checking, total, disabled, onChange }) {
   const over = !room.error && !checking && roomRefused(room, view);
   return html`<div class="setup-room" aria-busy=${!!checking}>
     <div class="format-part"><label class="format-name" for="setup-slots">Parallel slots</label>
-      <div class="setup-slots"><input id="setup-slots" type="number" min="1" max=${slots?.most || 64} step="1" value=${text ?? room.slots} disabled=${disabled}
+      <div class="setup-slots"><input id="setup-slots" type="number" min="1" max=${slots?.most} step="1" value=${text ?? room.slots} disabled=${disabled}
         aria-invalid=${!!(room.error || over)} aria-describedby="setup-slots-help" onInput=${e => onChange({ slots:e.target.value })} />
         <small id="setup-slots-help">${room.error ? '' : split.error || (split.slots > 1 ? `Up to ${split.slots} replies at once, ${tokens(split.perSlot)} tokens for each.` : `One reply at a time, with all ${tokens(split.perSlot)} tokens.`)}
           ${slots && !over && slots.fits < slots.most ? ` Up to ${slots.fits} fit with the current settings.` : ''}${slots && slots.start !== room.slots ? ` Started with ${slots.start}.` : ''}</small></div>

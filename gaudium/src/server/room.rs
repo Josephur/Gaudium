@@ -112,9 +112,9 @@ fn seated(cfg: &ServerConfig, id: &str, slots: Option<u64>, images: Option<Image
     if chosen(cfg, id) == (slots, images) {
         return Ok(cfg.clone());
     }
-    let most = crate::engine::MAX_EMBED_LANES;
-    if slots.is_some_and(|n| !crate::decisions::ln_lanes_arg_ok(n, most)) {
-        return Err(format!("Choose between 1 and {most} slots."));
+    // (how many slots there can be is a question of the context and the memory, which the plan of the load answers)
+    if slots == Some(0) {
+        return Err("Choose at least one slot.".into());
     }
     let mut cfg = cfg.clone();
     let i = cfg.per_model.iter().position(|(k, _)| k == id).unwrap_or_else(|| {
@@ -177,24 +177,6 @@ pub(super) fn catalog(cfg: &ServerConfig, id: &str) -> String {
     format!(r#""slotsSet":{},"imagesSet":{}"#, slots.map_or("null".into(), |n| n.to_string()), images.map_or("null".into(), |i| jq(i.word())))
 }
 
-/// The largest number from 1 to `most` that `admit` takes, and why the next one is refused (0: not even one).
-// TODO(proof #1217): the number was admitted, and its successor was refused or is past `most`.
-fn largest(most: u64, admit: impl Fn(u64) -> Result<(), String>) -> (u64, Option<String>) {
-    let (mut fits, mut next, mut why) = (0, 1, None);
-    let mut past = most.saturating_add(1);
-    while next < past {
-        match admit(next) {
-            Ok(()) => fits = next,
-            Err(e) => (past, why) = (next, Some(e)),
-        }
-        next = if why.is_none() { next.saturating_mul(2).min(most).max(fits + 1) } else { fits + (past - fits).div_ceil(2) };
-        if past - fits <= 1 {
-            break;
-        }
-    }
-    (fits, why)
-}
-
 /// What the model screen needs to offer slots and images beside a context of `ctx` tokens (`None`: the one of `base`).
 pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str, ctx: Option<u64>) -> Result<String, String> {
     let m = &state.models[state.model_named(id).ok_or("Unknown model")?];
@@ -208,8 +190,10 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str, ctx: Opt
         context::check_with(&context::with(&next, id, total.min(cap))?.0, id, Ok(hbm)).map(drop)
     });
     let start = seated(base, id, None, images).map_or(1, |c| ctx_budget::CtxBudget::of(&c, id).slots);
-    let most = (total / KV_CHUNK).clamp(1, crate::engine::MAX_EMBED_LANES);
-    let (fits, why) = largest(most, |n| admit(Some(n), images));
+    // (each slot has at least one chunk of the context, so the slots are searched for as a context of that many chunks is)
+    let most = (total / KV_CHUNK).max(1);
+    let l = context::limits(most * KV_CHUNK, |tokens| admit(Some(tokens / KV_CHUNK), images));
+    let (fits, why) = (l.fits / KV_CHUNK, l.reason);
     let text = |why: Option<String>| why.as_deref().map_or("null".into(), jq);
     let tower = crate::vision::model_with_tower(&m.dir).is_some_and(|s| engine_runs_tower(s.family));
     let vision = if tower {
@@ -228,20 +212,6 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str, ctx: Opt
         slots.map_or("null".into(), |n| n.to_string()),
         text(why)
     ))
-}
-
-#[test]
-fn the_largest_number_of_slots_is_found_whatever_it_is() {
-    for most in 1..=70 {
-        for top in 0..=most + 1 {
-            let (fits, why) = largest(most, |n| {
-                assert!((1..=most).contains(&n));
-                if n <= top { Ok(()) } else { Err(n.to_string()) }
-            });
-            assert_eq!(fits, top.min(most), "{most} {top}");
-            assert_eq!(why, (top < most).then(|| (top + 1).to_string()));
-        }
-    }
 }
 
 #[test]

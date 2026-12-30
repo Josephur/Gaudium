@@ -322,7 +322,7 @@ test('a choice of slots or images is sent only when it differs, and the start\'s
   assert.deepEqual([roomOf(set, { slots:'1' }, 1).room.slots, roomOf(set, { images:null }, 1).room, roomOf(set, { slots:'1' }).room.slots], [null, { slots:4, images:null }, 1]);
   // the start itself changed under a kept choice of the same number: nothing is asked for by itself
   assert.equal(roomOf(set, { slots:'4' }, 4).changed, false);
-  for (const wrong of ['', ' ', '0', '65', '2.5', '-1', 'many']) { const r = roomOf(set, { slots:wrong }, 1); assert.match(r.error, /1 to 64/, wrong); assert.equal(r.slots, 4); assert.equal(r.changed, false); }
+  for (const wrong of ['', ' ', '0', '2.5', '-1', 'many']) { const r = roomOf(set, { slots:wrong }, 1); assert.match(r.error, /1 or more/, wrong); assert.equal(r.slots, 4); assert.equal(r.changed, false); }
   // a server of an earlier version names neither: nothing is offered or sent
   assert.deepEqual([roomOf({ slots:2 }, { slots:'4' }).can, roomOf({ slots:2 }, { slots:'4' }).changed], [false, false]);
 });

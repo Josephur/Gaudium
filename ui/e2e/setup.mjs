@@ -297,7 +297,7 @@ try {
       s.posts = [];
       await slots('4'); await ready('four slots'); ok((await page.eval(T)).includes('Up to 4 replies at once, 65,536 tokens for each.'), 'what four slots mean');
       await slots('9'); await stuck('At most 6 slots fit with the current settings.');
-      await slots('0'); await stuck('Enter a number of slots from 1 to 64.');
+      await slots('0'); await stuck('Enter a whole number of slots, 1 or more.');
       await slots('6'); await page.until(`${FORMAT('images', 'On')}.textContent.includes('Not with these settings') && ${settled}`, 'images on the card do not fit beside six slots');
       await page.eval(`${FORMAT('images', 'On')}.click()`); await page.until(`${T}.includes('the images need 1.20 GiB more')`, 'the reason after a tap');
       ok(await page.eval(`${FORMAT('images', 'On')}.getAttribute('aria-checked') === 'false'`), 'a refused one is not chosen');

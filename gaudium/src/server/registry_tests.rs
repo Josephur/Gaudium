@@ -2445,7 +2445,7 @@ mod direct_binding {
         assert_eq!(n(&limits(TEST_CARD_BYTES, r#","slots":4"#), "value"), Some(4));
 
         // a wrong choice is refused and leaves nothing to start with
-        for wrong in [r#""slots":0"#, r#""slots":65"#, r#""slots":17"#, r#""slots":"many""#, r#""images":"maybe""#, r#""images":true"#] {
+        for wrong in [r#""slots":0"#, r#""slots":17"#, r#""slots":9007199254740991"#, r#""slots":"many""#, r#""images":"maybe""#, r#""images":true"#] {
             let (ok, body) = ask(TEST_CARD_BYTES, "set_context", &format!(r#","context":65536,{wrong}"#));
             assert!(!ok && !reg.join("pending").exists(), "{wrong}: {body}");
         }

@@ -109,12 +109,11 @@ export function slotContext(total, slots) {
 // The slots and the images of the model screen. `edit`: what was chosen there ({ slots, images }, both optional), `row`: the model
 // in the catalog, `start`: the slots the server was started with. A choice that is the start's own is sent as null, so a later
 // start with other options is not overruled by it.
-const MAX_SLOTS = 64;
 export function roomOf(row, edit = {}, start) {
   // (a server of an earlier version names neither)
   if (row.slotsSet === undefined) return { can: false, slots: row.slots || 1, changed: false, error: '', room: null };
   const typed = edit.slots ?? row.slots, slots = Number(typed);
-  const error = String(typed).trim() && Number.isSafeInteger(slots) && slots >= 1 && slots <= MAX_SLOTS ? '' : `Enter a number of slots from 1 to ${MAX_SLOTS}.`;
+  const error = String(typed).trim() && Number.isSafeInteger(slots) && slots >= 1 ? '' : 'Enter a whole number of slots, 1 or more.';
   const room = { slots: error || edit.slots == null || slots === row.slots ? row.slotsSet : slots === start ? null : slots,
     images: edit.images === undefined ? row.imagesSet : edit.images };
   return { can: true, slots: error ? row.slots : slots, error, room, changed: room.slots !== row.slotsSet || room.images !== row.imagesSet };
