@@ -618,7 +618,7 @@ fn command(args: &[String]) -> Result<(), String> {
     let (model, kernels) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
     // The formats of this load as the engine's own launcher resolves them: what the settings name.
-    // TODO(proof #1217): coordinator and workers resolve one set of formats, the one the settings name.
+    // Coordinator and workers resolve one set of formats, the one the settings name.
     let (formats, settings) =
         StageFormats::of_load(&spec, crate::engine::fp8_graph::WeightPrecision::Auto, FormatSettings::from_env())?;
     let spec = spec.with_scan(&formats, true)?;

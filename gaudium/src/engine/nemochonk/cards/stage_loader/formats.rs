@@ -232,7 +232,7 @@ impl FormatSettings {
 impl FormatSettings {
     /// These settings with the drafter's head in the format that `--draft-head` names. A variable that
     /// names another one of the `vocab` rows is refused, however it is spelled.
-    // TODO(proof #1217): the head that was named is the one the workers are told, and two settings are
+    // The head that was named is the one the workers are told, and two settings are
     // refused exactly when they mean different heads.
     pub fn with_draft_head(mut self, head: Option<DraftHead>, vocab: u64) -> Result<Self, String> {
         let Some(head) = head else { return Ok(self) };
@@ -583,10 +583,12 @@ impl StageFormats {
         (matches!(self.dense, DensePrecision::Fp8), self.v2_experts)
     }
 
-    /// Whether the order of programs measured with FP8 experts was measured on this layout. It chooses an order,
-    /// never a format.
-    pub(crate) fn native_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
-        matches!(cards, 1 | 4) && lanes == 1
+    /// Whether `cards` and `lanes` may use the measured V2 stage schedule and prefill chaining
+    /// (`ChainPolishBurst` / `PolishBurst`) when the load already runs hybrid V2 FP8 experts.
+    /// Does not choose or change any weight, KV or head format.
+    // TODO(proof #1217): order and chaining eligibility never alters weight, KV or head formats.
+    pub(crate) fn native_order_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
+        ((cards == 1 && lanes == 1) || (cards == 4 && lanes >= 1))
             && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
             && Self::check_v2_geometry(spec).is_ok()
     }
@@ -818,11 +820,11 @@ mod tests {
     #[test]
     fn joined_bf16_with_a_drafter_stays_on_one_card_and_one_lane() {
         let (exact, nano) = (StageFormats::BF16, nano_spec_for_tests());
-        assert!(StageFormats::native_layout(&nano, 1, 1));
+        assert!(StageFormats::native_order_layout(&nano, 1, 1));
         for (cards, lanes) in [(1, 2), (1, 4), (2, 1), (4, 1), (4, 2)] {
-            // Four cards can use the hybrid layout. Automatic BF16 joining also requires one card at open.
-            let native = StageFormats::native_layout(&nano, cards, lanes as u64);
-            assert_eq!(native, (cards, lanes) == (4, 1));
+            // Four cards can use the measured order. Automatic BF16 joining also requires one card at open.
+            let native = StageFormats::native_order_layout(&nano, cards, lanes as u64);
+            assert_eq!(native, cards == 4);
             let automatic = cards == 1 && native;
             assert!(!automatic && !exact.bf16_join(None, automatic, None).unwrap());
             assert!(!exact.bf16_join(None, true, Some((cards, lanes))).unwrap());
@@ -830,6 +832,21 @@ mod tests {
             let refused = exact.bf16_join(Some("1"), false, Some((cards, lanes))).unwrap_err();
             assert!(refused.contains("one card and one lane") && refused.contains("=0"), "{refused}");
         }
+    }
+
+    #[test]
+    fn only_the_order_of_programs_depends_on_cards_and_lanes() {
+        let flash = flash_spec_for_tests();
+        for lanes in [1, 2, 3, 5, 8, 16] {
+            assert!(StageFormats::native_order_layout(&flash, 4, lanes), "4 cards, {lanes} lanes");
+        }
+        assert!(!StageFormats::native_order_layout(&flash, 4, 0));
+        assert!(!StageFormats::native_order_layout(&flash, 2, 4));
+        assert!(!StageFormats::native_order_layout(&flash, 1, 2));
+        let mut invalid = nano_spec_for_tests();
+        assert!(StageFormats::native_order_layout(&invalid, 1, 1));
+        invalid.moe.expert_hidden_dim = u64::MAX;
+        assert!(!StageFormats::native_order_layout(&invalid, 1, 1));
     }
 
     #[test]

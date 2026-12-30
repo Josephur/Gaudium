@@ -39,7 +39,7 @@ pub(super) fn common_reason(cfg: &Qwen3Config) -> &'static str {
 
 /// Whether several lanes may take the larger command area: a load of the formats it was measured with, FP8
 /// experts and a full FP8 draft head, on that model.
-// TODO(proof #1217): the answer depends on the formats of the load and never changes them.
+// The answer depends on the formats of the load and never changes them.
 fn lanes_measured(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, formats: &StageFormats, mtp: bool,
     get: impl Fn(&str) -> Option<String>,

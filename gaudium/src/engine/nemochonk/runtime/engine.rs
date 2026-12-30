@@ -1085,8 +1085,19 @@ pub(crate) fn interleave_from_env() -> Result<bool, String> {
     scheduler_switch(INTERLEAVE_ENV, std::env::var_os(INTERLEAVE_ENV).as_deref())
 }
 
+fn parse_wave_pack(value: Option<&std::ffi::OsStr>, stages: usize) -> Result<bool, String> {
+    match value {
+        None => Ok(stages > 1),
+        raw => scheduler_switch(WAVE_PACK_ENV, raw),
+    }
+}
+
 pub(crate) fn wave_pack_from_env() -> Result<bool, String> {
-    scheduler_switch(WAVE_PACK_ENV, std::env::var_os(WAVE_PACK_ENV).as_deref())
+    parse_wave_pack(std::env::var_os(WAVE_PACK_ENV).as_deref(), 1)
+}
+
+fn wave_pack_for_stages(stages: usize) -> Result<bool, String> {
+    parse_wave_pack(std::env::var_os(WAVE_PACK_ENV).as_deref(), stages)
 }
 
 /// Whether the load of `cfg` is one the wide prompt tiles were measured with
@@ -1199,6 +1210,12 @@ fn batch_switches_and_row_reservations() {
         let bad = std::ffi::OsStr::from_bytes(&[0xff]);
         assert!(scheduler_switch(WAVE_PACK_ENV, Some(bad)).unwrap_err().contains(WAVE_PACK_ENV));
     }
+    assert!(!parse_wave_pack(None, 1).unwrap());
+    assert!(parse_wave_pack(None, 2).unwrap());
+    assert!(parse_wave_pack(None, 4).unwrap());
+    assert!(!parse_wave_pack(Some("0".as_ref()), 4).unwrap());
+    assert!(parse_wave_pack(Some("1".as_ref()), 1).unwrap());
+    assert!(parse_wave_pack(Some("yes".as_ref()), 4).unwrap_err().contains(WAVE_PACK_ENV));
     for lanes in 1..=16 {
         assert_eq!(step_rows(lanes, 4, false, 0), 4);
         assert_eq!(step_rows(lanes, 8, true, 0), if lanes == 1 { 8 } else { 16 });
@@ -1431,12 +1448,13 @@ pub(crate) fn open_live_for_alias(
     let prefix_checkpoints = switch(PREFIX_CHECKPOINTS_ENV)?;
     let fair_prefill = switch(FAIR_PREFILL_ENV)?;
     let interleave = interleave_from_env()?;
-    let wave_pack = wave_pack_from_env()?;
+    let _ = wave_pack_from_env()?;
     let lookup_max = lookup_max_from_env()?;
     let Placed {
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
         area: _area, wide_copy, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
     } = place_load(cfg, direct_nic, model_label, true, None)?;
+    let wave_pack = wave_pack_for_stages(cards)?;
     let lanes = cfg.lanes as usize;
     let vision_max_patches = cfg.vision_max_patches;
     let capture = tap_cfg.is_some();
@@ -1575,7 +1593,7 @@ pub(crate) fn open_live_for_alias(
     }
     sched.batched_draft = lanes > 1 && use_builtin_mtp && draft_batching;
     if lanes > 1 {
-        eprintln!("NemoChonk: packed_step={packed}, batched_draft={}, fair_prefill={fair_prefill}", sched.batched_draft);
+        eprintln!("NemoChonk: packed_step={packed}, wave_pack={wave_pack}, batched_draft={}, fair_prefill={fair_prefill}", sched.batched_draft);
     }
     sched.prefix_checkpoints = prefix_checkpoints;
     sched.fair_prefill = fair_prefill;
@@ -2079,7 +2097,7 @@ mod tests {
 
     /// A load is placed in the formats that were named, and in those of the file or BF16 where none was: with
     /// every count of slots and cards, every context and every size of card alike, or it is refused with a reason.
-    // TODO(proof #1217): no number format is a function of slots, cards, context or free memory.
+    // No number format is a function of slots, cards, context or free memory.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn no_layout_moves_a_format() {

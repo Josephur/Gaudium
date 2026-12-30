@@ -221,7 +221,7 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
 /// in BF16): with every count of slots, every context and every size of card alike. A start that cannot have
 /// it is refused with a reason. This is the settling of the formats alone, for every pair of options; the plan
 /// and the worker of a load follow it in [`a_format_that_is_named_is_planned_and_told_to_the_worker`].
-// TODO(proof #1217): no number format is a function of slots, cards, context or free memory, and one
+// No number format is a function of slots, cards, context or free memory, and one
 // that was named is the one that runs or the load is refused.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -201,7 +201,7 @@ pub fn parse_draft_shortlist_vocab(
 
 /// The head that a value of [`DRAFT_SHORTLIST_ENV`] means, in the words of `--draft-head`; `None` for a short list
 /// of some rows, which that option has no word for.
-// TODO(proof #1217): the head told here is the one [`draft_shortlist_config`] makes of the value.
+// The head told here is the one [`draft_shortlist_config`] makes of the value.
 pub fn named_head(raw: &str, full_vocab_size: usize) -> Result<Option<DraftHead>, String> {
     if raw.trim().eq_ignore_ascii_case("groups") {
         return Ok(Some(DraftHead::Fp8Groups));
