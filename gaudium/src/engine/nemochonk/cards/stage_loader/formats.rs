@@ -2,12 +2,14 @@
 //! card is opened.
 //!
 //! The parent's placement, every card worker's arena plan, the upload and the programs of a stage all
-//! read the one [`StageFormats`] of the load. An automatic reports load resolves these settings before planning.
+//! read the one [`StageFormats`] of the load. It holds what was named, and the format of the file or BF16 for
+//! every part that was not: no count of cards or slots, context, firmware or free memory changes a format.
 
 use crate::engine::draft_shortlist::{
     draft_shortlist_config, DraftShortlistConfig, DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV,
 };
 use crate::engine::fp8_graph::WeightPrecision;
+use crate::engine::step_opts::DraftHead;
 use crate::engine::nemochonk::experts::weights::{
     DenseFfnWeightsPlan, DensePrecision, HeadWeightsPlan, MoeWeightsPlan,
 };
@@ -16,13 +18,13 @@ use crate::engine::nemochonk::spec::{FfnSpec, MixerSpec, NemoChonkSpec};
 use super::compact;
 use super::plan::{GdpWeightsPlan, MtpWeightsPlan, SparseMqaWeightsPlan};
 
-/// `1`: the FP8 mode. The routed experts run as V2 FP8-143 rows and the drafter scores with a full
-/// FP8 head, unless the part's own setting says otherwise. The target's head stays BF16.
+/// `1`: the FP8 mode. The routed experts run as V2 FP8-143 rows, unless their own setting says
+/// otherwise. The target's head and the drafter's stay BF16.
 pub const FP8_MODE_ENV: &str = "GAUDIUM_NEMO_FP8";
 /// `1`: every large product of the target's blocks in FP8: what [`FP8_MODE_ENV`] moves, the dense
 /// blocks with the shared experts, the recurrent and the attention mixers, and the experts' latent
 /// projections, unless the part's own setting says otherwise. The router, the decay, beta and index
-/// projections, norms, embeddings, the drafter's layers and the target's head stay BF16/FP32.
+/// projections, norms, embeddings, the drafter's layers and both heads stay BF16/FP32.
 pub const FULL_FP8_ENV: &str = "GAUDIUM_NEMO_FULL_FP8";
 /// `0` or `1`: the routed experts as V2 FP8-143 rows. Without it [`FP8_MODE_ENV`] and
 /// [`FULL_FP8_ENV`] decide.
@@ -227,6 +229,29 @@ impl FormatSettings {
     }
 }
 
+impl FormatSettings {
+    /// These settings with the drafter's head in the format that `--draft-head` names. A variable that
+    /// names another one is refused.
+    // TODO(rusty-bends-overhaul): the head that was named is the one the workers are told.
+    pub fn with_draft_head(mut self, head: Option<DraftHead>) -> Result<Self, String> {
+        let Some(head) = head else { return Ok(self) };
+        let word = match head {
+            DraftHead::Bf16 => "0",
+            DraftHead::Fp8 => "full-fp8",
+            DraftHead::Fp8Groups => "groups",
+        };
+        match self.draft_head.as_deref() {
+            Some(other) if other != word => {
+                Err(format!("--draft-head {} and {DRAFT_SHORTLIST_ENV}={other} name two formats of the drafter's head: leave one out", head.word()))
+            }
+            _ => {
+                self.draft_head = Some(word.into());
+                Ok(self)
+            }
+        }
+    }
+}
+
 /// The longest context a load with wide prompt tiles was measured at.
 pub(crate) const WIDE_TILES_MEASURED_CTX: u64 = 262_144;
 
@@ -380,10 +405,10 @@ impl StageFormats {
         let v2_compact = compact::parse(vars.v2_compact)?;
         let packed_v2 = v2_compact != compact::Mode::Off;
         let moe_v2 = switch(MOE_V2_ENV, vars.moe_v2)?;
-        if packed_v2 && moe_v2 == Some(false) {
-            return Err(format!("{} conflicts with {MOE_V2_ENV}=0", compact::ENV));
+        let v2_experts = moe_v2.unwrap_or(fp8_mode || full_fp8);
+        if packed_v2 && !v2_experts {
+            return Err(format!("{} lays out experts in FP8, and these are in the format of the file: name them with --precision hybrid-moe-fp8 or {MOE_V2_ENV}=1", compact::ENV));
         }
-        let v2_experts = moe_v2.unwrap_or(fp8_mode || full_fp8 || packed_v2);
         let usual = if full_fp8 { DensePrecision::Fp8 } else { DensePrecision::Bf16 };
         let mut formats = Self {
             fp8_mode,
@@ -406,10 +431,6 @@ impl StageFormats {
         let head = vars.draft_head.map(str::trim).filter(|v| !v.is_empty());
         let draft_head = match head {
             Some(_) => draft_shortlist_config(spec.dim, vocab, head, vars.draft_full_fp8)?,
-            None if fp8_mode || full_fp8 => draft_shortlist_config(spec.dim, vocab, Some("full-fp8"), None).map_err(|e| {
-                let asked = if fp8_mode { FP8_MODE_ENV } else { FULL_FP8_ENV };
-                format!("{asked}=1 gives the drafter a full FP8 head ({e}); {DRAFT_SHORTLIST_ENV}=0 keeps the BF16 head")
-            })?,
             None => DraftShortlistConfig::disabled(),
         };
         let balance = match vars.stage_balance.map(str::trim).filter(|v| !v.is_empty()) {
@@ -563,7 +584,8 @@ impl StageFormats {
         (matches!(self.dense, DensePrecision::Fp8), self.v2_experts)
     }
 
-    // TODO(rusty-bends-overhaul): the same card, lane and geometry check gates hybrid defaults at admission and startup.
+    /// Whether the order of programs measured with FP8 experts was measured on this layout. It chooses an order,
+    /// never a format.
     pub(crate) fn native_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
         matches!(cards, 1 | 4) && lanes == 1
             && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
@@ -588,72 +610,6 @@ impl StageFormats {
             None => Ok(automatic && compared && self.exact_weights() && !self.lbf16_trunk),
             Some(other) => Err(format!("{BF16_JOIN_ENV} is 0 or 1, not {other:?}")),
         }
-    }
-
-    /// Resolve an automatic load before placement. Set the experts alone, so the existing
-    /// metadata reservation covers both representations and no second readout is allocated.
-    // TODO(rusty-bends-overhaul): only a native reports load without an explicit target format may change arithmetic.
-    pub(crate) fn for_layout(
-        spec: &NemoChonkSpec,
-        precision: WeightPrecision,
-        mut settings: FormatSettings,
-        cards: usize,
-        lanes: u64,
-        reports: bool,
-        join_requested: bool,
-    ) -> Result<(Self, FormatSettings), String> {
-        if precision == WeightPrecision::Auto && reports && !join_requested
-            && Self::native_layout(spec, cards, lanes)
-            && settings == (FormatSettings {
-                draft_head: settings.draft_head.clone(),
-                draft_full_fp8: settings.draft_full_fp8.clone(),
-                ..FormatSettings::default()
-            })
-        {
-            settings.moe_v2 = Some("1".into());
-        }
-        Self::of_load(spec, precision, settings)
-    }
-
-    /// The drafter shares the target's BF16 head unless a second readout fits. Place the
-    /// entire load, including any tower and side readers, before sending a head to the workers.
-    // TODO(rusty-bends-overhaul): a requested head is never substituted and an automatic head never reduces context.
-    pub(crate) fn place_with_draft<T>(
-        self,
-        spec: &NemoChonkSpec,
-        settings: FormatSettings,
-        mtp_layout: Option<(usize, u64)>,
-        log_fallback: bool,
-        mut place: impl FnMut(&Self) -> Result<T, String>,
-    ) -> Result<(T, Self, FormatSettings), String> {
-        let implicit = mtp_layout.is_some_and(|(cards, lanes)| Self::native_layout(spec, cards, lanes))
-            && self.precision() == Some(WeightPrecision::HybridMoeFp8)
-            && self.draft_head == DraftShortlistConfig::disabled()
-            && settings.draft_head.is_none() && settings.draft_full_fp8.is_none();
-        if implicit {
-            // The grouped table can require more HBM than a full FP8 head.
-            // Place each complete layout before committing the worker settings.
-            // TODO(rusty-bends-overhaul): only a one-card, one-lane load may choose groups implicitly.
-            let heads: &[&str] = if mtp_layout == Some((1, 1)) {
-                &["groups", "full-fp8"]
-            } else {
-                &["full-fp8"]
-            };
-            for &head in heads {
-                let mut candidate = settings.clone();
-                candidate.draft_head = Some(head.into());
-                match Self::resolve(spec, candidate.vars()).and_then(|formats| {
-                    place(&formats).map(|plan| (plan, formats, candidate))
-                }) {
-                    Ok(planned) => return Ok(planned),
-                    Err(reason) if log_fallback => {
-                        eprintln!("[nemochonk] skipping automatic draft head {head} to preserve context ({reason})");
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-        Ok((place(&self)?, self, settings))
     }
 
     /// The formats of a load that `--precision` and `settings` ask for, with the settings every

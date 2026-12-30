@@ -1603,7 +1603,7 @@ fn first_load_calibration_child_does_not_inherit_parent_drafter_env() {
     for lanes in [1u64, 2] {
         let mut cfg = EngineConfig::new(q4.clone(), s.0.join("missing-kernels"));
         assert_eq!(cfg.step.draft_fp8, Some(false));
-        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head, Some(gaudium::engine::step_opts::DraftHead::Bf16));
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8All;
         cfg.spec = Some(SpecConfig {
@@ -1806,7 +1806,7 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
     });
     for (flag, mutate) in [
         ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-        ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
+        ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(gaudium::engine::step_opts::DraftHead::Fp8))),
         ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(act_path.clone()))),
         ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_path.clone()))),
     ] {

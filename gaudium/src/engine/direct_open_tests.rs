@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+use crate::engine::step_opts::DraftHead;
 use crate::engine::shared::ple_tier::PleTier;
 use crate::engine::{load_engine, EngineConfig, GenEngine, GenParams, GenReport};
 use crate::model_spec::{ModelFamily, ModelSpec, PoolingType};
@@ -1425,7 +1426,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
         std::env::remove_var("GAUDIUM_MTP_GATE");
         let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
         assert_eq!(cfg.step.draft_fp8, Some(false));
-        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head, Some(DraftHead::Bf16));
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8All;
         cfg.spec = Some(SpecConfig {
@@ -1574,7 +1575,7 @@ fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic
     for lanes in [1u64, 2] {
         let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
         assert_eq!(cfg.step.draft_fp8, Some(false));
-        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head, Some(DraftHead::Bf16));
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8All;
         cfg.spec = Some(SpecConfig {
@@ -2305,7 +2306,7 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         // Explicit FP8 / calibration drafter settings are refused on both 1-lane and 2-lane loads.
         for (label, mutate) in [
             ("draft_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-            ("draft_head_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
+            ("draft_head=fp8", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
             ("draft_fp8_act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("act.txt")))),
             ("draft_fp8_calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("out.txt")))),
         ] {
@@ -2341,8 +2342,8 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         base.spec = spec;
         for (flag, mutate) in [
             ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
-            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(false))),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Bf16))),
             ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("draft_act.txt")))),
             ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("draft_cal.txt")))),
         ] {
@@ -2564,7 +2565,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
                 "dspine --draft-head fp8",
                 {
                     let mut c = base_ds(WeightPrecision::Fp8);
-                    c.step.draft_head_fp8 = Some(true);
+                    c.step.draft_head = Some(DraftHead::Fp8);
                     c
                 },
                 &["--draft-head"],
@@ -2669,7 +2670,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_out.clone()))
                 as Box<dyn Fn(&mut EngineConfig)>,
             Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(valid_draft_act.clone())),
-            Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true)),
+            Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8)),
         ] {
             let mut c = EngineConfig::new(q38.clone(), root.path().join("kernels"));
             c.spec = spec.clone();

@@ -522,7 +522,7 @@ pub fn plan_from_dir(
     explicit_budgets: Option<Vec<CardBudget>>,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let spec = NemoChonkSpec::from_dir(model_dir).map_err(|e| e.to_string())?;
-    let (formats, _) = formats_for_cards(&spec, WeightPrecision::Auto, Some(pci_list), lanes as u64)?;
+    let formats = StageFormats::from_env(&spec)?;
     let spec = spec.with_scan(&formats, true)?;
     plan_from_spec(
         &spec,
@@ -657,33 +657,13 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     if cfg.step.draft_fp8.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8; GAUDIUM_NEMO_DRAFTER_LAYERS chooses the drafter's format".into());
     }
-    if cfg.step.draft_head_fp8.is_some() {
-        return Err("NemoChonk Direct takes no --draft-head; GAUDIUM_DRAFT_SHORTLIST_FULL_FP8 chooses the drafter head's format".into());
-    }
     if cfg.step.draft_fp8_act.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8-act; it does not consume external drafter activation scale tables".into());
     }
     if cfg.step.draft_fp8_calibrate.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8-calibrate; it does not calibrate external drafter activation scales".into());
     }
-    formats_for_cards(spec, cfg.precision, cfg.cards.as_deref(), cfg.lanes)
-}
-
-/// The unloaded alias description and the load use the same placement inputs. In particular,
-/// no card list or no reports firmware leaves an automatic load in its file formats.
-pub(crate) fn formats_for_cards(
-    spec: &NemoChonkSpec,
-    precision: WeightPrecision,
-    cards: Option<&str>,
-    lanes: u64,
-) -> Result<(StageFormats, FormatSettings), String> {
-    let count = resolve_cards_list(cards).and_then(|v| parse_pci_list(&v)).map_or(0, |v| v.len());
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let reports = g2cf_exec::runtime::dag_report_preflight().is_ok();
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let reports = false;
-    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV).is_some_and(|v| v == "1");
-    StageFormats::for_layout(spec, precision, FormatSettings::from_env(), count, lanes, reports, join)
+    StageFormats::of_load(spec, cfg.precision, FormatSettings::from_env().with_draft_head(cfg.step.draft_head)?)
 }
 
 /// What [`admitted_formats`] refuses without the checkpoint's description, for the server to
@@ -744,16 +724,10 @@ pub fn plan_from_spec_with_formats_and_slot_h(
     transport_cfg: &TransportConfig,
     explicit_budgets: Option<Vec<CardBudget>>,
 ) -> Result<NemoChonkLaunchPlan, String> {
-    let (formats, settings) = formats_for_cards(spec, WeightPrecision::Auto, Some(pci_list), lanes as u64)?;
-    let mtp_layout = matches!(drafter, DrafterKind::BuiltInMtp { .. })
-        .then_some((parse_pci_list(pci_list)?.len(), lanes as u64));
-    let (plan, _, _) = formats.place_with_draft(spec, settings, mtp_layout, false, |formats| {
-        plan_load(
-            spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, include_vision, drafter,
-            kv_format, indexer_format, transport_cfg, explicit_budgets.clone(), formats,
-        )
-    })?;
-    Ok(plan)
+    plan_load(
+        spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, include_vision, drafter,
+        kv_format, indexer_format, transport_cfg, explicit_budgets, &StageFormats::from_env(spec)?,
+    )
 }
 
 /// [`plan_from_spec_with_formats_and_slot_h`] of a load in the weight formats `formats`
@@ -1386,50 +1360,34 @@ pub(crate) fn place_load(
         &nc_spec, cfg.max_ctx, lanes, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
     )?;
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
-    let base_formats = formats;
     // The tiles and the plan of the load in the command area this thread plans with: the settings
     // of the tiles follow that area, so they are read again for each area that is tried.
-    let plan_load = |formats: StageFormats, settings: FormatSettings| -> Result<_, String> {
+    let plan_load = || -> Result<_, String> {
         let tile_policy = resolve_prefill_tile_policy()?;
         let slot_h = prefill_slot_h()?;
         let (tile_rows, narrow_why) =
             resolve_arena_tile_choice(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, lanes, slot_h)?;
-        let placed = formats.place_with_draft(
-            &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), launch, |formats| {
-                let scanned;
-                let spec = if *formats == base_formats {
-                    &nc_spec
-                } else {
-                    scanned = nc_spec.clone().with_scan(formats, true)?;
-                    &scanned
-                };
-                with_admitted_tiles(tile_policy, tile_rows, launch, |rows| plan_with_readers(
-                    spec,
-                    &pci_list,
-                    cfg.max_ctx,
-                    lanes,
-                    rows,
-                    slot_h,
-                    (vision_max_patches > 0).then_some(vision_max_patches),
-                    plan_drafter,
-                    include_mtp,
-                    Some(kv_format),
-                    indexer_format,
-                    &cfg.nemochonk_transport,
-                    budgets.clone(),
-                    readers,
-                    formats,
-                ))
-            })?;
+        let placed = with_admitted_tiles(tile_policy, tile_rows, launch, |rows| plan_with_readers(
+            &nc_spec,
+            &pci_list,
+            cfg.max_ctx,
+            lanes,
+            rows,
+            slot_h,
+            (vision_max_patches > 0).then_some(vision_max_patches),
+            plan_drafter,
+            include_mtp,
+            Some(kv_format),
+            indexer_format,
+            &cfg.nemochonk_transport,
+            budgets.clone(),
+            readers,
+            &formats,
+        ))?;
         Ok((tile_policy, narrow_why, placed))
     };
-    let Commands { area, copy: wide_copy, plan: (tile_policy, narrow_why, ((tile_rows, plan), formats, settings)) } =
-        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, (formats, settings), launch, plan_load)?;
-    let nc_spec = if formats == base_formats {
-        nc_spec
-    } else {
-        nc_spec.with_scan(&formats, true)?
-    };
+    let Commands { area, copy: wide_copy, plan: (tile_policy, narrow_why, (tile_rows, plan)) } =
+        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, &formats, launch, plan_load)?;
     let max_step_rows = plan.placement.stages.first().map_or(4, |s| s.step_rows);
     let cards = cards.len();
     Ok(Placed {

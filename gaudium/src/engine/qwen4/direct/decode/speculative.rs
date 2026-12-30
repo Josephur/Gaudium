@@ -65,7 +65,7 @@ pub(in crate::engine::qwen4::direct) fn check_drafter_options(cfg: &EngineConfig
         .is_some_and(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
     if !has_drafter {
         if cfg.step.draft_fp8.is_some()
-            || cfg.step.draft_head_fp8.is_some()
+            || cfg.step.draft_head.is_some()
             || cfg.step.draft_fp8_act.is_some()
             || cfg.step.draft_fp8_calibrate.is_some()
         {
@@ -74,7 +74,7 @@ pub(in crate::engine::qwen4::direct) fn check_drafter_options(cfg: &EngineConfig
         return Ok(());
     }
     if cfg.step.draft_fp8 == Some(true)
-        || cfg.step.draft_head_fp8 == Some(true)
+        || cfg.step.draft_head.is_some_and(|h| h.fp8())
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {

@@ -615,9 +615,8 @@ fn command(args: &[String]) -> Result<(), String> {
     };
     let (model, kernels) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
-    // The formats of this load as the engine's own launcher resolves them, with what it chooses
-    // by itself for the layout. An off-card check plans for the report firmware every Rapid job loads.
-    // TODO(rusty-bends-overhaul): coordinator and workers resolve one set of formats, the one the engine's launcher gives this layout.
+    // The formats of this load as the engine's own launcher resolves them: what the settings name.
+    // TODO(rusty-bends-overhaul): coordinator and workers resolve one set of formats, the one the settings name.
     let cards = text(&Path::new(root).join("session"), 256)?
         .split_whitespace()
         .nth(7)
@@ -626,15 +625,8 @@ fn command(args: &[String]) -> Result<(), String> {
     let reports = mode == "check" || g2cf_exec::runtime::dag_report_preflight().is_ok();
     let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV)
         .is_some_and(|v| v == "1");
-    let (formats, settings) = StageFormats::for_layout(
-        &spec,
-        crate::engine::fp8_graph::WeightPrecision::Auto,
-        FormatSettings::from_env(),
-        cards,
-        1,
-        reports,
-        join,
-    )?;
+    let (formats, settings) =
+        StageFormats::of_load(&spec, crate::engine::fp8_graph::WeightPrecision::Auto, FormatSettings::from_env())?;
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels)?;
     let mut run = Session::read(Path::new(root), Path::new(prompt), model, &spec)?;

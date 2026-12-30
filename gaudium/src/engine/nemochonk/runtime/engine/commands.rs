@@ -1,12 +1,10 @@
-//! Resolve the command area and the formats that fit beside it in one placement.
+//! Resolve the command area of a load. Its formats are settled before: no area changes one.
 use super::*;
 use crate::engine::direct_owner::{nemo_area, CommandArea, NemoArea};
 use crate::engine::nemochonk::cards::prefill_cache::LANE_TILES;
 use crate::engine::nemochonk::cards::stage_loader::{BF16_JOIN_ENV, WIDE_TILES_MEASURED_CTX};
 use crate::engine::nemochonk::spec::KvCacheFormat;
 use crate::engine::shared::nic_profile::Wide;
-
-type Formats = (StageFormats, FormatSettings);
 
 /// Keep the profile and the planning scope alive until the last worker reports Ready.
 pub(crate) struct Commands<T> {
@@ -39,11 +37,14 @@ pub(super) fn common_reason(cfg: &Qwen3Config) -> &'static str {
     }
 }
 
-// TODO(rusty-bends-overhaul): an automatic target and full draft head travel together and never override an explicit format.
-fn lane_formats(
-    cfg: &Qwen3Config, spec: &NemoChonkSpec, original: &Formats, mtp: bool,
+/// Whether several lanes may take the larger command area: a load of the formats it was measured with, FP8
+/// experts and a full FP8 draft head, on that model.
+// TODO(rusty-bends-overhaul): the answer depends on the formats of the load and never changes them.
+fn lanes_measured(
+    cfg: &Qwen3Config, spec: &NemoChonkSpec, formats: &StageFormats, mtp: bool,
     get: impl Fn(&str) -> Option<String>,
-) -> Option<Formats> {
+) -> bool {
+    use crate::engine::step_opts::DraftHead;
     use crate::verified::KvDtype;
     if !(2..=4).contains(&cfg.lanes) || !measured_total(cfg) || !mtp || spec.mtp.is_none()
         || (spec.dim, spec.num_blocks, spec.num_moe_blocks()) != (3072, 40, 28)
@@ -51,45 +52,31 @@ fn lane_formats(
         || get(BF16_JOIN_ENV).as_deref() == Some("1")
         || conflicting_tiles(get)
     {
-        return None;
+        return false;
     }
-    let settings = FormatSettings {
-        moe_v2: Some("1".into()),
-        draft_head: Some("full-fp8".into()),
-        ..FormatSettings::default()
-    };
-    let candidate = StageFormats::resolve(spec, settings.vars()).ok()?;
-    if cfg.precision == WeightPrecision::Auto && original.1 == FormatSettings::default() {
-        Some((candidate, settings))
-    } else {
-        // An explicit load of the measured pair may use the larger pool unchanged.
-        // fp8_mode records the preset used to request these parts. Keep it on
-        // the original worker settings but compare the resolved parts alone.
-        let parts = StageFormats { fp8_mode: candidate.fp8_mode, ..original.0 };
-        (parts == candidate).then(|| original.clone())
-    }
+    let settings = FormatSettings { moe_v2: Some("1".into()), ..FormatSettings::default() };
+    settings.with_draft_head(Some(DraftHead::Fp8))
+        .and_then(|s| StageFormats::resolve(spec, s.vars()))
+        // (`fp8_mode` says which word asked for the experts, not what runs)
+        .is_ok_and(|measured| StageFormats { fp8_mode: false, ..*formats } == measured)
 }
 
-/// Admission and launch try the same pair. If either the area or the full head
-/// cannot be placed, start over with the original settings in the common area.
-// TODO(rusty-bends-overhaul): no common-area fallback retains the extra head or the wide command reservation.
+/// Admission and launch try the same areas: the larger one where it was measured and fits, else the common one.
+// TODO(rusty-bends-overhaul): no common-area fallback retains the wide command reservation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_commands<T>(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, cards: usize, reader: bool, mtp: bool,
-    kv: KvCacheFormat, original: Formats, launch: bool,
-    plan: impl Fn(StageFormats, FormatSettings) -> Result<T, String>,
+    kv: KvCacheFormat, formats: &StageFormats, launch: bool,
+    plan: impl Fn() -> Result<T, String>,
 ) -> Result<Commands<T>, String> {
     let lanes = cfg.lanes as usize;
-    let candidate = lane_formats(cfg, spec, &original, mtp, |key| {
-        std::env::var_os(key).map(|s| s.to_string_lossy().into_owned())
-    });
-    let measured = wide_tiles_measured(cfg, &candidate.as_ref().unwrap_or(&original).0, kv)?
-        && (lanes == 1 || candidate.is_some());
+    let measured = wide_tiles_measured(cfg, formats, kv)?
+        && (lanes == 1 || lanes_measured(cfg, spec, formats, mtp, |key| {
+            std::env::var_os(key).map(|s| s.to_string_lossy().into_owned())
+        }));
     let choice = nemo_area(reader, cards, lanes, measured)?;
     let (available, copy) = match choice {
-        NemoArea::Inherited => {
-            return Ok(Commands { area: None, copy: None, plan: plan(original.0, original.1)? });
-        }
+        NemoArea::Inherited => return Ok(Commands { area: None, copy: None, plan: plan()? }),
         NemoArea::Common => (false, None),
         NemoArea::Offered(_) if !launch && lanes == 1 => (true, None),
         NemoArea::Offered(root) => match Wide::of_reports(&root) {
@@ -100,29 +87,16 @@ pub(crate) fn plan_commands<T>(
             }
         },
     };
-    let (area, plan) = place(available, lanes, original, candidate, plan)?;
+    let (area, plan) = CommandArea::choose_for_lanes(available, lanes, plan)?;
     let copy = copy.filter(|_| area.wide() > 0);
     Ok(Commands { area: Some(area), copy, plan })
-}
-
-fn place<T>(
-    available: bool, lanes: usize, original: Formats, candidate: Option<Formats>,
-    plan: impl Fn(StageFormats, FormatSettings) -> Result<T, String>,
-) -> Result<(CommandArea, T), String> {
-    CommandArea::choose_for_lanes(available, lanes, || {
-        let (formats, settings) = if CommandArea::wide_for_lanes() {
-            candidate.as_ref().ok_or("missing multi-lane command plan")?
-        } else {
-            &original
-        };
-        plan(*formats, settings.clone())
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::nemochonk::cards::prefill_cache::MixerSplit;
+    use crate::engine::step_opts::DraftHead;
     use crate::engine::nemochonk::spec::tests::{flash_spec_for_tests, nano_spec_for_tests};
 
     fn config(lanes: u64) -> Qwen3Config {
@@ -133,90 +107,46 @@ mod tests {
         cfg
     }
 
+    /// The formats that were measured on several lanes, as the options name them.
+    fn pair(precision: WeightPrecision, head: DraftHead) -> StageFormats {
+        let settings = FormatSettings::default().with_draft_head(Some(head)).unwrap();
+        StageFormats::of_load(&nano_spec_for_tests(), precision, settings).unwrap().0
+    }
+
     #[test]
-    fn lane_command_formats_follow_the_geometry_and_explicit_requests() {
+    fn several_lanes_take_the_larger_area_with_the_measured_formats_only() {
         let nano = nano_spec_for_tests();
-        let file = (StageFormats::BF16, FormatSettings::default());
+        let pair = pair(WeightPrecision::HybridMoeFp8, DraftHead::Fp8);
         for lanes in 1..=5 {
-            let cfg = config(lanes);
-            let chosen = lane_formats(&cfg, &nano, &file, true, |_| None);
-            assert_eq!(chosen.is_some(), (2..=4).contains(&lanes));
-            let Some((f, settings)) = chosen else { continue };
-            assert!(f.v2_experts && f.draft_head.groups.is_none() && f.draft_head.has_fp8_head());
-            assert_eq!(f.draft_head.shortlist_vocab as u64, nano.vocab_size);
-            let wire = FormatSettings::from_fields(settings.fields().map(String::from));
-            assert_eq!(StageFormats::resolve(&nano, wire.vars()).unwrap(), f);
-            assert_eq!(lane_formats(&cfg, &nano, &(f, settings.clone()), true, |_| None), Some((f, settings)));
-            assert!(wide_tiles_measured(&cfg, &f, KvCacheFormat::Bf16).unwrap());
-            assert!(!wide_tiles_measured(&cfg, &f, KvCacheFormat::Fp8Group128F32Scale).unwrap());
+            let mut cfg = config(lanes);
+            assert_eq!(lanes_measured(&cfg, &nano, &pair, true, |_| None), (2..=4).contains(&lanes));
+            assert!(wide_tiles_measured(&cfg, &pair, KvCacheFormat::Bf16).unwrap());
+            assert!(!wide_tiles_measured(&cfg, &pair, KvCacheFormat::Fp8Group128F32Scale).unwrap());
+            cfg.max_ctx += 1;
+            assert!(!lanes_measured(&cfg, &nano, &pair, true, |_| None));
+            cfg.max_ctx = u64::MAX;
+            assert!(!measured_total(&cfg));
         }
         let mut cfg = config(4);
-        assert!(lane_formats(&cfg, &flash_spec_for_tests(), &file, true, |_| None).is_none());
-        assert!(lane_formats(&cfg, &nano, &file, false, |_| None).is_none());
+        for other in [
+            StageFormats::BF16,
+            super::tests::pair(WeightPrecision::HybridMoeFp8, DraftHead::Bf16),
+            super::tests::pair(WeightPrecision::HybridMoeFp8, DraftHead::Fp8Groups),
+            super::tests::pair(WeightPrecision::Bf16, DraftHead::Fp8),
+            super::tests::pair(WeightPrecision::Fp8, DraftHead::Fp8),
+        ] {
+            assert!(!lanes_measured(&cfg, &nano, &other, true, |_| None), "{other:?}");
+        }
+        assert!(!lanes_measured(&cfg, &flash_spec_for_tests(), &pair, true, |_| None));
+        assert!(!lanes_measured(&cfg, &nano, &pair, false, |_| None));
         for (name, value) in [(PREFILL_TILE_ENV, "4096"), (PREFILL_ROWS_ENV, "auto"),
             (PREFILL_SLOT_H_ENV, "64"), (PREFILL_POOL_PIN_ENV, "1"),
             ("GAUDIUM_NEMO_PREFILL_SPLIT_MIXER", "1"), (BF16_JOIN_ENV, "1")]
         {
-            assert!(lane_formats(&cfg, &nano, &file, true, |k| (name == k).then(|| value.into())).is_none());
-        }
-        for settings in [
-            FormatSettings { draft_head: Some("0".into()), ..Default::default() },
-            FormatSettings { moe_v2: Some("0".into()), ..Default::default() },
-            FormatSettings { moe_v2: Some("1".into()), ..Default::default() },
-        ] {
-            let explicit = StageFormats::of_load(&nano, WeightPrecision::Auto, settings).unwrap();
-            assert!(lane_formats(&cfg, &nano, &explicit, true, |_| None).is_none());
+            assert!(!lanes_measured(&cfg, &nano, &pair, true, |k| (name == k).then(|| value.into())));
         }
         cfg.indexer_kv_dtype = Some(crate::verified::KvDtype::KvBf16);
-        assert!(lane_formats(&cfg, &nano, &file, true, |_| None).is_none());
-        cfg.indexer_kv_dtype = None;
-        cfg.precision = WeightPrecision::Bf16;
-        assert!(lane_formats(&cfg, &nano, &file, true, |_| None).is_none());
-    }
-
-    #[test]
-    fn lane_command_limit_counts_every_lane_and_preserves_explicit_presets() {
-        let nano = nano_spec_for_tests();
-        for lanes in 1..=5 {
-            for (precision, settings) in [
-                (WeightPrecision::Auto, FormatSettings::default()),
-                (WeightPrecision::HybridMoeFp8, FormatSettings::default()),
-                (WeightPrecision::Auto, FormatSettings { fp8: Some("1".into()), ..Default::default() }),
-            ] {
-                let explicit = StageFormats::of_load(&nano, precision, settings).unwrap();
-                let mut cfg = config(lanes);
-                cfg.precision = precision;
-                let chosen = lane_formats(&cfg, &nano, &explicit, true, |_| None);
-                assert_eq!(chosen.is_some(), (2..=4).contains(&lanes));
-                if explicit.0.fp8_mode && chosen.is_some() {
-                    assert_eq!(chosen.as_ref(), Some(&explicit));
-                }
-                cfg.max_ctx += 1;
-                assert!(lane_formats(&cfg, &nano, &explicit, true, |_| None).is_none());
-                cfg.max_ctx = u64::MAX;
-                assert!(!measured_total(&cfg));
-            }
-        }
-    }
-
-    #[test]
-    fn lane_command_fallback_restores_both_formats_and_the_command_budget() {
-        let nano = nano_spec_for_tests();
-        let file = (StageFormats::BF16, FormatSettings::default());
-        for lanes in 2..=4 {
-            let pair = lane_formats(&config(lanes), &nano, &file, true, |_| None).unwrap();
-            for (offer, fits) in [(true, false), (false, true), (true, true)] {
-                let (area, actual) = place(offer, lanes as usize, file.clone(), Some(pair.clone()), |f, s| {
-                    if CommandArea::chosen() == Some(CommandArea::WIDE) {
-                        assert_eq!((f, &s), (pair.0, &pair.1));
-                        if !fits { return Err("no room".into()); }
-                    }
-                    Ok((f, s))
-                }).unwrap();
-                assert_eq!(area.wide() != 0, offer && fits);
-                assert_eq!(&actual, if offer && fits { &pair } else { &file });
-            }
-        }
+        assert!(!lanes_measured(&cfg, &nano, &pair, true, |_| None));
     }
 
     #[test]

@@ -832,7 +832,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     if !mode.has_drafter() && cfg.step.draft_fp8.is_some() {
         return Err("a drafter precision needs a drafter".into());
     }
-    if cfg.step.draft_head_fp8.is_some()
+    if cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
