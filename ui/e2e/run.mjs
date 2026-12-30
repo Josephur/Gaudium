@@ -17,7 +17,8 @@
 // leaves the chat whole (--shots saves pictures of both, wide and narrow, light and dark); both chats are still listed after a reload and open with their messages; the Engine &
 // Model dialog switches to a second alias of the checkpoint, which then answers; every request named the local day
 // on which its chat began, and a chat changes that day only after 12 hours without a message; the number of draft tokens is offered up to what the
-// drafter takes and sent as picked, or shown switched off with the reason without a drafter. Exit status 0 when every check passed.
+// drafter takes and sent as picked, or shown switched off with the reason without a drafter; a changed setting of a reply is
+// marked, sent and put back. Exit status 0 when every check passed.
 
 import { spawn } from 'node:child_process';
 import { attach, findChrome, launch, sleep } from './browser.mjs';
@@ -348,7 +349,7 @@ async function main() {
     await check('the number of draft tokens is offered as the model takes it', async () => {
       const field = `document.querySelector('.overlay #s-drafts')`;
       await page.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Settings').click()`);
-      await page.eval(`[...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Sampling').click()`);
+      await page.eval(`[...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Replies').click()`);
       await page.until(`!!${field}`, 'the field in the settings');
       if (!a['draft-model']) {
         ok(await page.eval(`${field}.disabled && ${field}.title.includes('without a drafter')`), 'switched off, with the reason');
@@ -367,6 +368,26 @@ async function main() {
       eq(await ask('One draft.'), '1', 'the number sent');
       await pick('');
       eq(await ask('As the engine likes.'), undefined, 'nothing sent for the default');
+    });
+
+    await check('a changed setting is marked, sent, kept for its model and put back by one button', async () => {
+      const type = (id, v) => page.eval(`{ const f = document.querySelector('#${id}'); f.value = ${JSON.stringify(v)}; f.dispatchEvent(new Event('input', { bubbles: true })); }`);
+      const press = (sel) => page.eval(`document.querySelector('${sel}').click()`);
+      await page.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Settings').click()`);
+      await page.eval(`[...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Replies').click()`);
+      await page.until(`!!document.querySelector('#s-top_p')`, 'the settings of a reply');
+      await type('s-top_p', '1.5');
+      await page.until(`document.querySelector('#s-top_p-help').textContent === 'Top-p takes a number from 0 to 1.'`, 'the range');
+      await type('s-top_p', '0.9');
+      await press('.dlg-close');
+      await page.until(`document.querySelector('.changed-chip')?.textContent === '1 changed'`, 'the mark beside the message box');
+      const ask = async (text) => { const n = sent.length; await page.send_message(text); await captured(sent, n, `request for "${text}"`); await page.idle(); return sent.at(-1).top_p; };
+      eq(await ask('With a setting.'), 0.9, 'the value sent');
+      await press('.changed-chip');
+      await page.until(`!!document.querySelector('#s-reset')`, 'the settings of a reply');
+      await press('#s-reset'); await press('.dlg-close');
+      await page.until(`!document.querySelector('.changed-chip')`, 'no mark after the reset');
+      eq(await ask('Without it.'), undefined, 'nothing sent at the default');
     });
 
     await check('the Direct observatory replays both hardware captures without a card', async () => {

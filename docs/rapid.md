@@ -8,12 +8,15 @@ Rapid loads a model once and tests competing **prefill** or **decode** programs 
 
 ### Pick the model first
 
-First check that your question is in scope and that the committed engine carries both Rapid runners:
+First read the living Gaudi 2 hardware facts ([docs/gaudi2-facts.md](gaudi2-facts.md)), check that your question is in scope, and check that the committed engine carries both Rapid runners:
 
 ```sh
+tools/rapid facts
 tools/rapid scope
 tools/rapid doctor
 ```
+
+When a Rapid run verifies (or disproves) a new model-agnostic Gaudi 2 hardware, compiler, or scheduling rule, record it with `tools/rapid facts add --title ... --fact ... --guidance ... --numbers ... --evidence A|B|C|D --source ... --state verified|suspected|disproved` (never enter a guess or inference `D` as `verified`).
 
 Use the exact `--model` selector below on `plan`, `init`, and `run` (`next` inherits it from the session ID). Start small (`--count 2`).
 
@@ -168,6 +171,7 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 
 | Command | Purpose |
 |---|---|
+| `facts` | Read `docs/gaudi2-facts.md` (`--recent N`, `--state`, `--json`) or append a validated entry (`facts add ...`). |
 | `scope` | Print what Rapid can and cannot show (same text as below). |
 | `doctor` | Check engine compatibility for `rapid-stage` and `rapid-family` (`--target all\|rapid-stage\|rapid-family`, `--engine`, `--sdk`). |
 | `plan` / `run` | Offline plan / on-card (or `--prepare-only`) session for `prefill`, `decode`, or `both`. |

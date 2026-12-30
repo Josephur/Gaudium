@@ -455,6 +455,20 @@ a { color: var(--link); }
 .seg-ctl button { border: 0; background: var(--panel); padding: 6px 12px; cursor: pointer; font-size: var(--t-s); color: var(--fg2); }
 .seg-ctl button + button { border-left: 1px solid var(--line2); }
 .seg-ctl button.on { background: var(--ink); color: var(--on-ink); }
+.changed-mark { margin-left: 7px; padding: 0 6px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-size: var(--t-xs); font-weight: 500; }
+.wrong { color: var(--bad); }
+.field input[aria-invalid=true] { border-color: var(--bad); }
+.opt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; font-size: var(--t-s); color: var(--fg2); }
+.opt-group { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
+.opt-group h3 { margin: 0; font-size: var(--t-m, 15px); }
+.opt-group > summary { cursor: pointer; }
+.opt-group > summary h3 { display: inline; }
+.opt-group > summary + * { margin-top: 12px; }
+.opt-group .field:has(textarea) { grid-column: 1 / -1; }
+.opt-group .notice { margin: -6px 0 0; }
+.opt-group .field { align-content: start; }
+.opt-group .field :is(input, select, textarea):disabled { opacity: .55; cursor: not-allowed; }
+.opt-group .seg-ctl { justify-self: start; }
 .seg-ctl button:disabled { opacity: .45; cursor: not-allowed; }
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: var(--t-s); }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
@@ -586,7 +600,8 @@ a { color: var(--link); }
 .insight-body > [hidden] { display: none; }
 /* index tabs: each has a shape, the chosen one is open to the panel below. The line under the row is a shadow of the row
    and a border of each tab: the row scrolls, so it would cut off anything that overlaps its edge. */
-.insight-tabs { flex-wrap: nowrap; gap: 3px; padding: 4px 6px 0; border-bottom: 0; box-shadow: inset 0 -1px var(--line2); scrollbar-width: none; }
+/* (every tab is in view: those that do not fit go to a second line) */
+.insight-tabs { flex-wrap: wrap; gap: 3px; padding: 4px 6px 0; border-bottom: 0; box-shadow: inset 0 -1px var(--line2); scrollbar-width: none; }
 .insight-tabs::-webkit-scrollbar { display: none; }
 .insight-tabs .tab { flex: none; display: inline-flex; align-items: center; gap: 5px; min-height: 38px; padding: 0 8px; background: var(--sunk);
   border: 1px solid var(--line2); border-radius: var(--r-s) var(--r-s) 0 0; }

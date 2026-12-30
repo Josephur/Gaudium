@@ -315,9 +315,19 @@ def machine_text(blob):
         name, kind = struct.unpack_from("<II", blob, off + i * size)
         if strings[name:name+6] == b".text\0" and kind == 1:
             found.append(section(i)[2])
-    if len(found) != 1 or not 0 < len(found[0]) < 65536 or len(found[0]) % 32:
-        raise ValueError("expected one nonempty .text of whole instructions below 64 KiB")
-    return found[0]
+    if len(found) != 1:
+        raise ValueError(f"expected exactly one .text section, found {len(found)}")
+    text = found[0]
+    size = len(text)
+    if size == 0:
+        raise ValueError(".text section is empty")
+    if size > 65536:
+        raise ValueError(f".text is {size:,} bytes ({size - 65536:,} bytes over the 64 KiB / 65,536 B limit; must be < 65,536 B)")
+    if size == 65536:
+        raise ValueError(".text is 65,536 bytes (at the 64 KiB / 65,536 B cap; must be strictly < 65,536 B, trim at least 32 B)")
+    if size % 32:
+        raise ValueError(f".text size {size:,} bytes is not a multiple of 32-byte TPC instruction bundles")
+    return text
 
 
 def kernel_files(obj, base):
