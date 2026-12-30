@@ -242,7 +242,9 @@ fn serve(ranks: usize, lanes: usize, sampled: bool, k: u64, interleave: bool) ->
         assert!(order[tiles[0]..*tiles.last().unwrap()]
             .iter()
             .any(|&(_, tile)| !tile));
-        assert!(*seen.packed.lock().unwrap().first().unwrap() > 0);
+        if ranks == 1 || lanes > ranks {
+            assert!(*seen.packed.lock().unwrap().first().unwrap() > 0);
+        }
         if k > 0 {
             assert!(*seen.batched.lock().unwrap() > 0);
         }

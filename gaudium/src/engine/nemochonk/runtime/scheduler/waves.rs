@@ -69,6 +69,7 @@ impl Interleave {
 /// A slow member holds only its own group. Prompts never join this barrier.
 pub(super) struct Cohorts {
     groups: [u16; u16::BITS as usize],
+    cohort_of: [u16; u16::BITS as usize],
     eligible: u16,
     current: u16,
 }
@@ -89,7 +90,7 @@ impl Cohorts {
             {
                 continue;
             }
-            draining |= a.grouped;
+            draining |= a.grouped != 0;
             live |= 1 << i;
             if a.ready_for_decode_inject() {
                 ready |= 1 << i;
@@ -116,7 +117,11 @@ impl Cohorts {
         if !draining && live.count_ones() as usize <= threshold {
             return None;
         }
-        Self::partition(live, ready, draft, stages)
+        if stages > 1 {
+            Self::partition_sticky(lanes, live, ready, draft, stages)
+        } else {
+            Self::partition(live, ready, draft, 1)
+        }
     }
 
     // TODO(rusty-bends-overhaul): each full slot range survives churn elsewhere unless it would
@@ -160,12 +165,19 @@ impl Cohorts {
     fn empty() -> Self {
         Self {
             groups: [0; u16::BITS as usize],
+            cohort_of: [0; u16::BITS as usize],
             eligible: 0,
             current: 0,
         }
     }
 
     fn admit(&mut self, mask: u16, ready: u16, draft: u16) {
+        let mut bits = mask;
+        while bits != 0 {
+            let lane = bits.trailing_zeros() as usize;
+            self.cohort_of[lane] = mask;
+            bits &= bits - 1;
+        }
         if mask & ready == mask {
             let issuing = if mask & draft != 0 {
                 mask & draft
@@ -176,6 +188,66 @@ impl Cohorts {
             self.eligible |= 1 << first;
             self.groups[first as usize] = issuing;
         }
+    }
+
+    // TODO(rusty-bends-overhaul): intact multi-lane cohorts survive peer-wave retirement on
+    // multi-stage pipelines without overlapping lanes; remaining live lanes fill the rest.
+    fn partition_sticky(
+        lanes: &[Option<ActiveLane>],
+        live: u16,
+        ready: u16,
+        draft: u16,
+        stages: usize,
+    ) -> Option<Self> {
+        let mut prior = [0u16; u16::BITS as usize];
+        for (i, a) in lanes.iter().enumerate() {
+            if let Some(a) = a {
+                prior[i] = a.grouped;
+            }
+        }
+        Self::partition_sticky_masks(&prior, live, ready, draft, stages)
+    }
+
+    fn partition_sticky_masks(
+        prior: &[u16; u16::BITS as usize],
+        mut live: u16,
+        ready: u16,
+        draft: u16,
+        stages: usize,
+    ) -> Option<Self> {
+        if live.count_ones() < 2 {
+            return None;
+        }
+        let mut out = Self::empty();
+        let mut used = 0usize;
+        let mut seen = 0u16;
+        for (i, &mask) in prior.iter().enumerate() {
+            let bit = 1u16 << i;
+            if live & bit == 0 || seen & bit != 0 {
+                continue;
+            }
+            if mask.count_ones() < 2 || (mask & live) != mask || (mask & seen) != 0 {
+                continue;
+            }
+            let mut agreed = true;
+            let mut m = mask;
+            while m != 0 {
+                let j = m.trailing_zeros() as usize;
+                if prior[j] != mask {
+                    agreed = false;
+                    break;
+                }
+                m &= m - 1;
+            }
+            if agreed {
+                out.admit(mask, ready, draft);
+                live &= !mask;
+                seen |= mask;
+                used += 1;
+            }
+        }
+        out.balance(live, ready, draft, stages.saturating_sub(used).max(1));
+        Some(out)
     }
 
     // TODO(rusty-bends-overhaul): balanced disjoint groups cover all live lanes, with each group
@@ -217,12 +289,13 @@ impl Cohorts {
         Some((rr + rotated.trailing_zeros() as usize) % self.groups.len())
     }
 
-    pub fn take(&mut self, lane: usize) {
+    pub fn take(&mut self, lane: usize) -> u16 {
         if self.current == 0 {
             self.current = self.groups[lane];
             self.eligible &= !self.current;
         }
         self.current &= !(1 << lane);
+        self.cohort_of[lane]
     }
 
     pub fn between_groups(&self) -> bool {
@@ -451,6 +524,38 @@ mod tests {
                 assert_eq!(covered, live);
                 assert_eq!(count, n.div_ceil(PACKED_MAX_LANES).max(n.min(stages)));
             }
+        }
+        // Intact multi-lane cohorts survive peer retirement without splitting on multi-stage pipelines.
+        let collect = |mut c: Cohorts| -> (Vec<u16>, [u16; 16]) {
+            let mut out = Vec::new();
+            let mut next_prior = [0u16; 16];
+            while let Some(start) = c.next(0) {
+                let mask = c.groups[start];
+                out.push(mask);
+                for i in 0..16 {
+                    if mask & (1 << i) != 0 {
+                        next_prior[i] = c.take(i);
+                    }
+                }
+            }
+            (out, next_prior)
+        };
+        for (n, width) in [(8usize, 2usize), (16, 4)] {
+            let mut live = ((1u32 << n) - 1) as u16;
+            let (init, prior) = collect(Cohorts::partition_sticky_masks(&[0; 16], live, live, 0, 4).unwrap());
+            assert_eq!(init.len(), 4);
+            assert!(init.iter().all(|m| m.count_ones() as usize == width));
+            // Retire waves one by one: remaining intact waves never split.
+            for retired in 0..3 {
+                live &= !init[retired];
+                let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, live, live, 0, 4).unwrap());
+                assert_eq!(kept, init[(retired + 1)..]);
+            }
+            // Retiring one member of wave 0 preserves waves 1..3 intact.
+            let partial = (((1u32 << n) - 1) as u16) ^ 1;
+            let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, partial, partial, 0, 4).unwrap());
+            assert_eq!(kept[0], init[0] ^ 1);
+            assert_eq!(&kept[1..], &init[1..]);
         }
     }
 

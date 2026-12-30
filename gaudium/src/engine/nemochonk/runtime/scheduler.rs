@@ -916,7 +916,7 @@ struct ActiveLane {
     /// Number of tiles/steps for this lane currently traveling through stages `0..N`.
     in_flight: usize,
     /// Keep a draining packed group together until its original requests leave.
-    grouped: bool,
+    grouped: u16,
     /// True while a local card `N - 1` `MtpDraft` request is in flight for this lane.
     draft_in_flight: bool,
     /// Wall clock when the in-flight `MtpDraft` started so `LanePace` measures full draft+verify.
@@ -1951,7 +1951,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             draft_in_flight: false,
                             draft_started_at: None,
                             unread: None,
-                            grouped: false,
+                            grouped: 0,
                             pending_drafts: None,
                             committed_pos: reused as u64,
                             committed_tokens,
@@ -2308,7 +2308,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         draft_in_flight: false,
                         draft_started_at: None,
                         unread: None,
-                        grouped: false,
+                        grouped: 0,
                         pending_drafts: None,
                         committed_pos: reused as u64,
                         committed_tokens,
@@ -2836,13 +2836,11 @@ pub(crate) fn serve_lane_feed_with_vision(
                     stats.peak_pipeline_depth = stats.peak_pipeline_depth.max(in_flight_total);
                 } else {
                     let lane_idx = decode_cand.unwrap();
-                    if let Some(g) = &mut groups {
-                        g.take(lane_idx);
-                    }
+                    let cohort = groups.as_mut().map_or(0, |g| g.take(lane_idx));
                     next_decode_rr = (lane_idx + 1) % cfg.max_lanes;
 
                     let active = lanes[lane_idx].as_mut().unwrap();
-                    active.grouped = groups.is_some();
+                    active.grouped = cohort;
                     let eos = active.eos_tokens(cfg.eos_id);
                     let rem_tok = active.max_tokens().saturating_sub(active.emitted_tokens.len());
                     let rem_ctx = verify_draft_room(active.committed_pos, cfg.max_ctx);
