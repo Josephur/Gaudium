@@ -142,7 +142,10 @@ pub(crate) fn buffer_bytes(n: u64) -> Option<u64>
     ensures enough { (r : ℕ) → result ≡ Some r → (n ≤ r) × (256 ≤ r) }
     ensures whole_units { (r : ℕ) → result ≡ Some r → r % 256 ≡ 0 }
     ensures no_waste { (r : ℕ) → result ≡ Some r → (r < n + 256) ⊎ (r ≡ 256) }
-    ensures none { result ≡ None → 18446744073709551615 < n + 256 }
+    ensures minimum { (r : ℕ) → result ≡ Some r → n ≡ 0 → r ≡ 256 }
+    ensures stride { (r : ℕ) → result ≡ Some r → 0 < n → r ≡ ((n + 255) / 256) * 256 }
+    ensures representable { (r : ℕ) → result ≡ Some r → n ≤ 18446744073709551360 }
+    ensures none { result ≡ None → 18446744073709551360 < n }
 {
     align_up(if n < 256 { 256 } else { n }, 256)
 }

@@ -33,6 +33,52 @@ fn every_state_of_a_slot_steps_alike() {
 }
 
 #[test]
+fn the_cursor_advances_by_every_emitted_row_that_fits() {
+    for (cursor, emitted, rows, expected) in [
+        (70, 9, 8, Some(78)),
+        (70, 8, 8, Some(78)),
+        (70, 7, 8, Some(77)),
+        (70, 9, 0, Some(70)),
+        (u64::MAX - 1, 2, 1, Some(u64::MAX)),
+        (u64::MAX, 1, 1, None),
+    ] {
+        let next = alike(|| or_none(|| v::ln_lane_cursor_next(cursor, emitted, rows)), || lanes::next_row(cursor, emitted, rows));
+        assert_eq!(next, expected);
+    }
+}
+
+#[test]
+fn each_buffer_gets_its_own_aligned_stride() {
+    let largest_stride = u64::MAX - 255;
+    for (n, bytes, expected) in [
+        (3, 0, Some(768)),
+        (3, 1, Some(768)),
+        (3, 256, Some(768)),
+        (3, 257, Some(1536)),
+        (1, largest_stride, Some(largest_stride)),
+        (2, largest_stride, None),
+        (0, largest_stride, Some(0)),
+        (0, largest_stride + 1, None),
+        (0, u64::MAX, None),
+    ] {
+        let total = alike(|| or_none(|| v::ln_lane_io_bytes(n, bytes)), || lanes::buffers_with(0, n, bytes));
+        assert_eq!(total, expected);
+    }
+    for (before, bytes, expected) in [(1, 257, Some(513)), (u64::MAX - 256, 0, Some(u64::MAX)), (largest_stride, 1, None)] {
+        let total = alike(|| or_none(|| v::ln_lane_bufs_add(before, bytes)), || lanes::buffers_with(before, 1, bytes));
+        assert_eq!(total, expected);
+    }
+}
+
+#[test]
+fn slot_memory_checks_only_the_products_the_plan_uses() {
+    let arena = alike(|| or_none(|| v::ln_lane_arena_bytes(u64::MAX, 1, 1)), || lanes::arena_bytes(u64::MAX, 1, 1));
+    assert_eq!(arena, Some(u64::MAX));
+    let kept = alike(|| or_none(|| v::ln_lane_pfx_bytes(u64::MAX, 2, 0)), || lanes::kept_bytes(u64::MAX, 2, 0));
+    assert_eq!(kept, None);
+}
+
+#[test]
 fn rows_and_memory_of_slots_are_the_same() {
     let (mut d, mut seen) = (Dice(0x5107a), Reached::default());
     for _ in 0..80_000 {

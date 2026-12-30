@@ -52,6 +52,7 @@ pub(crate) fn step(state: u8, event: u8) -> u8
 /// `ln_allows`: whether a slot in this state takes this event. It then moves on, and it stays where it is otherwise.
 pub(crate) fn allows(state: u8, event: u8) -> bool
     ensures admitted_when_free { result ≡ true → event ≡ 0 → state ≡ 0 }
+    ensures valid_event { result ≡ true → event ≤ 4 }
     ensures released_when_drained { result ≡ true → event ≡ 4 → state ≡ 3 }
     ensures prefilled_once { result ≡ true → event ≡ 1 → state ≡ 1 }
     ensures ends_once { result ≡ true → 2 ≤ event → event ≤ 3 → (state ≡ 1) ⊎ (state ≡ 2) }
@@ -78,6 +79,7 @@ pub(crate) fn takes_from(state: u8, have: u64, offered: u64) -> bool
 pub(crate) fn next_row(cursor: u64, emitted: u64, rows: u64) -> Option<u64>
     ensures only_over_what_was_written { (r : ℕ) → result ≡ Some r → (cursor ≤ r) × (r ≤ cursor + rows) }
     ensures a_row_for_a_token { (r : ℕ) → result ≡ Some r → emitted ≤ rows → r ≡ cursor + emitted }
+    ensures all_rows_used { (r : ℕ) → result ≡ Some r → rows ≤ emitted → r ≡ cursor + rows }
     ensures none { result ≡ None → (18446744073709551615 < cursor + emitted) × (18446744073709551615 < cursor + rows) }
 {
     sum(cursor, if emitted < rows { emitted } else { rows })
@@ -109,6 +111,8 @@ pub(crate) fn served(asked: u64, most: u64, batched: bool) -> u64
     ensures one_at_least { 0 < result }
     ensures no_more_than_it_can { 0 < most → result ≤ most }
     ensures as_many_as_asked { batched ≡ true → 0 < asked → asked ≤ most → result ≡ asked }
+    ensures as_many_as_fit { batched ≡ true → 0 < most → most ≤ asked → result ≡ most }
+    ensures at_least_one_slot { ((asked ≡ 0) ⊎ (most ≡ 0)) → result ≡ 1 }
     ensures no_more_than_asked { 0 < asked → result ≤ asked }
     ensures alone_without_batches { batched ≡ false → result ≡ 1 }
 {
@@ -125,7 +129,7 @@ pub(crate) fn arena_bytes(kv: u64, spec: u64, n: u64) -> Option<u64>
     ensures caches_of_all { (r : ℕ) → result ≡ Some r → n * kv ≤ r }
     ensures every_slot { (r : ℕ) → result ≡ Some r → 0 < n → r + spec ≡ n * (kv + spec) }
     ensures none_without_slots { (r : ℕ) → result ≡ Some r → n ≡ 0 → r ≡ 0 }
-    ensures none { result ≡ None → 18446744073709551615 < n * (kv + spec) }
+    ensures none { result ≡ None → 18446744073709551615 + spec < n * (kv + spec) }
 {
     let Some(caches) = product(n, kv) else { return None };
     let Some(drafts) = product(if n > 0 { n - 1 } else { 0 }, spec) else { return None };
@@ -135,7 +139,8 @@ pub(crate) fn arena_bytes(kv: u64, spec: u64, n: u64) -> Option<u64>
 /// `ln_lane_pfx_bytes`: the kept states of `n` slots, `each` of them a slot of `state` bytes.
 pub(crate) fn kept_bytes(each: u64, state: u64, n: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ n * (each * state) }
-    ensures none { result ≡ None → 0 < n → 18446744073709551615 < n * (each * state) }
+    ensures slot_fits { (r : ℕ) → result ≡ Some r → each * state ≤ 18446744073709551615 }
+    ensures none { result ≡ None → (18446744073709551615 < each * state) ⊎ (18446744073709551615 < n * (each * state)) }
 {
     let Some(slot) = product(each, state) else { return None };
     product(n, slot)
@@ -153,6 +158,14 @@ pub(crate) fn beside(n: u64, each: u64, rest: u64) -> Option<u64>
 /// `ln_lane_bufs_add`, and with `n` buffers and nothing before them `ln_lane_io_bytes`.
 pub(crate) fn buffers_with(before: u64, n: u64, bytes: u64) -> Option<u64>
     ensures enough { (r : ℕ) → result ≡ Some r → before + n * bytes ≤ r }
+    ensures minimum_stride { (r : ℕ) → result ≡ Some r → bytes ≡ 0 → r ≡ before + n * 256 }
+    ensures per_buffer { (r : ℕ) → result ≡ Some r → 0 < bytes → r ≡ before + n * (((bytes + 255) / 256) * 256) }
+    ensures stride_fits { (r : ℕ) → result ≡ Some r → bytes ≤ 18446744073709551360 }
+    ensures exact_refusal {
+        result ≡ None → bytes ≤ 18446744073709551360 →
+        ((bytes ≡ 0) × (18446744073709551615 < before + n * 256)) ⊎
+        ((0 < bytes) × (18446744073709551615 < before + n * (((bytes + 255) / 256) * 256)))
+    }
     ensures whole_units { (r : ℕ) → result ≡ Some r → before % 256 ≡ 0 → r % 256 ≡ 0 }
     ensures none { result ≡ None → 18446744073709551615 < before + (n + 1) * (bytes + 256) }
 {
