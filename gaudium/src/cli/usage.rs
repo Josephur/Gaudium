@@ -1049,11 +1049,10 @@ pub(super) fn print_operator_reference() {
          \x20                       partly easy to guess. Against always having the better of the\n\
          \x20                       two, 14 other texts took 3% more time on average, at worst 11%\n\
          \x20                       (12B in FP8)\n\
-         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a\n\
-         \x20                       graph model, the Inkling 2 MTP head, Muse Glimmer Direct\n\
-         \x20                       (default: its target's format), DFlash2 of a Direct Qwen3 model\n\
-         \x20                       and the assistant of a Direct Gemma 4 one (default BF16). The\n\
-         \x20                       output is unchanged. A Direct\n\
+         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): the Inkling\n\
+         \x20                       2 MTP head, DFlash2 of Muse Glimmer (default: its target's\n\
+         \x20                       format) or of a Qwen3 model, and the assistant of a Gemma 4 one\n\
+         \x20                       (default BF16). The output is unchanged. A\n\
          \x20                       DSpine drafter takes its format from the model: the option is\n\
          \x20                       refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
          \x20                       server but the Direct Qwen3 ones, which ignore the variable\n\

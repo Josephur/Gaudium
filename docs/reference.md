@@ -1273,11 +1273,10 @@ Serve options:
                         partly easy to guess. Against always having the better of the
                         two, 14 other texts took 3% more time on average, at worst 11%
                         (12B in FP8)
-  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a
-                        graph model, the Inkling 2 MTP head, Muse Glimmer Direct
-                        (default: its target's format), DFlash2 of a Direct Qwen3 model
-                        and the assistant of a Direct Gemma 4 one (default BF16). The
-                        output is unchanged. A Direct
+  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): the Inkling
+                        2 MTP head, DFlash2 of Muse Glimmer (default: its target's
+                        format) or of a Qwen3 model, and the assistant of a Gemma 4 one
+                        (default BF16). The output is unchanged. A
                         DSpine drafter takes its format from the model: the option is
                         refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the
                         server but the Direct Qwen3 ones, which ignore the variable

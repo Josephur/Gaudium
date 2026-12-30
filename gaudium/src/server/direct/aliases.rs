@@ -1136,7 +1136,7 @@ pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Optio
     plan(cfg, id, capacity).map(|r| r.map(drop).map_err(Refusal::text))
 }
 
-/// The owner of model `id` alone; `None`: it runs on the old engine.
+/// The owner of model `id` alone; `None`: no Direct selection names it.
 fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectAliases<'a>>>> {
     let one = sel.families.each_ref().map(|family| {
         let (ids, h6, profile) = family.as_ref()?;
