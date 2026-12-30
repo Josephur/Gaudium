@@ -9,7 +9,7 @@ use crate::engine::draft_shortlist::{
     draft_shortlist_config, DraftShortlistConfig, DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV,
 };
 use crate::engine::fp8_graph::WeightPrecision;
-use crate::engine::part_formats::{PartFormat, PartFormats};
+use crate::engine::part_formats::{LoadedParts, PartFormat, PartFormats};
 use crate::engine::step_opts::DraftHead;
 use crate::engine::nemochonk::experts::weights::{
     DenseFfnWeightsPlan, DensePrecision, HeadWeightsPlan, MoeWeightsPlan,
@@ -637,6 +637,29 @@ impl StageFormats {
             (true, true, true) => Some(WeightPrecision::Fp8),
             _ => None,
         }
+    }
+
+    /// The format of each part that an option names on its own. `drafts`: the load has its drafter.
+    // TODO(proof #1217): a part is told as FP8 exactly when its products run in FP8.
+    pub const fn single_parts(&self, drafts: bool) -> LoadedParts {
+        const fn of(p: DensePrecision) -> Option<PartFormat> {
+            Some(if matches!(p, DensePrecision::Fp8) { PartFormat::Fp8 } else { PartFormat::Bf16 })
+        }
+        const fn experts(fp8: bool) -> Option<PartFormat> {
+            Some(if fp8 { PartFormat::Fp8 } else { PartFormat::File })
+        }
+        let all = LoadedParts {
+            formats: PartFormats {
+                experts: experts(self.v2_experts),
+                dense: of(self.dense),
+                recurrent: of(self.recurrent_mixers),
+                attention: of(self.attention_mixers),
+                latent: of(self.moe_latent),
+                draft_experts: experts(self.mtp_v2_experts),
+            },
+            draft_layers: of(self.drafter_layers),
+        };
+        if drafts { all } else { all.without_drafter() }
     }
 
     /// What a description of the model says of this load in its two words for weights: the dense

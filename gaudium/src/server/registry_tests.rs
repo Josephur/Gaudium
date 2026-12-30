@@ -4764,6 +4764,7 @@ mod direct_binding {
         let fmt_b_line = {
             let _scope = crate::server::direct::scope_selection(&sel_a);
             let choice_b = Choice {
+                parts: Default::default(), head_fp8: false,
                 weights: Weights::Bf16,
                 cache: Cache::Bf16,
                 drafter: Drafter::File(drafter_b.clone()),
@@ -4772,6 +4773,7 @@ mod direct_binding {
             formats::record(&with_a, "q3-b", &choice_b).unwrap().0.unwrap()
         };
         let bf16_none = Choice {
+            parts: Default::default(), head_fp8: false,
             weights: Weights::Bf16,
             cache: Cache::Bf16,
             drafter: Drafter::None,
@@ -4962,6 +4964,7 @@ mod direct_binding {
                     assert!(matches!(parsed.get("set").unwrap().get("draft"), Some(json::JsonValue::Null)));
                     if expected_weights == Weights::Bf16 {
                         let back_own = Choice {
+                            parts: Default::default(), head_fp8: false,
                             weights: Weights::Bf16,
                             cache: Cache::Bf16,
                             drafter: Drafter::Own,
@@ -4996,6 +4999,80 @@ mod direct_binding {
                 );
             }
         }
+    }
+
+    /// The model screen offers every part of a NemoChonk load that has an option. Each click changes that part
+    /// alone, passes the checks of a start, and comes back from the registry as it was chosen.
+    #[test]
+    fn a_click_on_one_part_of_nemochonk_changes_that_part_alone() {
+        use crate::engine::part_formats::SCREEN;
+        use crate::json::{parse_json, JsonValue};
+        use crate::server::formats;
+        if alone_with(&[(ALONE_KEY, "nano-part-formats")]).is_some() {
+            return;
+        }
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("nano-part-formats");
+        let nano_dir = root.0.join("models/nano");
+        write_nano_checkpoint(&nano_dir);
+        let transport = Some(crate::engine::nemochonk::cards::transport::TransportConfig::default());
+        cfg.per_model.push((
+            "nano".into(),
+            ModelRunOptions { cards: Some("01:00.0".into()), nemochonk_transport: transport, ..Default::default() },
+        ));
+        let defaults = DirectDefaults { h6: Some(common_h6), nemochonk_transport: transport, ..Default::default() };
+        let mut sel = Selection::from_owners(&q3_owner(&["first".to_string()], q3_h6), defaults, None, None);
+        publish(&reg, "active", &format!("{}\n", add_line("nano", &nano_dir, 8192))).unwrap();
+        assert_eq!(restore_from_with(&mut cfg, &reg, Some(&mut sel)), Ok(false));
+        let _scope = crate::server::direct::scope_selection(&sel);
+        let screen = |cfg: &ServerConfig, asked: &str| {
+            let room = |_: &ServerConfig, _: &str| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES));
+            parse_json(&formats::describe_with_capacity(cfg, "nano", &parse_json(asked).unwrap(), &room, &[]).unwrap()).unwrap()
+        };
+        let part = |view: &JsonValue, key: &str| {
+            view.get("parts").and_then(JsonValue::as_array).unwrap().iter()
+                .find(|p| p.get("key").and_then(JsonValue::as_str) == Some(key)).cloned().unwrap_or_else(|| panic!("no part {key}"))
+        };
+        let option = |p: &JsonValue, value: &str| {
+            p.get("options").and_then(JsonValue::as_array).unwrap().iter()
+                .find(|o| o.get("value").and_then(JsonValue::as_str) == Some(value)).cloned().unwrap()
+        };
+        let word = |v: &JsonValue, key: &str| v.get(key).and_then(JsonValue::as_str).map(str::to_string);
+        let first = screen(&cfg, "{}");
+        let set = formats::current(&cfg, "nano").unwrap().0;
+        assert_eq!(word(&part(&first, "weights"), "value").as_deref(), Some("bf16"));
+        for (i, (key, _)) in SCREEN.iter().enumerate() {
+            let own = part(&first, key);
+            let usual = if key.to_lowercase().ends_with("experts") { "file" } else { "bf16" };
+            assert_eq!(word(&own, "value").as_deref(), Some(usual), "{key}");
+            let fp8 = option(&own, "fp8");
+            assert_eq!(word(&fp8, "state").as_deref(), Some("ok"), "{key}: {fp8:?}");
+            // (nothing goes with the click)
+            assert!(fp8.get("also").and_then(JsonValue::as_array).unwrap().is_empty(), "{key}: {fp8:?}");
+            let chosen = formats::parse(fp8.get("formats").unwrap()).unwrap();
+            let moved: Vec<usize> = (0..SCREEN.len()).filter(|&k| chosen.parts.all()[k] != set.parts.all()[k]).collect();
+            assert_eq!(moved, [i], "{key}");
+            assert_eq!((chosen.head_fp8, chosen.cache, chosen.draft_fp8), (set.head_fp8, set.cache, set.draft_fp8), "{key}");
+            // the load that follows runs it, and the way back leaves no line
+            let (line, next) = formats::record(&cfg, "nano", &chosen).unwrap();
+            assert!(line.is_some(), "{key}");
+            assert_eq!(formats::current(&next, "nano").unwrap().0, chosen, "{key}");
+            assert_eq!(formats::record(&next, "nano", &set).unwrap().0, None, "{key}");
+            // (the word for all weights is told only where it is true)
+            let now = word(&part(&screen(&next, "{}"), "weights"), "value");
+            assert_eq!(now.as_deref(), Some(match i { 0 => "hybrid-moe-fp8", 5 | 6 => "bf16", _ => "mixed" }), "{key}");
+            if usual == "file" {
+                let refused = option(&own, "bf16");
+                assert_eq!(word(&refused, "state").as_deref(), Some("never"));
+                assert!(word(&refused, "why").unwrap().contains("four bits"), "{refused:?}");
+            }
+        }
+        // the output layer is a part like the others
+        let head = option(&part(&first, "head"), "fp8");
+        let chosen = formats::parse(head.get("formats").unwrap()).unwrap();
+        assert!(chosen.head_fp8 && chosen.parts == set.parts, "{head:?}");
+        // an unknown word is refused, and a stored choice without parts stays readable
+        assert!(formats::parse(&parse_json(r#"{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none","dense":"fp9"}"#).unwrap()).is_err());
+        assert_eq!(formats::parse(&parse_json(&formats::json_of(&chosen)).unwrap()).unwrap(), chosen);
     }
 
     #[test]
@@ -5102,7 +5179,7 @@ mod direct_binding {
         {
             let _scope = crate::server::direct::scope_selection(&sel_q3);
             let (cur, _) = formats::current(&reset_q3, "q3-reset").unwrap();
-            assert_eq!(cur, Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
+            assert_eq!(cur, Choice { parts: Default::default(), head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
         }
 
         let nano_base = add_line("nano-reset", &nano_dir, 8192);

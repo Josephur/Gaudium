@@ -33,7 +33,6 @@ do and the Direct engines cannot do yet. [Upgrading](upgrading.md) says how to m
 | Drafts from the model's own MTP head (`--spec mtp`), also as a tree (`--tree`) | yes | `Direct checkpoint MTP for Qwen is pending (#784)`. Use DSpine, DFlash2 or no drafter. | [#784](https://github.com/Josephur/Gaudium/issues/784) |
 | Measuring FP8 scales for keys and values (`--kv-calibrate`), and loading such a table | yes | `Direct K/V scale calibration and reload are pending (#785)`. `--kv-scales auto`, the default, needs no table. | [#785](https://github.com/Josephur/Gaudium/issues/785) |
 | FP8 keys with INT4 values (`--kv-cache k8v4`) | yes | `Direct Qwen3 does not support --kv-cache k8v4: needs BF16 or FP8 K/V (#447)`. Use `--kv-cache fp8`. | [#447](https://github.com/Josephur/Gaudium/issues/447) |
-| An FP8 output layer (`--lm-head fp8`) | yes | `Direct Qwen3 does not support --lm-head fp8: needs a BF16 readout (#721)`. Leave the option out. | [#721](https://github.com/Josephur/Gaudium/issues/721) |
 | FP8 calibration of a drafter (`--draft-fp8-calibrate`) and a format of its own for its output layer (`--draft-head`) | yes | `Direct Qwen3 does not support --draft-fp8-calibrate`, `does not support --draft-head`. An existing table still loads with `--draft-fp8-act`. Without one the scales come from the weights. | [#902](https://github.com/Josephur/Gaudium/issues/902) |
 | Dense Qwen3 in other sizes than 4,096 channels, such as Qwen3-4B, also as embedding models | yes | `has no kernels for a model of` … channels | [#1034](https://github.com/Josephur/Gaudium/issues/1034) |
 | Drafts from the model's own early layers (`--spec layerskip`) or from a file (`--spec oracle`) | yes | `Direct Qwen3 does not support --spec layerskip (requires a DSpine or DFlash2 drafter or a DFusion seed)`. `--spec oracle`, a tool for tests, will not come back. | [#1136](https://github.com/Josephur/Gaudium/issues/1136) |
@@ -44,7 +43,6 @@ do and the Direct engines cannot do yet. [Upgrading](upgrading.md) says how to m
 |---|---|---|---|
 | Drafts from the model's own MTP head, on one or more lanes | yes | as above | [#784](https://github.com/Josephur/Gaudium/issues/784) |
 | Part of the experts packed or in host memory (`--moe-cache-mb`, `--moe-cache-host-mb`) | yes | `--moe-cache-mb is not honoured for Direct Qwen3: this engine has no routed-expert cache`. All experts must fit on the card. | [#1035](https://github.com/Josephur/Gaudium/issues/1035) |
-| An FP8 output layer (`--lm-head fp8`) | yes | as for the dense models. Leave the option out. | [#721](https://github.com/Josephur/Gaudium/issues/721) |
 | The dense form of the experts (`--moe-form dense`) | yes | `does not support the dense form of the experts (--moe-form dense) yet`. It will not come back: the routed form gives the same model. | [#1136](https://github.com/Josephur/Gaudium/issues/1136) |
 | 9 to 16 lanes, and a DSpine drafter | yes | `Direct Qwen3.6 with routed experts runs 1 to 8 lanes`, `does not support a drafter but DFlash2 yet` | [#1136](https://github.com/Josephur/Gaudium/issues/1136) |
 

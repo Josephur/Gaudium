@@ -973,10 +973,9 @@ pub(super) fn print_operator_reference() {
          \x20                       Weight format of one part of model <id>, bf16 or fp8, which\n\
          \x20                       wins over --precision for that part (see under --generate)\n\
          \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
-         \x20                       fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or\n\
-         \x20                       Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the\n\
-         \x20                       matrix's bytes; its K=0 stream is its own and the reference of\n\
-         \x20                       its drafter; see --lm-head under generate)\n\
+         \x20                       fp8 (opt-in, for an untied model of the Qwen3 family with FP8\n\
+         \x20                       weights: half the matrix's bytes; its K=0 stream is its own\n\
+         \x20                       and the reference of its drafter; see --lm-head under generate)\n\
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20                       Requires a served DSpine model. MTP, DFlash2 and assistant\n\
          \x20                       models keep their engine defaults on mixed servers.\n\

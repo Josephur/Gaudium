@@ -7,7 +7,7 @@
 //! checks a server start runs, and those have the last word: `server::formats` asks them for every choice
 //! it offers, and its test holds this table to them, both ways.
 use crate::core::kv_cache::KvDtype;
-use crate::engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod, EngineConfig};
+use crate::engine::{fp8_graph::WeightPrecision, part_formats::LoadedParts, qwen3::spec::SpecMethod, EngineConfig};
 use crate::model_spec::{ModelFamily, ModelSpec};
 
 /// Whether a family's Direct engine runs a format.
@@ -109,8 +109,8 @@ impl Weights {
             Self::Bf16 => "every matrix in BF16",
             Self::Fp8 if nemochonk => "the experts, the dense blocks, the shared experts and the two wide products of each recurrent mixer in FP8; attention, the other projections, embedding, output layer and norms stay BF16",
             Self::Fp8Experts if nemochonk => "the experts in FP8, everything else in BF16",
-            Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
-            Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
+            Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding and norms stay BF16, the output layer has a format of its own",
+            Self::Fp8 => "the matrices of the layers in FP8; embedding and norms stay BF16, the output layer has a format of its own",
             Self::Fp8Experts => "only the experts in FP8, everything else in BF16: the usual FP8 of this model",
             Self::Lbf16 => "BF16 packed without loss, about a quarter smaller",
             Self::LowBit => "2 to 8 bits, as a GGUF or AutoRound file has them",
@@ -247,8 +247,13 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
 
 /// The output layer in FP8 (`--lm-head fp8`).
 // TODO(proof #1217): as above.
-pub fn fp8_head(_: &Shape) -> Support {
-    NotYet(ALL_FORMATS, "The output layer does not run in FP8 yet.")
+pub fn fp8_head(shape: &Shape) -> Support {
+    use ModelFamily::*;
+    match shape.family {
+        _ if shape.embeds => Never("An embedding model has no output layer for predicting tokens."),
+        Qwen3 | Qwen35Dense | Qwen35Moe | NemoChonk => Built,
+        _ => NotYet(ALL_FORMATS, "The output layer of this model does not run in FP8 yet."),
+    }
 }
 
 /// Whether the family drafts with a `kind` of drafter. `own`: the checkpoint has an MTP head.
@@ -301,11 +306,14 @@ const fn no_direct() -> Support {
 /// The formats a Direct load of one configuration runs, read from the description its own admission makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Loaded {
+    pub head_fp8: bool,
     pub weights: Weights,
     pub cache: Cache,
     pub drafter: Option<Kind>,
     /// The drafter's weights are FP8 (`None`: no drafter).
     pub draft_fp8: Option<bool>,
+    /// The parts with an option of their own, where the engine has a format for each.
+    pub parts: LoadedParts,
 }
 
 /// [`Loaded`] of a load of `cfg`, whose settings are those its owner gets; an error is the refusal of that
@@ -318,6 +326,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
     let drafter = cfg.spec.as_ref().and_then(|s| Kind::of(&s.method));
     let mut draft_fp8 = drafter.map(|_| false);
     let mut own_weights = None;
+    let (mut parts, mut head_fp8) = (LoadedParts::default(), None);
     match spec.family {
         ModelFamily::Qwen4Moe => {
             spec.moe_routed = true;
@@ -335,7 +344,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
         ModelFamily::NemoChonk => {
             // Native MXFP4 routed experts + BF16 dense/attention/GDP projections, unless the load
             // asks for FP8: the engine's own admission says what it runs, or refuses.
-            use crate::engine::nemochonk::{runtime::engine::admitted_formats, spec::NemoChonkSpec};
+            use crate::engine::nemochonk::{experts::weights::DensePrecision, runtime::engine::admitted_formats, spec::NemoChonkSpec};
             spec.moe_routed = true;
             let nc = NemoChonkSpec::from_dir(&cfg.model_dir).map_err(|e| e.to_string())?;
             if cfg.spec.as_ref().is_some_and(|s| !matches!(s.method, SpecMethod::Mtp { .. }) || nc.mtp.is_none()) {
@@ -344,6 +353,8 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
             let (formats, _) = admitted_formats(cfg, &nc)?;
             (spec.fp8_weights, spec.fp8_moe_experts) = formats.spec_flags();
             own_weights = Some(nemochonk_weights(&formats));
+            parts = formats.single_parts(drafter.is_some());
+            head_fp8 = Some(formats.target_head == DensePrecision::Fp8);
             draft_fp8 = drafter.map(|_| formats.draft_head.has_fp8_head() || formats.draft_head.groups.is_some());
             // Attention K/V is BF16 (default) or opt-in FP8, the indexer's keys FP8 (default) or BF16.
             let kv_fmt = crate::engine::nemochonk::runtime::engine::resolve_kv_format(
@@ -372,7 +383,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
         }
     }
     let weights = own_weights.unwrap_or_else(|| Weights::of(WeightPrecision::resolved(&spec)).unwrap_or(Weights::Bf16));
-    Ok(Loaded { weights, cache: Cache::of(spec.kv_dtype, crate::engine::fp8_values(&spec)), drafter, draft_fp8 })
+    Ok(Loaded { parts, head_fp8: head_fp8.unwrap_or(spec.lm_head.is_fp8()), weights, cache: Cache::of(spec.kv_dtype, crate::engine::fp8_values(&spec)), drafter, draft_fp8 })
 }
 
 /// What the table calls a Direct NemoChonk load of `formats`: its word of `--precision`, and a mix
@@ -385,6 +396,34 @@ pub(crate) fn nemochonk_weights(formats: &crate::engine::nemochonk::cards::stage
         None if formats.v2_experts => Weights::Fp8Experts,
         None => Weights::Bf16,
     }
+}
+
+/// The parts that the word `w` of `--precision` speaks for, beside the drafter's parts of `now`; `now` itself for a
+/// family without parts of their own.
+// TODO(proof #1217): the word of these parts is `w` ([`word_of`]).
+pub(crate) fn parts_of(w: Weights, now: LoadedParts) -> LoadedParts {
+    use crate::engine::part_formats::PartFormat::{Bf16, File, Fp8};
+    if now.formats.experts.is_none() {
+        return now;
+    }
+    let [.., draft_experts, draft_layers] = now.all();
+    let (experts, rest) = match w {
+        Weights::Fp8 => (Fp8, Fp8),
+        Weights::Fp8Experts => (Fp8, Bf16),
+        _ => (File, Bf16),
+    };
+    LoadedParts::of([Some(experts), Some(rest), Some(rest), Some(Bf16), Some(Bf16), draft_experts, draft_layers])
+}
+
+/// What the table calls a load with these parts: [`nemochonk_weights`] of it. `None`: a family without parts of their own.
+pub(crate) fn word_of(parts: &LoadedParts) -> Option<Weights> {
+    let fp8 = |i: usize| parts.all()[i] == Some(crate::engine::part_formats::PartFormat::Fp8);
+    parts.formats.experts?;
+    Some(match (fp8(0), fp8(1) && fp8(2)) {
+        (true, true) => Weights::Fp8,
+        (true, false) => Weights::Fp8Experts,
+        _ => Weights::Bf16,
+    })
 }
 
 /// The combinations a card run is recorded for: the family, whether it routes experts, the formats, and
@@ -463,7 +502,7 @@ pub(crate) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
 /// Whether a card run of this combination is recorded ([`RECORDED`]).
 pub fn ran_on_card(shape: &Shape, l: &Loaded) -> bool {
     let slots = if shape.lanes > 1 { 2 } else { 1 };
-    RECORDED.iter().any(|(family, experts, weights, cache, kind, fp8, seen)| {
+    !l.head_fp8 && l.parts == parts_of(l.weights, l.parts) && RECORDED.iter().any(|(family, experts, weights, cache, kind, fp8, seen)| {
         (*family, *experts, *weights, *cache, *kind, *fp8) == (shape.family, shape.experts, l.weights, l.cache, l.drafter, l.draft_fp8) && seen & slots != 0
     })
 }
@@ -481,7 +520,7 @@ mod tests {
                 all.extend(kind.map(|k| drafter(&shape, k, true)));
                 all.extend(kind.zip(fp8).and_then(|(k, fp8)| draft_format(&shape, k, fp8, w)));
                 assert!(all.iter().all(|s| *s == Built), "line {i}: {all:?}");
-                assert!(ran_on_card(&shape, &Loaded { weights: w, cache: c, drafter: kind, draft_fp8: fp8 }));
+                assert!(ran_on_card(&shape, &Loaded { parts: LoadedParts::default(), head_fp8: false, weights: w, cache: c, drafter: kind, draft_fp8: fp8 }));
             }
         }
     }
@@ -503,6 +542,22 @@ mod tests {
             // no word names the head the model's own drafter scores with: it is BF16 until its option does
             assert!(!formats.draft_head.has_fp8_head());
             assert_eq!([false, true].map(|fp8| draft_format(&shape, Kind::Mtp, fp8, called)), [Some(Built); 2]);
+        }
+        // every mix of parts has the word the model screen works out from the parts alone
+        use crate::engine::nemochonk::experts::weights::DensePrecision as D;
+        for bits in 0..128u32 {
+            let on = |i: u32| bits >> i & 1 == 1;
+            let of = |i| if on(i) { D::Fp8 } else { D::Bf16 };
+            let mix = StageFormats {
+                v2_experts: on(0), dense: of(1), recurrent_mixers: of(2), attention_mixers: of(3), moe_latent: of(4),
+                mtp_v2_experts: on(5), drafter_layers: of(6), ..StageFormats::BF16
+            };
+            let parts = mix.single_parts(true);
+            assert_eq!(word_of(&parts), Some(nemochonk_weights(&mix)), "{mix:?}");
+            assert_eq!(parts.all().map(|p| p == Some(crate::engine::part_formats::PartFormat::Fp8)), [0, 1, 2, 3, 4, 5, 6].map(on));
+            for w in [Weights::Bf16, Weights::Fp8, Weights::Fp8Experts] {
+                assert_eq!(word_of(&parts_of(w, parts)), Some(w));
+            }
         }
         assert!(StageFormats::of_load(&spec, P::Lbf16, FormatSettings::default()).is_err());
         assert_ne!(weights(&shape, Weights::Lbf16), Built);

@@ -65,7 +65,7 @@ has one model or several.
 | `--flight-recorder`, `--flight-recorder-nic` | Leave them out: [not available yet](outstanding-features.md#all-models). |
 | `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
 | `--precision auto` | Leave `--precision` out for the format the checkpoint is stored in, or write the format. |
-| a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8`, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
+| a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8` on a model outside the Qwen3 family, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
 
 ### Name every number format
 

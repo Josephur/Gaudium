@@ -1794,7 +1794,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     }
     let word = |fp8| if fp8 { "FP8" } else { "BF16" };
     let drafter = load.proposals.drafter().map_or(String::new(), |d| format!(", drafter: {}", word(d.fp8())));
-    eprintln!("[gaudium] Direct {source}: {} weights, K/V: {}{drafter}", word(layout.fp8), layout.numbers().name());
+    eprintln!("[gaudium] Direct {source}: {} weights, K/V: {}, output layer: {}{drafter}", word(layout.fp8), layout.numbers().name(), word(load.model.lm_head.is_fp8()));
     if !layout.seed && layout.long() {
         eprintln!(
             "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",

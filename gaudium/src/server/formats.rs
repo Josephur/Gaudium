@@ -1,5 +1,5 @@
 //! What a Direct model is loaded in, as the model screen offers it and changes it: the formats of its
-//! weights and of its cache, its drafter and that one's format.
+//! weights, output layer and cache, its drafter and that one's format.
 //!
 //! What a family can do at all is one table ([`crate::engine::load_formats`]). What is possible here is
 //! what a server start would take: every choice on offer has passed the start's own checks for this
@@ -10,6 +10,8 @@ use super::direct::Refusal;
 use super::*;
 use crate::engine::load_formats::{self as table, Cache, Kind, Loaded, Shape, Support, Weights};
 use crate::json::JsonValue;
+use crate::engine::lm_head::LmHeadPrecision;
+use crate::engine::part_formats::{LoadedParts, PartFormat, SCREEN};
 
 /// Where a drafter comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,16 +25,20 @@ pub(super) enum Drafter {
 /// One complete choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Choice {
+    pub head_fp8: bool,
     pub weights: Weights,
     pub cache: Cache,
     pub drafter: Drafter,
     /// The drafter's weights are FP8 (`None`: no drafter).
     pub draft_fp8: Option<bool>,
+    /// The parts with an option of their own, where the engine has a format for each (none named: the engine's own).
+    pub parts: LoadedParts,
 }
 
 /// The options of a model that a choice replaces, as the server was started with them.
 #[derive(Debug, Clone)]
 pub(crate) struct Started {
+    lm_head: Option<LmHeadPrecision>,
     precision: Option<crate::engine::fp8_graph::WeightPrecision>,
     parts: crate::engine::part_formats::PartFormats,
     kv: (Option<crate::decisions::KvDtype>, Option<bool>, Option<PathBuf>),
@@ -43,6 +49,7 @@ pub(crate) struct Started {
 impl Started {
     fn of(o: &ModelRunOptions) -> Self {
         Self {
+            lm_head: o.lm_head,
             precision: o.precision,
             parts: o.parts,
             kv: (o.kv_dtype, o.kv_fp8_values, o.kv_scales.clone()),
@@ -53,6 +60,7 @@ impl Started {
 
     fn restore(self, o: &mut ModelRunOptions) {
         (o.precision, o.parts) = (self.precision, self.parts);
+        o.lm_head = self.lm_head;
         (o.kv_dtype, o.kv_fp8_values, o.kv_scales) = self.kv;
         (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_head, o.draft_beside) = self.drafter;
         (o.fp8_act, o.fp8_cache) = self.fp8;
@@ -199,7 +207,7 @@ fn choice_of(cfg: &ServerConfig, id: &str, l: &Loaded) -> Choice {
             .and_then(|o| o.draft_model.clone())
             .map_or(Drafter::None, |p| Drafter::File(persistable_drafter(p))),
     };
-    Choice { weights: l.weights, cache: l.cache, drafter, draft_fp8: l.draft_fp8 }
+    Choice { head_fp8: l.head_fp8, weights: l.weights, cache: l.cache, drafter, draft_fp8: l.draft_fp8, parts: l.parts }
 }
 
 /// Whether two drafter selections refer to the same drafter, resolving symlinks and relative
@@ -218,12 +226,16 @@ fn same_drafter(a: &Drafter, b: &Drafter) -> bool {
     }
 }
 
-/// Whether two complete format choices match, comparing drafter paths by [`same_drafter`].
+/// Whether `a` runs what `b` asks for, comparing drafter paths by [`same_drafter`]. A part that `b` leaves out
+/// (one stored before the parts had options, or a drafter's just after it was chosen) is not asked for.
+// TODO(proof #1217): every part that `b` names has that format in `a`.
 fn choices_match(a: &Choice, b: &Choice) -> bool {
-    a.weights == b.weights
+    a.head_fp8 == b.head_fp8
+        && a.weights == b.weights
         && a.cache == b.cache
         && a.draft_fp8 == b.draft_fp8
         && same_drafter(&a.drafter, &b.drafter)
+        && a.parts.all().iter().zip(b.parts.all()).all(|(a, b)| b.is_none() || *a == b)
 }
 
 /// `cfg` with model `id` in the formats of `choice`. Only what differs from the start's own options is
@@ -265,6 +277,9 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         });
     let o = options_of(&mut cfg, id);
     o.started = Some(Box::new(Started::of(o)));
+    if from.as_ref().is_none_or(|f| f.head_fp8 != choice.head_fp8) {
+        o.lm_head = Some(if choice.head_fp8 { LmHeadPrecision::Fp8 } else { LmHeadPrecision::Bf16 });
+    }
     if from.as_ref().is_none_or(|f| f.weights != choice.weights) {
         o.precision = Some(choice.weights.precision().ok_or("Low-bit files are models of their own.")?);
         // (the choice names the format of all layers and experts, in place of an option for one of them)
@@ -328,6 +343,18 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
             o.draft_head = choice.draft_fp8.map(|fp8| if fp8 { named } else { DraftHead::Bf16 });
         } else {
             o.draft_fp8 = choice.draft_fp8;
+        }
+    }
+    // TODO(proof #1217): each part the choice names is an option of the load, and no part of a drafter
+    // is named without one.
+    if shape.family == ModelFamily::NemoChonk {
+        let named = choice.parts;
+        if named != LoadedParts::default() && from.as_ref().is_none_or(|f| f.parts != named) {
+            o.parts = named.formats;
+            o.draft_fp8 = named.draft_layers.map(|f| f == PartFormat::Fp8);
+        }
+        if choice.drafter == Drafter::None {
+            (o.parts.draft_experts, o.draft_fp8) = (None, None);
         }
     }
     Ok(cfg)
@@ -431,6 +458,14 @@ fn format_word(fp8: bool) -> &'static str {
     if fp8 { "fp8" } else { "bf16" }
 }
 
+fn part_label(f: PartFormat) -> &'static str {
+    match f {
+        PartFormat::Bf16 => "BF16",
+        PartFormat::Fp8 => "FP8",
+        PartFormat::File => "as in the file",
+    }
+}
+
 /// The formats in one line.
 pub(super) fn label(c: &Choice, kind: Option<Kind>) -> String {
     let cache = match c.cache {
@@ -443,7 +478,14 @@ pub(super) fn label(c: &Choice, kind: Option<Kind>) -> String {
         (Drafter::None, _) | (_, None) => "no drafter".into(),
         (_, Some(fp8)) => format!("{} in {}", kind.map_or("drafter", Kind::label), format_word(fp8).to_uppercase()),
     };
-    format!("{} weights, {cache}, {drafter}", c.weights.label())
+    let head = if c.head_fp8 { ", FP8 output layer" } else { "" };
+    // (a mix of parts is told part by part: no word for all weights names it)
+    let own = table::parts_of(c.weights, c.parts).all();
+    let mix: String = SCREEN.iter().zip(c.parts.all()).zip(own)
+        .filter(|((_, now), own)| now != own)
+        .filter_map(|(((_, name), now), _)| Some(format!(", {} {}", name.to_lowercase(), part_label(now?))))
+        .collect();
+    format!("{} weights{mix}{head}, {cache}, {drafter}", c.weights.label())
 }
 
 /// A choice as the page gets it and sends it back.
@@ -453,19 +495,16 @@ pub(super) fn json_of(c: &Choice) -> String {
         Drafter::Own => "own".into(),
         Drafter::File(path) => path.to_string_lossy().into_owned(),
     };
+    let parts: String = SCREEN.iter().zip(c.parts.all()).filter_map(|((key, _), f)| Some(format!(",{}:{}", jq(key), jq(f?.word())))).collect();
     format!(
-        r#"{{"weights":{},"keys":{},"values":{},"drafter":{},"draft":{}}}"#,
+        r#"{{"weights":{},"keys":{},"values":{},"drafter":{},"draft":{},"head":{}{parts}}}"#,
         jq(c.weights.word()), jq(c.cache.keys()), jq(c.cache.values()), jq(&drafter),
-        c.draft_fp8.map_or("null".into(), |fp8| jq(format_word(fp8)))
+        c.draft_fp8.map_or("null".into(), |fp8| jq(format_word(fp8))), jq(format_word(c.head_fp8))
     )
 }
 
 /// Reads [`json_of`].
 pub(super) fn parse(v: &JsonValue) -> Result<Choice, String> {
-    // TODO(proof #1217): a registry entry cannot change its explicit output layer on restore.
-    if v.get("head").is_some_and(|head| head.as_str() != Some("bf16")) {
-        return Err("Only a BF16 output layer can be selected through the model registry.".into());
-    }
     let field = |k: &str| v.get(k).and_then(JsonValue::as_str).unwrap_or("");
     let weights = Weights::ALL.into_iter().find(|w| w.word() == field("weights")).ok_or("Unknown format of the weights.")?;
     let cache = Cache::ALL.into_iter().find(|c| (c.keys(), c.values()) == (field("keys"), field("values"))).ok_or("No engine has this pair of cache formats.")?;
@@ -481,7 +520,24 @@ pub(super) fn parse(v: &JsonValue) -> Result<Choice, String> {
         ("bf16", _) => Some(false),
         _ => return Err("Unknown format of the drafter.".into()),
     };
-    Ok(Choice { weights, cache, drafter, draft_fp8 })
+    // TODO(proof #1217): a stored choice names the output layer it ran; one from before there was a
+    // choice ran BF16.
+    let head_fp8 = match v.get("head") {
+        None => false,
+        Some(word) => match word.as_str() {
+            Some("bf16") => false,
+            Some("fp8") => true,
+            _ => return Err("Unknown format of the output layer.".into()),
+        },
+    };
+    // TODO(proof #1217): `parse(json_of(c)) == c`: a part is read as it was written or refused.
+    let mut parts = LoadedParts::default();
+    for (i, (key, name)) in SCREEN.iter().enumerate() {
+        let Some(word) = v.get(key) else { continue };
+        let format = [PartFormat::Bf16, PartFormat::Fp8, PartFormat::File].into_iter().find(|f| word.as_str() == Some(f.word()));
+        parts = parts.with(i, format.ok_or_else(|| format!("Unknown format of a part: {}.", name.to_lowercase()))?);
+    }
+    Ok(Choice { weights, cache, drafter, draft_fp8, head_fp8, parts })
 }
 
 /// The drafters that can be offered for model `id`: those of the served models of its checkpoint, the
@@ -576,6 +632,8 @@ enum Part {
     Drafter,
     DraftFormat,
     Head,
+    /// A part with an option of its own: its place in [`SCREEN`].
+    Single(usize),
 }
 
 const PARTS: [(Part, &str, &str); 6] = [
@@ -650,7 +708,8 @@ fn own_mtp(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> Result<bool, Strin
 fn unbuilt(shape: &Shape, own_mtp: bool, kind: Option<Kind>, c: &Choice) -> Option<Support> {
     let drafter = kind.map(|k| table::drafter(shape, k, own_mtp));
     let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(shape, k, fp8, c.weights));
-    [Some(table::weights(shape, c.weights)), Some(table::cache(shape, c.cache, c.weights)), drafter, draft]
+    let head = c.head_fp8.then(|| table::fp8_head(shape));
+    [Some(table::weights(shape, c.weights)), Some(table::cache(shape, c.cache, c.weights)), drafter, draft, head]
         .into_iter().flatten().find(|s| *s != Support::Built)
 }
 
@@ -730,13 +789,21 @@ impl Screen<'_> {
         refused.unwrap_or_else(|| State::NotPossible("Nothing here can be combined with it.".into()))
     }
 
+    /// Whether the output layer stays FP8 beside weights in `w`: it goes with FP8 layers only, but in NemoChonk,
+    /// where it is a part like the others.
+    fn head_beside(&self, w: Weights) -> bool {
+        self.choice.head_fp8 && (w == Weights::Fp8 || self.shape.family == ModelFamily::NemoChonk)
+    }
+
     /// The formats a load with these weights and this drafter has unasked.
     fn unasked(&self, weights: Weights, drafter: &Drafter) -> Option<Choice> {
         let mut cfg = started(self.base, self.id);
-        let act = with(&cfg, self.id, &Choice { weights, ..self.choice.clone() }).ok()?;
+        let act = with(&cfg, self.id, &Choice { weights, head_fp8: self.head_beside(weights), parts: table::parts_of(weights, self.choice.parts), ..self.choice.clone() }).ok()?;
         let files = own(&act, self.id).map(|o| (o.fp8_act.clone(), o.fp8_cache.clone()))?;
         let o = options_of(&mut cfg, self.id);
         (o.precision, o.kv_dtype, o.kv_fp8_values, o.draft_fp8, o.draft_head) = (weights.precision(), None, None, None, None);
+        o.parts = Default::default();
+        o.lm_head = own(&act, self.id).and_then(|o| o.lm_head);
         (o.fp8_act, o.fp8_cache) = files;
         (o.draft_model, o.own_mtp) = match drafter {
             Drafter::None if self.shape.family == ModelFamily::NemoChonk => (Some(PathBuf::from("off")), false),
@@ -752,8 +819,8 @@ impl Screen<'_> {
     /// other, a drafter's format on the drafter.
     fn weights_to(&self, w: Weights) -> Vec<Choice> {
         let now = &self.choice;
-        let usual = |c: &Choice| self.unasked(c.weights, &c.drafter).is_some_and(|u| u.cache == c.cache && u.draft_fp8 == c.draft_fp8);
-        let same = Choice { weights: w, ..now.clone() };
+        let usual = |c: &Choice| self.unasked(c.weights, &c.drafter).is_some_and(|u| u.cache == c.cache && u.draft_fp8 == c.draft_fp8 && u.parts == c.parts);
+        let same = Choice { weights: w, head_fp8: self.head_beside(w), parts: table::parts_of(w, now.parts), ..now.clone() };
         let mut all = Vec::new();
         // (formats nobody chose follow the weights, as they do at a start)
         if usual(now) {
@@ -783,7 +850,7 @@ impl Screen<'_> {
     fn drafter_to(&self, d: &Drafter) -> Vec<Choice> {
         let with = |draft_fp8| Choice { drafter: d.clone(), draft_fp8, ..self.choice.clone() };
         if *d == Drafter::None {
-            return vec![with(None)];
+            return vec![Choice { parts: self.choice.parts.without_drafter(), ..with(None) }];
         }
         // (an FP8 drafter is off where the family leaves it off at a start)
         let usual = self.unasked(self.choice.weights, d).and_then(|c| c.draft_fp8).unwrap_or(false);
@@ -832,15 +899,26 @@ impl Screen<'_> {
                 all
             }
             Part::DraftFormat => each(&[false, true], |&fp8| of(format_word(fp8), &format_word(fp8).to_uppercase(), "", self.draft_format(fp8))),
-            Part::Head => vec![
-                of("bf16", "BF16", "", State::Ok { entry: self.id.into(), choice: self.choice.clone(), smaller: None }),
-                of("fp8", "FP8", "", match table::fp8_head(&self.shape) {
-                    Support::NotYet(issue, why) => State::NotBuilt(issue, why.into()),
-                    Support::Never(why) => State::NotPossible(why.into()),
-                    Support::Built => State::NotPossible("It cannot be chosen here yet.".into()),
-                }),
-            ],
+            Part::Head => each(&[false, true], |&head_fp8| {
+                let word = format_word(head_fp8);
+                of(word, &word.to_uppercase(), "", self.first(vec![Choice { head_fp8, ..self.choice.clone() }]))
+            }),
+            Part::Single(i) => {
+                // (only experts are stored in low-bit formats)
+                let file = SCREEN[i].0.to_lowercase().ends_with("experts");
+                let all = [PartFormat::File, PartFormat::Bf16, PartFormat::Fp8];
+                each(&all[usize::from(!file)..], |&f| {
+                    let name = if f == PartFormat::File { "As in the file" } else { part_label(f) };
+                    of(f.word(), name, "", self.first(vec![self.part_to(i, f)]))
+                })
+            }
         }
+    }
+
+    /// The choice with part `i` of [`SCREEN`] in `format` and nothing else changed.
+    fn part_to(&self, i: usize, format: PartFormat) -> Choice {
+        let parts = self.choice.parts.with(i, format);
+        Choice { parts, weights: table::word_of(&parts).unwrap_or(self.choice.weights), ..self.choice.clone() }
     }
 
     fn draft_format(&self, fp8: bool) -> State {
@@ -937,17 +1015,30 @@ pub(super) fn describe_with_capacity(
         choice: asked.unwrap_or_else(|| set.choice.clone()),
         ctx: v.get("context").and_then(JsonValue::as_u64), capacities, drafters, names, asked: Default::default(),
     };
-    let parts = each(&PARTS, |(part, key, label)| {
-        let now = match part {
+    // (single parts stand below what speaks for all of them: the trunk's below the weights, the drafter's last)
+    let single: Vec<_> = SCREEN.iter().enumerate().filter(|(i, _)| screen.choice.parts.all()[*i].is_some())
+        .map(|(i, (key, label))| (Part::Single(i), *key, *label)).collect();
+    let (trunk, drafts): (Vec<_>, Vec<_>) = single.into_iter().partition(|(_, key, _)| !key.starts_with("draft"));
+    let own_head = !drafts.is_empty();
+    let shown: Vec<_> = PARTS[..1].iter().copied().chain(trunk).chain(PARTS[1..].iter().copied()).chain(drafts)
+        .map(|(part, key, label)| (part, key, if own_head && part == Part::DraftFormat { "Drafter: output layer" } else { label })).collect();
+    let parts = each(&shown, |(part, key, label)| {
+        let now = match *part {
+            // (a mix of parts is none of the words)
+            Part::Weights if table::parts_of(screen.choice.weights, screen.choice.parts) != screen.choice.parts => "mixed".into(),
             Part::Weights => screen.choice.weights.word().to_string(),
             Part::Keys => screen.choice.cache.keys().into(),
             Part::Values => screen.choice.cache.values().into(),
             Part::Drafter => match &screen.choice.drafter { Drafter::None => "none".into(), Drafter::Own => "own".into(), Drafter::File(p) => p.to_string_lossy().into_owned() },
             Part::DraftFormat => screen.choice.draft_fp8.map(format_word).unwrap_or_default().into(),
-            Part::Head => "bf16".into(),
+            Part::Head => format_word(screen.choice.head_fp8).into(),
+            Part::Single(i) => screen.choice.parts.all()[i].map_or("", PartFormat::word).into(),
         };
         let weights = screen.choice.weights;
-        let note = (*part == Part::Weights).then(|| format!("{}: {}.", weights.label(), weights.covers(&screen.shape)));
+        let note = (*part == Part::Weights).then(|| match now.as_str() {
+            "mixed" => "Mixed: each part below has a format of its own. A choice here sets them all, but those of the drafter.".into(),
+            _ => format!("{}: {}.", weights.label(), weights.covers(&screen.shape)),
+        });
         let options: Vec<_> = screen.options(*part).iter().map(|o| option_json(o, *part, &screen)).collect();
         format!(r#"{{"key":{},"label":{},"note":{},"value":{},"options":[{}]}}"#, jq(key), jq(label), note.as_deref().map_or("null".into(), jq), jq(&now), options.join(","))
     });
@@ -956,7 +1047,7 @@ pub(super) fn describe_with_capacity(
         Err(e) => format!(r#"{{"bytes":null,"refused":{},"images":null}}"#, jq(&plain(e.text()))),
     };
     let kind = screen.kind_of(&screen.choice.drafter);
-    let untested = (!table::ran_on_card(&screen.shape, &table::Loaded { weights: screen.choice.weights, cache: screen.choice.cache, drafter: kind, draft_fp8: screen.choice.draft_fp8 }))
+    let untested = (!table::ran_on_card(&screen.shape, &table::Loaded { parts: screen.choice.parts, head_fp8: screen.choice.head_fp8, weights: screen.choice.weights, cache: screen.choice.cache, drafter: kind, draft_fp8: screen.choice.draft_fp8 }))
         .then_some("No card run of this combination is on record for this model family.");
     Ok(format!(
         r#"{{"id":{},"formats":{},"set":{},"changed":{},"label":{},"limit":{},"plan":{plan},"untested":{},"parts":[{}]}}"#,
@@ -972,7 +1063,12 @@ fn option_json(o: &Opt, part: Part, screen: &Screen) -> String {
             // the parts that go with the click, besides the one clicked
             let (now, mut also) = (&screen.choice, Vec::new());
             let mut say = |own: Part, moved: bool, what: String| if moved && own != part { also.push(jq(&what)) };
-            say(Part::Weights, now.weights != choice.weights, format!("weights {}", choice.weights.label()));
+            say(Part::Head, now.head_fp8 != choice.head_fp8, format!("output layer {}", format_word(choice.head_fp8).to_uppercase()));
+            // (the word for all weights follows from the single parts; what it does not speak for is told)
+            for i in 3..5 {
+                say(Part::Single(i), part == Part::Weights && now.parts.all()[i] != choice.parts.all()[i], format!("{} {}", SCREEN[i].1.to_lowercase(), choice.parts.all()[i].map_or("", part_label)));
+            }
+            say(Part::Weights, !matches!(part, Part::Single(_)) && now.weights != choice.weights, format!("weights {}", choice.weights.label()));
             say(Part::Keys, now.cache.keys() != choice.cache.keys(), format!("keys {}", choice.cache.keys().to_uppercase()));
             say(Part::Values, now.cache.values() != choice.cache.values(), format!("values {}", choice.cache.values().to_uppercase()));
             if let (Some(a), Some(b)) = (now.draft_fp8, choice.draft_fp8) {
@@ -1031,7 +1127,7 @@ pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs
     };
     formats.dedup();
     caches.iter().flat_map(|&cache| formats.iter().map(move |&draft_fp8| (cache, draft_fp8)))
-        .map(|(cache, draft_fp8)| Choice { weights, cache, drafter: drafter.clone(), draft_fp8 })
+        .map(|(cache, draft_fp8)| Choice { parts: if weights == now.weights { now.parts } else { table::parts_of(weights, now.parts) }, head_fp8: now.head_fp8 && weights == Weights::Fp8, weights, cache, drafter: drafter.clone(), draft_fp8 })
         .find_map(|c| {
             let entry = entry_of(&names, &c).unwrap_or_else(|| id.into());
             crate::engine::quietly(|| admit(cfg, &entry, &c, None)).ok().map(|_| (entry, c))
