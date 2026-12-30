@@ -185,6 +185,10 @@ impl Engine {
         let (mut best, mut most) = (None, tokens / own);
         for (n, rows) in plan::shared_shapes(self.seats.len(), block) {
             let Some(group) = plan::group(n, self.seats.len(), &lanes) else { continue };
+            // (a count the user named is taken, not the fastest)
+            if !asks.iter().all(|a| self.seats[a.lane].drafts.as_ref().is_none_or(|p| p.allows(rows - 1, self.room(a)))) {
+                continue;
+            }
             let turn = |a: &Ask<'_>| {
                 let seat = &self.seats[a.lane];
                 let drafts = rows > 1 && self.room(a) >= rows - 1 && seat.drafts.as_ref().is_some_and(|p| p.has(rows - 1));

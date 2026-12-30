@@ -154,6 +154,14 @@ impl DraftBudget {
         self.counts.contains(&n)
     }
 
+    /// Whether a step with `n` drafts is one this request may take where `room` drafts fit: a request with one
+    /// count alone has just that one, whatever else would be faster. Without room for it any step will do, as
+    /// it has no drafts there.
+    // TODO(proof #1217): a request of one count that has room for it is in no step of another count.
+    pub fn allows(&self, n: u64, room: u64) -> bool {
+        self.counts.len() > 1 || self.counts[0] > room || self.counts[0] == n
+    }
+
     /// The tokens a step with `n` drafts makes, `left` at most: one, and each draft that all before it lead to.
     pub fn tokens(&self, n: u64, left: usize) -> f64 {
         if !self.has(n) {
@@ -360,6 +368,25 @@ mod tests {
         close.drafted = 1;
         let seen = |known: bool| close.choose(2, 100, &|n, _| StepCost { timed: n > 0 || known, ..timed(n, 0.0) });
         assert_eq!([seen(true), seen(false)], [1, 0]);
+    }
+
+    /// A count the user named wins over the rule wherever steps are chosen: for a step alone and for one that
+    /// requests share, when every draft failed, when nothing is prepared, and it never looks first.
+    #[test]
+    fn a_named_count_wins_over_the_rule() {
+        let dear = |n: u64, _: f64| StepCost { prepare: if n == 0 { 0.0 } else { 900.0 }, ..cost(n) };
+        for n in 1..=7u64 {
+            let mut b = DraftBudget::new(&[n]).unwrap().looking();
+            for _ in 0..200 {
+                assert_eq!((b.choose(7, 100, &dear), b.look(7, 100, false)), (n, 0));
+                b.saw(n, 0, alone(7));
+            }
+            assert_eq!((0..=7).filter(|&other| b.allows(other, 7)).collect::<Vec<_>>(), [n]);
+            assert!((0..=7).all(|other| b.allows(other, n - 1)));
+            assert_eq!(b.choose(n - 1, 100, &dear), 0);
+        }
+        let free = DraftBudget::new(&[7, 3, 1]).unwrap();
+        assert!((0..=7).all(|n| free.allows(n, 7)));
     }
 
     /// A request that can look prepares nothing before the drafter guessed right beside plain steps, then the
