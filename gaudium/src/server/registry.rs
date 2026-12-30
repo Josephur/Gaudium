@@ -414,6 +414,16 @@ fn active(base: &Path) -> Result<String, String> {
     }
 }
 
+/// The registry as it was before the last change, all of it at once. Refused when something else was changed since then.
+// TODO(proof #1217): only the state right after the last change goes back, and to the one state before it.
+fn earlier(base: &Path) -> Result<String, String> {
+    let text = |name: &str| fs::read_to_string(base.join(name));
+    if text("after").ok() != Some(active(base)?) {
+        return Err("The settings were changed again in between, so the earlier ones are not put back.".into());
+    }
+    text("before").map_err(|e| e.to_string())
+}
+
 /// Replace `name` in the registry with `text`, private to the server's user. A power cut leaves
 /// the old file or the new one, never a part.
 pub(super) fn publish(base: &Path, name: &str, text: &str) -> std::io::Result<()> {
@@ -1335,6 +1345,9 @@ pub(super) fn handle_in(
             register(served, base, v, sel.as_mut(), choice, &roots, preflight)?
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
+        } else if action == "undo" {
+            lines = earlier(base)?;
+            String::new()
         } else {
             let saved = heads(state, id, asked(id)?.as_ref(), &roots)?;
             let mut name = label(field(v, "head"))?.to_string();
@@ -1362,11 +1375,11 @@ pub(super) fn handle_in(
             lines = format!("{lines}{record}\n");
         }
         // a head, a context and the formats change together in one restart
-        let sized = action == "set_context" || room::changes(v);
+        let sized = action == "set_context" || (action != "undo" && room::changes(v));
         if action == "set_formats" && choice.is_none() {
             return Err("Choose the formats to load.".into());
         }
-        if action != "register" && (sized || choice.is_some()) {
+        if !matches!(action, "register" | "undo") && (sized || choice.is_some()) {
             let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
             let mut next = served.clone();
             if !record.is_empty() {
@@ -1403,6 +1416,9 @@ pub(super) fn handle_in(
         // (held until the trial is written, so no request starts in between)
         let _slot = idle().inspect_err(|_| refused = 409)?;
         publish(base, CHOSEN, &chosen).map_err(|e| e.to_string())?;
+        if action != "undo" {
+            publish(base, "before", &active(base)?).and_then(|()| publish(base, "after", &lines)).map_err(|e| e.to_string())?;
+        }
         publish(base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
     })();

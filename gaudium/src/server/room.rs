@@ -132,10 +132,12 @@ fn seated(cfg: &ServerConfig, id: &str, slots: Option<u64>, images: Option<Image
     if let Some(images) = images {
         // (what is asked for by name is loaded or refused, it is no default that may be left out)
         (own.images_by_default, own.images_left_out) = (false, None);
+        // (the largest image that the start names for this model stays, wherever images are read)
+        let largest = own.vision_patches.filter(|&n| n > 0);
         (own.vision_patches, own.vision_device) = match images {
             Images::Off => (Some(0), None),
-            Images::Card => (None, Some(VisDevice::VisCard)),
-            Images::Host => (None, Some(VisDevice::VisHost)),
+            Images::Card => (largest, Some(VisDevice::VisCard)),
+            Images::Host => (largest, Some(VisDevice::VisHost)),
             Images::Unknown => return Err("Choose images on, off or in the memory of the server.".into()),
         };
     }

@@ -6,6 +6,7 @@ import { tokens } from './setup.js';
 
 // `api`: read(action, data) and change(action, data) of /gaudium/engine, load(model, disabled), engine(), fusion(), setFusion(mode),
 // stopping() (what a server that stops waits for, or null).
+// A plan that changes something has `earlier`: { context, formats, room, head, disabled } as the server has them before it.
 // `onChange(job)` after every step, `onEngine(status)` with every engine record read. `job`: { plan, step, waiting, stops, since, ended, error }.
 // The server's own words, as a sentence: "The server was asked to stop and waits until its worker has closed the card."
 export function stopLine(now) {
@@ -44,6 +45,12 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   // Does the server run with what the plan asked for?
   async function applied(plan, now) {
     const row = now.profiles.find((r) => r.id === plan.target);
+    if (plan.undo) {
+      const back = row && row.context === plan.context && (!plan.formats || sameFormats(row.formats, plan.formats))
+        && (!plan.room || row.slotsSet === plan.room.slots && row.imagesSet === plan.room.images)
+        && (plan.head === undefined || ((await hold(() => api.read('heads', { id: plan.target }))).heads.find((h) => h.current)?.name || '') === plan.head);
+      return back ? '' : 'the server did not take them.';
+    }
     if (!row) return 'The server refused this model and kept its earlier configuration.';
     if (plan.context && row.context !== plan.context) return 'The server could not start with this context. It kept its earlier configuration.';
     if (plan.room && (row.slotsSet !== plan.room.slots || row.imagesSet !== plan.room.images)) return 'The server could not start with these slots and images. It kept its earlier configuration.';
@@ -58,7 +65,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   // again the server is asked whether it is there already. Resolves with the new server process.
   async function configure(plan) {
     let base = plan.instance, lost = false, sent = 0;
-    const change = () => (plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
+    const change = () => (plan.undo ? api.change('undo', { id: plan.target, disabled_taps: plan.disabled }) : plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
       : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, disabled_taps: plan.disabled,
         ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...plan.room, ...(plan.formats && { formats: plan.formats }) }));
     tell({ step: 'Checking the configuration…' });
@@ -127,7 +134,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     let resized = false;
     const changes = !!(plan.register || plan.head || plan.context || plan.room || plan.formats);
     try {
-      if (changes) { plan.instance = await configure(plan); resized = !!(plan.before || plan.formatsBefore || plan.roomBefore); }
+      if (changes) { plan.instance = await configure(plan); resized = !!plan.earlier; }
       await load(plan, changes);
       resized = false;
       if (plan.mode) {
@@ -141,13 +148,16 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     } catch (e) {
       let error = e.message;
       if (resized && !stop) {   // what was chosen passed the server's checks and then did not load: back to what ran before
-        const [what, was] = plan.formatsBefore || plan.roomBefore ? ['choice', `its earlier ${plan.formatsBefore ? 'formats' : 'settings'}${plan.before ? ` and ${tokens(plan.before)} tokens` : ''}`] : ['size', `${tokens(plan.before)} tokens`];
-        tell({ step: `This ${what} did not load. Going back to ${was}…` });
+        // (one saved state on the server, put back in one step: context, slots, images, formats and draft)
+        const { earlier } = plan, size = !plan.formats && !plan.room && !plan.head;
+        const was = size ? `${tokens(earlier.context)} tokens` : 'its earlier settings';
+        tell({ step: `This ${size ? 'size' : 'choice'} did not load. Going back to ${was}…` });
         try {
-          const old = { ...plan, head: '', register: null, context: plan.before, formats: plan.formatsBefore, room: plan.roomBefore };
+          const old = { target: plan.target, label: plan.label, instance: plan.instance, edits: plan.edits, undo: true, disabled: earlier.disabled, context: earlier.context,
+            formats: earlier.formats, room: earlier.room, head: plan.head ? earlier.head : undefined };
           await configure(old); await load(old, true);
           error += ` The model is back at ${was}.`;
-        } catch (again) { error += ` The old ${what} could not be restored: ${again.message}`; }
+        } catch (again) { error += ` The earlier settings could not be restored: ${again.message}`; }
       }
       tell({ ended: stop ? 'stopped' : 'error', error: stop ? '' : error, step: '', waiting: '' });
     }

@@ -280,9 +280,11 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     jobs.start(registration
       ? { target:registration.id, label:registration.id, disabled:0, instance:catalog.instance, register:registration, edits:{} }
       : { target:row.id, label, disabled, instance:catalog.instance,
-        head:changeHead ? name : '', create:changeHead && create, context:changeContext || changeRoom ? context.value : 0, before:changeContext || changeRoom ? row.context : 0,
-        room:changeRoom ? room.room : null, roomBefore:changeRoom ? { slots:row.slotsSet, images:row.imagesSet } : null,
-        formats:changeFormats ? wanted : null, formatsBefore:changeFormats ? row.formats : null,
+        head:changeHead ? name : '', create:changeHead && create, context:changeContext || changeRoom ? context.value : 0, 
+        room:changeRoom ? room.room : null,
+        formats:changeFormats ? wanted : null,
+        earlier:!(changeHead || changeContext || changeRoom || changeFormats) ? null : { context:row.context, formats:row.formats || null, head:current?.name || '', disabled:row.disabled || 0,
+          room:room.can ? { slots:row.slotsSet, images:row.imagesSet } : null },
         mode:changeMode ? mode : '', edits:{ masks, sizes, rooms, plan, formats } });
   };
   const notices = html`${(error || job?.error) && html`<small role="alert">${error || job.error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}

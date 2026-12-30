@@ -2471,6 +2471,30 @@ mod direct_binding {
         let (ok, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":65536,"slots":4,"images":"on""#);
         assert!(ok, "{body}");
         assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "{\"context\":65536,\"slots\":4,\"images\":\"on\",\"id\":\"glim\"}\n");
+        // the start takes the trial; then one step puts all of the earlier state back, once, and only if nothing came between
+        let model = r#"{"id":"other","path":"/models/other","draft":"","context":8192}"#;
+        let trial = fs::read_to_string(reg.join("pending")).unwrap();
+        let (ok, why) = ask(TEST_CARD_BYTES, "undo", "");
+        assert!(!ok && why.contains("in between"), "a change that no start has taken is not undone: {why}");
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), trial);
+        publish(&reg, "active", &trial).unwrap();
+        let (ok, body) = ask(TEST_CARD_BYTES, "undo", r#","disabled_taps":2"#);
+        assert!(ok, "{body}");
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "");
+        for later in ["", model] {
+            publish(&reg, "active", later).unwrap();
+            assert!(!ask(TEST_CARD_BYTES, "undo", "").0, "it goes back one step, not two, and over nobody's change");
+        }
+        // a draft that was changed with it goes back with it
+        publish(&reg, "active", model).unwrap();
+        let (ok, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":32768,"slots":2"#);
+        assert!(ok, "{body}");
+        fs::rename(reg.join("pending"), reg.join("active")).unwrap();
+        assert!(ask(TEST_CARD_BYTES, "undo", "").0);
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), model);
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &trial).unwrap();
+
         let was = e.h.state.cfg.clone();
         let mut now = was.clone();
         assert_eq!(restore_from_with(&mut now, &reg, Some(&mut sel.clone())), Ok(true));
@@ -2486,6 +2510,24 @@ mod direct_binding {
         assert_eq!(of("{}"), after);
         assert_eq!(of(r#"{"slots":null,"images":null}"#), (after.0, before.1, before.2, before.3, before.4, before.5, before.6.clone()));
         assert_eq!(of(r#"{"slots":2}"#).1, Some(2));
+        // the largest image that the start names for the model stays, wherever images are read, also after off
+        let mut capped = was.clone();
+        capped.per_model[0].1.vision_patches = Some(1024);
+        for (more, want) in [(r#"{"images":"on"}"#, Some(1024)), (r#"{"images":"host"}"#, Some(1024)), (r#"{"images":"off"}"#, Some(0)), (r#"{"images":null}"#, Some(1024))] {
+            let off = room::on_screen(&capped, "glim", &json::parse_json(r#"{"images":"off"}"#).unwrap()).unwrap();
+            for from in [&capped, &off] {
+                assert_eq!(room::on_screen(from, "glim", &json::parse_json(more).unwrap()).unwrap().per_model[0].1.vision_patches, want, "{more}");
+            }
+        }
+        // a start that had to leave its images out plans them anew when a choice is taken back
+        let mut left = was.clone();
+        let o = &mut left.per_model[0].1;
+        (o.vision_patches, o.images_by_default, o.images_left_out) = (Some(0), true, Some("no room".into()));
+        let pick = |cfg: &ServerConfig, more: &str| room::on_screen(cfg, "glim", &json::parse_json(more).unwrap()).unwrap();
+        let host = pick(&left, r#"{"images":"host"}"#);
+        assert_eq!((host.per_model[0].1.images_by_default, host.per_model[0].1.images_left_out.clone()), (false, None), "asked for by name");
+        let o = &pick(&host, r#"{"images":null}"#).per_model[0].1;
+        assert_eq!((o.vision_patches, o.vision_device, o.images_by_default), (None, None, true));
     }
 
     /// Runs this test again alone, in a process with `vars`; `None` in that process.

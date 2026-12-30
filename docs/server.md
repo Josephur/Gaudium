@@ -696,6 +696,9 @@ repeats itself ends at `--max-new`.
   loaded (a file is gone) is not swapped silently: the model starts with the options of the command line and its profile in
   `setup` has the reason in `formatsLost`. A later change of only the context drops such a choice, because the
   new context was not checked with it; the screen says so before the restart. Both actions need the rights of `set_context`.
+- `{"action": "undo", "id"}` puts back, in one restart, everything the last change of the registry replaced: context, slots,
+  images, formats and draft. The page asks for it when a change that passed the checks does not load. It works once, for the
+  last change alone, and is refused when something else was changed since.
 - Slots and images go beside the context: `set_context`, `set_formats` and `select_head` take `slots` (any number that fits, the
   parallel slots that share the context) and `images` (`on`: on the card, `host`: on the server's processor, `off`).
   With one of them `context` must be there too, because all three are planned from the same memory. Left out keeps
