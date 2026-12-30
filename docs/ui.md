@@ -140,9 +140,36 @@ over: it reaches only the connection that asked for it.
 
 Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ lists the shortcuts.
 
-### 3.1 Draft tokens and the speculative method
+### 3.1 Settings of a reply
 
-**Draft tokens** ("drafts:" beside the message box, and Settings, Sampling) sets how many tokens the
+The message box has the controls for every day: thinking, effort, drafts and the way to draft. Settings,
+Replies has these and all others in groups, each with one line of help:
+
+| Group | Settings |
+|---|---|
+| Sampling | temperature, top-p, top-k, min-p, seed, presence, frequency and repetition penalty |
+| Output | text, JSON or JSON by a schema (`response_format`), stop texts, longest reply |
+| Thinking | on or off, effort, longest thinking (`thinking_budget_tokens`) |
+| Speed | draft tokens, drafting method, reuse of what was read (`cache_prompt`) |
+| Tools | whether the model calls tools (`tool_choice`), several calls at once |
+| Rarely needed | loop guard, token bias, `coupled`, `draft_trunc`, `ignore_eos` |
+
+Values are kept in this browser for each model. A value from before that applies to every model until it is
+changed for one.
+
+- An empty field uses the model's own default, which the field shows.
+- A value that is not at its default is marked "changed". The message box then shows how many of the
+  settings it does not show itself are changed, and opens the panel. **Reset to defaults** puts all of them
+  back for the loaded model.
+- A number out of range is marked with the range. If it is sent anyway, the server refuses it.
+- A setting that the loaded model cannot use, or that does not go together with another one, stays in
+  place, switched off, with the reason. It is not sent then.
+- "At least one" tool holds for your message. After a tool's answer the model may write its own.
+- A summary of the chat (compaction) is not shaped by the output settings.
+
+### 3.2 Draft tokens and the speculative method
+
+**Draft tokens** ("drafts:" beside the message box, and Settings, Replies) sets how many tokens the
 drafter guesses ahead in each step. It is there for every model that is loaded with a drafter, and its
 numbers are the range the server reports (`draft_tokens`, see `server.md` 7.4):
 
@@ -172,7 +199,7 @@ At temperature 0 the sampled-only method is not offered. Picking a greedy-only m
 A saved choice the loaded model does not run is treated as `default` while that model is loaded and comes
 back when a model that runs it is loaded.
 
-### 3.2 Thinking, effort, and steering
+### 3.3 Thinking, effort, and steering
 
 **Thinking** turns the model's reasoning on or off (`chat_template_kwargs`); with it on, the effort picker
 lists the template's reasoning-effort levels (`/props` `chat_template_caps`). For a model whose chat format
@@ -197,7 +224,7 @@ running take effect from the next message. For a model without a patch or on a r
 switch is shown disabled with the server's reason and `gaudium_steer` is never sent (including after
 switching models mid-chat); on a server started without `--steer` the switch is not shown.
 
-### 3.3 Attachments
+### 3.4 Attachments
 
 The clip button, drag and drop, and paste attach files:
 
