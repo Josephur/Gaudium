@@ -25,7 +25,7 @@ pub(super) struct DirectFront {
     load: usize,
     mme_buckets_v2: bool,
     check_placement: bool,
-    breaker: bool,
+    breaker: Option<&'static str>,
     firmware: bool,
     observatory: bool,
     observatory_trace: bool,
@@ -94,23 +94,21 @@ impl DirectFront {
     }
 
     /// What a retired option among them, or one no engine serves, is refused with.
-    fn retired(&self) -> Option<&'static str> {
+    fn retired(&self) -> Option<Retired> {
         if self.mme_buckets_v2 {
-            Some(super::direct::RETIRED_MME_BUCKETS_V2)
+            Some(Retired::Now(super::direct::RETIRED_MME_BUCKETS_V2))
         } else if self.check_placement {
-            Some(super::direct::RETIRED_CHECK_PLACEMENT)
-        } else if self.breaker {
-            Some(super::direct::UNWATCHED)
+            Some(Retired::Now(super::direct::RETIRED_CHECK_PLACEMENT))
         } else {
-            None
+            self.breaker.map(Retired::Breaker)
         }
     }
 
     /// A retired option is refused by its own name before any other rule speaks of the options.
     // TODO(rusty-bends-overhaul): no command takes effect behind a retired global option.
-    pub(super) fn refuse_retired(&self) {
-        if let Some(e) = self.retired() {
-            eprintln!("FAIL: {e}");
+    pub(super) fn refuse_retired(&self, mode: &str) {
+        if let Some(retired) = self.retired() {
+            eprintln!("FAIL: {}", retired.why(mode));
             process::exit(2);
         }
     }
@@ -118,7 +116,7 @@ impl DirectFront {
     /// Side-effect-free front-option-vs-mode checks so incompatible mode combinations fail
     /// before reading checkpoints, checking required paths, or installing process-wide state.
     pub(super) fn check_mode(&self, mode: &str, live: bool) {
-        self.refuse_retired();
+        self.refuse_retired(mode);
         if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite") && self.firmware {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
             process::exit(2);
@@ -128,6 +126,39 @@ impl DirectFront {
             process::exit(2);
         }
     }
+}
+
+/// A retired option that was given.
+enum Retired {
+    Now(&'static str),
+    /// `--circuit-breaker` or one of its settings: what is there in its place depends on the command.
+    Breaker(&'static str),
+}
+
+impl Retired {
+    fn why(&self, mode: &str) -> String {
+        match self {
+            Self::Now(why) => (*why).into(),
+            Self::Breaker(flag) => super::direct::retired_breaker(flag, mode),
+        }
+    }
+}
+
+/// Takes `--circuit-breaker` or one of its settings, with its value, where the options stand at one.
+fn take_breaker(args: &mut Vec<String>) -> Option<&'static str> {
+    const FLAGS: [(&str, bool); 6] = [
+        ("--circuit-breaker", false),
+        ("--circuit-breaker-nic", false),
+        ("--circuit-breaker-repeat", true),
+        ("--circuit-breaker-span", true),
+        ("--circuit-breaker-nudges", true),
+        ("--circuit-breaker-snapshot", true),
+    ];
+    let (flag, valued) = FLAGS.into_iter().find(|(flag, _)| args.get(1).is_some_and(|arg| arg == flag))?;
+    // (one without its value is refused all the same, so the next option stays one)
+    let value = valued && args.get(2).is_some_and(|value| !value.starts_with("--"));
+    args.drain(1..2 + usize::from(value));
+    Some(flag)
 }
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
@@ -162,8 +193,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut mme_firmware = None;
     let mut patches = gaudium::weight_patch::Options::default();
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
-    let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
-    let mut watched = false;
+    let mut breaker = None;
     let mut park = gaudium::prefix_park::FrontOptions::default();
     let mut prompts = gaudium::prompt_store::FrontOptions::default();
     loop {
@@ -215,16 +245,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 process::exit(2);
             }
         }
-        match breaker.take_one(args) {
-            Ok(true) => {
-                watched = true;
-                continue;
-            }
-            Ok(false) => {}
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
+        if let Some(flag) = take_breaker(args) {
+            breaker.get_or_insert(flag);
+            continue;
         }
         match gaudium::synapse::wait_poll::take_flag(args) {
             Ok(Some(us)) => {
@@ -359,7 +382,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         load: direct_load_args,
         mme_buckets_v2,
         check_placement,
-        breaker: watched,
+        breaker,
         firmware: mme_firmware.is_some() || nic_firmware.is_some(),
         observatory,
         observatory_trace,
@@ -368,8 +391,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let load_only = front.load_only();
     let retired = front.retired();
     let setup = move |mode: Option<&str>, live: bool| {
-        if let Some(e) = retired {
-            eprintln!("FAIL: {e}");
+        if let Some(retired) = retired {
+            eprintln!("FAIL: {}", retired.why(mode.unwrap_or_default()));
             process::exit(2);
         }
         // Direct never stages compute firmware through the graph runtime. This guard also

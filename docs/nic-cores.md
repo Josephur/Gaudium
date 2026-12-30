@@ -8,9 +8,9 @@ worker takes its NIC image from its own staged profile (`--direct-nic`).
 A Gaudi 2 has 24 NIC ports, each with its own small processor (an ARC core at about 976 MHz with 32 KiB of
 data memory). On one card that serves a model they do nothing. `--nic-firmware <image>` loads the engine's own
 firmware on them for the life of the process, so that features can compute on them beside the model:
-the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`), the circuit breaker's
-watchdog (`docs/circuit-breaker.md`, `--circuit-breaker-nic`), the flight recorder's launch waterfall
-(`docs/flight-recorder.md`, `--flight-recorder-nic`).
+the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`) and the flight recorder's launch
+waterfall (`docs/flight-recorder.md`, `--flight-recorder-nic`). The watchdog's core (ARC 68) counts NaNs and
+infinities; only `--nic-selftest` still asks it, because `--circuit-breaker-nic` is retired.
 It is opt-in and off by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
 
 ```

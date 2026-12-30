@@ -509,13 +509,13 @@ pub(super) fn print_operator_reference() {
          \x20                       prompt_logits writes <dir>/logits-<n>.bf16 for each request\n\
          \x20                       with logprobs: the BF16 logits row of its first token.\n\
          \x20                       tools/steer/dimmer.py reads both\n\
-         \x20 --circuit-breaker     Not available, a start with it is refused: no Direct engine lets it\n\
-         \x20                       watch a request for NaNs and repetition loops yet\n\
-         \x20                       (docs/circuit-breaker.md). A server ends a reply that repeats\n\
-         \x20                       itself without it (--loop-guard)\n\
+         \x20 --circuit-breaker     Retired, a start with it is refused. The logits of every request\n\
+         \x20                       are checked for NaN and infinity without it. A server ends a\n\
+         \x20                       reply that repeats itself with --loop-guard (default on;\n\
+         \x20                       --loop-guard 8,128 is as strict as the breaker was)\n\
          \x20 --circuit-breaker-nic, --circuit-breaker-repeat <N>, --circuit-breaker-span <N>,\n\
          \x20 --circuit-breaker-nudges <N>, --circuit-breaker-snapshot <file>\n\
-         \x20                       Its settings, refused with it\n\
+         \x20                       Its settings, retired with it\n\
          \x20 --prefix-park-gb <GiB|id=GiB>\n\
          \x20                       Prefix parking, opt-in (default: off). An engine with one lane,\n\
          \x20                       and several lanes of a Direct engine, keep up to <GiB> of\n\

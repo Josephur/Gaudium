@@ -183,8 +183,8 @@ What the scores are on this architecture, and what the radar reads:
 - **Head shapes the firmware takes.** The radar's core takes at most 8 KV heads of at most 1024 / heads
   channels each. E2B, E4B and 12B fit (global heads 512 wide, one or two KV heads). 31B's global layers have
   4 KV heads of 512, more than the core reads in one row: the radar is refused for it (on a server of several
-  models it loads with the radar off and `/props` says why). The mind reader and the NIC scan of the
-  circuit breaker read the hidden rows and work on every size.
+  models it loads with the radar off and `/props` says why). The mind reader reads
+  the hidden rows and works on every size.
 - **Images and audio.** A prompt's image and audio placeholder rows hold the media's keys, not the
   placeholder's, so the summaries a later request keeps stop at the first image or audio clip.
 

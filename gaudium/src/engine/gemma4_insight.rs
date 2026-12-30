@@ -34,7 +34,6 @@ pub(super) fn tap_model(d: &G4Dims) -> TapModel {
         kv_dtype: if d.kv8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 },
         kv_chunk: G4_CHUNK,
         // the hidden state the final norm reads (a NaN or an infinity any layer makes reaches it)
-        watchdog_unit: units.saturating_sub(1),
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),

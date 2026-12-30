@@ -214,7 +214,7 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
             refused(&[own, &[mode, "--model", text(&qwen3)], end].concat(), words);
         }
     };
-    front(&["--circuit-breaker"], "--circuit-breaker is not available");
+    front(&["--circuit-breaker"], "--circuit-breaker has been retired");
     front(&["--flight-recorder", text(&recording)], general);
     front(&["--flight-recorder-nic"], general);
     wrong += &wrong_lanes;
