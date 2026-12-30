@@ -461,8 +461,13 @@ a { color: var(--link); }
 .opt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; font-size: var(--t-s); color: var(--fg2); }
 .opt-group { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
 .opt-group h3 { margin: 0; font-size: var(--t-m, 15px); }
+.opt-group > summary { cursor: pointer; }
+.opt-group > summary h3 { display: inline; }
+.opt-group > summary + * { margin-top: 12px; }
+.opt-group .field:has(textarea) { grid-column: 1 / -1; }
 .opt-group .notice { margin: -6px 0 0; }
 .opt-group .field { align-content: start; }
+.opt-group .field :is(input, select, textarea):disabled { opacity: .55; cursor: not-allowed; }
 .opt-group .seg-ctl { justify-self: start; }
 .seg-ctl button:disabled { opacity: .45; cursor: not-allowed; }
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: var(--t-s); }

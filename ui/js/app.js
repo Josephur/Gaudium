@@ -492,7 +492,7 @@ async function summarize(st, convId, targetId, srcPath, { focus = '', compacted 
   const cont = { continue_final_message: true, add_generation_prompt: false };
   const msgs = await fitForSummary(compactionMessages(srcPath, { ...apiOpts(), focus }), tools.defs, nCtx ? nCtx - maxT : Infinity, cont, st.abort.signal, convId);
   if (st.abort.signal.aborted) { markStopped(convId, targetId); return { aborted: true }; }
-  const body = api.buildBody(msgs, sendSettings(convId), tools.defs, { logprobs: false });
+  const body = api.buildBody(msgs, sendSettings(convId), tools.defs, { logprobs: false, plain: true });
   Object.assign(body, cont, { max_tokens: maxT, gaudium_turn_prefill: false });   // its own turn is never reused: no background prefill
   return streamPass(st, convId, targetId, body, { kind: 'compaction', compacted, canCompact: false });
 }
@@ -1047,7 +1047,7 @@ export function App() {
       </div>` : null}
     </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props}
-        reply=${{ model: desc.name || servedModel(), changed, onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
+        reply=${{ tools: toolCount, model: desc.name || servedModel(), changed, onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
     ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => { set({ dialog: null }); jobs.clear(); }}

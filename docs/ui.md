@@ -143,7 +143,17 @@ Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ 
 ### 3.1 Settings of a reply
 
 The message box has the controls for every day: thinking, effort, drafts and the way to draft. Settings,
-Replies has these and all others in groups (Sampling, Length, Thinking, Speed), each with one line of help.
+Replies has these and all others in groups, each with one line of help:
+
+| Group | Settings |
+|---|---|
+| Sampling | temperature, top-p, top-k, min-p, seed, presence, frequency and repetition penalty |
+| Output | text, JSON or JSON by a schema (`response_format`), stop texts, longest reply |
+| Thinking | on or off, effort, longest thinking (`thinking_budget_tokens`) |
+| Speed | draft tokens, drafting method, reuse of what was read (`cache_prompt`) |
+| Tools | whether the model calls tools (`tool_choice`), several calls at once |
+| Rarely needed | loop guard, token bias, `coupled`, `draft_trunc`, `ignore_eos` |
+
 Values are kept in this browser for each model. A value from before that applies to every model until it is
 changed for one.
 
@@ -152,7 +162,10 @@ changed for one.
   settings it does not show itself are changed, and opens the panel. **Reset to defaults** puts all of them
   back for the loaded model.
 - A number out of range is marked with the range. If it is sent anyway, the server refuses it.
-- A setting that the loaded model cannot use stays in place, switched off, with the reason.
+- A setting that the loaded model cannot use, or that does not go together with another one, stays in
+  place, switched off, with the reason. It is not sent then.
+- "At least one" tool holds for your message. After a tool's answer the model may write its own.
+- A summary of the chat (compaction) is not shaped by the output settings.
 
 ### 3.2 Draft tokens and the speculative method
 

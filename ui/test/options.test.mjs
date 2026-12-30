@@ -1,8 +1,9 @@
 // Unit tests of the settings of a reply (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { OPTIONS, GROUPS, settingsFor, withOption, changedOptions, resetOptions, wrongNumber, perModel } from '../js/lib/options.js';
+import { OPTIONS, GROUPS, settingsFor, withOption, changedOptions, resetOptions, wrongNumber, perModel, replyFields, blocked, readBias } from '../js/lib/options.js';
 import { DEFAULTS } from '../js/lib/settings.js';
+import { buildBody } from '../js/lib/api.js';
 
 const names = (s, m) => changedOptions(s, m).map((o) => o.key);
 const by = (key) => OPTIONS.find((o) => o.key === key);
@@ -50,4 +51,51 @@ test('a number out of range is named with the range', () => {
   assert.equal(wrongNumber(by('top_k'), '2.5'), 'Top-k takes a whole number of at least 0.');
   assert.equal(wrongNumber(by('max_tokens'), '0'), 'Longest reply takes a whole number of at least 1.');
   assert.equal(wrongNumber(by('temperature'), 'x'), 'Temperature takes a number of at least 0.');
+});
+
+const fields = (own, ctx) => replyFields({ ...DEFAULTS, ...own }, ctx);
+
+test('nothing is sent for a setting at its default', () => {
+  assert.deepEqual(fields({}, { tools: 2 }), {});
+  assert.equal(buildBody([], DEFAULTS).cache_prompt, true);
+});
+
+test('each setting becomes its request field', () => {
+  assert.deepEqual(fields({ presence_penalty: '0.5', frequency_penalty: '-1', repetition_penalty: '1.1' }), { presence_penalty: 0.5, frequency_penalty: -1, repetition_penalty: 1.1 });
+  assert.deepEqual(fields({ stop: 'END\n\n\\n\\nUser:' }).stop, ['END', '\n\nUser:']);
+  assert.deepEqual(fields({ bias: '12 -100\n\n7: 2.5' }).logit_bias, { 12: -100, 7: 2.5 });
+  assert.deepEqual(fields({ format: 'json' }).response_format, { type: 'json_object' });
+  assert.deepEqual(fields({ format: 'schema', schema: '{"type":"object"}' }).response_format.json_schema.schema, { type: 'object' });
+  assert.deepEqual(fields({ promptCache: 'off', coupled: 'off', draftTrunc: 'off' }), { cache_prompt: false, coupled: false, draft_trunc: false });
+  assert.equal(buildBody([], { ...DEFAULTS, promptCache: 'off' }).cache_prompt, false);
+  assert.equal(fields({ loopGuard: 'off' }).gaudium_loop_guard, false);
+  assert.equal(fields({ loopGuard: 'own' }).gaudium_loop_guard, true);
+  assert.deepEqual(fields({ loopGuard: 'own', loopRepeats: '8' }).gaudium_loop_guard, { repeats: 8 });
+});
+
+test('a setting that cannot count now gives its reason and is not sent', () => {
+  assert.equal(fields({ thinking_budget: '256' }).thinking_budget_tokens, 256);
+  assert.deepEqual(fields({ thinking_budget: '256', thinking: 'off' }), {});
+  assert.equal(fields({ thinking_budget: '256', format: 'json' }).thinking_budget_tokens, undefined);
+  assert.match(blocked('thinking_budget', { ...DEFAULTS, format: 'json' }), /JSON/);
+  assert.equal(fields({ ignoreEos: 'on' }).ignore_eos, true);
+  assert.equal(fields({ ignoreEos: 'on' }, { tools: 1 }).ignore_eos, undefined);
+  assert.deepEqual(fields({ toolChoice: 'none', parallelTools: 'off' }), {});
+});
+
+test('a tool is asked for once, by the message and not by the answers of the tools', () => {
+  const required = (after) => fields({ toolChoice: 'required' }, { tools: 1, after }).tool_choice;
+  assert.deepEqual([required('user'), required('tool')], ['required', undefined]);
+  assert.equal(fields({ toolChoice: 'none' }, { tools: 1, after: 'tool' }).tool_choice, 'none');
+});
+
+test('a summary of the chat is not shaped by the wishes for a reply', () => {
+  assert.deepEqual(fields({ format: 'json', stop: 'x', presence_penalty: '1', bias: '1 1', promptCache: 'off' }, { plain: true }), { cache_prompt: false });
+});
+
+test('a faulty bias names its line, and a hidden setting does not count as changed', () => {
+  assert.match(readBias('12 -100\nword 3').wrong, /^Line 2 /);
+  assert.match(readBias('12 101').wrong, /-100 to 100/);
+  assert.deepEqual(names({ ...DEFAULTS, schema: '{}' }, 'a'), []);
+  assert.deepEqual(names({ ...DEFAULTS, schema: '{}', format: 'schema' }, 'a'), ['format', 'schema']);
 });

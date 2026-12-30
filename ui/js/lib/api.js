@@ -1,6 +1,7 @@
 // The server API: OpenAI-compatible endpoints and Gaudium extensions.
 import { readSSE, newSegment, applyChunk } from './stream.js';
 import { gaudiumA2ui } from './a2ui.js';
+import { replyFields } from './options.js';
 import { request, requestJson } from './net.js';
 export { HttpError, isUnreachable, UNREACHABLE } from './net.js';
 
@@ -65,6 +66,8 @@ export function buildBody(messages, s, tools, opts = {}) {
   if (s.method && s.method !== 'default') b.gaudium_method = s.method;
   if (s.draftSent) b.gaudium_draft_tokens = s.draftSent;   // lib/drafts.js draftPlan
   if (tools && tools.length) b.tools = tools;
+  const last = messages[messages.length - 1];
+  Object.assign(b, replyFields(s, { tools: (tools || []).length, after: last && last.role, plain: opts.plain }));
   if (s.day) b.gaudium_date = s.day;   // for a template that writes the date into the prompt (lib/tree.js chatDay)
   if (s.a2ui) b.gaudium_a2ui = gaudiumA2ui();   // this page draws A2UI surfaces: the server adds the model's instructions
   if (s.insight === true) b.gaudium_insight = true;   // the readouts of the NIC-core features ride on the reply's chunks (lib/insight.js)
