@@ -212,7 +212,8 @@ pub(super) fn print_operator_reference() {
          \x20                       --image-latents <new.f32> saves final HWC (64 channels),\n\
          \x20                       little-endian, before VAE scaling. Single renders only.\n\
          \x20                       --rapid-image flow|vae|both screens a candidate against the\n\
-         \x20                       control on one load with fresh conditioning. Requires --kernels.\n\
+         \x20                       control on one load with fresh conditioning. vae replays the\n\
+         \x20                       served BF16 VAE packing (duplicate, exactness only). Requires --kernels.\n\
          \x20                       Edits require --kernels <dir> and GAUDIUM_H6 (coefficients).\n\
          \x20                       --serve --model <id>=<pipeline> --precision <id>=bf16|fp8\n\
          \x20                       serves image aliases with --parallel 1 to 16 (kernels above 1).\n\

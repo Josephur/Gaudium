@@ -38,11 +38,20 @@
 #else
 #define KEPT(T_) (T_)
 #endif
+// -DSCALED (with GDN_SIDES): qkvz is a raw FP8 product and `rs` {Z} its BF16 scale per channel. A load of it is then the one BF16
+// multiplication of direct_chscale.
+#ifdef SCALED
+#define RS tensor rs,
+#define LDX(c_) v_bf16_mul_b(v_bf16_ld_tnsr_b(c_, qkvz), scale)
+#else
+#define RS
+#define LDX(c_) v_bf16_ld_tnsr_b(c_, qkvz)
+#endif
 // one row: conv over the taps (A3_/B3_ = x[-3], A2_/B2_ = x[-2], A1_/B1_ = x[-1], XF_ = the row's own input), SiLU, l2-norm, outputs, and the
 // row's conv-state checkpoint (x[-2], x[-1], x[row])
 #define PREP_ROW(T_, A3_, B3_, A2_, B2_, A1_, B1_, XF_) do { \
             int5 xc = {c0, (T_), 0, 0, 0}; \
-            XF_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, qkvz)); \
+            XF_ = v_convert_bf16_to_f32_all_b(LDX(xc)); \
             float64 ya = v_f32_mac_b(w3a, XF_.v1, ba_), yb = v_f32_mac_b(w3b, XF_.v2, bb_); \
             ya = v_f32_mac_b(w2a, A1_, ya); yb = v_f32_mac_b(w2b, B1_, yb); \
             ya = v_f32_mac_b(w1a, A2_, ya); yb = v_f32_mac_b(w1b, B2_, yb); \
@@ -124,7 +133,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, 
 // -DGDN_SIDES (with SLOT, GDN_GRID): one program for every step of a size. cs {QKV, 3, 2R} has two sides of R rows. word {1} = the row the step goes on
 // behind, 0..2R-1. The checkpoints of the T <= R rows go to the other side from its row 0. A step loads from one side and stores to the other, never what
 // it stored. The caller answers for word < 2R (it checks it before every launch). No bias.
-void main(tensor qkvz, tensor conv_w, tensor slot, tensor q, tensor k, tensor v, tensor cs, int T)
+void main(tensor qkvz, tensor conv_w, tensor slot, RS tensor q, tensor k, tensor v, tensor cs, int T)
 #elif defined(SLOT)
 void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, tensor q, tensor k, tensor v, tensor cs_out, tensor cs_ckpt, int T, int flags)
 #else
@@ -132,6 +141,9 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
 #endif
 {
     const int5 idx = get_index_space_offset();
+#ifdef GDN_EVERY_CORE
+    if (idx[0] >= (2 + GDN_REP) * GDN_HK) return;   // a box past the blocks: the core only keeps up with the launches
+#endif
 #ifdef GDN_JOINT
     const tensor cs_ckpt = cs_out;                  // (PREP_ROWS writes no checkpoint)
 #endif
@@ -170,6 +182,9 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
     for (int jj = idx[0]; jj < idx[0] + isz[0]; ++jj) {
         const int jg = jj / (2 + GDN_REP), jr = jj - (2 + GDN_REP) * jg, j = jr < 2 ? 2 * jg + jr : 2 * GDN_HK + GDN_REP * jg + (jr - 2);   // per key head: its q and k block, then its GDN_REP v blocks
         const int c0 = 128 * j;
+#ifdef SCALED
+        const bfloat128 scale = v_bf16_ld_tnsr_b((int5){c0, 0, 0, 0, 0}, rs);
+#endif
         int5 wc = {c0, 0, 0, 0, 0};
         float64 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b, ba_ = 0.f, bb_ = 0.f;
         wc[1] = 0; wc[0] = c0; w0a = v_f32_ld_tnsr_b(wc, conv_w); wc[0] = c0 + 64; w0b = v_f32_ld_tnsr_b(wc, conv_w);

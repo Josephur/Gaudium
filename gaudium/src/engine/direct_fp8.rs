@@ -253,7 +253,7 @@ impl Derived {
 /// The pinned per-channel scale after a full-K FP8 product: `y = x * s` for
 /// each column, one BF16 multiply per element (`direct_chscale_gaudi2.c`).
 pub(crate) const CHSCALE_FILE: &str = "direct_chscale_gaudi2.o";
-pub(crate) const CHSCALE_PIN: &str = "a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db";
+pub(crate) const CHSCALE_PIN: &str = "6df7a0fa3f98c4385a6362e36b6ad82c9601c293a6ae22ff65f0cf3ca2513e1f4f076918f841ebf9dcbba4acdae43303";
 
 /// One point per 128 columns, the box rounded up to a power of two so the
 /// whole product takes at most one round of 24 cores.

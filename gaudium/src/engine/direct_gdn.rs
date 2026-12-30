@@ -563,7 +563,7 @@ mod tests {
         };
         const ONE_OF_ANY: Kernel = Kernel {
             file: "gdn_grid_gaudi2.o",
-            pin: pin("8b4407ff93374a534e2d474f78454f5e85845545ee2bef08735a9947e95894dbf9ffa5794f8469e0c44cacb9476f5513"),
+            pin: pin("34f627163d59ef424712bf5b3183e7ea01a935ec78a776c2df758c8160f7a8d5a3788ee6bb86940398a531e5e8d6ae2a"),
             ..ONE
         };
         const TILE_OF_ANY: Kernel = Kernel {

@@ -222,11 +222,15 @@ impl Device<'_> {
         for (first, count) in direct_dense::row_blocks(rows.try_into().map_err(err)?) {
             self.check()?;
             let count = count as usize;
+            let t = std::time::Instant::now();
             let (bytes, scales) = pack(first as usize, count)?;
+            self.counts.vae_pack_us += t.elapsed().as_micros();
             check_tile(m, count, bytes.len(), scales.len())?;
+            let t = std::time::Instant::now();
             self.session
                 .upload_range(self.input, 0, &bytes)
                 .map_err(err)?;
+            self.counts.vae_upload_us += t.elapsed().as_micros();
             drop(bytes);
             let node = product(
                 m,
@@ -234,15 +238,21 @@ impl Device<'_> {
                 [self.input.span(), w.buf.span(), self.output.span()],
             )?;
             let context = |e: String| format!("image projection {key} at {first}+{count}: {e}");
+            let t = std::time::Instant::now();
             let program = prepare_projection(self.session, count, std::iter::once(m), None, |_| {
                 Ok(vec![node])
             })
             .map_err(context)?;
+            self.counts.vae_prepare_us += t.elapsed().as_micros();
+            let t = std::time::Instant::now();
             self.run("host projection", program).map_err(context)?;
+            self.counts.vae_run_us += t.elapsed().as_micros();
+            let t = std::time::Instant::now();
             let raw = self
                 .session
                 .download_range(self.output, 0, (count * m.columns() * 2) as u64)
                 .map_err(err)?;
+            self.counts.vae_download_us += t.elapsed().as_micros();
             for (i, row) in raw.chunks_exact(2 * m.columns()).enumerate() {
                 for (j, b) in weights::bf16(row).take(m.n).enumerate() {
                     let value = bf16_to_f32(b) * if m.fp8 { w.scale[j] * scales[i] } else { 1. };

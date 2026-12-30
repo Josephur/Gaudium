@@ -474,6 +474,35 @@ static std::string case_direct_gdn_sides(Glue& g, unsigned rep) {
     return "";
 }
 
+// The builds of a whole step of the 27B that apply the scale of the raw FP8 projection themselves (-DSCALED), against
+// direct_chscale and the plain builds: the same bits.
+static std::string case_direct_gdn_scaled(Glue& g) {
+    constexpr uint64_t N = 128, HV = 48, W = N * 80, Z = N * 128, R = 16;
+    std::mt19937 rng(38);
+    auto draw = [&](Buf& b, float span) { for (size_t i = 0; i < b.count(); ++i) { const float x = float(int(rng() % 20001) - 10000) * 1e-4f * span; if (b.dt == DATA_BF16) b.bf16()[i] = f32_to_bf16(x); else b.f32()[i] = x; } };
+    for (uint64_t T : {uint64_t{2}, uint64_t{8}, uint64_t{16}}) for (uint32_t word : {0u, 15u, 16u, 27u}) {
+        Buf raw(DATA_BF16, {Z, T}), scale(DATA_BF16, {Z}), z = raw, conv_w(DATA_F32, {W, 4}), cs(DATA_F32, {W, 3, 2 * R}), slot(DATA_I32, {1}), norm(DATA_F32, {N}), out(DATA_F32, {1});
+        draw(raw, 300.f); draw(scale, 0.01f); draw(conv_w, 1.f); draw(cs, 2.f); draw(norm, 1.f); out.f32()[0] = 7.25f; memcpy(slot.bytes.data(), &word, 4);
+        std::string e = simulate(g, "direct_chscale", {&raw, &scale}, {&z}, {uint32_t(T)}, nullptr, false, unsigned(Z / N));
+        Buf q(DATA_F32, {N, HV, T}), k = q, v = q, kept = cs;
+        if (e.empty()) e = simulate(g, "gdn_prepgs", {&z, &conv_w, &slot}, {&q, &k, &v, &kept}, {uint32_t(T)}, nullptr, false, 96);
+        if (!e.empty()) return e;
+        Buf q2 = q, k2 = q, v2 = q, now = cs;
+        for (Buf* b : {&q2, &k2, &v2}) memset(b->bytes.data(), 0x55, b->bytes.size());
+        e = simulate(g, "gdn_prepgsc", {&raw, &conv_w, &slot, &scale}, {&q2, &k2, &v2, &now}, {uint32_t(T)}, nullptr, false, 96);
+        if (e.empty() && (q2.bytes != q.bytes || k2.bytes != k.bytes || v2.bytes != v.bytes || now.bytes != kept.bytes)) e = "other bits";
+        if (!e.empty()) return "gdn_prepgsc of " + std::to_string(T) + " rows, word " + std::to_string(word) + ": " + e;
+        Buf y(DATA_F32, {N, HV, T}), core(DATA_F8_143, {N * HV, T}), core2 = core;
+        draw(y, 1.5f);
+        memset(core2.bytes.data(), 0x55, core2.bytes.size());
+        e = simulate(g, "gdn_postd_fp8", {&y, &z, &norm, &out}, {&core}, {uint32_t(T), 0}, nullptr, false, HV / 2);
+        if (e.empty()) e = simulate(g, "gdn_postd_fp8c", {&y, &raw, &norm, &out, &scale}, {&core2}, {uint32_t(T), 0}, nullptr, false, HV / 2);
+        if (e.empty() && core.bytes != core2.bytes) e = "gdn_postd_fp8c has other bits";
+        if (!e.empty()) return e;
+    }
+    return "";
+}
+
 // The gate and the output norm of the rows of several lanes in one launch, against a launch for each row: the same bits.
 // And the output norm that gives FP8 itself against the BF16 one and a cast.
 static std::string case_direct_gdn_lanes(Glue& g, unsigned HV) {
@@ -709,9 +738,66 @@ static std::string case_direct_gdn_one(Glue& g, unsigned rep, bool fp8, unsigned
         if (!e.empty()) return "gdn_ones: " + e + where;
         sides[ends] = std::max(sides[ends], size_t(g_cycles));
         if (both.bytes != want.bytes || KP.bytes != KP2.bytes || P.bytes != P2.bytes || S.bytes != S2.bytes || core.bytes != core2.bytes) return "another result with both sides" + where;
+        if (rep == 2 || !fp8) continue;
+        // the build that applies the scale of the raw FP8 product itself, against direct_chscale and the build without it
+        Buf chs(DATA_BF16, {W + N * HV}), scaled = qkvz;
+        draw(chs, 1.f, 0.7f);
+        e = simulate(g, "direct_chscale", {&qkvz, &chs}, {&scaled}, {1}, nullptr, false, 144);
+        if (!e.empty()) return "direct_chscale: " + e + where;
+        Buf bothA(DATA_F32, {W, 3, 2 * R}), S3 = S0, KP3 = KP0, P3 = P0, core3 = core0;
+        draw(bothA, 0.f, 2.f);
+        Buf bothB = bothA, S4 = S0, KP4 = KP0, P4 = P0, core4 = core0;
+        auto with = in;
+        for (Buf*& b : with) if (b == &qkvz) b = &scaled;
+        e = simulate(g, "gdn_ones_fp8", with, {&bothA, &S3, &KP3, &P3, &core3}, {}, nullptr, false, unsigned(HV / 2));
+        if (e.empty()) { auto raw = in; raw.push_back(&chs); e = simulate(g, "gdn_ones_fp8c", raw, {&bothB, &S4, &KP4, &P4, &core4}, {}, nullptr, false, unsigned(HV / 2)); }
+        if (!e.empty()) return "gdn_ones_fp8c: " + e + where;
+        if (core3.bytes == core2.bytes) return "the scale changes nothing" + where;
+        if (bothA.bytes != bothB.bytes || KP3.bytes != KP4.bytes || P3.bytes != P4.bytes || S3.bytes != S4.bytes || core3.bytes != core4.bytes) return "another result with the scale inside" + where;
     }
     g_note = "cycles of all points: prep " + std::to_string(parts[0]) + ", gate " + std::to_string(parts[1]) + ", recurrence " + std::to_string(parts[2]) + ", norm " + std::to_string(parts[3]) +
              "; in one " + std::to_string(one[0]) + ", at the end of a chunk " + std::to_string(one[1]) + "; with both sides " + std::to_string(sides[0]) + ", " + std::to_string(sides[1]);
+    return "";
+}
+
+// A step of one row: the sum and FP8 norm behind a raw FP8 product, which apply its scale per channel themselves, against direct_chscale and
+// the builds without it. And every box past the data leaves its operands alone: each kernel runs with one box and with one for every core.
+static std::string case_direct_row_boxes(Glue& g) {
+    constexpr uint64_t C = 5120;
+    for (const uint32_t T : {1u, 8u, 16u}) {
+    std::mt19937 rng(1460);
+    auto draw = [&](Buf& b, float mid, float span) { for (size_t i = 0; i < b.count(); ++i) b.bf16()[i] = f32_to_bf16(mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f); };
+    Buf x(DATA_BF16, {C, T}), raw = x, scaled = x, wide = x, rs(DATA_BF16, {C}), w = rs, cs(DATA_F32, {1});
+    draw(x, 0.f, 4.f); draw(raw, 0.f, 3.f); draw(rs, 1.f, 0.7f); draw(w, 0.f, 0.3f); draw(scaled, 9.f, 1.f); wide = scaled;
+    cs.f32()[0] = 16.f;
+    std::string e = simulate(g, "direct_chscale", {&raw, &rs}, {&scaled}, {T}, nullptr, false, 40);
+    if (e.empty()) e = simulate(g, "direct_chscale", {&raw, &rs}, {&wide}, {T}, nullptr, false, 48);
+    if (!e.empty()) return e;
+    if (scaled.bytes != wide.bytes) return "direct_chscale: another result with a box for every core";
+    if (scaled.bytes == raw.bytes) return "the scale changes nothing";
+    Buf sum[4] = {x, x, x, x}, y[4] = {x, x, x, x};
+    e = simulate(g, "add_norm", {&x, &scaled, &w}, {&sum[0], &y[0]}, {T}, nullptr, false, T);
+    if (e.empty()) e = simulate(g, "add_norm", {&x, &scaled, &w}, {&sum[1], &y[1]}, {T}, nullptr, false, 24);
+    if (!e.empty()) return e;
+    if (sum[0].bytes != sum[1].bytes || y[0].bytes != y[1].bytes) return "add_norm: another result with a box for every core";
+    for (const bool also : {false, true}) {
+        const std::string name = also ? "add_norm_fp8y" : "add_norm_fp8";
+        Buf q0(DATA_F8_143, {C, T}), q[3] = {q0, q0, q0};
+        auto run = [&](const std::string& guid, std::vector<Buf*> in, int i, unsigned points) {
+            std::vector<Buf*> to = {&sum[i]};
+            if (also) to.push_back(&y[i]);
+            to.push_back(&q[i]);
+            return simulate(g, guid.c_str(), in, to, {T}, nullptr, false, points);
+        };
+        e = run(name, {&x, &scaled, &w, &cs}, 0, T);
+        if (e.empty()) e = run(name, {&x, &scaled, &w, &cs}, 1, 24);
+        if (e.empty()) e = run(name + "c", {&x, &raw, &w, &cs, &rs}, 2, 24);
+        if (!e.empty()) return name + ": " + e;
+        if (q[0].bytes == q0.bytes) return name + " wrote nothing";
+        for (int i = 1; i < 3; ++i)
+            if (sum[0].bytes != sum[i].bytes || q[0].bytes != q[i].bytes || (also && y[0].bytes != y[i].bytes)) return name + (i == 1 ? ": another result with a box for every core" : ": another result with the scale inside");
+    }
+    }
     return "";
 }
 
@@ -8807,6 +8893,7 @@ static const Case CASES[] = {
     {"direct_gdn_sides_r3", [](Glue& g) { return case_direct_gdn_sides(g, 3); }},
     {"direct_gdn_lanes_r2", [](Glue& g) { return case_direct_gdn_lanes(g, 32); }},
     {"direct_gdn_lanes_r3", [](Glue& g) { return case_direct_gdn_lanes(g, 48); }},
+    {"direct_row_boxes", case_direct_row_boxes},
     {"direct_gdn_one_r2", [](Glue& g) { return case_direct_gdn_one(g, 2, false, 2, false); }},
     {"direct_gdn_one_r2_fp8", [](Glue& g) { return case_direct_gdn_one(g, 2, true, 1, false); }},
     {"direct_gdn_one_r2_silu", [](Glue& g) { return case_direct_gdn_one(g, 2, false, 1, false, true); }},
@@ -8824,6 +8911,7 @@ static const Case CASES[] = {
     {"direct_gdn_grid_r2_mix", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1, 8, 32, 2, 16, 64, 4, 3, 1, 5}); }},
     {"direct_gdn_grid_r2_cross", [](Glue& g) { return case_direct_gdn_grid(g, 2, {13, 64, 7, 128, 16, 32}); }},
     {"direct_gdn_grid_r2_wide", [](Glue& g) { return case_direct_gdn_grid(g, 2, {128, 8, 64}); }},
+    {"direct_gdn_scaled", [](Glue& g) { return case_direct_gdn_scaled(g); }},
     {"direct_gdn_grid_r3_wide", [](Glue& g) { return case_direct_gdn_grid(g, 3, {128, 8, 64}); }},
     {"direct_gdn_wide", case_direct_gdn_wide},
     {"direct_gdn_chunks_r2", [](Glue& g) { return case_direct_gdn_chunks(g, 2); }},

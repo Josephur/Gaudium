@@ -878,7 +878,8 @@ fn q3_batch_programs(d: &Dims, lanes: u32, (each, drafts): (u32, bool)) -> Resul
            vec![Input(Bf16), Input(Bf16), Output(Bf16)],
            vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes])])),
         // 2: add_norm
-        Some(mk(add_norm, add_norm_pin, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
+        // (a box for every core, as a step of fewer rows than cores has it. The kernel leaves points past the rows alone)
+        Some(mk(add_norm, add_norm_pin, space([lanes.max(24),1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
            vec![Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16), Output(Bf16)],
            vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes])])),
         // 3: silu
@@ -2499,14 +2500,18 @@ fn casts(d: &Dims, lanes: &[u32]) -> Result<std::collections::BTreeSet<u32>> {
 
 /// The command pages a program of the lanes is billed for: four, and one for every four of its calls.
 /// The SDK takes 0.6 to 1.0 of them (`the_programs_of_the_lanes_bind_and_fit_their_bill`). Those
-/// of a program with routed products follow those, their descriptors and the tiles of the others: the SDK takes 0.77 to 0.96
+/// of a program with routed products follow those, their descriptors and the tiles of the others: the SDK takes 0.7 to 1.0
 /// of them (`the_sdk_takes_the_steps_of_routed_lanes`). A load whose programs take more than
 /// is billed fails with the pages it lacked.
 // TODO(proof #1217): no program takes more pages than its bill.
 fn command_pages(p: &Section) -> usize {
+    // A layer has one routed product. In steps of a few rows its launches have a box for every core, which takes
+    // more pages. With FP8 weights, whose layers all convert rows, the bill had room for them.
+    // TODO(proof #1217): no program of BF16 layers with routed products converts rows.
+    let a_layer = if p.converts() { 17 } else { 19 };
     match p.routed() as usize {
         0 => 4 + p.len().div_ceil(4),
-        routed => 4 + (17 * p.routed_products()).div_ceil(10) + (3 * p.tiles() as usize).div_ceil(8) + routed.div_ceil(11),
+        routed => 4 + (a_layer * p.routed_products()).div_ceil(10) + (3 * p.tiles() as usize).div_ceil(8) + routed.div_ceil(11),
     }
 }
 
@@ -5147,11 +5152,12 @@ mod tests {
     #[test]
     fn lanes_that_draft_share_the_steps_of_lanes_that_do_not() {
         // (what each load takes: turns or the split form, and its shared views)
-        let loads: [(bool, u32, u32, bool, &[u32]); 8] = [
+        let loads: [(bool, u32, u32, bool, &[u32]); 10] = [
             (true, 2, 262_144, true, &[1, 2, 4, 8, 16, 32, 64]), (true, 4, 262_144, true, &[4, 8, 16, 64]),
             (true, 8, 262_144, false, &[1, 2, 4, 8, 16, 64]), (true, 8, 131_072, true, &[4, 8, 16, 32]),
             (true, 8, 65_536, true, &[4, 8, 16]), (true, 4, 65_536, true, &[1, 2, 4, 8, 16]),
             (false, 2, 262_144, true, &[1, 2, 4, 8, 16, 32, 64]), (true, 8, 8192, true, &[1, 2]),
+            (false, 4, 65_536, true, &[1, 2, 4, 8, 16]), (false, 6, 16_384, true, &[1, 2, 4]),
         ];
         std::thread::scope(|s| for (fp8, lanes, ctx, turns, views) in loads { s.spawn(move || {
             let (spec, source) = (model_35b(fp8), drafting_35b(ctx));
@@ -5415,6 +5421,7 @@ mod tests {
                     let host = Host::new(&lib, &[slab, own, routes], arena(512, 1024 * g2cf_exec::tpc::KERNEL_BYTES), commands).unwrap();
                     // (the steps of a lane alone take what command pages the load leaves: no more than the formula says)
                     let mut told = [0; 3];
+                    let mut over = vec![];
                     let own_steps: Vec<[u32; 2]> = plan.turns.iter().map(|&n| [EACH, n]).chain(plan.more.iter().copied()).collect();
                     for (lane, &[rows, pages]) in (0..lanes as usize).flat_map(|lane| own_steps.iter().map(move |x| (lane, x))) {
                         let of = all.of_rows(rows).unwrap().alone(lane).unwrap();
@@ -5429,9 +5436,10 @@ mod tests {
                             }
                         }
                         if lane == 0 { eprintln!("fp8={fp8}, {lanes} lanes of {ctx}, steered {layer:?}, a lane alone, {rows} rows over {pages} pages: {sum:?} command pages, formula"); }
-                        assert!(sum[0] <= sum[1], "bf16 values {bf16}, {lanes} lanes of {ctx}, {rows} rows over {pages}: {sum:?}");
+                        if sum[0] > sum[1] { over.push(format!("lane {lane}, {rows} rows over {pages}: {sum:?}")); }
                         if plan.turns.contains(&pages) && rows > 1 { told[1] += sum[0]; }
                     }
+                    assert!(over.is_empty(), "fp8={fp8}, bf16 values {bf16}, {lanes} lanes of {ctx}: {over:#?}");
                     let mut take = |kind: usize, what: String, part: &Section| {
                         let nodes = host.check(part).unwrap_or_else(|e| panic!("{what}: edges: {e}"));
                         let most = nodes.iter().map(|n| n.after.len()).max().unwrap();

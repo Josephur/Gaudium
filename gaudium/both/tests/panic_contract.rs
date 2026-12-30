@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1248,8 +1248,15 @@ fn role_resilience(dir: &Path, kind: &str) {
             }
             card.drain_unmap_close(Duration::from_millis(10));
         }
+        // A stop signal between any two instructions leaves the computation as it is, and each one counts once.
+        // The next is sent only when the last was taken and the computation went on since: signals sent without a
+        // pause can follow each other so closely that this thread hardly runs an instruction of its own (#1429).
+        // A short burst of those comes at the end.
         "storm" => {
-            fn mix(mut x: u64, n: u64) -> (u64, f64) {
+            const SIGNALS: usize = 200_000;
+            const LEAST: usize = 10; // (where the two threads share a CPU, each signal takes several turns)
+            const BURST: usize = 1_000;
+            fn mix(mut x: u64, n: u64, steps: &AtomicUsize) -> (u64, f64) {
                 let mut f = 1.0f64;
                 let mut y = [x; 8];
                 for i in 0..n {
@@ -1259,27 +1266,51 @@ fn role_resilience(dir: &Path, kind: &str) {
                         *v = v.rotate_left(7) ^ x.wrapping_add(k as u64);
                     }
                     f = f * 1.0000001 + (x & 7) as f64 * 1e-9;
+                    // (this thread alone writes it)
+                    steps.store(steps.load(Relaxed).wrapping_add(1), Relaxed);
                 }
                 (y.iter().fold(x, |a, b| a ^ b), f)
             }
-            let n = 2_000_000u64;
-            let want = mix(7, n);
+            let n = 20_000u64;
+            let steps = Arc::new(AtomicUsize::new(0));
+            let want = mix(7, n, &steps);
             let stop = Arc::new(AtomicBool::new(false));
+            let before = signals::stops_asked();
             // SAFETY: `gettid` takes no arguments.
-            let (s2, me) = (Arc::clone(&stop), unsafe { gettid() });
+            let (s2, its, me) = (Arc::clone(&stop), Arc::clone(&steps), unsafe { gettid() });
             let sender = std::thread::spawn(move || {
-                let mut k = 0u64;
+                let until = |done: &dyn Fn() -> bool| {
+                    let mut looks = 0u32;
+                    while !done() && !s2.load(SeqCst) {
+                        looks += 1;
+                        if looks % 1024 == 0 { std::thread::yield_now() } else { std::hint::spin_loop() }
+                    }
+                };
+                let mut sent = 0;
                 while !s2.load(SeqCst) {
                     send_tgkill(me, 15);
-                    k += 1;
+                    sent += 1;
+                    until(&|| signals::stops_asked() - before >= sent);
+                    let at = its.load(Relaxed);
+                    until(&|| its.load(Relaxed) != at);
                 }
-                k
+                sent
             });
-            let got = mix(7, n);
+            let start = Instant::now();
+            while signals::stops_asked() - before < SIGNALS && start.elapsed() < Duration::from_secs(5) {
+                assert_eq!(mix(7, n, &steps), want, "SIGTERM storm corrupted registers/computation");
+            }
             stop.store(true, SeqCst);
             let sent = sender.join().unwrap();
-            assert_eq!(got, want, "SIGTERM storm corrupted registers/computation");
-            assert!(sent > 0 && signals::stops_asked() > 0);
+            assert_eq!(signals::stops_asked() - before, sent, "a stop signal was lost or counted twice");
+            assert!(sent >= LEAST, "only {sent} stop signals in {:?}", start.elapsed());
+            // (two signals that wait together become one: only the computation tells)
+            let burst = std::thread::spawn(move || (0..BURST).for_each(|_| send_tgkill(me, 15)));
+            while !burst.is_finished() {
+                assert_eq!(mix(7, n, &steps), want, "a burst of SIGTERM corrupted registers/computation");
+            }
+            burst.join().unwrap();
+            assert!(signals::stops_asked() - before > sent, "no signal of the burst arrived");
             assert_eq!(signals::stops_from_outside(), 0);
         }
         "tracker-fast-wake" => {
