@@ -15,7 +15,7 @@ use crate::core::kv_cache::KvDtype;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
 use crate::engine::mem_report::MemReport;
 use crate::model_spec::{ModelFamily, ModelSpec, MuseGlimmerSpec};
-use crate::verified::{align_up, HbmCat};
+use crate::decisions::{align_up, HbmCat};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
@@ -68,7 +68,7 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
         unit: Unit::Layer,
         units,
         hidden: spec.hidden,
-        hidden_stride: crate::verified::nc_bf16_row(spec.hidden),
+        hidden_stride: crate::decisions::nc_bf16_row(spec.hidden),
         hidden_bf16: true,
         default_radar_unit: tapl::default_radar_unit(units, &attention),
         attention_units: attention,
@@ -89,7 +89,7 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
 /// `prefill_tile` rows (text decoder weights, SWA rings, global KV caches, RoPE tables, and
 /// scratch workspace).
 ///
-/// TODO(rusty-bends-overhaul): prove Muse Glimmer HBM accounting and SWA ring/global KV capacity
+/// TODO(proof #1217): prove Muse Glimmer HBM accounting and SWA ring/global KV capacity
 /// conservation when re-enabling Bend.
 pub fn hbm_plan_report(
     spec: &ModelSpec,
@@ -98,7 +98,7 @@ pub fn hbm_plan_report(
 ) -> Result<(MemReport, u64), String> {
     let mg = require_spec(spec)?;
     let elem_w = if spec.fp8_weights { 1u64 } else { 2u64 };
-    // TODO(rusty-bends-overhaul): full layers and rings charge K and V at their respective stored widths.
+    // TODO(proof #1217): full layers and rings charge K and V at their respective stored widths.
     let (k_elem, v_elem) = match spec.kv_dtype {
         KvDtype::KvBf16 => (2, if spec.fp8_values { 1 } else { 2 }),
         KvDtype::KvFp8 => (1, 1),
