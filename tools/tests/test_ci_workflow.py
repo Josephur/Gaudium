@@ -175,6 +175,13 @@ class WorkflowTests(unittest.TestCase):
         ]:
             with self.subTest(changed=changed):
                 self.assertEqual(starts(paths, changed), full)
+        # a deleted document must not wait for the full set either: a package without it cannot be built
+        copied = re.search(r"^for f in (.+); do cp -a", (ROOT / "packaging/build-packages.sh").read_text(), re.M)[1].split()
+        from_archive = re.search(r"-- kernels .*? docs (.+?) \\$", (ROOT / "packaging/package-release.sh").read_text(), re.M)[1].split()
+        self.assertLessEqual(set(from_archive), set(copied))
+        self.assertIn("README.md", from_archive)
+        for name in from_archive:
+            self.assertTrue((ROOT / name).is_file(), f"{name} is missing, and the packages need it")
         # A Rust source names a document it reads by a path upwards, a test of the tools from the root.
         sources = [(ROOT / "gaudium", "*.rs", r"\.\./((?:docs/[\w./-]+|README|AGENTS)\.\w+)"),
                    (ROOT / "tools", "test_*.py", r"(?:ROOT|TOOLS\.parent)\s*/\s*\"((?:docs/[\w./-]+|README|AGENTS)\.\w+)\"")]

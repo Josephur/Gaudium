@@ -17,9 +17,11 @@ name: CI
 
 on:
   pull_request:
-    # `closed` runs nothing. It stops the check of a pull request that was merged or closed: main checks the merged commit.
+    # `closed` runs nothing. It stops the running check of the pull request: main checks the merged commit.
     types: [opened, synchronize, reopened, ready_for_review, closed]
-    # Documents alone need no build. The ones named again below are read by tests of the full set.
+    # Documents alone need no build. The ones named again below are read by tests of the full set. That the documents
+    # the packages copy by name exist is a short check. The filter holds for every type: a pull request that turned
+    # into documents alone does not stop the run of its earlier code.
     paths:
       - "**"
       - "!docs/**"
