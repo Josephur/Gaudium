@@ -56,7 +56,7 @@ impl From<&str> for RequestError {
 /// more than `left` is refused with 431 having read at most `left` bytes of it, so a client can
 /// never make the server hold more than the head limit. Returns the bytes read (0 at the end of
 /// the stream).
-// TODO(rusty-bends-overhaul): the bytes read across one head never exceed HeadLimits::bytes, and a head that needs more is refused (431), never cut short and accepted.
+// TODO(proof #1217): the bytes read across one head never exceed HeadLimits::bytes, and a head that needs more is refused (431), never cut short and accepted.
 pub fn read_head_line(
     reader: &mut impl BufRead,
     line: &mut String,
@@ -88,7 +88,7 @@ pub fn read_head_line(
 /// lines before it: a line past `limits.lines` is a 431, and an obsolete folded line (RFC 9112
 /// section 5.2: one starting with a space or a tab, which continues the line before it) is a
 /// 400 rather than being dropped or read as a header of its own.
-// TODO(rusty-bends-overhaul): an accepted head has at most HeadLimits::lines header lines and none starts with SP or HTAB.
+// TODO(proof #1217): an accepted head has at most HeadLimits::lines header lines and none starts with SP or HTAB.
 pub fn check_header_line(line: &str, count: usize, limits: HeadLimits) -> Result<(), RequestError> {
     if line.starts_with([' ', '\t']) {
         return Err("obsolete line folding (a header line starting with a space or tab) is not \

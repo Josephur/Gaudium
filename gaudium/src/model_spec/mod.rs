@@ -49,7 +49,7 @@ impl ModelSpec {
 
     /// This model as the pooling file of its checkpoint `dir` says: with one it is an embedding
     /// model. The file names the mode (`pooling_mode`), or in older ones sets a flag for each.
-    // TODO(rusty-bends-overhaul): a mode this engine does not pool is refused, never replaced.
+    // TODO(proof #1217): a mode this engine does not pool is refused, never replaced.
     pub fn pooled_as(mut self, dir: &Path) -> Result<Self, SpecError> {
         let read = || parse_json(&fs::read_to_string(dir.join("1_Pooling/config.json")).ok()?).ok();
         let Some(file) = (!self.is_embedding).then(read).flatten() else {
@@ -139,7 +139,7 @@ impl ModelSpec {
     }
 
     /// Whether the routed experts of layer `l` run as FP8.
-    // TODO(rusty-bends-overhaul): the graph, the memory plan and the packed bytes of a layer all
+    // TODO(proof #1217): the graph, the memory plan and the packed bytes of a layer all
     // follow this one answer.
     pub fn fp8_experts_at(&self, l: usize) -> bool {
         self.has_fp8_moe() && !self.bf16_sites.contains(&format!("L{l}_me"))

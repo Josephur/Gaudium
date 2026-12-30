@@ -1,6 +1,6 @@
 //! One accepted client connection: plain HTTP or TLS on the same port.
 //!
-//! The first byte a client sends says which protocol it speaks (`verified/tls_listener.bend`,
+//! The first byte a client sends says which protocol it speaks (`gaudium/decisions/src/tls_listener.rs`,
 //! `ls_proto`): a TLS handshake record, or the first letter of an HTTP request line. Handlers
 //! read and write a [`Conn`] and do not know which of the two it is, except where the protocol
 //! decides what is sent: a plain-HTTP request may be sent to HTTPS (`ls_plain_act`), and a TLS
@@ -221,7 +221,7 @@ impl Conn {
     /// that left answers with a reset, which a later call sees.
     pub fn client_left(&self) -> bool {
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        // TODO(rusty-bends-overhaul): at most one probe is written, and none after the reply began
+        // TODO(proof #1217): at most one probe is written, and none after the reply began
         if *written == Written::Nothing && self.interim && self.peer_closed() && !self.dead() {
             *written = Written::Probe;
             let line = b"HTTP/1.1 100 Continue\r\n\r\n";

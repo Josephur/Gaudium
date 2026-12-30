@@ -580,7 +580,7 @@ pub(crate) fn enqueue_head_weights<'env>(
 /// Streams a large BF16 `[out_rows, in_cols]` tensor (e.g., `output.weight`) into Gaudi 2
 /// `fp8_143` + per-row BF16 scales directly through `direct_load::Pool::pack` in 256-row chunks
 /// across worker threads with zero multi-gigabyte host Vec allocation.
-// TODO(rusty-bends-overhaul): chunk offsets and byte lengths divide out_rows cleanly by 128-row
+// TODO(proof #1217): chunk offsets and byte lengths divide out_rows cleanly by 128-row
 // units, match planned HBM slice lengths, and pack identically to `pack_bf16_to_fp8_with_qscale`.
 #[allow(clippy::too_many_arguments)]
 fn enqueue_tensor_fp8_streamed<'env>(

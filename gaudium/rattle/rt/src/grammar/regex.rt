@@ -103,7 +103,7 @@ fn automata(patterns: &Slices, nfa: &mut Nfa, ends: &mut Vec<(u32, u32)>) -> Res
 
 /// As `regex::compile`. `next` gets 256 states for each state of the automaton, `NONE` for none, and `accept` whether
 /// the string may end there.
-// TODO(rusty-bends-overhaul): every state that is written is NONE or below the number of states, and leads to one
+// TODO(proof #1217): every state that is written is NONE or below the number of states, and leads to one
 // where the string may end.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_grammar_regex(

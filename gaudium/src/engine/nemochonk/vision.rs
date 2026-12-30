@@ -137,7 +137,7 @@ pub fn vision_spec_from_dir(dir: &Path) -> Result<VisionSpec, String> {
 /// 3. If a smaller planned tower capped `max_pixels` below `height * width`, shrink the merged
 ///    tile grid `(ht, wt)` proportionally while keeping `ht >= 1, wt >= 1` and
 ///    `(ht * unit) * (wt * unit) <= max_pixels`.
-// TODO(rusty-bends-overhaul): prove height and width are positive multiples of unit, <= max_side
+// TODO(proof #1217): prove height and width are positive multiples of unit, <= max_side
 // when max_side is a multiple of unit, and height * width <= max(max_pixels, unit * unit).
 pub fn pixtral_target_size(
     width: usize,
@@ -457,7 +457,7 @@ pub fn decode_prepared_rows_f32(img: &PreparedImage, mean: [f64; 3], std: [f64; 
 /// Adjacent unexpanded `[IMG][IMG]` placeholders (no separator token in Mistral v15) are each
 /// expanded as separate images; an already-expanded grid followed by `break_id`/`end_id` is
 /// verified against `grids[k]` and kept verbatim.
-// TODO(rusty-bends-overhaul): prove emitted image_token_id count equals sum(ht * wt) and total
+// TODO(proof #1217): prove emitted image_token_id count equals sum(ht * wt) and total
 // image grid tokens equal sum(ht * (wt + 1)).
 pub fn expand_pixtral_ids(
     ids: &[i32],
@@ -556,7 +556,7 @@ pub fn expand_pixtral_ids(
 /// [IMG] * wt + [IMG_END]` grid structure for every image.
 ///
 /// Returns one position per merged vision token (`out.len() == sum(im.n_tokens())`).
-// TODO(rusty-bends-overhaul): prove returned positions are strictly increasing, every position
+// TODO(proof #1217): prove returned positions are strictly increasing, every position
 // holds `vs.image_token_id`, no other prompt position holds `vs.image_token_id`, and
 // `out.len() == images.iter().map(PreparedImage::n_tokens).sum::<usize>()`.
 pub fn pixtral_image_positions(
@@ -679,7 +679,7 @@ pub fn rope_2d_interleaved(
 /// Channel-major `m x m` spatial unfold (`F.unfold(kernel_size=m, stride=m)`): turns raster patch
 /// rows `[grid_h * grid_w, hidden]` into `[tokens, hidden * m * m]` where channel `d` is outermost
 /// and `(dr, dc)` within each `m x m` tile is innermost (`d * m^2 + dr * m + dc`).
-// TODO(rusty-bends-overhaul): prove output length is (grid_h / merge) * (grid_w / merge) * hidden * merge * merge
+// TODO(proof #1217): prove output length is (grid_h / merge) * (grid_w / merge) * hidden * merge * merge
 // and every input patch element appears exactly once.
 pub fn channel_major_merge<T: Copy + Default + Send + Sync>(
     rows: &[T],

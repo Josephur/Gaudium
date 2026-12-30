@@ -73,7 +73,7 @@ impl LaneLaunches {
 
     /// The lane read on: `rows` tokens of the prompt are in its context, `cached` of them from a
     /// held prefix. Gives a stream that asked for prefill progress its next chunk.
-    // TODO(rusty-bends-overhaul): the position never goes back, also where a prompt is read again
+    // TODO(proof #1217): the position never goes back, also where a prompt is read again
     // from its start, and none comes behind the first token.
     pub fn prompt_read(&mut self, rows: u64, cached: u64) -> Option<LaunchEvent> {
         if self.first.is_none() {
@@ -145,7 +145,7 @@ impl LaneLaunches {
         let Some(last) = self.log.last() else { return };
         // Same window as live_report: retain the last sample at or before
         // the five-second boundary, with at most 4096 endpoints including it.
-        // TODO(rusty-bends-overhaul): include each complete step after the left endpoint once.
+        // TODO(proof #1217): include each complete step after the left endpoint once.
         let end = last.decode_ms;
         let start = self
             .log

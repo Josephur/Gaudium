@@ -136,7 +136,7 @@ impl SharedWidth {
     /// `plain` rows. Drafts stop where they are clearly worth less than those steps by the time and the
     /// tokens of the last rounds, and are tried again: soon at first and for other requests, in the end as
     /// often as [`LanePace`] tries a slower way.
-    // TODO(rusty-bends-overhaul): drafts that stopped are tried again after a bounded time, and once they
+    // TODO(proof #1217): drafts that stopped are tried again after a bounded time, and once they
     // are taken up they stay for `LanePace::TRIAL` rounds at least.
     pub fn drafts(&mut self, plain: usize, lanes: &[usize]) -> bool {
         let Some((_, old)) = self.plain_ms(plain, lanes.len()) else { return false };
@@ -187,7 +187,7 @@ impl SharedWidth {
 
     /// The step to take of `options`, by its rows a lane, and the rows in use of each of `lanes`. A
     /// step not timed yet, or not for long, is taken to be timed.
-    // TODO(rusty-bends-overhaul): the result is one of the options (`None` only if there is none), and
+    // TODO(proof #1217): the result is one of the options (`None` only if there is none), and
     // each lane has between the rows it needs and the most it may have, no more than the step has.
     pub fn choose(&self, options: &[usize], lanes: &[LaneShare]) -> Option<(usize, Vec<usize>)> {
         let least = |rows: usize| -> Vec<usize> { lanes.iter().map(|l| l.least.min(l.most(rows)).max(1)).collect() };

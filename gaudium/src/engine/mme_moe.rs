@@ -15,7 +15,7 @@ use crate::engine::direct_experts::Pass;
 use crate::mme::layout as fw;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, NodeId, TensorId};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// Maximum batch width `T` lowered through BF16 Wave MME (`T <= 64`).
 ///
@@ -181,7 +181,7 @@ pub fn mme_wave_bf16_eligible(
     let is_spilled = spec.moe_slots.spill(spec.n_experts).is_some();
     let is_packed = !matches!(spec.moe_slots.pack, v::MpPlan::MpPlain);
     let is_ar = spec.autoround_plan.is_some();
-    // TODO(rusty-bends-overhaul): pass routed-expert FP8 flag explicitly into mw_bf16_eligible
+    // TODO(proof #1217): pass routed-expert FP8 flag explicitly into mw_bf16_eligible
     v::mw_bf16_eligible(
         has_mme_fw,
         spec.moe_routed,
@@ -249,7 +249,7 @@ pub fn mme_wave_fp8_eligible(
     let is_spilled = spec.moe_slots.spill(spec.n_experts).is_some();
     let is_packed = !matches!(spec.moe_slots.pack, v::MpPlan::MpPlain);
     let is_ar = spec.autoround_plan.is_some();
-    // TODO(rusty-bends-overhaul): pass routed-expert FP8 flag explicitly into mw_fp8_eligible
+    // TODO(proof #1217): pass routed-expert FP8 flag explicitly into mw_fp8_eligible
     v::mw_fp8_eligible(
         has_mme_fw,
         spec.moe_routed,
@@ -329,7 +329,7 @@ pub(crate) struct DirectGrouped {
 }
 
 impl DirectGrouped {
-    // TODO(rusty-bends-overhaul): with K = 8, NE = 256 and C rows a slot the lists hold
+    // TODO(proof #1217): with K = 8, NE = 256 and C rows a slot the lists hold
     //   max_{1 <= D <= 256} (D + floor((8T - D)/C)) slots, within the grouping program's own
     //   limit; any other (T, K, NE) is refused before a graph or the card is touched.
     pub(crate) fn new(pass: Pass) -> Result<Self, String> {

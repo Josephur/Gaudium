@@ -10,7 +10,7 @@
 
 use crate::json::JsonValue;
 use crate::sampler_penalty::{Bias, Penalties, TokenMask};
-use crate::verified;
+use crate::decisions;
 
 /// `presence_penalty` and `frequency_penalty` accept `-LIMIT..=LIMIT`.
 pub const PRESENCE_FREQUENCY_LIMIT: f64 = 2.0;
@@ -65,7 +65,7 @@ pub fn parse(val: &JsonValue, vocab: u64) -> Result<Penalties, String> {
                     .trim()
                     .parse()
                     .map_err(|_| format!("'logit_bias' keys must be token ids, got '{k}'"))?;
-                if !verified::pen_token_in_vocab(id, vocab) {
+                if !decisions::pen_token_in_vocab(id, vocab) {
                     return Err(format!(
                         "'logit_bias' names token {id}, outside the model's vocabulary of {vocab}"
                     ));
@@ -89,7 +89,7 @@ pub fn parse(val: &JsonValue, vocab: u64) -> Result<Penalties, String> {
                 ));
             }
             p.bias = TokenMask::new(out);
-            if !verified::pen_bans_leave_tokens(p.bias.banned(), vocab) {
+            if !decisions::pen_bans_leave_tokens(p.bias.banned(), vocab) {
                 return Err("'logit_bias' bans every token of the vocabulary".into());
             }
         }
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn banning_every_token_of_a_padded_row_is_refused() {
         // 4 tokenizer tokens in a row padded to 8: the ids a request may emit are the 4 tokens
-        let vocab = verified::pen_emit_vocab(8, 4);
+        let vocab = decisions::pen_emit_vocab(8, 4);
         let all: Vec<String> = (0..4).map(|i| format!("\"{i}\":-100")).collect();
         let v = parse_json(&format!("{{\"logit_bias\":{{{}}}}}", all.join(","))).unwrap();
         assert!(parse(&v, vocab).is_err());

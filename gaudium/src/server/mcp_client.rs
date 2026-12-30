@@ -8,13 +8,13 @@
 //! a bearer header only; it is never logged, and no message of this module repeats it.
 //!
 //! How many pages of a tool list are read, how many calls a request makes, and how much of a
-//! result goes back into the prompt are verified decisions (`verified/server_tools.bend`).
+//! result goes back into the prompt are verified decisions (`gaudium/decisions/src/server_tools.rs`).
 
 use super::proxy::{Caller, Fetched, McpProxy};
 use super::tool_loop::{ServerTools, ToolOutput};
 use crate::core::proxy::Method;
 use crate::json::{parse_json, parse_json_bytes, JsonValue};
-use crate::verified::{sv_list_more, sv_result_keep};
+use crate::decisions::{sv_list_more, sv_result_keep};
 
 /// The protocol revision this client asks for first.
 const PROTOCOL: &str = "2025-06-18";

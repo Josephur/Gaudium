@@ -47,7 +47,7 @@ fn element(text: &[u8], base: usize, at: usize, open: &[u8], close: &[u8]) -> Op
 }
 
 /// Writes the calls of `raw` in their order, and gives how many there are with their parameters.
-// TODO(rusty-bends-overhaul): each place lies in `raw` and begins and ends between two characters.
+// TODO(proof #1217): each place lies in `raw` and begins and ends between two characters.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reply_invokes(raw: &[u8], out: &mut [Tag]) -> usize {
     let mut n = 0usize;

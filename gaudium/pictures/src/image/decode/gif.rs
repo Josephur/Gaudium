@@ -112,7 +112,7 @@ fn colours(table: &[u8]) -> Option<&[u8]> {
 gaudium_both::same_bits_by_eq!(Screen<'_>, Frame<'_>);
 
 /// The header of a file, read by the language that `GAUDIUM_RATTLE` names.
-// TODO(rusty-bends-overhaul): the global colour table and the first block lie inside the file (`gr_gif_screen` in
+// TODO(proof #1217): the global colour table and the first block lie inside the file (`gr_gif_screen` in
 // gaudium/rattle/rt/src/media/gif.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn read_screen(bytes: &[u8]) -> Result<Screen<'_>, String> {
@@ -278,7 +278,7 @@ fn next_frame(bytes: &[u8], mut pos: usize, first: bool) -> Option<Frame<'_>> {
 /// The next image of the file, found by the language that `GAUDIUM_RATTLE` names. `from` is the
 /// first block of the file, or with `behind` the pixel data of the image before, which is
 /// stepped over first.
-// TODO(rusty-bends-overhaul): a found frame's colour table and first data byte lie inside the file, and the walk
+// TODO(proof #1217): a found frame's colour table and first data byte lie inside the file, and the walk
 // ends on every input (`gr_gif_frame` in gaudium/rattle/rt/src/media/gif.rt proves both of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn frame_at(bytes: &[u8], from: usize, behind: bool) -> Option<Frame<'_>> {

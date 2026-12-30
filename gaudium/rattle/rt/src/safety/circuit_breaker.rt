@@ -1,6 +1,6 @@
 //! The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats
 //! itself is a loop, and what the guard of a request does about either. One step at a time as the Rust functions
-//! (`cb_*` of `gaudium_base::verified`), the guard as a whole table, and a reply as a whole run.
+//! (`cb_*` of `gaudium_base::decisions`), the guard as a whole table, and a reply as a whole run.
 #![dialect(Rust)]
 use super::{num, product, Num};
 

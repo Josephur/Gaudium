@@ -43,7 +43,7 @@ impl Rotation {
     }
 
     /// The card that reads `block`. `block == blocks` stands for what follows the last one.
-    // TODO(rusty-bends-overhaul): two blocks fewer than `cards` apart have different cards, and what
+    // TODO(proof #1217): two blocks fewer than `cards` apart have different cards, and what
     // follows the last block is card 0's.
     pub fn owner(self, block: usize) -> usize {
         // (counted from the end, so that the last card hands over to card 0)
@@ -52,7 +52,7 @@ impl Rotation {
 
     /// The blocks whose rows arrive at the card of `block` just before it reads that one: all since
     /// its own last one.
-    // TODO(rusty-bends-overhaul): over all blocks of a card and what follows the last, each block of
+    // TODO(proof #1217): over all blocks of a card and what follows the last, each block of
     // another card before them is named once.
     pub fn arriving(self, block: usize) -> Range<usize> {
         (block + 1).saturating_sub(self.cards)..block
@@ -94,7 +94,7 @@ pub struct Move {
 
 /// The moves from a block with these `launches` to one with those of `next`, which are the same where all
 /// blocks are alike. Things that leave and arrive together are one move. What no launch writes is refused.
-// TODO(rusty-bends-overhaul): every carried thing is in one move, no launch behind `after` writes it
+// TODO(proof #1217): every carried thing is in one move, no launch behind `after` writes it
 // and none of `next` in front of `before` reads it.
 pub fn moves(launches: &[Uses], next: &[Uses], carried: &[Carried]) -> Result<Vec<Move>, String> {
     let meets = |all: &[Range<u64>], one: &Range<u64>| all.iter().any(|r| r.start < one.end && one.start < r.end);
@@ -103,7 +103,7 @@ pub fn moves(launches: &[Uses], next: &[Uses], carried: &[Carried]) -> Result<Ve
         let after = launches.iter().rposition(|[_, writes]| meets(writes, &c.from));
         let after = after.ok_or_else(|| format!("no launch of a block writes what goes on from {:#x}", c.from.start))?;
         // (a ring of which a launch writes some rows before one reads it has to be there in front of the first)
-        // TODO(rusty-bends-overhaul): what arrives lands on nothing the block has written.
+        // TODO(proof #1217): what arrives lands on nothing the block has written.
         let before = next.iter().position(|[reads, writes]| meets(reads, &c.to) || c.goes == Goes::Next && meets(writes, &c.to));
         let before = before.unwrap_or(next.len());
         match out.iter_mut().find(|m| (m.goes, m.after, m.before) == (c.goes, after, before)) {
@@ -142,7 +142,7 @@ pub struct Shape {
 
 impl Shape {
     /// Where the places of one block of a card lie, and how long they are together.
-    // TODO(rusty-bends-overhaul): places are page aligned and disjoint.
+    // TODO(proof #1217): places are page aligned and disjoint.
     fn offsets(&self) -> (Vec<usize>, usize) {
         let (mut offsets, mut at) = (Vec::with_capacity(self.places.len()), 0);
         for n in &self.places {
@@ -359,7 +359,7 @@ impl Board {
 
     /// The card that goes on alone decides, before it hands on anything of its own `block`, that it also
     /// reads all behind that one. The others are free then.
-    // TODO(rusty-bends-overhaul): every block is read by one card whose earlier blocks were all read: no
+    // TODO(proof #1217): every block is read by one card whose earlier blocks were all read: no
     // other card has begun one behind `block`, as that needs what `block` leaves.
     pub fn end_behind(&self, block: usize) {
         debug_assert_eq!(self.turn(), 0);
@@ -434,7 +434,7 @@ impl Board {
     /// All cards begin to read the same prompt in the same way, which `print` stands for, and `home` goes
     /// on behind its blocks. None starts before all are here and agree. `false`: a card does not read
     /// this one ([`Self::pass`]), so no card may. `limit`: how long the others may take to come.
-    // TODO(rusty-bends-overhaul): behind this no card needs a thing of an earlier prompt any more, no
+    // TODO(proof #1217): behind this no card needs a thing of an earlier prompt any more, no
     // card launches with another decision than the others, and all get the same answer.
     pub fn begin(&self, print: u64, home: usize, limit: Duration) -> Result<bool, String> {
         if home >= self.cards() {
@@ -448,7 +448,7 @@ impl Board {
         for card in 0..self.cards() {
             self.wait(Some(card), limit, || format!("card {card} to begin prompt {prompt}"), || self.here(card).load(Ordering::Acquire) >= prompt)?;
             let print = self.print(card, prompt).load(Ordering::Acquire);
-            // TODO(rusty-bends-overhaul): a print that is compared is that of this prompt: its card writes
+            // TODO(proof #1217): a print that is compared is that of this prompt: its card writes
             // over it only after it was at the prompt `PRINTS - 1` behind this one.
             if self.here(card).load(Ordering::Acquire) >= prompt + PRINTS as u64 - 1 {
                 self.stop();
@@ -484,7 +484,7 @@ impl Board {
     }
 
     /// `(index of its first word, offset of its bytes)` of place `place` for `block` of `card`.
-    // TODO(rusty-bends-overhaul): two places of different cards, moves or neighbouring blocks of one
+    // TODO(proof #1217): two places of different cards, moves or neighbouring blocks of one
     // card share no byte.
     fn place(&self, card: usize, block: usize, place: usize) -> (usize, usize) {
         let kept = block / self.cards() % KEPT;
@@ -495,7 +495,7 @@ impl Board {
     /// Puts what `block` of this card leaves at `place`. `fill` writes all of its bytes.
     pub fn post(&self, block: usize, place: usize, fill: impl FnOnce(&mut [u8]) -> Result<(), String>) -> Result<(), String> {
         let bytes = *self.shape.places.get(place).ok_or("no such place on the board")?;
-        // TODO(rusty-bends-overhaul): the block written over here is KEPT rounds old. A card that is past
+        // TODO(proof #1217): the block written over here is KEPT rounds old. A card that is past
         // any later block has taken what it needed of it.
         if let Some(old) = block.checked_sub(KEPT * self.cards()) {
             for card in (0..self.cards()).filter(|&c| c != self.card) {

@@ -178,7 +178,7 @@ impl TensorShardSpec {
     /// Validates that `world_size` divides this tensor cleanly, computing the local per-card
     /// extent and byte count, or returning a clear pre-open refusal naming the tensor, dimension,
     /// alignment, and supported card counts in `1..=8`.
-    // TODO(rusty-bends-overhaul): every accepted `TensorShardSlice` partitions `total_bytes`
+    // TODO(proof #1217): every accepted `TensorShardSlice` partitions `total_bytes`
     // evenly across `world_size` cards with `local_extent % tile_align == 0` (when `world_size > 1`).
     pub fn check_divisible(
         &self,
@@ -293,7 +293,7 @@ impl ResidualContract {
     }
 
     /// Bytes of one token's residual streams (`num_streams * hidden_size * elem_bytes`).
-    // TODO(rusty-bends-overhaul): bytes_per_row == num_streams * hidden_size * elem_bytes without overflow.
+    // TODO(proof #1217): bytes_per_row == num_streams * hidden_size * elem_bytes without overflow.
     pub fn bytes_per_row(&self) -> Result<u64, String> {
         u64::from(self.num_streams)
             .checked_mul(u64::from(self.hidden_size))
@@ -302,7 +302,7 @@ impl ResidualContract {
     }
 
     /// Bytes of `rows` contiguous token residual streams.
-    // TODO(rusty-bends-overhaul): bytes_for_rows(r) == r * bytes_per_row() without overflow.
+    // TODO(proof #1217): bytes_for_rows(r) == r * bytes_per_row() without overflow.
     pub fn bytes_for_rows(&self, rows: u32) -> Result<u64, String> {
         self.bytes_per_row()?
             .checked_mul(u64::from(rows))
@@ -340,7 +340,7 @@ pub struct BlockBytes {
 impl BlockBytes {
     /// Total resident HBM bytes owned exclusively by this block for `lanes` lanes and `prefix_slots`
     /// prefix slots (weights + per-lane state/KV + prefix slots + route tables).
-    // TODO(rusty-bends-overhaul): resident_hbm accounts for weights, lanes*(kv+state), prefix_slots, and routes with checked arithmetic.
+    // TODO(proof #1217): resident_hbm accounts for weights, lanes*(kv+state), prefix_slots, and routes with checked arithmetic.
     pub fn resident_hbm(&self, lanes: usize, prefix_slots: usize) -> Result<u64, String> {
         let per_lane = self
             .kv_cache_per_lane

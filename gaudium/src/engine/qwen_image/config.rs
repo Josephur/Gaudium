@@ -107,7 +107,7 @@ impl Schedule {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every accepted schedule descends strictly from one to zero, once.
+    // TODO(proof #1217): every accepted schedule descends strictly from one to zero, once.
     pub fn grid(&self, tokens: usize, steps: Option<usize>) -> Result<Vec<f32>> {
         let n = steps.unwrap_or(self.steps());
         let mut grid = match self {

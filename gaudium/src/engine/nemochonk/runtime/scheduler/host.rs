@@ -48,7 +48,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    // TODO(rusty-bends-overhaul): equal keys require the same checkpoint, resolved formats, layout version and ordered stages.
+    // TODO(proof #1217): equal keys require the same checkpoint, resolved formats, layout version and ordered stages.
     pub(crate) fn new(
         shared: Option<Arc<SharedCache>>,
         disk: Option<&Config>,
@@ -157,7 +157,7 @@ impl Host {
         )
     }
 
-    // TODO(rusty-bends-overhaul): a disk-only operation can admit staging but cannot retain a RAM entry.
+    // TODO(proof #1217): a disk-only operation can admit staging but cannot retain a RAM entry.
     fn cache(&self) -> Arc<SharedCache> {
         self.shared
             .clone()
@@ -212,7 +212,7 @@ impl Link<'_> {
             })
             .map_err(|_| format!("stage {rank} stopped during prefix copy"))?;
         match rx.recv_timeout(std::time::Duration::from_secs(120)) {
-            // TODO(rusty-bends-overhaul): a rank may acknowledge only its own frame in this snapshot.
+            // TODO(proof #1217): a rank may acknowledge only its own frame in this snapshot.
             Ok(WorkerReply::Prefix {
                 step_seq: seq,
                 epoch: saved,
@@ -261,7 +261,7 @@ enum Restore {
 }
 
 impl Link<'_> {
-    // TODO(rusty-bends-overhaul): each rank contributes one nonempty extent, and row bytes are a subset.
+    // TODO(proof #1217): each rank contributes one nonempty extent, and row bytes are a subset.
     fn measure(
         &mut self,
         epoch: u64,
@@ -295,7 +295,7 @@ impl Link<'_> {
 }
 
 impl Layout {
-    // TODO(rusty-bends-overhaul): the row block and directory are admitted together and published only after a complete copy.
+    // TODO(proof #1217): the row block and directory are admitted together and published only after a complete copy.
     fn capture(
         &self,
         store: &mut HostCache,
@@ -365,7 +365,7 @@ impl Layout {
 }
 
 impl Host {
-    // TODO(rusty-bends-overhaul): one extra whole-tile snapshot stays below the configured save row and the incoming length.
+    // TODO(proof #1217): one extra whole-tile snapshot stays below the configured save row and the incoming length.
     pub(super) fn boundary(&self, len: usize) -> Option<usize> {
         let tile = self.tile as usize;
         let last = self.anchor(len, true)?;
@@ -373,7 +373,7 @@ impl Host {
         (pos > 0).then_some(pos)
     }
 
-    // TODO(rusty-bends-overhaul): a failed or incomplete stage never publishes a cache entry.
+    // TODO(proof #1217): a failed or incomplete stage never publishes a cache entry.
     pub(super) fn save(
         &mut self,
         link: &mut Link<'_>,
@@ -545,7 +545,7 @@ impl Host {
                 } else {
                     fresh(body)
                 };
-                // TODO(rusty-bends-overhaul): cancellation observed during a card READ
+                // TODO(proof #1217): cancellation observed during a card READ
                 // still lets every transfer error reach the session's drain path.
                 if stopped {
                     return Ok(false);
@@ -588,7 +588,7 @@ impl Host {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): exact tokens, the image key and every stage extent agree before reuse.
+    // TODO(proof #1217): exact tokens, the image key and every stage extent agree before reuse.
     fn restore(
         &mut self,
         link: &mut Link<'_>,
@@ -605,7 +605,7 @@ impl Host {
         let start = Instant::now();
         let mut limit = prompt.len();
         let mut discard = false;
-        // TODO(rusty-bends-overhaul): each retry strictly shortens the disk search. A partial upload invalidates the old lane until a full replacement.
+        // TODO(proof #1217): each retry strictly shortens the disk search. A partial upload invalidates the old lane until a full replacement.
         loop {
             let local = if discard { 0 } else { local };
             let ram = store
@@ -664,7 +664,7 @@ impl Host {
             let result = self.import(
                 link, job, local, report, &shared, &mut store, candidate, start,
             );
-            // TODO(rusty-bends-overhaul): a promoted file is invisible outside this lock until every rank has acknowledged the import.
+            // TODO(proof #1217): a promoted file is invisible outside this lock until every rank has acknowledged the import.
             if !matches!(result, Ok(Restore::Hit(..))) {
                 if let Some(id) = promotion {
                     store.fail(id);
@@ -763,7 +763,7 @@ impl Host {
         };
         // The same four-frame allowance covers two locked windows, the
         // worker's input frame and the copy thread's stack and framing.
-        // TODO(rusty-bends-overhaul): the live admission covers the hidden tail plus all transient frames.
+        // TODO(proof #1217): the live admission covers the hidden tail plus all transient frames.
         let Some(mut leave) = staging
             .checked_add(hidden)
             .and_then(|n| store.snapshot_staging(n))
@@ -909,7 +909,7 @@ impl PrefixTracker {
                 return Ok((PrefixMatch::PromptCheckpoint { reused }, gap, Some(r)));
             }
             if matches!(restored, Restore::Discard) || job.cancel.load(Ordering::Relaxed) {
-                // TODO(rusty-bends-overhaul): a partial stream invalidates every old checkpoint and forces ResetLane before any compute.
+                // TODO(proof #1217): a partial stream invalidates every old checkpoint and forces ResetLane before any compute.
                 r.tier = Tier::Prefilled;
                 self.clear_lane(lane);
                 return Ok((PrefixMatch::None, Vec::new(), Some(r)));

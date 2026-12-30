@@ -136,7 +136,7 @@ impl<'a> Gemma4Packer<'a> {
     }
 
     /// Refuses an FP8 checkpoint with a matrix this packer cannot read. Reads no weight.
-    // TODO(rusty-bends-overhaul): every matrix of a layer that a load packs is one of these.
+    // TODO(proof #1217): every matrix of a layer that a load packs is one of these.
     pub(crate) fn check_matrices(&self) -> Result<(), String> {
         const MATRICES: [&str; 9] = ["W_qg", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down", "W_pg", "W_pp"];
         let layers = (0..self.dims.n_layers).flat_map(|l| MATRICES.map(|m| format!("L{l}_{m}")));

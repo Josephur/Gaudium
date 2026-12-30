@@ -90,7 +90,7 @@ impl Queue {
         Some(Self { to, left_out })
     }
 
-    // TODO(rusty-bends-overhaul): returns without waiting, and a line is written or counted as left out.
+    // TODO(proof #1217): returns without waiting, and a line is written or counted as left out.
     fn line(&self, words: Arguments) {
         if self.to.try_send(Said::Line(words.to_string())).is_err() {
             self.left_out.fetch_add(1, Ordering::Relaxed);

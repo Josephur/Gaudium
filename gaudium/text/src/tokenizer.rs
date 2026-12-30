@@ -471,7 +471,7 @@ impl FallbackCuts {
     const SPACE: u8 = 1;
     const LINE: u8 = 2;
 
-    // TODO(rusty-bends-overhaul): each side of a cut starts as one known character
+    // TODO(proof #1217): each side of a cut starts as one known character
     // token and no merge can join the two, even via longer operands.
     fn new(vocab: &HashMap<String, i32>, pieces: &[String], flags: &[u8]) -> Option<Self> {
         // An id with two spellings would break the concatenation argument.
@@ -875,7 +875,7 @@ impl Tokenizer {
     /// [`Self::encode`] with special tokens, except in the byte ranges `plain` (in order,
     /// disjoint): no added token is read there or across their edge, and their characters join the
     /// ordinary text around them.
-    // TODO(rusty-bends-overhaul): no emitted added token covers a byte of a plain range, and with
+    // TODO(proof #1217): no emitted added token covers a byte of a plain range, and with
     // no range every id is that of `encode`.
     pub fn encode_around(&self, text: &str, plain: &[std::ops::Range<usize>]) -> Vec<i32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);

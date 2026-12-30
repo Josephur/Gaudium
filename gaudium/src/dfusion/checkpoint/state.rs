@@ -175,7 +175,7 @@ impl State {
         self.promotions = self.promotions.saturating_add(1);
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): neither automatic nor requested rollback
+    // TODO(proof #1217): neither automatic nor requested rollback
     // can change a locked head's rank or consume an ineligible backup.
     pub fn rollback_changes_locked_rank(&self) -> bool {
         self.lock == Lock::Fixed

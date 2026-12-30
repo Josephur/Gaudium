@@ -17,7 +17,7 @@ pub(crate) struct Store {
 }
 
 impl Drop for Store {
-    // TODO(rusty-bends-overhaul): a checkpoint is locked exactly as long as its store lives.
+    // TODO(proof #1217): a checkpoint is locked exactly as long as its store lives.
     fn drop(&mut self) {
         // The lock belongs to the open file, which a process started by another thread shares
         // until it runs its program: closing ours would leave the checkpoint locked until then.
@@ -93,7 +93,7 @@ fn persist(path: &Path, bytes: &[u8], exclusive: bool) -> Result<(), String> {
         return Err(format!("DFusion write {}: {e}", path.display()));
     }
 
-    // TODO(rusty-bends-overhaul): once the destination is published, cleanup cannot undo it.
+    // TODO(proof #1217): once the destination is published, cleanup cannot undo it.
     if exclusive {
         after_publish(path, "temporary cleanup failed", || fs::remove_file(&tmp));
     }

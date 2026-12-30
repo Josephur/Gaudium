@@ -17,7 +17,7 @@ use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
 use crate::vision::host_vit::{gemm_bf16_linear, host_vision_threads, layer_norm_rows, LayerNormWeights, PackedLinear};
 use crate::vision::{PreparedImage, VisionSpec};
-use crate::verified::VisDevice;
+use crate::decisions::VisDevice;
 use g2cf_exec::runtime::dag::DagSession;
 use std::{path::Path, sync::Arc};
 
@@ -41,7 +41,7 @@ pub(crate) struct Images {
 /// How the encoder of a load holds what it works on. `keeps`: whether a load that does so keeps a prompt
 /// position on every lane. The encoder lends its largest buffers only where nothing would be kept
 /// otherwise: every other load stays as it is, and its pictures cost no more.
-// TODO(rusty-bends-overhaul): a load that keeps a prompt with `Hold::Own` has it, and one with `Hold::Lent`
+// TODO(proof #1217): a load that keeps a prompt with `Hold::Own` has it, and one with `Hold::Lent`
 // keeps a prompt that it would not keep otherwise.
 pub(super) fn hold(keeps: impl Fn(Hold) -> bool) -> Hold {
     if !keeps(Hold::Own) && keeps(Hold::Lent) { Hold::Lent } else { Hold::Own }
@@ -51,7 +51,7 @@ impl Images {
     /// Host memory of [`CardVision::load`]: [`Front`] stays in host memory, while the adapter
     /// projections stay alive beside one layer at a time, its padded upload buffer, or the zero
     /// and rotation tables written during [`DirectVit::load`].
-    // TODO(rusty-bends-overhaul): keeps covers Front and scratch covers every transient host
+    // TODO(proof #1217): keeps covers Front and scratch covers every transient host
     // buffer alive at one moment during CardVision::load.
     pub(super) fn host_stage(&self) -> crate::hostmem::Stage {
         let (d, t) = (&self.dims, &self.tower);
@@ -98,7 +98,7 @@ impl Images {
     }
 
     /// What a load of `cfg` takes of images (`None`: none).
-    // TODO(rusty-bends-overhaul): a load that takes images has an encoder for the largest one it admits.
+    // TODO(proof #1217): a load that takes images has an encoder for the largest one it admits.
     pub(super) fn of(cfg: &EngineConfig) -> Reply<Option<Self>> {
         if cfg.vision_max_patches == 0 {
             return Ok(None);
@@ -172,7 +172,7 @@ struct Front {
 impl Front {
     /// Host memory [`Self::load`] keeps for the lifetime of the vision tower: the packed patch
     /// projection, the f32 position table, the class embedding and the pre-layer norm.
-    // TODO(rusty-bends-overhaul): bytes covers every heap buffer held by Front.
+    // TODO(proof #1217): bytes covers every heap buffer held by Front.
     fn bytes(d: &IkvDims) -> u64 {
         PackedLinear::bytes_of(d.hid, d.row_len())
             .saturating_add(d.grid.saturating_mul(d.grid).saturating_mul(d.hid).saturating_mul(4))
@@ -330,7 +330,7 @@ impl Pictures {
     }
 
     /// The request of lane `lane` with this `prompt` begins, with the images the lane was brought.
-    // TODO(rusty-bends-overhaul): every placeholder of the prompt is a row of exactly one image, and a
+    // TODO(proof #1217): every placeholder of the prompt is a row of exactly one image, and a
     // request without images leaves none of an earlier one in place.
     pub(super) fn begin(&mut self, lane: usize, prompt: &[i32]) -> Reply<()> {
         let (pads, marks) = (self.images.spec.pads(), &mut self.marks[lane]);
@@ -343,7 +343,7 @@ impl Pictures {
     }
 
     /// What the rows of lane `lane`'s prompt hold beside its tokens: the mark of its dose, then its pictures.
-    // TODO(rusty-bends-overhaul): two requests with equal marks have an equal dose and equal pictures at
+    // TODO(proof #1217): two requests with equal marks have an equal dose and equal pictures at
     // equal rows, so no prompt goes on from rows that were read with another picture or another dose.
     pub(super) fn beside(own: Option<&Self>, lane: usize, dose: Option<ImageId>) -> Vec<ImageId> {
         dose.into_iter().chain(own.into_iter().flat_map(|p| p.marks[lane].iter().copied())).collect()
@@ -386,7 +386,7 @@ pub(crate) mod tests {
     /// The encoder lends its buffers where a load keeps a prompt by that alone. Four lanes of 262,144
     /// positions with drafts and FP8 experts keep one without that, and do it on a card with less room;
     /// loads that keep one anyway, or none either way, have the plan they had.
-    // TODO(rusty-bends-overhaul): see [`hold`].
+    // TODO(proof #1217): see [`hold`].
     #[test]
     fn the_encoder_lends_its_buffers_only_where_a_prompt_is_kept_by_that() {
         use crate::engine::{direct_hbm, direct_lanes::LaneKeep, direct_owner, inkling2::direct::{draft, plan}};

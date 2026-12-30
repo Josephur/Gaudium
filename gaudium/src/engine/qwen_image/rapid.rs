@@ -36,7 +36,7 @@ pub(super) struct Counts {
 }
 
 impl Counts {
-    // TODO(rusty-bends-overhaul): each joined tile completes both shared products and each requested path actually runs.
+    // TODO(proof #1217): each joined tile completes both shared products and each requested path actually runs.
     fn verify(self, variant: Variant) -> Result<()> {
         if self.qkv != self.mlp
             || (self.qkv > 0) != variant.flow()
@@ -100,7 +100,7 @@ impl Sample {
     }
 }
 
-// TODO(rusty-bends-overhaul): expose only a complete finite grid before VAE rescaling.
+// TODO(proof #1217): expose only a complete finite grid before VAE rescaling.
 fn checked_latent(sample: &mut Sample, tokens: usize) -> Result<Vec<f32>> {
     sample
         .capture
@@ -177,7 +177,7 @@ struct Render {
     wall_us: u128,
 }
 
-// TODO(rusty-bends-overhaul): compare every completed replay to the same control before accepting timing evidence.
+// TODO(proof #1217): compare every completed replay to the same control before accepting timing evidence.
 fn compare(candidate: Variant, mut run: impl FnMut(Variant) -> Result<Render>) -> Result<Vec<u8>> {
     let reference = run(Variant::Control)?;
     let mut times = vec![reference.wall_us];

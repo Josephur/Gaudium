@@ -7,7 +7,7 @@ use crate::engine::{direct_calibrate::Site, fp8_graph::site_widths};
 use crate::model_spec::ModelSpec;
 
 /// The sites to read after each of `parts`, the sections of `g` at `v`.
-// TODO(rusty-bends-overhaul): every site of every layer is in one section's list, the section that
+// TODO(proof #1217): every site of every layer is in one section's list, the section that
 // writes it, and nothing later in that section writes over it.
 pub(in super::super) fn sites(g: &GraphBuilder, v: Views<'_>, parts: &[Section], model: &ModelSpec) -> Result<Vec<Vec<Site>>> {
     let model = &super::super::emitted(model);

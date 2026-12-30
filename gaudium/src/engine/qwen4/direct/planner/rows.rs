@@ -20,7 +20,7 @@ use crate::engine::qwen4::{
 };
 use crate::engine::insight::direct::Blocks;
 use crate::graph::GraphBuilder;
-use crate::verified::q4_pair_slot;
+use crate::decisions::q4_pair_slot;
 use g2cf_exec::arena::SRAM_BYTES;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,7 +87,7 @@ pub struct Parts {
 
 impl Parts {
     /// The parts of `lanes` lanes in `all`, each `bytes` long.
-    // TODO(rusty-bends-overhaul): the parts are disjoint, aligned and inside `all`.
+    // TODO(proof #1217): the parts are disjoint, aligned and inside `all`.
     pub(in super::super) fn new(all: Span, lanes: u64, bytes: u64) -> Result<Self> {
         let stride = all.bytes().checked_sub(bytes).filter(|_| lanes > 0).map(|rest| if lanes == 1 { bytes } else { rest / (lanes - 1) });
         match stride {
@@ -186,7 +186,7 @@ impl Layout {
 
     /// Places a second copy of the weights `names` behind the others, in the checkpoint's rows, and
     /// returns the bytes this takes. All that lay behind the weights moves on by as much.
-    // TODO(rusty-bends-overhaul): every region keeps its size and its distance to the others of its
+    // TODO(proof #1217): every region keeps its size and its distance to the others of its
     // side of the weights' end, and a copy is as long as its weight and lies in the weights.
     pub(in super::super) fn add_rows<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) -> Result<u64> {
         let (start, mut end) = (self.weights, self.weights);
@@ -227,7 +227,7 @@ impl Layout {
     /// `(offset, bytes)` of every cache whose rows are only appended: K, V and the indexer's key
     /// rows and block entries of each attention layer. Each is one piece per 4,096-row chunk of
     /// the context, in order.
-    // TODO(rusty-bends-overhaul): the caches are the regions between the weights and the state
+    // TODO(proof #1217): the caches are the regions between the weights and the state
     // pairs, all of them.
     pub(in super::super) fn row_caches(&self) -> Vec<(u64, u64)> {
         let mut out: Vec<_> = self
@@ -251,7 +251,7 @@ impl Layout {
 
     /// One region each for side 0 and side 1 of every state pair, laid out alike (`None`: this
     /// layout does not keep the sides apart).
-    // TODO(rusty-bends-overhaul): both regions hold every pair at the same offset and nothing else.
+    // TODO(proof #1217): both regions hold every pair at the same offset and nothing else.
     pub(in super::super) fn sides(&self) -> Option<[(u64, u64); 2]> {
         let side = |i: usize| {
             let start = self.pairs.values().map(|p| p[i].offset).min()?;
@@ -267,7 +267,7 @@ impl Layout {
     /// row 0 of side 0 that make it the input of an even step at slot 0. `[from, to]` offsets with
     /// rows, row bytes and pitch. (The state of the
     /// recurrence goes by [`Self::chunk_commits`], behind a wide tile only.)
-    // TODO(rusty-bends-overhaul): the copies read rows of side 1 only, write side 0 only, and
+    // TODO(proof #1217): the copies read rows of side 1 only, write side 0 only, and
     // cover one row of each convolution state of every layer once.
     pub(in super::super) fn commits(&self, slot: u64) -> Result<Vec<Commit>> {
         const CONV: u64 = 8192 * 4;
@@ -306,7 +306,7 @@ impl Layout {
     }
 
     /// Slot `side` of the chunk state `pair` (`L<l>_gs`): what a wide prompt tile reads (0) or writes (1).
-    // TODO(rusty-bends-overhaul): the slots are the halves of the region, whatever the parity.
+    // TODO(proof #1217): the slots are the halves of the region, whatever the parity.
     fn chunk_slot(&self, pair: &str, side: usize) -> Option<Region> {
         let r = self.fixed.get(pair).filter(|_| split_layer(pair).is_some_and(|(_, k)| k == "gs"))?;
         Some(Region { offset: r.offset + side as u64 * (r.bytes / 2), bytes: r.bytes / 2 })
@@ -314,7 +314,7 @@ impl Layout {
 
     /// What a wide prompt tile leaves of the recurrence in slot 1, as copies onto slot 0, where the
     /// next chunk (an even one) reads it.
-    // TODO(rusty-bends-overhaul): one copy for each recurrent layer, from slot 1 to slot 0 of it.
+    // TODO(proof #1217): one copy for each recurrent layer, from slot 1 to slot 0 of it.
     pub(in super::super) fn chunk_commits(&self) -> Result<Vec<Commit>> {
         let out: Vec<_> = self
             .fixed
@@ -328,7 +328,7 @@ impl Layout {
     /// This layout of a batched step on top of `one`, that of a one-lane load: what both have under
     /// one name and size (the weights above all) lies where `one` has it, and the rest behind it. Only the
     /// first `lanes` slots of the step have a lane, and the others no place.
-    // TODO(rusty-bends-overhaul): every weight of the step is one of the one-lane load's, and the
+    // TODO(proof #1217): every weight of the step is one of the one-lane load's, and the
     // regions of the lanes lie behind all of that load's.
     fn beside(&self, one: &Layout, lanes: u64) -> Result<Layout> {
         let mut all = Layout { fixed: BTreeMap::new(), pairs: BTreeMap::new(), ..one.clone() };
@@ -374,7 +374,7 @@ impl Layout {
 
     /// The append-only caches of `one` and those of lane `lane` in this layout, `(offset, offset,
     /// bytes)`, one kind after the other.
-    // TODO(rusty-bends-overhaul): every cache of the one-lane load has one of the lane's, of its size.
+    // TODO(proof #1217): every cache of the one-lane load has one of the lane's, of its size.
     pub(in super::super) fn lane_caches(&self, one: &Layout, lane: usize) -> Result<Vec<(u64, u64, u64)>> {
         let caches = one.weights..one.weights + one.kv;
         let mut out = Vec::new();
@@ -406,7 +406,7 @@ impl Layout {
     /// row, and of the chunk states the slot of the next row's chunk, which is odd or even (`chunk`: 1
     /// or 0) and the same for both parities. `pending`: with the rows of that chunk; on a multiple of 64
     /// there are none ([`chunk_kind`]).
-    // TODO(rusty-bends-overhaul): a step reads no other state before it has written it.
+    // TODO(proof #1217): a step reads no other state before it has written it.
     pub(in super::super) fn committed_state(&self, pending: bool, chunk: usize) -> Vec<([u64; 2], u64)> {
         let slot = |(name, r): (&String, &Region)| Some((chunk_kind(name, pending)?, [r.offset + chunk as u64 * (r.bytes / 2); 2], r.bytes / 2));
         let mut out: Vec<_> = self
@@ -426,7 +426,7 @@ impl Layout {
     /// `lane`'s in this layout: `(offset, [offsets], bytes)`, one kind after the other. The convolution
     /// states of the one-lane load are rings of rows, those of a lane one row. A lane has one slot of
     /// each chunk state, which a step of either parity reads.
-    // TODO(rusty-bends-overhaul): every state a settled tile leaves in the one-lane load has a place
+    // TODO(proof #1217): every state a settled tile leaves in the one-lane load has a place
     // of the lane's.
     pub(in super::super) fn lane_state(&self, one: &Layout, lane: usize, pending: bool, chunk: usize) -> Result<Vec<(u64, [u64; 2], u64)>> {
         let mut out = Vec::new();
@@ -451,7 +451,7 @@ impl Layout {
         Ok(out.into_iter().map(|(_, a, b, n)| (a, b, n)).collect())
     }
 
-    // TODO(rusty-bends-overhaul): Every region is nonempty, cache-line aligned and disjoint from all earlier ones.
+    // TODO(proof #1217): Every region is nonempty, cache-line aligned and disjoint from all earlier ones.
     fn reserve(&mut self, bytes: u64) -> Result<Region> {
         if bytes == 0 {
             return Err("empty model buffer".into());
@@ -591,7 +591,7 @@ struct Chip {
 /// step passes the narrow rows between its layers many times, and what `large` names once. Nothing
 /// moves unless all but those fit. On the card a step with only its small rows there
 /// was slower than one without (8.92 against 8.78 ms at four rows, 12.12 against 11.77 at eight).
-// TODO(rusty-bends-overhaul): tensors that share bytes of the slab share them on the chip at the
+// TODO(proof #1217): tensors that share bytes of the slab share them on the chip at the
 // same distance, the places are aligned, disjoint and inside `limit`, and no block with a byte of
 // `stay` moves.
 fn on_chip(activations: &BTreeMap<String, Region>, large: impl Fn(&str) -> bool, stay: &[Region], limit: u64) -> Vec<Chip> {
@@ -699,7 +699,7 @@ impl Steps {
         layout.fixed(src.ckpts)?;
         layout.recurrent = layout.bytes - start;
         layout.step_io = layout.step_lines(src.scratch)?;
-        // TODO(rusty-bends-overhaul): exactly the K/V gather planes follow
+        // TODO(proof #1217): exactly the K/V gather planes follow
         // this boundary. The pinned gather writes even the unused slots.
         layout.gather_offset = layout.bytes;
         layout.step_io += layout.fixed(moved)?;
@@ -752,7 +752,7 @@ impl<'s> Widths<'s> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a width planned here equals the one planned by itself.
+    // TODO(proof #1217): a width planned here equals the one planned by itself.
     pub(in crate::engine::qwen4::direct) fn plan(&mut self, form: Form) -> Result<RowsPlan> {
         self.made.remove(&form).unwrap_or_else(|| self.make(form))
     }
@@ -785,7 +785,7 @@ fn slots_step(spec: &ModelSpec, lanes: u64, slot_rows: u64, ctx: u64, ring: u64)
     gb
 }
 
-// TODO(rusty-bends-overhaul): every FP8 cast site owns one BF16 vector of its
+// TODO(proof #1217): every FP8 cast site owns one BF16 vector of its
 // scale and every scaled FP8 product one BF16 table of its output channels;
 // a name shared by two nodes keeps one size.
 /// The derived Direct constants of an FP8 graph, and the stream weights in the order wide tiles
@@ -867,7 +867,7 @@ pub(in super::super) fn expert_field(pass: Pass, fp8: bool, part: Part) -> Strin
 
 // A grouped Direct pass publishes its lists of slots (`pass`) independently of the (larger)
 // graph's per-expert capacity. Only the views consumed by `direct_experts` reach the device.
-// TODO(rusty-bends-overhaul): the checked spans bound every gather,
+// TODO(proof #1217): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
 fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers: usize, spec: &ModelSpec) -> Result<()> {
     let expert = |name: &'a str| split_layer(name).and_then(|(l, f)| Some((l, f.strip_prefix("mw_")?)));
@@ -918,7 +918,7 @@ const fn expert_layers(prompt_only: bool) -> usize {
 /// wide prompt step, and a replay step past the indexer's completion window. Each holds three
 /// recurrent layers and one attention layer, whose scores and gathered rows are the largest
 /// buffers of a step (about 592 MiB at 64 rows and 1,048,576 positions).
-// TODO(rusty-bends-overhaul): every section covers whole layers, exactly one of them attention,
+// TODO(proof #1217): every section covers whole layers, exactly one of them attention,
 // and keeps logical nodes <= 4096.
 pub(in crate::engine::qwen4::direct) const DRAINED_SECTIONS: usize = 10;
 
@@ -929,7 +929,7 @@ type RawProduct<'a> = (&'a str, String, [u64; 2], bool);
 /// Whether the BF16 product of `rows` rows with a `[k, n]` weight runs as one FP32 product for each
 /// half of its inputs, added and rounded once: what the paired reduction of 16 rows computes, for all
 /// rows of a prompt tile at once.
-// TODO(rusty-bends-overhaul): both ways add the products of each half in order, then the halves, and
+// TODO(proof #1217): both ways add the products of each half in order, then the halves, and
 // round to BF16 once.
 pub(in super::super) fn by_halves(rows: u64, k: u64, n: u64) -> bool {
     rows > 64 && rows.is_multiple_of(128) && (k, n) == (4096, 2048)
@@ -963,7 +963,7 @@ fn raw_products<'a>(g: &GraphBuilder, nodes: &[NodeIoView<'a>]) -> Result<Vec<Ra
 /// The sums that a wide tile keeps in more bytes than the graph's tensor has: those of the
 /// hyper-connections' down projections in FP32, for the activation that rounds them, and those of the
 /// value products of both heads side by side, 512 columns for 16 query heads.
-// TODO(rusty-bends-overhaul): the kernel behind such a product reads these sums and never the
+// TODO(proof #1217): the kernel behind such a product reads these sums and never the
 // graph's tensor, which nothing writes.
 fn wide_sums<'a>(nodes: &[NodeIoView<'a>]) -> Vec<RawProduct<'a>> {
     let wide = |n: &&NodeIoView<'_>| {
@@ -975,7 +975,7 @@ fn wide_sums<'a>(nodes: &[NodeIoView<'a>]) -> Vec<RawProduct<'a>> {
 
 /// Gives the raw sums of each such product a block of their own that lives as long as the
 /// product's output, so drained sections reuse it. Returns the bytes of the sequence products.
-// TODO(rusty-bends-overhaul): the raw sums and the output of a product are live together and
+// TODO(proof #1217): the raw sums and the output of a product are live together and
 // therefore disjoint.
 fn stage_raw<'a>(blocks: &mut Vec<super::Block<'a>>, raws: &'a [RawProduct<'_>]) -> Result<u64> {
     let mut sequence_bytes = 0;
@@ -993,7 +993,7 @@ fn stage_raw<'a>(blocks: &mut Vec<super::Block<'a>>, raws: &'a [RawProduct<'_>])
     Ok(sequence_bytes)
 }
 
-// TODO(rusty-bends-overhaul): reuse a block only after the last synchronous
+// TODO(proof #1217): reuse a block only after the last synchronous
 // section accessing any of its views. Every use outside a named layer, and
 // everything supplied or consumed by the host, stays live for the full step.
 fn prompt_lifetimes(
@@ -1050,7 +1050,7 @@ const PACKED_PROGRAMS: usize = 4;
 /// [`prompt_lifetimes`] by program: the card runs the programs of a tile one after the other, so what
 /// one leaves unread is free for the next. The index scores are the largest buffer of a deep tile, the
 /// gathered rows the next, and no program needs both.
-// TODO(rusty-bends-overhaul): two buffers that one program uses share no byte, a buffer keeps its
+// TODO(proof #1217): two buffers that one program uses share no byte, a buffer keeps its
 // bytes from its first program to its last, and the lowered programs are those counted here.
 fn packed_lifetimes(nodes: &[NodeIoView<'_>], blocks: &mut [super::Block<'_>]) -> Result<()> {
     let width = super::LAYERS.div_ceil(DRAINED_SECTIONS);
@@ -1117,7 +1117,7 @@ fn classify_slot_step(name: &str) -> (BufKind, String) {
     }
 }
 
-// TODO(rusty-bends-overhaul): in a multi-slot replay step, per-slot checkpoints
+// TODO(proof #1217): in a multi-slot replay step, per-slot checkpoints
 // (`cs_ckpt`, `ps_ck`) are side 1 of each slot's ping-pong pair, unused one-row
 // outputs (`cs_out`, `ps_out`) map to fixed throwaway checkpoints, `rp_first` is
 // fixed in `ckpts`, and slot prefixes partition all mutable regions disjointly.
@@ -1145,7 +1145,7 @@ fn classify_slot_replay(name: &str) -> (BufKind, String) {
 impl RowsPlan {
     /// Layer sections drained one at a time because their scratch is reused
     /// across sections, or `None` when every buffer lives for the whole step.
-    // TODO(rusty-bends-overhaul): a plan placed with prompt_lifetimes(n) is
+    // TODO(proof #1217): a plan placed with prompt_lifetimes(n) is
     // lowered into exactly n synchronous sections of whole layers.
     pub(in crate::engine::qwen4::direct) fn drained_sections(&self) -> Option<usize> {
         (self.prompt_only || self.striped_indexer).then_some(DRAINED_SECTIONS)
@@ -1157,7 +1157,7 @@ impl RowsPlan {
     /// operations ([`INDEX_PRODUCTS`]). In planes every tile is a product of its own, and the SDK
     /// puts many of those in one dispatch in any kind of program; a product of several tiles takes a
     /// dispatch a tile in a program with pairs.
-    // TODO(rusty-bends-overhaul): the products and the score sums of a step ask the same question, so
+    // TODO(proof #1217): the products and the score sums of a step ask the same question, so
     // both see one layout.
     pub(in crate::engine::qwen4::direct) fn score_planes(&self, positions: u64) -> Option<u32> {
         let one_lane = !self.batched && self.slot_spec.is_none();
@@ -1172,13 +1172,13 @@ impl RowsPlan {
     }
 
     /// Plan the target rows of one step. The widths share every model region.
-    // TODO(rusty-bends-overhaul): Each width binds the same state pairs, caches
+    // TODO(proof #1217): Each width binds the same state pairs, caches
     // and controls, and its ring outputs are prefixes of RING rows.
     pub fn build(spec: &ModelSpec, rows: u64) -> Result<Self> {
         Self::replay_layout(spec, rows, KV_CHUNK, false, RING)
     }
 
-    // TODO(rusty-bends-overhaul): Size every ring, KV and rotary table for
+    // TODO(proof #1217): Size every ring, KV and rotary table for
     // all widths and make the largest FP32 indexer result one checked span.
     #[cfg(test)]
     pub(in crate::engine::qwen4::direct) fn build_replay_ctx(
@@ -1194,7 +1194,7 @@ impl RowsPlan {
     /// (`RING = 64` unchanged), keeps gathered K/V planes in section-reused `scratch`,
     /// commits final GDN/PLE state directly to slot 0 of the opposite parity, and
     /// does not widen `WIDTHS`, `RING`, decode, speculative, or multi-lane plans.
-    // TODO(rusty-bends-overhaul): wide prompt shares the exact persistent model
+    // TODO(proof #1217): wide prompt shares the exact persistent model
     // layout of T=1 decode, binds committed states to slot 0 of each state pair,
     // and allocates disjoint scratch for all coexisting prompt views.
     #[cfg(test)]
@@ -1248,7 +1248,7 @@ impl RowsPlan {
             }
         }
         let order = schedule(&g, &nodes, &views)?;
-        // TODO(rusty-bends-overhaul): each wide tile's gathered plane and indexer score
+        // TODO(proof #1217): each wide tile's gathered plane and indexer score
         // fits the checked HBM scratch bound throughout its live sections.
         let mut blocks = lifetimes(
             &nodes,
@@ -1467,7 +1467,7 @@ impl RowsPlan {
             }
         }
         let order = schedule(g, &nodes, &views)?;
-        // TODO(rusty-bends-overhaul): each gathered plane and each indexer
+        // TODO(proof #1217): each gathered plane and each indexer
         // score plane (four FP32 heads per row and block) must fit the
         // checked HBM scratch bound.
         let mut blocks = lifetimes(
@@ -1503,7 +1503,7 @@ impl RowsPlan {
                 }
                 gather_bytes = gather_bytes.checked_add(*bytes).ok_or("cache gather overflow")?;
                 if direct_prompt {
-                    // TODO(rusty-bends-overhaul): each single-lane gather is overwritten
+                    // TODO(proof #1217): each single-lane gather is overwritten
                     // in full before use. Only the current width may use this scratch.
                     kept.push(b);
                 } else {
@@ -1631,7 +1631,7 @@ impl RowsPlan {
 
     /// Plan a multi-lane K=0 batched decode step (`rows` in `{2, 4, 8, 16, 32, 64}`,
     /// `max_ctx` in `4096..=1_048_576` multiple of 4096, multi-chunk QSA `nch = max_ctx / 4096`).
-    // TODO(rusty-bends-overhaul): only the audited multi-lane widths and 4K-aligned context lengths
+    // TODO(proof #1217): only the audited multi-lane widths and 4K-aligned context lengths
     // are admitted; grouped widths shrink routed staging to the exact 8-row/slot lists used on device.
     pub fn build_batched_ctx(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
         if !matches!(rows, 2 | 4 | 8 | 16 | 32 | 64) {
@@ -1740,7 +1740,7 @@ impl RowsPlan {
                 kept.push(b);
             }
         }
-        // TODO(rusty-bends-overhaul): all batched widths above eight use
+        // TODO(proof #1217): all batched widths above eight use
         // the grouped publisher. The routed staging capacity depends on
         // the width of a list, independent of the number of KV cursors.
         if rows > 8 {
@@ -1865,7 +1865,7 @@ impl RowsPlan {
     }
 
     /// Leaves out the slots behind the first `lanes`.
-    // TODO(rusty-bends-overhaul): no operation of the step reads or writes a slot without a lane, and the
+    // TODO(proof #1217): no operation of the step reads or writes a slot without a lane, and the
     // rows such a slot has among those of all lanes, zeros, reach no row of a lane: a product takes each row
     // for itself, and a row nobody reads follows the experts of one that is read
     // ([`direct_experts::routes_from`]).
@@ -1899,7 +1899,7 @@ impl RowsPlan {
     /// Guarded two-slot (`B = 2`) replay planner with explicit context check.
     /// Currently admits only `max_ctx == 4096` (`KV_CHUNK`) and `slot_rows` in `{1, 4}`,
     /// failing closed on every other context, width, or model precision.
-    // TODO(rusty-bends-overhaul): prove `[1, 1]` and `[4, 4]` share an identical persistent
+    // TODO(proof #1217): prove `[1, 1]` and `[4, 4]` share an identical persistent
     // `Layout`, every slot-0 and slot-1 mutable region is cache-line aligned and disjoint,
     // and every step-width tensor cleanly divides its reserved model region.
     pub fn build_two_slot_replay_ctx(
@@ -1923,7 +1923,7 @@ impl RowsPlan {
     /// One verify step of `slot_rows` rows for each of `used` lanes of a load whose one-lane layout is
     /// `one`: the trunk runs once over the packed rows of `lanes` slots, a power of two, and each slot of a
     /// lane has the caches, states and step I/O of that lane, laid out as in `one` ([`Self::bind_lanes`]).
-    // TODO(rusty-bends-overhaul): every slot tensor is a tensor of the one-lane step of `slot_rows`
+    // TODO(proof #1217): every slot tensor is a tensor of the one-lane step of `slot_rows`
     // rows, with its size and at its place, so a lane goes from one step to the other between tokens.
     pub(in super::super) fn build_shared_ctx(spec: &ModelSpec, [lanes, used]: [u64; 2], slot_rows: u64, max_ctx: u64, one: &Layout) -> Result<Self> {
         let packed = lanes.checked_mul(slot_rows).filter(|r| lanes > 1 && lanes.is_power_of_two() && *r <= 64);
@@ -2015,7 +2015,7 @@ impl RowsPlan {
             }
         }
         let order = schedule(&g, &nodes, &views)?;
-        // TODO(rusty-bends-overhaul): every scratch and gather plane fits the checked upper bound.
+        // TODO(proof #1217): every scratch and gather plane fits the checked upper bound.
         let mut blocks = lifetimes(
             &nodes,
             &order,
@@ -2080,7 +2080,7 @@ impl RowsPlan {
         }
         if one.is_some() {
             // The tokens a lane's rows predict: an activation of a one-lane step too.
-            // TODO(rusty-bends-overhaul): each lane's predictions have lines no activation has.
+            // TODO(proof #1217): each lane's predictions have lines no activation has.
             for j in 0..lanes {
                 let r = Region { offset: scratch_bytes.next_multiple_of(CACHE_LINE), bytes: 4 * slot_rows };
                 scratch_bytes = r.offset + CACHE_LINE;
@@ -2107,7 +2107,7 @@ impl RowsPlan {
             layout.fixed(src.ckpts)?;
             layout.recurrent = layout.bytes - start;
             layout.step_io = layout.step_lines(src.scratch)?;
-            // TODO(rusty-bends-overhaul): every per-slot QSA gather plane lies past `gather_offset`.
+            // TODO(proof #1217): every per-slot QSA gather plane lies past `gather_offset`.
             layout.gather_offset = layout.bytes;
             layout.step_io += layout.fixed(moved)?;
         }
@@ -2205,7 +2205,7 @@ impl RowsPlan {
                 plan.routed
             ));
         }
-        // TODO(rusty-bends-overhaul): every two-slot tap L{19,23,27,31,35}_R_out lives in
+        // TODO(proof #1217): every two-slot tap L{19,23,27,31,35}_R_out lives in
         // parity-invariant non-reused scratch with exact extent and a single non-view writer.
         let probe_bytes = plan
             .layout
@@ -2237,7 +2237,7 @@ impl RowsPlan {
     /// and has exactly one non-view writer in both parities with no overlapping other writer
     /// (including through zero-copy aliases or reused scratch), while preserving read-only
     /// view aliases and intentional output aliases (such as `logits` / `s{j}_logit_col`).
-    // TODO(rusty-bends-overhaul): prove every two-slot tap L{19,23,27,31,35}_R_out has a
+    // TODO(proof #1217): prove every two-slot tap L{19,23,27,31,35}_R_out has a
     // single exact non-view writer and zero overlapping other writers across both parities.
     pub(in super::super) fn verify_two_slot_tap_spans(
         &self,
@@ -2422,7 +2422,7 @@ impl RowsPlan {
         format!("L{layer}_mw_words#raw")
     }
 
-    // TODO(rusty-bends-overhaul): every scaled FP8 product stages into its own
+    // TODO(proof #1217): every scaled FP8 product stages into its own
     // cache-line-aligned region of its output's extent, after every other
     // activation and inside scratch_bytes, so the regions stay disjoint. The
     // slot words of each routed layer up to eight rows follow the same rule.
@@ -2464,7 +2464,7 @@ impl RowsPlan {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): The model and the slab are aligned, disjoint and large enough for every region.
+    // TODO(proof #1217): The model and the slab are aligned, disjoint and large enough for every region.
     pub fn bind(&self, model: Span, scratch: Span) -> Result<RowsBindings<'_>> {
         if !model.address().is_multiple_of(CACHE_LINE)
             || !scratch.address().is_multiple_of(CACHE_LINE)
@@ -2494,7 +2494,7 @@ impl RowsPlan {
 
     /// The bindings of a shared step whose slots are the lanes with these own parts, each a one-lane
     /// layout's bytes behind its weights. The lanes' states are all on the side of the step's parity.
-    // TODO(rusty-bends-overhaul): the parts are disjoint, and a slot's tensors lie in its lane's.
+    // TODO(proof #1217): the parts are disjoint, and a slot's tensors lie in its lane's.
     pub(in super::super) fn bind_lanes(&self, model: Span, lanes: Parts, scratch: Span) -> Result<RowsBindings<'_>> {
         let weights = model.subspan(0, self.layout.weights).map_err(|e| e.to_string())?;
         if self.slot_spec.is_none_or(|cfg| !cfg.paired() || self.lanes() != lanes.len() || lanes.bytes != self.layout.own_bytes() / self.lanes())
@@ -2518,7 +2518,7 @@ impl RowsPlan {
 
     /// [`Self::bind_on_chip`] for a lane that has all but the weights in `own`, laid out as behind
     /// the weights of `model`.
-    // TODO(rusty-bends-overhaul): two lanes' bindings share the weights, which no step writes, and
+    // TODO(proof #1217): two lanes' bindings share the weights, which no step writes, and
     // the scratch, and nothing else.
     pub(in super::super) fn bind_lane(&self, model: Span, own: Span, scratch: Span, sram: Option<Span>) -> Result<RowsBindings<'_>> {
         let b = self.bind_on_chip(model, scratch, sram)?;
@@ -2545,7 +2545,7 @@ impl RowsPlan {
 
     /// The rows of one attention: a step of several lanes has one for each, with its own caches and
     /// cursor.
-    // TODO(rusty-bends-overhaul): the attentions of a layer have the rows of the step in all.
+    // TODO(proof #1217): the attentions of a layer have the rows of the step in all.
     pub(in super::super) fn attention_rows(&self) -> u64 {
         match self.slot_spec {
             Some(cfg) => cfg.slot_rows,
@@ -2570,7 +2570,7 @@ impl RowsPlan {
     /// workspace for every attention: a program writes no byte twice. The attentions of lanes share one
     /// where no program holds two of them. The values lie behind the rest of the step, until
     /// [`Self::place_values`] puts them elsewhere.
-    // TODO(rusty-bends-overhaul): called once at most, on a step that gathers, with a position up to
+    // TODO(proof #1217): called once at most, on a step that gathers, with a position up to
     // which the prompt tiles of the load read in place. The groups lie behind every activation.
     pub(in super::super) fn group(&mut self, until: u64) -> Result<()> {
         if self.until != 0 || self.prompt_only || self.slot_spec.is_some_and(|cfg| !cfg.paired()) || until > self.max_ctx || until == 0 {
@@ -2593,7 +2593,7 @@ impl RowsPlan {
     }
 
     /// Puts the values of the groups at `at` in the scratch, one attention's behind the other's.
-    // TODO(rusty-bends-overhaul): `at` is not before the end of anything else the step has there.
+    // TODO(proof #1217): `at` is not before the end of anything else the step has there.
     pub(in super::super) fn place_values(&mut self, at: u64) {
         self.values = at;
         let count = self.turns.iter().max().map_or(0, |&t| t as u64 + 1);
@@ -2610,7 +2610,7 @@ impl RowsPlan {
     /// them: first in the place of the copies that the groups replace, which their programs use for nothing
     /// else, then behind it. A program of a step has the copies or the groups, never both. The values
     /// never lie there: other programs leave numbers in the copies that are not finite.
-    // TODO(rusty-bends-overhaul): two workspaces share no byte with each other, nor with an activation
+    // TODO(proof #1217): two workspaces share no byte with each other, nor with an activation
     // the step uses.
     fn place_groups(&self, turns: &[usize], plain: u64) -> Result<(Vec<u64>, u64)> {
         let bytes = self.group_shape().bytes();
@@ -2653,7 +2653,7 @@ impl RowsPlan {
     }
 
     /// Has the programs of the step serve every position: it gets none for fronts of the context.
-    // TODO(rusty-bends-overhaul): a step that lanes share, on both sides of `until`, is one.
+    // TODO(proof #1217): a step that lanes share, on both sides of `until`, is one.
     pub(in super::super) fn whole(&mut self) {
         self.whole = true;
     }
@@ -2669,7 +2669,7 @@ impl RowsPlan {
     }
 
     /// [`Self::bind`] with the blocks that have a place there in the on-chip memory `sram`.
-    // TODO(rusty-bends-overhaul): a tensor has one place, on the chip or in the slab, the same for
+    // TODO(proof #1217): a tensor has one place, on the chip or in the slab, the same for
     // both parities.
     pub(in super::super) fn bind_on_chip(&self, model: Span, scratch: Span, sram: Option<Span>) -> Result<RowsBindings<'_>> {
         let b = self.bind(model, scratch)?;
@@ -2715,7 +2715,7 @@ impl RowsBindings<'_> {
     }
     /// The workspace of the groups of `layer`, that of their values and the position up to which rows
     /// take them.
-    // TODO(rusty-bends-overhaul): the workspaces of two attentions of one program share no byte.
+    // TODO(proof #1217): the workspaces of two attentions of one program share no byte.
     pub(in super::super) fn group_space(&self, layer: &str) -> Result<Option<(Span, Span, u32)>> {
         if self.plan.until == 0 {
             return Ok(None);
@@ -2731,7 +2731,7 @@ impl RowsBindings<'_> {
         Ok(Some((space, values, self.plan.until)))
     }
     /// Two activations of the step that lie one behind the other, as one span.
-    // TODO(rusty-bends-overhaul): the span is exactly the bytes of the two.
+    // TODO(proof #1217): the span is exactly the bytes of the two.
     pub(in super::super) fn joined(&self, first: &str, second: &str) -> Result<Span> {
         let at = |name: &str| self.plan.activations.get(name).ok_or_else(|| format!("{name} is no activation"));
         let (a, b) = (at(first)?, at(second)?);
@@ -2741,7 +2741,7 @@ impl RowsBindings<'_> {
         self.scratch.subspan(a.offset, a.bytes + b.bytes).map_err(|e| e.to_string())
     }
 
-    // TODO(rusty-bends-overhaul): A tensor shorter than its region is a whole-row prefix of that region.
+    // TODO(proof #1217): A tensor shorter than its region is a whole-row prefix of that region.
     fn region(&self, r: &Region, bytes: u64) -> Result<Span> {
         if bytes == 0 || bytes > r.bytes || !r.bytes.is_multiple_of(bytes) {
             return Err("tensor does not divide its model region".into());
@@ -2777,7 +2777,7 @@ impl RowsBindings<'_> {
     }
 
     /// The greedy tokens behind all rows of a step that lanes share, a line for each lane.
-    // TODO(rusty-bends-overhaul): line `j` of it is where the step writes the tokens of slot `j`.
+    // TODO(proof #1217): line `j` of it is where the step writes the tokens of slot `j`.
     pub(in super::super) fn lane_tokens(&self) -> Result<Span> {
         let (p, slots) = (self.plan, self.plan.slot_spec.map_or(0, |cfg| cfg.lanes));
         let at = |j: u64| p.activations.get(&format!("s{j}_tokens")).map(|r| r.offset);
@@ -2790,7 +2790,7 @@ impl RowsBindings<'_> {
 
     /// A tensor of this replay step. The parity is the step count since the
     /// state was written, not the token position.
-    // TODO(rusty-bends-overhaul): Flipping parity exchanges both sides of every state and replay pair and nothing else.
+    // TODO(proof #1217): Flipping parity exchanges both sides of every state and replay pair and nothing else.
     pub fn tensor(&self, name: &str, parity: bool) -> Result<Span> {
         let p = self.plan;
         if let Some(span) = self.moved.and_then(|m| m.get(name)) {
@@ -2861,7 +2861,7 @@ impl RowsBindings<'_> {
     /// Writing a plain K=0 row at `!parity` places its output at the exact row-0 prefix
     /// read by that slot's first replay step at `parity` (with `s{slot}_rp_first = cursor`
     /// and `s{slot}_a_in = 0`).
-    // TODO(rusty-bends-overhaul): plain slot handoff aliases only row 0 of that slot's
+    // TODO(proof #1217): plain slot handoff aliases only row 0 of that slot's
     // own state pair and its own KV caches, never crossing into another slot.
     pub fn plain_slot(&self, slot: usize, name: &str, parity: bool) -> Result<Span> {
         let cfg = self
@@ -2917,7 +2917,7 @@ impl RowsBindings<'_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): Row panels partition A and C by whole row
+// TODO(proof #1217): Row panels partition A and C by whole row
 // blocks and share B. Every output row keeps its single full-K reduction,
 // the panels use exactly the tiles of the whole product, and no panel
 // exceeds one descriptor list.
@@ -2976,7 +2976,7 @@ impl Tile {
     /// plan, in the bank that plan packed. A paired bank holds two 512-wide
     /// matrices side by side. Each keeps its own output rows here, so it is
     /// read through the bank's row stride.
-    // TODO(rusty-bends-overhaul): Rows change only the A and C extents. B, K and the N tile are those of the one-row product.
+    // TODO(proof #1217): Rows change only the A and C extents. B, K and the N tile are those of the one-row product.
     pub fn rows(
         &self,
         weight: &str,
@@ -3042,7 +3042,7 @@ impl RowsPlan {
     /// What the matrices of an FP8 load multiply, by name with its features: the sites a calibration
     /// reads after a step of this width. The programs of a prompt tile above 64 rows, and of a long
     /// context, write over them on the way.
-    // TODO(rusty-bends-overhaul): every site keeps the rows its products read until the step ends.
+    // TODO(proof #1217): every site keeps the rows its products read until the step ends.
     pub(in super::super) fn calibration_sites(&self) -> Result<BTreeMap<String, u64>> {
         if self.prompt_only || self.batched || self.striped_indexer || self.slot_spec.is_some() {
             return Err(format!("a step of {} rows at context {} keeps no calibration sites", self.rows, self.max_ctx));
@@ -3059,7 +3059,7 @@ impl Layout {
     }
     /// The weights that come from the checkpoint: not the rows behind the tables ([`Self::weights`]), which
     /// a step's pictures bring.
-    // TODO(rusty-bends-overhaul): every name listed here is one the packer makes.
+    // TODO(proof #1217): every name listed here is one the packer makes.
     pub(in super::super) fn weights_iter(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.fixed
             .iter()
@@ -3075,7 +3075,7 @@ impl RowsBindings<'_> {
     }
 
     /// The table `name` and the rows behind it that the host writes for a picture.
-    // TODO(rusty-bends-overhaul): the rows follow the table without a gap, and both are weights.
+    // TODO(proof #1217): the rows follow the table without a gap, and both are weights.
     pub(in super::super) fn table(&self, name: &str) -> Result<Span> {
         let at = |name: &str| self.plan.layout.fixed.get(name).ok_or_else(|| format!("unbound table {name}"));
         let (own, more) = (at(name)?, at(&format!("{name}{PLACED}"))?);
@@ -3087,7 +3087,7 @@ impl RowsBindings<'_> {
 
     /// Both words of the cursor `name`: the slot of the first row, and the way from a slot to its row
     /// of the rotary tables.
-    // TODO(rusty-bends-overhaul): every writer of a cursor writes both words, or a step takes the
+    // TODO(proof #1217): every writer of a cursor writes both words, or a step takes the
     // positions of the one before it.
     pub(in super::super) fn cursor(&self, name: &str, parity: bool) -> Result<Span> {
         if !is_cursor(name) {
@@ -3099,7 +3099,7 @@ impl RowsBindings<'_> {
         self.sized(name, parity, CURSOR_WORDS * 4)
     }
 
-    // TODO(rusty-bends-overhaul): only a whole, aligned bank in the weight prefix is visible to the packing code.
+    // TODO(proof #1217): only a whole, aligned bank in the weight prefix is visible to the packing code.
     pub(in super::super) fn bank(&self, name: &str) -> Result<Span> {
         let r = self
             .plan

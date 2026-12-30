@@ -191,7 +191,7 @@ fn origin_is_request_host(origin: &str, req: &HttpRequest) -> bool {
 
 /// One host as a header names it: `name`, `name:port`, an IPv4 address with or without a port,
 /// or a bracketed IPv6 address with or without one. A `Forwarded` value may be quoted. The name's
-/// bytes are kept as sent, without its port and root dot; the verified core compares them.
+/// bytes are kept as sent, without its port and root dot; the decision crate compares them.
 pub(super) fn named_host(raw: &str) -> NamedHost {
     let v = raw.trim();
     let v = v

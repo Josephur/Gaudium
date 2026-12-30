@@ -17,7 +17,7 @@ pub(super) enum Candidate<'a> {
 }
 
 impl Host {
-    // TODO(rusty-bends-overhaul): only shifted inputs wholly inside this text prefix are persisted.
+    // TODO(proof #1217): only shifted inputs wholly inside this text prefix are persisted.
     pub(super) fn file_valid(&self, pos: usize) -> usize {
         if self.mtp {
             pos - 1
@@ -26,7 +26,7 @@ impl Host {
         }
     }
 
-    // TODO(rusty-bends-overhaul): only complete READ tiles strictly before the end are saved. The shifted suffix is never persisted.
+    // TODO(proof #1217): only complete READ tiles strictly before the end are saved. The shifted suffix is never persisted.
     pub(in super::super) fn save_row(&self, len: usize) -> Option<usize> {
         use crate::prompt_store::SaveAt;
         let last = len.checked_sub(1)?;
@@ -40,7 +40,7 @@ impl Host {
         (pos != 0).then_some(pos)
     }
 
-    // TODO(rusty-bends-overhaul): the optional RAM anchor also leaves at least one live prompt token.
+    // TODO(proof #1217): the optional RAM anchor also leaves at least one live prompt token.
     pub(in super::super) fn anchor(&self, len: usize, boundaries: bool) -> Option<usize> {
         self.save_row(len).or_else(|| {
             let tile = self.tile as usize;
@@ -49,7 +49,7 @@ impl Host {
         })
     }
 
-    // TODO(rusty-bends-overhaul): only keyed text files with matching destination extents enter the verified reader.
+    // TODO(proof #1217): only keyed text files with matching destination extents enter the verified reader.
     pub(super) fn page_in(
         &self,
         link: &mut Link<'_>,
@@ -90,7 +90,7 @@ impl Host {
         let Ok((shifted, layout)) = Layout::decode(&header, &job.prompt[..pos], ranks) else {
             return Ok(None);
         };
-        // TODO(rusty-bends-overhaul): verify the complete directory against all destinations before uploading the first byte.
+        // TODO(proof #1217): verify the complete directory against all destinations before uploading the first byte.
         if shifted != valid
             || layout.total != bytes - size as u64
             || link

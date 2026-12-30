@@ -22,7 +22,7 @@ pub struct Work {
 
 /// Topological sort, prioritising matrix work, downstream depth, fanout,
 /// matrix size, issue position and staying on the same engine respectively.
-// TODO(rusty-bends-overhaul): each original index is issued once after every predecessor, regardless of score.
+// TODO(proof #1217): each original index is issued once after every predecessor, regardless of score.
 pub fn issue(work: &[Work], weights: Weights) -> Result<Vec<usize>, String> {
     let n = work.len();
     let mut children = vec![Vec::new(); n];
@@ -79,7 +79,7 @@ pub fn issue(work: &[Work], weights: Weights) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-// TODO(rusty-bends-overhaul): changing issue order preserves the complete edge set and refuses omissions or duplications.
+// TODO(proof #1217): changing issue order preserves the complete edge set and refuses omissions or duplications.
 pub fn mapping(order: &[usize], work: &[Work]) -> Result<Vec<usize>, String> {
     let mut at = vec![usize::MAX; work.len()];
     if order.len() != work.len() {

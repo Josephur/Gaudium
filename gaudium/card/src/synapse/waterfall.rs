@@ -18,7 +18,7 @@
 
 use std::sync::Mutex;
 
-use crate::verified as v;
+use crate::decisions as v;
 
 /// Frames the ring keeps.
 pub const CAP: u64 = 256;

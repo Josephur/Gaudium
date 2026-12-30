@@ -141,7 +141,7 @@ impl Layout {
     }
 
     /// Where chunk `i` begins, and its bytes.
-    // TODO(rusty-bends-overhaul): chunks begin at a page, are disjoint, lie behind the words and hold the table.
+    // TODO(proof #1217): chunks begin at a page, are disjoint, lie behind the words and hold the table.
     fn at(self, i: u64) -> Option<(u64, u64)> {
         (i < self.chunks()).then(|| (page() + self.head() + i * self.stride(), self.chunk.min(self.bytes - i * self.chunk)))
     }
@@ -186,7 +186,7 @@ impl Kept {
     }
 
     /// Chunk `i` is written and checked: the cards read it from now on.
-    // TODO(rusty-bends-overhaul): a card reads a chunk only behind its last byte and its checksum.
+    // TODO(proof #1217): a card reads a chunk only behind its last byte and its checksum.
     pub fn there(&self, i: usize) {
         let words = self.head.words();
         if words[WORDS + i].swap(THERE, Ordering::AcqRel) != THERE {
@@ -232,7 +232,7 @@ pub struct Seen {
 
 impl Seen {
     /// The table marked `mark` among those at `places`: `bytes` long, in chunks of `chunk`.
-    // TODO(rusty-bends-overhaul): a card reads only a table of its own checkpoint, format and layout.
+    // TODO(proof #1217): a card reads only a table of its own checkpoint, format and layout.
     pub fn find(places: &[String], mark: u64, bytes: u64, chunk: u64) -> Result<Self, String> {
         let layout = Layout::new(bytes, chunk)?;
         for place in places {

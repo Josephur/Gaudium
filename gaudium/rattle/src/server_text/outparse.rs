@@ -114,7 +114,7 @@ pub fn args(tb: &str, json: bool, last: bool, sep: &str, mut balance: Balance) -
 
 /// The calls in a message to a tool: the name of each, and of its parameters the names and values. The names are as
 /// they are written, with their escapes.
-// TODO(rusty-bends-overhaul): there are never more tags than there was room for: the shortest has 14 bytes.
+// TODO(proof #1217): there are never more tags than there was room for: the shortest has 14 bytes.
 pub fn invokes(raw: &str) -> Vec<(&str, Vec<(&str, &str)>)> {
     let mut tags = Vec::<Tag>::with_capacity(raw.len() / 14 + 1);
     // SAFETY: the library reads `raw` and writes the tags it counts, as far as there is room.

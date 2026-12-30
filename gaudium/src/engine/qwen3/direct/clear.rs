@@ -27,7 +27,7 @@ pub(super) struct Reset {
     zeros: ResidentBuffer,
 }
 
-// TODO(rusty-bends-overhaul): split only at cache lines, without gaps.
+// TODO(proof #1217): split only at cache lines, without gaps.
 // No byte of the constant prefix or of another owner's slab may be touched.
 fn ranges(bytes: u64, first: u64, tile: u64) -> Result<Vec<(u64, u64)>> {
     if !matches!(tile, TILE | LONG_TILE) {
@@ -50,7 +50,7 @@ fn ranges(bytes: u64, first: u64, tile: u64) -> Result<Vec<(u64, u64)>> {
     Ok(spans)
 }
 
-// TODO(rusty-bends-overhaul): exclude just the terminal backup and
+// TODO(proof #1217): exclude just the terminal backup and
 // alignment padding here. Reset separately excludes the masked KV
 // prefix and the fully overwritten attention workspace.
 pub(super) fn reset_end(layout: &Layout, capacity: u64) -> Result<u64> {

@@ -146,7 +146,7 @@ impl Model {
     // The firmware steps the rows of a dense plane by the constant
     // `NICFW_OBS_STRIDE` (`obs_config`, `obs_step` in firmware/nic-core/fw/main.c).
     // Only row 0 of a plane with another stride is at an address it can form.
-    // TODO(rusty-bends-overhaul): a reader never asks for a row whose address
+    // TODO(proof #1217): a reader never asks for a row whose address
     // the firmware would compute with a stride other than the plane's own.
     fn bound_rows(&self, max_rows: u32) -> u32 {
         if self.reads_nic_routes() {
@@ -177,7 +177,7 @@ pub(crate) struct Source {
     pub route_planes: Option<Vec<Span>>,
 }
 
-// TODO(rusty-bends-overhaul): Every sample is aligned, disjoint, has one
+// TODO(proof #1217): Every sample is aligned, disjoint, has one
 // owner and stays inside one valid HBM window, including after a low-word carry.
 fn addresses(
     model: &Model,
@@ -325,7 +325,7 @@ impl SingleGather {
         }))
     }
 
-    // TODO(rusty-bends-overhaul): the generation ticket is checked before and after the
+    // TODO(proof #1217): the generation ticket is checked before and after the
     // gather + download; if the row was overwritten, the copy is dropped and never mixed.
     fn capture(
         &self,
@@ -463,7 +463,7 @@ struct Ticket {
     value: u64,
 }
 impl Ticket {
-    // TODO(rusty-bends-overhaul): the firmware is never asked for a row outside those it was
+    // TODO(proof #1217): the firmware is never asked for a row outside those it was
     // configured with: it refuses the request, which takes the core out of use.
     fn bound_to(&self, rows: u32) -> bool {
         self.bank < rows as usize
@@ -653,7 +653,7 @@ impl Run {
     }
 
     /// The next record, `elapsed` after the request began.
-    // TODO(rusty-bends-overhaul): the records of a request are numbered without a gap, and a number no
+    // TODO(proof #1217): the records of a request are numbered without a gap, and a number no
     // record was sent for is counted as dropped by the next one.
     fn next(&mut self, elapsed: Duration, did: Did) -> Step {
         if self.step == 0 {
@@ -723,7 +723,7 @@ impl Observer {
         self.run = Run::of(prompt, None);
     }
 
-    // TODO(rusty-bends-overhaul): The owner advances the generation before
+    // TODO(proof #1217): The owner advances the generation before
     // each rewrite. An ARC read is published only under an unchanged ticket.
     pub(crate) fn invalidate(&self, bank: Option<bool>) {
         self.generation.overwrite(bank);

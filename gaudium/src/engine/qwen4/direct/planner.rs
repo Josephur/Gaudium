@@ -120,7 +120,7 @@ impl Product {
 
 /// Whether products of `rows` rows and this shape are the router's: the scores of the experts, which
 /// stay in f32 until the experts are picked.
-// TODO(rusty-bends-overhaul): a fixed weight has an f32 result exactly where the kernel behind it
+// TODO(proof #1217): a fixed weight has an f32 result exactly where the kernel behind it
 // reads f32.
 pub(super) fn is_router(weight: &str, shape: &Shape, rows: u64) -> bool {
     weight.ends_with("_W_router")
@@ -173,7 +173,7 @@ impl DecodePlan {
 
     fn graph(spec: &ModelSpec) -> Result<GraphBuilder> {
         spec.validate().map_err(|e| e.to_string())?;
-        // TODO(rusty-bends-overhaul): Only the measured trunk and attention geometry can enter this static plan.
+        // TODO(proof #1217): Only the measured trunk and attention geometry can enter this static plan.
         let q4 = spec.qwen4.as_ref().ok_or("expected Qwen4 configuration")?;
         if spec.family != ModelFamily::Qwen4Moe
             || (
@@ -235,7 +235,7 @@ struct Schedule {
     levels: Vec<Vec<usize>>,
 }
 
-// TODO(rusty-bends-overhaul): Every input producer and explicit control predecessor retires before use.
+// TODO(proof #1217): Every input producer and explicit control predecessor retires before use.
 fn schedule(
     g: &GraphBuilder,
     nodes: &[NodeIoView<'_>],
@@ -319,7 +319,7 @@ fn schedule(
 // all endpoints are private scratch and the pieces are contiguous in FCD order.
 type Links = BTreeMap<usize, Vec<(usize, i128)>>;
 
-// TODO(rusty-bends-overhaul): Every logical view covers exactly its declared byte range.
+// TODO(proof #1217): Every logical view covers exactly its declared byte range.
 fn connect(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>, links: &mut Links) -> Result<bool> {
     let (parent, parts) = match (node.guid, node.inputs.as_slice(), node.outputs.as_slice()) {
         ("reshape", [a], [_]) | ("split", [a], _) => (a, node.outputs.as_slice()),
@@ -371,7 +371,7 @@ struct Block<'a> {
     offset: u64,
 }
 
-// TODO(rusty-bends-overhaul): Alias groups stay live from the earliest write to the last reader.
+// TODO(proof #1217): Alias groups stay live from the earliest write to the last reader.
 fn lifetimes<'a>(
     nodes: &[NodeIoView<'a>],
     order: &Schedule,
@@ -442,7 +442,7 @@ fn lifetimes<'a>(
     Ok(blocks)
 }
 
-// TODO(rusty-bends-overhaul): Intersecting inclusive lifetimes have disjoint cache-line-aligned storage.
+// TODO(proof #1217): Intersecting inclusive lifetimes have disjoint cache-line-aligned storage.
 fn place(blocks: &mut [Block<'_>], capacity: u64) -> Result<u64> {
     blocks.sort_by_key(|b| (b.first, std::cmp::Reverse(b.bytes)));
     let mut active = Vec::<(u64, u64, usize)>::new();
@@ -474,7 +474,7 @@ fn place(blocks: &mut [Block<'_>], capacity: u64) -> Result<u64> {
 
 /// [`place`] with the largest blocks first, each in the lowest gap among those it meets in time.
 /// Returns the end of the last one.
-// TODO(rusty-bends-overhaul): Intersecting inclusive lifetimes have disjoint cache-line-aligned storage.
+// TODO(proof #1217): Intersecting inclusive lifetimes have disjoint cache-line-aligned storage.
 fn place_tight(blocks: &mut [Block<'_>]) -> Result<u64> {
     blocks.sort_by_key(|b| (std::cmp::Reverse(b.bytes), b.first));
     let mut taken = Vec::<(u64, u64, usize, usize)>::new();
@@ -521,7 +521,7 @@ fn priority(name: &str) -> Option<u8> {
     }
 }
 
-// TODO(rusty-bends-overhaul): The node order respects all data and control edges.
+// TODO(proof #1217): The node order respects all data and control edges.
 // Storage lifetimes span the entire group, including intermediate layers.
 // Only the final head can run separately without mutating recurrent state.
 fn resident_schedule(g: &GraphBuilder, nodes: &[NodeIoView<'_>]) -> Result<Schedule> {
@@ -597,7 +597,7 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
     }
     // Both halves must be ready together, use identical A and have
     // independent, private result rows. Column order is graph order.
-    // TODO(rusty-bends-overhaul): Paired outputs have disjoint contiguous spans and identical dependency levels.
+    // TODO(proof #1217): Paired outputs have disjoint contiguous spans and identical dependency levels.
     let mut halves = BTreeMap::<(usize, usize), usize>::new();
     let mut pairs = BTreeMap::new();
     let mut seconds = BTreeSet::new();
@@ -645,7 +645,7 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
     let reserve = scratch_bytes;
     let mut moved = BTreeMap::new();
     if token {
-        // TODO(rusty-bends-overhaul): With whole-token lifetimes no two
+        // TODO(proof #1217): With whole-token lifetimes no two
         // activations share a byte, and the slab stays within the reserve
         // once the late cache gathers live in HBM.
         let mut kept = Vec::with_capacity(blocks.len());
@@ -677,7 +677,7 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
         }
     }
     let mut hot = BTreeMap::new();
-    // TODO(rusty-bends-overhaul): The hot prefix leaves room for the entire aligned scratch slab.
+    // TODO(proof #1217): The hot prefix leaves room for the entire aligned scratch slab.
     for ((_, _, name), bytes) in weights {
         let size = bytes
             .checked_next_multiple_of(CACHE_LINE)
@@ -776,8 +776,8 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
     Ok(plan)
 }
 
-// TODO(rusty-bends-overhaul): Validate A/B/C in FCD order before using the declared transpose flags.
-// TODO(rusty-bends-overhaul): an FP8 product has FP8 A and B, a BF16 output,
+// TODO(proof #1217): Validate A/B/C in FCD order before using the declared transpose flags.
+// TODO(proof #1217): an FP8 product has FP8 A and B, a BF16 output,
 // one activation scale and exactly one weight scale per output channel.
 fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> {
     let ty = |t: &TensorView<'_>| g.tensor_dtype(TensorId(t.id));
@@ -848,7 +848,7 @@ impl DecodePlan {
         Ok([batch, batch * m].map(|count| Blocks { count, row: 2 * k }))
     }
 
-    // TODO(rusty-bends-overhaul): N partitions cover each output once. The
+    // TODO(proof #1217): N partitions cover each output once. The
     // accumulated projection retains the whole K input until its final store.
     fn lower(
         &mut self,
@@ -959,7 +959,7 @@ impl DecodePlan {
 impl Tile {
     /// Transform complete BF16 row-major weight rows without changing any
     /// bits. For a routed tile, source is one expert selected by the uploader.
-    // TODO(rusty-bends-overhaul): Packed N slices preserve every BF16 input bit, including signed zero.
+    // TODO(proof #1217): Packed N slices preserve every BF16 input bit, including signed zero.
     pub fn pack(&self, source: &[u8], second: Option<&[u8]>) -> Result<Vec<u8>> {
         let (n, k) = (self.n as usize, self.k as usize);
         let row = k * 2;
@@ -991,9 +991,9 @@ impl Tile {
 
     /// Each output slice has a separately transposed K-by-N weight block.
     /// A live route selects one complete expert from a verified HBM bank.
-    // TODO(rusty-bends-overhaul): A routed binding requires eight distinct in-range IDs and a complete bank.
+    // TODO(proof #1217): A routed binding requires eight distinct in-range IDs and a complete bank.
     pub fn bind(&self, bank: Span, route: Option<&[u32; super::EXPERTS]>) -> Result<Product> {
-        // TODO(rusty-bends-overhaul): SRAM weight spans must match the immutable reservation for this tile.
+        // TODO(proof #1217): SRAM weight spans must match the immutable reservation for this tile.
         if Some(bank) != self.resident {
             Arena::hbm(bank.address(), bank.bytes()).map_err(|e| e.to_string())?;
         } else if self.routed_slot.is_some()

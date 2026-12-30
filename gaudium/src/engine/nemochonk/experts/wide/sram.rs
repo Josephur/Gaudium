@@ -49,7 +49,7 @@ pub struct SramReservation {
 /// 2. No two reservations within the SAME [`SramPhase`] overlap (refused before launch).
 /// 3. Distinct phases (e.g. `MixerSparse` and `ExpertMoe`) safely reuse the same transient SRAM
 ///    with zero persistent bytes across phases.
-// TODO(rusty-bends-overhaul): every reservation is 128B aligned inside arena and Gaudi 2 SRAM,
+// TODO(proof #1217): every reservation is 128B aligned inside arena and Gaudi 2 SRAM,
 // and no two reservations in the same SramPhase overlap in physical SRAM bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertSramMap {
