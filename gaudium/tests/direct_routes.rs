@@ -80,15 +80,41 @@ impl Site {
 
     /// `front`: the global options.
     fn serve_behind(&self, front: &[&str], managed: bool, args: &[&str]) -> Server {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        // Reset inherited SIGHUP/SIGQUIT ignores so positive stop-signal tests do not depend on the caller's shell (#1168).
+        #[cfg(unix)]
+        #[allow(unsafe_code)]
+        {
+            use std::os::unix::process::CommandExt;
+            extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            // SAFETY: async-signal-safe reset of SIGHUP (1) and SIGQUIT (3) to SIG_DFL (0) in the child before exec.
+            unsafe {
+                run.pre_exec(|| {
+                    signal(1, 0);
+                    signal(3, 0);
+                    Ok(())
+                });
+            }
+        }
+        self.serve_by(run, front, managed, args)
+    }
+
+    /// `run`: what starts the program.
+    fn serve_by(&self, run: Command, front: &[&str], managed: bool, args: &[&str]) -> Server {
         static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
         let log = self.0.join(format!("log-{}", NEXT_LOG.fetch_add(1, Ordering::Relaxed)));
         let to = std::fs::File::create(&log).unwrap();
-        self.serve_logging(front, managed, args, log, to)
+        self.serve_by_logging(run, front, managed, args, log, to)
     }
 
     /// As [`Self::serve_behind`], with the server's messages written to `to`, which `log` can be read from.
     fn serve_logging(&self, front: &[&str], managed: bool, args: &[&str], log: PathBuf, to: std::fs::File) -> Server {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        self.serve_by_logging(Command::new(env!("CARGO_BIN_EXE_gaudium")), front, managed, args, log, to)
+    }
+
+    fn serve_by_logging(&self, mut run: Command, front: &[&str], managed: bool, args: &[&str], log: PathBuf, to: std::fs::File) -> Server {
         for name in ["GAUDIUM_MODEL", "GAUDIUM_H6", "GAUDIUM_KERNELS", "GAUDIUM_FP8_ACT", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_CARDS", "IG_PCI"] {
             run.env_remove(name);
         }
@@ -427,22 +453,34 @@ fn the_steering_tool_measures_with_the_rows_a_server_captures() {
 #[test]
 fn a_fault_signal_ends_the_program_in_order() {
     let site = Site::new("fault");
-    let (dir, h6, count) = (site.model("q3", QWEN3), site.at("h6"), site.at("count"));
-    std::fs::create_dir(&count).unwrap();
+    let (dir, h6) = (site.model("q3", QWEN3), site.at("h6"));
     let model = format!("a={dir}");
     let args = ["--mock-engine", "--mock-speed", "10000", "--q3-direct", &h6, "--q3-direct-model", "a", "--model", &model, "--max-ctx", "8192", "--parallel", "1"];
-    let counted = [&args[..], &["--exit-on-card-fault", &count]].concat();
     std::thread::scope(|s| {
-        for (signal, args, code, word) in [
-            ("ILL", &counted[..], 70, "went well: no card is open"),
-            ("ILL", &args, 71, "nothing counts how often"),
-            ("TRAP", &args, 71, "nothing counts how often"),
-            ("ABRT", &args, 71, "nothing counts how often"),
-            ("TERM", &args, 0, ""),
+        for (signal, counted, code, word) in [
+            ("ILL", true, 70, "went well: no card is open"),
+            ("ILL", false, 71, "nothing counts how often"),
+            ("TRAP", false, 71, "nothing counts how often"),
+            ("ABRT", false, 71, "nothing counts how often"),
+            ("TERM", false, 0, ""),
+            ("HUP", false, 0, ""),
+            ("QUIT", false, 0, ""),
         ] {
             let site = &site;
+            let base_args = &args;
             s.spawn(move || {
-                let mut server = site.serve(false, args);
+                // Each counted case gets its own directory so multiple counted signals do not
+                // share the 2-restarts-per-30-minutes limit.
+                let count = counted.then(|| {
+                    let c = site.at(&format!("count-{signal}"));
+                    std::fs::create_dir(&c).unwrap();
+                    c
+                });
+                let full_args: Vec<&str> = match &count {
+                    Some(c) => base_args.iter().copied().chain(["--exit-on-card-fault", c.as_str()]).collect(),
+                    None => base_args.to_vec(),
+                };
+                let mut server = site.serve(false, &full_args);
                 assert!(server.up(), "{}", server.log());
                 // (a load has its handlers taken and set again)
                 server.ask("/v1/completions", Some(r#"{"model":"a","prompt":"hi","max_tokens":4}"#));
@@ -454,10 +492,38 @@ fn a_fault_signal_ends_the_program_in_order() {
                 }
                 let (ended, log) = (server.child.wait().unwrap(), server.log());
                 assert!(ended.code() == Some(code) && log.contains(word), "{signal}: {ended:?} {log}");
-                assert_eq!(log.contains("gaudium: a panic"), signal != "TERM", "{signal}: {log}");
+                assert_eq!(log.contains("gaudium: a panic"), !["TERM", "HUP", "QUIT"].contains(&signal), "{signal}: {log}");
             });
         }
     });
+}
+
+/// As `nohup` and a shell's background start it: the terminal's end and Ctrl-\ are nothing to it, also behind a load.
+#[test]
+fn a_program_started_with_a_signal_ignored_goes_on() {
+    let site = Site::new("ignored");
+    let (dir, h6) = (site.model("q3", QWEN3), site.at("h6"));
+    let model = format!("a={dir}");
+    let args = ["--mock-engine", "--mock-speed", "10000", "--q3-direct", &h6, "--q3-direct-model", "a", "--model", &model, "--max-ctx", "8192", "--parallel", "1"];
+    let mut run = Command::new("sh");
+    run.args(["-c", "trap '' HUP QUIT; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_gaudium")]);
+    let mut server = site.serve_by(run, &[], false, &args);
+    assert!(server.up(), "{}", server.log());
+    let send = |signal: &str, to: u32| assert!(Command::new("kill").args([signal, &to.to_string()]).status().unwrap().success());
+    for signal in ["-HUP", "-QUIT"] {
+        send(signal, server.child.id());
+        let (ok, answer) = server.send("/v1/completions", Some(r#"{"model":"a","prompt":"hi","max_tokens":4}"#));
+        assert!(ok, "{signal}: {answer} {}", server.log());
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(server.child.try_wait().unwrap().is_none(), "{}", server.log());
+    send("-TERM", server.child.id());
+    let begun = Instant::now();
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(60), "{}", server.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(server.child.wait().unwrap().code(), Some(0), "{}", server.log());
 }
 
 /// A Direct server with `--steer` emits the `Mode::Auto` prompt-boundary steering frame on

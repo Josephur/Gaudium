@@ -95,7 +95,7 @@ fn send_tgkill(tid: i32, sig: i32) {
 extern "C" fn foreign_handler(_: i32) {}
 
 fn take_the_handlers() {
-    for sig in [4, 5, 6, 15] {
+    for sig in [1, 3, 4, 5, 6, 15] {
         // SAFETY: test-only no-op handler, immediately replaced by `signals::reassert`.
         unsafe {
             let handler = std::mem::transmute::<extern "C" fn(i32), usize>(foreign_handler);
@@ -893,8 +893,18 @@ fn role_packing_owner(dir: &Path, kind: &str) {
 
 /// Child role: external SIGILL / SIGTERM check.
 fn role_external_signal(dir: &Path, kind: &str) {
+    if !kind.starts_with("ext-ignored") {
+        // Reset inherited SIGHUP/SIGQUIT ignores so positive tests do not depend on the caller's shell (#1168).
+        // SAFETY: sets SIGHUP (1) and SIGQUIT (3) to SIG_DFL (0) before signals::install().
+        unsafe {
+            signal(1, 0);
+            signal(3, 0);
+        }
+    }
     signals::install();
     panic_guard::install().unwrap();
+    take_the_handlers();
+    signals::reassert();
     panic_guard::set_limit(SHORT);
     panic_guard::only_the_guard_may_stop();
     let card = panic_guard::opening().unwrap();
@@ -2052,13 +2062,25 @@ fn test_external_signals() {
     const SYS_TGKILL: std::ffi::c_long = 234;
     for (kind, sig, expect_code, expect_status) in [
         ("ext-term", 15, 0, "hit=None outside=1 asked=false"),
+        ("ext-hup", 1, 0, "hit=None outside=1 asked=false"),
+        ("ext-quit", 3, 0, "hit=None outside=1 asked=false"),
+        // ignored at the start: only the SIGTERM behind them asks
+        ("ext-ignored-hup", 1, 0, "hit=None outside=1 asked=false"),
+        ("ext-ignored-quit", 3, 0, "hit=None outside=1 asked=false"),
         ("ext-ill", 4, EXIT_CODE, "hit=Some((4, false)) outside=0 asked=true"),
         ("ext-ill-pid", 4, EXIT_CODE, "hit=Some((4, false)) outside=0 asked=true"),
         ("ext-term-during-panic", 15, EXIT_NOT_IN_ORDER, "outside=1"),
     ] {
         let dir = CaseDir::new(kind);
         let err_file = File::create(dir.path().join("err")).unwrap();
-        let mut child = Command::new("/proc/self/exe")
+        let ignored = kind.starts_with("ext-ignored");
+        // (`exec` keeps the number of the process and what is ignored)
+        let exe = fs::read_link("/proc/self/exe").unwrap();
+        let mut start = Command::new(if ignored { Path::new("/bin/sh") } else { &exe });
+        if ignored {
+            start.args(["-c", "trap '' HUP QUIT; exec \"$0\""]).arg(&exe);
+        }
+        let mut child = start
             .env(ROLE_ENV, "external-signal")
             .env(DIR_ENV, dir.path())
             .env(KIND_ENV, kind)
@@ -2079,6 +2101,12 @@ fn test_external_signals() {
         } else {
             // SAFETY: sending signal to our own live child process.
             assert_eq!(unsafe { kill(child.id() as i32, sig) }, 0);
+        }
+        if ignored {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(child.try_wait().unwrap().is_none() && !dir.path().join("status").exists(), "{kind}: it stopped");
+            // SAFETY: as above.
+            assert_eq!(unsafe { kill(child.id() as i32, 15) }, 0);
         }
         let start = Instant::now();
         let status = loop {

@@ -32,7 +32,7 @@ fn take_the_handlers() {
         assert!(!unsafe { dlopen(file.as_ptr(), 0x102) }.is_null());
         return;
     }
-    for sig in [4, 5, 6, 15] {
+    for sig in [1, 3, 4, 5, 6, 15] {
         // SAFETY: the handler does nothing.
         unsafe { signal(sig, foreign as extern "C" fn(i32) as usize) };
     }
@@ -294,14 +294,34 @@ struct Case {
 }
 
 impl Case {
+    #[allow(unsafe_code)]
     fn new(how: &str, kind: usize) -> Self {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        // Reset inherited SIGHUP/SIGQUIT ignores so positive tests do not depend on the caller's shell (#1168).
+        // SAFETY: async-signal-safe reset of SIGHUP (1) and SIGQUIT (3) to SIG_DFL (0) before exec.
+        unsafe {
+            run.pre_exec(|| {
+                signal(1, 0);
+                signal(3, 0);
+                Ok(())
+            });
+        }
+        Self::by(run, how, kind)
+    }
+
+    /// `run`: what starts the case.
+    fn by(mut run: Command, how: &str, kind: usize) -> Self {
         let dir = std::env::temp_dir().join(format!("gaudium-panic-guard-{}-{how}-{kind}", std::process::id()));
         std::fs::create_dir_all(dir.join("accel")).unwrap();
         std::fs::write(dir.join("accel/accel0"), [0; 4096]).unwrap();
         let file = |name| Stdio::from(std::fs::File::create(dir.join(name)).unwrap());
         // (ahead of the start: on a busy machine the child has run for a while when `spawn` returns)
         let start = Instant::now();
-        let child = Command::new(std::env::current_exe().unwrap())
+        let child = run
             .args(["--exact", "child", "--nocapture", "--test-threads=1"])
             .env(CASE, format!("{how} {kind} {}", dir.display()))
             .stdout(file("out"))
@@ -391,6 +411,8 @@ fn signals_from_outside_are_not_the_guards() {
         // external SIGILL records the hit, rings the bell, and returns without parking the owner
         ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_CODE),
         ("sent-term", "TERM", "hit: none", "guard false outside 1", 0),
+        ("sent-hup", "HUP", "hit: none", "guard false outside 1", 0),
+        ("sent-quit", "QUIT", "hit: none", "guard false outside 1", 0),
         // behind every look at the stops, while the card closes
         ("late-term", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
         ("late-term-server", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_CODE),
@@ -405,6 +427,23 @@ fn signals_from_outside_are_not_the_guards() {
             assert!(err.contains("(from outside)") && !err.contains("That thread stays parked"), "{how}: {err}");
         }
     }
+}
+
+/// `nohup` and a shell's background start: SIGHUP and SIGQUIT stay ignored, also behind the runtime's loader.
+#[test]
+fn a_signal_ignored_at_the_start_asks_for_nothing() {
+    let mut run = Command::new("sh");
+    run.args(["-c", "trap '' HUP QUIT; exec \"$0\" \"$@\""]).arg(std::env::current_exe().unwrap());
+    let mut run = Case::by(run, "sent-ignored", 0);
+    until(&run.dir.join("ready"));
+    let send = |signal: &str, to: u32| assert!(Command::new("sh").args(["-c", &format!("kill -{signal} {to}")]).status().unwrap().success());
+    send("HUP", run.child.id());
+    send("QUIT", run.child.id());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(run.child.try_wait().unwrap().is_none() && !run.read("out").contains("hit:"), "{}{}", run.read("err"), run.read("out"));
+    send("TERM", run.child.id());
+    let (ended, err, out, _) = run.end();
+    assert!(ended == Some(0) && out.contains("hit: none") && out.contains("guard false outside 1"), "{ended:?} {err}{out}");
 }
 
 /// An outside SIGILL or SIGTRAP restarts a blocked raw read(2) via SA_RESTART while still draining.
