@@ -88,14 +88,23 @@ impl EmbedHub {
         m.back = (all > 1).then(|| (all, Instant::now() + CLIENTS_RETURN));
     }
 
-    /// Waits until the clients just answered are back, their time is over, or the requests that wait fill a
-    /// tile of `max_tokens`.
-    pub fn gather(&self, idx: usize, max_tokens: usize) {
+    /// Waits until the clients just answered are back (up to `max_slots`), their time is over, or
+    /// the requests that wait fill a tile of `max_tokens`. With `max_slots <= 1`, no extra wait is
+    /// added because only one request can enter each batch.
+    pub fn gather(&self, idx: usize, max_tokens: usize, max_slots: usize) {
         let mut g = self.mu.lock().unwrap();
+        if max_slots <= 1 {
+            g[idx].back = None;
+            return;
+        }
         while let Some((jobs, until)) = g[idx].back {
             let q = &g[idx].queue;
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() || q.len() >= jobs || q.iter().map(|(_, j)| j.rows(max_tokens)).sum::<usize>() >= max_tokens {
+            let target = jobs.min(max_slots);
+            if left.is_zero()
+                || q.len() >= target
+                || q.iter().map(|(_, j)| j.rows(max_tokens)).sum::<usize>() >= max_tokens
+            {
                 g[idx].back = None;
                 return;
             }
@@ -167,11 +176,13 @@ impl EmbedHub {
         end_jobs(gone, why);
     }
 
-    /// Dequeues the oldest active job and coalesces compatible non-cancelled jobs up to
-    /// `max_tokens` rows of a tile when the front job fits within the packed bucket limit. A job with images is
-    /// a batch of its own.
-    // TODO(proof #1217): a batch that holds an image holds one job.
-    pub fn take_batch(&self, idx: usize, max_tokens: usize) -> Vec<EmbedJob> {
+    /// Dequeues the oldest active job and coalesces up to `max_slots` compatible non-cancelled jobs
+    /// (total rows up to `max_tokens`) when the front job fits within the packed bucket limit. A
+    /// job with images is a batch of its own.
+    // TODO(proof #1217): a batch holds at most `max_slots.max(1)` jobs and a batch that
+    // holds an image holds one job.
+    pub fn take_batch(&self, idx: usize, max_tokens: usize, max_slots: usize) -> Vec<EmbedJob> {
+        let max_slots = max_slots.max(1);
         let mut cancelled = Vec::new();
         let mut batch = Vec::new();
         {
@@ -189,9 +200,9 @@ impl EmbedHub {
             if let Some(head) = first {
                 let mut accum_rows = head.rows(max_tokens);
                 batch.push(head);
-                if accum_rows <= max_tokens && !batch[0].has_images() {
+                if batch.len() < max_slots && accum_rows <= max_tokens && !batch[0].has_images() {
                     let mut i = 0;
-                    while i < q.len() {
+                    while i < q.len() && batch.len() < max_slots {
                         if q[i].1.cancel.load(Ordering::Relaxed) {
                             if let Some((_, c)) = q.remove(i) {
                                 cancelled.push(c);
@@ -229,9 +240,10 @@ fn end_jobs(jobs: Vec<EmbedJob>, why: &str) {
 pub(super) fn drive_embeddings(state: Arc<AppState>, idx: usize) {
     let limits = || TurnLimits::read(state.cfg.queue_config.as_deref());
     let batch_budget = state.models[idx].embed_batch.max(1) as usize;
+    let max_slots = state.models[idx].lanes.max(1);
     loop {
         // (before the card is asked for: another model's request may take it meanwhile)
-        state.embeds.gather(idx, batch_budget);
+        state.embeds.gather(idx, batch_budget, max_slots);
         let since = state.embeds.oldest(idx).unwrap_or_else(Instant::now);
         let Some(turn) = state.turns.acquire_from_unless(
             idx,
@@ -263,7 +275,7 @@ pub(super) fn drive_embeddings(state: Arc<AppState>, idx: usize) {
         }
 
         let op = state.card_op.lock().unwrap();
-        let mut jobs = state.embeds.take_batch(idx, batch_budget);
+        let mut jobs = state.embeds.take_batch(idx, batch_budget, max_slots);
         if jobs.is_empty() {
             drop(op);
             drop(turn);
@@ -789,7 +801,7 @@ mod tests {
         };
         let waits = |idx: usize| {
             let t = Instant::now();
-            hub.gather(idx, 512);
+            hub.gather(idx, 512, 16);
             t.elapsed()
         };
         let noted = |idx: usize| hub.mu.lock().unwrap()[idx].back;
@@ -814,15 +826,47 @@ mod tests {
         hub.mu.lock().unwrap()[0].back = Some((16, far));
         assert!(waits(0) < Duration::from_secs(60));
         // a request that comes ends the wait where it is the last one
-        hub.take_batch(0, 512);
-        hub.take_batch(0, 512);
+        hub.take_batch(0, 512, 16);
+        hub.take_batch(0, 512, 16);
         hub.mu.lock().unwrap()[0].back = Some((1, far));
         std::thread::scope(|s| {
-            let waiting = s.spawn(|| hub.gather(0, 512));
+            let waiting = s.spawn(|| hub.gather(0, 512, 16));
             submit(50);
             waiting.join().unwrap();
         });
         assert!(noted(0).is_none());
+        // max_slots <= 1 never waits for returning clients
+        hub.mu.lock().unwrap()[0].back = Some((4, far));
+        let t = Instant::now();
+        hub.gather(0, 512, 1);
+        assert!(t.elapsed() < Duration::from_secs(60) && noted(0).is_none());
+    }
+
+    #[test]
+    fn embed_hub_caps_joined_batch_at_max_slots() {
+        for slots in [1usize, 3, 16] {
+            let hub = EmbedHub::new(1);
+            let mut rxs = Vec::new();
+            let total = slots + 2;
+            for _ in 0..total {
+                let (job, rx) = mk_job(8, EmbedOpts::default());
+                hub.submit(0, job);
+                rxs.push(rx);
+            }
+            let first = hub.take_batch(0, 1024, slots);
+            assert_eq!(first.len(), slots, "slots={slots}");
+            let mut seen = first.len();
+            loop {
+                let next = hub.take_batch(0, 1024, slots);
+                if next.is_empty() {
+                    break;
+                }
+                assert!(next.len() <= slots, "slots={slots} got {}", next.len());
+                seen += next.len();
+            }
+            assert_eq!(seen, total, "slots={slots}");
+            assert!(hub.end_if_empty(0));
+        }
     }
 
     #[test]
@@ -845,19 +889,19 @@ mod tests {
         assert!(!hub.submit(0, j4));
 
         // First batch picks j1 (200) and coalesces j3 (250), 256 rows each, skipping mrl j2 and huge j4
-        let b1 = hub.take_batch(0, 512);
+        let b1 = hub.take_batch(0, 512, 16);
         assert_eq!(b1.len(), 2);
         assert_eq!(b1[0].items[0].len(), 200);
         assert_eq!(b1[1].items[0].len(), 250);
         assert!(!hub.end_if_empty(0));
 
         // Next batch starts with j2 (mrl_opts), preventing starvation
-        let b2 = hub.take_batch(0, 512);
+        let b2 = hub.take_batch(0, 512, 16);
         assert_eq!(b2.len(), 1);
         assert_eq!(b2[0].opts.dimensions, Some(1024));
 
         // Final batch picks j4
-        let b3 = hub.take_batch(0, 512);
+        let b3 = hub.take_batch(0, 512, 16);
         assert_eq!(b3.len(), 1);
         assert_eq!(b3[0].items[0].len(), 400);
         assert!(hub.end_if_empty(0));
@@ -890,7 +934,7 @@ mod tests {
             };
             hub.submit(0, job);
         }
-        let batches = std::iter::from_fn(|| Some(hub.take_batch(0, 512)).filter(|b| !b.is_empty()));
+        let batches = std::iter::from_fn(|| Some(hub.take_batch(0, 512, 16)).filter(|b| !b.is_empty()));
         let got: Vec<Vec<usize>> = batches.map(|b| b.iter().map(|j| j.items[0].len()).collect()).collect();
         assert_eq!(got, [vec![1], vec![2, 3, 5], vec![4]]);
     }
