@@ -1,3 +1,5 @@
+//! Tests of the programs of the replay form.
+
 use super::*;
 use crate::{
     engine::qwen4::{

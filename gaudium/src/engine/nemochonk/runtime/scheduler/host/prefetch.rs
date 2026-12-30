@@ -1,3 +1,5 @@
+//! Copies the next piece of a kept prompt ahead of the transfer to the card.
+//!
 //! Copy the next frame while the pump and worker transfer the current one.
 //! These mappings are locked in the server. The worker's session owns the
 //! separate registered DMA buffers and drains its upload before acknowledging.

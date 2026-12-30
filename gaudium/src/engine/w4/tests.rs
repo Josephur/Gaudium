@@ -1,3 +1,5 @@
+//! Tests of the 4-bit formats and of their packers.
+
 use super::live::v2_row_base_exp;
 use super::*;
 use crate::gguf::{dequant::decode_blocks, types::GgmlType};

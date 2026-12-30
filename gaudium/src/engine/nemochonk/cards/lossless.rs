@@ -1,3 +1,5 @@
+//! Lossless compressed BF16 weights (LBF16) on a card stage: which matrices, and how they unpack.
+//!
 //! Opt-in v7 storage. Only complete BF16 NK matrices in the manifest are packed.
 //! Norms, biases, the padded indexer score matrix and FP32-output router stay raw.
 //! Routed MXFP4 pools are unchanged. A cache error never changes this policy.

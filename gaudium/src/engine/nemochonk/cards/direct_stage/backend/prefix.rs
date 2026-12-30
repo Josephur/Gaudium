@@ -1,3 +1,5 @@
+//! A lane's kept state on one card as one block of bytes, whole or as a difference.
+//!
 //! A stage image in lane-independent order. Only append-only rows can still be read
 //! from the device at retirement. All mutable data comes from the READ checkpoint.
 use super::*;

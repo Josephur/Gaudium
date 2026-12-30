@@ -1,3 +1,5 @@
+//! The filters, methods and functions a chat template can call.
+
 use super::eval::{Args, Interp};
 use super::ops::{binary, capitalize, dict_items, test, title};
 use super::value::{compare, json_dumps, values_equal, JsonOpts, Value};

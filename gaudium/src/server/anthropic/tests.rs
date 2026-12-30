@@ -1,3 +1,5 @@
+//! Tests of the Messages API translation.
+
 use super::super::outparse::ToolDelta;
 use super::*;
 

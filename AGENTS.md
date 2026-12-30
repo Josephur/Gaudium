@@ -21,30 +21,37 @@ Gaudium is a clean-room inference engine for Intel Gaudi 2 (HL-225). The release
 
 ## Project layout
 
-Start here before searching the tree. Each file opens with a `//!` line that says what it does, so `grep -m1 '^//!' gaudium/src/engine/*.rs` lists a folder's contents. When you add, move or remove a folder named here, update this section in the same PR.
+To find a part, search the [code map](docs/code-map.md): it has one line for every source file, and a list of where to start for frequent work. For example `grep -i 'prompt lookup' docs/code-map.md`. The line is the first sentence of the `//!` text each file opens with, so keep that true when you change a file. After you add, move or remove a file, run `tools/code-map` and commit the result. When a folder named below changes, update this section in the same PR. `tools/hygiene.sh` checks all of it.
 
 **Direct is the only engine.** It builds its own command lists and launches them through the G2CFirm SDK. The older engine that used the vendor's graph compiler is gone. `gaudium_base::graph` remains as the neutral description that Direct code lowers into programs. Remaining uses of "Wave" or "recipe" are leftovers or helpers, not a second path to extend.
 
 | Work on | Where |
 |---|---|
 | Command line, help, options | `gaudium/src/cli/`, entry point `gaudium/src/main.rs` |
-| HTTP server, model loading and switching, tools, chat formats | `gaudium/src/server/` (`routes.rs`, `admission.rs`, `lifecycle.rs`, `ctx_budget.rs` for the context split, `lanes.rs`) |
-| Reading a checkpoint's configuration | `gaudium/src/model_spec/`, GGUF in `gaudium/src/gguf/` |
-| Parts all models share: loading, prompts, lanes, scheduling, sampling, drafting, workers | `gaudium/src/engine/direct_*` and `gaudium/src/engine/shared/` |
+| HTTP server, model loading and switching, tools, chat formats | `gaudium/src/server/` (`routes.rs`, `admission.rs`, `lifecycle.rs`, `ctx_budget.rs` for the context split, `lanes.rs`), chat text in `gaudium/src/model_text/` |
+| Reading a checkpoint's configuration | `gaudium/src/model_spec/`, GGUF in `gaudium/src/gguf/`, edited weights in `gaudium/src/weight_patch/` |
+| Parts all models share: loading, prompts, lanes, scheduling, sampling, workers | `gaudium/src/engine/direct_*`, `gaudium/src/engine/shared/` and the single files `gaudium/src/engine/*.rs` |
+| Drafting | `gaudium/src/engine/shared/drafts/`, `gaudium/src/engine/shared/spec/`, `gaudium/src/engine/spec*`, `gaudium/src/engine/draft_*` |
 | Which formats and options each family supports | `gaudium/src/engine/load_formats.rs`, `gaudium/src/engine/option_support.rs` |
 | Several cards | `gaudium/src/engine/multi_card/` |
-| One model family | `gaudium/src/engine/{gemma4,inkling2,muse_glimmer,qwen3,qwen4}/direct/`, `gaudium/src/engine/qwen_image/` |
+| One model family | `gaudium/src/engine/{gemma4,inkling2,muse_glimmer,qwen3,qwen4}/direct/`, the family's other files `gaudium/src/engine/{gemma4,inkling2,muse_glimmer,qwen3,qwen4}*`, `gaudium/src/engine/qwen_image/` |
 | NemoChonk (Nano, Flash) | `gaudium/src/engine/nemochonk/`: `runtime/` scheduler and drafter, `cards/` placement and prefill and decode programs, `experts/` routed experts, `recurrent/`, `sparse/` attention and index |
-| Weight formats | `gaudium/src/engine/fp8_pack/`, `gaudium/src/engine/w4/`, `gaudium/src/engine/lbf16/` |
-| Radar, mind reader, observatory, steering | `gaudium/src/engine/insight/`, `gaudium/src/observatory/`, `gaudium/src/steer/` |
-| Learned drafts, prompt cache, prompts on disk | `gaudium/src/dfusion/`, `gaudium/src/cache_ram/`, `gaudium/src/prompt_store/` |
+| Weight formats | `gaudium/src/engine/fp8_*`, `gaudium/src/engine/w4/`, `gaudium/src/engine/lbf16/` |
+| Radar, mind reader, observatory, steering | `gaudium/src/engine/insight/`, `gaudium/src/observatory/`, `gaudium/src/steer/`, tools in `tools/nic_insight/` and `tools/steer/` |
+| Learned drafts, prompt cache, prompts on disk | `gaudium/src/dfusion/`, `gaudium/src/cache_ram/`, `gaudium/src/prompt_store/`, drafter training in `tools/draft_distill/` |
 | Images and video for models | `gaudium/src/vision/`, `gaudium/src/engine/direct_vit/` |
+| Other single parts of the engine crate | `gaudium/build.rs`, `gaudium/src/*.rs`, `gaudium/src/{core,nic,sampler,tokenizer}/` |
 | Programs that run on the card | `kernels/tpc/` (C and assembly), pins in `kernels/tpc/direct_sources.txt`, simulator in `kernels/sim/` |
-| Browser code | `ui/js/`, tests in `ui/test/` |
+| Our firmware for the NIC cores | `firmware/nic-core/` |
+| Browser code | `ui/`, scripts in `ui/js/`, tests in `ui/test/` |
 | Terminal client | `cli/` |
-| Tuning, quality and measurement tools | `tools/rapid` with `tools/rapid_lib/`, `tools/quality/`, `tools/bench/`, `tools/gate/` |
-| OpenRattle builds and proofs | `tools/rattle/`, `tools/check-native`, [guide](docs/rattle.md) |
+| Tuning, quality and measurement tools | `tools/rapid` with `tools/rapid_lib/` and `gaudium/src/engine/rapid*`, `tools/quality/`, `tools/bench/`, `tools/gate/`, `tools/api_check/`, single scripts `tools/*.py` and `tools/pdf/` |
+| Host programs beside the engine | `gaudium/src/bin/` (the Rapid runners), `gaudium/examples/`, `gaudium/checkpoint/` |
+| Tests of the whole engine | `gaudium/tests/` |
+| OpenRattle parts, builds and proofs | `gaudium/rattle/`, `tools/rattle/`, `tools/check-native`, [guide](docs/rattle.md) |
+| Repository checks | `tools/hygiene.sh`, `tools/code-map`, `tools/githooks/`, `tools/tests/`, `.github/workflows/` |
 | Releases and packages | `packaging/`, [guide](docs/releasing.md) |
+| Guides and recorded measurements | `docs/`, `docs/measurements/` |
 
 The crates below the engine, lowest first. A crate uses only those above it in this table.
 
@@ -58,7 +65,7 @@ The crates below the engine, lowest first. A crate uses only those above it in t
 | `gaudium/pictures/`, `gaudium/video/` | Media readers and the video decoder |
 | `gaudium/card/` | Device access, firmware start, transfers, live telemetry |
 
-`gaudium/rattle/` stands beside them: `rt/src/` holds the OpenRattle modules, `rt/proofs/` their proofs, `src/` the safe Rust border and `planner/` the native schedule planner. Tests that check the whole engine are in `gaudium/tests/`. Import rules between families and crates are in [module ownership](docs/module-ownership.md). `gaudium/verified/` and `rusty-bends-build/` belong to the paused RustyBends work (§3).
+`gaudium/rattle/` stands beside them: `rt/src/` holds the OpenRattle modules, `rt/proofs/` their proofs, `src/` the safe Rust border and `planner/` the native schedule planner. Import rules between families and crates are in [module ownership](docs/module-ownership.md). `gaudium/verified/` and `rusty-bends-build/` belong to the paused RustyBends work (§3).
 
 ## 1. Design for Gaudi 2
 

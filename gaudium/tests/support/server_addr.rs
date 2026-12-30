@@ -1,3 +1,5 @@
+//! Finds the address a started test server listens on, in its log.
+
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;

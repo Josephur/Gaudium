@@ -1,3 +1,5 @@
+//! The mask and row counts that let one prompt program serve tiles of any length.
+//!
 //! Row counts are data. The program and every address within it depend only on the bucket.
 use crate::engine::direct_abi::{pin, Pinned};
 use crate::engine::direct_graph::{exact, rows_space};

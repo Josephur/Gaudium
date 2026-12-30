@@ -1,3 +1,5 @@
+//! Tests of an engine that serves its lanes one after another.
+
 use std::collections::VecDeque;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 

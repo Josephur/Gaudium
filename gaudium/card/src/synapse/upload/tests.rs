@@ -1,3 +1,5 @@
+//! Tests of the upload pipeline and of the direct reads.
+
 use std::sync::Arc;
 
 use crate::synapse::ffi::SynapseError;

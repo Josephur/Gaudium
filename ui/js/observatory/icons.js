@@ -1,3 +1,5 @@
+// The observatory's icons.
+//
 // All paths use the same 24 px coordinate space.
 const paths = {
   inspect:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0M16 16l5 5M7 13v-2m3.5 2V7m3.5 6V9',

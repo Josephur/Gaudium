@@ -1,3 +1,5 @@
+//! The weights of the image pipeline: their description, packing and place.
+//!
 //! The same descriptions drive checkpoint admission, packing, HBM and matrix views.
 use super::*;
 use crate::fp8::{bf16_to_f32, e4m3_to_f32, f32_to_bf16_rne, quantize_rows_bf16};

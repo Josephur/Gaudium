@@ -1,3 +1,5 @@
+//! Turns saved as a difference to the turn before: exact rows, damaged parents and restarts.
+
 use super::*;
 use crate::engine::nemochonk::runtime::scheduler::host::PersistenceStats;
 

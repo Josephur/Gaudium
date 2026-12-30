@@ -1,3 +1,5 @@
+//! Reads what a run printed: its tokens, its identity report and close calls.
+
 use std::collections::BTreeMap;
 
 use crate::verified::{vs_fork_outcome, VsIdentity};

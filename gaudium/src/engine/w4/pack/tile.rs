@@ -1,3 +1,5 @@
+//! Where a code and a scale lie in a tile, and the packers of one tile (plain, SSE2 and assembly).
+
 /// Packed HBM byte offset of `(col, row_in_tile)` inside one expert's tiled MXFP4 code buffer
 /// `[256, in_cols / 2, tiles]`.
 ///

@@ -1,3 +1,5 @@
+//! The ring that carries accepted tokens from the engine to the learner.
+//!
 //! Each run pins one inference revision. Supervision crosses the boundary
 //! only after the verifier has committed a prefix, including its correction.
 use super::{
