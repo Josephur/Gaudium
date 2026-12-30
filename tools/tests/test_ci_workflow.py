@@ -93,8 +93,9 @@ def label(step):
     return step.get("name") or step.get("uses")
 
 
-def run_steps(job, github, part=None, fails=None, cancel=None):
-    """The labels of the steps that run, in order, when the step `fails` fails or the run is cancelled in `cancel`."""
+def run_steps(job, github, part=None, fails=None, cancel=None, outputs=None):
+    """The labels of the steps that run, in order, when the step `fails` fails or the run is cancelled in `cancel`.
+    `outputs` has what a step with an id puts out when it runs."""
     status, done, outcomes = "success", [], {}
     for step in job["steps"]:
         contexts = {"github": github, "steps": outcomes, "matrix": {"part": part or {}}}
@@ -109,7 +110,7 @@ def run_steps(job, github, part=None, fails=None, cancel=None):
                 outcome = "failure"
                 status = "failure" if status == "success" else status
         if "id" in step:
-            outcomes[step["id"]] = {"outcome": outcome}
+            outcomes[step["id"]] = {"outcome": outcome, "outputs": (outputs or {}).get(step["id"], {}) if started else {}}
     return done
 
 
@@ -130,6 +131,7 @@ def run_jobs(jobs, github, fails=()):
 
 @unittest.skipIf(yaml is None, "needs PyYAML")
 class WorkflowTests(unittest.TestCase):
+    WHICH = "Which tests the changed files need"
     VERSION_STEP = 'Version (a release tag must be "v" + the crate version, on a commit of main)'
 
     def setUp(self):
@@ -194,6 +196,9 @@ class WorkflowTests(unittest.TestCase):
                     read.setdefault(name, source.name)
         self.assertLessEqual({"docs/reference.md", "docs/outstanding-features.md", "docs/rapid.md", "AGENTS.md"}, set(read))
         in_quick = " ".join(s.get("run", "") for s in self.quick["jobs"]["quick"]["steps"])
+        for name, source in read.items():  # the short check must run the tool test that reads a changed document
+            if source.startswith("test_") and source not in in_quick and (ROOT / "tools/tests" / source).exists():
+                self.assertIn("tools", self.needed([name]), f"{source} reads {name}")
         for name, source in read.items():
             with self.subTest(name=name, source=source):
                 self.assertTrue(starts(paths, [name]) or source in in_quick)
@@ -208,8 +213,10 @@ class WorkflowTests(unittest.TestCase):
 
     def test_a_quick_check_runs_after_another_failed(self):
         job = self.quick["jobs"]["quick"]
-        names = [label(s) for s in job["steps"]]
-        commands = [s["run"] for s in job["steps"][1:]]
+        every = [label(s) for s in job["steps"]]
+        self.assertEqual(every[-3:], [self.WHICH, "Page tests", "Tool tests"])
+        names = every[:-3]
+        commands = [s["run"] for s in job["steps"][1:-3]]
         self.assertEqual(commands[:2], ["tools/hygiene.sh --self-test", "tools/hygiene.sh"])
         for part in ("pip\" install ./cli", "unittest discover -s cli/tests", "gaudium-chat\" --help"):
             self.assertIn(part, commands[2])
@@ -217,11 +224,47 @@ class WorkflowTests(unittest.TestCase):
                                         "tools/tests/test_project_layout.py tools/tests/test_ci_workflow.py"])
         self.assertFalse([s for s in job["steps"] if "continue-on-error" in s])
         for event, github in EVENTS.items():
+            pull = github["event_name"] == "pull_request"
             for failed in [None] + names[1:]:
                 with self.subTest(event=event, failed=failed):
-                    self.assertEqual(run_steps(job, github, fails=failed), names)
+                    self.assertEqual(run_steps(job, github, fails=failed), names + [self.WHICH] * pull)
+                    for page in (True, False):
+                        for tools in (True, False):
+                            outputs = {"changed": {"page": "yes" if page else "", "tools": "yes" if tools else ""}}
+                            more = [self.WHICH] + ["Page tests"] * page + ["Tool tests"] * tools
+                            self.assertEqual(run_steps(job, github, fails=failed, outputs=outputs), names + (more if pull else []))
             self.assertEqual(run_steps(job, github, fails=names[0]), names[:1])
             self.assertEqual(run_steps(job, github, cancel=names[1]), names[:2])
+
+    def needed(self, changed):
+        """What the short check's own script puts out for a pull request that changes these files."""
+        script = next(s["run"] for s in self.quick["jobs"]["quick"]["steps"] if label(s) == self.WHICH)
+        with tempfile.TemporaryDirectory() as folder:
+            git = Path(folder, "git")
+            git.write_text('#!/bin/sh\n[ "$*" = "diff --name-only --no-renames HEAD^1 HEAD" ] && cat "$FILES"\n')
+            git.chmod(0o755)
+            files, output = Path(folder, "files"), Path(folder, "output")
+            files.write_text("".join(f"{name}\n" for name in changed))
+            output.touch()
+            env = {"PATH": f"{folder}:{os.defpath}", "FILES": str(files), "GITHUB_OUTPUT": str(output)}
+            subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], env=env, check=True, timeout=30)
+            return {line.removesuffix("=yes") for line in output.read_text().splitlines()}
+
+    def test_the_short_check_tests_a_changed_page_and_changed_tools(self):
+        for changed, expected in [
+            (["ui/js/app.js"], {"page"}), (["tools/rapid"], {"tools"}), (["packaging/engine.py", "gaudium/src/main.rs"], {"tools"}),
+            ([".github/workflows/ci.yml"], {"tools"}), (["ui/index.html", "tools/steer/dimmer.py"], {"page", "tools"}),
+            (["docs/rapid.md"], {"tools"}), (["docs/server.md", "README.md"], set()), (["gaudium/tools/x", "cli/ui/x"], set()), ([], set()),
+        ]:
+            with self.subTest(changed=changed):
+                self.assertEqual(self.needed(changed), expected)
+        # the same tests as the full set runs, folder by folder
+        steps = {label(s): s for s in self.quick["jobs"]["quick"]["steps"]}
+        full = [s.get("run", "") for s in self.jobs["build"]["steps"]]
+        folders = {m for run in full for m in re.findall(r"unittest discover -s tools/(\w+) ", run)}
+        self.assertEqual(set(re.search(r"for folder in (.+); do", steps["Tool tests"]["run"])[1].split()), folders)
+        self.assertEqual((steps["Page tests"]["run"], steps["Page tests"]["working-directory"]), ("node --test test/", "ui"))
+        self.assertEqual(steps["actions/checkout@v7"]["with"], {"fetch-depth": 2})
 
     def test_the_rust_tests_that_the_own_suite_leaves_out_still_run(self):
         """Compared on one commit of main: the suite has all tests of the job `tests` but those inside the examples."""
