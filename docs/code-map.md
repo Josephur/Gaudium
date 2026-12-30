@@ -101,6 +101,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `registry.rs`: Optional private registry
 - `requests.rs`: Recent chat requests, as the server reports them
 - `response_store.rs`: The in-memory store of past responses (`POST /v1/responses` with `store`): what `GET /v1/responses/{id}`, `GET /v1/responses/{id}/input_items` and …
+- `room.rs`: The room a model is loaded with, as the model screen changes it: its context, the parallel slots that share it, and whether and where its images are read
 - `routes.rs`: The route table: every route the router in `handle_request` serves, with its kind, and the API key gate that answers or refuses a request by that kind
 - `sampling_fields.rs`: The sampler fields of a request, for every route and model: read and held to their ranges once, before the request takes a lane or wakes an engine. (Penalties …
 - `setup.rs`: The model screen's requests: what can be loaded, and the start of a load

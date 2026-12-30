@@ -46,6 +46,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     const row = now.profiles.find((r) => r.id === plan.target);
     if (!row) return 'The server refused this model and kept its earlier configuration.';
     if (plan.context && row.context !== plan.context) return 'The server could not start with this context. It kept its earlier configuration.';
+    if (plan.room && (row.slotsSet !== plan.room.slots || row.imagesSet !== plan.room.images)) return 'The server could not start with these slots and images. It kept its earlier configuration.';
     if (plan.formats && !sameFormats(row.formats, plan.formats)) return `The server could not start with these formats. It kept its earlier configuration.${row.formatsLost ? ' ' + row.formatsLost : ''}`;
     if (plan.head && !(await hold(() => api.read('heads', { id: plan.target }))).heads.some((h) => h.current && isDraft(h.name, plan))) {
       return 'The server could not use this DFusion draft. It kept its earlier configuration.';
@@ -59,7 +60,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     let base = plan.instance, lost = false, sent = 0;
     const change = () => (plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
       : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, disabled_taps: plan.disabled,
-        ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...(plan.formats && { formats: plan.formats }) }));
+        ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...plan.room, ...(plan.formats && { formats: plan.formats }) }));
     tell({ step: 'Checking the configuration…' });
     await hold(async () => {
       if (lost) {
@@ -124,9 +125,9 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
 
   async function run(plan) {
     let resized = false;
-    const changes = !!(plan.register || plan.head || plan.context || plan.formats);
+    const changes = !!(plan.register || plan.head || plan.context || plan.room || plan.formats);
     try {
-      if (changes) { plan.instance = await configure(plan); resized = !!(plan.before || plan.formatsBefore); }
+      if (changes) { plan.instance = await configure(plan); resized = !!(plan.before || plan.formatsBefore || plan.roomBefore); }
       await load(plan, changes);
       resized = false;
       if (plan.mode) {
@@ -140,10 +141,10 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     } catch (e) {
       let error = e.message;
       if (resized && !stop) {   // what was chosen passed the server's checks and then did not load: back to what ran before
-        const [what, was] = plan.formatsBefore ? ['choice', 'its earlier formats' + (plan.before ? ` and ${tokens(plan.before)} tokens` : '')] : ['size', `${tokens(plan.before)} tokens`];
+        const [what, was] = plan.formatsBefore || plan.roomBefore ? ['choice', `its earlier ${plan.formatsBefore ? 'formats' : 'settings'}${plan.before ? ` and ${tokens(plan.before)} tokens` : ''}`] : ['size', `${tokens(plan.before)} tokens`];
         tell({ step: `This ${what} did not load. Going back to ${was}…` });
         try {
-          const old = { ...plan, head: '', register: null, context: plan.before, formats: plan.formatsBefore };
+          const old = { ...plan, head: '', register: null, context: plan.before, formats: plan.formatsBefore, room: plan.roomBefore };
           await configure(old); await load(old, true);
           error += ` The model is back at ${was}.`;
         } catch (again) { error += ` The old ${what} could not be restored: ${again.message}`; }

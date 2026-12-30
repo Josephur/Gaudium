@@ -604,14 +604,14 @@ fn restore_lines(
     let old = |line: &str| !trial || accepted.lines().any(|l| l == line);
     // (of each kind the last line counts, with whether it is new)
     type Kept<T> = Option<(T, bool)>;
-    let mut models = Vec::<(String, Kept<u64>, Kept<JsonValue>)>::new();
+    let mut models = Vec::<(String, Kept<room::Room>, Kept<JsonValue>)>::new();
     for (line, (id, load)) in loads.iter().filter_map(|l| Some((l, load_entry(l)?))) {
         let i = models.iter().position(|(own, ..)| *own == id).unwrap_or_else(|| {
             models.push((id, None, None));
             models.len() - 1
         });
         match load {
-            Load::Context(ctx) => models[i].1 = Some((ctx, !old(line))),
+            Load::Context(room) => models[i].1 = Some((room, !old(line))),
             Load::Formats(v) => models[i].2 = Some((v, !old(line))),
         }
     }
@@ -856,7 +856,7 @@ fn restore_lines(
             .any(|d| d.id == id && d.deferred_draft_err.is_some());
         let alone = |ctx, choice| with_load_cap(cfg, &id, ctx, choice, cap_of).ok();
         let context_only = || alone(ctx, None).filter(|_| !has_deferred_draft && !rem_ctx && choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
-        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && !rem_fmt && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
+        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && !rem_fmt && (!new_choice || room::with(cfg, &id, ctx.unwrap()).is_err()));
         let (kept, lost) = match context_only() {
             Some(next) => (Some(next), true),
             None => (formats_only(), false),
@@ -939,15 +939,15 @@ fn restore_lines(
     Ok((trial, unread.take(), skipped))
 }
 
-/// `cfg` with the context and the formats that the registry keeps for model `id`.
+/// `cfg` with the room and the formats that the registry keeps for model `id`.
 fn with_load(
     cfg: &ServerConfig,
     id: &str,
-    ctx: Option<u64>,
+    ctx: Option<room::Room>,
     choice: Option<&JsonValue>,
 ) -> Result<ServerConfig, String> {
     let next = match ctx {
-        Some(ctx) => context::with(cfg, id, ctx)?.0,
+        Some(ctx) => room::with(cfg, id, ctx)?.0,
         None => cfg.clone(),
     };
     match choice {
@@ -960,7 +960,7 @@ fn with_load(
 fn with_load_cap(
     cfg: &ServerConfig,
     id: &str,
-    ctx: Option<u64>,
+    ctx: Option<room::Room>,
     choice: Option<&JsonValue>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<ServerConfig, String> {
@@ -972,7 +972,8 @@ fn with_load_cap(
 
 /// What an entry changes of the load of a served model.
 enum Load {
-    Context(u64),
+    /// (with the slots and the images that belong to it)
+    Context(room::Room),
     Formats(JsonValue),
 }
 
@@ -984,7 +985,7 @@ fn load_entry(line: &str) -> Option<(String, Load)> {
     }
     let load = match v.get("formats") {
         Some(choice) => Load::Formats(choice.clone()),
-        None => Load::Context(v.get("context")?.as_u64()?),
+        None => Load::Context(room::Room::of_record(&v)?),
     };
     Some((field(&v, "id").to_string(), load))
 }
@@ -1274,14 +1275,18 @@ pub(super) fn handle_in(
             return write_error(stream, 409, "invalid_request_error", "Wait for the model to load.");
         }
         let id = field(v, "id");
-        let described = || match choice {
-            _ if action == "load_options" => formats::describe(served, id, v, &roots),
-            Some(choice) => {
-                let choice = formats::asked(served, id, choice, &roots)?;
-                formats::refuse_unbuilt(served, id, &choice)?;
-                context::describe(state, &formats::with(served, id, &choice)?, id)
+        let described = || {
+            // (sizes and formats are checked with the slots and the images on the screen)
+            let mut seen = room::on_screen(served, id, v)?;
+            let parts = (action == "load_options").then(|| formats::describe(&seen, id, v, &roots)).transpose()?;
+            if let Some(choice) = choice {
+                let choice = formats::asked(&seen, id, choice, &roots)?;
+                formats::refuse_unbuilt(&seen, id, &choice)?;
+                seen = formats::with(&seen, id, &choice)?;
             }
-            None => context::describe(state, served, id),
+            let Some(parts) = parts else { return context::describe(state, &seen, id) };
+            let room = room::describe(state, &seen, id, v.get("context").and_then(JsonValue::as_u64))?;
+            Ok(format!("{},{room}}}", parts.strip_suffix('}').ok_or("The choices could not be described.")?))
         };
         return match described() {
             Ok(data) => write_json(stream, 200, &data),
@@ -1357,7 +1362,7 @@ pub(super) fn handle_in(
             lines = format!("{lines}{record}\n");
         }
         // a head, a context and the formats change together in one restart
-        let sized = action == "set_context" || v.get("context").is_some();
+        let sized = action == "set_context" || room::changes(v);
         if action == "set_formats" && choice.is_none() {
             return Err("Choose the formats to load.".into());
         }
@@ -1369,10 +1374,9 @@ pub(super) fn handle_in(
             }
             let mut kept = Vec::new();
             if sized {
-                let asked = v.get("context").and_then(JsonValue::as_u64).ok_or("Enter a context length in tokens.")?;
-                let (sized, ctx) = context::with(&next, id, asked)?;
+                let (sized, room) = room::with(&next, id, room::asked(&next, id, v)?)?;
                 next = sized;
-                kept.push(format!(r#"{{"context":{ctx},"id":{}}}"#, jq(id)));
+                kept.push(room.record(id));
             }
             if let Some(choice) = choice {
                 let (line, chosen) = formats::record(&next, id, &formats::asked(&next, id, choice, &roots)?)?;

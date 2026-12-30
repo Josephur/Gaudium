@@ -2388,6 +2388,106 @@ mod direct_binding {
     /// Non-`GAUDIUM_*` marker for isolated child re-execution in host tests.
     const ALONE_KEY: &str = "TEST_REGISTRY_ALONE";
 
+    /// Slots and images are chosen beside the context, in the same record. What is asked for is loaded or refused, no
+    /// format changes with it, and `null` gives back what the server was started with.
+    #[test]
+    fn the_model_screen_changes_slots_and_images_and_never_a_format() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, SCAL_OVERHEAD, TEST_CARD_BYTES};
+        use crate::server::{direct, room};
+        if alone_with(&[(ALONE_KEY, "room")]).is_some() {
+            return;
+        }
+        let (_root, reg, _, mg_dir, _, common_h6, _) = direct_site("room");
+        let mut e = build_embed_harness(&[("glim", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            (state.cfg.mock_engine, state.cfg.vision, state.cfg.max_ctx) = (None, false, 65_536);
+            state.cfg.models = vec![ModelSpecEntry { id: "glim".into(), dir: mg_dir.clone() }];
+            let own = ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8All), ..Default::default() };
+            state.cfg.per_model = vec![("glim".into(), own)];
+            state.models[0].dir = mg_dir;
+        }
+        let ids = ["glim".to_string()];
+        let owners = [None, None, Some(DirectAliases { ids: &ids, h6: common_h6, profile: None }), None, None, None];
+        let sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let _scoped = direct::scope_selection(&sel);
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/gaudium/engine".into(),
+            path: "/gaudium/engine".into(),
+            query: HashMap::new(),
+            headers: [("content-type", "application/json"), ("sec-fetch-site", "same-origin")].map(|(k, v)| (k.into(), v.into())).into(),
+            body: Vec::new(),
+            streamed: None,
+        };
+        let ask = |card: u64, action: &str, more: &str| {
+            let body = json::parse_json(&format!(r#"{{"action":"{action}","id":"glim"{more}}}"#)).unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+            let cards = TestFixture::from_cards(&[("01:00.0", 0, Some(card))], Ok(Some("/dev/accel/accel_controlD0".into())));
+            with_test_probes(cards, || crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, action, &body, &reg, &|| Ok(())));
+            let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            (head.starts_with("HTTP/1.1 200"), body.to_string())
+        };
+        let limits = |card, more: &str| {
+            let (ok, body) = ask(card, "load_options", more);
+            assert!(ok, "{body}");
+            json::parse_json(&body).unwrap()
+        };
+        let n = |v: &JsonValue, k: &str| v.get("slots").unwrap().get(k).unwrap().as_u64();
+        let v = limits(TEST_CARD_BYTES, "");
+        assert_eq!((n(&v, "value"), n(&v, "start"), n(&v, "most")), (None, Some(1), Some(16)), "{}", v.dump());
+        let fits = n(&v, "fits").unwrap();
+        assert!(fits >= 4, "{}", v.dump());
+        let vision = v.get("vision").unwrap();
+        assert_eq!((vision.get("value").unwrap().as_str(), vision.get("start").unwrap().as_str()), (None, Some("off")), "{}", v.dump());
+        assert_eq!(n(&limits(TEST_CARD_BYTES, r#","slots":4"#), "value"), Some(4));
+
+        // a wrong choice is refused and leaves nothing to start with
+        for wrong in [r#""slots":0"#, r#""slots":65"#, r#""slots":17"#, r#""slots":"many""#, r#""images":"maybe""#, r#""images":true"#] {
+            let (ok, body) = ask(TEST_CARD_BYTES, "set_context", &format!(r#","context":65536,{wrong}"#));
+            assert!(!ok && !reg.join("pending").exists(), "{wrong}: {body}");
+        }
+        // images asked for by name on a card with room for the text alone: the reason, not a load without them
+        let bytes = |images: &str| {
+            let v = json::parse_json(&format!(r#"{{"images":"{images}"}}"#)).unwrap();
+            let mut cfg = room::on_screen(&e.h.state.cfg, "glim", &v).unwrap();
+            with_test_probes(TestFixture::from_cards(&[("01:00.0", 0, Some(TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into()))), || {
+                direct::plan(&mut cfg, "glim", Some(TEST_CARD_BYTES)).unwrap().map_err(|e| e.text().to_string()).unwrap().bytes
+            })
+        };
+        let (text, all) = (bytes("off"), bytes("on"));
+        assert!(text < all, "the images take room: {text} {all}");
+        let small = text + SCAL_OVERHEAD;
+        let (ok, why) = ask(small, "set_context", r#","context":65536,"images":"on""#);
+        assert!(!ok && why.contains("GiB") && !reg.join("pending").exists(), "{why}");
+        let v = limits(small, "");
+        let options = v.get("vision").unwrap().get("options").unwrap().as_array().unwrap().to_vec();
+        let refused: Vec<_> = options.iter().map(|o| (o.get("value").unwrap().as_str(), o.get("refused").unwrap().as_str().is_some())).collect();
+        assert_eq!((refused[0], refused[1], refused[3]), ((None, false), (Some("on"), true), (Some("off"), false)), "{}", v.dump());
+
+        // what is chosen is one line, and the next start has it
+        let (ok, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":65536,"slots":4,"images":"on""#);
+        assert!(ok, "{body}");
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "{\"context\":65536,\"slots\":4,\"images\":\"on\",\"id\":\"glim\"}\n");
+        let was = e.h.state.cfg.clone();
+        let mut now = was.clone();
+        assert_eq!(restore_from_with(&mut now, &reg, Some(&mut sel.clone())), Ok(true));
+        let own = |cfg: &ServerConfig| {
+            let o = &cfg.per_model[0].1;
+            (o.max_ctx, o.parallel, o.vision_patches, o.vision_device, o.precision, o.kv_fp8_values, o.draft_model.clone())
+        };
+        let (before, after) = (own(&was), own(&now));
+        assert_eq!((after.0, after.1, after.2, after.3), (Some(65_536), Some(4), None, Some(crate::decisions::VisDevice::VisCard)));
+        assert_eq!((after.4, after.5, &after.6), (before.4, before.5, &before.6), "no format changes");
+        // a request that names neither keeps both, and `null` goes back to the start
+        let of = |more: &str| own(&room::on_screen(&now, "glim", &json::parse_json(more).unwrap()).unwrap());
+        assert_eq!(of("{}"), after);
+        assert_eq!(of(r#"{"slots":null,"images":null}"#), (after.0, before.1, before.2, before.3, before.4, before.5, before.6.clone()));
+        assert_eq!(of(r#"{"slots":2}"#).1, Some(2));
+    }
+
     /// Runs this test again alone, in a process with `vars`; `None` in that process.
     fn alone_with(vars: &[(&str, &str)]) -> Option<()> {
         if vars.iter().all(|(k, v)| std::env::var(k).is_ok_and(|own| own == *v)) {

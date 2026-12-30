@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { choose, draftClash, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
+import { choose, draftClash, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo, imagePart, restartWords, roomOf, roomRefused } from '../js/lib/setup.js';
 import { isDraft, restarting, setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
 import { HttpError, STOPPING, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
 import { ENGINE_READS, readEngine, stopping } from '../js/lib/api.js';
@@ -309,4 +309,55 @@ test('the context set for an entry and the model\'s own maximum are two numbers'
   assert.match(contextFacts({ context:524288, contextMax:524288, modelMax:262144, slots:2 }).set, /for all 2 slots together/);
   assert.match(contextFacts({ context:4096, contextMax:8192, modelMax:262144 }).less, /This backend can be set to 8,192 at most/);
   assert.equal(contextFacts({ context:40960, contextMax:40960, modelMax:40961 }).less, '', 'whole chunks are no limit of the backend');
+});
+
+// ---------------------------------------------------------------------------------------------- slots and images
+test('a choice of slots or images is sent only when it differs, and the start\'s own is sent as null', () => {
+  const row = { slots:1, slotsSet:null, imagesSet:null };
+  assert.deepEqual(roomOf(row, undefined, 1), { can:true, slots:1, error:'', room:{ slots:null, images:null }, changed:false });
+  assert.deepEqual(roomOf(row, { slots:'4', images:'off' }, 1).room, { slots:4, images:'off' });
+  assert.equal(roomOf(row, { slots:'1' }, 1).changed, false);
+  const set = { slots:4, slotsSet:4, imagesSet:'on' };
+  assert.equal(roomOf(set, {}, 1).changed, false);
+  assert.deepEqual([roomOf(set, { slots:'1' }, 1).room.slots, roomOf(set, { images:null }, 1).room, roomOf(set, { slots:'1' }).room.slots], [null, { slots:4, images:null }, 1]);
+  // the start itself changed under a kept choice of the same number: nothing is asked for by itself
+  assert.equal(roomOf(set, { slots:'4' }, 4).changed, false);
+  for (const wrong of ['', ' ', '0', '65', '2.5', '-1', 'many']) { const r = roomOf(set, { slots:wrong }, 1); assert.match(r.error, /1 to 64/, wrong); assert.equal(r.slots, 4); assert.equal(r.changed, false); }
+  // a server of an earlier version names neither: nothing is offered or sent
+  assert.deepEqual([roomOf({ slots:2 }, { slots:'4' }).can, roomOf({ slots:2 }, { slots:'4' }).changed], [false, false]);
+});
+test('what does not fit is refused with the largest number that does, and images with their reason', () => {
+  const view = { slots:{ fits:6 }, vision:{ start:'off', options:[null, 'on', 'host', 'off'].map(value => ({ value, refused:value === 'on' ? 'too large' : null })) } };
+  const of = (slots, images = null) => roomRefused({ can:true, slots, room:{ slots, images } }, view);
+  assert.deepEqual([of(6), of(7), of(2, 'on'), of(2, 'host')], ['', 'At most 6 slots fit with the current settings.', 'Images: too large', '']);
+  assert.equal(roomRefused({ can:true, slots:1, room:{ images:null } }, { slots:{ fits:0 }, vision:null }), 'No number of slots passes the checks with the current settings.');
+  assert.equal(roomRefused({ can:true, slots:1, room:{ images:null } }, null), '');
+  const part = imagePart(view.vision, 'on');
+  assert.deepEqual(part.options.map(o => [o.value, o.label, o.detail, o.state]), [['', 'As started', 'off', 'ok'], ['on', 'On', 'on the card', 'refused'], ['host', 'On', 'on the processor', 'ok'], ['off', 'Off', '', 'ok']]);
+  assert.equal(part.options[1].why, 'too large'); assert.equal(imagePart(null, 'on'), null);
+});
+test('the restart is said with all that changes', () => {
+  assert.deepEqual([restartWords(false, true, false), restartWords(true, false, false), restartWords(true, true, true), restartWords()],
+    ['A new context size restarts the server', 'New formats restart the server', 'New formats, a new context size and other slots or images restart the server', '']);
+});
+test('new slots and images go to the server in one change, and one that does not load is taken back', async () => {
+  const wire = (over) => {
+    const s = server(over), row = { slotsSet:null, imagesSet:'off' }, read = s.api.read, change = s.api.change;
+    s.api.read = async a => { const r = await read(a); if (a === 'setup') r.profiles = r.profiles.map(p => ({ ...p, ...(p.id === 'B' ? row : {}) })); return r; };
+    s.api.change = async (a, data) => { const r = await change(a, data); if (!s.deaf) Object.assign(row, { slotsSet:data.slots, imagesSet:data.images }); s.deaf = false; return r; };
+    return Object.assign(s, { row });
+  };
+  const plan = { ...planB, context:8192, before:8192, room:{ slots:4, images:'on' }, roomBefore:{ slots:null, images:'off' } };
+  let s = wire();
+  await s.jobs.start({ ...plan });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
+  assert.deepEqual([s.posts[0][0], s.posts[0][1].slots, s.posts[0][1].images, s.posts[0][1].context], ['set_context', 4, 'on', 8192]);
+  s = wire({ refuse:() => s.row.slotsSet === 4 ? 'needs more memory' : '' });
+  await s.jobs.start({ ...plan });
+  assert.match(s.jobs.get().error, /^needs more memory The model is back at its earlier settings and 8,192 tokens/);
+  assert.equal(s.posts.filter(p => p[0] === 'set_context').at(-1)[1].context, 8192);
+  assert.deepEqual([s.row, s.context.B], [{ slotsSet:null, imagesSet:'off' }, 8192]);
+  s = wire(); s.deaf = true;
+  await s.jobs.start({ ...plan });
+  assert.match(s.jobs.get().error, /could not start with these slots and images/);
 });
