@@ -1,6 +1,6 @@
 // sim_check: runs Gaudium TPC kernels on the Intel Gaudi SDK's TPC simulator (no card) and compares them with host references.
 //
-//   make -C kernels sim-run            builds the kernels, the glue and this program, then runs every case
+//   make -C kernels sim-run            builds the kernels, launch fixtures and this program, then runs every case
 //   build/kernels/sim_check <kernel dir> [case...]
 //
 // Each case instantiates its kernel through Gaudium's own glue library (InstantiateTpcKernel, as the graph compiler does:
@@ -1970,7 +1970,7 @@ static std::string case_moe_expand(Glue& g) {
 // vector. Gate-up columns and down input rows hold channel 128 a + 64 h + l at 128 a + 2 l + h.
 static std::string case_ik_deq(Glue& /*tpc_glue*/) {
     Glue g;
-    if (!g.open(g_kdir + "/libgaudium_ik.so")) return "cannot load libgaudium_ik.so";
+    if (!g.open(g_kdir + "/sim/libgaudium_ik.so")) return "cannot load libgaudium_ik.so";
     const int8_t LV[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     auto f16_to_f32 = [](uint16_t h) {
         const uint32_t sgn = (h >> 15) & 1, ex = (h >> 10) & 31, man = h & 1023;
@@ -3396,7 +3396,7 @@ static std::string case_qsa_select(Glue& g, bool wide) {
 // Compare every output, including both halfwords next to an odd-offset router slice.
 static std::string case_wave_plan(Glue&, bool fp8) {
     Glue g;
-    if (!g.open(g_kdir + "/libgaudium_mme.so")) return "cannot load Wave MME glue";
+    if (!g.open(g_kdir + "/sim/libgaudium_mme.so")) return "cannot load Wave MME glue";
     std::string timings;
     for (int version : {1, 2, 3}) for (uint32_t t : {1u, 2u, 4u, 8u, 12u, 16u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
         const bool v2 = version >= 2, compact = version == 3;
@@ -3471,7 +3471,7 @@ static std::string case_wave_plan(Glue&, bool fp8) {
 // and both scratch (`gaudium_moe_ar_expand`) and hot-slot (`gaudium_moe_ar_expandd`) forms.
 static std::string case_moe_ar_expand(Glue& /*tpc_glue*/, bool dst) {
     Glue st;
-    if (!st.open(g_kdir + "/libgaudium_st.so")) return "cannot load libgaudium_st.so";
+    if (!st.open(g_kdir + "/sim/libgaudium_st.so")) return "cannot load libgaudium_st.so";
     std::mt19937 rng(dst ? 296 : 295);
     std::string note;
     for (uint32_t bits : {2u, 3u, 4u}) {
@@ -9446,7 +9446,7 @@ static const Case CASES[] = {
     // among others; and a direction stored in natural order instead of lane order must fail the comparison.
     {"steer", [](Glue& /*tpc_glue*/) -> std::string {
          Glue ga;
-         if (!ga.open(g_kdir + "/libgaudium_sr.so")) return "cannot load libgaudium_sr.so";
+         if (!ga.open(g_kdir + "/sim/libgaudium_sr.so")) return "cannot load libgaudium_sr.so";
          std::mt19937 rng(369);
          std::normal_distribution<float> n01(0.0f, 1.0f);
          auto lane = [](uint64_t c) { return (c / 128) * 128 + ((c % 128) % 2 ? 64 + (c % 128) / 2 : (c % 128) / 2); };
@@ -11084,7 +11084,7 @@ int main(int argc, char** argv) {
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::g_kdir = kdir;
     gsim::Glue glue;
-    if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;
+    if (!glue.open(kdir + "/sim/libgaudium_tpc.so")) return 2;
     for (int i = 2; i < argc; ++i) {   // a name no case has: say which names exist instead of running nothing or half the list
         bool known = false;
         for (const gsim::Case& c : gsim::CASES) known |= c.name == std::string(argv[i]);

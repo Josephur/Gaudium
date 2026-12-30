@@ -187,11 +187,6 @@ pub(super) fn print_tail() {
          \x20                       scale table while a Muse Glimmer --precision fp8 load uploads.\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
-         \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue\n\
-         \x20                       libraries, as in the kernel simulator (docs/kernel-sim.md). No\n\
-         \x20                       engine loads the glue, a Direct load reads the pinned objects\n\
-         \x20 GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels\n\
-         \x20                       prints the tensor shapes of a node it refuses\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
          \x20                       version (release builds set it; unset = the version alone).\n\

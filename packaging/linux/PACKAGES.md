@@ -12,7 +12,7 @@ that changed since older versions and the way back to one.
 | Path | What |
 |---|---|
 | `/usr/bin/gaudium` | The engine and its HTTP server. |
-| `/usr/bin/gaudium-build-kernels` | Builds the TPC kernels and glue libraries with this host's SDK. |
+| `/usr/bin/gaudium-build-kernels` | Builds the TPC kernels with this host's SDK. |
 | `/usr/share/gaudium/kernels/` | The kernel sources. |
 | `/usr/share/gaudium/ui/` | The Web UI. |
 | `/usr/lib/systemd/system/gaudium.service` | The server as a system service (installed, not enabled). |

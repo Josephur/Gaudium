@@ -113,6 +113,8 @@ class CargoArchive(Packaging):
         done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"))
         self.assertEqual(done.returncode, 0, done.stderr)
         files = self.contents(archive)
+        self.assertIn("kernels/tpc/add_norm_gaudi2.c", files)
+        self.assertFalse(any(name.startswith(("kernels/glue/", "kernels/sim/")) for name in files))
         with tarfile.open(archive) as tar:  # whatever umask made this checkout
             self.assertEqual({oct(m.mode) for m in tar if m.isdir() or m.mode & 0o100}, {"0o755"})
             self.assertEqual({oct(m.mode) for m in tar if m.isfile() and not m.mode & 0o100}, {"0o644"})

@@ -13,17 +13,7 @@ static GlueCodeReturn w4_whole(HabanaKernelParams* p, HabanaKernelInstantiation*
 }
 static uint64_t w4_dim(const Tensor& t, int d) { return d < (int)t.geometry.dims ? t.geometry.maxSizes[d] : 1; }
 
-static GlueCodeReturn moe_w4_glue_(const std::string& g, HabanaKernelParams* p, HabanaKernelInstantiation* out, bool& handled);
 static GlueCodeReturn moe_w4_glue(const std::string& g, HabanaKernelParams* p, HabanaKernelInstantiation* out, bool& handled) {
-    const GlueCodeReturn r = moe_w4_glue_(g, p, out, handled);
-    if (handled && r != GLUE_SUCCESS && getenv("GAUDIUM_W4_GLUE_DEBUG")) {   // which shape did the graph compiler hand us
-        fprintf(stderr, "moe_w4 glue %s -> %d:", g.c_str(), (int)r);
-        for (uint32_t i = 0; i < p->inputTensorNr; ++i) { fprintf(stderr, " in%u(dt %d){", i, (int)p->inputTensors[i].geometry.dataType); for (uint32_t d = 0; d < p->inputTensors[i].geometry.dims; ++d) fprintf(stderr, "%s%llu", d ? "," : "", (unsigned long long)p->inputTensors[i].geometry.maxSizes[d]); fprintf(stderr, "}"); }
-        for (uint32_t i = 0; i < p->outputTensorNr; ++i) { fprintf(stderr, " out%u(dt %d){", i, (int)p->outputTensors[i].geometry.dataType); for (uint32_t d = 0; d < p->outputTensors[i].geometry.dims; ++d) fprintf(stderr, "%s%llu", d ? "," : "", (unsigned long long)p->outputTensors[i].geometry.maxSizes[d]); fprintf(stderr, "}"); }
-        fprintf(stderr, "\n"); }
-    return r;
-}
-static GlueCodeReturn moe_w4_glue_(const std::string& g, HabanaKernelParams* p, HabanaKernelInstantiation* out, bool& handled) {
     handled = true;
     if (g == "gaudium_moe_isa") {   // ISA probe: 3 inputs, 3 outputs, one index point
         GlueCodeReturn r = w4_whole(p, out, 3, 3); if (r != GLUE_SUCCESS) return r;
