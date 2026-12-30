@@ -1320,8 +1320,8 @@ Serve options:
                         slower), but no fp8
                         Qwen4 Direct takes bf16-fp8 on one lane or several with
                         every weight format (default bf16), but no fp8
-                        Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
-                        FP8 weights, bf16-fp8
+                        Muse Glimmer Direct takes bf16, bf16-fp8 or fp8 beside every
+                        format of the weights
                         Gemma 4 Direct takes fp8 for its global layers, and no table
   --indexer-cache <id=d>
                         Sparse-attention indexer key cache of model <id> (NemoChonk Direct):
@@ -2112,7 +2112,7 @@ Generate options:
                         --repeat-prompts <n> sets the request count (default: --lanes).
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
-                        Its values are then FP8 too; --kv-cache bf16 keeps them in BF16.
+                        Use --kv-cache bf16, bf16-fp8 or fp8 for its caches.
                         --max-ctx is per lane, as for --mg-direct with --parallel.
   --ik2-direct <H6>     Direct-SCAL for Inkling 2 on Linux x86-64 (--generate first).
                         One lane, BF16 weights or, with --precision
@@ -2908,8 +2908,8 @@ Generate options:
                         is given, and no fp8
                         Gemma 4 Direct takes fp8 for its global layers, without a table;
                         its sliding rings stay BF16
-                        Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
-                        FP8 weights, bf16-fp8
+                        Muse Glimmer Direct takes bf16, bf16-fp8 or fp8 beside every
+                        format of the weights
   --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8
                         (default, group-128) or bf16
   --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for
