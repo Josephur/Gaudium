@@ -455,6 +455,15 @@ a { color: var(--link); }
 .seg-ctl button { border: 0; background: var(--panel); padding: 6px 12px; cursor: pointer; font-size: var(--t-s); color: var(--fg2); }
 .seg-ctl button + button { border-left: 1px solid var(--line2); }
 .seg-ctl button.on { background: var(--ink); color: var(--on-ink); }
+.changed-mark { margin-left: 7px; padding: 0 6px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-size: var(--t-xs); font-weight: 500; }
+.wrong { color: var(--bad); }
+.field input[aria-invalid=true] { border-color: var(--bad); }
+.opt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; font-size: var(--t-s); color: var(--fg2); }
+.opt-group { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
+.opt-group h3 { margin: 0; font-size: var(--t-m, 15px); }
+.opt-group .notice { margin: -6px 0 0; }
+.opt-group .field { align-content: start; }
+.opt-group .seg-ctl { justify-self: start; }
 .seg-ctl button:disabled { opacity: .45; cursor: not-allowed; }
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: var(--t-s); }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }

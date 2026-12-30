@@ -198,7 +198,7 @@ function StatsLine({ s, open, onToggle, info, nCtx, drafts }) {
 }
 
 // the request's sampling as the readout shows it (from the server's details, else the settings it was sent with)
-// why the method differs from the one picked (docs/ui.md 3.1): the server ran a sampled request on its sampled default
+// why the method differs from the one picked (docs/ui.md 3.2): the server ran a sampled request on its sampled default
 // (gaudium.method_fallback), or the UI ran a greedy-only method greedy
 const methodNoteOf = (seg, snap) => {
   const f = seg && seg.gaudium && seg.gaudium.method_fallback;

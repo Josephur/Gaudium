@@ -530,7 +530,7 @@ assistant checkpoints.
 |---|---|
 | Start | `--draft-tokens <n>` for every model with a drafter, `--draft-tokens <id>=<n>` for one (repeatable). A number that a served drafter cannot do ends the start with the allowed range |
 | Request | `gaudium_draft_tokens` on every endpoint that writes text |
-| Web page | "drafts" beside the message box and in Settings, Sampling (`ui.md` 3.1) |
+| Web page | "drafts" beside the message box and in Settings, Replies (`ui.md` 3.2) |
 
 `<n>` is `auto`, `off`, a number, or `max:` and a number. `auto` is the default: the engine picks the
 number of each step from how many drafts were right and how long the steps took. A plain number is used
@@ -557,7 +557,7 @@ with `gaudium_method: "0"` is refused too. The reply's `gaudium.draft_tokens` sa
 The `hello` event names the labels the resident model runs (`methods.greedy`, `methods.sampled`,
 `methods.loaded`) and those that only run greedy (`methods.greedy_only`); each model entry's `meta`
 names its greedy and sampled labels. A request may ask for one with
-`gaudium_method`; the Web UI's method picker uses this (`ui.md` 3.1).
+`gaudium_method`; the Web UI's method picker uses this (`ui.md` 3.2).
 
 `methods.selectable` (in the `hello` event; `selectable` in `engine_info` and in each model of
 `/gaudium/engine`) is a JSON array of every method id a request may name, each id whole (an id

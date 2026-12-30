@@ -1,0 +1,40 @@
+// The settings of a reply (Settings, Replies): the groups of lib/options.js, a mark at each value that differs from the default, and
+// one button that puts them all back. A setting the loaded model cannot use stays in place, switched off, with the reason.
+import { html, cx } from './h.js';
+import { Field, Seg, Changed } from './fields.js';
+import { DraftPick } from './drafts.js';
+import { GROUPS, OPTIONS, wrongNumber } from '../lib/options.js';
+import { draftHelp } from '../lib/drafts.js';
+import { thinkingFixed } from '../lib/model.js';
+import { methodInfo, greedyOnly } from '../lib/stats.js';
+import { methodPickLabel } from '../lib/methods.js';
+
+function NumberOption({ o, value, dflt, changed, set }) {
+  const wrong = wrongNumber(o, value), id = 's-' + o.key;
+  return html`<${Field} id=${id} label=${o.label} changed=${changed} help=${wrong ? html`<span class="wrong" role="alert">${wrong}</span>` : o.help}>
+    <input id=${id} type="number" min=${o.min} max=${o.max} step=${o.whole ? 1 : 'any'} inputmode=${o.whole ? 'numeric' : 'decimal'} value=${value} aria-invalid=${!!wrong} aria-describedby=${id + '-help'}
+      placeholder=${o.empty || (dflt != null ? `default: ${dflt}` : 'default')} onInput=${(e) => set(o.key, e.target.value)} /></${Field}>`;
+}
+
+export function ReplyOptions({ settings: s, set, props, model, changed, onReset, methods, efforts, greedyOnlyList, greedyMethod, sampledMethod, drafts, onDrafts }) {
+  const def = (props && props.default_generation_settings && props.default_generation_settings.params) || {};
+  const isChanged = (key) => changed.some((o) => o.key === key);
+  const fixed = thinkingFixed(props);
+  const row = (o, control, help) => html`<div class=${cx('field', isChanged(o.key) && 'changed')}><span class="lbl">${o.label}${isChanged(o.key) ? html`<${Changed} />` : null}</span>${control}<div class="help">${help}</div></div>`;
+  const special = {
+    thinking: (o) => row(o, html`<${Seg} label="Thinking" value=${s.thinking} disabled=${!!fixed} onChange=${(v) => set('thinking', v)} options=${[['on', 'On'], ['off', 'Off']]} />`, fixed || 'The model reasons before it answers.'),
+    effort: (o) => row(o, html`<${Seg} label="Effort" value=${s.effort} disabled=${!efforts.length || s.thinking === 'off'} onChange=${(v) => set('effort', v)} options=${[['default', 'Default'], ...efforts.map((l) => [l, l[0].toUpperCase() + l.slice(1)])]} />`,
+      !efforts.length ? 'This model has no effort levels.' : s.thinking === 'off' ? 'Thinking is off.' : 'How long the model reasons.'),
+    draftTokens: (o) => html`<${Field} id="s-drafts" label=${o.label} changed=${isChanged(o.key)} help=${`How many tokens the drafter guesses ahead in each step. ${draftHelp(drafts.range, drafts.range && drafts.range.max ? methodInfo(greedyMethod || sampledMethod || '').short : '')}${drafts.why && drafts.range && drafts.range.max ? ` ${drafts.why}` : ''}`}>
+      <${DraftPick} id="s-drafts" plan=${drafts} onPick=${onDrafts} /></${Field}>`,
+    method: (o) => html`<${Field} id="s-method" label=${o.label} changed=${isChanged(o.key)} help=${methods.length > 1 ? 'Which of the loaded ways to draft is used. One marked “greedy” runs at temperature 0.' : `The loaded model has one way to draft${methods.length || greedyMethod || sampledMethod ? `: ${methodInfo(methods[0] || greedyMethod || sampledMethod).label}` : ''}.`}>
+      <select id="s-method" value=${s.method} disabled=${methods.length < 2} onChange=${(e) => set('method', e.target.value)}><option value="default">engine default</option>${methods.length > 1 ? methods.map((m) => html`<option value=${m}>${methodPickLabel(m)} (${m})${greedyOnly(m, greedyOnlyList) ? ' · greedy' : ''}</option>`) : null}</select></${Field}>`,
+  };
+  return html`<div class="opt-head">
+      <span role="status">${changed.length ? `${changed.length} ${changed.length === 1 ? 'setting differs' : 'settings differ'} from the default` : 'Everything is at its default'}${model ? html` for <b>${model}</b>` : null}.</span>
+      <button class="btn" id="s-reset" disabled=${!changed.length} onClick=${onReset}>Reset to defaults</button>
+    </div>
+    ${GROUPS.map((g) => html`<section class="opt-group" aria-labelledby=${'g-' + g.id}><h3 id=${'g-' + g.id}>${g.name}</h3>${g.help ? html`<p class="notice">${g.help}</p>` : null}
+      <div class="grid2">${OPTIONS.filter((o) => o.group === g.id).map((o) => (special[o.key] ? special[o.key](o)
+        : html`<${NumberOption} key=${o.key} o=${o} value=${s[o.key]} dflt=${o.param && def[o.param]} changed=${isChanged(o.key)} set=${set} />`))}</div></section>`)}`;
+}
