@@ -3,6 +3,7 @@
 //! The private Rapid binary uses the engine's normal Direct worker per rank.
 mod group;
 mod live;
+mod live_wire;
 mod rank;
 use super::super::placement::{arena_budget, check_chain_scratch, plan_direct, CardStagePlan};
 use crate::engine::nemochonk::cards::prefill_cache::PrefillOptions;
@@ -152,7 +153,6 @@ impl Session {
         let live_mode = rounds == 0;
         let wait_max = if live_mode { 900 } else { 120 };
         if !(1..=group::MAX_CARDS).contains(&cards)
-            || (live_mode && cards != 1)
             || (!live_mode && !(1..=group::MAX_ROUNDS).contains(&rounds))
             || !(2..=20).contains(&samples)
             || (live_mode && wait == 0)
@@ -643,6 +643,39 @@ fn with_measured_experts(mut settings: FormatSettings, join: bool) -> FormatSett
     settings
 }
 
+pub(super) fn probe_card_budgets(
+    cards: usize,
+    pci: &str,
+) -> Result<(Vec<String>, Vec<CardBudget>), String> {
+    let pcis = parse_pci_list(pci)?;
+    group::check_cards(
+        cards,
+        &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>(),
+    )?;
+    let resolved = resolve_pci_cards(&pcis)?;
+    let actual = resolved
+        .iter()
+        .map(|p| p.pci.canonical())
+        .collect::<Vec<_>>();
+    group::check_cards(cards, &actual)?;
+    let mut dram = u64::MAX;
+    for info in &resolved {
+        dram = info
+            .probe_hw()
+            .map(|p| p.dram_size_bytes)
+            .filter(|&x| x > 0)
+            .ok_or("HBM probe failed")?
+            .min(dram);
+    }
+    // The engine cuts the stages for the smallest card of the group, so the preflight does too.
+    // TODO(proof #1217): coordinator and workers plan from one capacity, so their stage boundaries agree.
+    let budgets = resolved
+        .iter()
+        .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))
+        .collect();
+    Ok((actual, budgets))
+}
+
 fn command(args: &[String]) -> Result<(), String> {
     if args == ["kernels"] {
         for (file, pin) in program::pins() {
@@ -699,32 +732,7 @@ fn command(args: &[String]) -> Result<(), String> {
     run.queue = PathBuf::from(hook);
     run.available()?;
     run.gate("check")?;
-    let pcis = parse_pci_list(pci)?;
-    group::check_cards(
-        run.cards,
-        &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>(),
-    )?;
-    let resolved = resolve_pci_cards(&pcis)?;
-    let actual = resolved
-        .iter()
-        .map(|p| p.pci.canonical())
-        .collect::<Vec<_>>();
-    group::check_cards(run.cards, &actual)?;
-    let mut dram = u64::MAX;
-    for info in &resolved {
-        dram = info
-            .probe_hw()
-            .map(|p| p.dram_size_bytes)
-            .filter(|&x| x > 0)
-            .ok_or("HBM probe failed")?
-            .min(dram);
-    }
-    // The engine cuts the stages for the smallest card of the group, so the preflight does too.
-    // TODO(proof #1217): coordinator and workers plan from one capacity, so their stage boundaries agree.
-    let budgets = resolved
-        .iter()
-        .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))
-        .collect();
+    let (actual, budgets) = probe_card_budgets(run.cards, pci)?;
     let (expected, room) = preflight(&spec, &formats, &run, budgets)?;
     run.chain = room;
     admitted(&run, &rounds)?;

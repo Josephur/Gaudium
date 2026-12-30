@@ -66,7 +66,64 @@ def parse_priority(raw):
     return {k: plans.bounded(k, obj[k], -1024, 1024) for k in obj}
 
 
-def build_workload_request(phase, prefix=None, rows=None, tile=None, chain=None, time=None,
+def resolve_live_start(model=None, cards=None, context=None, kv="bf16", reserve_mib="auto", idle=900):
+    """Resolve and validate live-session load settings for all Direct models and 1..8 cards."""
+    eff_cards = cards if cards is not None else plans.default_cards(model)
+    eff_model = model.lower() if isinstance(model, str) and model else plans.default_model(eff_cards)
+    if eff_model not in plans.MODELS:
+        raise ValueError(f"unknown Rapid model {eff_model!r}. Choose from {', '.join(plans.MODELS)}")
+    plans.bounded("cards", eff_cards, 1, 8)
+    plans.bounded("idle", idle, 1, 900)
+    if kv not in ("bf16", "fp8"):
+        raise ValueError("KV format must be bf16 or fp8")
+    if eff_model in plans.DIRECT:
+        default_ctx, cap, step = plans.DIRECT[eff_model]
+        if eff_cards != 1:
+            raise ValueError(
+                f"{eff_model} runs whole on one card (rapid-family); multi-card live sessions "
+                "require a pipeline-parallel NemoChonk model (nano, flash)"
+            )
+        if kv != "bf16":
+            raise ValueError(f"{eff_model} live mode requires BF16 KV (--kv bf16)")
+        if str(reserve_mib) not in ("auto", "0"):
+            raise ValueError(f"{eff_model} live mode takes no extra HBM reserve (--reserve-mib 0 or auto)")
+        eff_reserve = "0"
+        eff_context = default_ctx if context is None else context
+        if type(eff_context) is not int or eff_context % step or not step <= eff_context <= cap:
+            raise ValueError(f"{eff_model} needs --context in multiples of {step} through {cap}")
+        return dict(
+            model=eff_model,
+            cards=1,
+            context=eff_context,
+            kv="bf16",
+            reserve_mib=eff_reserve,
+            idle=idle,
+            runner="rapid-family",
+            family=plans.ADAPTER[eff_model],
+        )
+    eff_context = 8192 if context is None else context
+    plans.bounded("context", eff_context, 1024, 1 << 20)
+    if eff_context % 1024:
+        raise ValueError("context must be a multiple of 1024")
+    if str(reserve_mib) == "auto":
+        eff_reserve = "auto"
+    else:
+        if not re.fullmatch("[0-9]{1,5}", str(reserve_mib)):
+            raise ValueError("--reserve-mib must be auto or an integer in 0..98304")
+        eff_reserve = str(plans.bounded("reserve-mib", int(reserve_mib), 0, 98304))
+    return dict(
+        model=eff_model,
+        cards=eff_cards,
+        context=eff_context,
+        kv=kv,
+        reserve_mib=eff_reserve,
+        idle=idle,
+        runner="rapid-stage",
+        family="nemochonk",
+    )
+
+
+def build_workload_request(phase, prefix=None, rows=None, tile=None, pipeline=None, chain=None, time=None,
                            samples=None, control_every=5, prompt_path=None, context=1 << 20):
     if phase not in ("prefill", "decode"):
         raise ValueError("phase must be prefill or decode")
@@ -76,11 +133,21 @@ def build_workload_request(phase, prefix=None, rows=None, tile=None, chain=None,
         rows = 1 if phase == "decode" else 1024
     plans.validate_work(phase, rows, prefix, context)
     if tile is not None:
-        plans.bounded("tile", tile, 1, min(rows, 1024))
-        if phase == "prefill" and (tile % 32 or rows % tile):
-            raise ValueError(f"tile must be a multiple of 32 dividing {rows}")
+        if phase == "decode":
+            if tile != rows:
+                raise ValueError(f"decode workload tile must equal rows ({rows})")
+        else:
+            plans.bounded("tile", tile, 1, min(rows, 1024))
+            if tile % 32 or rows % tile:
+                raise ValueError(f"tile must be a multiple of 32 dividing {rows}")
     if phase == "decode" and chain is not None:
         raise ValueError("decode workload takes no chain flag")
+    if phase == "decode" and pipeline is not None:
+        raise ValueError("decode workload takes no pipeline depth")
+    if pipeline is not None:
+        eff_tile = tile if tile is not None else min(rows, 1024)
+        max_pipe = min(8, rows // eff_tile)
+        plans.bounded("pipeline", pipeline, 1, max_pipe)
     if samples is not None:
         plans.bounded("samples", samples, 2, 20)
     plans.bounded("control_every", control_every, 1, 20)
@@ -93,6 +160,8 @@ def build_workload_request(phase, prefix=None, rows=None, tile=None, chain=None,
     }
     if tile is not None:
         req["tile"] = tile
+    if pipeline is not None:
+        req["pipeline"] = pipeline
     if chain is not None:
         req["chain"] = bool(chain)
     if time is not None:
@@ -104,7 +173,7 @@ def build_workload_request(phase, prefix=None, rows=None, tile=None, chain=None,
     return req
 
 
-def build_try_request(name, tile=None, chain=None, time=None, priority=None,
+def build_try_request(name, tile=None, pipeline=None, chain=None, time=None, priority=None,
                       order_path=None, order_sha384=None, kernel_specs=None,
                       samples=None, force=False, force_control=False):
     if not isinstance(name, str) or not plans.NAME.fullmatch(name) or name == "control":
@@ -112,6 +181,8 @@ def build_try_request(name, tile=None, chain=None, time=None, priority=None,
     req = {"cmd": "try", "id": name}
     if tile is not None:
         req["tile"] = plans.bounded("tile", tile, 1, 1024)
+    if pipeline is not None:
+        req["pipeline"] = plans.bounded("pipeline", pipeline, 1, 8)
     if chain is not None:
         req["chain"] = bool(chain)
     if time is not None:
@@ -122,6 +193,8 @@ def build_try_request(name, tile=None, chain=None, time=None, priority=None,
     if order_path is not None or order_sha384 is not None:
         if not (order_path and order_sha384):
             raise ValueError("provide both order_path and order_sha384")
+        if pri and any(pri.values()):
+            raise ValueError("choose either priority weights or an explicit --order file, not both")
         req["order_path"] = str(order_path)
         req["order_sha384"] = str(order_sha384)
     if kernel_specs:
@@ -681,7 +754,7 @@ def _write_top20_locked(ledger, out, session_label="", limit=20):
                 if wl:
                     cur_wl_key = (wl.get("phase", ""), wl.get("prefix", 0), wl.get("rows", 0))
                     last_workload = f"{wl.get('phase','')} prefix={wl.get('prefix',0)} rows={wl.get('rows',0)}"
-                    cms = rec.get("control_ms")
+                    cms = rec.get("control_ms") or wl.get("control_ms")
                     if cms and float(cms) > 0:
                         wl_ctrl_ms.setdefault(cur_wl_key, []).append(float(cms))
             elif cmd == "control" and rec.get("ok"):
@@ -798,7 +871,7 @@ def above_drift_leaders(ledger_path):
             wl = rec.get("workload") or {}
             if wl:
                 cur_wl_key = (wl.get("phase", ""), wl.get("prefix", 0), wl.get("rows", 0))
-                cms = rec.get("control_ms")
+                cms = rec.get("control_ms") or wl.get("control_ms")
                 if cms and float(cms) > 0:
                     wl_ctrl_ms.setdefault(cur_wl_key, []).append(float(cms))
         elif cmd == "control" and rec.get("ok") and cur_wl_key is not None:
