@@ -476,7 +476,7 @@ pub(super) fn planned_moe_routed(spec: &ModelSpec, form: crate::decisions::IkMoe
 }
 
 /// Drafts per launch of a model's own MTP drafter (`--draft-model <id>=mtp`): delegates routed vs
-/// dense width selection for Inkling 2 to `verified::ikr_mtp_width`.
+/// dense width selection for Inkling 2 to `decisions::ikr_mtp_width`.
 pub(super) fn own_mtp_width(dir: Option<&Path>, moe_form: crate::decisions::IkMoeForm) -> u64 {
     use crate::engine::inkling2::mtp::MtpConfig;
     use crate::decisions::{ikr_mtp_width, ikr_use_routed, IkMoeForm};
