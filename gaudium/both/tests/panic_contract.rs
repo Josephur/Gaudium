@@ -41,6 +41,7 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
     fn munmap(at: *mut std::ffi::c_void, n: usize) -> i32;
     fn abort() -> !;
+    fn _exit(code: i32) -> !;
     fn raise(sig: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn getpid() -> i32;
@@ -314,6 +315,7 @@ fn role_direct_owner(dir: &Path, kind: &str) {
     signals::reassert();
     panic_guard::only_the_guard_may_stop();
     match kind {
+        "late-line" | "late-before-end" => panic_guard::watch_is_late_for_test(),
         "watch-second-open" => panic_guard::panic_in_watch_while_open_for_test(),
         "watch-second-safe" => {
             panic_guard::set_limit(SHORT);
@@ -328,8 +330,10 @@ fn role_direct_owner(dir: &Path, kind: &str) {
     let worker_tid = Arc::new(AtomicU32::new(0));
     let q_clone = Arc::clone(&queued);
     let tid_clone = Arc::clone(&worker_tid);
-    let panic_kind = if kind.contains("-second-") {
+    let panic_kind = if kind.contains("-second-") || kind == "late-line" {
         "panic-msg".to_owned()
+    } else if kind == "late-before-end" {
+        "cut-file".to_owned()
     } else {
         kind.to_owned()
     };
@@ -364,6 +368,10 @@ fn role_direct_owner(dir: &Path, kind: &str) {
         std::process::exit(1);
     }
     card.drain_unmap_close(Duration::from_millis(40));
+    if kind == "late-before-end" {
+        // SAFETY: exercises the forced-exit path (`server/fault_exit.rs`) with a late watcher (#1158).
+        unsafe { _exit(panic_guard::before_the_end(75)) }
+    }
     if kind == "watch-second-safe" {
         // Keep main alive past `SHORT` with no card open so `watch` runs `hold_the_process()`
         // and then triggers its injected second panic with `safe_to_exit == 1`.
@@ -1641,6 +1649,8 @@ fn run_case(role: &str, kind: &str, dir: &Path) -> (Option<i32>, String, Duratio
 
 fn test_worker_thread_panics() {
     for (kind, expect_msg, expect_sig) in [
+        // the guard's thread is slower than the way out
+        ("late-line", "mock worker panic message", "SIGILL"),
         ("panic-msg", "mock worker panic message", "SIGILL"),
         ("bounds", "index out of bounds", "SIGILL"),
         ("overflow", "overflow", "SIGILL"),
@@ -1663,6 +1673,12 @@ fn test_worker_thread_panics() {
         assert_clean_card_trace(kind, dir.path());
         println!("  ok worker-thread {kind} (code {EXIT_CODE}, {took:?})");
     }
+    let dir = CaseDir::new("late-before-end");
+    let (code, err, took) = run_case("direct-owner", "late-before-end", dir.path());
+    assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "late-before-end: code={code:?} took={took:?}\n{err}");
+    assert!(err.contains("gaudium: a panic (SIGBUS: "), "late-before-end: missing panic line in:\n{err}");
+    assert_clean_card_trace("late-before-end", dir.path());
+    println!("  ok worker-thread late-before-end (code {EXIT_NOT_IN_ORDER}, {took:?})");
 }
 
 fn test_main_thread_panic() {
