@@ -1175,6 +1175,7 @@ impl Engine {
                     let (k, app) = (prompt::kind(&self.model.d, a), self.model.d.apps[a]);
                     format!("{} application{}, experts {:?}", if k.sliding { "sliding" } else { "global" }, if app.msgs { " with messages" } else { "" }, k.expert_fmt)
                 }
+                PromptKey::Part(_, _, part) => format!("global application page by page, {}", part.name()),
                 PromptKey::Embed(_) => "embedding".into(),
                 PromptKey::Steer(_) => "steering".into(),
                 PromptKey::Final(_) => "final mix".into(),

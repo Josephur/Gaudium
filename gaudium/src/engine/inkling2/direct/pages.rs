@@ -64,6 +64,16 @@ impl Part {
         std::iter::once(Self::Front).chain(groups).chain([Self::Merge(nch), Self::Back])
     }
 
+    /// What a timing calls it.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Front => "up to the queries",
+            Self::Pages(_) => "a group of pages",
+            Self::Merge(_) => "the merge",
+            Self::Back => "behind the heads",
+        }
+    }
+
     /// Its operations in the application `l`.
     // TODO(proof #1217): Front, one of the groups, Merge and Back name every operation once.
     pub(super) fn ops(self, l: &Lowered) -> Result<Range<usize>, String> {
