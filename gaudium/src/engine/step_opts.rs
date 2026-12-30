@@ -1,4 +1,4 @@
-//! Options of the decode step recipes that are not part of a model's or a drafter's contract:
+//! Options of the decode step graphs that are not part of a model's or a drafter's contract:
 //! how the verify rows of the Gated DeltaNet layers keep their state, the precision and the
 //! readout width of an on-card drafter, and the device trace of chosen launches.
 //!

@@ -1721,9 +1721,6 @@ pub(super) fn run_prompt(
         }
     } else {
         let mut s = state.slot.lock().unwrap();
-        if prefix_stats.is_some() {
-            s.prefix = prefix_stats;
-        }
         s.last_activity = Instant::now();
     }
     drop(turn);

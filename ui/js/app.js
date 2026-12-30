@@ -20,7 +20,7 @@ import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
-import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit, engineStatus } from './lib/model.js';
+import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
 import { restarting, setupJobs } from './lib/setupjob.js';
 import { loadInfo } from './lib/setup.js';
@@ -76,11 +76,14 @@ function mutate(convId, fn, opts) {
   commit(r.conv || x.conv, r.messages || x.messages, opts);
 }
 
-async function openConv(id) {
+let choice = 0;   // counts the chats asked for: a chat that loads slowly must not replace a later choice
+async function openConv(id, wanted = () => true) {
+  const mine = ++choice;
   if (S().conv.id === id) { closeRailOnPhone(); return; }
   let x = cache.get(id);
   if (!x) {
     const c = S().convs.find((k) => k.id === id); const m = await db.loadTree(id);
+    if (mine !== choice || !wanted()) return;
     if (!c || !m) { toast('That chat could not be loaded.'); return; }
     x = { conv: c, messages: m }; cache.set(id, x);
   }
@@ -89,6 +92,7 @@ async function openConv(id) {
   closeRailOnPhone();
 }
 function newChat() {
+  choice++;
   const n = newConversation(); cache.set(n.conv.id, n);
   set({ conv: n.conv, messages: n.messages, saved: false, focusKey: S().focusKey + 1 });
   closeRailOnPhone();
@@ -199,6 +203,7 @@ function effSettings(s) {
   if (!s) return s;
   const effort = effortFor(s.effort, effortLevels(S().props));   // only a level the model's template has
   if (effort !== s.effort) s = { ...s, effort };
+  if (s.thinking === 'off' && thinkingFixed(S().props)) s = { ...s, thinking: 'on' };   // the kept choice returns with another model
   if (!s.method || s.method === 'default') return s;
   const l = loadedMethods(s);
   return !l?.includes(s.method) ? { ...s, method: 'default' } : s;
@@ -796,10 +801,13 @@ export async function boot() {
   });
   events = api.connectEvents(onEvent, onStream);
   loadProps();
+  const before = choice;
   const list = await db.listConversations();
   set({ convs: list });
   let last = null; try { last = localStorage.getItem('gaudium-ui.last'); } catch { last = null; }
-  if (last && list.find((c) => c.id === last)) openConv(last);
+  // the last chat opens by itself only while nothing else was opened or written
+  const untouched = () => !S().saved;
+  if (before === choice && untouched() && last && list.find((c) => c.id === last)) openConv(last, untouched);
   for (const srv of S().settings.mcpServers) if (srv.enabled) mcpConnect(srv);
 }
 
@@ -967,7 +975,7 @@ export function App() {
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
-      <${Composer} settings=${effSet} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
+      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
         greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
         toolCount=${toolCount} notify=${toast} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}

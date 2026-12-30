@@ -1,3 +1,5 @@
+//! Tests of the point operations of one row.
+
 use super::{contract, SLICE};
 use crate::{
     engine::qwen4::{

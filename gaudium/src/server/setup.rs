@@ -1,3 +1,5 @@
+//! The model screen's requests: what can be loaded, and the start of a load.
+//!
 //! The engine admin endpoint exposes registered choices only. A load always
 //! resolves an existing id, never a filesystem path supplied by the client.
 use super::*;

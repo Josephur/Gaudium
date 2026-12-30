@@ -94,6 +94,10 @@ FP8 on tasks and in speed, every family against BF16 and against the published F
 [measurements](measurements/fp8-tasks/README.md), with what they do not decide.
 `tools/quality/bar.py` asks 1,910 published questions and sets of its own, grades the replies and compares
 two loads question by question.
+A comparison that these leave open can ask 1,910 further ones (`--sets gsm8kmore`), a long set can be
+split over short card jobs (`--seconds`), and one load with a drafter can be asked for undrafted replies too
+(`--fields '{"gaudium_method":"0"}'`). `bar.py same` compares two reply files, by token ids where both have
+them (`--fields '{"gaudium_return_tokens":true}'`), and shows the first place that differs.
 
 Its `"framed"` texts run in the same process. Each is teacher-forced as the model's reply to a request
 in its chat template, thinking off. They are scored on the pooled perplexity ratio (bar 1.03) and on

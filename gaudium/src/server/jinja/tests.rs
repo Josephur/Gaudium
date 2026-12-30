@@ -1,3 +1,5 @@
+//! Tests of the template interpreter against Jinja2's results.
+
 use super::*;
 use crate::json::parse_json;
 

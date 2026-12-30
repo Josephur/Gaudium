@@ -1,3 +1,5 @@
+//! Small made-up checkpoints for the host tests of the loaders.
+//!
 //! Host contracts retained from befd9c99a for #783–#785. These are tensor
 //! fragments, sufficient for discovery and host reads, never runnable checkpoints.
 //! Head discovery alone does not validate the layer's shapes or expert weights.

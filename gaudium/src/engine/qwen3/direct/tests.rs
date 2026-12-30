@@ -1,3 +1,5 @@
+//! Tests of the layouts, programs and bindings of the Qwen3 family.
+
 use super::*;
 use crate::engine::{EngineConfig, GenParams, GenReport};
 use g2cf_exec::arena::{Arena, CACHE_LINE};

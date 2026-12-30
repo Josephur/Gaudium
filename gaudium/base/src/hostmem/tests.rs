@@ -1,3 +1,5 @@
+//! Tests of the host memory admission, the large mappings and the limits of control groups.
+
 use super::*;
 
 #[test]

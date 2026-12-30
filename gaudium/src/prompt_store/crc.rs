@@ -1,3 +1,5 @@
+//! CRC-32C of a file block, by the processor's instruction where it has one.
+
 use std::sync::OnceLock;
 
 /// CRC-32C (Castagnoli) of `data`, going on from `crc`.

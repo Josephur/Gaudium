@@ -1,3 +1,5 @@
+//! Tests of the commit of a prompt tile's state.
+
 use super::*;
 
 #[test]

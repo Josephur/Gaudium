@@ -27,8 +27,9 @@ def parser():
 
 A run that lost its terminal keeps going. Use attach ID to follow it again,
 collect ID to fetch and check what the server has, cancel ID to stop it.
-Set --minutes 12..25 (up to 90 with --replay) and --wait on run. For next use only --count or
---variants, plus optional --rows, --prefix and --samples. Other settings stay fixed.
+Set --minutes 12..25 (up to 90 with --replay) and --wait on run. For next use --count or
+--variants, plus optional --rows, --prefix, --samples, --replay, --generate, --full and
+--allow-unbound. Other settings stay fixed.
 Use run only with queue permission. Omit --wait to release automatically.
 Use --variants FILE in place of --count to try your own ideas. See docs/rapid.md.
 Set GAUDIUM_DIRECT_PLANNER to a trusted Direct planner executable to check custom orders offline.""")
@@ -36,14 +37,14 @@ Set GAUDIUM_DIRECT_PLANNER to a trusted Direct planner executable to check custo
     for name, help_text in (
         ("plan", "make and check a sweep without a card"),
         ("run", "queue all candidates on one model load"),
-        ("next", "submit another batch to your session, waiting for the current one to finish"),
+        ("next", "submit another batch to your session (returns immediately; runs after earlier rounds)"),
         ("init", "write editable JSON variants to stdout"),
     ):
         a = cmds.add_parser(name, help=help_text)
         if name in ("run", "next"):
             a.epilog = ("Set --minutes 12..25 (up to 90 with --replay), --wait, --repeat, model, cards, prompt, "
-                        "context, KV and scratch on run. next takes one phase and only --count or "
-                        "--variants, plus optional --rows, --prefix and --samples.")
+                        "context, KV and scratch on run. next takes one phase and --count or --variants, "
+                        "plus optional --rows, --prefix, --samples, --replay, --generate, --full and --allow-unbound.")
         if name == "next":
             a.add_argument("session", help="exact session id printed by run --wait")
         a.add_argument("phase", choices=("prefill", "decode") if name in ("init","next") else ("prefill", "decode", "both"))
@@ -75,7 +76,7 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("--prefill", action="append", metavar="JSON", help="prefill list for both phases. Repeat to combine files")
             a.add_argument("--decode", action="append", metavar="JSON", help="decode list for both phases. Repeat to combine files")
         a.add_argument("--prefix", type=int, help="real tokens before the measured rows, multiples of 32 through 8192, limited by prompt and context (default 0 prefill or 1024 decode)")
-        a.add_argument("--samples", type=int, help="warm samples per arm, 2..20 (default 3 for prefill and 7 for decode)")
+        a.add_argument("--samples", type=int, help="warm samples per arm, 2..20 (default 5 for prefill and 7 for decode)")
         a.add_argument("--replay", metavar="TOKENS|max", help="check the candidates over a long context in place of one timed tile: fill this many "
                        "positions, a multiple of 4096, or with max the whole rated context. A block of 4096 is read wide from a long real "
                        "text, and its last tokens are generated. Each candidate must give the control's token and scores at every "
@@ -128,6 +129,10 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("--cache", help="runner cache directory (native crate cache also accepts GAUDIUM_RAPID_NATIVE_CACHE)")
             a.add_argument("--build", dest="builder", choices=adapter.BUILDERS, default="auto",
                            help="runner builder: auto (native OpenRattle when RATTLE_HOME and --sdk/GAUDIUM_RAPID_SDK are set, else cargo), native, or cargo")
+            a.add_argument("--sdk", help="prebuilt G2CFirm OpenRattle SDK directory for native builds (or set GAUDIUM_RAPID_SDK)")
+        if name == "doctor":
+            a.add_argument("--target", dest="runner_target", choices=("all", *adapter.TARGETS), default="all",
+                           help="runner binary to check (default: all)")
             a.add_argument("--sdk", help="prebuilt G2CFirm OpenRattle SDK directory for native builds (or set GAUDIUM_RAPID_SDK)")
         if name == "build":
             a.add_argument("--target", dest="runner_target", choices=adapter.TARGETS, default="rapid-stage",
@@ -215,16 +220,29 @@ def main():
         # A pinned copy of the client may live below the checkout root.
         tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
         defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools()/"rapid-site").is_file() else {}
+        source = "--engine" if args.engine else ("site pin" if defaults.get("engine") else "HEAD")
         rev = adapter.revision(tree, args.engine or defaults.get("engine","HEAD"))
-        target = getattr(args, "runner_target", "rapid-stage")
-        adapter.compatible(tree, rev, target=target)
         env_sdk = os.environ.get(adapter.SDK_ENV, "").strip() or None
         env_native_cache = os.environ.get(adapter.NATIVE_CACHE_ENV, "").strip() or None
         if args.cmd == "doctor":
-            mode, _ = adapter.resolve_builder(tree, rev, target=target, sdk=env_sdk or defaults.get("sdk"))
-            print(f"Compatible NemoChonk Direct V2 engine {rev} (builder: {mode}). The build uses the committed files only.")
+            want = getattr(args, "runner_target", "all")
+            targets = adapter.TARGETS if want == "all" else (want,)
+            sdk = getattr(args, "sdk", None) or env_sdk or defaults.get("sdk")
+            modes = []
+            for t in targets:
+                try:
+                    adapter.compatible(tree, rev, target=t)
+                except ValueError as exc:
+                    if source == "site pin":
+                        raise ValueError(f"{exc} (checked site pin {rev[:12]}; pass --engine HEAD to check this checkout)") from exc
+                    raise
+                mode, _ = adapter.resolve_builder(tree, rev, target=t, sdk=sdk)
+                modes.append(f"{t} (builder: {mode})")
+            print(f"Compatible Rapid engine {rev} ({source}): {', '.join(modes)}. The build uses the committed files only.")
             print("Separate queued grant and matched model and kernel checks are still required.")
             return 0
+        target = getattr(args, "runner_target", "rapid-stage")
+        adapter.compatible(tree, rev, target=target)
         if args.cmd in ("kernel","changes"):
             helper = local_tools() / "rapid-compile"
             build = kernels.build if args.cmd == "kernel" else kernels.changes
@@ -249,7 +267,7 @@ def main():
             if args.cards != 1 or (args.phase == "decode" and rows != 1) or rows > plans.DIRECT[args.model][1]:
                 raise ValueError("use one card, a single decode row and prefill within the model context")
         control = plans.baseline_option(args.baseline).get(args.phase)
-        usual = 6 if args.replay else 20
+        usual = (6 if args.model in plans.WINDOWS else 2) if args.replay else 20
         items = plans.defaults(args.phase, rows, args.count if args.count is not None else usual, args.cards, args.model, control,
                                not args.replay)
         plans.compile_batch(items, args.phase, rows, 0, Path.cwd(), 8192,args.cards,control,args.model in plans.DIRECT)

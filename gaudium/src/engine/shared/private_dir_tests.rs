@@ -1,3 +1,5 @@
+//! Tests of the private temporary folders and of what a dead process left.
+
 use super::*;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

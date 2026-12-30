@@ -1,3 +1,5 @@
+//! Loads the owner's labelled examples and deals them out for training and for evaluation.
+
 use super::prompts::{builtin, cases, prompt_tail, requested_format, Prompt};
 use super::segments::Segments;
 use super::{CASES, LANGS, UNCLASSIFIED};

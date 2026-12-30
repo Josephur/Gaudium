@@ -1,3 +1,5 @@
+//! The worker's side of the link: it opens the card and serves the requests of its parent.
+//!
 //! Only this process loads SCAL for the selected alias. Finish each
 //! handoff before the next pick, preview or readout. A decode worker
 //! may compute one successor while the previous probe copy is read.

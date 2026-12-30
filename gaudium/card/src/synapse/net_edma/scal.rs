@@ -1,3 +1,5 @@
+//! The calls of the vendor's SCAL library that the network DMA transport needs, resolved at run time.
+
 use super::*;
 
 // ---- the runtime's scheduler-access library (the copy the runtime already loaded) ----

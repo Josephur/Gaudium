@@ -1,3 +1,5 @@
+//! Steps that several users share, with prompts, cancellations and reused lanes between them.
+
 use super::super::scheduler::{serve_lane_feed_with_prefix, PrefixTracker, StaticFeed};
 use super::*;
 use crate::engine::{FeedHead, LaneFeed, LaneView};

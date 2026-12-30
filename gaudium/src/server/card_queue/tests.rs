@@ -1,3 +1,5 @@
+//! Tests of the server as a member of the card queue.
+
 use super::*;
 
 fn dir(name: &str) -> PathBuf {

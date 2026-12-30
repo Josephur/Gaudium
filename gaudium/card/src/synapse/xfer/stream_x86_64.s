@@ -1,4 +1,4 @@
-# System V AMD64. The caller owns the disjoint source and destination
+# Copies whole 64-byte lines past the processor's caches. System V AMD64. The caller owns the disjoint source and destination
 # ranges, aligns the destination to 64 bytes and copies each short edge.
 .text
 .p2align 4

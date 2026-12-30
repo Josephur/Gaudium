@@ -1,3 +1,5 @@
+//! Tests of the worker link of several lanes, with scripted lanes on both ends.
+
 use super::*;
 use std::sync::Mutex;
 

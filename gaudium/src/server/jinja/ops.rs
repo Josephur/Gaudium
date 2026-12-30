@@ -1,3 +1,5 @@
+//! The operators and tests of the template language on its values.
+
 use super::eval::Args;
 use super::value::{compare, values_equal, Value};
 use super::{rt, Error, Pairs, R};
