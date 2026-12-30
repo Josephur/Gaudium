@@ -435,6 +435,15 @@ pub fn complete_direct_selection(
     models: &[crate::server::ModelSpecEntry],
     selected: &mut PerFamily<Vec<String>>,
 ) -> Result<(), String> {
+    complete_direct_selection_for(models, selected, false)
+}
+
+/// Like [`complete_direct_selection`], forwarding server-wide `--embeddings` (`explicit_embed`).
+pub fn complete_direct_selection_for(
+    models: &[crate::server::ModelSpecEntry],
+    selected: &mut PerFamily<Vec<String>>,
+    explicit_embed: bool,
+) -> Result<(), String> {
     if selected.iter().any(|group| !group.is_empty()) {
         select_families(models.iter().map(|m| m.id.as_str()), selected.each_ref().map(Vec::as_slice))?;
     }
@@ -442,8 +451,10 @@ pub fn complete_direct_selection(
         if model.dir.join("model_index.json").is_file() || selected.iter().any(|ids| ids.contains(&model.id)) {
             continue;
         }
-        let text = crate::model_text::ModelText::open(&model.dir)?;
-        let owner = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{}': {e}", model.id))?;
+        let text = crate::model_text::ModelText::open(&model.dir)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
+        let owner = DirectTarget::checkpoint_for(&text, explicit_embed)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
         let slot = FAMILIES.iter().position(|&t| t == owner).ok_or("unknown Direct family")?;
         selected[slot].push(model.id.clone());
     }
@@ -473,8 +484,10 @@ fn check_owners(cfg: &ServerConfig, owners: &PerFamily<Option<DirectAliases<'_>>
         {
             return Err(format!("model '{}': Direct checkpoint MTP for Qwen is pending (#784)", model.id));
         }
-        let text = crate::model_text::ModelText::open(&model.dir)?;
-        let actual = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{}': {e}", model.id))?;
+        let text = crate::model_text::ModelText::open(&model.dir)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
+        let actual = DirectTarget::checkpoint_for(&text, cfg.embeddings)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
         if target != actual {
             return Err(format!("{} '{}' conflicts with the checkpoint. Its selector is {}", target.alias, model.id, actual.flag));
         }
@@ -729,17 +742,19 @@ pub(super) fn nic_profile_of(cfg: &ServerConfig, id: &str, nic: Option<PathBuf>)
     Some(nic)
 }
 
-/// An alias that embeds runs its prompt programs alone, on one lane. `images`: where the server
-/// encodes images unless the alias says otherwise; a checkpoint without a tower takes none.
-// TODO(rusty-bends-overhaul): an embedding alias has one lane and no drafter.
+/// An alias that embeds runs its prompt programs across any memory-planned count of parallel
+/// slots (`parallel >= 1`), where up to `parallel` requests join one batch and total context is
+/// split evenly across the slots. `images`: where the server encodes images unless the alias says
+/// otherwise; a checkpoint without a tower takes none.
+// TODO(rusty-bends-overhaul): an embedding alias has `parallel >= 1` slots and no drafter.
 fn resolve_embedding(
     own: &mut super::super::ModelRunOptions,
     parallel: u64,
     seeded: bool,
     images: Option<crate::verified::VisDevice>,
 ) -> Result<(), String> {
-    if parallel != 1 {
-        return Err("embeds texts on one lane: requests that wait are joined into one batch (--parallel <id>=1)".into());
+    if parallel == 0 {
+        return Err("needs at least one parallel slot (--parallel <id>=<n>)".into());
     }
     if seeded || own.draft_model.is_some() || own.own_mtp || own.ple_tier.is_some() {
         return Err("embeds texts, so it takes no drafter, DFusion seed, MTP or PLE options".into());
@@ -816,15 +831,17 @@ fn check_direct_server_step(cfg: &ServerConfig, id: &str, engine: &str) -> Resul
 }
 
 fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
+    let lanes_ok = if cfg.embed_mode { cfg.lanes >= 1 } else { cfg.lanes == 1 };
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx)
-        || cfg.lanes != 1
+        || !lanes_ok
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
         return Err(format!(
-            "Direct Qwen3 requires one lane, no K/V scale table and a context that is a multiple of 4096 up to {}",
+            "Direct Qwen3 requires {}, no K/V scale table and a context that is a multiple of 4096 up to {}",
+            if cfg.embed_mode { "at least one parallel slot" } else { "one lane" },
             crate::engine::qwen3::DIRECT_REACH
         ));
     }
@@ -990,8 +1007,10 @@ impl Selection {
         }) {
             return Err(format!("model alias '{id}' is already assigned to a Direct owner"));
         }
-        let text = crate::model_text::ModelText::open(dir)?;
-        let target = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{id}': {e}"))?;
+        let text = crate::model_text::ModelText::open(dir)
+            .map_err(|e| format!("model '{id}': {e}"))?;
+        let target = DirectTarget::checkpoint_for(&text, cfg.embeddings)
+            .map_err(|e| format!("model '{id}': {e}"))?;
         let slot = FAMILIES
             .iter()
             .position(|&t| t == target)
@@ -1089,10 +1108,7 @@ impl Selection {
             plan_with(self, &mut check, id, capacity, lanes_ready)
                 .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
                 .map_err(Refusal::text)?;
-            let spec = crate::engine::model_spec(dir)?;
-            if !super::super::embed_settings_of(&check, id, &spec).is_ok_and(|(emb, _, _)| emb) {
-                super::super::ctx_budget::CtxBudget::of(&check, id).per_slot()?;
-            }
+            super::super::ctx_budget::CtxBudget::of(&check, id).per_slot()?;
             let ctx = served_max_ctx(&check, id, dir);
             super::super::vision_serve_of(&check, id, dir, ctx)?;
             Ok(())
@@ -1705,9 +1721,26 @@ fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen
     let told = |e: String| format!("Direct alias {id}: {e}");
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let par = alias_parallel(cfg, id);
-    // one lane's share of the model's context (the total of its lanes)
+    let is_embed = embeds(cfg, id);
+    // one slot's share of the model's context (the total of its slots)
     let budget = super::super::ctx_budget::CtxBudget::of(cfg, id);
     let req_ctx = budget.per_slot().map_err(told)?;
+    if is_embed {
+        if par == 0 || !crate::engine::qwen3::direct_context_supported(req_ctx) {
+            return Err(format!(
+                "Direct alias {id} (--parallel {par}) requires at least one slot and a per-slot context that is a multiple of 4096 up to {}, got {req_ctx} per slot ({} in total)",
+                crate::engine::qwen3::DIRECT_REACH, budget.total
+            ));
+        }
+        let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
+        plan.embed_mode = true;
+        plan.lanes = par;
+        let spec = crate::engine::model_spec(dir).map_err(told)?;
+        crate::engine::fp8_graph::check_gguf_precision(plan.precision, &spec).map_err(told)?;
+        configure_dspine(&mut plan);
+        validate_dspine(&plan).map_err(told)?;
+        return Ok(plan);
+    }
     if par > 1 {
         if par > 64 || !crate::engine::qwen3::direct_context_supported(req_ctx) {
             return Err(format!(
@@ -1864,7 +1897,7 @@ pub(in crate::server) fn routes_of(
             if routed {
                 crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
             }
-            if plan.lanes > 1 {
+            if plan.lanes > 1 && !plan.embed_mode {
                 let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
                 routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
                 continue;
@@ -2757,12 +2790,15 @@ mod tests {
     }
 
     #[test]
-    fn an_embedding_alias_runs_alone_on_one_lane() {
+    fn an_embedding_alias_runs_alone_on_memory_planned_slots() {
         use super::super::super::ModelRunOptions;
-        let mut own = ModelRunOptions { embed_batch: Some(1024), pooling: Some(crate::model_spec::PoolingType::Mean), ..Default::default() };
-        resolve_embedding(&mut own, 1, false, None).unwrap();
-        assert_eq!((own.vision_patches, own.embed_batch), (Some(0), Some(1024)));
-        assert!(resolve_embedding(&mut own, 2, false, None).unwrap_err().contains("one lane"));
+        for slots in [1u64, 3, 16] {
+            let mut own = ModelRunOptions { embed_batch: Some(1024), pooling: Some(crate::model_spec::PoolingType::Mean), ..Default::default() };
+            resolve_embedding(&mut own, slots, false, None).unwrap();
+            assert_eq!((own.vision_patches, own.embed_batch), (Some(0), Some(1024)));
+        }
+        let mut own = ModelRunOptions { embed_batch: Some(1024), ..Default::default() };
+        assert!(resolve_embedding(&mut own, 0, false, None).unwrap_err().contains("at least one parallel slot"));
         assert!(resolve_embedding(&mut own, 1, true, None).is_err());
         // images follow the server, and the alias where it says something itself
         use crate::verified::VisDevice::{VisCard, VisHost};
@@ -2986,5 +3022,267 @@ mod tests {
         // Replicated families (whole model copy per card) still enforce the smallest card's budget.
         let q4_60g = Route::Qwen4 { h6: "h6".into(), profile: None, bytes: 60 * G };
         assert!(q4_60g.fits("q4", Some(card48)).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gguf_embed_server_start_options_two_aliases_and_named_refusals() {
+        use super::super::super::{ModelRunOptions, ModelSpecEntry, ServerConfig};
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::model_spec::PoolingType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-gguf-aliases-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h6 = dir.join("coeff.h6");
+        std::fs::write(&h6, b"stub-h6").unwrap();
+
+        let gguf = dir.join("Qwen3-VL-Embedding-8B-Q8_0.gguf");
+        crate::gguf::qwen3::fixture::write_gguf(
+            &gguf,
+            &crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed(),
+        );
+        let chat_dir = dir.join("Qwen3-8B");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::write(
+            chat_dir.join("config.json"),
+            r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":4096,"intermediate_size":12288,"vocab_size":151936,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"max_position_embeddings":40960}"#,
+        )
+        .unwrap();
+        let table = dir.join("act_scales_lc.txt");
+        let mut table_text = String::new();
+        for l in 0..36 {
+            for site in ["h", "core", "h2", "m"] {
+                table_text.push_str(&format!("L{l}_{site} 1 16.0 1.0\n"));
+            }
+        }
+        std::fs::write(&table, table_text).unwrap();
+
+        let base_cfg = |models: Vec<ModelSpecEntry>, per_model: Vec<(String, ModelRunOptions)>| ServerConfig {
+            dfusion: None,
+            host: "127.0.0.1".into(),
+            port: 0,
+            models,
+            kernels_dir: dir.join("kernels"),
+            ui_dir: None,
+            max_ctx: 524_288,
+            cache_dir: None,
+            no_cache: true,
+            lazy: true,
+            mock_engine: None,
+            idle_park_secs: 0,
+            queue_config: None,
+            card_queue: None,
+            api_key: None,
+            a2ui: false,
+            a2ui_prompt: None,
+            ghost_drafts: false,
+            verbose: false,
+            debug_endpoints: false,
+            xray: false,
+            per_model,
+            draft_k: Vec::new(),
+            draft_step: crate::engine::step_opts::StepOpts::default(),
+            vision: true,
+            vision_max_patches: 8192,
+            vision_max_tokens: 16_384,
+            vision_host: false,
+            vision_host_mb: 0,
+            audio_max_tokens: 0,
+            prefix_slots: 0,
+            prefix_cache_asked: false,
+            mcp_proxy: Default::default(),
+            pdf: Default::default(),
+            tls_cert: None,
+            tls_key: None,
+            tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+            hsts_max_age: 0,
+            http_head: Default::default(),
+            ple_tier: None,
+            cache_ram_bytes: Some(0),
+            parallel: 2,
+            max_choices: 1,
+            profile: Vec::new(),
+            response_store: Default::default(),
+            files: Default::default(),
+            batches: Default::default(),
+            turn_prefill: false,
+            vdec: Default::default(),
+            loop_guard: Default::default(),
+            embed_batch: 512,
+            pooling: None,
+            embeddings: false,
+            switch_hold_secs: 0,
+            exit_on_card_fault: None,
+        };
+
+        let emb_live = || ModelRunOptions {
+            precision: Some(WeightPrecision::Bf16),
+            max_ctx: Some(65_536),
+            embed_batch: Some(1024),
+            parallel: Some(1),
+            switch_hold_secs: Some(90),
+            ..Default::default()
+        };
+        let chat_opts = || ModelRunOptions {
+            max_ctx: Some(32_768),
+            parallel: Some(2),
+            ..Default::default()
+        };
+        let run_routes = |cfg: &mut ServerConfig, capacity: Option<u64>| -> Result<BTreeMap<String, Route>, String> {
+            let mut ids: PerFamily<Vec<String>> = Default::default();
+            complete_direct_selection_for(&cfg.models, &mut ids, cfg.embeddings)?;
+            let owners_owned = ids.map(|v| {
+                (!v.is_empty()).then(|| (v, h6.clone(), None::<PathBuf>))
+            });
+            let owners = owners_owned.each_ref().map(|o| {
+                o.as_ref().map(|(ids, h6, profile)| DirectAliases {
+                    ids: ids.as_slice(),
+                    h6: h6.clone(),
+                    profile: profile.clone(),
+                })
+            });
+            prepare(cfg, owners.each_ref().map(Option::as_ref))?;
+            let routes = planned_routes(cfg, owners, [None, None], None, capacity)?;
+            for (id, route) in &routes {
+                route.check_memory(id, capacity)?;
+            }
+            Ok(routes)
+        };
+
+        // 1. Live start options with explicit --precision bf16 pass alone and beside a chat model.
+        let mut alone = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let routes_1 = run_routes(&mut alone, Some(96 << 30)).unwrap();
+        let bytes_64k = routes_1["qwen3vl-embed"].fits("qwen3vl-embed", Some(96 << 30)).unwrap();
+
+        let mut beside = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() },
+                ModelSpecEntry { id: "qwen3-chat".into(), dir: chat_dir.clone() },
+            ],
+            vec![
+                ("qwen3vl-embed".into(), emb_live()),
+                ("qwen3-chat".into(), chat_opts()),
+            ],
+        );
+        run_routes(&mut beside, Some(96 << 30)).unwrap();
+
+        // 2. Omitting --precision on Q8_0 GGUF is refused before opening the card, naming alias & options (#1203).
+        let mut no_prec = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), ModelRunOptions { precision: None, ..emb_live() })],
+        );
+        let err = run_routes(&mut no_prec, Some(96 << 30)).err().unwrap();
+        assert!(
+            err.contains("qwen3vl-embed") && err.contains("--precision bf16") && err.contains("--precision fp8"),
+            "expected explicit precision refusal: {err}"
+        );
+
+        // 3. Two aliases of the same GGUF (explicit BF16 + FP8 with scale table) pass admission.
+        let mut two = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() },
+                ModelSpecEntry { id: "qwen3vl-embed-fp8".into(), dir: gguf.clone() },
+            ],
+            vec![
+                ("qwen3vl-embed".into(), emb_live()),
+                (
+                    "qwen3vl-embed-fp8".into(),
+                    ModelRunOptions {
+                        precision: Some(WeightPrecision::Fp8),
+                        fp8_act: Some(table.clone()),
+                        pooling: Some(PoolingType::Mean),
+                        ..emb_live()
+                    },
+                ),
+            ],
+        );
+        run_routes(&mut two, Some(96 << 30)).unwrap();
+
+        // 4. --parallel N works for any N that fits, splitting --model-ctx evenly in 4096-token
+        //    chunks via CtxBudget (test 1, 3, 16 slots + full 16x64K budget) (#1213).
+        for (slots, total, want_per_slot) in [
+            (1u64, 65_536u64, 65_536u64),
+            (3, 65_536, 20_480),
+            (16, 65_536, 4_096),
+            (16, 1_048_576, 65_536),
+        ] {
+            let mut par = base_cfg(
+                vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+                vec![(
+                    "qwen3vl-embed".into(),
+                    ModelRunOptions { parallel: Some(slots), max_ctx: Some(total), ..emb_live() },
+                )],
+            );
+            run_routes(&mut par, Some(96 << 30)).unwrap();
+            let qcfg = q3_config(&par, "qwen3vl-embed", &gguf).unwrap();
+            assert_eq!((qcfg.lanes, qcfg.max_ctx), (slots, want_per_slot), "slots={slots} total={total}");
+        }
+
+        // Too many slots for the total context budget refuses cleanly with minimum context (#1213).
+        let mut par17 = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), ModelRunOptions { parallel: Some(17), ..emb_live() })],
+        );
+        let err = run_routes(&mut par17, Some(96 << 30)).err().unwrap();
+        assert!(err.contains("qwen3vl-embed") && err.contains("69632"), "{err}");
+
+        // Memory-based refusal: a tighter card refuses 1x64K (~28 GiB) while admitting 16x4K (~19.5 GiB).
+        let mut tight_1 = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let tight_cap = bytes_64k - (1 << 30);
+        let err = run_routes(&mut tight_1, Some(tight_cap)).err().unwrap();
+        assert!(err.contains("qwen3vl-embed") && err.contains("card memory"), "{err}");
+        let mut tight_16 = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), ModelRunOptions { parallel: Some(16), ..emb_live() })],
+        );
+        run_routes(&mut tight_16, Some(tight_cap)).unwrap();
+
+        // 5. A server with one valid model and one unusable GGUF (including tied causal + add_eos,
+        //    #1212) names the unusable model alias.
+        let causal_gguf = dir.join("Qwen3-8B-Q8_0.gguf");
+        crate::gguf::qwen3::fixture::write_gguf(
+            &causal_gguf,
+            &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+                arch: "qwen3",
+                is_embedding: false,
+                tied_head: true,
+                add_eos: Some(true),
+                ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+            },
+        );
+        let mut mixed = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() },
+                ModelSpecEntry { id: "bad-causal-gguf".into(), dir: causal_gguf },
+            ],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let err = run_routes(&mut mixed, Some(96 << 30)).err().unwrap();
+        assert!(err.contains("bad-causal-gguf") && err.contains("#783"), "{err}");
+
+        // Truncated GGUF beside valid model also names the broken model alias.
+        let trunc = dir.join("truncated.gguf");
+        std::fs::write(&trunc, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut mixed_trunc = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf },
+                ModelSpecEntry { id: "broken-gguf".into(), dir: trunc },
+            ],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let err = run_routes(&mut mixed_trunc, Some(96 << 30)).err().unwrap();
+        assert!(err.contains("broken-gguf"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

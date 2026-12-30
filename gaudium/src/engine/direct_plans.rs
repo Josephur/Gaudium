@@ -59,9 +59,13 @@ fn made_on(cfg: &EngineConfig, files: &[PathBuf], site: &str) -> String {
     let draft = cfg.spec.as_ref().and_then(|s| s.draft_model());
     for dir in [Some(cfg.model_dir.as_path()), draft, Some(cfg.kernels_dir.as_path())].into_iter().flatten() {
         let _ = write!(key, " {dir:?}");
-        let mut held: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        held.sort();
-        held.iter().for_each(|f| state(&mut key, f));
+        if dir.is_file() {
+            state(&mut key, dir);
+        } else {
+            let mut held: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            held.sort();
+            held.iter().for_each(|f| state(&mut key, f));
+        }
     }
     cfg.probes_file
         .iter()

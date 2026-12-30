@@ -274,6 +274,7 @@ impl ModelSpec {
             nemochonk: None,
             is_embedding,
             pooling,
+            disk_format: None,
         })
     }
 }

@@ -1138,9 +1138,14 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     };
     assert_eq!(asked(&|_| ()), Ok(false));
     assert_eq!(asked(&|c| c.lanes = 2), Ok(false));
-    // (the same model asked for embeddings stays on one lane)
-    let e = asked(&|c| (c.lanes, c.embed_mode) = (2, true)).unwrap_err();
-    assert!(e.contains("embeddings do not support several lanes"), "{e}");
+    // (the same model asked for embeddings takes any memory-planned parallel slot count >= 1, with no drafter)
+    let e = asked(&|c| c.embed_mode = true).unwrap_err();
+    assert!(e.contains("takes no drafter"), "{e}");
+    for slots in [1u64, 3, 16, 100] {
+        assert_eq!(asked(&move |c| (c.lanes, c.embed_mode, c.spec) = (slots, true, None)), Ok(false));
+    }
+    let e = asked(&|c| (c.lanes, c.embed_mode, c.spec) = (0, true, None)).unwrap_err();
+    assert!(e.contains("at least one parallel slot"), "{e}");
     assert_eq!(asked(&|c| c.max_ctx = 32 * KV_CHUNK), Ok(false));
     assert_eq!(asked(&|c| (c.max_ctx, c.precision) = (32 * KV_CHUNK, WeightPrecision::Fp8)), Ok(true));
     // (its heads have the prompt kernels of FP8 values, which FP8 K/V takes in both weight formats)

@@ -175,14 +175,9 @@ impl DirectLoad {
             crate::child_program::set(program)?;
         }
         let text = ModelText::open(&cfg.model_dir)?;
-        if text.gguf().is_some() {
-            return Err(
-                "Direct GGUF loading is pending (#783). Use a supported checkpoint directory"
-                    .into(),
-            );
-        }
+        DirectTarget::check_gguf_head_for(&text, cfg.embed_mode)?;
         let spec = text.spec()?;
-        let detected = DirectTarget::from_spec(&text, &spec)?;
+        let detected = DirectTarget::from_spec_for(&text, &spec, cfg.embed_mode)?;
         if let Some(expected) = self.expected_target {
             if expected != detected {
                 return Err(format!(
@@ -518,6 +513,7 @@ fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> 
     if cfg.draft_beside.is_some() && engine != DirectEngine::Gemma4 {
         return Err("--draft-beside is supported on Direct Gemma 4 only".into());
     }
+    super::fp8_graph::check_gguf_precision(cfg.precision, spec)?;
     check_rope_scaling(cfg, spec)?;
     check_direct_load(cfg, engine)
 }

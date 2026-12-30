@@ -31,15 +31,22 @@ fn recv_pooling(w: &mut Link) -> io::Result<Option<PoolingType>> {
 pub(super) fn open(w: &mut Link, embeds: bool, cfg: &EngineConfig) -> io::Result<()> {
     w.tag(embeds as u8)?;
     if embeds {
+        w.send(cfg.lanes.max(1))?;
         w.send(cfg.embed_batch)?;
         w.tag(pooling_code(cfg.embed_pooling))?;
     }
     Ok(())
 }
-// TODO(rusty-bends-overhaul): the worker embeds exactly when its parent planned an embedding load.
+// TODO(rusty-bends-overhaul): the worker embeds exactly when its parent planned an embedding load
+// and preserves the admitted slot count, batch size, and pooling mode.
 pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
     cfg.embed_mode = w.flag()?;
     if cfg.embed_mode {
+        let lanes = w.recv()?;
+        if lanes == 0 {
+            return Err(bad("invalid embedding slot count"));
+        }
+        cfg.lanes = lanes;
         cfg.embed_batch = crate::engine::embed::normalize_embed_batch(w.recv()?).map_err(|e| bad(&e))?;
         cfg.embed_pooling = recv_pooling(w)?;
     }
@@ -256,16 +263,16 @@ mod tests {
     #[test]
     fn a_load_embeds_as_its_parent_planned() {
         let (mut parent, mut child) = pair();
-        let mut cfg = EngineConfig::new(std::path::PathBuf::new(), std::path::PathBuf::new());
-        (cfg.embed_batch, cfg.embed_pooling) = (256, Some(PoolingType::Cls));
-        for embeds in [true, false] {
+        for (embeds, lanes) in [(true, 1u64), (true, 3), (true, 16), (false, 1)] {
+            let mut cfg = EngineConfig::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+            (cfg.embed_batch, cfg.embed_pooling, cfg.lanes) = (256, Some(PoolingType::Cls), lanes);
             open(&mut parent, embeds, &cfg).unwrap();
             parent.flush().unwrap();
             let mut got = EngineConfig::new(std::path::PathBuf::new(), std::path::PathBuf::new());
             let batch = got.embed_batch;
             configure(&mut child, &mut got).unwrap();
-            let want = if embeds { (true, 256, Some(PoolingType::Cls)) } else { (false, batch, None) };
-            assert_eq!((got.embed_mode, got.embed_batch, got.embed_pooling), want);
+            let want = if embeds { (true, 256, Some(PoolingType::Cls), lanes) } else { (false, batch, None, 1) };
+            assert_eq!((got.embed_mode, got.embed_batch, got.embed_pooling, got.lanes), want);
         }
     }
 }

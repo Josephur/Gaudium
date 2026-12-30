@@ -116,6 +116,11 @@ impl ViewSpec {
     }
 }
 
+/// Maximum `f32` row-width scratch buffers allocated inside one [`GgufView::try_f32`] call:
+/// one decoded row buffer `row`, plus a second buffer `tmp` when the view reorders columns via
+/// `col_map`.
+pub const TRY_F32_SCRATCH_ROWS: u64 = 2;
+
 /// The checkpoint view of (part of) a GGUF tensor: a [`LazyRows`] producer.
 pub struct GgufView {
     g: Arc<Gguf>,

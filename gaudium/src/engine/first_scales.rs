@@ -56,7 +56,12 @@ fn calibration_ctx(model_dir: &Path) -> u64 {
     use super::shared::kv::KV_CHUNK as CHUNK;
     static CTX: super::direct_plans::Plans<u64> = super::direct_plans::Plans::new(16);
     let canon = model_dir.canonicalize().unwrap_or_else(|_| model_dir.to_path_buf());
-    let tok_meta = std::fs::metadata(canon.join("tokenizer.json"))
+    let tok_path = if canon.is_file() {
+        canon.clone()
+    } else {
+        canon.join("tokenizer.json")
+    };
+    let tok_meta = std::fs::metadata(&tok_path)
         .ok()
         .map(|m| (m.len(), m.modified().ok()));
     let key = format!("{} {tok_meta:?}", canon.display());

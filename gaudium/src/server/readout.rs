@@ -396,7 +396,17 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     if spec.fp8_quantized && !facts.fp8_weights && !facts.fp8_moe_experts && !facts.lbf16_weights {
         weights.push_str(" (FP8 checkpoint dequantised at load)");
     }
+    if let Some(disk) = &spec.disk_format {
+        if facts.fp8_weights {
+            weights.push_str(&format!(" (requantised from {disk} on disk)"));
+        } else {
+            weights.push_str(&format!(" (dequantised from {disk} on disk)"));
+        }
+    }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
+    if let Some(disk) = &spec.disk_format {
+        out.push_str(&format!(",\"disk\":{}", jq(disk)));
+    }
     // StepDtypes samples the key tensor (none: no full attention). A family whose graphs are not described
     // here runs what its load settled on.
     let own = if crate::verified::kv_is_fp8(facts.kv_dtype) { SynDataType::Fp8_143 } else { SynDataType::Bf16 };

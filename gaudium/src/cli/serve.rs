@@ -645,28 +645,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     opts.parallel = Some(
                         n.to_str()
                             .and_then(|v| v.parse::<u64>().ok())
-                            .filter(|&n| {
-                                gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
-                            })
+                            .filter(|&n| n >= 1)
                             .ok_or_else(|| {
-                                format!(
-                                    "--parallel expects <model id>=<1..={}>, got '{s}'",
-                                    gaudium::engine::MAX_EMBED_LANES
-                                )
+                                format!("--parallel expects <model id>=<N>=1.., got '{s}'")
                             })?,
                     );
                 } else {
                     parallel = s
                         .parse()
                         .ok()
-                        .filter(|&n| {
-                            gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
-                        })
+                        .filter(|&n| n >= 1)
                         .ok_or_else(|| {
-                            format!(
-                                "invalid --parallel '{s}' (1 to {} lanes, or <id>=<N>)",
-                                gaudium::engine::MAX_EMBED_LANES
-                            )
+                            format!("invalid --parallel '{s}' (positive slot count, or <id>=<N>)")
                         })?;
                 }
             }

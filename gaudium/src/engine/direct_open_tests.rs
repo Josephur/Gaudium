@@ -466,12 +466,16 @@ fn embeddings_support_dense_qwen3_and_refuse_incompatible_modes() {
     fs::create_dir_all(&q3_dir).unwrap();
     fs::write(q3_dir.join("config.json"), qwen3_dense_json(false)).unwrap();
 
-    // Dense Qwen3 with embed_mode + pooling succeeds in preflight.
+    // Dense Qwen3 with embed_mode + pooling succeeds in preflight for 1, 3, and 16 slots (#1213).
     let mut cfg = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
     cfg.embed_mode = true;
     cfg.embed_pooling = Some(PoolingType::Mean);
-    let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
-    assert_eq!(plan.engine(), DirectEngine::Qwen3Embed);
+    for lanes in [1u64, 3, 16] {
+        cfg.lanes = lanes;
+        let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
+        assert_eq!(plan.engine(), DirectEngine::Qwen3Embed, "lanes={lanes}");
+    }
+    cfg.lanes = 1;
 
     // Pooling without embedding mode is refused.
     let mut non_emb = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
@@ -481,7 +485,7 @@ fn embeddings_support_dense_qwen3_and_refuse_incompatible_modes() {
 
     // Incompatible embedding options fail closed.
     for (label, mutate, needle) in [
-        ("lanes", Box::new(|c: &mut EngineConfig| c.lanes = 2) as Box<dyn Fn(&mut EngineConfig)>, "several lanes"),
+        ("zero-lanes", Box::new(|c: &mut EngineConfig| c.lanes = 0) as Box<dyn Fn(&mut EngineConfig)>, "at least one lane"),
         (
             "drafter",
             Box::new(|c: &mut EngineConfig| {
@@ -3168,4 +3172,132 @@ fn gemma4_check_rejects_wrong_prompt_count_before_prepare_on_unprepared_checkpoi
     // Ordinary non-check loads accept any prompt count.
     let ordinary = DirectLoad::with_h6(&h6);
     assert!(ordinary.check_prompt_count(2).is_ok());
+}
+
+#[test]
+fn qwen3vl_embed_gguf_preflights_plans_bytes_and_refuses_other_ggufs() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None)]);
+    let root = TempDir::new("gguf-embed-8b");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+
+    // Full 36-layer 8B Qwen3-VL-Embedding GGUF (sparse file: exact 8B geometry, ~2 MiB on disk).
+    let gguf = root.path().join("Qwen3-VL-Embedding-8B-Q8_0.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &gguf,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed(),
+    );
+
+    let mut cfg = EngineConfig::new(gguf.clone(), root.path().join("kernels"));
+    cfg.max_ctx = 65_536;
+    cfg.embed_batch = 1024;
+    cfg.lanes = 1;
+
+    // Omitting --precision on a quantised GGUF (Q8_0) is refused before opening the card (#1203).
+    let err = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap_err();
+    assert!(
+        err.contains("GGUF Q8_0") && err.contains("--precision bf16") && err.contains("--precision fp8"),
+        "expected explicit precision refusal, got: {err}"
+    );
+
+    // Explicit --precision bf16 runs BF16 on the card and records GGUF Q8_0 on disk.
+    cfg.precision = WeightPrecision::Bf16;
+    let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
+    assert_eq!(plan.engine(), DirectEngine::Qwen3Embed);
+    assert_eq!(plan.spec().disk_format.as_deref(), Some("GGUF Q8_0"));
+    assert!(!plan.spec().fp8_weights);
+    let bf16_bytes = plan.serving_bytes().unwrap();
+    let bf16_plans = crate::engine::qwen3::direct::serving_plans(plan.config(), false, None).unwrap();
+    let bf16_max = bf16_plans.iter().map(|p| p.total_bytes()).max().unwrap();
+    assert_eq!(bf16_bytes, bf16_max);
+    // 8B BF16 embedding at 65,536 context fits well within a 96 GiB card (~28-30 GiB).
+    assert!(bf16_bytes > (20u64 << 30) && bf16_bytes < (35u64 << 30), "bf16_bytes={bf16_bytes}");
+
+    // Explicit --precision fp8 with an activation-scale table also passes and uses less HBM.
+    let table = root.path().join("act_scales_lc.txt");
+    let mut table_text = String::new();
+    for l in 0..36 {
+        for site in ["h", "core", "h2", "m"] {
+            table_text.push_str(&format!("L{l}_{site} 1 16.0 1.0\n"));
+        }
+    }
+    fs::write(&table, table_text).unwrap();
+    let mut fp8_cfg = cfg.clone();
+    fp8_cfg.precision = WeightPrecision::Fp8;
+    fp8_cfg.fp8_act = Some(table);
+    let fp8_plan = DirectLoad::with_h6(&h6).preflight(&fp8_cfg).unwrap();
+    assert_eq!(fp8_plan.engine(), DirectEngine::Qwen3Embed);
+    let fp8_bytes = fp8_plan.serving_bytes().unwrap();
+    let fp8_plans = crate::engine::qwen3::direct::serving_plans(fp8_plan.config(), false, None).unwrap();
+    assert_eq!(fp8_bytes, fp8_plans.iter().map(|p| p.total_bytes()).max().unwrap());
+    assert!(fp8_bytes < bf16_bytes, "FP8 ({fp8_bytes}) should use less HBM than BF16 ({bf16_bytes})");
+
+    // Memory-planned parallel slots (1, 3, 16, 100) all preflight and plan cleanly without a fixed cap (#1213).
+    for lanes in [1u64, 3, 16, 100] {
+        let mut par = cfg.clone();
+        par.lanes = lanes;
+        let p = DirectLoad::with_h6(&h6).preflight(&par).unwrap();
+        assert_eq!(p.engine(), DirectEngine::Qwen3Embed, "lanes={lanes}");
+        assert_eq!(p.serving_bytes().unwrap(), bf16_bytes, "lanes={lanes}");
+    }
+
+    // A BF16-stored GGUF needs no conversion and works with omitted --precision (#1203).
+    let bf16_gguf = root.path().join("Qwen3-VL-Embedding-8B-BF16.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &bf16_gguf,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+            bf16_weights: true,
+            ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+        },
+    );
+    let auto_bf16 = EngineConfig::new(bf16_gguf, root.path().join("kernels"));
+    let auto_plan = DirectLoad::with_h6(&h6).preflight(&auto_bf16).unwrap();
+    assert_eq!(auto_plan.spec().disk_format.as_deref(), Some("GGUF BF16"));
+    assert!(!auto_plan.spec().fp8_weights);
+
+    // Plan cache key notices edits to a single GGUF file.
+    let key1 = crate::engine::direct_plans::made_of(&cfg, &[]);
+    let len = fs::metadata(&gguf).unwrap().len();
+    fs::OpenOptions::new().write(true).open(&gguf).unwrap().set_len(len + 32).unwrap();
+    let key2 = crate::engine::direct_plans::made_of(&cfg, &[]);
+    assert_ne!(key1, key2, "single-file GGUF edit must invalidate plan key");
+
+    // Non-embedding causal Qwen3 GGUF (including tied-head + add_eos_token=true) stays refused
+    // with #783 unless the user explicitly asks for embeddings (#1212).
+    let causal = root.path().join("qwen3-causal.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &causal,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+            arch: "qwen3",
+            is_embedding: false,
+            tied_head: true,
+            add_eos: Some(true),
+            ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+        },
+    );
+    let err = DirectLoad::with_h6(&h6)
+        .preflight(&EngineConfig::new(causal.clone(), root.path().join("kernels")))
+        .unwrap_err();
+    assert!(err.contains("#783"), "tied causal Qwen3 GGUF must stay refused: {err}");
+    let mut explicit_emb = EngineConfig::new(causal, root.path().join("kernels"));
+    explicit_emb.embed_mode = true;
+    explicit_emb.precision = WeightPrecision::Bf16;
+    assert_eq!(
+        DirectLoad::with_h6(&h6).preflight(&explicit_emb).unwrap().engine(),
+        DirectEngine::Qwen3Embed
+    );
+
+    // Missing tensor in embedding GGUF fails preflight before card open, naming the tensor.
+    let broken = root.path().join("broken-embed.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &broken,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+            omit_tensor: Some("blk.12.ffn_up.weight"),
+            ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+        },
+    );
+    let err = DirectLoad::with_h6(&h6)
+        .preflight(&EngineConfig::new(broken, root.path().join("kernels")))
+        .unwrap_err();
+    assert!(err.contains("blk.12.ffn_up.weight"), "{err}");
 }

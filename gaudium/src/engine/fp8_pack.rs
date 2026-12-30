@@ -714,6 +714,41 @@ pub fn load_hybrid_moe_act_table(
 }
 
 impl<'a> ExtPacker<'a> {
+    /// Maximum worker threads spawned by [`par_rows`] during FP8 quantisation or dequantisation.
+    pub(crate) const MAX_PACK_THREADS: usize = 16;
+
+    /// Worker count used by [`ExtPacker::new`] for [`par_rows`].
+    pub(crate) fn pack_threads() -> usize {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, Self::MAX_PACK_THREADS)
+    }
+
+    /// Host scratch bytes allocated alongside the output `w8` buffer while [`Self::quantise`]
+    /// (or [`dequantise`]) converts an `[n, k]` matrix on `pack_threads` workers:
+    /// - `MatPlan`'s row map (`n * 8`) and the per-channel `scale` vector (`n * 4`),
+    /// - one `f32` row (`k * 4`) per active `par_rows` worker (`min(pack_threads, max(n, 1))`),
+    /// - for lazy GGUF views (`gguf == true`), each worker's [`GgufView::try_f32`] scratch
+    ///   (`TRY_F32_SCRATCH_ROWS` `f32` rows of width `k`).
+    // TODO(rusty-bends-overhaul): `quantise_scratch_bytes` bounds every concurrent heap allocation
+    // beside the output matrix during `ExtPacker::quantise` and `dequantise` for both mapped and
+    // lazy GGUF sources.
+    pub(crate) fn quantise_scratch_bytes(n: u64, k: u64, pack_threads: usize, gguf: bool) -> u64 {
+        let workers = (pack_threads.clamp(1, Self::MAX_PACK_THREADS) as u64).min(n.max(1));
+        let per_worker_rows = 1u64.saturating_add(if gguf {
+            crate::gguf::adapter::TRY_F32_SCRATCH_ROWS
+        } else {
+            0
+        });
+        let plan_and_scale = n.saturating_mul(12);
+        let worker_rows = workers
+            .saturating_mul(per_worker_rows)
+            .saturating_mul(k)
+            .saturating_mul(4);
+        plan_and_scale.saturating_add(worker_rows)
+    }
+
     /// `act`: the calibration table (empty for BF16 graphs); `cache_dir`: optional directory of
     /// quantised matrices (`<tensor>.w8` + `<tensor>.scale`, device row layout).
     pub fn new(
@@ -722,10 +757,7 @@ impl<'a> ExtPacker<'a> {
         act: BTreeMap<String, ActScale>,
         cache_dir: Option<PathBuf>,
     ) -> Self {
-        let threads = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 16);
+        let threads = Self::pack_threads();
         Self {
             store,
             spec,
@@ -739,6 +771,12 @@ impl<'a> ExtPacker<'a> {
             maps: RefCell::new(Vec::new()),
             foreign_cache: Cell::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.clamp(1, Self::MAX_PACK_THREADS);
+        self
     }
 
     /// For a load whose graphs read the routed experts in FP8 wherever the model's precision has
@@ -1000,6 +1038,8 @@ impl<'a> ExtPacker<'a> {
         plan: &MatPlan<'_>,
         rule: RowScale,
     ) -> Result<(Vec<u8>, Vec<f32>), String> {
+        // Release any previous matrix's memoised scale vector before allocating the next matrix.
+        *self.memo.borrow_mut() = None;
         let (n, k) = (plan.n, plan.k);
         let mut w8 = vec![0u8; n * k];
         let mut scale = vec![1.0f32; n];
