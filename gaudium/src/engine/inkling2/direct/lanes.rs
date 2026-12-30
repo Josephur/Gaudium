@@ -151,7 +151,7 @@ impl Engine {
     }
 
     /// The drafts of lane `ask`'s own step ([`Pace::drafts`]).
-    // TODO(rusty-bends-overhaul): own_drafts(ask) <= room(ask).
+    // TODO(proof #1217): own_drafts(ask) <= room(ask).
     fn own_drafts(&self, ask: &Ask<'_>) -> u64 {
         self.card.choose(Some(Place::Lane(ask.lane)), self.seats[ask.lane].drafts.as_ref(), ask.pos as u64, self.room(ask) as usize, ask.left)
     }
@@ -160,7 +160,7 @@ impl Engine {
     /// the part of each lane and the rows of all. Its programs name the buffers of its lanes, so there is
     /// a step for every two lanes and for each group of four, and so on ([`plan::group`]): resting lanes
     /// fill it, which write behind the rows they keep.
-    // TODO(rusty-bends-overhaul): every lane that asks has one part, and every part lies inside the context.
+    // TODO(proof #1217): every lane that asks has one part, and every part lies inside the context.
     fn shared(&self, asks: &[Ask<'_>], parked: &[u32]) -> Option<(Vec<Turn>, u64)> {
         let ctx = self.max_ctx() as u64;
         let block = self.card.model.drafter.as_ref().map_or(1, |g| g.c.block);

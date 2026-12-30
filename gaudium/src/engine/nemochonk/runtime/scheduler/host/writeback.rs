@@ -90,7 +90,7 @@ struct Saves {
     persisted: HashMap<SaveKey, Option<PathBuf>>,
 }
 
-// TODO(rusty-bends-overhaul): each reservation lives through publication or is released on every abort.
+// TODO(proof #1217): each reservation lives through publication or is released on every abort.
 pub(super) struct Reservation {
     saves: Arc<Mutex<Saves>>,
     key: SaveKey,
@@ -201,7 +201,7 @@ impl Writer {
         }
     }
 
-    // TODO(rusty-bends-overhaul): duplicate work consumes neither staging buffers nor queue capacity.
+    // TODO(proof #1217): duplicate work consumes neither staging buffers nor queue capacity.
     pub(super) fn reserve(&self, tokens: &[i32]) -> Option<Reservation> {
         let key = SaveKey::new(tokens);
         let mut saves = self.saves.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,7 +248,7 @@ impl Writer {
                 >= CAPACITY
     }
 
-    // TODO(rusty-bends-overhaul): at most two snapshots are retained and a refused send releases all its resources.
+    // TODO(proof #1217): at most two snapshots are retained and a refused send releases all its resources.
     fn enqueue(&self, source: Source) -> bool {
         let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         if s.queue_depth < CAPACITY
@@ -269,7 +269,7 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        // TODO(rusty-bends-overhaul): no writer survives the last owner, and no cache lock is held during join.
+        // TODO(proof #1217): no writer survives the last owner, and no cache lock is held during join.
         drop(self.tx.take());
         if let Some(worker) = self.worker.take() {
             if threads::wait(worker).is_err() {
@@ -328,7 +328,7 @@ impl Host {
             .reject();
     }
 
-    // TODO(rusty-bends-overhaul): disk-only saves charge the wire frames, both windows and the prompt IDs before starting.
+    // TODO(proof #1217): disk-only saves charge the wire frames, both windows and the prompt IDs before starting.
     pub(super) fn stream_save(
         &self,
         store: &HostCache,
@@ -369,7 +369,7 @@ impl Host {
         Some(capture)
     }
 
-    // TODO(rusty-bends-overhaul): only IDs covered by the READ image are saved. The next shifted token is primed on restore.
+    // TODO(proof #1217): only IDs covered by the READ image are saved. The next shifted token is primed on restore.
     pub(super) fn persist(
         &self,
         shared: &Arc<SharedCache>,
@@ -434,7 +434,7 @@ struct Source {
 impl Source {
     fn flush(&mut self, disk: &Store) -> Result<Option<PathBuf>, Fault> {
         self.before_publish().map_err(Fault::Card)?;
-        // TODO(rusty-bends-overhaul): queued work must still fit the live host budget before allocating file buffers.
+        // TODO(proof #1217): queued work must still fit the live host budget before allocating file buffers.
         let need = STAGING
             + crate::prompt_store::BLOCK as u64
             + std::mem::size_of_val(self.ids.as_slice()) as u64;
@@ -470,7 +470,7 @@ impl Source {
             blocks.prepare(disk, &ids, &self.cancel);
         }
         let result = disk.write(&ids, body, self);
-        // TODO(rusty-bends-overhaul): only a parent read failure retries, once, after the first temp file has been removed.
+        // TODO(proof #1217): only a parent read failure retries, once, after the first temp file has been removed.
         if result.is_err() && !self.cancel.load(Ordering::Acquire) {
             if let InputSource::Stream(blocks) = &mut self.input {
                 if blocks.retry_full() {
@@ -491,7 +491,7 @@ impl Card for Source {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a block comes from the same published snapshot or the write fails before rename.
+    // TODO(proof #1217): a block comes from the same published snapshot or the write fails before rename.
     fn read(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("request cancelled".into());

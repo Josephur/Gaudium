@@ -99,7 +99,7 @@ pub struct CardSpan {
 impl CardSpan {
     /// Constructs a checked span, rejecting zero length, arithmetic overflow, and any address
     /// touching the protected first 128 MiB of Gaudi 2 HBM.
-    // TODO(rusty-bends-overhaul): no CardSpan ever touches [HBM_BASE, HBM_BASE + 128 MiB) or overflows u64.
+    // TODO(proof #1217): no CardSpan ever touches [HBM_BASE, HBM_BASE + 128 MiB) or overflows u64.
     pub fn checked_hbm(device_addr: u64, buffer_id: u32, offset: u64, bytes: u64) -> Result<Self, String> {
         if bytes == 0 {
             return Err("CardSpan bytes must be nonzero".into());
@@ -117,7 +117,7 @@ impl CardSpan {
                 HBM_APERTURE_END
             ));
         }
-        // TODO(rusty-bends-overhaul): matches the proved Rattle HBM aperture predicate.
+        // TODO(proof #1217): matches the proved Rattle HBM aperture predicate.
         if !gaudium_base::rattle_bounds::checked_hbm(device_addr, offset, bytes) {
             return Err("CardSpan rejected by proved HBM bounds check".into());
         }
@@ -302,7 +302,7 @@ impl ProgramExchangeSchedule {
     ///    (`slot[k].send_buf_slot != slot[k-1].send_buf_slot` and same for `recv_buf_slot`) so
     ///    buffer `k` is never overwritten before exchange `k + 1`'s wait finishes.
     /// 5. `AllReduce` MUST specify `canonical_order: true` (deterministic card-order sum).
-    // TODO(rusty-bends-overhaul): every admitted ProgramExchangeSchedule has <= 512 slots, strict
+    // TODO(proof #1217): every admitted ProgramExchangeSchedule has <= 512 slots, strict
     // alternating ping-pong send/recv buffers across consecutive exchanges, and canonical sum order.
     pub fn build(world_size: usize, slots: Vec<ExchangeSlotSpec>) -> Result<Self, String> {
         if world_size < 2 || world_size > 8 {
@@ -414,7 +414,7 @@ impl ResidentExchangeBank {
 
     /// Registers or replaces `program_id`. Fails closed if the card is not idle or if inserting a
     /// new ID would exceed [`MAX_RESIDENT_PROGRAMS_PER_CARD`] (`24`).
-    // TODO(rusty-bends-overhaul): ResidentExchangeBank never mutates registrations while in_flight > 0
+    // TODO(proof #1217): ResidentExchangeBank never mutates registrations while in_flight > 0
     // and never holds more than MAX_RESIDENT_PROGRAMS_PER_CARD (24) programs simultaneously.
     pub fn register(&mut self, program_id: u64, schedule: ProgramExchangeSchedule) -> Result<(), String> {
         if self.in_flight != 0 {
@@ -496,7 +496,7 @@ impl Default for TransportConfig {
 impl TransportConfig {
     /// Validates selection before opening any card. Fails closed if network firmware is requested
     /// without the explicit opt-in flag.
-    // TODO(rusty-bends-overhaul): network firmware transports are admitted iff allow_network_firmware is true.
+    // TODO(proof #1217): network firmware transports are admitted iff allow_network_firmware is true.
     pub fn validate(&self, world_size: usize) -> Result<TransportKind, String> {
         if world_size == 0 {
             return Err("transport world_size must be >= 1".into());

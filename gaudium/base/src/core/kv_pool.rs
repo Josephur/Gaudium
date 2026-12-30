@@ -1,9 +1,9 @@
-//! Rust Shell wrappers for KV-cache / host-RAM block pool accounting & prefix reuse rules.
+//! Wrappers for KV-cache / host-RAM block pool accounting & prefix reuse rules.
 //!
 //! All conservation, OOM, double-free, eviction, slab-boundary, and prefix-reuse decisions
-//! delegate directly to the build-time verified Bend 2 core (`verified/kv_pool.bend`).
+//! delegate directly to the decision crate (`gaudium/decisions/src/kv_pool.rs`).
 
-use crate::verified::{
+use crate::decisions::{
     pfx_reuse_valid, pool_alloc, pool_can_alloc, pool_can_evict, pool_free, pool_init, pool_total,
     PoolAcct,
 };
@@ -23,7 +23,7 @@ pub enum PoolError {
     DoubleFree { requested: u64, allocated: u64 },
 }
 
-/// Checked block-pool accounting guard (`allocated + free == capacity` proven in Bend 2).
+/// Checked block-pool accounting guard (`allocated + free == capacity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockPoolTracker {
     acct: PoolAcct,

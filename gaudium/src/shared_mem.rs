@@ -48,7 +48,7 @@ fn id(file: &File) -> std::io::Result<String> {
 }
 
 /// The memory of `place` as this process holds it under the maker's number, if it does.
-// TODO(rusty-bends-overhaul): a descriptor of the same number that is another file is never taken for it.
+// TODO(proof #1217): a descriptor of the same number that is another file is never taken for it.
 fn held(place: &str) -> Option<(File, i32)> {
     let (_, fd, want) = parts(place)?;
     let file = OpenOptions::new().read(true).write(true).open(format!("/proc/self/fd/{fd}")).ok()?;
@@ -136,7 +136,7 @@ impl SharedMem {
     }
 
     /// Whether `at` to `at + bytes` can be mapped, and its length.
-    // TODO(rusty-bends-overhaul): a range that is mapped or given back begins at a page and lies in the file.
+    // TODO(proof #1217): a range that is mapped or given back begins at a page and lies in the file.
     fn range(&self, at: u64, bytes: u64) -> Result<usize, String> {
         at.checked_add(bytes)
             .filter(|&end| bytes > 0 && at.is_multiple_of(page()) && end <= self.bytes)

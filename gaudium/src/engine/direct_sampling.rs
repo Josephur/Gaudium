@@ -88,7 +88,7 @@ impl Row for Draw {
     }
 }
 
-// TODO(rusty-bends-overhaul): the lane selects exactly one complete BF16
+// TODO(proof #1217): the lane selects exactly one complete BF16
 // vocabulary, excluding padding. Only request state can affect its draw.
 pub(super) fn sample(
     raw: &[u8],
@@ -125,7 +125,7 @@ pub(super) fn sample_from(
         requests[r].pick(&raw[start..start + vocab * 2])
     };
     // This thread draws as well: a draw is over before a thread has started on an idle core.
-    // TODO(rusty-bends-overhaul): a draw that panics or parks behind a fault signal, on any thread,
+    // TODO(proof #1217): a draw that panics or parks behind a fault signal, on any thread,
     // is an error of this call alone.
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let drawn: Vec<_> = std::thread::scope(|scope| {
@@ -155,7 +155,7 @@ pub(super) fn sample_from(
         unsafe impl<T: Send> Sync for Slot<T> {}
         let results: Vec<_> = (0..requests.len()).map(|_| Slot(UnsafeCell::new(None))).collect();
         let tracker = crate::panic_guard::ParkTracker::new();
-        // TODO(rusty-bends-overhaul): `WaitAllGuard` waits for every spawned sampling thread to
+        // TODO(proof #1217): `WaitAllGuard` waits for every spawned sampling thread to
         // exit or park before `results` or `pick` leave scope, even on unwind.
         struct WaitAllGuard<'a>(&'a crate::panic_guard::ParkTracker);
         impl Drop for WaitAllGuard<'_> {

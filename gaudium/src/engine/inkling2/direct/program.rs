@@ -93,7 +93,7 @@ impl Size {
 
 /// The records of a program's run table: one for each routed product, and one for all plain products
 /// between two of them.
-// TODO(rusty-bends-overhaul): as many as the run table that the DAG constructor makes of the program.
+// TODO(proof #1217): as many as the run table that the DAG constructor makes of the program.
 #[derive(Clone, Copy, Debug, Default)]
 struct Records {
     taken: u32,
@@ -146,7 +146,7 @@ impl Census {
 
     /// Whether a run completed every descriptor: the plain ones as they are, the routed ones by
     /// their words (the firmware skips the slots a route table leaves empty).
-    // TODO(rusty-bends-overhaul): no run counts as done with a descriptor missing, or skipped or
+    // TODO(proof #1217): no run counts as done with a descriptor missing, or skipped or
     // routed where the program has a plain one.
     pub(crate) fn check(&self, patched: u32, skipped: u32, plain: u32) -> Result<(), String> {
         let routed = match self.passes {
@@ -162,7 +162,7 @@ impl Census {
 
 /// The launches of each application of a step (its `A{a}_` operations), bound on a synthetic
 /// arena: the counts depend only on the shapes.
-// TODO(rusty-bends-overhaul): the counts sum the node counts of the operations of each
+// TODO(proof #1217): the counts sum the node counts of the operations of each
 // application, and every operation named A{a}_ is counted once under a.
 #[cfg(test)]
 pub(crate) fn launches_per_application(l: &Lowered) -> Result<std::collections::BTreeMap<usize, usize>, String> {
@@ -237,7 +237,7 @@ fn sizes(l: &Lowered) -> Result<Vec<Size>, String> {
 }
 
 /// Refuses programs `ps` of `l` at `spans` in one of which two intermediates share a byte.
-// TODO(rusty-bends-overhaul): two intermediates share bytes only if the last program that touches the one
+// TODO(proof #1217): two intermediates share bytes only if the last program that touches the one
 // ends before the first that touches the other begins.
 pub(crate) fn own_bytes(l: &Lowered, spans: &[Span], ps: &[Program]) -> Result<(), String> {
     for p in ps {
@@ -286,7 +286,7 @@ fn whole(l: &Lowered) -> Vec<bool> {
         }
         for v in &op.outputs {
             // (what is written again has the later writer alone)
-            // TODO(rusty-bends-overhaul): a read's writers are the last ones of its bytes.
+            // TODO(proof #1217): a read's writers are the last ones of its bytes.
             writers[v.buffer].retain(|(_, o)| o.offset < v.offset || o.offset + o.bytes > v.offset + v.bytes);
             writers[v.buffer].push((i, v));
         }
@@ -297,7 +297,7 @@ fn whole(l: &Lowered) -> Vec<bool> {
 /// The operations of `l` in order, in few programs of at most `limit` of `cost` each (an operation
 /// that alone has more is one) and at most [`MAX_RECORDS`] records, cut before an operation that writes
 /// bytes the program touched before, and where [`whole`] allows it.
-// TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order, no operation of a
+// TODO(proof #1217): the ranges partition 0..l.ops.len() in order, no operation of a
 // program writes a byte an earlier operation of the program read or wrote, and the run table of
 // every program holds its records.
 fn cut(l: &Lowered, sizes: &[Size], limit: usize, cost: impl Fn(&Op, Size) -> usize) -> Result<Vec<Program>, String> {
@@ -370,7 +370,7 @@ pub(crate) fn place(l: &Lowered, spans: &[Span], p: &Program, routes: &mut Route
 
 /// The nodes of program `p` of `l`: every operation's device operations, each waiting for its
 /// predecessors' products (`edges`, [`bind::edges`]) inside the program.
-// TODO(rusty-bends-overhaul): the word of matrix descriptor n of the program is word n of its
+// TODO(proof #1217): the word of matrix descriptor n of the program is word n of its
 // table: the firmware reads one for every descriptor in issue order, plain ones too.
 pub(crate) fn nodes(l: &Lowered, spans: &[Span], edges: &[Vec<usize>], p: &Program, words: Option<Words>, bind: &mut Bind<'_>) -> Result<Vec<Node>, String> {
     let mut nodes: Vec<Node> = Vec::with_capacity(p.nodes);

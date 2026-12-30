@@ -36,7 +36,7 @@ pub(in crate::engine::nemochonk::cards) struct ResidualShape {
 }
 
 /// A write to the residual streams that waits for the read after it, or for the end of its program.
-// TODO(rusty-bends-overhaul): every span in `ResidualWrite` (including `u0`, `u1` and both scales) is
+// TODO(proof #1217): every span in `ResidualWrite` (including `u0`, `u1` and both scales) is
 // allocated monotonically inside the current program and remains live and disjoint until the write
 // is emitted, before any reset of its scratch.
 pub(in crate::engine::nemochonk::cards) struct ResidualWrite {
@@ -107,7 +107,7 @@ impl ResidualWrite {
     }
 
     /// Emits the write, in one launch with `next` where there is one. Gives its node.
-    // TODO(rusty-bends-overhaul): a scale of an update is never dropped: each arm passes the scales it matched.
+    // TODO(proof #1217): a scale of an update is never dropped: each arm passes the scales it matched.
     pub(in crate::engine::nemochonk::cards) fn emit(
         &self,
         launcher: &dyn PinnedLauncher,

@@ -101,7 +101,7 @@ fn holder_facts(h: &Holder, owner: Option<&str>) -> (bool, bool, bool) {
         Holder::Clean(t) => (true, true, t.as_str()),
     };
     let matches = owner.is_some_and(|o| holder_get(text, "owner") == Some(o));
-    let mine = crate::verified::live_holder_mine(readable, owner.is_some(), matches);
+    let mine = crate::decisions::live_holder_mine(readable, owner.is_some(), matches);
     let stuck = holder_get(text, "stuck").is_some_and(|v| !v.is_empty());
     (exists, mine, stuck)
 }
@@ -122,7 +122,7 @@ pub(super) fn note_holder(dir: &Path, holder: &Path, tmp: &Path, owner: Option<&
     }
     let rec = read_holder(holder);
     let (exists, mine, stuck) = holder_facts(&rec, owner);
-    if let (true, Holder::Clean(text)) = (crate::verified::live_holder_may_note(exists, mine, stuck), &rec) {
+    if let (true, Holder::Clean(text)) = (crate::decisions::live_holder_may_note(exists, mine, stuck), &rec) {
         let mut body = String::new();
         let (mut has_note, mut has_progress) = (false, false);
         for line in text.lines() {
@@ -173,7 +173,7 @@ pub(super) fn card_lock_refusal_in(get: &dyn Fn(&str) -> Option<OsString>) -> Op
 pub fn lock_refusal_in(dir: &Path, owner: Option<&str>) -> Option<String> {
     let rec = read_holder(&dir.join("holder"));
     let (exists, mine, stuck) = holder_facts(&rec, owner);
-    if crate::verified::live_lock_may_open(exists, mine, stuck) {
+    if crate::decisions::live_lock_may_open(exists, mine, stuck) {
         return None;
     }
     let text = match &rec {

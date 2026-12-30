@@ -88,7 +88,7 @@ impl<'a> Markers<'a> {
     }
 
     /// The markers in `s`, leftmost and longest first: where each is, and which.
-    // TODO(rusty-bends-overhaul): the ranges are disjoint, in order, and hold one marker each; no
+    // TODO(proof #1217): the ranges are disjoint, in order, and hold one marker each; no
     // marker lies outside them.
     fn find<'s>(&'s self, s: &'s str) -> impl Iterator<Item = (Range<usize>, usize)> + 's {
         // by the first two characters: most of what opens with `<` is markup
@@ -121,7 +121,7 @@ impl<'a> Markers<'a> {
     /// What of `s` gets a stand-in: the markers but those the template breaks itself (`broken`)
     /// and, in the assistant's own text, the model's own; and the [`OPEN`] of a cut-off marker
     /// where other text may follow it.
-    // TODO(rusty-bends-overhaul): with the ranges as text, no control marker of `s`, or of `s` and
+    // TODO(proof #1217): with the ranges as text, no control marker of `s`, or of `s` and
     // what the template writes behind it, is left but the model's own in its own text.
     fn cuts(&self, s: &str, place: Place, broken: &BTreeSet<usize>) -> Vec<(Range<usize>, usize)> {
         let mut out = Vec::new();
@@ -208,7 +208,7 @@ impl<'a> Markers<'a> {
     }
 
     /// The body with a stand-in for each marker, and what each stands for.
-    // TODO(rusty-bends-overhaul): no stand-in occurs in the request, and distinct markers get
+    // TODO(proof #1217): no stand-in occurs in the request, and distinct markers get
     // distinct ones.
     fn hide(&self, body: &JsonValue, broken: &BTreeSet<usize>) -> Result<(JsonValue, StandIns), String> {
         let mut body = body.clone();

@@ -105,7 +105,7 @@ pub struct MtpMoeScratchLayout {
 }
 
 impl MtpMoeScratchLayout {
-    // TODO(rusty-bends-overhaul): every scratch slice is pairwise disjoint, 128-byte aligned,
+    // TODO(proof #1217): every scratch slice is pairwise disjoint, 128-byte aligned,
     // sized identically to the tensor views bound in `emit_mtp_moe`, and fits in `total_bytes`.
     pub fn plan(cfg: &MtpMoeConfig, rows: u32) -> Result<Self, String> {
         if rows == 0 {

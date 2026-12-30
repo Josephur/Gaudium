@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Verifies that every pair of packed slices binds strictly disjoint GDP and Sparse MQA state
 /// spans in HBM before emitting any DAG node.
-// TODO(rusty-bends-overhaul): for all `a < b`, no GDP or Sparse MQA mutable state span of
+// TODO(proof #1217): for all `a < b`, no GDP or Sparse MQA mutable state span of
 // `bound_lanes[a]` overlaps any mutable state span of `bound_lanes[b]`.
 fn verify_disjoint_lane_states(
     slices: &[PackedSliceKey],
@@ -162,7 +162,7 @@ pub(crate) fn plan_packed_stage_writing(
     let border_rx_base = arena.border_rx.bind(arena_base)?;
     let border_tx_base = arena.border_tx.bind(arena_base)?;
 
-    // TODO(rusty-bends-overhaul): all fixed control, ping-pong stream, top-k, bank, and head
+    // TODO(proof #1217): all fixed control, ping-pong stream, top-k, bank, and head
     // spans are allocated contiguously from `arena.scratch` without overlap for `total_rows <= 16`.
     let mut fixed_sc = ScratchBump::new(scratch_base);
     let ctrl =
@@ -199,7 +199,7 @@ pub(crate) fn plan_packed_stage_writing(
     let stage_v2_banks: Option<[Span; 2]> = if max_v2_bank_bytes > 0 {
         let uniform_bytes = max_v2_bank_bytes.next_multiple_of(256);
         if let Some(sram) = sram_arena {
-            // TODO(rusty-bends-overhaul): `uniform_bytes <= sram.bytes() / 2` and V2Bank0/V2Bank1
+            // TODO(proof #1217): `uniform_bytes <= sram.bytes() / 2` and V2Bank0/V2Bank1
             // occupy disjoint `[0..uniform_bytes)` and `[uniform_bytes..2*uniform_bytes)` spans.
             let mut map = ExpertSramMap::new(sram)?;
             let b0 = map.reserve(ExpertSramUser::V2Bank0, SramPhase::ExpertMoe, 0, uniform_bytes)?;

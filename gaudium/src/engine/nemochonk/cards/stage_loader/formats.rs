@@ -157,7 +157,7 @@ impl FormatSettings {
         }))
     }
 
-    // TODO(rusty-bends-overhaul): `from_fields(s.fields().map(String::from)) == s` for every `s`
+    // TODO(proof #1217): `from_fields(s.fields().map(String::from)) == s` for every `s`
     // this type makes, so a worker has the settings its parent sent.
     pub fn from_fields(fields: [String; 16]) -> Self {
         let [
@@ -327,7 +327,7 @@ impl StageFormats {
     /// of at most [`WIDE_TILES_MEASURED_CTX`], and no checkpoints on tile boundaries (their rows
     /// are counted in tiles of 1,024). Any other load keeps the common command area and its tiles
     /// of 1,024 rows until it is measured.
-    // TODO(rusty-bends-overhaul): false for a load all in BF16, with FP8 mixers or FP8 K/V, with a
+    // TODO(proof #1217): false for a load all in BF16, with FP8 mixers or FP8 K/V, with a
     // longer context, or with checkpoint saves.
     pub(crate) fn wide_tiles_measured(&self, kv_bf16: bool, load: MeasuredLoad) -> bool {
         self.v2_experts
@@ -343,7 +343,7 @@ impl StageFormats {
     }
 
     /// Every product of the load runs in BF16, whatever its weights are stored as.
-    // TODO(rusty-bends-overhaul): true only if no field asks for a product or an expert in FP8.
+    // TODO(proof #1217): true only if no field asks for a product or an expert in FP8.
     pub(crate) fn runs_bf16(&self) -> bool {
         const BF16: DensePrecision = DensePrecision::Bf16;
         !self.fp8_mode
@@ -354,7 +354,7 @@ impl StageFormats {
             && [self.dense, self.recurrent_mixers, self.attention_mixers, self.moe_latent, self.drafter_layers, self.target_head] == [BF16; 6]
     }
 
-    // TODO(rusty-bends-overhaul): the extended widths admit only the exact BF16 pipeline and a matching storage manifest.
+    // TODO(proof #1217): the extended widths admit only the exact BF16 pipeline and a matching storage manifest.
     pub(crate) fn check_exact(&self, rows: u32) -> Result<(), String> {
         // (a load with FP8 products has wide tiles of its own and never takes the checked path)
         if self.balance != StageBalance::Reads && (rows <= 1024 || !self.runs_bf16()) {
@@ -366,13 +366,13 @@ impl StageFormats {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a joined exact schedule admits only BF16 arithmetic and matching lossless storage groups.
+    // TODO(proof #1217): a joined exact schedule admits only BF16 arithmetic and matching lossless storage groups.
     pub(crate) fn exact_weights(&self) -> bool {
         self.runs_bf16() && self.lbf16_head == self.lbf16_drafter && self.lbf16_head == self.lbf16_trunk
     }
 
     /// The formats of a load of `spec` under `vars`. A part's own setting wins over the mode.
-    // TODO(rusty-bends-overhaul): a format that was asked for is in the result or the load is refused;
+    // TODO(proof #1217): a format that was asked for is in the result or the load is refused;
     // without any setting the result is `BF16`.
     pub fn resolve(spec: &NemoChonkSpec, vars: FormatVars<'_>) -> Result<Self, String> {
         let fp8_mode = switch(FP8_MODE_ENV, vars.fp8)?.unwrap_or(false);
@@ -452,7 +452,7 @@ impl StageFormats {
 
     /// The blocks of [`MIXERS_BF16_ENV`]. Each has a mixer that would be FP8 without the list, and
     /// [`MIXERS_ENV`]`=fp8` alone leaves at least one recurrent mixer in FP8.
-    // TODO(rusty-bends-overhaul): every bit of the result is a block of `spec` below 128 whose kind of
+    // TODO(proof #1217): every bit of the result is a block of `spec` below 128 whose kind of
     // mixer is FP8 in `self`.
     fn kept_bf16(&self, spec: &NemoChonkSpec, raw: Option<&str>) -> Result<u128, String> {
         let list = raw.map(str::trim).filter(|v| !v.is_empty());
@@ -519,7 +519,7 @@ impl StageFormats {
 
     /// Refuses a model whose built-in drafter has no experts, or experts of a size the V2 rows do
     /// not take.
-    // TODO(rusty-bends-overhaul): a load that passes has drafter layers with experts whose plan fits
+    // TODO(proof #1217): a load that passes has drafter layers with experts whose plan fits
     // `V2WidePlan` and the SRAM banks at any number of living rows.
     fn check_mtp_v2(spec: &NemoChonkSpec) -> Result<(), String> {
         if !spec.mtp.as_ref().is_some_and(|m| m.is_moe) {
@@ -563,7 +563,7 @@ impl StageFormats {
         (matches!(self.dense, DensePrecision::Fp8), self.v2_experts)
     }
 
-    // TODO(rusty-bends-overhaul): the same card, lane and geometry check gates hybrid defaults at admission and startup.
+    // TODO(proof #1217): the same card, lane and geometry check gates hybrid defaults at admission and startup.
     pub(crate) fn native_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
         matches!(cards, 1 | 4) && lanes == 1
             && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
@@ -573,7 +573,7 @@ impl StageFormats {
     /// Whether `cards` and `lanes` may use the measured V2 stage schedule and prefill chaining
     /// (`ChainPolishBurst` / `PolishBurst`) when the load already runs hybrid V2 FP8 experts.
     /// Does not choose or change any weight, KV or head format.
-    // TODO(rusty-bends-overhaul): order and chaining eligibility never alters weight, KV or head formats.
+    // TODO(proof #1217): order and chaining eligibility never alters weight, KV or head formats.
     pub(crate) fn native_order_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
         ((cards == 1 && lanes == 1) || (cards == 4 && lanes >= 1))
             && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
@@ -582,7 +582,7 @@ impl StageFormats {
 
     /// Whether the exact experts of the writing steps go into the stage program. `drafting`: the cards
     /// and lanes of a load with a drafter. Its verified rows were compared on one card with one lane only.
-    // TODO(rusty-bends-overhaul): the joined experts of one to eight rows give the scores of the separate ones bit for bit.
+    // TODO(proof #1217): the joined experts of one to eight rows give the scores of the separate ones bit for bit.
     pub(crate) fn bf16_join(self, requested: Option<&str>, automatic: bool, drafting: Option<(usize, usize)>) -> Result<bool, String> {
         let compared = matches!(drafting, None | Some((1, 1)));
         match (requested, drafting) {
@@ -602,7 +602,7 @@ impl StageFormats {
 
     /// Resolve an automatic load before placement. Set the experts alone, so the existing
     /// metadata reservation covers both representations and no second readout is allocated.
-    // TODO(rusty-bends-overhaul): only a native reports load without an explicit target format may change arithmetic.
+    // TODO(proof #1217): only a native reports load without an explicit target format may change arithmetic.
     pub(crate) fn for_layout(
         spec: &NemoChonkSpec,
         precision: WeightPrecision,
@@ -627,7 +627,7 @@ impl StageFormats {
 
     /// The drafter shares the target's BF16 head unless a second readout fits. Place the
     /// entire load, including any tower and side readers, before sending a head to the workers.
-    // TODO(rusty-bends-overhaul): a requested head is never substituted and an automatic head never reduces context.
+    // TODO(proof #1217): a requested head is never substituted and an automatic head never reduces context.
     pub(crate) fn place_with_draft<T>(
         self,
         spec: &NemoChonkSpec,
@@ -643,7 +643,7 @@ impl StageFormats {
         if implicit {
             // The grouped table can require more HBM than a full FP8 head.
             // Place each complete layout before committing the worker settings.
-            // TODO(rusty-bends-overhaul): only a one-card, one-lane load may choose groups implicitly.
+            // TODO(proof #1217): only a one-card, one-lane load may choose groups implicitly.
             let heads: &[&str] = if mtp_layout == Some((1, 1)) {
                 &["groups", "full-fp8"]
             } else {
@@ -668,7 +668,7 @@ impl StageFormats {
 
     /// The formats of a load that `--precision` and `settings` ask for, with the settings every
     /// card worker resolves them from again. `auto` is the load its settings alone ask for.
-    // TODO(rusty-bends-overhaul): a load asked for by a word of `--precision` runs that word or is
+    // TODO(proof #1217): a load asked for by a word of `--precision` runs that word or is
     // refused here, before a card is opened; `auto` without settings is `BF16`.
     pub fn of_load(spec: &NemoChonkSpec, precision: WeightPrecision, settings: FormatSettings) -> Result<(Self, FormatSettings), String> {
         let settings = settings.with_precision(precision)?;
@@ -713,7 +713,7 @@ impl StageFormats {
 
     /// Refuses a stage with expert blocks whose session cannot run the V2 experts that were asked
     /// for, instead of quietly running them in the format of the file.
-    // TODO(rusty-bends-overhaul): a stage that opens runs its experts in the format of `self`.
+    // TODO(proof #1217): a stage that opens runs its experts in the format of `self`.
     pub fn require_v2(&self, rank: usize, expert_blocks: usize, session_runs_v2: bool) -> Result<(), String> {
         if self.v2_experts && expert_blocks > 0 && !session_runs_v2 {
             let asked = match (self.fp8_mode, self.full_fp8) {

@@ -5,7 +5,7 @@
 //! and a command (`<tool> lock | renew | unlock | version`) that changes it. The server never
 //! writes those files; it runs the command and reads the files.
 //!
-//! Every decision is the verified core's ([`CardMember`], `verified/card_share.bend`): when to
+//! Every decision is the decision crate's ([`CardMember`], `gaudium/decisions/src/card_share.rs`): when to
 //! start or stop the waiter, when the device may be opened, when the lock goes back, and the idle
 //! rules. This module is the shell around it: the waiter child process, the renewals, the device
 //! check through the control node, and the waiting position and estimate shown to clients.
@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use crate::core::card_share::{CardMember, Closing, IdleLimits};
 #[cfg(test)]
-use crate::verified::CsEvent;
-use crate::verified::CsState;
+use crate::decisions::CsEvent;
+use crate::decisions::CsState;
 
 mod client;
 mod policy;

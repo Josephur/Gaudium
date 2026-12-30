@@ -18,7 +18,7 @@ use crate::engine::qwen3::prefix_cache::pixel_digest;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::{AnonMap, HostMemory, Stage, HUGE_PAGE};
 use crate::safetensors::SafetensorsStore;
-use crate::verified::{
+use crate::decisions::{
     vis_host_admit, vis_host_budget, vis_host_slab_layout, vis_host_slab_mapped,
     vis_host_strip_elems, vis_host_work_bytes, VisHostSlab,
 };
@@ -466,7 +466,7 @@ impl Merger {
 
     /// Projects the rows `x [n, hidden]` into part `part` of every token row of `out`. False when the
     /// request was cancelled.
-    // TODO(rusty-bends-overhaul): a merger writes its own part of every token row and no other.
+    // TODO(proof #1217): a merger writes its own part of every token row and no other.
     fn project(
         &self,
         x: &[f32],
@@ -530,7 +530,7 @@ pub struct HostVision {
 impl HostVision {
     /// The host memory [`Self::load`] takes for the tower `vs`: the packed weights stay, and beside them
     /// it needs the copies it packs a block or a merger from.
-    // TODO(rusty-bends-overhaul): `keeps` is `weights_bytes` of the loaded tower.
+    // TODO(proof #1217): `keeps` is `weights_bytes` of the loaded tower.
     pub(crate) fn stage(vs: &VisionSpec) -> Stage {
         let (h, inter, mw, out) = (vs.hidden, vs.intermediate, vs.merged_width(), vs.out_hidden);
         let (linear, norm) = (PackedLinear::bytes_of, LayerNormWeights::bytes_of);
@@ -1452,7 +1452,7 @@ pub(crate) fn tiled_attention(
 
 /// Head-major queries and grouped keys/values. Each query sees a nonempty prefix
 /// of the keys, or all keys when no mask is supplied.
-// TODO(rusty-bends-overhaul): the visible interval of every row is contained in the supplied KV rows.
+// TODO(proof #1217): the visible interval of every row is contained in the supplied KV rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_rows(
     q_h: &[f32], k_h: &[f32], v_h: &[f32], out: &mut [f32], n: usize, nh: usize, dh: usize,

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use crate::verified::{ds_lookup_extends, LookupMode};
+use crate::decisions::{ds_lookup_extends, LookupMode};
 
 /// Tokens of the longest match the classic search counts, and the most the `x` search can.
 pub const LOOKUP_MATCH_CLASSIC: u64 = 4;
@@ -50,7 +50,7 @@ impl LookupOpts {
     pub fn tail(&self, block: u64) -> Option<LookupTail> {
         (self.rows > 0).then(|| LookupTail {
             x: true,
-            ids: crate::verified::ds_step_ids(block, self.rows),
+            ids: crate::decisions::ds_step_ids(block, self.rows),
             cap: self.cap,
             nmin: LOOKUP_NMIN,
             branch: LookupMode::LookTail,
@@ -103,7 +103,7 @@ impl SuffixIndex {
     /// Indexes an optional auxiliary lookup corpus (e.g. line-number-stripped code blocks,
     /// separated from `history` by a `-1` sentinel so matches never bridge across them) before
     /// `history`. Because `history` appears later, verbatim matches in `history` still win ties.
-    // TODO(rusty-bends-overhaul): if corpus is empty, equals SuffixIndex::new(history) exactly;
+    // TODO(proof #1217): if corpus is empty, equals SuffixIndex::new(history) exactly;
     // otherwise corpus and history are separated by -1 so no match bridges across the boundary.
     pub fn new_with_corpus(corpus: &[i32], history: &[i32]) -> Self {
         if corpus.is_empty() {
@@ -145,7 +145,7 @@ impl SuffixIndex {
     }
 
     /// Appends one token (or -1 for an image or video position, which matches nothing).
-    // TODO(rusty-bends-overhaul): every prev[i] is NO_LINK or an earlier position < i whose
+    // TODO(proof #1217): every prev[i] is NO_LINK or an earlier position < i whose
     // gram equals the gram ending at i.
     pub fn push(&mut self, tok: i32) {
         let idx = self.seq.len();
@@ -170,7 +170,7 @@ impl SuffixIndex {
     /// The longest earlier occurrence of the sequence's end, of at least `GRAM` and at most
     /// `max_back` tokens, among the `max_chain` most recent occurrences of its last gram; a tie
     /// goes to the most recent. Also returns the chain hops taken.
-    // TODO(rusty-bends-overhaul): the walk follows strictly decreasing positions for at most
+    // TODO(proof #1217): the walk follows strictly decreasing positions for at most
     // max_chain hops, every comparison stays in bounds, and the match never spans a -1.
     pub fn longest(&self, max_chain: usize, max_back: usize) -> (Option<SuffixMatch>, usize) {
         let Some(last) = self.seq.len().checked_sub(1) else {
@@ -203,7 +203,7 @@ impl SuffixIndex {
 
     /// The `i`-th token after match `m`, repeating `[m.end + 1 ..= last]` past the sequence's
     /// end (a repeating span continues itself).
-    // TODO(rusty-bends-overhaul): period = last - m.end >= 1, so the index is in
+    // TODO(proof #1217): period = last - m.end >= 1, so the index is in
     // (m.end + 1)..=last.
     pub fn continuation(&self, m: SuffixMatch, i: usize) -> i32 {
         let period = self.seq.len() - 1 - m.end;
@@ -211,7 +211,7 @@ impl SuffixIndex {
     }
 
     /// Both adaptive and fixed blocks stop at a picture or a corpus separator.
-    // TODO(rusty-bends-overhaul): a continuation offered for verification is a vocabulary token.
+    // TODO(proof #1217): a continuation offered for verification is a vocabulary token.
     pub fn text_continuation(&self, m: SuffixMatch, i: usize, vocab: i32) -> Option<i32> {
         Some(self.continuation(m, i)).filter(|&t| (0..vocab).contains(&t))
     }
@@ -268,7 +268,7 @@ impl SuffixLookup {
     /// occurrence matches at least `nmin` trailing tokens (clamped to `>= GRAM`) and every
     /// proposed token lies in `0..vocab`. Prefers the longest suffix match, breaking ties
     /// in favor of the most recent occurrence.
-    // TODO(rusty-bends-overhaul): every returned token is in 0..vocab and has length max_draft.
+    // TODO(proof #1217): every returned token is in 0..vocab and has length max_draft.
     pub fn propose(&self, max_draft: usize, nmin: usize, vocab: i32) -> Option<Vec<i32>> {
         if max_draft == 0 || vocab <= 0 {
             return None;
@@ -370,7 +370,7 @@ pub fn extract_line_numbered_code_blocks(text: &str) -> Vec<String> {
 /// Encodes any line-numbered code blocks found in `text` into a `-1`-delimited auxiliary lookup
 /// token corpus bounded by [`MAX_LINE_STRIPPED_LOOKUP_TOKENS`]. Does zero tokenization when no
 /// numbered code block is present.
-// TODO(rusty-bends-overhaul): output length is bounded by MAX_LINE_STRIPPED_LOOKUP_TOKENS and
+// TODO(proof #1217): output length is bounded by MAX_LINE_STRIPPED_LOOKUP_TOKENS and
 // adjacent extracted blocks are separated by -1 so matches never span unrelated files.
 pub fn line_stripped_lookup_tokens(
     text: &str,

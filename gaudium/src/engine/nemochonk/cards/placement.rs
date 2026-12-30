@@ -75,7 +75,7 @@ impl DecodeCycle {
     /// The cycle of a load of `spec` in `formats`, or `None` when its stages are cut by blocks.
     /// With a drafter staged, `Decode` counts the drafts of the built-in drafter's usual depth and
     /// a verifying step of one row more.
-    // TODO(rusty-bends-overhaul): the result depends on the checkpoint, the formats and
+    // TODO(proof #1217): the result depends on the checkpoint, the formats and
     // `drafter_staged` only, which the parent and every card worker of a load share; nothing in it
     // moves with the rows, lanes or context of a request.
     pub fn of(spec: &NemoChonkSpec, formats: &StageFormats, drafter_staged: bool) -> Result<Option<Self>, String> {
@@ -110,7 +110,7 @@ impl FullFp8Reads {
 
     /// `None` when the stages are cut by another rule. With a drafter staged, a cycle is its usual
     /// number of drafts and a verifying step of one row more.
-    // TODO(rusty-bends-overhaul): the result depends on the checkpoint, the formats and
+    // TODO(proof #1217): the result depends on the checkpoint, the formats and
     // `drafter_staged` only, as [`DecodeCycle::of`].
     fn of(spec: &NemoChonkSpec, formats: &StageFormats, drafter_staged: bool) -> Result<Option<Self>, String> {
         if formats.balance != StageBalance::FullFp8 {
@@ -169,7 +169,7 @@ pub fn nemo_spec_to_cluster_desc(
 /// What `formats` take off the bytes block `blk` has in its checkpoint: each of its parts that the
 /// load holds in FP8, as its weight plan in BF16 less its plan in FP8, less a page of rounding.
 /// Nothing in a BF16 load.
-// TODO(rusty-bends-overhaul): the weights of a stage's arena are fewer in `formats` than in BF16 by
+// TODO(proof #1217): the weights of a stage's arena are fewer in `formats` than in BF16 by
 // at least the sum of this over its blocks.
 fn format_saved_bytes(spec: &NemoChonkSpec, blk: &BlockSpec, formats: &StageFormats) -> Result<u64, String> {
     use DensePrecision::{Bf16, Fp8};
@@ -197,7 +197,7 @@ fn format_saved_bytes(spec: &NemoChonkSpec, blk: &BlockSpec, formats: &StageForm
 }
 
 /// The same for the two parts of the last card: `[the readout, the drafter's own layers]`.
-// TODO(rusty-bends-overhaul): an arena's readout and drafter are smaller than in BF16 by at least this.
+// TODO(proof #1217): an arena's readout and drafter are smaller than in BF16 by at least this.
 fn last_card_saved_bytes(spec: &NemoChonkSpec, formats: &StageFormats) -> Result<[u64; 2], String> {
     use DensePrecision::{Bf16, Fp8};
     let less = |of: &dyn Fn(DensePrecision) -> Result<u64, String>| {
@@ -217,7 +217,7 @@ fn last_card_saved_bytes(spec: &NemoChonkSpec, formats: &StageFormats) -> Result
 /// same in every format. The drafter's head is counted in the format it has. `formats.balance`
 /// chooses what the cut evens out: the table of block kinds below, or the times of a
 /// [`DecodeCycle`].
-// TODO(rusty-bends-overhaul): the arena plan of each stage in `formats` fits the bytes placed here.
+// TODO(proof #1217): the arena plan of each stage in `formats` fits the bytes placed here.
 pub fn nemo_spec_to_cluster_desc_with_formats(
     spec: &NemoChonkSpec,
     opts: SpecPlacementOpts,
@@ -237,7 +237,7 @@ fn tiles_from_env(opts: &SpecPlacementOpts, formats: &StageFormats) -> Result<Ti
 
 /// Like [`nemo_spec_to_cluster_desc_with_formats`], with the settings of the prompt tiles given for
 /// deterministic HBM scratch budgeting in pre-open checks and host tests.
-// TODO(rusty-bends-overhaul): tiles.slot_h in {32, 64} sizes V2 moe_scratch identically to
+// TODO(proof #1217): tiles.slot_h in {32, 64} sizes V2 moe_scratch identically to
 // V2ScratchLayout::plan_with_budget_and_slot_h so stage arenas never under-allocate H=64 scratch.
 pub(crate) fn nemo_spec_to_cluster_desc_with_tiles(
     spec: &NemoChonkSpec,
@@ -264,13 +264,13 @@ fn stream_bytes(rows: u64, dim: u64, topk: u64, stream_row_bytes: u64) -> Result
 
 /// Whether the stage of `arena` takes the measured order without being asked: a layout whose
 /// order was measured, with tiles no wider than the widest that order was measured with there.
-// TODO(rusty-bends-overhaul): a stage chains by itself only where the plan of its load did.
+// TODO(proof #1217): a stage chains by itself only where the plan of its load did.
 pub(super) fn auto_order_layout(spec: &NemoChonkSpec, arena: &super::stage_loader::StageArenaPlan, tiles: TileOptions) -> bool {
     arena.border_rows <= tiles.auto_chain_rows(arena.world_size)
         && StageFormats::native_order_layout(spec, arena.world_size, arena.lanes as u64)
 }
 
-// TODO(rusty-bends-overhaul): a chained preset must fit the arena planned for this stage before opening it.
+// TODO(proof #1217): a chained preset must fit the arena planned for this stage before opening it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn check_chain_scratch(
     spec: &NemoChonkSpec,
@@ -374,7 +374,7 @@ pub(super) fn describe_prefill(
             mul(kt, mul(spec.moe.expert_latent_dim, 4)?)?,
         )?;
         let legacy = add(unpacked_buf, add(shared_act, routed_act)?)?;
-        // TODO(rusty-bends-overhaul): wide MoE scratch covers the full tile width, which only the V2
+        // TODO(proof #1217): wide MoE scratch covers the full tile width, which only the V2
         // experts take beyond 4,096 rows (H = 64).
         let r_wide = rows.clamp(1, u64::from(max_tile)) as u32;
         let need_for = |c: &MoeBlockConfig| -> Option<u64> {
@@ -405,7 +405,7 @@ pub(super) fn describe_prefill(
     };
     // What mixers and dense layers that run in pieces keep besides the scratch of one piece: the
     // piece itself in a loop, or the buffers of the whole tile, of `per_row` bytes and one update.
-    // TODO(rusty-bends-overhaul): covers `split::Staging` and the buffers of `split::emit_*_hoisted`.
+    // TODO(proof #1217): covers `split::Staging` and the buffers of `split::emit_*_hoisted`.
     let split_extra = |rows: u64, per_row: u64| -> Result<u64, String> {
         match split {
             _ if rows <= 1_024 => Ok(0),
@@ -884,7 +884,7 @@ pub(super) fn describe_prefill(
         drafter,
         boundary_tensors,
     };
-    // TODO(rusty-bends-overhaul): max over block and boundary peaks includes exactly one shared join workspace per rank.
+    // TODO(proof #1217): max over block and boundary peaks includes exactly one shared join workspace per rank.
     if formats.lbf16_trunk {
         let join = super::lossless::join_bytes(spec, formats)?;
         for block in &mut desc.blocks {
@@ -946,7 +946,7 @@ impl PlacementRequest {
     }
 }
 
-// TODO(rusty-bends-overhaul): every replicated tower includes its owned work buffers and alignment.
+// TODO(proof #1217): every replicated tower includes its owned work buffers and alignment.
 fn vision_boundary(spec: &NemoChonkSpec, patches: u64) -> Result<BoundaryBytes, String> {
     let v = spec.vision.as_ref().ok_or("vision requested without a vision encoder")?;
     if v.patch_size == 0 || v.spatial_merge_size == 0 {
@@ -1004,7 +1004,7 @@ pub(super) fn vision_weights(spec: &NemoChonkSpec, include: bool, patches: u64) 
     Ok(if include { vision_boundary(spec, patches)?.weights } else { 0 })
 }
 
-// TODO(rusty-bends-overhaul): adaptive trunk scratch cannot borrow memory owned by the separate tower.
+// TODO(proof #1217): adaptive trunk scratch cannot borrow memory owned by the separate tower.
 pub(super) fn arena_budget(stage: &CardStagePlan, vision_weights: u64) -> Result<CardStagePlan, String> {
     let mut stage = stage.clone();
     if stage.has_vision {
@@ -1015,12 +1015,12 @@ pub(super) fn arena_budget(stage: &CardStagePlan, vision_weights: u64) -> Result
 
 /// Check the actual worker arenas as well as the shared contiguous split. The
 /// host checkpoints are outside HBM. Draft rollback and kept scores are in it.
-// TODO(rusty-bends-overhaul): every admitted width fits its command pools and all aligned stage arenas including reserve.
+// TODO(proof #1217): every admitted width fits its command pools and all aligned stage arenas including reserve.
 #[allow(clippy::too_many_arguments)]
 /// The budgets of cards whose stages open with `wide` bytes of commands beyond the common ones
 /// ([`TileOptions::wide_commands`]): each session takes them out of its card's memory, so they are
 /// part of every card's reserve before anything is placed.
-// TODO(rusty-bends-overhaul): every card of a load in the wide command area has exactly `wide`
+// TODO(proof #1217): every card of a load in the wide command area has exactly `wide`
 // bytes less for its stage, and a load in the common one what it had.
 fn wide_budgets(mut cards: Vec<CardBudget>, wide: u64) -> Vec<CardBudget> {
     for card in &mut cards {
@@ -1060,14 +1060,14 @@ pub(crate) fn plan_direct(
         let req = direct_request(spec, trial, cards.clone(), patches, formats, tiles, reserve_chain)?;
         super::stage_loader::compact::place(spec, &req, trial.state, formats, beside, tiles.wide_commands())
     };
-    // TODO(rusty-bends-overhaul): an optional chain can never remove a previously admitted context or lane.
+    // TODO(proof #1217): an optional chain can never remove a previously admitted context or lane.
     if auto_chain {
         if let Ok(plan) = fit(lanes, true) {
             return Ok(plan);
         }
     }
     fit(lanes, false).map_err(|why| {
-        // TODO(rusty-bends-overhaul): report only widths independently checked with the same context, scratch and formats.
+        // TODO(proof #1217): report only widths independently checked with the same context, scratch and formats.
         let limit = (1..lanes).rev().find(|&b| fit(b, false).is_ok()).unwrap_or(0);
         format!("{why} (ctx={}, requested lanes={lanes}, largest fitting lower width={limit})", opts.state.context_len)
     })

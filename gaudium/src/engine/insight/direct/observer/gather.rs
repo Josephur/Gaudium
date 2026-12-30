@@ -41,7 +41,7 @@ pub(crate) struct CellGrid {
 /// - `0`: exact zero (`±0.0`)
 /// - `1..=254`: finite nonzero magnitude, 8 steps per octave from `2^-15` (`0x3800`) to `~1.23e5` (`0x47e0`)
 /// - `255`: nonfinite (`Inf` or `NaN`, magnitude bits `>= 0x7f80`)
-// TODO(rusty-bends-overhaul): `encode_bf16_u8` is monotonic on `0..=0x7fff`, maps
+// TODO(proof #1217): `encode_bf16_u8` is monotonic on `0..=0x7fff`, maps
 // `0` to `0`, and maps `>= 0x7f80` to `255` so nonfinite channels are never hidden.
 pub(crate) fn encode_bf16_u8(bits: u16) -> u8 {
     let mag = bits & 0x7fff;
@@ -56,7 +56,7 @@ pub(crate) fn encode_bf16_u8(bits: u16) -> u8 {
 
 /// Reduces `layers` packed BF16 rows (`row_bytes` each, leading `hidden` channels)
 /// into `layers × count` contiguous channel-group peak magnitudes.
-// TODO(rusty-bends-overhaul): every channel in `0..hidden` belongs to exactly one
+// TODO(proof #1217): every channel in `0..hidden` belongs to exactly one
 // cell group in `0..count`, and any nonfinite channel in a group yields `255`.
 pub(crate) fn reduce_cells(
     raw: &[u8],
@@ -90,7 +90,7 @@ pub(crate) fn reduce_cells(
 
 /// Decodes `layers × top_k` little-endian `i32` expert IDs gathered from `L{l}_rid`.
 /// Returns `None` if any ID is out of `0..experts` or duplicated within a layer.
-// TODO(rusty-bends-overhaul): every decoded expert ID lies in `0..experts` and is
+// TODO(proof #1217): every decoded expert ID lies in `0..experts` and is
 // distinct within its layer.
 pub(crate) fn decode_routes_strided(
     raw: &[u8],
@@ -167,7 +167,7 @@ impl Drop for FlightGuard {
 /// Planned HBM staging bytes for one dense row across `layers` layers (`hidden` BF16 values),
 /// rounded up to 128-byte eDMA cache lines and whole 4 KiB pages. Also covers routed `L{l}_rid`
 /// gathers (up to 64 active rows × 32 B = 2 KiB/layer <= `hidden * 2`).
-// TODO(rusty-bends-overhaul): every byte copied into the staging buffer fits inside
+// TODO(proof #1217): every byte copied into the staging buffer fits inside
 // `staging_bytes`, which is counted in `DirectPlan::hbm_bytes()` before launch.
 pub(crate) fn staging_bytes(layers: u64, hidden: u64) -> Option<u64> {
     let row = hidden.checked_mul(2)?.checked_next_multiple_of(CACHE_LINE)?;
@@ -199,7 +199,7 @@ pub(crate) fn skip(session: &mut DagSession, what: &str, why: String, made: impl
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): a gather is left out only where every program of it was released.
+// TODO(proof #1217): a gather is left out only where every program of it was released.
 fn left_out(what: &str, why: String, undo: Result<(), impl Into<Box<dyn std::error::Error>>>) -> Result<String, String> {
     let why = preparation_failed(why, undo).to_string();
     if left_something(&why) { Err(format!("{what}: {why}")) } else { Ok(format!("{what} skipped: {why}")) }

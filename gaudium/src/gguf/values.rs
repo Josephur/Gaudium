@@ -1,7 +1,7 @@
 //! GGUF metadata value representations (`Value`, `ArrayView`, `StrIter`, `ByteStrIter`) and
 //! scalar decoders over borrowed memory-mapped slices.
 
-use crate::verified as v;
+use crate::decisions as v;
 
 use super::types::ValueType;
 

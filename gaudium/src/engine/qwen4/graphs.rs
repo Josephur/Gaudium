@@ -47,13 +47,13 @@ pub const PLE_CONV_DILATION: u64 = 3;
 /// RMSNorm epsilon `gaudium_hc_norm` and `gaudium_hc_comb_norm` are built with.
 pub const HC_NORM_EPS: f64 = 1e-6;
 /// Bytes the twelve kernel intermediates of one gathered-QSA core may take in a step graph
-/// (`verified::q4_qsa_gather_subtile`). At 253,952 positions Qwen4-35B-A3B needs about 5.75 MiB a
+/// (`decisions::q4_qsa_gather_subtile`). At 253,952 positions Qwen4-35B-A3B needs about 5.75 MiB a
 /// row, so 256 rows fit.
 pub const Q4_QSA_GATHER_WS_BUDGET: u64 = 1536 * 1024 * 1024;
 
-/// History rows of the PLE conv state for the kernel's geometry (`verified::q4_ple_conv_state_len`).
+/// History rows of the PLE conv state for the kernel's geometry (`decisions::q4_ple_conv_state_len`).
 pub fn ple_state_rows() -> u64 {
-    crate::verified::q4_ple_conv_state_len(PLE_CONV_TAPS, PLE_CONV_DILATION)
+    crate::decisions::q4_ple_conv_state_len(PLE_CONV_TAPS, PLE_CONV_DILATION)
         .expect("the PLE kernel's state length fits in u64")
 }
 
@@ -62,9 +62,9 @@ pub const HC_COMB_NORM_VLM_BLOCKS: u64 = 24;
 /// Maximum HC streams broadcast by `hc_comb_norm_gaudi2.c` (`inj` vector lanes 0..3).
 pub const HC_COMB_NORM_MAX_STREAMS: u64 = 4;
 
-/// Whether `gaudium_hc_comb_norm` supports `(hid, hc)` via `verified::q4_hc_comb_norm_fits`.
+/// Whether `gaudium_hc_comb_norm` supports `(hid, hc)` via `decisions::q4_hc_comb_norm_fits`.
 pub fn hc_comb_norm_ok(hid: u64, hc: u64) -> bool {
-    crate::verified::q4_hc_comb_norm_fits(hid, hc, HC_COMB_NORM_VLM_BLOCKS, HC_COMB_NORM_MAX_STREAMS)
+    crate::decisions::q4_hc_comb_norm_fits(hid, hc, HC_COMB_NORM_VLM_BLOCKS, HC_COMB_NORM_MAX_STREAMS)
 }
 
 /// Active context rows visible in a QSA step/prefill graph with `nch` chunks of [`KV_CHUNK`].
@@ -75,7 +75,7 @@ pub(super) fn q4_active_ctx(nch: u64, lmax: u64) -> u64 {
     crate::core::qwen4::active_ctx_rows(nch, KV_CHUNK, lmax)
 }
 
-/// Verified per-row gathered-QSA footprint (`verified::q4_qsa_gather_row_bytes`) of a graph whose
+/// Verified per-row gathered-QSA footprint (`decisions::q4_qsa_gather_row_bytes`) of a graph whose
 /// active context is `ctx` rows.
 pub(super) fn qsa_gather_row_bytes_at(spec: &ModelSpec, ctx: u64) -> u64 {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -98,17 +98,17 @@ pub(super) fn qsa_gather_row_bytes_at(spec: &ModelSpec, ctx: u64) -> u64 {
 }
 
 /// Whether a gathered-QSA core is held to the working-memory budget of its rows
-/// (`verified::q4_qsa_gather_subtile`).
+/// (`decisions::q4_qsa_gather_subtile`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QsaPlan {
     /// A step graph (decode, lanes, MTP, DFlash2) whose rows fit [`Q4_QSA_GATHER_WS_BUDGET`] at its
     /// own context. A wider step graph records a build error ([`NeutralGraph::fail`]).
-    // TODO(rusty-bends-overhaul): an Unsplit gathered-QSA core is built only when
+    // TODO(proof #1217): an Unsplit gathered-QSA core is built only when
     // q4_qsa_gather_subtile(t, row_bytes(ctx), budget) >= t.
     Unsplit,
     /// A Direct wide prompt step, any width: Direct plans the step's scratch from this very graph
     /// and admits it against the card's HBM, so no Synapse workspace budget splits its rows.
-    // TODO(rusty-bends-overhaul): a whole core is built only for a graph no Synapse recipe is
+    // TODO(proof #1217): a whole core is built only for a graph no Synapse recipe is
     // compiled from, and its gather and score planes are inside the planned scratch.
     Whole,
 }
@@ -140,7 +140,7 @@ fn q4_step_replays(slots: &[Q4StepSlot]) -> bool {
 /// replay cursor in a replay step is an ordinary `K = 0` row: it keeps the plain step's single
 /// state (`S_in {.., 1}` -> `S_out`, `cs_in` -> `cs_out`, `ps_in` -> `ps_out`) and takes no
 /// replay ring and no per-row checkpoint. Every step whose slots agree gets its step's form back.
-// TODO(rusty-bends-overhaul): prove a plain slot has exactly one row and one state row, that it
+// TODO(proof #1217): prove a plain slot has exactly one row and one state row, that it
 // reads and writes only its own lane's `K = 0` tensors, and that a step whose slots all agree
 // maps to `(step_replay, write_ckpt)` unchanged.
 fn q4_slot_state_form(step_replay: bool, write_ckpt: bool, sl: &Q4StepSlot) -> (bool, bool) {
@@ -154,7 +154,7 @@ fn q4_slot_state_form(step_replay: bool, write_ckpt: bool, sl: &Q4StepSlot) -> (
     (step_replay && !plain, write_ckpt && !plain)
 }
 
-/// Returns the 0-based PLE layer indices validated through `verified/qwen4.bend`.
+/// Returns the 0-based PLE layer indices validated through `gaudium/decisions/src/qwen4.rs`.
 pub fn validated_ple_layers(spec: &ModelSpec) -> Result<Vec<usize>, String> {
     let Some(q4) = spec.qwen4.as_ref() else {
         return Ok(Vec::new());
@@ -173,10 +173,10 @@ pub fn hc_stream_width(spec: &ModelSpec) -> u64 {
         .expect("ModelSpec::validate already checked Qwen4 HC dims")
 }
 
-/// The widened stream width of `hc` streams of `hid` channels (`verified::q4_hc_stream_dim`,
+/// The widened stream width of `hc` streams of `hid` channels (`decisions::q4_hc_stream_dim`,
 /// the function [`hc_stream_width`] checks at load).
 pub(super) fn hc_width(hc: u64, hid: u64) -> u64 {
-    crate::verified::q4_hc_stream_dim(hc, hid)
+    crate::decisions::q4_hc_stream_dim(hc, hid)
         .expect("ModelSpec::validate already checked Qwen4 HC dims")
 }
 
@@ -229,8 +229,8 @@ fn append_hc_read_from_xn_as(
         && (2..=8).contains(&t)
         && wpfx.starts_with('L')
         && wpfx.ends_with("_ahc_")
-        && crate::verified::q4_rows_bytes(rw, lr, 2)
-            .is_some_and(|bytes| bytes.is_multiple_of(crate::verified::ikh_buf_unit()));
+        && crate::decisions::q4_rows_bytes(rw, lr, 2)
+            .is_some_and(|bytes| bytes.is_multiple_of(crate::decisions::ikh_buf_unit()));
     let (dn, packed_inj) = if packed {
         let ty = SynDataType::Bf16;
         let weights =
@@ -719,7 +719,7 @@ fn append_q4_gdn_slots_cal_mode(
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
     let consumer_wo_fp8 =
         spfx == wpfx && gb.fp8_matrix(&format!("{wpfx}W_o"));
-    let use_gdn_post_fp8 = crate::verified::fp8_gdn_post_eligible(
+    let use_gdn_post_fp8 = crate::decisions::fp8_gdn_post_eligible(
         gb.fp8_weights(),
         consumer_wo_fp8,
         true,
@@ -1107,7 +1107,7 @@ fn append_q4_qsa_slots_cal(
 
     let consumer_wo_fp8 =
         spfx == wpfx && gb.fp8_matrix(&format!("{wpfx}W_o"));
-    let use_attn_post_fp8 = crate::verified::fp8_attn_post_eligible(
+    let use_attn_post_fp8 = crate::decisions::fp8_attn_post_eligible(
         gb.fp8_weights(),
         consumer_wo_fp8,
         true,
@@ -1650,11 +1650,11 @@ fn append_q4_decoder_slots_mode(
             t,
         ),
     };
-    // TODO(rusty-bends-overhaul): separate dense vs routed-expert FP8 in q4_routed_moe_mode
+    // TODO(proof #1217): separate dense vs routed-expert FP8 in q4_routed_moe_mode
     let kept = spec.at_experts_of(wpfx);
     let experts_fp8 = (gb.fp8_weights() || spec.fp8_moe_experts) && matches!(kept, std::borrow::Cow::Borrowed(_));
     let spec: &ModelSpec = &kept;
-    let moe_mode = crate::verified::q4_routed_moe_mode(
+    let moe_mode = crate::decisions::q4_routed_moe_mode(
         spec.moe_routed,
         experts_fp8,
         false,
@@ -2079,7 +2079,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
 /// `s{j}_logit_col {vocab, w}` slices (each `2 * vocab * w` bytes, aligned on 128-byte lines when
 /// `vocab` is a multiple of 64), and each slot runs `s{j}_argmax` into its own persistent
 /// `s{j}_tokens {1, w}` buffer before `s{j}_accept`.
-// TODO(rusty-bends-overhaul): prove each split logit slice `2 * vocab * w` is cache-line aligned
+// TODO(proof #1217): prove each split logit slice `2 * vocab * w` is cache-line aligned
 // and disjoint across slots, and that per-slot argmax + accept match the packed head bit-for-bit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_q4_spec_trunk_verify_slots_split_head(

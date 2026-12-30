@@ -145,7 +145,7 @@ struct SavedPrompt {
 impl SavedPrompt {
     /// How many leading MTP slots stay right when `prompt` goes on from here. Slot `p` holds the
     /// token at `p + 1`, so the last slot belongs to one next token only.
-    // TODO(rusty-bends-overhaul): every slot below the result was written with this prompt's own
+    // TODO(proof #1217): every slot below the result was written with this prompt's own
     // tokens, and the result is at most `tokens.len()`.
     fn mtp_slots_for(&self, prompt: &[i32]) -> usize {
         let len = self.tokens.len();
@@ -176,7 +176,7 @@ pub(crate) const MAX_LANE_READ_CHECKPOINTS: usize = 4;
 
 /// Deterministically prunes `map` to at most `cap.max(1)` ordered checkpoints, retaining the
 /// earliest `head = cap / 2` keys and latest `cap - head` keys.
-// TODO(rusty-bends-overhaul): `prune_checkpoint_keys` bounds `map.len() <= cap.max(1)` and retains
+// TODO(proof #1217): `prune_checkpoint_keys` bounds `map.len() <= cap.max(1)` and retains
 // identical READ checkpoint key sets across `PrefixTracker` and every stage worker.
 pub(crate) fn prune_checkpoint_keys<K: Ord + Copy, V>(map: &mut BTreeMap<K, V>, cap: usize) {
     let cap = cap.max(1);
@@ -205,7 +205,7 @@ pub const PREFILL_BUCKETS_ENV: &str = "GAUDIUM_NEMO_PREFILL_BUCKETS";
 
 pub(crate) const MASK_TAIL_ENV: &str = "GAUDIUM_NEMO_PREFILL_MASK_TAIL";
 
-// TODO(rusty-bends-overhaul): reject every present value other than the literal 0 or 1 before admission.
+// TODO(proof #1217): reject every present value other than the literal 0 or 1 before admission.
 pub(crate) fn parse_mask_tail(raw: Option<&str>, automatic: bool) -> Result<bool, String> {
     match raw {
         None => Ok(automatic),
@@ -225,8 +225,8 @@ pub(crate) const MASKED_MAX_ROWS: usize = 1_024;
 
 /// Keep wire lengths logical. A resumed partial GDP chunk takes one short reading
 /// program, then all wide tiles start on a chunk boundary.
-// TODO(rusty-bends-overhaul): every checkpoint follows real rows and strictly precedes the end.
-// TODO(rusty-bends-overhaul): with `rest`, a masked prompt runs tiles of `width`, of `rest` and one
+// TODO(proof #1217): every checkpoint follows real rows and strictly precedes the end.
+// TODO(proof #1217): with `rest`, a masked prompt runs tiles of `width`, of `rest` and one
 // padded tile of at most 1,024 rows, and no other width above 16 rows.
 pub(crate) fn plan_prompt_tile(
     start: usize, len: usize, width: usize, save: bool, buckets: bool, mask: bool, rest: Option<usize>,
@@ -280,7 +280,7 @@ pub const fn is_canonical_wide_prefill_rows(rows: u32) -> bool {
 
 /// Parses `GAUDIUM_NEMO_PREFILL_BUCKETS` (`None` / `"0"` / `"false"` = off, `"1"` / `"true"` = on;
 /// any other value, including empty string, fails closed before opening any card).
-// TODO(rusty-bends-overhaul): only unset, 0/false, and 1/true are accepted; any invalid value is
+// TODO(proof #1217): only unset, 0/false, and 1/true are accepted; any invalid value is
 // refused before a card is opened.
 pub fn parse_prefill_buckets_env(raw: Option<&str>) -> Result<bool, String> {
     match raw {
@@ -306,7 +306,7 @@ pub fn prefill_buckets_from_env() -> Result<bool, String> {
 
 /// Short pipelines need enough independent tiles to occupy the later cards.
 /// Keep the negotiated border allocation and the full width for long requests.
-// TODO(rusty-bends-overhaul): this changes only the next tile limit, always within the allocated border.
+// TODO(proof #1217): this changes only the next tile limit, always within the allocated border.
 fn prompt_width(stages: usize, length: usize, capacity: usize) -> usize {
     if stages > 1 && length <= 16_384 && capacity > 1024 {
         1024
@@ -346,7 +346,7 @@ fn short_multi_card_prompts_fill_the_pipeline() {
 /// - When `start % 16 == 0` and `remain >= tile_rows`, emits a full `tile_rows` tile.
 /// - When `start % 16 == 0` and `remain < tile_rows`, emits the largest bucket in
 ///   [`CANONICAL_PREFILL_TAIL_BUCKETS`] fitting `remain`.
-// TODO(rusty-bends-overhaul): for `remain > 0 && tile_rows > 0`, `1 <= step <= remain.min(tile_rows)`,
+// TODO(proof #1217): for `remain > 0 && tile_rows > 0`, `1 <= step <= remain.min(tile_rows)`,
 // every wide step (`step >= 32`) has `start % 16 == 0 && step % 16 == 0`, and whenever
 // `tile_rows >= 16` every partial step (`step < tile_rows`) lies in `CANONICAL_PREFILL_TAIL_BUCKETS`.
 pub(crate) fn canonical_tile_step(start: usize, remain: usize, tile_rows: usize) -> usize {
@@ -377,7 +377,7 @@ pub(crate) fn canonical_tile_step(start: usize, remain: usize, tile_rows: usize)
 /// Plans `(take_rows, save_pre_end_checkpoint_after)` for the next prompt tile, using canonical
 /// partial-tail buckets when `prefill_buckets` is enabled and delegating identically to
 /// [`plan_next_prompt_tile`] when disabled.
-// TODO(rusty-bends-overhaul): `1 <= take <= remain.min(tile_rows)` when `remain > 0`; when
+// TODO(proof #1217): `1 <= take <= remain.min(tile_rows)` when `remain > 0`; when
 // `prefill_buckets` is true and `tile_rows >= 16`, every emitted tile is either `tile_rows` or in
 // `CANONICAL_PREFILL_TAIL_BUCKETS`, every wide tile (`>= 32`) starts at `start % 16 == 0`, and
 // `save_after` implies `0 < start + take < prompt_len`.
@@ -449,7 +449,7 @@ fn reads_the_rest_whole(left: usize, width: usize) -> bool {
 /// mixer runs and `10..28` cold wide-MoE compiles.
 pub(crate) const CANONICAL_TAIL_TILE_ROWS: usize = 1_024;
 
-// TODO(rusty-bends-overhaul): `1 <= take <= remain.min(tile_rows)` when `remain > 0`; if
+// TODO(proof #1217): `1 <= take <= remain.min(tile_rows)` when `remain > 0`; if
 // `save_after` is true then `0 < start + take < prompt_len` (strictly pre-end), full `tile_rows`
 // tiles are never split into uncached sub-widths, when `tile_rows > CANONICAL_TAIL_TILE_ROWS`
 // every partial tail `< tile_rows` emits only `CANONICAL_TAIL_TILE_ROWS` (`1,024`) chunks plus
@@ -509,7 +509,7 @@ pub(crate) fn plan_next_prompt_tile(
 /// Returns the image digests covering every image whose first `[IMG]` token lies strictly before
 /// checkpoint position `pos`, ensuring any image wholly or partially read by `pos` must match
 /// exactly before a later request may reuse `pos`.
-// TODO(rusty-bends-overhaul): every image with any token `< pos` has its digest included in the
+// TODO(proof #1217): every image with any token `< pos` has its digest included in the
 // saved checkpoint at `pos`, preventing equal-dimension distinct images from colliding.
 fn digests_before(digests: &[[u64; 2]], starts: &[u64], pos: usize) -> Vec<[u64; 2]> {
     digests
@@ -586,7 +586,7 @@ impl PrefixTracker {
     /// prefers the free lane holding the longest saved READ-only checkpoint strictly shorter than
     /// `prompt` whose prompt tokens AND image digests are a prefix of the new request; otherwise
     /// prefers an empty free lane so other cached checkpoints stay intact.
-    // TODO(rusty-bends-overhaul): prove PrefixTracker NEVER stores or matches any generated
+    // TODO(proof #1217): prove PrefixTracker NEVER stores or matches any generated
     // (decoded / WRITING-class) token, two distinct images of equal size NEVER share a match, and
     // PrefixTracker's per-lane checkpoint key set is always a subset of (and at default cap equal
     // to) every stage worker's saved READ checkpoint keys; every
@@ -719,7 +719,7 @@ impl PrefixTracker {
 
     /// Notes at the end of a request which MTP slots it left behind for every checkpoint held of
     /// `lane`: `primed_until` slots, written from `history`.
-    // TODO(rusty-bends-overhaul): a checkpoint counts a slot only if this request wrote it or
+    // TODO(proof #1217): a checkpoint counts a slot only if this request wrote it or
     // found it valid, so `mtp_until <= min(tokens.len(), primed_until)`.
     pub(crate) fn note_mtp_slots(&mut self, lane: usize, primed_until: usize, history: &[i32]) {
         if let Some(ckpts) = self.held_checkpoints.get_mut(lane) {
@@ -767,7 +767,7 @@ impl PrefixTracker {
 /// Number of draft positions available after the anchor. One verify program has one raw
 /// score format. Stop at the last FP32 row before the FP8 indexer switches to BF16, so a
 /// larger bucket cannot change the scores of the leading rows in a straddling step.
-// TODO(rusty-bends-overhaul): anchor + 1 + drafts stays within context and in the anchor's score format.
+// TODO(proof #1217): anchor + 1 + drafts stays within context and in the anchor's score format.
 fn verify_draft_room(anchor: u64, max_ctx: u64) -> u64 {
     let edge = u64::from(crate::engine::nemochonk::sparse::DSA_SINGLE_STAGE_MAX);
     let end = if anchor < edge { max_ctx.min(edge) } else { max_ctx };
@@ -776,7 +776,7 @@ fn verify_draft_room(anchor: u64, max_ctx: u64) -> u64 {
 
 /// The widest draft a lane may verify after `anchor`, for every drafter: what the reply still needs, the room of
 /// [`verify_draft_room`], and the request's own width.
-// TODO(rusty-bends-overhaul): never more than `verify_draft_room(anchor, max_ctx)`, so K=0 and every drafter score a
+// TODO(proof #1217): never more than `verify_draft_room(anchor, max_ctx)`, so K=0 and every drafter score a
 // position in the same format.
 fn draft_width_limit(remaining: usize, anchor: u64, max_ctx: u64, pinned: Option<u64>) -> usize {
     let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
@@ -788,7 +788,7 @@ fn draft_width_limit(remaining: usize, anchor: u64, max_ctx: u64, pinned: Option
 /// The tokens of the MTP slots that a restore to `reused` leaves unwritten or written with another
 /// next token (a request with K=0 never drafts the last slot, and a branch changes its token).
 /// Empty when card `N - 1` holds them all.
-// TODO(rusty-bends-overhaul): the slots `reused - result.len() .. reused` are exactly those the
+// TODO(proof #1217): the slots `reused - result.len() .. reused` are exactly those the
 // checkpoint does not hold for this prompt, and `reused < prompt.len()`.
 fn mtp_gap_after_restore(
     cfg: &SchedulerConfig,
@@ -976,7 +976,7 @@ struct ActiveLane {
 }
 
 impl ActiveLane {
-    // TODO(rusty-bends-overhaul): cancellation is sticky until all submitted work for this lane drains.
+    // TODO(proof #1217): cancellation is sticky until all submitted work for this lane drains.
     fn cancelled(&mut self) -> bool {
         self.cancelling = self.cancelling || self.job.cancel.load(Ordering::Relaxed);
         self.cancelling
@@ -1160,7 +1160,7 @@ impl SchedulerConfig {
     }
 
     /// The width of the full tiles of a prompt of `length` tokens, `reused` of them already read.
-    // TODO(rusty-bends-overhaul): never wider than the tiles the cards were opened with.
+    // TODO(proof #1217): never wider than the tiles the cards were opened with.
     pub(crate) fn rows_per_tile(&self, length: usize, reused: usize) -> u32 {
         let left = length.saturating_sub(reused);
         if self.tiles.short_tile.is_some() {
@@ -1527,7 +1527,7 @@ pub(crate) fn serve_lane_feed_with_vision(
         return Err("NemoChonk scheduler: invalid zero max_lanes/tile_rows/max_ctx".into());
     }
 
-    // TODO(rusty-bends-overhaul): every lane index is inside the planned capacity on every worker.
+    // TODO(proof #1217): every lane index is inside the planned capacity on every worker.
     if cfg.max_lanes > super::engine::NEMOCHONK_MAX_LANES
         || cluster.members.iter().any(|m| cfg.max_lanes > m.spec.lanes)
     {
@@ -1543,7 +1543,7 @@ pub(crate) fn serve_lane_feed_with_vision(
     let interleave = cfg.prefill_interleave && cfg.max_lanes > 1;
     let wave_pack = interleave || (cfg.wave_pack && n_stages > 1);
     let max_in_flight = cfg.max_in_flight.max(1);
-    // TODO(rusty-bends-overhaul): when tiles and steps can overtake each other, each
+    // TODO(proof #1217): when tiles and steps can overtake each other, each
     // kind must fit its ring. Otherwise a send can block the tile its receiver awaits.
     let mixed_limit = cluster.members.iter().map(|m| m.spec.ring_slots.max(1))
         .fold(max_in_flight, usize::min);
@@ -1733,13 +1733,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                     published = now;
                 }
             }
-            // TODO(rusty-bends-overhaul): barriers count every lane, including deferred score reads that no longer occupy a wave.
+            // TODO(proof #1217): barriers count every lane, including deferred score reads that no longer occupy a wave.
             if wave_pack {
                 debug_assert_eq!(in_flight_total, lanes.iter().flatten().map(|a| a.in_flight).sum::<usize>());
                 debug_assert_eq!(in_flight_total, tiles_in_flight + decode_waves_in_flight.lanes()
                     + lanes.iter().flatten().filter(|a| a.unread.is_some()).count());
             }
-            // TODO(rusty-bends-overhaul): at most one frame per retiring lane between scheduling turns.
+            // TODO(proof #1217): at most one frame per retiring lane between scheduling turns.
             let mut captured = false;
             for (lane, slot) in captures.iter_mut().enumerate() {
                 if !slot.is_empty() {
@@ -2501,7 +2501,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         prefix: Some(prefix.stats().clone()),
                         host_tier,
                     })));
-                    // TODO(rusty-bends-overhaul): no admission can replace this lane before export returns.
+                    // TODO(proof #1217): no admission can replace this lane before export returns.
                     if after_reply {
                         if let (Some(host), Some(mut report)) = (&mut prefix.host, done.host_report) {
                             let mut link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
@@ -2565,7 +2565,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             // independently of whether the pipeline counts physical waves or logical lanes.
             // Only an active `cfg.wave_pack` requests multi-stage cohort sizing; `interleave`
             // with explicit `wave_pack = false` keeps the existing width-4 slot grouping.
-            // TODO(rusty-bends-overhaul): grouping only restricts ready choices, never the ring limits.
+            // TODO(proof #1217): grouping only restricts ready choices, never the ring limits.
             let stage_waves = if cfg.wave_pack && n_stages > 1 { n_stages } else { 1 };
             let cohort_threshold = if stage_waves > 1 { stage_waves } else { PACKED_MAX_LANES };
             let mut groups = if packed && (interleave || cfg.max_lanes > cohort_threshold) {
@@ -2596,7 +2596,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                 };
                 let short_prompt_cap = (cfg.tile_rows as usize / 4).max(64);
                 let pick_tile = || -> Option<usize> {
-                    // TODO(rusty-bends-overhaul): rotate after one tile, never bypass a waiting prompt for a shorter tail.
+                    // TODO(proof #1217): rotate after one tile, never bypass a waiting prompt for a shorter tail.
                     if fair_prefill {
                         return (0..cfg.max_lanes)
                             .map(|off| (next_tile_rr + off) % cfg.max_lanes)
@@ -2637,7 +2637,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                 };
                 // A final tile can turn into a decode at the next completion. Leave at
                 // most one tile ahead of those steps, including while their drafts run.
-                // TODO(rusty-bends-overhaul): fair prefill never enlarges either ring's in-flight limit.
+                // TODO(proof #1217): fair prefill never enlarges either ring's in-flight limit.
                 let decoding = (fair_prefill || wave_pack) && lanes.iter().flatten().any(|a|
                     !a.finished && !a.cancelling && a.prompt_injected == a.prompt_len()
                 );
@@ -2658,7 +2658,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     pick_decode()
                 } else { (None, None) };
                 wake = wait;
-                // TODO(rusty-bends-overhaul): flush *before* selecting a lane that would need a second slot.
+                // TODO(proof #1217): flush *before* selecting a lane that would need a second slot.
                 // Recheck capacity and pace after every broadcast, including a short row-limited wave.
                 let flush = if groups.as_ref().is_some_and(|g| g.between_groups()) && ready.has_work() {
                     true
@@ -2722,11 +2722,11 @@ pub(crate) fn serve_lane_feed_with_vision(
                         && prefix.saves_pre_end_checkpoints()
                         && !active.suppress_pre_end_split;
                     let eff_tile_rows = cfg.rows_per_tile(active.prompt_len(), active.reused_tokens);
-                    // TODO(rusty-bends-overhaul): a file checkpoint ends on the requested whole tile before the last token.
+                    // TODO(proof #1217): a file checkpoint ends on the requested whole tile before the last token.
                     let anchor = prefix.host.as_ref()
                         .filter(|_| save_pre_end && active.image_digests.is_empty())
                         .and_then(|h| h.anchor(active.prompt_len(), cfg.prefix_checkpoints));
-                    // TODO(rusty-bends-overhaul): the extra point is a full tile strictly before the anchor and uses an existing READ slot.
+                    // TODO(proof #1217): the extra point is a full tile strictly before the anchor and uses an existing READ slot.
                     let boundary = prefix.host.as_ref()
                         .filter(|_| cfg.prefix_checkpoints && save_pre_end && active.image_digests.is_empty()
                             && active.saved_boundary.is_none())
@@ -2755,7 +2755,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     // - On `n_stages == 1`, non-last tiles send `prompt[start..start+take+1]` (`len == take + 1`)
                     //   to prime all full tiles online; the last tile keeps `len == take` and primes its
                     //   `<= tile_rows - 1` tail via cached `PrimeBatch`.
-                    // TODO(rusty-bends-overhaul): `online_mtp_primed_rows` equals the exact count
+                    // TODO(proof #1217): `online_mtp_primed_rows` equals the exact count
                     // primed on rank `N - 1` so `active.mtp_primed_until` stays in lockstep with
                     // `DirectStageBackend`'s `pending_mtp_h_base` and `mtp_pos`.
                     let keep_mtp = active.host_report.is_some() && prefix.host.as_ref().is_some_and(|h| h.mtp);
@@ -3097,7 +3097,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             stats.mixed_depth_draft_batches += 1;
                         }
                         for (r, mut tokens) in requests.into_iter().zip(drafts) {
-                            // TODO(rusty-bends-overhaul): only the requested prefix, or fewer
+                            // TODO(proof #1217): only the requested prefix, or fewer
                             // tokens on EOS, can reach verification and acceptance accounting.
                             tokens.truncate(r.depth);
                             if let Some(active) = lanes[r.lane].as_mut() {
@@ -3483,7 +3483,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             }
         }
 
-        // TODO(rusty-bends-overhaul): successful drain leaves no physical or logical work. On failure,
+        // TODO(proof #1217): successful drain leaves no physical or logical work. On failure,
         // break peer waits before joining the pumps and discarding their pending commands.
         if wave_pack {
             if fatal.is_some() {

@@ -1,16 +1,16 @@
-//! Rust Shell wrappers for the Host check of `verified/server_names.bend`.
+//! Wrappers for the Host check of `gaudium/decisions/src/server_names.rs`.
 //!
 //! Whether a request names this server (every host it names is an address or one of the
 //! server's own names, compared without regard to ASCII case), and whether the proxy's site
-//! verdict counts, delegate to the verified core. What this module adds is the conversion of
+//! verdict counts, delegate to the decision crate. What this module adds is the conversion of
 //! names to the byte lists the core compares; reading hosts out of request headers is done by
 //! the caller.
 //!
 //! The lists are built only for a request inside the bounds below (`hn_hosts_fit`): a request
 //! can name any number of hosts, and a list of thousands would exhaust the stack of the
-//! connection thread when the verified core walks or drops it.
+//! connection thread when the decision crate walks or drops it.
 
-use crate::verified::{hn_hosts_fit, hn_hosts_ours, hn_request_ours, hn_site_ok, HnHost, List};
+use crate::decisions::{hn_hosts_fit, hn_hosts_ours, hn_request_ours, hn_site_ok, HnHost, List};
 
 /// Most hosts the front-end headers of one request may name (one or two per front end).
 pub const MAX_FORWARDED_HOSTS: u64 = 16;
@@ -28,7 +28,7 @@ pub enum NamedHost {
     Bad,
 }
 
-/// The server's own names, in the form the verified core compares.
+/// The server's own names, in the form the decision crate compares.
 #[derive(Debug, Clone)]
 pub struct OwnNames(List<List<u64>>);
 

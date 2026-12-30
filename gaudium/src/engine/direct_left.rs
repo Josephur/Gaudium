@@ -39,7 +39,7 @@ const CLOSES: Duration = Duration::from_secs(300);
 /// How long the server looks after one that did, before it says that the worker stays. It looks on then.
 const LEAVES: Duration = Duration::from_secs(30);
 /// How long a stop of the server waits for its worker, all in all (`--stop-limit`). Longer than [`CLOSES`].
-// TODO(rusty-bends-overhaul): the packaged service gives a stop at least 30 s more than this.
+// TODO(proof #1217): the packaged service gives a stop at least 30 s more than this.
 pub const STOP: Duration = Duration::from_secs(320);
 /// How much longer than the stop itself the guard of a panic in Rattle waits for the way out behind it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -49,7 +49,7 @@ pub const STOP_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
 
 /// Writes a line to the log. Where nobody reads the log any more `eprintln!` panics, which would end a stop,
 /// or the close of a worker, before its time.
-// TODO(rusty-bends-overhaul): no message on the way of a stop can end it.
+// TODO(proof #1217): no message on the way of a stop can end it.
 pub fn tell(words: std::fmt::Arguments) {
     let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{words}\n"));
 }
@@ -59,7 +59,7 @@ static LIMIT: OnceLock<Duration> = OnceLock::new();
 static STOPS_BY: OnceLock<(Instant, usize)> = OnceLock::new();
 
 /// `--stop-limit`, before the server starts.
-// TODO(rusty-bends-overhaul): the guard of a panic never ends a server before the server's own stop is over.
+// TODO(proof #1217): the guard of a panic never ends a server before the server's own stop is over.
 pub fn set_stop_limit(longest: Duration) {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::set_limit(longest + BEHIND_STOP);
@@ -85,14 +85,14 @@ pub(super) fn closes(asked: Instant) -> Duration {
     closes_by(asked, STOPS_BY.get().map(|&(end, _)| end))
 }
 
-// TODO(rusty-bends-overhaul): no wait for a worker goes on past the end of the server's stop.
+// TODO(proof #1217): no wait for a worker goes on past the end of the server's stop.
 fn closes_by(asked: Instant, stop: Option<Instant>) -> Duration {
     stop.map_or(CLOSES, |end| CLOSES.min(end.saturating_duration_since(asked)))
 }
 
 /// Whether a child has ended for certain: its owner has its status, or the kernel knows no such child of this
 /// process. Any other error tells nothing.
-// TODO(rusty-bends-overhaul): an error of a wait other than ECHILD never counts as the end of a worker.
+// TODO(proof #1217): an error of a wait other than ECHILD never counts as the end of a worker.
 pub(super) fn gone(seen: &io::Result<Option<ExitStatus>>) -> bool {
     const ECHILD: i32 = 10;
     match seen {
@@ -116,7 +116,7 @@ struct Held {
 }
 
 impl Held {
-    // TODO(rusty-bends-overhaul): once `try_wait` observes ECHILD, `self.child.try_wait()` is never called again.
+    // TODO(proof #1217): once `try_wait` observes ECHILD, `self.child.try_wait()` is never called again.
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         const ECHILD: i32 = 10;
         if self.reaped_elsewhere {
@@ -144,7 +144,7 @@ impl Held {
 
 /// A worker that this server started, for its owner. An owner that lets go of one that has not ended for certain
 /// leaves it to this module, which collects it once it has.
-// TODO(rusty-bends-overhaul): every worker is collected exactly once, by its owner or behind it, and the
+// TODO(proof #1217): every worker is collected exactly once, by its owner or behind it, and the
 // guard's duplicate connection descriptor is released before handoff to the collector.
 pub struct Launched {
     /// This start alone, unlike the number of the process, which is used again.
@@ -168,7 +168,7 @@ pub(crate) struct Peer {
 impl Peer {
     /// Returns a clear error reason if this worker has already announced a fault/panic by name or
     /// has exited, or `None` while the worker appears healthy.
-    // TODO(rusty-bends-overhaul): `/proc/<pid>/comm` is read only while `self.presence` confirms
+    // TODO(proof #1217): `/proc/<pid>/comm` is read only while `self.presence` confirms
     // `self.pid` still refers to this unreaped worker (alive or zombie), never a reused PID.
     pub(crate) fn failed_reason(&self) -> Option<String> {
         if self.presence.there() {
@@ -195,7 +195,7 @@ impl Peer {
     /// With `limit: None`, waits indefinitely while the worker is healthy (decided strictly by
     /// kernel exit events and worker process state, never by a fixed request timeout). With
     /// `limit: Some(d)`, returns `Ok(false)` if `d` elapses while the worker is still healthy.
-    // TODO(rusty-bends-overhaul): a healthy worker never fails here regardless of step duration;
+    // TODO(proof #1217): a healthy worker never fails here regardless of step duration;
     // a worker that enters FAULT/PANIC comm or exits ends the wait once no unread socket bytes
     // remain.
     pub(crate) fn wait_readable(&self, socket_fd: i32, limit: Option<Duration>) -> io::Result<bool> {
@@ -492,7 +492,7 @@ static CLOSING: AtomicUsize = AtomicUsize::new(0);
 /// stays true without a gap across `try_wait()` reap and `Launched::drop` before `teardown_failed` is set.
 static FAILED_CLOSE: AtomicBool = AtomicBool::new(false);
 
-// TODO(rusty-bends-overhaul): a worker leaves this list only once the kernel says that it has ended or was collected.
+// TODO(proof #1217): a worker leaves this list only once the kernel says that it has ended or was collected.
 // What cannot be found out keeps it there.
 fn workers() -> MutexGuard<'static, Vec<Worker>> {
     let mut all = listed();
@@ -532,7 +532,7 @@ fn collect_later(id: u64, look: impl FnOnce() + Send + 'static) {
 }
 
 /// A worker that may open the card has started. It closes the card and ends once `connection` does.
-// TODO(rusty-bends-overhaul): every process that may open the card is in this list until it has left.
+// TODO(proof #1217): every process that may open the card is in this list until it has left.
 pub(crate) fn started(child: Child, connection: BorrowedFd<'_>) -> Launched {
     let mut worker = Launched::new(child);
     worker.note(connection);
@@ -552,7 +552,7 @@ pub(crate) static ONE_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// Whether a worker of this server has failed: it says so by its name while it is there, it ended with an error and
 /// its owner does not know yet, or a worker close already failed. For the server's status between two requests and
 /// during teardown before `teardown_failed` is recorded.
-// TODO(rusty-bends-overhaul): a worker that runs or has ended with code 0 has never failed; once a worker fails or
+// TODO(proof #1217): a worker that runs or has ended with code 0 has never failed; once a worker fails or
 // closes with an error, `one_failed` stays true without a gap across reap and drop.
 pub(crate) fn one_failed() -> bool {
     // (the workers of all tests are in one list, and most tests let theirs fail)
@@ -666,7 +666,7 @@ fn state(pid: u32) -> String {
 /// Waits until `worker`, `asked` to close, has left cleanly. Otherwise why the card must stay closed: it
 /// left with an error, it told one, nothing can be found out about it, or it is still there after the longest wait.
 /// Never kills it.
-// TODO(rusty-bends-overhaul): only the clean exit of the worker itself gives the card to the next one, and
+// TODO(proof #1217): only the clean exit of the worker itself gives the card to the next one, and
 // the server waits for that exit for a limited time.
 pub(super) fn wait(worker: &mut Launched, asked: Instant) -> Result<(), String> {
     wait_with(worker, asked, closes, LEAVES)
@@ -795,7 +795,7 @@ pub(crate) fn outlive() -> bool {
     outlive_until(here, end, LEAVES, (seen, crate::signals::stops_asked), |said| tell(format_args!("[server] {said}")))
 }
 
-// TODO(rusty-bends-overhaul): a server that was asked to stop ends before its worker only at its limit.
+// TODO(proof #1217): a server that was asked to stop ends before its worker only at its limit.
 fn outlive_until(mut here: impl FnMut() -> Vec<u32>, end: Instant, again: Duration, (mut seen, asked): (usize, impl Fn() -> usize), mut say: impl FnMut(String)) -> bool {
     let start = Instant::now();
     let mut told: Option<Instant> = None;

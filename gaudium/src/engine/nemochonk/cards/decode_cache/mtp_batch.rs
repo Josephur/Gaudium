@@ -87,7 +87,7 @@ pub(crate) struct MtpBatchKey {
 impl MtpBatchKey {
     /// Validates and canonicalizes a batched MTP cache key (`2..=4` strictly distinct lanes,
     /// `depth` in `1..=3`, non-zero per-lane `ctx_bucket`).
-    // TODO(rusty-bends-overhaul): prove MtpBatchKey::new enforces count in 2..=4, depth in 1..=3,
+    // TODO(proof #1217): prove MtpBatchKey::new enforces count in 2..=4, depth in 1..=3,
     // strictly distinct lane indices, positive ctx_bucket for active lanes, and zeroed tail slots.
     pub(crate) fn new(
         active_lanes: &[MtpBatchLaneKey],
@@ -180,7 +180,7 @@ pub(crate) struct MtpBatchCtrlLayout {
 impl MtpBatchCtrlLayout {
     /// Allocates pairwise-disjoint, 128-byte-aligned control, carry, and token-output slabs from
     /// `scratch_base` for `count ∈ 2..=4` lanes and `depth ∈ 1..=3` draft steps.
-    // TODO(rusty-bends-overhaul): prove every span in MtpBatchCtrlLayout is 128-byte aligned,
+    // TODO(proof #1217): prove every span in MtpBatchCtrlLayout is 128-byte aligned,
     // strictly inside scratch_base, and pairwise disjoint across all active lanes and depths.
     pub(crate) fn allocate(
         scratch_base: Span,
@@ -314,7 +314,7 @@ impl MtpBatchCtrlLayout {
     /// Validates and packs all `M` lanes' depth-0 anchor tokens, per-depth sequence cursors,
     /// per-lane sampler control lines, packed `[dim, M]` hidden states, and per-lane recent-tile
     /// tables into ONE contiguous host buffer for a single PDMA upload.
-    // TODO(rusty-bends-overhaul): prove pack_batch_draft enforces inputs.len() == self.count,
+    // TODO(proof #1217): prove pack_batch_draft enforces inputs.len() == self.count,
     // `(anchor_pos - 1) + depth <= ctx_bucket <= max_ctx`, `anchor_token in 0..vocab_size`, and
     // exact `anchor_h_bf16.len() == dim` for every lane with zero cross-lane overwrite.
     pub(crate) fn pack_batch_draft(
@@ -476,7 +476,7 @@ fn row_slice(span: Span, row_idx: usize, row_bytes: u64, tag: &str) -> Result<Sp
 ///   `Mxfp4DeqSel` into rotating 42 MiB SRAM banks + exact `Gemm::bf16(1, ...)`, `NcRelu2`,
 ///   `DirectMcombPieces`) identically to single-lane `B=1` while chaining bank WAR edges smoothly
 ///   across rows `0..M`.
-// TODO(rusty-bends-overhaul): prove every scratch slice fits in `scratch`, both SRAM banks fit
+// TODO(proof #1217): prove every scratch slice fits in `scratch`, both SRAM banks fit
 // inside `sram_arena` without overlap, and every bank overwrite across rows `0..rows` carries
 // explicit WAR edges from all prior MME readers plus the row's own `NcWavePlan`.
 #[allow(clippy::too_many_arguments)]
@@ -736,7 +736,7 @@ fn emit_batched_bf16_sram_mtp_moe_inline(
                     let mut mme_after = vec![n_deq];
                     mme_after.extend_from_slice(&n_down);
                     let nid = nodes.len();
-                    // TODO(rusty-bends-overhaul): the unpack is later than every down product, and stays first for the burst order.
+                    // TODO(proof #1217): the unpack is later than every down product, and stays first for the burst order.
                     nodes.push(Node { op: Operation::Gemm(g), after: mme_after });
                     readers.push(nid);
                     w1_mme.push(nid);
@@ -1628,7 +1628,7 @@ const MAX_BATCH_DAG_NODES: usize = 4096;
 /// combined graph would exceed [`MAX_BATCH_DAG_NODES`]), automatically falls back to `depth`
 /// sequential `Plain` units reusing the full `ctrl.work_base` while keeping all intermediate
 /// carry hidden states and picked tokens resident on-card in `ctrl` (zero host round-trips).
-// TODO(rusty-bends-overhaul): prove `bound_lanes.len() == key.count()`, every active lane index is
+// TODO(proof #1217): prove `bound_lanes.len() == key.count()`, every active lane index is
 // valid and distinct, and either all `depth` steps occupy pairwise-disjoint `step_work` slices in
 // one DAG (`nodes.len() <= MAX_BATCH_DAG_NODES`) or each depth runs as an independent sequential
 // DAG over `ctrl.work_base` with carry spans strictly disjoint from `ctrl.work_base`.

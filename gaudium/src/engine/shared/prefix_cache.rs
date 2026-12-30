@@ -27,13 +27,13 @@
 //!   so the request tells the block attention the first position whose ring row is still that
 //!   position's (`pc_ring_flo`), which the ring softmax kernel takes as its lower bound.
 //!
-//! Every decision is the verified core's (`verified/prefix_reuse.bend`, and `pfx_reuse_valid` in
-//! `verified/kv_pool.bend`): how far two prompts are the same, what a slot is worth for a new
+//! Every decision is the decision crate's (`gaudium/decisions/src/prefix_reuse.rs`, and `pfx_reuse_valid` in
+//! `gaudium/decisions/src/kv_pool.rs`): how far two prompts are the same, what a slot is worth for a new
 //! prompt, which positions a request may write, which slot takes one, how many slots fit beside
 //! the rest of the device plan. This module holds the table and walks it.
 
 use crate::core::kv_pool::{is_prefix_reuse_valid, PrefixReuseQuery};
-use crate::verified::{
+use crate::decisions::{
     pc_abort, pc_anchor_tiles, pc_begin_write, pc_boundary, pc_cap, pc_capture_ok, pc_class_usable,
     pc_commit_done, pc_cost, pc_image_limit, pc_image_same, pc_is_free, pc_ladder_tiles,
     pc_may_take, pc_prefill_rows, pc_readable, pc_request_may_reuse,
@@ -183,7 +183,7 @@ impl HostStats {
         Self::new(&cache, &crate::engine::shared::tier_report::TierFacts { last: of.get().1.last, ..facts })
     }
 
-    // TODO(rusty-bends-overhaul): the counters that come out are those that went in.
+    // TODO(proof #1217): the counters that come out are those that went in.
     pub fn get(&self) -> (crate::cache_ram::CacheStats, crate::engine::shared::tier_report::TierFacts) {
         use crate::engine::shared::tier_report::{Rates, Tier, TierFacts, TierReport};
         let w = &self.0;
@@ -204,7 +204,7 @@ impl PrefixStats {
     pub const WORDS: usize = 16 + HostStats::WORDS;
 
     /// The counters in a fixed order, as a card owner sends them to the server.
-    // TODO(rusty-bends-overhaul): `of_words(words())` is the same counters (a store that exists
+    // TODO(proof #1217): `of_words(words())` is the same counters (a store that exists
     // has a budget above 0).
     pub fn words(&self) -> [u64; Self::WORDS] {
         let mut w = [0; Self::WORDS];
@@ -401,7 +401,7 @@ pub fn shared_rows(
 
 /// Where the ladder position `k` of a request with this `anchor` is kept: at `k`, or at the multiple
 /// of `wide` below it when it lies half a wide block or more behind the anchor.
-// TODO(rusty-bends-overhaul): the result is at most k, less than `wide` below it, k itself for the
+// TODO(proof #1217): the result is at most k, less than `wide` below it, k itself for the
 // anchor, and never falls as k grows.
 fn wide_position(k: u64, anchor: u64, wide: u64) -> u64 {
     if wide > 1 && anchor.saturating_sub(k) >= wide.div_ceil(2) { k / wide * wide } else { k }
@@ -494,7 +494,7 @@ impl PrefixCache {
     }
 
     /// Keeps the first `n` slots of a table nothing is held in yet, or no reuse at all.
-    // TODO(rusty-bends-overhaul): afterwards the table names no slot past `n`.
+    // TODO(proof #1217): afterwards the table names no slot past `n`.
     pub(crate) fn keep_first(&mut self, n: u64) {
         self.slots.truncate(usize::try_from(n).unwrap_or(usize::MAX));
         self.stats.slots = self.slots.len() as u64;
@@ -667,7 +667,7 @@ impl PrefixCache {
             None => shared_rows(prompt, images, &self.held, &self.held_images),
         };
         self.open = if wanted || reuse == Reuse::Afresh { p } else { self.open.min(cap) };
-        // TODO(rusty-bends-overhaul): no row, state or token that was only read ahead is one
+        // TODO(proof #1217): no row, state or token that was only read ahead is one
         // [`Self::open`] gives, until a request brings its prompt.
         let vouched = self.scored.min(self.asked);
         match reuse {
@@ -689,9 +689,9 @@ impl PrefixCache {
 
         // the positions this request keeps: the ladder behind its anchor, each into the slot
         // the verified order picks
-        // TODO(rusty-bends-overhaul): A T=1 K=0 snapshot may retain through
+        // TODO(proof #1217): A T=1 K=0 snapshot may retain through
         // row P-2. Strict prefix matching still leaves the final row to run.
-        // TODO(rusty-bends-overhaul): a `Reuse::Not` (`cache_prompt: false`) request schedules no
+        // TODO(proof #1217): a `Reuse::Not` (`cache_prompt: false`) request schedules no
         // new captures and writes no stop slot; existing retained slots within `self.open` stay
         // intact.
         let mut captures: Vec<(u64, usize)> = Vec::new();
@@ -706,13 +706,13 @@ impl PrefixCache {
                 .take_while(|&(k, _)| pc_capture_ok(k, resume_tiles, p, tile))
                 .map(|(k, rank)| (wide_position(k, anchor, self.wide), rank))
                 .collect();
-            // TODO(rusty-bends-overhaul): the position at an image's end is a table position no row of
+            // TODO(proof #1217): the position at an image's end is a table position no row of
             // the text behind the image lies below, and it never takes the slot of the position
             // nearest the prompt's end.
             if let Some(im) = images.last().filter(|_| self.behind_images) {
                 keep.insert(keep.len().min(1), (im.start.saturating_add(im.len) / tile, 0));
             }
-            // TODO(rusty-bends-overhaul): the row the user named is a table position of a prompt that goes
+            // TODO(proof #1217): the row the user named is a table position of a prompt that goes
             // past it, and is given a slot first.
             if self.keep_at >= tile && p > self.keep_at {
                 keep.insert(0, (self.keep_at / tile, 0));
@@ -788,7 +788,7 @@ impl PrefixCache {
     /// While a prompt is read ahead: the slot of the last position in front of a row some request brought.
     /// The chat goes on from there if another one takes the card before its next turn. (With one slot it
     /// gives way, or nothing could be read ahead.)
-    // TODO(rusty-bends-overhaul): reading ahead leaves the held prompt the last position it had, where
+    // TODO(proof #1217): reading ahead leaves the held prompt the last position it had, where
     // there is more than one slot.
     fn last_asked_in(&self, state_of: impl Fn(PcSlot) -> PcSlot) -> Option<usize> {
         if !self.ahead || self.slots.len() < 2 {
@@ -863,7 +863,7 @@ impl PrefixCache {
     /// only the lookahead row needs to stay held without copying live state.
     /// Returns [`StopPlan::CopyNew`] when `!self.bypass` and [`Self::keep_stop_with`] with
     /// `can_copy = true` will allocate a slot to copy live state into.
-    // TODO(rusty-bends-overhaul): `StopPlan::CopyNew` holds iff `keep_stop_with(..., true)`
+    // TODO(proof #1217): `StopPlan::CopyNew` holds iff `keep_stop_with(..., true)`
     // allocates a slot after `tiles_done` + `prefill_end`, and `StopPlan::RetainExisting` never
     // allocates a slot or authorizes rows at or past `self.open` on `Reuse::Not`.
     pub fn stop_plan(&self, rows: u64) -> StopPlan {
@@ -907,7 +907,7 @@ impl PrefixCache {
     ///
     /// The reuse rule asks for a shared row past the position (an MTP head reads the token
     /// behind each row), so the row the prompt goes on with is held with the others.
-    // TODO(rusty-bends-overhaul): no slot is allocated when `can_copy` is false or on `Reuse::Not`,
+    // TODO(proof #1217): no slot is allocated when `can_copy` is false or on `Reuse::Not`,
     // lookahead is never extended unless the boundary slot is already held and authorized or a
     // stop slot is allocated, and the one lookahead row past the saved rows is never resumed at
     // because a resume position is strictly below the shared row cap.
@@ -970,7 +970,7 @@ impl PrefixCache {
     /// A position the plan keeps in `slot` that the prefill went past without writing it (an
     /// engine whose prompt parts end only on some tile boundaries): that slot alone is dropped,
     /// and the plan's other positions are still written and committed by `tiles_done`.
-    // TODO(rusty-bends-overhaul): a slot whose write was begun and never ran is never readable,
+    // TODO(proof #1217): a slot whose write was begun and never ran is never readable,
     // and dropping it changes no other slot.
     pub fn skip_capture(&mut self, slot: usize) {
         if let Some(s) = self.slots.get_mut(slot) {
@@ -987,7 +987,7 @@ impl PrefixCache {
     /// Writes as few of the slots that are `needed` still as `plan` allows: a position it keeps goes to an
     /// empty slot that is not, and one that cannot is given up, unless it is the last of them, one the
     /// user named, or one of the first `more`.
-    // TODO(rusty-bends-overhaul): the last position stays in the plan, no two positions share a slot, and
+    // TODO(proof #1217): the last position stays in the plan, no two positions share a slot, and
     // no slot that holds a position is taken.
     pub fn spare_slots(&mut self, plan: &mut Plan, needed: impl Fn(usize) -> bool, mut more: u64) {
         let mut free = self.may_write(plan);
@@ -1035,7 +1035,7 @@ impl PrefixCache {
     /// The request ended. `ok`: without an error. `written_end`: one past the last row it may
     /// have written (prompt, generated tokens and the step slack). Nothing that only requests with
     /// `cache_prompt: false` read is held behind it: no later request goes on from those rows.
-    // TODO(rusty-bends-overhaul): behind it every held token, image and position is one [`Self::open`]
+    // TODO(proof #1217): behind it every held token, image and position is one [`Self::open`]
     // gives.
     pub fn request_end(&mut self, ok: bool, written_end: u64) {
         if !self.supported {
@@ -1084,7 +1084,7 @@ impl PrefixCache {
     /// cancelled in its prompt). They stay on the card for the request that asks again, whose scores tell of
     /// them, and go nowhere else: a value among them that is not finite would come back with them after the
     /// model has loaded again.
-    // TODO(rusty-bends-overhaul): no row leaves the card, for host memory, a file or a parking slot, before a
+    // TODO(proof #1217): no row leaves the card, for host memory, a file or a parking slot, before a
     // request that read it or went on from it had finite scores.
     pub(crate) fn unscored(&mut self) {
         self.cancelled();
@@ -1115,7 +1115,7 @@ impl PrefixCache {
     /// The part of the held prompt that may be copied off the card, to host memory or a file, and its
     /// kept positions ([`Self::held_slots`]): nothing that only requests with `cache_prompt: false` read,
     /// that was only read ahead, or behind which nobody saw scores ([`Self::unscored`]).
-    // TODO(rusty-bends-overhaul): each of its tokens is one of a request that allowed reuse, at the same
+    // TODO(proof #1217): each of its tokens is one of a request that allowed reuse, at the same
     // place behind the same tokens and images, and each position lies before the last of them.
     pub fn open(&self) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
         self.up_to(self.open.min(self.asked).min(self.scored))
@@ -1123,7 +1123,7 @@ impl PrefixCache {
 
     /// The part of the held prompt some request brought, as [`Self::open`] gives it: what was only read
     /// ahead is not worth another prompt's place off the card, and what no scores vouch for has none.
-    // TODO(rusty-bends-overhaul): without a prompt read ahead or cancelled it is the whole held prompt.
+    // TODO(proof #1217): without a prompt read ahead or cancelled it is the whole held prompt.
     pub fn asked(&self) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
         match self.asked.min(self.scored) {
             u64::MAX => (&self.held, &self.held_images, self.held_slots()),
@@ -1146,7 +1146,7 @@ impl PrefixCache {
 
     /// Forgets the rows that were only read ahead, for a request that may not go on from them
     /// ([`Reuse::Asked`]). Call it before anything is planned for that request.
-    // TODO(rusty-bends-overhaul): what is left is what [`Self::asked`] gave, and nothing of it was only
+    // TODO(proof #1217): what is left is what [`Self::asked`] gave, and nothing of it was only
     // read ahead.
     pub(crate) fn drop_ahead(&mut self) {
         let rows = std::mem::replace(&mut self.asked, u64::MAX);
@@ -1211,7 +1211,7 @@ impl PrefixCache {
     /// in [`Self::adopt_restored`]. No drafter ring belongs to it.
     // (with a gap the held rows end with a tile, so that a step of several rows behind them, which
     // other lanes make, ends inside the tile in front of `lo`)
-    // TODO(rusty-bends-overhaul): every held token is that of the row on the device, no position past
+    // TODO(proof #1217): every held token is that of the row on the device, no position past
     // the rows both prompts share is readable, and no row of the tile behind the held ones is one of
     // `lo..hi`.
     pub fn rows_brought(&mut self, tokens: &[i32], images: &[ImageId], (lo, hi): (u64, u64)) {
@@ -1235,7 +1235,7 @@ impl PrefixCache {
     /// Rows of `prompt` are about to be written on the device from its first one on, and nobody knows yet
     /// how many: the table now describes only what is also the start of `prompt`. The kept positions of
     /// that part stay, and a request goes on from them whether those rows come or not.
-    // TODO(rusty-bends-overhaul): behind it every held token is one of `prompt` at its place, and what a
+    // TODO(proof #1217): behind it every held token is one of `prompt` at its place, and what a
     // plan for `prompt` resumes from is what it would have been without it.
     pub fn rows_of(&mut self, prompt: &[i32], images: &[ImageId]) {
         let (_, cap) = shared_rows(prompt, images, &self.held, &self.held_images);

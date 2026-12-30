@@ -11,13 +11,13 @@ use std::collections::BTreeMap;
 
 const ENV: &str = "GAUDIUM_NEMO_MOE_SRAM";
 
-// TODO(rusty-bends-overhaul): reject every nonliteral value before opening a card.
+// TODO(proof #1217): reject every nonliteral value before opening a card.
 pub(crate) fn from_env() -> Result<bool, String> {
     parse(std::env::var_os(ENV).as_deref())
 }
 
 /// The setting for a stage with weights in `formats`. Lossless weights unpack into the same SRAM.
-// TODO(rusty-bends-overhaul): never give SRAM that lossless weights unpack into to an activation.
+// TODO(proof #1217): never give SRAM that lossless weights unpack into to an activation.
 pub(crate) fn for_formats(formats: &StageFormats) -> Result<bool, String> {
     let on = from_env()?;
     if on && (formats.lbf16_head || formats.lbf16_trunk) {
@@ -35,7 +35,7 @@ fn parse(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     }
 }
 
-// TODO(rusty-bends-overhaul): all activation windows descend from the transient arena below SCAL.
+// TODO(proof #1217): all activation windows descend from the transient arena below SCAL.
 pub(crate) fn arena(enabled: bool, candidate: Option<Span>) -> Result<Option<Span>, String> {
     if !enabled {
         return Ok(None);
@@ -53,14 +53,14 @@ pub(crate) fn arena(enabled: bool, candidate: Option<Span>) -> Result<Option<Spa
 
 pub(crate) const EXTRA: u64 = SRAM_BYTES - EXPERT_SRAM_ARENA_BYTES;
 
-// TODO(rusty-bends-overhaul): never claim the top two MiB when SCAL owns its barrier or any
+// TODO(proof #1217): never claim the top two MiB when SCAL owns its barrier or any
 // other allocation follows the transient arena.
 pub(crate) fn can_extend(capacity: u64, remaining: u64) -> bool {
     capacity == SRAM_BYTES && remaining == EXTRA
 }
 
 // The stock panel walk accepts SRAM for A at these heights. B and C stay in HBM.
-// TODO(rusty-bends-overhaul): never pass an SRAM operand to a packed long or 768-row product.
+// TODO(proof #1217): never pass an SRAM operand to a packed long or 768-row product.
 pub(crate) fn panel(
     space: Option<Span>,
     rows: u32,
@@ -77,7 +77,7 @@ pub(crate) fn panel(
 
 // The DSA suffix is already excluded. Keep every bank rotation possible before placement.
 // Each split rewrites a complete equal-size view after its previous MME and combine readers.
-// TODO(rusty-bends-overhaul): only unused bank capacity can host disjoint, whole FP8 split views.
+// TODO(proof #1217): only unused bank capacity can host disjoint, whole FP8 split views.
 pub(crate) fn joined(
     prefix: Span,
     plans: &[V2WidePlan],

@@ -47,7 +47,7 @@ impl WaitStages {
     }
 
     /// `stage` ends now: it is given all the time since the stage before it ended.
-    // TODO(rusty-bends-overhaul): the stages add up to the time from the arrival to the last mark.
+    // TODO(proof #1217): the stages add up to the time from the arrival to the last mark.
     pub(super) fn ends(&mut self, stage: Stage) {
         self.ends_at(stage, Instant::now());
     }

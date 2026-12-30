@@ -7,7 +7,7 @@
 //! Gumbel-max with the position's own noise), so a penalised request is deterministic for a given
 //! seed and its stream is its own reference.
 //!
-//! The decisions around the arithmetic are verified (`verified/sampler_penalty.bend`): which ids
+//! The decisions around the arithmetic are verified (`gaudium/decisions/src/sampler_penalty.rs`): which ids
 //! a request may name and a count may index, whether its bans leave a token to emit, which decode
 //! paths may take it (only one that applies the penalties at every position it picks), whether a
 //! picked token may be emitted (never a banned one, never a padding id of the logits row), how
@@ -30,7 +30,7 @@ use std::collections::HashMap;
 
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::sampler::{sample_row, DevSampleParams};
-use crate::verified::{self, PenBias};
+use crate::decisions::{self, PenBias};
 
 /// BF16 negative infinity: a banned token's logit (below every threshold the sampler tests).
 pub const BF16_NEG_INF: u16 = 0xFF80;
@@ -76,7 +76,7 @@ impl TokenMask {
             .map(|i| self.entries[i].1)
     }
 
-    /// The verified core's view of one token's entry.
+    /// The decision crate's view of one token's entry.
     pub fn class(&self, id: u32) -> PenBias {
         match self.get(id) {
             None => PenBias::PbNone,
@@ -136,12 +136,12 @@ impl Penalties {
 
     /// Bans `ids` whatever the request's own bias says of them: tokens the model must never emit.
     /// Ids past the vocabulary have no logit.
-    // TODO(rusty-bends-overhaul): afterwards every one of `ids` inside the vocabulary is banned,
+    // TODO(proof #1217): afterwards every one of `ids` inside the vocabulary is banned,
     // every other entry is as before, and a token is left to pick.
     pub fn ban(&mut self, ids: &[u32]) -> Result<(), String> {
-        let bans = ids.iter().filter(|&&id| verified::pen_token_in_vocab(u64::from(id), self.vocab)).map(|&id| (id, Bias::Ban));
+        let bans = ids.iter().filter(|&&id| decisions::pen_token_in_vocab(u64::from(id), self.vocab)).map(|&id| (id, Bias::Ban));
         let mask = TokenMask::new(self.bias.entries().iter().copied().chain(bans).collect());
-        if !verified::pen_bans_leave_tokens(mask.banned(), self.vocab) {
+        if !decisions::pen_bans_leave_tokens(mask.banned(), self.vocab) {
             return Err("every token of the vocabulary is banned".into());
         }
         self.bias = mask;
@@ -215,15 +215,15 @@ impl PenaltyState {
     /// refuses up front a bias that bans one of them: a kept token was emitted under the same
     /// bias, and a ban on the marker is refused with the budget.)
     pub fn resume(prompt_len: usize, carried: &[i32]) -> Self {
-        // TODO(rusty-bends-overhaul): a resumed ledger holds exactly the carried tokens, its
+        // TODO(proof #1217): a resumed ledger holds exactly the carried tokens, its
         // prompt is the part before them, and `pen_counts_match` holds at the first new pick.
         let mut st = Self::begin(prompt_len.saturating_sub(carried.len()));
         for &tok in carried {
             let id = u64::try_from(tok).unwrap_or(u64::MAX);
             let key = id as u32;
-            let next = verified::pen_count_add(st.count(key), id, id);
+            let next = decisions::pen_count_add(st.count(key), id, id);
             st.counts.insert(key, next);
-            st.total = verified::pen_total_add(st.total);
+            st.total = decisions::pen_total_add(st.total);
         }
         st.carried = st.total;
         st
@@ -235,7 +235,7 @@ impl PenaltyState {
     pub fn commit(&mut self, p: &Penalties, tok: i32) -> Result<(), String> {
         let id = u64::try_from(tok).unwrap_or(u64::MAX);
         let class = u32::try_from(tok).map_or(PenBias::PbNone, |t| p.bias.class(t));
-        if !verified::pen_emit_ok(id, p.vocab, class) {
+        if !decisions::pen_emit_ok(id, p.vocab, class) {
             return Err(format!(
                 "penalties: token {tok} may not be emitted (banned by logit_bias, or outside the {} token ids of the vocabulary)",
                 p.vocab
@@ -244,9 +244,9 @@ impl PenaltyState {
         // Only `tok`'s entry changes: `pen_count_add` leaves every other id's count as it was
         // (laws `pen_count_lower_unchanged`, `pen_count_higher_unchanged`).
         let key = id as u32;
-        let next = verified::pen_count_add(self.count(key), id, id);
+        let next = decisions::pen_count_add(self.count(key), id, id);
         self.counts.insert(key, next);
-        self.total = verified::pen_total_add(self.total);
+        self.total = decisions::pen_total_add(self.total);
         Ok(())
     }
 
@@ -267,7 +267,7 @@ impl PenaltyState {
     /// The ledger holds exactly the generated tokens before sequence index `seq_pos`
     /// (`pen_counts_match`, the check every pick makes first).
     pub fn matches(&self, seq_pos: u32) -> bool {
-        verified::pen_counts_match(self.total, seq_pos as u64, self.prompt_len)
+        decisions::pen_counts_match(self.total, seq_pos as u64, self.prompt_len)
     }
 }
 
@@ -296,7 +296,7 @@ pub fn adjusted(p: &Penalties, st: &PenaltyState, id: u32, bits: u16) -> u16 {
 /// [`adjusted`] never decreases when the raw logit grows (a repetition penalty above zero,
 /// finite penalties and biases), so the adjusted logit of a token whose raw logit is at most
 /// `x` is at most `adjusted(.., x)`.
-// TODO(rusty-bends-overhaul): with these settings `adjusted` is monotone non-decreasing in the raw logit for every id and ledger.
+// TODO(proof #1217): with these settings `adjusted` is monotone non-decreasing in the raw logit for every id and ledger.
 pub fn monotone(p: &Penalties) -> bool {
     p.repetition.is_finite()
         && p.repetition > 0.0
@@ -309,7 +309,7 @@ pub fn monotone(p: &Penalties) -> bool {
 }
 
 /// No adjustment is above the raw logit: penalties that only lower, and no bias above zero.
-// TODO(rusty-bends-overhaul): with these settings `adjusted(.., x)` is at most `x` for every id, ledger and finite `x`.
+// TODO(proof #1217): with these settings `adjusted(.., x)` is at most `x` for every id, ledger and finite `x`.
 pub fn never_raises(p: &Penalties) -> bool {
     p.repetition >= 1.0
         && p.presence >= 0.0
@@ -385,8 +385,8 @@ pub(crate) fn pick_masked_at(
     mask: Option<&crate::grammar::constraint::Mask>,
 ) -> Result<i32, String> {
     // the request's ids, bounded again by the row actually read back
-    let vocab = verified::pen_emit_vocab(logits.len() as u64, p.vocab);
-    if !verified::pen_counts_match(st.total, seq_pos as u64, st.prompt_len) {
+    let vocab = decisions::pen_emit_vocab(logits.len() as u64, p.vocab);
+    if !decisions::pen_counts_match(st.total, seq_pos as u64, st.prompt_len) {
         return Err(format!(
             "internal: the penalty ledger holds {} tokens at sequence index {seq_pos} of a {}-token prompt",
             st.total, st.prompt_len
@@ -394,7 +394,7 @@ pub(crate) fn pick_masked_at(
     }
     apply(p, st, logits);
     if let Some(m) = mask {
-        if !verified::gram_can_pick(m.count()) {
+        if !decisions::gram_can_pick(m.count()) {
             return Err(format!(
                 "the response format admits no token at sequence index {seq_pos}: the reply can not continue in its format"
             ));
@@ -410,12 +410,12 @@ pub(crate) fn pick_masked_at(
     let class = match logits.get(tok as usize) {
         // a -inf pick is the sampler's fallback over a row with nothing left to pick
         Some(&BF16_NEG_INF) | None => PenBias::PbBan,
-        Some(_) => verified::gram_token_class(
+        Some(_) => decisions::gram_token_class(
             mask.is_none_or(|m| m.has(tok as u32)),
             p.bias.class(tok as u32),
         ),
     };
-    if !verified::pen_emit_ok(tok as u64, vocab, class) {
+    if !decisions::pen_emit_ok(tok as u64, vocab, class) {
         return Err(format!(
             "the penalised sampler found no token to emit at sequence index {seq_pos} (token {tok} is banned, refused by the response format, at -inf, or outside the {vocab} token ids of the vocabulary)"
         ));
@@ -470,7 +470,7 @@ mod tests {
             assert_eq!(resumed.count(id), whole.count(id), "token {id}");
         }
         // the first new pick sits at the prompt's end: the ledger matches it
-        assert!(verified::pen_counts_match(resumed.total(), 6, resumed.prompt_len));
+        assert!(decisions::pen_counts_match(resumed.total(), 6, resumed.prompt_len));
         let (mut a, mut b) = (row(&[4.0, 2.0, 1.0, 3.0]), row(&[4.0, 2.0, 1.0, 3.0]));
         apply(&p, &whole, &mut a);
         apply(&p, &resumed, &mut b);
@@ -482,10 +482,10 @@ mod tests {
         let none = PenaltyState::resume(5, &[]);
         assert_eq!((none.total(), none.generated(), none.prompt_len), (0, 0, 5));
         // a budgeted, penalised request whose ledger carries over is admitted
-        // TODO(rusty-bends-overhaul): think_penalties_ok(true, true, true) == true (the carried
+        // TODO(proof #1217): think_penalties_ok(true, true, true) == true (the carried
         // case never over-refuses).
-        assert!(verified::think_penalties_ok(true, true, true));
-        assert!(!verified::think_penalties_ok(true, true, false));
+        assert!(decisions::think_penalties_ok(true, true, true));
+        assert!(!decisions::think_penalties_ok(true, true, false));
     }
 
     #[test]
@@ -723,9 +723,9 @@ mod tests {
         for tok in [3u64, 3, 0, 15, 7, 3, 15, 1] {
             st.commit(&p, tok as i32).unwrap();
             for (id, c) in dense.iter_mut().enumerate() {
-                *c = verified::pen_count_add(*c, id as u64, tok);
+                *c = decisions::pen_count_add(*c, id as u64, tok);
             }
-            total = verified::pen_total_add(total);
+            total = decisions::pen_total_add(total);
             for id in 0..V {
                 assert_eq!(
                     st.count(id as u32),

@@ -72,7 +72,7 @@ impl Seat {
     pub const ALONE: Self = Self { lane: 0, of: 1 };
 
     /// Where this lane's copy of the tensor of `bytes` at `at` starts.
-    // TODO(rusty-bends-overhaul): two lanes' copies of a tensor, and those of two tensors, are disjoint.
+    // TODO(proof #1217): two lanes' copies of a tensor, and those of two tensors, are disjoint.
     pub fn place(self, at: u64, bytes: u64) -> u64 {
         at * self.of + self.lane * bytes.next_multiple_of(CACHE_LINE)
     }
@@ -109,7 +109,7 @@ impl DraftPlan {
 
     /// [`Self::bind`] with the weights and what is behind them (`own`) in two places: several lanes
     /// draft with one copy of the weights. `scratch` is that of all lanes of `seat`.
-    // TODO(rusty-bends-overhaul): the weights, a lane's own part, the scratch and every external
+    // TODO(proof #1217): the weights, a lane's own part, the scratch and every external
     // buffer are exact, cache-line aligned and pairwise disjoint.
     pub fn bind_own(
         &self,
@@ -213,7 +213,7 @@ impl Bindings<'_> {
             .collect()
     }
 
-    // TODO(rusty-bends-overhaul): Each plan reads and writes whole planned tensors, and every store stays inside the scratch slab.
+    // TODO(proof #1217): Each plan reads and writes whole planned tensors, and every store stays inside the scratch slab.
     pub fn product(&self, p: &Product) -> Result<Bound> {
         lower_product(p, self.scratch, |name| self.tensor(name))
     }
@@ -222,7 +222,7 @@ impl Bindings<'_> {
 /// A product by the drafter's weights over the rows of all `lanes`, which hold the plan side by side
 /// ([`Seat`]): it reads the weights once. `None`: each lane has a right side of its own, or its rows
 /// lie apart. `taps`: where the lanes' taps lie, one behind the other as well.
-// TODO(rusty-bends-overhaul): row r of lane l is row l * m + r of what the product reads and writes.
+// TODO(proof #1217): row r of lane l is row l * m + r of what the product reads and writes.
 pub fn joined(p: &Product, lanes: &[Bindings<'_>], taps: Span) -> Result<Option<Bound>> {
     let [first, ..] = lanes else { return Err("a product of no lane".into()) };
     if matches!(p.form, Form::Scores | Form::Mix) {
@@ -253,7 +253,7 @@ pub fn joined(p: &Product, lanes: &[Bindings<'_>], taps: Span) -> Result<Option<
     lower_product(&all, first.scratch, |name| whole(name)?.ok_or_else(|| format!("the lanes hold {name} apart"))).map(Some)
 }
 
-// TODO(rusty-bends-overhaul): Each plan reads and writes whole planned tensors, and every store stays inside the scratch slab.
+// TODO(proof #1217): Each plan reads and writes whole planned tensors, and every store stays inside the scratch slab.
 pub(super) fn lower_product(
     p: &Product,
     scratch: Span,

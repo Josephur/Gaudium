@@ -35,7 +35,7 @@ fn steer_dir() -> Option<PathBuf> {
 }
 
 /// Gives the process of a Direct engine the directory, or makes sure it has none.
-// TODO(rusty-bends-overhaul): a worker captures prompt rows exactly when its server was asked to.
+// TODO(proof #1217): a worker captures prompt rows exactly when its server was asked to.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn hand_to(cmd: &mut gaudium_base::process::Command) {
     match &options::get().prompt_capture {
@@ -59,7 +59,7 @@ pub fn prepare(dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Writes `bytes` to `<dir>/<stem>-<n>.<ext>`, `n` one above the highest there. Returns `n`.
-// TODO(rusty-bends-overhaul): a published file is complete, and none that exists is replaced.
+// TODO(proof #1217): a published file is complete, and none that exists is replaced.
 fn publish(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> std::io::Result<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let part = dir.join(format!(".{stem}-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -136,7 +136,7 @@ impl FirstRow {
         options::get().prompt_capture.as_ref().filter(|c| c.logits).map(|c| Self::new(c.dir.clone()))
     }
 
-    // TODO(rusty-bends-overhaul): of all rows of a request exactly the first is written.
+    // TODO(proof #1217): of all rows of a request exactly the first is written.
     pub(crate) fn write(&self, row: impl Iterator<Item = u16>) {
         if !self.taken.swap(true, Ordering::Relaxed) {
             let bytes: Vec<u8> = row.flat_map(u16::to_le_bytes).collect();

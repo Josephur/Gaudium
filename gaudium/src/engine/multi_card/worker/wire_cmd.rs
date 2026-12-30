@@ -16,7 +16,7 @@ use super::wire_io::{TAG_MTP_DRAFT_BATCH, RTAG_DRAFT_BATCH_DONE};
 use super::{Observation, DraftRequest, DraftSampleSpec, LaneNote, Outcome, Scores, WorkerCmd, WorkerReply};
 use std::io::{self, Read, Write};
 
-// TODO(rusty-bends-overhaul): the peer cannot request more than one staging window per frame.
+// TODO(proof #1217): the peer cannot request more than one staging window per frame.
 fn prefix_len(n: usize) -> io::Result<usize> {
     if n > PREFIX_CHUNK {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "oversize prefix chunk"));
@@ -30,7 +30,7 @@ fn prefix_bytes(r: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// TODO(rusty-bends-overhaul): reject oversized planes before allocation. Each transfer fits a wire chunk.
+// TODO(proof #1217): reject oversized planes before allocation. Each transfer fits a wire chunk.
 fn observation_bytes(r: &mut impl Read) -> io::Result<Vec<u8>> {
     let n = get_u32(r)? as usize;
     if n > super::OBSERVATION_BYTES {
@@ -55,21 +55,21 @@ fn put_observation_bytes(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 }
 
 const TAG_OBSERVE: u8 = 41;
-// TODO(rusty-bends-overhaul): a Rapid frame never shares its number with another frame.
+// TODO(proof #1217): a Rapid frame never shares its number with another frame.
 #[cfg(feature = "rapid-stage")]
 const TAG_RAPID: u8 = 60;
 #[cfg(feature = "rapid-stage")]
 const RTAG_RAPID: u8 = 160;
 const RTAG_OBSERVED: u8 = 141;
 
-// TODO(rusty-bends-overhaul): prompt and verify payloads are bounded before allocation.
+// TODO(proof #1217): prompt and verify payloads are bounded before allocation.
 fn observation_len(n: usize, limit: usize) -> io::Result<usize> {
     if (1..=limit).contains(&n) { Ok(n) } else {
         Err(io::Error::new(io::ErrorKind::InvalidData, "invalid observation length"))
     }
 }
 
-// TODO(rusty-bends-overhaul): transfer exactly four little-endian bytes per
+// TODO(proof #1217): transfer exactly four little-endian bytes per
 // validated token without reading into the next event on the control socket.
 fn put_observation_tokens<const BYTES: usize>(w: &mut impl Write, ids: &[i32]) -> io::Result<()> {
     let mut buf = [0; BYTES];
@@ -784,7 +784,7 @@ pub fn read_reply(r: &mut impl Read) -> io::Result<WorkerReply> {
     }
 }
 
-// TODO(rusty-bends-overhaul): reject out-of-range batch widths before allocating any lane data.
+// TODO(proof #1217): reject out-of-range batch widths before allocating any lane data.
 fn batch_len(n: usize) -> io::Result<usize> {
     if !(2..=super::MAX_DRAFT_BATCH).contains(&n) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad MTP batch width"));

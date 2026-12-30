@@ -50,7 +50,7 @@ impl Media {
 
     /// The request of lane `lane` with this `prompt` begins, with the images and clips the lane was
     /// brought.
-    // TODO(rusty-bends-overhaul): every image and clip has a run of the prompt of its own, and a request
+    // TODO(proof #1217): every image and clip has a run of the prompt of its own, and a request
     // leaves none of an earlier one in place, whether it is refused or not.
     pub(super) fn begin(&mut self, lane: usize, prompt: &[i32]) -> Reply<()> {
         let Self { images, audio, both_ways, lanes } = self;
@@ -94,7 +94,7 @@ impl Media {
         })
     }
 
-    // TODO(rusty-bends-overhaul): behind a `false`, every image and clip with a row in `at` has its soft
+    // TODO(proof #1217): behind a `false`, every image and clip with a row in `at` has its soft
     // tokens in place, each at the run it takes.
     fn encode(&mut self, lane: usize, at: Range<usize>, mut run: impl FnMut(Next<'_>) -> std::result::Result<Vec<Vec<u16>>, Fault>) -> std::result::Result<bool, Fault> {
         let Self { images, audio, lanes, .. } = self;

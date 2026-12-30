@@ -381,7 +381,7 @@ fn dump_json_linear(t: &Tree, root: usize, py_floats: bool, w: &mut Writer) -> b
 }
 
 /// Iteratively dumps `root` from `t` into `w` with spaced separators `", "` and `": "`.
-// TODO(rusty-bends-overhaul): prove iterative JSON dumping terminates within bounded steps and never panics.
+// TODO(proof #1217): prove iterative JSON dumping terminates within bounded steps and never panics.
 pub(super) fn dump_json(t: &Tree, root: usize, dedup_keys: bool, py_floats: bool, w: &mut Writer) {
     if !dedup_keys {
         let (saved_p, saved_t, saved_r) = (w.n_pieces, w.n_text, w.run_start);
@@ -499,7 +499,7 @@ pub(super) fn parse_inner_json(b: &[u8]) -> Option<(Vec<Node>, Vec<u8>)> {
 }
 
 /// Direct iterative spaced JSON dump (`dump_json_spaced` or `py_json`).
-// TODO(rusty-bends-overhaul): prove `gr_dump_json_spaced` never panics on any flat tape or output buffer size.
+// TODO(proof #1217): prove `gr_dump_json_spaced` never panics on any flat tape or output buffer size.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_dump_json_spaced(
     nodes: &[Node],

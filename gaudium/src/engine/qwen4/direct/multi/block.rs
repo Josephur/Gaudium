@@ -35,7 +35,7 @@ impl Shape {
 }
 
 /// Whether `rows` is a width of a block: more than one tile, and one the experts' kernels take.
-// TODO(rusty-bends-overhaul): no width is one of a tile and of a block.
+// TODO(proof #1217): no width is one of a tile and of a block.
 pub(super) fn is_rows(rows: u64) -> bool {
     !super::super::wide_prompt::is_wide_rows(rows) && group::WIDE_ROWS.iter().any(|&w| u64::from(w) == rows)
 }
@@ -102,7 +102,7 @@ struct Nodes<'p> {
 }
 
 impl<'p> Nodes<'p> {
-    // TODO(rusty-bends-overhaul): every node of the tile but its experts' has one place, and the
+    // TODO(proof #1217): every node of the tile but its experts' has one place, and the
     // places of a layer follow each other in the order of `At`.
     fn of(p: &'p RowsPlan) -> Result<Self> {
         let views = p.graph.node_io_views();
@@ -174,7 +174,7 @@ impl<'p> Nodes<'p> {
 
     /// The launches of a block of `parts`: as few programs as the cores and recurrences between them
     /// allow.
-    // TODO(rusty-bends-overhaul): every piece of the tile runs once a part, in the order of its
+    // TODO(proof #1217): every piece of the tile runs once a part, in the order of its
     // layer, parts write the caches and pass the state on in order, no program holds the cache
     // writes of two parts of a layer, a recurrence shares its program with those of the other parts
     // alone, and the experts of a layer follow all parts of it and precede every part's tail.
@@ -235,7 +235,7 @@ fn widen(u: &mut Option<Use>, at: usize) {
 
 /// `(bytes, use)` of every item, placed around `fixed` `(offset, bytes, use)`: the offset of each,
 /// and the end of the last one.
-// TODO(rusty-bends-overhaul): two things in use in one launch share no byte, and every offset is a
+// TODO(proof #1217): two things in use in one launch share no byte, and every offset is a
 // multiple of the cache line.
 fn place(items: &[(u64, Use)], fixed: &[(u64, u64, Use)]) -> (Vec<u64>, u64) {
     let meets = |a: Use, b: Use| a.0 <= b.1 && b.0 <= a.1;
@@ -375,7 +375,7 @@ impl<'p> Plan<'p> {
                 if let Some(u) = whole {
                     fixed.push((b.offset, b.bytes, u));
                 }
-                // TODO(rusty-bends-overhaul): what a core reads or leaves lies at one place for all
+                // TODO(proof #1217): what a core reads or leaves lies at one place for all
                 // parts, so nothing but a part's own preparation, core and output program uses it.
                 let shared = |(at, names): (&(usize, At), &BTreeSet<&str>)| {
                     !matches!(at.1, At::Prep | At::Core | At::Post) && b.members.iter().any(|(name, _, _)| names.contains(name.as_str()))
@@ -483,7 +483,7 @@ impl<'p> Plan<'p> {
 
     /// The launches of the block over `scratch`, whose routed products take their words from
     /// `routes`, and the bytes of it they use. `words` is any route table of the tile's.
-    // TODO(rusty-bends-overhaul): a program's words lie at one distance from the descriptors they
+    // TODO(proof #1217): a program's words lie at one distance from the descriptors they
     // steer, and programs share words only where their routed and other descriptors fall on the
     // same places.
     #[allow(dead_code)]

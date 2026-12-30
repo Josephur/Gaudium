@@ -11,7 +11,7 @@
 use super::*;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
 use crate::core::kv_cache::KvDtype;
-use crate::verified as v;
+use crate::decisions as v;
 
 /// The description of this engine's step tensors for a model.
 pub(super) fn tap_model(d: &G4Dims) -> TapModel {

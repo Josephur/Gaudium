@@ -1,11 +1,11 @@
-//! Rust shell wrappers for vision input admission, budgets and frame arithmetic.
+//! Wrappers for vision input admission, budgets and frame arithmetic.
 //!
-//! Every decision here delegates to `verified/vision_budget.bend`: which media sources a request
+//! Every decision here delegates to `gaudium/decisions/src/vision_budget.rs`: which media sources a request
 //! may use, the byte / canvas limits checked before decoding, the pixel budgets under the
 //! planned vision tower, the embedding-row accounting of one request, video frame counts and
 //! indices, and mirrored indices of an orientation change.
 
-use crate::verified::{
+use crate::decisions::{
     media_bytes_ok, media_canvas_ok, media_count_ok, media_source_allowed, orient_mirror,
     vid_frame_index, vid_group_frame, vid_groups, vid_keep_count, vid_pixel_budget,
     vid_rows_pixel_budget, vis_grid_fits, vis_grid_tokens, vis_pixel_cap,

@@ -2,7 +2,7 @@
 
 use super::*;
 
-// TODO(rusty-bends-overhaul): cover each prompt row once using only admitted widths and aligned wide starts.
+// TODO(proof #1217): cover each prompt row once using only admitted widths and aligned wide starts.
 pub(in crate::engine::nemochonk::cards) fn packed_prompt_segments(start: u64, rows: u32, limit: u32) -> Result<Vec<(u64, u32, bool)>, String> {
     let cap = 1u32 << limit.clamp(32, 4096).ilog2();
     start.checked_add(u64::from(rows)).ok_or("prompt end overflow")?;

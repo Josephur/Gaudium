@@ -38,7 +38,7 @@ static LEFT: AtomicBool = AtomicBool::new(false);
 /// The exit code of a server that ends now, `failed` or not: [`EXIT_CODE`] behind a card fault, to be started
 /// again. 0 while a worker is left: it may hold the card, and any other code makes some service managers
 /// start the next server beside it.
-// TODO(rusty-bends-overhaul): no exit code asks for a new server beside a living worker.
+// TODO(proof #1217): no exit code asks for a new server beside a living worker.
 pub fn end_code(failed: bool) -> i32 {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if crate::panic_guard::hit().is_some() {
@@ -49,7 +49,7 @@ pub fn end_code(failed: bool) -> i32 {
 
 /// A fault signal, which is also what a panic in Rattle raises, ends this server. A service manager may start it again
 /// as long as that is counted together with the card faults: the input that caused it may come again with the next start.
-// TODO(rusty-bends-overhaul): behind a panic no code asks for a new server that is not noted on disk, and none past
+// TODO(proof #1217): behind a panic no code asks for a new server that is not noted on disk, and none past
 // TIMES within WINDOW.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn behind_a_panic(kept: Option<Restarts>) {
@@ -148,14 +148,14 @@ impl FaultExit {
     }
 
     /// The same, where `stays` says whether a worker that failed is still there.
-    // TODO(rusty-bends-overhaul): a server never leaves by itself while a worker of it may hold the card.
+    // TODO(proof #1217): a server never leaves by itself while a worker of it may hold the card.
     pub(super) fn due_beside(&self, stays: bool) -> bool {
         !stays && self.since.get().is_some_and(|t| t.elapsed() >= REPLIES || self.answering.load(Ordering::Acquire) == 0)
     }
 
     /// Waits until every reply under way is sent, or had the time for it behind `stopped`. One that is cut
     /// off then is shorter than its `Content-Length` says. How many are.
-    // TODO(rusty-bends-overhaul): the process ends behind no reply that is still being sent, except one that
+    // TODO(proof #1217): the process ends behind no reply that is still being sent, except one that
     // had REPLIES for it.
     pub(super) fn answered(&self, stopped: Instant) -> u64 {
         let since = self.since.get().copied().unwrap_or(stopped);
@@ -217,7 +217,7 @@ impl Waits {
 impl AppState {
     /// The lock `m`. While the server stops, also one that a panic left behind: a worker may still hold the
     /// card, and the stop goes on for it. Before that, a panic keeps its lock closed.
-    // TODO(rusty-bends-overhaul): no earlier panic ends a stop before the workers have left or its limit.
+    // TODO(proof #1217): no earlier panic ends a stop before the workers have left or its limit.
     pub(super) fn held<'a, T>(&self, m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
         m.lock().unwrap_or_else(|p| {
             assert!(self.fault_exit.stopping().is_some(), "a panic left this lock behind");
@@ -256,7 +256,7 @@ impl AppState {
 /// Ends the replies of a server that stops since `stopped`, until it `ends`: a request that still waits for
 /// the card at once, one that runs after [`FINISH`], at its next step. Otherwise a long reply uses up the
 /// limit of the stop, and a service manager kills the worker in the middle of its work.
-// TODO(rusty-bends-overhaul): behind FINISH no request of a stopping server holds the card for longer than
+// TODO(proof #1217): behind FINISH no request of a stopping server holds the card for longer than
 // a cancelled one does.
 pub(super) fn end_replies(state: &AppState, stopped: Instant, ends: &AtomicBool) {
     let grace = FINISH.min(direct_left::stop_limit() / 3);
@@ -289,7 +289,7 @@ const ENDED: u8 = 2;
 
 impl Deadline {
     /// The stop of `state` since `stopped`. It never ends a worker, and says which one it leaves.
-    // TODO(rusty-bends-overhaul): a stop ends within its limit and TAIL, whichever lock or worker hangs.
+    // TODO(proof #1217): a stop ends within its limit and TAIL, whichever lock or worker hangs.
     pub(super) fn new(state: &Arc<AppState>, stopped: Instant) -> Self {
         let (phase, limit) = (Arc::new(AtomicU8::new(WAITING)), direct_left::stop_limit());
         let (at, state) = (Arc::clone(&phase), Arc::clone(state));

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::verified::{vs_fork_outcome, VsIdentity};
+use crate::decisions::{vs_fork_outcome, VsIdentity};
 
 use super::manifest::Expect;
 
@@ -154,7 +154,7 @@ pub fn near_tie(k0: f64, ours: f64) -> bool {
 }
 
 /// The outcome of one run. A diverged run's outcome is the verified `vs_fork_outcome`
-/// (`verified/vision_suite.bend`) of three facts read off its margin trace: the replay of the
+/// (`gaudium/decisions/src/vision_suite.rs`) of three facts read off its margin trace: the replay of the
 /// run's whole stream completed, the first divergence is among the traced positions, and every
 /// traced position where K=0 would have chosen otherwise (the first fork and every later one)
 /// is a tie.

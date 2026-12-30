@@ -18,7 +18,7 @@ use g2cf_proto::mme_indirect::{
 
 use super::layout::{self as fw, ctrl};
 use crate::synapse::hw_block::{map_hw_block, unmap_hw_block};
-use crate::verified as v;
+use crate::decisions as v;
 
 mod link;
 mod pair;
@@ -49,7 +49,7 @@ impl IndirectConfig {
     /// backing allocations and the contents of each table, router and slot.
     pub fn validate(&self) -> Result<(), String> {
         if self.mode == fw::MODE_BUCKET_V2 {
-            // TODO(rusty-bends-overhaul): Disjoint 64-byte tables and 4- or 32-byte slots fit one window.
+            // TODO(proof #1217): Disjoint 64-byte tables and 4- or 32-byte slots fit one window.
             let ctrl = G2cfMmeCtrlV1 {
                 mode: self.mode,
                 flags: self.flags,
