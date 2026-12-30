@@ -16,7 +16,6 @@ fn model() -> TapModel {
         kv_dtype: KvDtype::KvBf16,
         kv_chunk: 4096,
         default_radar_unit: default_radar_unit(64, &(0..64).filter(|l| l % 4 == 3).collect::<Vec<_>>()),
-        watchdog_unit: 63,
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),

@@ -8,7 +8,6 @@ static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 pub mod card_meter;
 pub mod card_node;
 pub mod child_program;
-pub mod circuit_breaker;
 pub mod core;
 pub mod ctx_budget;
 pub mod digest;

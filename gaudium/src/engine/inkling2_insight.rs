@@ -49,7 +49,6 @@ pub(super) fn tap_model(d: &IkDims) -> TapModel {
         kv_chunk: IK_CHUNK,
         // the hidden state the final mix and the head read last (a NaN or an infinity any
         // application makes reaches it)
-        watchdog_unit: units.saturating_sub(1),
         hidden_name: |a| format!("A{a}_out"),
         query_name: |a| format!("A{a}_qb"),
         kcache_name: |a| format!("A{a}_kcache"),

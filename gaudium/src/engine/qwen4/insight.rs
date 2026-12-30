@@ -34,7 +34,6 @@ pub fn tap_model(spec: &ModelSpec) -> TapModel {
         kv_chunk: crate::engine::shared::kv::KV_CHUNK,
         // the residual the final norm and the head read (a NaN or an infinity any layer makes
         // reaches it)
-        watchdog_unit: spec.n_layers.saturating_sub(1),
         hidden_name: |l| format!("L{l}_R_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),
