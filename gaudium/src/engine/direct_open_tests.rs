@@ -2340,6 +2340,8 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         let mut base = EngineConfig::new(nc_dir.clone(), root.path().join("kernels"));
         base.cards = Some("01:00.0".into());
         base.spec = spec;
+        // (the options that name a part of the drafter are taken where there is one)
+        let takes = |flag: &str| flag == "--draft-head" && base.spec.is_some();
         for (flag, mutate) in [
             ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
             ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
@@ -2349,6 +2351,10 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         ] {
             let mut bad = base.clone();
             mutate(&mut bad);
+            if takes(flag) {
+                load.preflight(&bad).unwrap_or_else(|e| panic!("nc {flag}: {e}"));
+                continue;
+            }
             let err = load.preflight(&bad).unwrap_err();
             assert!(err.contains(flag), "nc {flag}: {err}");
             let lf_err = crate::engine::load_formats::loaded(&bad).unwrap_err();
