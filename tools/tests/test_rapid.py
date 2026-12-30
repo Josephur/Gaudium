@@ -32,12 +32,12 @@ def run(*args, success=True):
 
 def elf(bits=32, symbol=b".text", code=b"Z"*64):
     n, width = (52,40) if bits == 32 else (64,64)
-    table = 192
+    names = b"\0"+symbol+b"\0"
+    table = (112 + len(code) + 15) & ~15
     data = bytearray(table+width*3)
     data[:7] = b"\x7fELF" + bytes([1 if bits == 32 else 2, 1, 1])
     struct.pack_into("<I" if bits==32 else "<Q",data,32 if bits==32 else 40,table)
     struct.pack_into("<HHH",data,n-6,width,3,1)
-    names = b"\0"+symbol+b"\0"
     for index, (start, content) in enumerate([(80,names),(112,code)],1):
         data[start:start+len(content)] = content
         offset = table+index*width
@@ -438,6 +438,14 @@ class RapidTest(unittest.TestCase):
         self.assertEqual(plans.machine_text(elf(32)),plans.machine_text(elf(64)))
         for bad in (b"",elf(symbol=b"else"),elf(code=b"Z"*31),elf()[:-1]):
             with self.assertRaises(ValueError):plans.machine_text(bad)
+        # #1380: 64 KiB .text refusal reports exact byte size and bytes over limit.
+        self.assertEqual(len(plans.machine_text(elf(code=b"Z"*65504))), 65504)
+        with self.assertRaisesRegex(ValueError, r"65,536 bytes.*trim at least 32 B"):
+            plans.machine_text(elf(code=b"Z"*65536))
+        with self.assertRaisesRegex(ValueError, r"66,432 bytes.*896 bytes over"):
+            plans.machine_text(elf(code=b"Z"*66432))
+        with self.assertRaisesRegex(ValueError, r"empty"):
+            plans.machine_text(elf(code=b""))
         src, obj = self.temp/"x.c",self.temp/"x.o"
         src.write_bytes(b"source")
         obj.write_bytes(elf())
