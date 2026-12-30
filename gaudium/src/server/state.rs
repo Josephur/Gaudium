@@ -158,8 +158,8 @@ pub struct ServerConfig {
     /// `--turn-prefill`: after a reply and a pause, read the opening of the conversation's next turn
     /// ahead while the card is idle (`turn_prefill.rs`).
     pub turn_prefill: bool,
-    /// Hardware/CPU media decoder & split buffer pool configuration (`--vdec`, `--vdec-pool`,
-    /// `--vdec-split`).
+    /// Hardware/CPU media decoder & buffer pool configuration (`--vdec`, `--vdec-cpu-hevc`,
+    /// `--vdec-pool`).
     pub vdec: crate::media::VdecConfig,
     /// The repetition guard (`--loop-guard`, `loop_guard.rs`): a reply that repeats a passage
     /// over and over is cut. On by default; a request may set its own (`gaudium_loop_guard`).

@@ -428,8 +428,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 vdec.pool_bytes = gaudium::media::parse_vdec_pool_size(&s)?;
             }
             "--vdec-split" => {
-                let s = options.value()?;
-                vdec.hbm_bps = gaudium::media::parse_vdec_split(&s)?;
+                options.repeatable();
+                let _ = options.optional_text();
+                retired.get_or_insert(super::direct::RETIRED_VDEC_SPLIT);
             }
             "--fp8-act" => {
                 let raw = options.scoped_value()?;

@@ -44,6 +44,8 @@ pub const RETIRED_PREFILL: &str =
     "--prefill has been retired: a Direct engine chooses its prompt tiles by itself, and tools/rapid times other programs for them (docs/rapid.md). Omit it";
 pub const RETIRED_PREFILL_WARM: &str =
     "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
+pub const RETIRED_VDEC_SPLIT: &str =
+    "--vdec-split has been retired: the built-in decoder keeps its buffers in host memory and reserves no HBM. Omit --vdec-split";
 
 /// `flag`: `--circuit-breaker` or the one of its settings that was given.
 pub fn retired_breaker(flag: &str, mode: &str) -> String {

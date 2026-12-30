@@ -1274,15 +1274,14 @@ Serve options:
                         gaudi2 is proven safe for damaged files: headers and references
                         are checked first, but not the data inside a picture, and a
                         damaged video can make the card reset. Use them only for files
-                        from people you trust. Direct models drive the decoder cores
-                        themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)
+                        from people you trust. The server drives the card's decoder cores
+                        directly
   --vdec-cpu-hevc       Let the processor decode HEVC as well (off by default): in cpu mode
                         all of it, otherwise what no card can take
-  --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM
+  --vdec-pool <SIZE>    Total VDEC surface buffer pool in host RAM
                         (e.g. 512M, 2G, 16G; default: 512M)
-  --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for
-                        0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%
-                        HBM within remaining margin; default: 0,1)
+  --vdec-split <h,r>    Retired. The built-in decoder keeps its buffers in host RAM and
+                        reserves no HBM
   --draft-beside <id=dir>
                         A second drafter for a Direct Gemma 4 model on one lane: a block
                         drafter beside the -assistant checkpoint of --draft-model, or the
@@ -1835,7 +1834,7 @@ Retired Inkling 2 and Gemma 4 variables (a start that has one says so and goes o
   GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch
   GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with
                         --ik2-direct-batch
-  GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM  Nothing replaces them
+  GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM, GAUDIUM_VDEC_LIB  Nothing replaces them
 
 Generate options:
   --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,

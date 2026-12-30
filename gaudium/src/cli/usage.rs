@@ -1050,15 +1050,14 @@ pub(super) fn print_operator_reference() {
          \x20                       gaudi2 is proven safe for damaged files: headers and references\n\
          \x20                       are checked first, but not the data inside a picture, and a\n\
          \x20                       damaged video can make the card reset. Use them only for files\n\
-         \x20                       from people you trust. Direct models drive the decoder cores\n\
-         \x20                       themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)\n\
+         \x20                       from people you trust. The server drives the card's decoder cores\n\
+         \x20                       directly\n\
          \x20 --vdec-cpu-hevc       Let the processor decode HEVC as well (off by default): in cpu mode\n\
          \x20                       all of it, otherwise what no card can take\n\
-         \x20 --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM\n\
+         \x20 --vdec-pool <SIZE>    Total VDEC surface buffer pool in host RAM\n\
          \x20                       (e.g. 512M, 2G, 16G; default: 512M)\n\
-         \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
-         \x20                       0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%\n\
-         \x20                       HBM within remaining margin; default: 0,1)\n\
+         \x20 --vdec-split <h,r>    Retired. The built-in decoder keeps its buffers in host RAM and\n\
+         \x20                       reserves no HBM\n\
          \x20 --draft-beside <id=dir>\n\
          \x20                       A second drafter for a Direct Gemma 4 model on one lane: a block\n\
          \x20                       drafter beside the -assistant checkpoint of --draft-model, or the\n\

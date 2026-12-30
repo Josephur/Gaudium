@@ -321,7 +321,7 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch\n\
          \x20 GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with\n\
          \x20                       --ik2-direct-batch\n\
-         \x20 GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM  Nothing replaces them\n\
+         \x20 GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM, GAUDIUM_VDEC_LIB  Nothing replaces them\n\
          \n\
          Generate options:\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,\n\

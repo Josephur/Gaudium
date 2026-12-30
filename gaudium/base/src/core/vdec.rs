@@ -331,7 +331,7 @@ mod tests {
             ),
             VdecRoute::VdecCpuFallback
         );
-        // Missing libhvldec.so forces fallback.
+        // Unavailable hardware decoder backend forces fallback.
         assert_eq!(
             route_decode(
                 VdecMode::VdecModeGaudi2,

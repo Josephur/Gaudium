@@ -382,7 +382,7 @@ fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
 /// data can send a core to context memory that nothing has written since the card was reset; the
 /// driver answers that memory error with a reset of the whole card.
 // TODO(rusty-bends-overhaul): no slice of a stream with a CABAC parameter set is given to a core.
-pub(crate) fn refuse_cabac(packet: &[u8]) -> Result<(), String> {
+fn refuse_cabac(packet: &[u8]) -> Result<(), String> {
     for u in units(packet) {
         if chooses_cabac(u)? {
             return Err("H.264 with CABAC coding is refused, because a damaged file of this kind can reset the card; \
