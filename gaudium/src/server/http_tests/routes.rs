@@ -82,6 +82,7 @@ pub(super) mod cases {
         assert_eq!(s(&p, &["chat_template"]), "qwen3.5");
         assert_eq!(supported(&p), Some(true));
         assert_eq!(levels(&p), ["low", "medium", "xhigh"]);
+        assert_eq!(at(&p, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(true));
         // each advertised level reaches the prompt as the template defines it
         for (level, system) in [("low", true), ("medium", false), ("xhigh", true)] {
             let (status, text) = h.post(

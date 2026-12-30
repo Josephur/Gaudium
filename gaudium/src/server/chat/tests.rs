@@ -42,6 +42,7 @@ fn the_least_reasoning_is_off_where_a_template_can_and_its_lowest_level_where_no
     // reads the flag: reasoning can be switched off
     let flagged = ChatTemplate::from_parts(EFFORT_TEMPLATE, None).unwrap().0;
     assert_eq!(flagged.least_effort(), "none");
+    assert!(flagged.can_answer_directly());
     // levels only: no flag, no off level, and an unknown level raises
     const LEVELS_ONLY: &str = r#"{%- set level = reasoning_effort | default('xhigh', true) %}
 {%- set strength = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} %}
@@ -57,9 +58,17 @@ fn the_least_reasoning_is_off_where_a_template_can_and_its_lowest_level_where_no
     assert_eq!(levels.effort.advertised(), ["low", "medium", "high", "xhigh"]);
     assert_eq!(levels.effort_form, EffortForm::default());
     assert_eq!(levels.least_effort(), "low");
+    assert!(!levels.can_answer_directly());
     // no effort setting at all: only the flag is left to ask with
     let plain = ChatTemplate::from_parts("{%- for m in messages %}{{- m.content }}{%- endfor %}", None).unwrap().0;
     assert_eq!(plain.least_effort(), "none");
+    assert!(!plain.can_answer_directly());
+    // the flag alone, in a template without an effort setting; and one that refuses to go without reasoning
+    let flag = "{%- for m in messages %}{{- m.content }}{%- endfor %}{%- if enable_thinking is defined and not enable_thinking %}WHAT{%- endif %}";
+    for (act, can) in [("no thoughts", true), ("{{- raise_exception('It always thinks.') }}", false)] {
+        let t = ChatTemplate::from_parts(&flag.replace("WHAT", act), None).unwrap().0;
+        assert_eq!(t.can_answer_directly(), can, "{act}");
+    }
 }
 
 /// A template with effort levels only, whose replies name their recipient: reasoning asked

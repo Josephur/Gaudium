@@ -838,6 +838,11 @@ impl AppState {
             let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
             (effort.supported(), effort.advertised())
         };
+        // whether a request may switch the reasoning off: the same answer as `enable_thinking: false` gets
+        let direct = m.tekken_meta.as_ref().map_or_else(
+            || m.qwen4_protocol || m.chat.as_ref().is_none_or(|t| t.can_answer_directly()),
+            |_| effort_levels.contains(&crate::core::effort::OFF),
+        );
         let effort_levels = format!(
             "[{}]",
             effort_levels.into_iter().map(jq).collect::<Vec<_>>().join(",")
@@ -904,7 +909,7 @@ impl AppState {
              \"chat_template_caps\":{{\"supports_string_content\":true,\"supports_typed_content\":true,\
              \"supports_tools\":{tools},\"supports_tool_calls\":{tools},\"supports_parallel_tool_calls\":{tools},\
              \"supports_system_role\":true,\"supports_preserve_reasoning\":true,\"supports_reasoning_effort\":{effort_on},\
-             \"supports_object_arguments\":false,\"reasoning_effort_levels\":{effort_levels}}},\
+             \"supports_object_arguments\":false,\"supports_thinking_off\":{direct},\"reasoning_effort_levels\":{effort_levels}}},\
              \"bos_token\":{},\"eos_token\":{},\"build_info\":{},\"is_sleeping\":false,\
              \"cors_proxy_enabled\":{},\"a2ui\":{},\"xray\":{}",
             m.max_ctx,

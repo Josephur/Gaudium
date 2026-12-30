@@ -156,7 +156,8 @@ back when a model that runs it is loaded.
 ### 3.2 Thinking, effort, and steering
 
 **Thinking** turns the model's reasoning on or off (`chat_template_kwargs`); with it on, the effort picker
-lists the template's reasoning-effort levels (`/props` `chat_template_caps`). Earlier turns' reasoning is
+lists the template's reasoning-effort levels (`/props` `chat_template_caps`). For a model whose chat format
+cannot leave the reasoning out (`supports_thinking_off` is false there), Thinking stays on and the button says why. Earlier turns' reasoning is
 sent back by default (setting `sendReasoning`), so the template renders the history as the model wrote it
 and the engine can reuse the prompt's rows.
 
