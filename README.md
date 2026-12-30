@@ -9,8 +9,8 @@ streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 
 ## Status
 
-> **Gaudium is under active development**, written in **Rust with a formally verified Bend 2
-> core** (see [Architecture](#architecture)). Each part is designed for the card and has to
+> **Gaudium is under active development**, written in **Rust, with proved parts in
+> OpenRattle**, and released as an OpenRattle build (see [Architecture](#architecture)). Each part is designed for the card and has to
 > earn its place by measured speed, memory or exactness there. Interfaces and flags still
 > change, and nothing here is a stable release.
 
@@ -99,19 +99,22 @@ Notes:
 
 ## Architecture
 
-Gaudium follows **"Verified Core, Rust Shell"**, built with
-[RustyBends](https://github.com/Josephur/RustyBends):
+OpenRattle compiles the release from the same Rust sources that Cargo builds for development.
+The engine builds its own command lists for the card and launches them through the
+[G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK), without a graph compiler.
 
 | Part | Where | What |
 |---|---|---|
-| Verified core | `gaudium/verified/*.bend` | Decision logic written in [Bend 2](https://github.com/bendlang/bend) with proved `law`s: device and recipe lifecycles, KV-cache and HBM accounting, token / context budgets, tensor bounds, request routing. Proofs are checked at `cargo build` time and erased; the functions are emitted as plain Rust. |
-| Rust shell | `gaudium/src/` | SynapseAI FFI, tensor buffers, Safetensors and GGUF loading (host dequantisation of the GGUF block types), tokenizer, chat templates, sampling, the HTTP server and CLI. No crates beyond the Rust standard library at run time. |
-| Device kernels | `kernels/` | TPC-C kernels (compiled with `tpc-clang`) and the Synapse Graph Compiler glue plugins. |
-| Web UI | `ui/` | A self-contained browser UI served by `gaudium --serve`. |
+| Engine, server and command line | `gaudium/src/` | Model families, scheduling, sampling, speculative decoding, the HTTP server and the CLI |
+| Shared crates | `gaudium/{both,snapshot,files,text,base,pictures,video,card}/` | Processes, file formats, tokenizers and grammars, memory plans, media, card access. No crates from outside the project at run time except the SDK |
+| OpenRattle parts | `gaudium/rattle/` | Parsers and safety decisions with proofs. The proofs cover these modules, not the linked program ([details](docs/rattle.md)) |
+| Card programs | `kernels/` | TPC kernels in C and assembly, compiled with `tpc-clang` |
+| Web UI | `ui/` | A self-contained browser UI served by `gaudium --serve` |
 
-`rusty-bends-build/` is a copy of the RustyBends build crate (a build dependency only, so
-nothing of Bend reaches the binary). Proved laws are locked in `gaudium/rusty-bends.lock`
-so that a later change cannot quietly weaken one.
+Assembly is used where a measurement showed that it is faster. The
+[project layout](AGENTS.md#project-layout) in the contributor guide says where each kind of work belongs.
+Earlier decision logic was proved in Bend 2 (`gaudium/verified/`, `rusty-bends-build/`). That work is
+paused, and the default build uses a checked-in copy of its functions.
 
 ## Releases
 
@@ -137,28 +140,23 @@ You need:
   Install it from [Intel's package repository](https://vault.habana.ai/) (`habanalabs-dkms`,
   `habanalabs-firmware`, `habanalabs-graph`, `habanalabs-tools`; tested with 1.24). Its license
   does not allow redistribution, so Gaudium does not include any of it.
-- Rust (stable) and [Bend 2](https://github.com/bendlang/bend) at the version in
-  `gaudium/bend.pin` (looked up at `~/.bend/bin/bend`, or set `BEND_BIN`).
-- Lean (via `~/.elan/bin` or `PATH`), so the build also kernel-checks every proof. The
-  commands below use `BEND_VERDICT=require`, which fails without Lean; on a host without
-  it, leave `BEND_VERDICT` unset (proofs are then only type-checked, with a warning) or set
-  it to `off`.
+- Rust (stable). [Bend 2](https://github.com/bendlang/bend) and Lean are needed only for the optional
+  `rusty-bends` feature, which is paused.
 
 ```bash
-# Kernels and glue plugins (on the Gaudi host, needs the Intel Gaudi SDK)
+# Kernels (on the Gaudi host, needs the Intel Gaudi SDK)
 make -C kernels -j"$(nproc)"
 
-# Engine: checks every Bend law (needs Lean with BEND_VERDICT=require), then builds
+# Engine
 cd gaudium
-BEND_VERDICT=require cargo build --release --features release
+cargo build --release --features release
 cargo test
 
 # Web UI tests
 cd ../ui && node --test test/
 ```
 
-The verified core and the Rust tests build and run without a Gaudi card; only running a
-model needs one.
+The engine and its tests build and run without a Gaudi card. Only running a model needs one.
 
 This is the build for development. A release is built with OpenRattle by `packaging/engine.py build`, and
 `--builder cargo` gives the build above ([`docs/releasing.md`](docs/releasing.md)). For the compiler and the
