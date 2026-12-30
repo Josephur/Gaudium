@@ -280,7 +280,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     jobs.start(registration
       ? { target:registration.id, label:registration.id, disabled:0, instance:catalog.instance, register:registration, edits:{} }
       : { target:row.id, label, disabled, instance:catalog.instance,
-        head:changeHead ? name : '', create:changeHead && create, context:changeContext || changeRoom ? context.value : 0, 
+        head:changeHead ? name : '', create:changeHead && create, context:changeContext || changeRoom ? context.value : 0,
         room:changeRoom ? room.room : null,
         formats:changeFormats ? wanted : null,
         earlier:!(changeHead || changeContext || changeRoom || changeFormats) ? null : { context:row.context, formats:row.formats || null, head:current?.name || '', disabled:row.disabled || 0,
