@@ -19,6 +19,7 @@ pub mod heap_meter;
 pub mod host_clock;
 pub mod hostmem;
 pub mod hw_block;
+pub mod log_behind;
 pub mod logit_row;
 pub mod own_files;
 pub mod prefix_park;

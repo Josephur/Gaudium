@@ -488,31 +488,12 @@ struct Engine {
 /// The opt-in generation backend. Keep the program set private to the same
 /// address space and card grant as the uploaded model.
 pub fn load(cfg: &EngineConfig, h6: &Path, resume: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
-    load_with_options(cfg, h6, resume, super::Options::default())
+    load_with_profile(cfg, h6, resume, super::Options::default(), None, None)
 }
 
-/// Load one checked owner with explicit reader and scheduling choices.
-pub fn load_with_options(
-    cfg: &EngineConfig,
-    h6: &Path,
-    resume: Option<&Path>,
-    options: super::Options,
-) -> Reply<Box<dyn GenEngine>> {
-    load_with_readout(cfg, h6, resume, options, None)
-}
-
-/// Optionally export one token-program request for a separate V5 process.
-pub fn load_with_readout(
-    cfg: &EngineConfig,
-    h6: &Path,
-    resume: Option<&Path>,
-    options: super::Options,
-    readout: Option<&Path>,
-) -> Reply<Box<dyn GenEngine>> {
-    load_with_profile(cfg, h6, resume, options, readout, None)
-}
-
-/// A private NIC deployment alone enables read-only discovery. Taps opt in separately.
+/// Loads one checked owner with explicit reader and scheduling choices. `readout`: export one
+/// token-program request for a separate V5 process. A private NIC deployment (`nic`) alone enables
+/// read-only discovery. Taps opt in separately.
 pub fn load_with_profile(
     cfg: &EngineConfig,
     h6: &Path,
@@ -621,9 +602,6 @@ pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, settle: bool) -
     } else {
         cfg
     };
-    if cfg.q4_step_prefill {
-        return Err("--q4-step-prefill requires Wave MME".into());
-    }
     if cfg.q4_resume_prefill.is_some() && resume.is_some() {
         return Err("give a single prefill archive to restore".into());
     }

@@ -27,15 +27,11 @@ pub fn recipe_chunks(need: u64, max: u64) -> u64 {
 }
 
 /// Every chunk count a context of `max` chunks has recipes for, rising.
-pub fn recipe_chunk_counts(max: u64) -> Vec<u64> {
+#[cfg(test)]
+fn recipe_chunk_counts(max: u64) -> Vec<u64> {
     let mut v: Vec<u64> = (1..=max).map(|need| recipe_chunks(need, max)).collect();
     v.dedup();
     v
-}
-
-/// The largest of [`recipe_chunk_counts`] that is at most `limit` (0: none).
-pub fn recipe_chunks_within(limit: u64, max: u64) -> u64 {
-    recipe_chunk_counts(max).into_iter().take_while(|&n| n <= limit).last().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -83,15 +79,5 @@ mod tests {
                 assert!(!v.iter().any(|&m| m >= need && m < n), "need {need} of {max}: {n}");
             }
         }
-    }
-
-    #[test]
-    fn a_limit_takes_the_largest_count_below_it() {
-        assert_eq!(recipe_chunks_within(0, 64), 0);
-        assert_eq!(recipe_chunks_within(10, 64), 10);
-        assert_eq!(recipe_chunks_within(99, 64), 64);
-        assert_eq!(recipe_chunks_within(71, 245), 68);
-        assert_eq!(recipe_chunks_within(244, 245), 240);
-        assert_eq!(recipe_chunks_within(245, 245), 245);
     }
 }

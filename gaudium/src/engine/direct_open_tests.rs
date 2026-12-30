@@ -583,10 +583,6 @@ fn deferred_gguf_qwen_mtp_kv_calibrate_and_retired_step_fail_closed() {
     let mut kv_cal = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
     kv_cal.kv_calibrate = true;
     assert!(DirectLoad::with_h6(&h6).preflight(&kv_cal).unwrap_err().contains("#785"));
-
-    let mut step = EngineConfig::new(q3_dir, root.path().join("kernels"));
-    step.q4_step_prefill = true;
-    assert!(DirectLoad::with_h6(&h6).preflight(&step).unwrap_err().contains("retired"));
 }
 
 #[test]
@@ -601,11 +597,7 @@ fn specializations_and_options_are_never_silently_dropped() {
     fs::write(q3_dir.join("config.json"), qwen3_dense_json(false)).unwrap();
     let base_q3 = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
 
-    // Wave-only options fail closed.
-    let mut wave_opt = base_q3.clone();
-    wave_opt.prefill = Some("tile=512".into());
-    assert!(DirectLoad::with_h6(&h6).preflight(&wave_opt).unwrap_err().contains("--prefill"));
-
+    // Options no Direct engine has fail closed.
     let mut moe_cache = base_q3.clone();
     moe_cache.moe_cache_mb = 256;
     assert!(DirectLoad::with_h6(&h6).preflight(&moe_cache).unwrap_err().contains("--moe-cache-mb"));
@@ -1252,6 +1244,9 @@ fn scales_are_measured_on_the_images_of_the_worker() {
             .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
             .env_remove("GAUDIUM_FP8_ACT")
             .env_remove("GAUDIUM_CARDS")
+            .env_remove("GAUDI_CARD_OWNER")
+            .env_remove("GAUDI_CARDLOCK_DIR")
+            .env("HABANA_VISIBLE_DEVICES", "")
             .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
             .env_remove("GAUDIUM_DIRECT_STOCK_CONFIG")
             .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
@@ -1307,6 +1302,299 @@ fn scales_are_measured_on_the_images_of_the_worker() {
         assert_eq!(started_on(None), own, "{family}");
         std::env::remove_var("GAUDIUM_DIRECT_STOCK_CONFIG");
         std::env::remove_var("GAUDIUM_DIRECT_ROUTED_PROFILE");
+    }
+}
+
+/// Machine-independent check that every admitted first-load FP8 configuration spawns exactly one
+/// `--fp8-calibrate` child with the matching Direct family flag and model path, regardless of
+/// whether the host has a card, built kernel objects, or pinned firmware profiles.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn admitted_first_loads_spawn_one_calibration_child_with_family_flag() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("GAUDIUM_DIRECT_STOCK_CONFIG", None),
+        ("GAUDIUM_DIRECT_ROUTED_PROFILE", None),
+    ]);
+    let root = TempDir::new("calib-spawn");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let log = root.path().join("started");
+    let recorder = root.path().join("recorder.sh");
+    fs::write(&recorder, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 7\n", log.display())).unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (family, json, precision, flag) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8, "--q3-direct"),
+        ("q35", qwen35_dense_json().to_string(), WeightPrecision::Fp8, "--q3-direct"),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All, "--q4-direct"),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8, "--mg-direct"),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8, "--g4-direct"),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir.clone(), root.path().join("missing-kernels"));
+        cfg.precision = precision;
+        DirectLoad::with_h6(&h6)
+            .preflight(&cfg)
+            .unwrap_or_else(|e| panic!("{family}: admitted load must pass preflight: {e}"));
+        let _ = fs::remove_file(&log);
+        let err = crate::engine::first_scales::ensure_by(&cfg, &h6, None, false, || {
+            Ok(gaudium_base::process::Command::new(&recorder))
+        })
+        .unwrap_err();
+        assert!(err.contains("calibration") && err.contains("did not finish"), "{family}: {err}");
+        let started: Vec<String> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(started.len(), 1, "{family}: {started:?}");
+        assert!(
+            started[0].starts_with("--fp8-calibrate") && started[0].contains(flag),
+            "{family}: {started:?}"
+        );
+        assert!(started[0].contains(dir.to_str().unwrap()), "{family}: {started:?}");
+    }
+}
+
+/// Machine-independent check that a spawned `--fp8-calibrate` child process does not inherit parent
+/// drafter environment variables (for both 1-lane and multi-lane Qwen4 DFlash2 loads).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn first_load_calibration_child_strips_parent_drafter_env() {
+    use std::os::unix::fs::PermissionsExt;
+    const ALONE: &str = "TEST_CALIBRATION_STRIPS_DRAFTER_ENV";
+    if std::env::var_os(ALONE).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(ALONE, "1")
+            .env("GAUDIUM_DRAFT_FP8", "0")
+            .env("GAUDIUM_DRAFT_HEAD_FP8", "bf16")
+            .env_remove("GAUDIUM_DRAFT_FP8_ACT")
+            .env_remove("GAUDIUM_DRAFT_VOCAB")
+            .env_remove("GAUDIUM_DRAFT_RING")
+            .env_remove("GAUDIUM_MTP_GATE")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("GAUDI_CARD_OWNER")
+            .env_remove("GAUDI_CARDLOCK_DIR")
+            .env("HABANA_VISIBLE_DEVICES", "")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_DIRECT_STOCK_CONFIG")
+            .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{run:?}"
+        );
+        return;
+    }
+
+    let root = TempDir::new("calib-strip-drafter-env");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let q4 = root.path().join("q4");
+    fs::create_dir_all(&q4).unwrap();
+    fs::write(q4.join("config.json"), qwen4_moe_json()).unwrap();
+    let q4_draft = qwen4_dflash2_dir(&root, "q4-dflash2");
+
+    let log = root.path().join("started");
+    let env_log = root.path().join("started.env");
+    let recorder = root.path().join("recorder.sh");
+    fs::write(
+        &recorder,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'GAUDIUM_DRAFT_FP8=%s|GAUDIUM_DRAFT_HEAD_FP8=%s|GAUDIUM_DRAFT_FP8_ACT=%s|GAUDIUM_DRAFT_VOCAB=%s|GAUDIUM_DRAFT_RING=%s|GAUDIUM_MTP_GATE=%s\\n' \"$GAUDIUM_DRAFT_FP8\" \"$GAUDIUM_DRAFT_HEAD_FP8\" \"$GAUDIUM_DRAFT_FP8_ACT\" \"$GAUDIUM_DRAFT_VOCAB\" \"$GAUDIUM_DRAFT_RING\" \"$GAUDIUM_MTP_GATE\" >> '{}'\nexit 7\n",
+            log.display(),
+            env_log.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for lanes in [1u64, 2] {
+        // Construct and admit with parent BF16 drafter env vars active.
+        std::env::remove_var("GAUDIUM_DRAFT_FP8_ACT");
+        std::env::remove_var("GAUDIUM_DRAFT_VOCAB");
+        std::env::remove_var("GAUDIUM_DRAFT_RING");
+        std::env::remove_var("GAUDIUM_MTP_GATE");
+        let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
+        assert_eq!(cfg.step.draft_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        cfg.lanes = lanes;
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: q4_draft.clone() },
+            draft_k: vec![],
+        });
+        DirectLoad::with_h6(&h6)
+            .preflight(&cfg)
+            .unwrap_or_else(|e| panic!("lanes={lanes}: admitted load must pass preflight: {e}"));
+
+        // Set every remaining drafter env var before spawning the calibration child so the child
+        // process proves all six are cleared.
+        std::env::set_var("GAUDIUM_DRAFT_FP8_ACT", "/tmp/unused-draft-act.txt");
+        std::env::set_var("GAUDIUM_DRAFT_VOCAB", "8192");
+        std::env::set_var("GAUDIUM_DRAFT_RING", "1");
+        std::env::set_var("GAUDIUM_MTP_GATE", "1");
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(&env_log);
+        let err = crate::engine::first_scales::ensure_by(&cfg, &h6, None, false, || {
+            Ok(gaudium_base::process::Command::new(&recorder))
+        })
+        .unwrap_err();
+        assert!(err.contains("calibration") && err.contains("did not finish"), "lanes={lanes}: {err}");
+        let started: Vec<String> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(started.len(), 1, "lanes={lanes}: {started:?}");
+        assert!(
+            started[0].starts_with("--fp8-calibrate") && started[0].contains("--q4-direct"),
+            "lanes={lanes}: {started:?}"
+        );
+        let envs: Vec<String> = fs::read_to_string(&env_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            envs,
+            vec!["GAUDIUM_DRAFT_FP8=|GAUDIUM_DRAFT_HEAD_FP8=|GAUDIUM_DRAFT_FP8_ACT=|GAUDIUM_DRAFT_VOCAB=|GAUDIUM_DRAFT_RING=|GAUDIUM_MTP_GATE="],
+            "lanes={lanes}: calibration child inherited parent drafter env: {envs:?}"
+        );
+    }
+}
+
+/// Machine-independent check through `DirectLoad::prepare` under synthetic HBM (no real control
+/// node opened): deleting either the kernel-object room check or the in-process firmware check
+/// fails on every host (cardless or with a card), without starting a calibration or creating its
+/// table directory.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic_hbm() {
+    const ALONE: &str = "TEST_PREPARE_GATES_SYNTHETIC_HBM";
+    if std::env::var_os(ALONE).is_none() {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", std::thread::current().name().unwrap()])
+            .env(ALONE, "1")
+            .env("HABANA_VISIBLE_DEVICES", "");
+        for var in [
+            "SCAL_CFG_OVERRIDE_PATH",
+            "HABANA_SCAL_BIN_PATH",
+            "HABANA_SCAL_DEBUG_BIN_PATH",
+            "GAUDIUM_DIRECT_STOCK_CONFIG",
+            "GAUDIUM_DIRECT_ROUTED_PROFILE",
+            "GAUDIUM_FP8_ACT",
+            "GAUDIUM_CARDS",
+            "GAUDIUM_CARD_CONTROL",
+            "GAUDI_CARD_ACCEL_INDEX",
+            "GAUDI_CARD_OWNER",
+            "GAUDI_CARDLOCK_DIR",
+            "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT",
+            "GAUDIUM_DRAFT_FP8",
+            "GAUDIUM_DRAFT_HEAD_FP8",
+            "GAUDIUM_DRAFT_FP8_ACT",
+            "GAUDIUM_DRAFT_VOCAB",
+            "GAUDIUM_DRAFT_RING",
+            "GAUDIUM_MTP_GATE",
+        ] {
+            run.env_remove(var);
+        }
+        let out = run.output().unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+
+    use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+    let root = TempDir::new("prepare-gates");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let load = DirectLoad::with_h6(&h6);
+    let synth_card = || {
+        TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        )
+    };
+
+    // Dense families pass admission and synthetic HBM room checks, then fail closed at the
+    // in-process firmware gate (`SCAL_CFG_OVERRIDE_PATH` -> `stock-sram.json`) with no table dir.
+    for (family, json) in [
+        ("q3", qwen3_dense_json(false)),
+        ("q35", qwen35_dense_json().to_string()),
+        ("mg", muse_glimmer_json()),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("missing-kernels"));
+        cfg.precision = WeightPrecision::Fp8;
+        let table_dir = crate::engine::fp8_pack::act_path_of(&cfg).parent().unwrap().to_path_buf();
+        load.preflight(&cfg)
+            .unwrap_or_else(|e| panic!("{family}: admitted load must pass preflight: {e}"));
+        let err = with_test_probes(synth_card(), || {
+            load.prepare(&cfg).err().expect("missing stock-sram.json must fail prepare")
+        });
+        assert!(
+            err.contains("so its activation scales are not measured either")
+                && err.contains("SCAL_CFG_OVERRIDE_PATH"),
+            "{family}: expected firmware gate refusal, got: {err}"
+        );
+        assert!(!table_dir.exists(), "{family}: prepare created table directory before firmware gate");
+    }
+
+    // Qwen4 1-lane K=0 and 1/2-lane DFlash2 pass admission and synthetic HBM discovery, then fail
+    // closed at the missing kernel object gate with no table directory created.
+    let q4 = root.path().join("q4");
+    fs::create_dir_all(&q4).unwrap();
+    fs::write(q4.join("config.json"), qwen4_moe_json()).unwrap();
+    let q4_draft = qwen4_dflash2_dir(&root, "q4-dflash2");
+
+    let mut q4_k0 = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
+    q4_k0.precision = WeightPrecision::Fp8All;
+    let table_dir = crate::engine::fp8_pack::act_path_of(&q4_k0).parent().unwrap().to_path_buf();
+    load.preflight(&q4_k0).unwrap();
+    let err = with_test_probes(synth_card(), || {
+        load.prepare(&q4_k0).err().expect("missing Qwen4 kernel must fail prepare")
+    });
+    assert!(err.contains("direct_embedp_gaudi2.o"), "q4 K=0: {err}");
+    assert!(!table_dir.exists(), "q4 K=0: prepare created table directory before kernel gate");
+
+    std::env::set_var("GAUDIUM_DRAFT_FP8", "0");
+    std::env::set_var("GAUDIUM_DRAFT_HEAD_FP8", "bf16");
+    for lanes in [1u64, 2] {
+        let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
+        assert_eq!(cfg.step.draft_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        cfg.lanes = lanes;
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: q4_draft.clone() },
+            draft_k: vec![],
+        });
+        load.preflight(&cfg)
+            .unwrap_or_else(|e| panic!("q4 dflash2 lanes={lanes} preflight failed: {e}"));
+        let err = with_test_probes(synth_card(), || {
+            load.prepare(&cfg).err().expect("missing Qwen4 taps kernel must fail prepare")
+        });
+        assert!(
+            err.contains("direct_q4_taps_gaudi2.o")
+                && !err.contains("a drafter precision needs a drafter"),
+            "q4 dflash2 lanes={lanes}: {err}"
+        );
+        assert!(
+            !table_dir.exists(),
+            "q4 dflash2 lanes={lanes}: prepare created table directory before kernel gate"
+        );
     }
 }
 
@@ -2573,11 +2861,6 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
     q4_beside.draft_beside = Some(root.path().join("other-drafter"));
     let err = load.preflight(&q4_beside).unwrap_err();
     assert!(err.contains("--draft-beside"), "q4 draft_beside: {err}");
-    let mut q4_step = EngineConfig::new(q4, root.path().join("kernels"));
-    q4_step.lanes = 2;
-    q4_step.q4_step_prefill = true;
-    let err = load.preflight(&q4_step).unwrap_err();
-    assert!(err.contains("--q4-step-prefill"), "q4_step_prefill: {err}");
 }
 
 /// Multi-lane Qwen4 Direct batch workers do not transmit `--profile-steps` and must refuse

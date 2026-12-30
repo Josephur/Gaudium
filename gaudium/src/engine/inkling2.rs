@@ -100,28 +100,9 @@ pub fn tap_model(spec: &ModelSpec, kv_fp8: bool) -> Result<crate::engine::insigh
 pub const IK_RO_MAX_NE: u64 = 512;
 pub const IK_RO_MAX_K: u64 = 12;
 
-/// Whether `GAUDIUM_IK_STEP_PREFILL=1` is enabled in the environment.
-pub fn step_prefill_from_env() -> bool {
-    std::env::var("GAUDIUM_IK_STEP_PREFILL").is_ok_and(|v| v == "1")
-}
-
-/// Parses `GAUDIUM_IK_VERIFY_CHECK` (`2..=64`), returning `0` when unset or out of range.
-pub fn verify_check_from_env() -> u64 {
-    std::env::var("GAUDIUM_IK_VERIFY_CHECK")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&t| t > 1 && t <= 64)
-        .unwrap_or(0)
-}
-
 /// Returns `GAUDIUM_IK_DUMP` if set in the environment.
 pub fn dump_dir_from_env() -> Option<std::path::PathBuf> {
     std::env::var_os("GAUDIUM_IK_DUMP").map(std::path::PathBuf::from)
-}
-
-/// Returns `GAUDIUM_IK_MTP_DUMP` if set in the environment.
-pub fn mtp_dump_dir_from_env() -> Option<std::path::PathBuf> {
-    std::env::var_os("GAUDIUM_IK_MTP_DUMP").map(std::path::PathBuf::from)
 }
 
 /// Whether `spec`'s MoE dimensions fit the Inkling 2 routed expert kernels and fit in u64 pools.

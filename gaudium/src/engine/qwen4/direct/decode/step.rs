@@ -572,7 +572,7 @@ impl Model<'_> {
             report.tokens_per_launch = 1.;
             if self.verbose {
                 let ms = |d: Duration| d.as_secs_f64() * 1000. / steps;
-                eprintln!(
+                crate::log_behind!(
                     "[gaudium] Direct-SCAL per decode row: sequence {:.4} ms, summed submit-to-drain {:.4} ms, doorbells {:.5} ms, {} programs, {} routed WDs per ARC",
                     ms(decode.elapsed),
                     ms(decode.drain),

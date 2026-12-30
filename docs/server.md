@@ -288,7 +288,7 @@ the clock; the reply's `gaudium.sampling.seed` names it, so a run can be repeate
 no token limit may generate to the end of the served context. The tokens that file lists under
 `suppress_tokens` are never emitted by a Direct engine, whatever the request's `logit_bias` says:
 Gemma 4 masks them on the card, the others ban them in the request's pick, with the same tokens at
-K = 0 and with a drafter. The graph engines do not read the list.
+K = 0 and with a drafter.
 
 A sampler field no engine can sample with is a 400 that names the field and its range, for every model,
 before the request takes a lane: `temperature` is 0 (greedy) or above, `top_p` and `min_p` are from 0 to 1.
@@ -452,11 +452,8 @@ Direct Gemma 4 and Direct Muse Glimmer keep their drafters too, on one lane or s
 rows in order, hand each to the request's own picker (the server's, across a worker process's
 socket) and stop the block at the first draft that differs. A request on one Direct lane that asks
 for log probabilities is read the same way and keeps the drafter; each emitted row is scored once.
-Every other engine decodes such requests at K = 0. Gemma 4 and Inkling 2 on the graph engine, served
-one request at a time, read every row back and pick with the same per-position pick. In lanes they
-run such a request in the lanes' batched K = 0 steps, which keep one logits row per slot: the host
-reads its slot's row and picks with the request's own picker (the other slots of the step are
-unaffected); a pick that fails (a grammar with no way on, a non-finite row) ends only that request.
+Every other engine decodes such requests at K = 0. A pick that fails (a grammar with no way on, a
+non-finite row) ends only that request.
 Muse Glimmer batched lanes pick on
 the server per lane. Teacher forcing (`force_tokens`) with penalties, a grammar or sampled log
 probabilities is refused there (400). Strict tools are held to their schemas in the form each model
@@ -494,8 +491,6 @@ Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding. The
 A sampled request on the greedy-only path uses `0`. Constraints and penalties
 and log probabilities keep the Direct DFlash2 label (section 7.3); forced
 tokens on the Direct DFlash2 worker select `0`.
-(The legacy `--mme-buckets-v2` Wave MME bucket control is retired on Direct;
-see [g2cfirm.md](g2cfirm.md#wave-mme-and-nic) for the historical Wave row budget.)
 
 Under `--serve`, `--draft-k` sets the widths of DSpine drafters. Omit it
 when serving only MTP, DFlash2 or assistant models. Server startup rejects

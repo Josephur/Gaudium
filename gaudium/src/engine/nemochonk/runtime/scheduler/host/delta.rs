@@ -218,7 +218,7 @@ impl Pull {
         s.parent_read_passes = parent_read_passes;
         let drops = s.dropped_writes;
         drop(s);
-        eprintln!("[gaudium] NemoChonk capture capture_total_rows={pos} capture_delta_rows={} capture_reused_base_rows={base} capture_d2h_ms={ms:.6} capture_d2h_gbps={rate:.6} parent_read_bytes={parent_read_bytes} parent_read_passes={parent_read_passes} dropped_writes={drops}", pos-base);
+        crate::log_behind!("[gaudium] NemoChonk capture capture_total_rows={pos} capture_delta_rows={} capture_reused_base_rows={base} capture_d2h_ms={ms:.6} capture_d2h_gbps={rate:.6} parent_read_bytes={parent_read_bytes} parent_read_passes={parent_read_passes} dropped_writes={drops}", pos-base);
     }
 }
 

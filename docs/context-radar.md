@@ -11,17 +11,16 @@ On Direct-SCAL the radar is a feature of the engine, not of a model: see
 [On Direct-SCAL](#on-direct-scal). For Qwen4 Direct, follow the [NIC
 profile and active readout
 example](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). It uses
-the Reports token schedule and adds synchronous work. For Wave, use
-the process flags below.
+the Reports token schedule and adds synchronous work.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --context-radar --serve ...
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --context-radar --generate ...   # prints a summary per request
+gaudium --context-radar --serve --model <dir> --direct-nic <profile dir> ...
+gaudium --context-radar --generate --model <dir> --direct-nic <profile dir> ...   # prints a summary per request
 ```
 
 | Option | Meaning |
 |---|---|
-| `--context-radar` | turn the radar on (needs `--nic-firmware`); taken before the mode |
+| `--context-radar` | turn the radar on (needs `--direct-nic`, or `--q4-direct-nic` for Qwen4); taken before the mode |
 | `--context-radar-layer <l>` | the full-attention layer the radar reads (default: the one nearest four fifths of the depth) |
 
 ## What the scores are, and what they are not
@@ -79,87 +78,43 @@ the hottest in one step, and fell behind the first chunks of the context as the 
 
 ## How it works
 
-- **No compiled graph changes.** The keys are read from the layer's key cache, and the queries from the
-  attention layer's query block (`L<l>_qb`), a tensor every decode step already writes into its own buffer.
-  The engine gives that tensor three more buffers and has the steps write the four in turn, so a step's
-  queries stay readable while the next steps run (the fast decode loops launch a step two ahead of the one
-  they collect). Recipes and their cache entries are those of an engine without the flag, with two
-  exceptions, both batched lane steps (`--parallel` above 1) that hold the tapped tensors inside the
-  compiled graph:
-  - Inkling 2's keeps its query blocks there, so with a NIC-core feature on that step keeps the tapped
-    tensors in buffers of their own and was compiled as a recipe of its own on historical Wave builds
-    (its name ends in `_NC` and the tapped tensors, e.g. `_NCq35o47`; `--build-cache` is retired on
-    Direct, where engines compile no Synapse recipes).
-  - Gemma 4's hold their layer rows and query blocks in workspace that the compiler reuses, so with a
-    feature on they keep the tapped ones (`L<l>_out`, `s<j>_L<l>_qb`) in device memory of their own, which
-    is planned and reported like every other lane buffer. On historical Wave builds those steps were
-    separate recipes; Direct engines compile no Synapse recipes and require `--direct-nic` without
-    `--build-cache`.
-
-  The tokens stay those of the run without the flag.
-- **Every buffer a core reads in one go lies in one address window.** A core reads a summary buffer and a
-  step's query block through one window setting, and its firmware refuses a range that crosses a window's
-  end (256 MiB apart). The allocator decides where a buffer lands, so the plan gives each of these buffers
-  twice its bytes and the engine places the buffer in that room once it knows the address: at the start, or
-  in the second half when the start would cross a window's end. The placed range is checked at load, and a
-  buffer that cannot be placed (one longer than half a window) fails the load with a message. At a 256K
-  context the query blocks are 12.6 MiB (verify steps) and 0.8 MiB (single-row steps): four buffers of twice
-  that each, about 107 MiB in all, of which 13 MiB were there without the radar.
+- **The model computes nothing more.** The keys are read from the layer's key cache, and the queries from the
+  attention layer's query block (`L<l>_qb`), which the step keeps until it has been read. With one lane the core
+  scores the rows in place, or a copy of them while the next step already runs. With several lanes a step copies
+  the rows the readers need to the next slot of a ring and goes on. The tokens stay those of the run without the
+  flag.
+- **Everything a core reads in one go lies in one address window** (256 MiB). The summaries, the probes' rows and
+  the copies share one workspace, planned with the load at twice its bytes, so that it can be placed inside one
+  window wherever the allocator puts it.
 - **Summaries.** The context is cut into chunks of 32 to 4096 positions: the smallest size that covers the
   served context of every lane with at most 1024 chunks in all (32 up to a 32K context, 256 at 256K, 1024 at
-  1M; two lanes of 1M take 2048, three or four 4096). In a summary of more than 1024 positions the core
-  decodes every element one bit coarser per doubling, so that its 32-bit sums cannot overflow. Whenever the
+  1M). A context that needs longer chunks for its lanes (two lanes of 1M) goes without the radar: a chunk of more
+  than 1024 positions is not built on Direct. Whenever the
   prefill has synchronised with the card (after its tiles in flight, and after each single tile), and after
   each decode step, the core sums the keys of every chunk that is complete by then. A summary is one signed
   byte per key element with one exponent per kv head; the summary buffer (about 1 MiB at 256K) is in the
   memory plan. Summaries are kept from one request to the next for the chunks whose tokens are unchanged and
   lie before the first image; every request, also one that asks for no readout, tells the core where the new
   prompt departs from the old, and the core reads nothing of the key cache until the request has written it.
-- **Scores.** After a step is collected and its tokens are handed over, the engine sends the core the rows of
-  the tokens it handed over (none past the request's token limit or its end-of-text token); the core sums
-  their queries and writes one score per chunk. The engine never waits: the report is a channel send, and a
-  score set is dropped and counted when the launch that writes the step's buffer again had been made before
-  the core finished reading it: the engine numbers every launch before it submits it, and a launch cannot run
-  before it is made. (What the engine has collected would prove nothing: a step queued behind another starts
-  when that one ends on the card.)
-- **K/V element types.** BF16 keys and queries; FP8 (`--kv-cache fp8`): the engine hands the core the value
-  of each FP8 code; and packed 8-bit rows (`--kv-cache int8`): signed codes and one BF16 step per row. The
-  core multiplies each code with its row's step, which it reads from the steps' own buffer, and the engine
-  hands it the place of each channel, because a packed row keeps its channels in another order than the
-  queries. Another type is refused at load.
-- **The firmware image.** Chunks of more than 1024 positions and packed rows need an image built from this
-  tree: an image says what it can do in word `caps` of its control block. With an older one those two loads
-  go without the radar, or are refused (below), with a message that says which image is missing. Every other
-  load works with either.
+- **Scores.** After a step is collected, the core gets the rows of its accepted tokens, sums their queries and
+  writes one score per chunk. With several lanes no lane waits for a reader: one that falls behind loses that
+  readout, and a slot of the ring that was written again meanwhile is found by the count of copies (`nc_fresh`)
+  and dropped.
+- **K/V element types.** BF16 keys and queries, and FP8 (`--kv-cache fp8`): the engine hands the core the value
+  of each FP8 code. Another type is refused at load. (The firmware also reads packed 8-bit rows; Direct does not
+  offer them to it.)
 - **Lanes.** With `--parallel` above 1 the summary table is split evenly between the lanes: lane `j` owns
   chunks `j*per .. (j+1)*per` (`rd_lane_chunk` in `verified/insight_taps.bend`), the chunk size is chosen so
   that one lane's context fits in its share, and a lane's scores are read only from its own chunks. A lane's
   summaries are never mixed with another's, and a readout reaches only the request of the lane whose buffers
-  the core read. Every batched step of the lanes reports: the `K = 0` groups (on-card and host-picked
-  tokens), the speculative groups of every drafter (a step queued ahead included) and a lane's single-row
-  steps near the end of its context. A batched step holds every slot's hidden rows one slot after the other
-  (`it_next_row0`, proved equal to the step's packing `ln_pack_end`) and each slot's own query block
-  (`s<j>_L<l>_qb`; on Inkling 2 `s<j>_A<a>_qb`); a lane's report names only its slot's rows. Every launch of the lanes takes the next of
-  the four buffers in turn (`it_turn_slot`), so no four launches in a row write one, whichever lanes they
-  serve.
+  the core read.
   The firmware knows nothing of lanes: a score request names how many chunks to score from the table's
   start, so a lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk
   argument for the score request would save that work; not built).
-- **Where it runs.** Every engine whose step taps are described for the shared tap layer
-  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE), the Qwen4-MoE engine, the
-  Gemma 4 engine and the Inkling 2 engine (below). No family is pending today (a new one is described or
-  listed in `engine::insight::PENDING` with its issue, and
-  `tests/tap_contract.rs` fails for a family that is neither described nor listed there). Every decode loop
-  of one stream reports: greedy, host-sampled and on-card-sampled single steps, the pipelined greedy loop,
-  the chain verify of every drafter (DSpine, oracle, DFlash2, MTP, layer-skip), tree verify, prompt-lookup
-  rows and the single-row step near the end of a reply. On Inkling 2: the plain step, the enqueue-ahead
-  loop, the MTP chain verify (and the host-oracle drafter's), the single steps a speculative reply falls
-  back to near the end of its context, and the batched `K = 0` and MTP steps of the lanes. On Gemma 4: the plain loop (greedy, host-sampled,
-  on-card sampled), the enqueue-ahead loop, the chain verify of both drafters (the size's `-assistant`
-  drafter and the block drafter) for greedy and sampled requests, and the lanes' batched steps (`K = 0` and
-  speculative, a step queued ahead included). A model that cannot take it (a pending engine, a layer, head shape, K/V type or context the
-  firmware does not take) is never served with it silently missing (`it_use` in
-  `verified/insight_taps.bend`):
+- **Where it runs.** On every model family, with every drafter: each describes its step tensors for the shared tap
+  layer (`src/engine/insight/`), and `tests/tap_contract.rs` fails for one that does not. A model that cannot take
+  it (a layer, head shape, K/V type or context the firmware does not take) is never served with it silently
+  missing (`it_use` in `verified/insight_taps.bend`):
   - on a server of several models it loads with the radar off, and `/props` for that model says why
     (below); the Web UI shows the reason in place of the panel;
   - a process that serves that model alone (`--generate`, or a server of one model) refuses the load with
@@ -235,13 +190,6 @@ What the scores are on this architecture, and what the radar reads:
 
 ### Qwen4-MoE
 
-- **Its taps are made for the load that asks.** The Qwen4-MoE decode graphs hold a layer's query block
-  (`L<l>_qb`) and its output (`L<l>_R_out`) as compiler intermediates. A load with a feature on makes the
-  tapped ones persistent (`GraphBuilder::expose`): those recipes are other entries of the recipe cache, their
-  nodes unchanged, and the extra buffers are in the memory plan (the `step-taps` part). With every feature
-  off nothing is exposed: recipes, cache entries, tokens and speed are those of an engine without the flags
-  (on historical Wave builds `--build-cache` compiled the tapped recipes; on Direct no Synapse recipes are
-  compiled — pass `--q4-direct-nic` directly).
 - **Its default layer** is the attention layer nearest four fifths of the depth, as for every model (layer 31
   of the 35B-A3B); the DeltaNet layers keep no keys, and `--context-radar-layer` refuses one.
 - **The scores are of keys the layer may not have read.** Qwen4-MoE attention is sparse: an indexer picks

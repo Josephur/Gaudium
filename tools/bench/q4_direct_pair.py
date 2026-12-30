@@ -14,7 +14,43 @@ from pathlib import Path
 from statistics import median
 from typing import NamedTuple
 
-from q4_wave_gate import PROMPTS, REQUEST, SUMMARY, TRAFFIC, identity, one, require, tokens
+PROMPTS = (36, 173, 116, 127, 97, 80)
+# Rounded byte estimates from Qwen4 readout::{step,spec_step} for this exact
+# context, vocabulary, drafter and precision. No physical counter is implied.
+TRAFFIC = {
+    "bf16": {0: 6904477332, 1: 9966021694, 3: 13896880494, 7: 20928833869},
+    "hybrid-moe-fp8": {0: 5394210460, 1: 7484388422, 3: 9562631422, 7: 13224278676},
+    "fp8": {0: 4499348132, 1: 6589526094, 3: 8667769094, 7: 12329416348},
+}
+SUMMARY = (
+    r"^\[gaudium\] prefill: (\d+) tok in ([\d.]+) ms \([\d.]+ tok/s\) \| "
+    r"decode: (\d+) tok in ([\d.]+) ms \([\d.]+ tok/s, [\d.]+ ms/step\) \| eos=(true|false)$"
+)
+REQUEST = re.compile(r"^\[gaudium\] request (\d+): prompt_tokens=(\d+) sampling: greedy$", re.M)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def one(pattern, text, name):
+    hits = re.findall(pattern, text, re.M)
+    require(len(hits) == 1, f"expected one {name}, found {len(hits)}")
+    return hits[0]
+
+
+def tokens(text):
+    ids = json.loads(one(r"^TOKENS: (.*)$", text, "output ID list"))
+    require(isinstance(ids, list) and ids and all(type(x) is int and 0 <= x < 248320 for x in ids),
+            "invalid Qwen4 token IDs")
+    return ids
+
+
+def identity(reference, actual, label):
+    require(len(reference) == len(actual), f"{label} length {len(actual)}, expected {len(reference)}")
+    for pos, (a, b) in enumerate(zip(reference, actual)):
+        require(a == b, f"{label} differs at position {pos}")
 
 
 PLAN = re.compile(

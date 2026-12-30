@@ -4980,7 +4980,7 @@ impl ResidentModel {
         let out = self.session.download_range(self.hbm, self.layout.offset(out_span), bytes)?;
         let doses = vec![dose; rows];
         direct_steer::verify_rows_exact("mg-direct", &raw, &out, HIDDEN as usize, dir, &doses)?;
-        eprintln!("[mg-direct] STEER VERIFY OK layer={} rows={rows} dose={dose:.4} (0 mismatches)", st.layer);
+        crate::log_behind!("[mg-direct] STEER VERIFY OK layer={} rows={rows} dose={dose:.4} (0 mismatches)", st.layer);
         Ok(())
     }
 

@@ -205,7 +205,7 @@ reverse, with the same two passes per process. Each metric is the
 median of ten warm requests. Every recorded request reported zero
 compilation time. AL counts decoded tokens per verification cycle.
 GB/s uses the actual number of cycles at each width times the
-[logical bytes per cycle](../../../tools/bench/q4_wave_gate.py).
+[logical bytes per cycle](../../../tools/bench/q4_direct_pair.py).
 For an FP8 head on the FP8 target we used 6,081,960,022, 8,160,203,022
 and 11,821,850,276 bytes for K=1, 3 and 7 respectively. Deduplicated
 routing can reduce physical HBM reads, so peak share is an estimate.

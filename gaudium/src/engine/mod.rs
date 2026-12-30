@@ -504,10 +504,6 @@ pub trait GenEngine: Send {
         None
     }
 
-    /// Exclusive, idle engine only. A device error requires disposal before another request.
-    fn patch_weights(&mut self, _selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
-        Err(crate::weight_patch::LiveError::Rejected("live weight patches are unavailable on this engine".into()))
-    }
     fn spec(&self) -> &ModelSpec;
     fn max_ctx(&self) -> u64;
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.
@@ -580,12 +576,6 @@ pub trait GenEngine: Send {
         None
     }
 
-    /// Wall time of the device state reset that preceded the last request, in ms. It runs
-    /// before the prefill timer starts, so it is not part of the report's `ttft_ms`.
-    fn last_reset_ms(&self) -> f64 {
-        0.0
-    }
-
     /// Whether a fatal stream-drain failure poisoned this engine instance so it must be dropped.
     fn is_poisoned(&self) -> bool {
         false
@@ -619,10 +609,6 @@ pub trait GenEngine: Send {
     /// Releases per-request host vision embeddings once the request has finished (no-op for card
     /// vision or engines without vision).
     fn release_vision_embeddings(&mut self) {}
-    /// What the engine takes of audio when it was loaded with audio input (`None` otherwise).
-    fn audio_budget(&self) -> Option<gemma4::audio::AudioBudget> {
-        None
-    }
     /// Hands the audio clips of the NEXT `generate_cancellable` call to the engine, in prompt
     /// order (the prompt holds one expanded audio-placeholder run per clip).
     fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
@@ -644,15 +630,6 @@ pub trait GenEngine: Send {
     /// FP8 activation-scale table gathered by a calibration load (`EngineConfig::fp8_calibrate`):
     /// the running maxima over every prefill run so far. `None`: not a calibration load.
     fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
-        None
-    }
-    /// K/V calibration load (`EngineConfig::kv_calibrate`): reads the trunk's caches back after a
-    /// request whose prompt had `rows` positions and folds their per-head maxima in.
-    fn kv_measure(&mut self, _rows: u64) -> Result<(), String> {
-        Err("this engine has no K/V calibration pass".into())
-    }
-    /// The running K/V calibration of a calibration load (`None`: not one).
-    fn kv_calibration(&self) -> Option<crate::core::kv_cache::KvCalibration> {
         None
     }
     /// Prefix reuse across requests: the positions the engine keeps to resume a prefill from
@@ -731,14 +708,6 @@ pub struct MoeLanes {
     pub fp8_calibrate: bool,
     /// Drafter FP8 calibration is enabled (shares single-stream calibration state).
     pub draft_fp8_calibrate: bool,
-    /// `GAUDIUM_IK_STEP_PREFILL=1` debug path requested (runs single-stream step prefill).
-    pub step_prefill: bool,
-    /// `GAUDIUM_IK_VERIFY_CHECK` row width requested (`0` when disabled).
-    pub verify_check: u64,
-    /// `GAUDIUM_IK_DUMP` debug tensor dump directory configured.
-    pub dump_on: bool,
-    /// `GAUDIUM_IK_MTP_DUMP` debug drafter dump directory configured.
-    pub mtp_dump_on: bool,
     /// Configured drafter kind (`None` when K=0).
     pub draft_kind: Option<crate::verified::DraftKind>,
 }
@@ -780,10 +749,11 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             moe.asked,
             moe.fp8_calibrate,
             moe.draft_fp8_calibrate,
-            moe.step_prefill,
-            moe.verify_check,
-            moe.dump_on,
-            moe.mtp_dump_on,
+            // (no step-by-step prompt, no replayed verify rows, no dumps)
+            false,
+            0,
+            false,
+            false,
             moe.draft_kind.is_some(),
             moe.draft_kind.unwrap_or(crate::verified::DraftKind::DkOther),
             d,
@@ -903,15 +873,6 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
     crate::model_text::ModelText::open(model)
         .and_then(|t| t.spec())
         .map_err(|e| format!("load config.json: {e}"))
-}
-
-pub(crate) fn check_bucket_target(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
-    if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
-        && !mme_moe::bucket_target_allowed(spec, cfg.mixed_bucket_server)
-    {
-        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
-    }
-    Ok(())
 }
 
 /// Refuses `--rope-scaling yarn` for a model whose engine has no extended positions.
@@ -1104,6 +1065,7 @@ pub fn serve_direct_worker(arg: &str) -> Option<i32> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
     crate::signals::install();
+    let _log = crate::log_behind::starts();
     #[cfg(any(feature = "rattle", feature = "openrattle-native"))]
     crate::panic_guard::this_is_a_worker();
     direct_owner::tell_stoppable();
@@ -1207,22 +1169,6 @@ mod tests {
                 },
                 MoeLanes {
                     draft_fp8_calibrate: true,
-                    ..asked
-                },
-                MoeLanes {
-                    step_prefill: true,
-                    ..asked
-                },
-                MoeLanes {
-                    verify_check: 4,
-                    ..asked
-                },
-                MoeLanes {
-                    dump_on: true,
-                    ..asked
-                },
-                MoeLanes {
-                    mtp_dump_on: true,
                     ..asked
                 },
             ] {

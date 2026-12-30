@@ -360,7 +360,7 @@ impl McpProxy {
                         ))
                     }
                 };
-                eprintln!(
+                crate::log_behind!(
                     "[mcp-proxy] redirect {} {} -> {}",
                     head.status,
                     target.shown(),

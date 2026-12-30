@@ -147,6 +147,7 @@ pub(super) fn run_server_with_selection(
     selection: Option<direct::Selection>,
 ) -> Result<(), String> {
     super::say_build();
+    let _log = crate::log_behind::starts();
     struct WatchCleanup;
     impl Drop for WatchCleanup {
         fn drop(&mut self) {
@@ -160,7 +161,6 @@ pub(super) fn run_server_with_selection(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (cfg, images) = images::split(cfg)?;
     check_startup_drafters(&cfg)?;
-    check_bucket_targets(&cfg)?;
     fault_exit::check(&cfg)?;
     if let Some(dir) = &cfg.exit_on_card_fault {
         crate::engine::direct_restarts::keep_in(dir, cfg.port);
@@ -316,7 +316,6 @@ pub(super) fn run_server_with_selection(
         }
         let mut vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
-        // the graph engine of Gemma 4 reads images only
         let direct = comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id));
         if direct {
             crate::engine::settle_values(&mut spec, || engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx).0);
@@ -325,7 +324,7 @@ pub(super) fn run_server_with_selection(
             let apply = crate::steer::apply_status_for(spec.family, direct);
             if !apply.wired {
                 eprintln!(
-                    "[server] model '{}': --steer reads and reports only on this engine ({})",
+                    "[server] model '{}': --steer changes nothing on this engine ({})",
                     entry.id, apply.why
                 );
             }

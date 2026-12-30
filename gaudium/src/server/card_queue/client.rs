@@ -424,7 +424,7 @@ impl CardQueue {
             Ok(()) => {
                 g.stuck_reason = None;
                 if g.member.apply(CsEvent::CsEvReleased).unlock {
-                    eprintln!("[card] gave the card back ({why})");
+                    crate::log_behind!("[card] gave the card back ({why})");
                 }
             }
             Err(e) => {
@@ -565,7 +565,7 @@ impl CardQueue {
                 g.member.apply(CsEvent::CsEvGranted);
                 late_grant = true;
             }
-            eprintln!("[card] left the queue (no request waits for the card)");
+            crate::log_behind!("[card] left the queue (no request waits for the card)");
             changed = true;
         }
         let wants = wants_ticket(
@@ -583,7 +583,7 @@ impl CardQueue {
                             g.waiter = Some(c);
                             g.queued_since = Some(Instant::now());
                             g.view_at = None;
-                            eprintln!(
+                            crate::log_behind!(
                                 "[card] queued for the card ({} lane)",
                                 self.lane_with(g.tool_v2).name()
                             );
@@ -606,7 +606,7 @@ impl CardQueue {
                             g.last_beat = None;
                             g.error = None;
                             g.lost = false;
-                            eprintln!(
+                            crate::log_behind!(
                                 "[card] the queue granted the card after {:.1} s",
                                 g.queued_since.map_or(0.0, |t| t.elapsed().as_secs_f64())
                             );

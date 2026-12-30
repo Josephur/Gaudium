@@ -165,7 +165,7 @@ impl HostTier {
             });
             self.end_behind(&mut store, false);
         } else if self.verbose {
-            eprintln!("[cache-ram] a prompt of {} rows is not saved: host memory has no room for it", pc_boundary(upto, tile));
+            crate::log_behind!("[cache-ram] a prompt of {} rows is not saved: host memory has no room for it", pc_boundary(upto, tile));
         }
         store.settle();
         cache.publish(&store);
@@ -380,7 +380,7 @@ impl HostTier {
         let s = store.stats_mut();
         (s.saves, s.save_bytes, s.save_s) = (s.saves + 1, s.save_bytes + b.bytes, s.save_s + b.ms / 1e3);
         if self.verbose {
-            eprintln!(
+            crate::log_behind!(
                 "[cache-ram] saved into entry {} behind a request: {} rows, {} kept position(s); {:.1} MiB copied in {:.1} ms in all ({} reads of the card, {:.0} ms of thread time for checksums); the cache holds {:.2} of {:.2} GiB",
                 b.entry,
                 pc_boundary(store.tiles_of(b.entry), self.rows.tile()),
@@ -402,7 +402,7 @@ impl HostTier {
         b.parts.into_iter().flatten().for_each(|p| store.give_back(p.block));
         store.filled(b.entry, b.cap, b.upto);
         if self.verbose {
-            eprintln!("[cache-ram] entry {}: the save behind a request ended at row {} of {}: {why}", b.entry, pc_boundary(b.tiles, self.rows.tile()), pc_boundary(b.upto, self.rows.tile()));
+            crate::log_behind!("[cache-ram] entry {}: the save behind a request ended at row {} of {}: {why}", b.entry, pc_boundary(b.tiles, self.rows.tile()), pc_boundary(b.upto, self.rows.tile()));
         }
     }
 
@@ -447,7 +447,7 @@ impl HostTier {
         let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
         store.stats_mut().dropped_states += gone as u64;
         if self.verbose {
-            eprintln!("[cache-ram] entry {entry}: {gone} older kept position(s) given up, their place on the card is needed before they were copied ({} in all)", store.stats().dropped_states);
+            crate::log_behind!("[cache-ram] entry {entry}: {gone} older kept position(s) given up, their place on the card is needed before they were copied ({} in all)", store.stats().dropped_states);
         }
         self.end_behind(&mut store, false);
         store.settle();

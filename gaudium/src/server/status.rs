@@ -836,22 +836,12 @@ impl AppState {
 
     pub(super) fn offers_ghosts(&self, idx: usize) -> bool {
         self.cfg.ghost_drafts
-            && (if self.is_direct(idx) {
-                true
-            } else {
-                // a graph-path engine whose speculative steps report no drafts offers none
-                crate::engine::option_support::honours(
-                    self.models[idx].spec.family,
-                    crate::engine::option_support::LoadOption::GhostDrafts,
-                )
-                .is_ok()
-            })
-            && (!self.is_direct(idx)
-                || self.run_facts(idx).drafter.is_some()
-                    && self
-                        .comparison
-                        .as_ref()
-                        .is_some_and(|c| c.preview_worker(&self.models[idx].id)))
+            && self.is_direct(idx)
+            && self.run_facts(idx).drafter.is_some()
+            && self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.preview_worker(&self.models[idx].id))
     }
 
     pub(super) fn props_json(&self, idx: usize, include_router: bool) -> String {
@@ -993,19 +983,12 @@ impl AppState {
         }
         // the host-RAM tier: what it holds for every model (null: off), and the resident
         // engine's measured rates while this model is on the card
-        // (null too for a model whose engine keeps nothing in it)
-        let takes_ram = self.is_direct(idx)
-            || crate::engine::option_support::honours(
-                self.models[idx].spec.family,
-                crate::engine::option_support::LoadOption::CacheRam,
-            )
-            .is_ok();
         // (a Direct worker's prompts are in its own store, within this server's budget)
         let own = {
             let s = self.slot.lock().unwrap();
             s.prefix.filter(|_| matches!(&s.lifecycle, Lifecycle::Ready(r) if *r == idx)).and_then(|p| p.host)
         };
-        let cache_ram = match (own, self.host_cache.as_ref().filter(|_| takes_ram)) {
+        let cache_ram = match (own, self.host_cache.as_ref()) {
             (Some(own), _) => {
                 let (store, facts) = own.get();
                 readout::cache_ram_json(&store, Some(&facts), None)

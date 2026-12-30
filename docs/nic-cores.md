@@ -2,18 +2,18 @@
 
 For Direct, use the staged profiles in the [inference observatory guide](observatory.md).
 The observer role on ARC 49 reads one bounded sample per decode step across all layers.
-The `--nic-firmware` path below remains separate.
+The `--nic-firmware` flag below only serves `--nic-selftest`: serving and generation refuse it, and a Direct
+worker takes its NIC image from its own staged profile (`--direct-nic`).
 
 A Gaudi 2 has 24 NIC ports, each with its own small processor (an ARC core at about 976 MHz with 32 KiB of
 data memory). On one card that serves a model they do nothing. `--nic-firmware <image>` loads the engine's own
 firmware on them for the life of the process, so that features can compute on them beside the model:
 the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`), the circuit breaker's
 watchdog (`docs/circuit-breaker.md`, `--circuit-breaker-nic`), the flight recorder's launch waterfall
-(`docs/flight-recorder.md`, `--flight-recorder-nic`) and activation steering (`docs/steering.md`, `--steer`).
+(`docs/flight-recorder.md`, `--flight-recorder-nic`).
 It is opt-in and off by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --serve ...
 gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --nic-selftest
 ```
 
@@ -64,8 +64,8 @@ only; the address-space id and the MMU setting of each window are in registers a
 driver sets them to the process's own. So a core can read and write what the process has mapped and nothing
 else, and the engine only ever names its own planned buffers to it. The flight recorder's core (ARC 47) also reads, and only
 reads, 48 counters of the compute sync manager (three per signal set, at fixed addresses), the one
-uncached load of the image. The steering core (ARC 48) reads hidden-state rows and writes one planned
-buffer, its control table of doses. The firmware checks every address and
+uncached load of the image. The image also has a role that reads hidden-state rows and writes a control table of
+doses for activation steering; no engine gives a core that role now (`docs/steering.md`). The firmware checks every address and
 length again (the device address range, the window's end) and refuses anything else. A refusal, a fault or a
 missed answer takes a core out of use until the device is closed; the model goes on unaffected. Every model
 load opens the device again (a switch, a reload after a park, a load after a failed one), and the cores are
@@ -105,22 +105,15 @@ The words of a core's data memory the engine touches are bounded by `fr_obj_read
 
 `verified/insight_taps.bend` holds what the shared tap layer (`src/engine/insight/`) decides for every engine
 family: whether a feature runs for a model (`it_use`: exactly when its core answers and the model fits, and
-never silently off for a process that serves one model), which rows of a step a core reads (`it_lane_row_ok`,
-`it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), where a
-lane's rows start in a batched step (`it_next_row0`: where the step packs the slot, `ln_pack_end`), which
-buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given; `it_kind_gap`: a launch that picks its buffer another way first makes every earlier readout stale),
-and the launch clock all lanes share moves by a whole ring when a lane starts a request (or a one-row prompt
-launches a stray step): the other lanes then lose the readouts of up to four steps still being read (shown data
-only, never tokens),
-a bound on the rows of a verify step counted final (`it_final_rows`: the count of a tree step's rows that lie in
-place is a scan in the shell, and the chain verify passes its accepted count), whether the firmware takes the
-radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`, `rd_kv_known`: whole groups of
-four key channels, BF16 or FP8 keys), the share of the radar's summary table each lane owns (`rd_lane_cap`, `rd_lane_chunk`: one lane's
-chunks never overlap another's), whether the watchdog and the mind reader can read a model's hidden rows
-(`it_wd_ok`, `it_probes_ok`, `it_probes_take`: BF16 rows, a hidden size and a row stride the firmware takes) and
-whether a step is given to a core (`it_step_ok`, `it_step_give`: it fits, and names rows), and whether a step's
-tokens extend the context the radar's summaries are of (`it_ctx_continues`: a step that starts past its end
-never does, so `rd_keep` never keeps a summary of text at another position). A core that a refused
+never silently off for a process that serves one model), whether the firmware takes the radar's shape and the
+model's query blocks and key elements (`rd_take`, `rd_kv_known`: whole groups of four key channels, BF16 or FP8
+keys), the share of the radar's summary table each lane owns (`rd_lane_cap`, `rd_lane_chunk`: one lane's chunks
+never overlap another's), and whether the watchdog and the mind reader can read a model's hidden rows (`it_wd_ok`,
+`it_probes_take`: BF16 rows, a hidden size and a row stride the firmware takes). Which rows of a step a core reads
+is checked in `src/engine/insight/direct.rs` (`validate_rows`: rows of that step, in order, at most the core's
+limit, all inside the committed context).
+
+A core that a refused
 request took out of use stays out (`nc_failed_stays_out`) until the device closes, and counts as not answering
 for a feature that starts later in the same load; a configuration the firmware refuses at the start fails that
 load with its answer, and the next load checks and configures the core again. A refusal stays a fault of the

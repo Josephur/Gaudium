@@ -980,7 +980,7 @@ fn encode_request_images(
     let t0 = Instant::now();
     let (rows, reused) = encoded.rows(images, |missing| vision.encode(session, missing, stop))?;
     let report = VisionReport::of(rows.iter().map(|(im, _)| im), reused, t0.elapsed().as_secs_f64() * 1e3);
-    eprintln!("[mg-direct] images: {} encoded in {:.0} ms, {reused} reused", rows.len() - reused, report.encode_ms);
+    crate::log_behind!("[mg-direct] images: {} encoded in {:.0} ms, {reused} reused", rows.len() - reused, report.encode_ms);
     for ((_, rows), &(start, len)) in rows.iter().zip(&runs) {
         if rows.len() != len * HIDDEN as usize {
             return Err(Fail::Host("vision encoder produced the wrong number of rows".into()));
