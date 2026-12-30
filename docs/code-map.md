@@ -347,6 +347,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `neutral_graph_fixtures.rs`: Host parity for actual model graph producers and Direct lowering
 - `packer.rs`: Model weight packer & RoPE table generator
 - `park_tier.rs`: Prefix parking, engine side (`--prefix-park-gb`, off by default): a few prompts' prefill rows kept in device memory beside the one served lane
+- `part_formats.rs`: The number format of each part of a model that an option of its own names: one name a part, for every family
 - `restore_or_read.rs`: A prompt on disk comes back only while that is faster than reading it again
 - `rope.rs`: Rotary positions of the slot-indexed decoder tables, shared by every engine that reads them
 - `sampler.rs`: On-card sampler subgraph: replaces the readout argmax of a step graph for sampled requests
@@ -1192,7 +1193,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/src/engine/nemochonk/runtime/engine/`
 
-- `commands.rs`: Resolve the command area and the formats that fit beside it in one placement
+- `commands.rs`: Resolve the command area of a load
 
 ### `gaudium/src/engine/nemochonk/runtime/scheduler/`
 
