@@ -206,18 +206,19 @@ tools/rapid live workload <SID> decode --prefix 1024 --rows 1 --samples 5 --cont
 tools/rapid live workload <SID> prefill --prefix 245760 --rows 1024 --samples 3 --control-every 5
 ```
 
-**3. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.o` kernel — combinable):
+**3. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.o` kernel — combinable; candidate ID can be passed positionally or via `--id`, and `-k TARGET=PATH` works alongside `--kernel TARGET:PATH`):
 ```bash
-tools/rapid live try <SID> --id pri-m128 --priority '{"matrix":128,"depth":32}'
+tools/rapid live try <SID> pri-m128 --priority '{"matrix":128,"depth":32}'
 tools/rapid live try <SID> --id ord-1 --order path/to/plan.order
-tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c
+tools/rapid live try <SID> k-1 -k v2_mxfp4_deq_fp8_gaudi2.o=path/to/edit.c
 ```
+To pull a single capture file (e.g. `graphs-001.tsv` or `kernels-001.tsv`) from a remote card host, pass a destination **directory** (such as `.` or `$work/`) rather than a renamed filename so the file lands directly inside that directory.
 
 **4. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
 
 **5. Explicit control check, status, and clean stop:**
 ```bash
-tools/rapid live control <SID>
+tools/rapid live control <SID> --samples 5
 tools/rapid live status <SID>
 tools/rapid live stop <SID>
 ```

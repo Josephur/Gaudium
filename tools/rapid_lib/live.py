@@ -90,6 +90,14 @@ def build_workload_request(phase, prefix=None, rows=None, tile=None, chain=None,
     return req
 
 
+def build_control_request(samples=None):
+    """Build a live control request with optional bounded sample count override (#1408)."""
+    req = {"cmd": "control"}
+    if samples is not None:
+        req["samples"] = plans.bounded("samples", samples, 2, 20)
+    return req
+
+
 def build_try_request(name, tile=None, chain=None, time=None, priority=None,
                       order_path=None, order_sha384=None, kernel_specs=None,
                       samples=None, force=False, force_control=False):
@@ -193,10 +201,14 @@ def compile_kernel(tree, rev, target, source, out_dir, compiler=None, defines=()
 
 
 def parse_kernel_arg(spec):
-    """Parse TARGET:PATH where PATH is either a .c source or a precompiled .o object."""
-    if ":" not in spec:
-        raise ValueError(f"expected TARGET:PATH for --kernel, got {spec!r}")
-    target, path = spec.split(":", 1)
+    """Parse TARGET:PATH or TARGET=PATH where PATH is a .c source or precompiled .o object."""
+    sep = None
+    for ch in (":", "="):
+        if ch in spec and (sep is None or spec.index(ch) < spec.index(sep)):
+            sep = ch
+    if sep is None:
+        raise ValueError(f"expected TARGET:PATH or TARGET=PATH for --kernel, got {spec!r}")
+    target, path = spec.split(sep, 1)
     if not plans.NAME.fullmatch(target) or not target.endswith(".o"):
         raise ValueError(f"invalid kernel target {target!r}")
     p = Path(path).resolve()
