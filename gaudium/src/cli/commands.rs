@@ -23,7 +23,7 @@ use gaudium::synapse::device::HpuDevice;
 use gaudium::synapse::ffi::{SynDataType, SynapseApi};
 use gaudium::synapse::graph::GraphBuilder;
 use gaudium::synapse::recipe_cache::RecipeCache;
-use gaudium::verified::{DevEvent, HbmCat, ReqEvent};
+use gaudium::decisions::{DevEvent, HbmCat, ReqEvent};
 
 /// `gaudium --vision-suite <suite.json> [options] [-- <generate options>]`.
 pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
@@ -351,7 +351,7 @@ pub(super) fn run_fp8_calibrate_with(
         }
         Ok((measured, table, rows, fit))
     })?;
-    // TODO(rusty-bends-overhaul): write a table or report success only after a clean Direct close.
+    // TODO(proof #1217): write a table or report success only after a clean Direct close.
     tell(stdout, &fit).map_err(|e| format!("write the calibration report: {e}"))?;
     if check.is_some() {
         return Ok(());
@@ -381,7 +381,7 @@ pub(super) fn run_fp8_calibrate_with(
         Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
         None => store_act_scales(&out, &table, &kept, &framing),
     }.map_err(|e| format!("write {}: {e}", out.display()))?;
-    // TODO(rusty-bends-overhaul): no step behind the written table makes the run fail.
+    // TODO(proof #1217): no step behind the written table makes the run fail.
     let _ = tell(stderr, &sites);
     if let Err(e) = tell(stdout, &report) {
         let _ = tell(stderr, &format!("[calibrate] {} is written, but not all of its report: {e}\n", out.display()));
@@ -423,7 +423,7 @@ pub(super) fn run_kv_calibrate(args: &[String], turn: &mut super::turn::Turn) ->
 
 /// The context of a calibration run: `asked` positions, or as many as its longest prompt needs, with
 /// one generated token and the engine's reserve, in whole chunks.
-// TODO(rusty-bends-overhaul): every prompt of a calibration is admitted by its context.
+// TODO(proof #1217): every prompt of a calibration is admitted by its context.
 pub(super) fn calibration_ctx(asked: u64, prompts: &[(String, Vec<i32>)]) -> u64 {
     let longest = prompts.iter().map(|(_, ids)| ids.len() as u64).max().unwrap_or(1);
     asked.max(gaudium::core::budget::ctx_for_prompt(longest)).next_multiple_of(KV_CHUNK)
@@ -986,7 +986,7 @@ pub(super) fn run_embed_with(
         report.prompt_tokens,
         false,
     );
-    // TODO(rusty-bends-overhaul): print embedding JSON only after engine drop and clean teardown.
+    // TODO(proof #1217): print embedding JSON only after engine drop and clean teardown.
     writeln!(out, "{json}").map_err(|e| format!("write embeddings: {e}"))?;
     Ok(())
 }

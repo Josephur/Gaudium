@@ -19,7 +19,7 @@ pub(super) const V2_MAX_SLOTS: u32 = 2048;
 /// Maximum token rows per V2 FP8-143 wide MoE pass when `H = 64` (`GAUDIUM_NEMO_PREFILL_SLOT_H=64`).
 /// At `T = 8,192, H = 64`, worst-case `n_slots = 512 + (81,920 - 512)/64 = 1,784 -> 1,784..1,788 <= 2,048`
 /// (`V2_MAX_SLOTS`) and every pooled FP8/FP32 buffer (`a1_fp8`, `s_a2`, `s_y`) stays strictly `< i32::MAX` B.
-// TODO(rusty-bends-overhaul): prove rows <= V2_MAX_WIDE_MOE_ROWS with slot_rows == 64 keeps
+// TODO(proof #1217): prove rows <= V2_MAX_WIDE_MOE_ROWS with slot_rows == 64 keeps
 // n_slots <= V2_MAX_SLOTS (2048) and every pooled V2 buffer < i32::MAX bytes on Nano & Flash.
 pub const V2_MAX_WIDE_MOE_ROWS: u32 = 8_192;
 
@@ -43,7 +43,7 @@ pub const DEFAULT_PREFILL_SLOT_H: u32 = 32;
 pub const SUPPORTED_PREFILL_SLOT_H: [u32; 2] = [32, 64];
 
 /// Parses [`PREFILL_SLOT_H_ENV`], failing closed on any value outside `{32, 64}`.
-// TODO(rusty-bends-overhaul): returns only 32 or 64 (matching h_shift <= 6 and 7-bit used in V2 kernels).
+// TODO(proof #1217): returns only 32 or 64 (matching h_shift <= 6 and 7-bit used in V2 kernels).
 pub fn parse_prefill_slot_h(raw: Option<&str>) -> Result<u32, String> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(DEFAULT_PREFILL_SLOT_H);
@@ -69,7 +69,7 @@ pub fn parse_prefill_slot_h(raw: Option<&str>) -> Result<u32, String> {
 /// - `d_exp_live <= V2_MAX_RELU2_DIM (8192)` so `v2_relu2_split`'s 32 KiB VLM `ACT_BUF` never overflows.
 /// - `n_slots` strictly bounds every valid routing distribution of `(num_experts, top_k, rows)`.
 /// - `c_slots` is a positive multiple of `w_exp`.
-// TODO(rusty-bends-overhaul): slot_rows <= max_slot_rows <= 64 (h_shift <= 6); d_exp_live <= 8192;
+// TODO(proof #1217): slot_rows <= max_slot_rows <= 64 (h_shift <= 6); d_exp_live <= 8192;
 // n_slots <= V2_MAX_SLOTS and >= required slots for every valid routing table; 2 * bank_bytes <= arena budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V2WidePlan {
@@ -228,7 +228,7 @@ impl V2WidePlan {
             ));
         }
         let m_tot = u64::from(n_slots) * u64::from(slot_rows);
-        // TODO(rusty-bends-overhaul): fail closed if pooled V2 FP8/FP32 tensors exceed signed 32-bit TPC indexing.
+        // TODO(proof #1217): fail closed if pooled V2 FP8/FP32 tensors exceed signed 32-bit TPC indexing.
         if 2 * m_tot * u64::from(d_exp_live) > i32::MAX as u64
             || 2 * m_tot * u64::from(d_lat) * 4 > i32::MAX as u64
         {
@@ -291,7 +291,7 @@ impl V2WidePlan {
 }
 
 /// Slots of a paired chunk: as few chunks as the two limits allow, all about as large.
-// TODO(rusty-bends-overhaul): a positive multiple of w_exp, at most V2_PAIRED_MAX_SLOTS, and at most
+// TODO(proof #1217): a positive multiple of w_exp, at most V2_PAIRED_MAX_SLOTS, and at most
 // V2_PAIRED_HIDDEN_BYTES of hidden rows, unless a single wave is more.
 fn paired_slots(n_slots: u32, w_exp: u32, slot_rows: u32, d_exp_live: u32) -> u32 {
     let slot_bytes = 2 * u64::from(slot_rows) * u64::from(d_exp_live) * 4;
@@ -377,7 +377,7 @@ impl V2ScratchLayout {
     }
 
     /// [`Self::plan_with_budget_and_slot_h`] with `overlap` given instead of read from the setting.
-    // TODO(rusty-bends-overhaul): every V2 scratch slice is pairwise disjoint, 128-byte aligned,
+    // TODO(proof #1217): every V2 scratch slice is pairwise disjoint, 128-byte aligned,
     // sized identically to the bound V2 kernel and MME tensor views for max_slot_rows in {32, 64},
     // and fits in `total_bytes`.
     pub(super) fn plan_as(
@@ -529,7 +529,7 @@ pub(super) const fn max_rows(slot_rows: u32) -> u32 {
 /// returns `false` (preserving conservative `H=64` page accounting). The moment `G2CFirm-SDK`
 /// extends `Fp32Gemm::or_short_rows()` to V2 MoE shapes and `Cargo.lock` advances, this probe
 /// flips to `true` automatically with zero further Gaudium edits required.
-// TODO(rusty-bends-overhaul): returns true only if both w1 and w2 Fp32Gemm::fp8_143(128, ..)
+// TODO(proof #1217): returns true only if both w1 and w2 Fp32Gemm::fp8_143(128, ..)
 // report `is_short_rows() && tile_count() == 1` under the exact linked g2cf-mme-desc crate.
 pub fn v2_fp8_128_short_rows_active(d_lat: u32, d_exp: u32) -> bool {
     use g2cf_exec::arena::Arena;
@@ -576,7 +576,7 @@ pub fn v2_fp8_128_short_rows_active(d_lat: u32, d_exp: u32) -> bool {
 ///   accounting for `2x64`-row `Rows::Standard` MME tiling).
 /// - `slot_rows >= 64` with SDK `Rows::Short` (`tile_count == 1` on both `w1` and `w2`):
 ///   `h_factor = 5` (`0.5x` of `H=32`, safely above measured MME `11x` drop + fixed TPC pages).
-// TODO(rusty-bends-overhaul): estimate_v2_moe_block_pages >= 16 and strictly upper-bounds actual
+// TODO(proof #1217): estimate_v2_moe_block_pages >= 16 and strictly upper-bounds actual
 // Dag::tiled_window_pages for Nano-95B and Flash-422B under both short_rows_128=false and true.
 pub fn estimate_v2_moe_block_pages(
     n_waves: u32,

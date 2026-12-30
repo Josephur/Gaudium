@@ -118,7 +118,7 @@ impl DraftBudget {
 
     /// The guesses to make beside the next step, a plain one, where `room` drafts fit, `left` tokens are still
     /// to be made and `ready` says whether a step with drafts is prepared: 0 or the most of the counts.
-    // TODO(rusty-bends-overhaul): a guess is made only where no step with drafts is prepared, and at most
+    // TODO(proof #1217): a guess is made only where no step with drafts is prepared, and at most
     // LOOKS of them without a balance.
     pub fn look(&self, room: u64, left: usize, ready: bool) -> u64 {
         let most = self.counts[0];
@@ -173,7 +173,7 @@ impl DraftBudget {
 
     /// The drafts of the next step: `room` at most, where `left` tokens are still to be made and
     /// `cost(n, tokens)` is what a step with `n` drafts that makes `tokens` takes.
-    // TODO(rusty-bends-overhaul): the count is one of the request's and at most room, or 0; one of several
+    // TODO(proof #1217): the count is one of the request's and at most room, or 0; one of several
     // counts has a loss of at most the balance, and programs are prepared for one only where that pays.
     pub fn choose(&self, room: u64, left: usize, cost: &dyn Fn(u64, f64) -> StepCost) -> u64 {
         if let [only] = self.counts[..] {
@@ -219,7 +219,7 @@ impl DraftBudget {
     /// them wait for the drafts, so what is lost if none is kept is lost for each of them, and those that pay
     /// have equal parts of the whole. The plain steps each payer gives (`None` for the others: one without a
     /// balance may draft along, as the step takes no longer for that); no list where nobody can pay.
-    // TODO(rusty-bends-overhaul): the parts add up to seen.len() * (ms / plain - 1), and none is above its
+    // TODO(proof #1217): the parts add up to seen.len() * (ms / plain - 1), and none is above its
     // budget's balance unless the count is fixed.
     pub fn share(seen: &[Option<&Self>], ms: f64, plain: f64) -> Option<Vec<Option<f64>>> {
         let funds = |b: &Self| if b.counts.len() == 1 { f64::INFINITY } else { b.balance };
@@ -233,7 +233,7 @@ impl DraftBudget {
 
     /// A step checked `n` drafts and kept the first `kept`. `took`: what it took of this request's time
     /// (`None`: other requests paid for it).
-    // TODO(rusty-bends-overhaul): what the steps of a request took beyond a plain step a token is at most
+    // TODO(proof #1217): what the steps of a request took beyond a plain step a token is at most
     // START plain steps and SHARE of the whole; preparations are beside that.
     pub fn saw(&mut self, n: u64, kept: usize, took: Option<StepTook>) {
         let kept = kept.min(n as usize);

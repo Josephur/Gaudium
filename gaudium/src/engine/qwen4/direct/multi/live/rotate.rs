@@ -39,7 +39,7 @@ pub(super) fn uses<'s>(model: Span, layout: &Layout, steps: impl Iterator<Item =
 }
 
 /// What a block leaves for the next one, in a model at `model`.
-// TODO(rusty-bends-overhaul): these are all bytes behind the weights that a block at slot 0 reads
+// TODO(proof #1217): these are all bytes behind the weights that a block at slot 0 reads
 // before it writes them, but for its step inputs.
 fn leaves(model: Span, layout: &Layout, [heads, max_ctx, rows]: [u64; 3], drafter: Option<Range<u64>>) -> Result<Leaves> {
     let at = |offset: u64, bytes: u64| model.address() + offset..model.address() + offset + bytes;
@@ -99,7 +99,7 @@ impl Reader for Blocks<'_, '_, '_, '_> {
 impl Session<'_, '_> {
     /// Reads `tokens`, whole blocks from the lane's cursor on, together with the other cards
     /// ([`Relay::read`]). `draft`: the drafter, if it reads them too.
-    // TODO(rusty-bends-overhaul): the lane goes on only on the card that has the state and the rows of
+    // TODO(proof #1217): the lane goes on only on the card that has the state and the rows of
     // all blocks.
     pub(super) fn read_together(&mut self, l: &mut Lane, tokens: &[i32], draft: Option<&Device>, who: Together, cancelled: &impl Fn() -> bool, progress: &impl Fn(usize) -> Result<bool>) -> Result<Read> {
         if !l.settled() {

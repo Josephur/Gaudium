@@ -23,7 +23,7 @@ pub(crate) fn plan(cfg: &EngineConfig, spec: &ModelSpec, profile: bool) -> Answe
 }
 
 /// The rows of `lanes` lanes in the widest step they share, or those of the widest one takes alone.
-// TODO(rusty-bends-overhaul): no step of the load has more rows of its lanes.
+// TODO(proof #1217): no step of the load has more rows of its lanes.
 fn widest(lanes: u64, drafts: bool) -> Answered<u64> {
     if !drafts {
         return Ok(lanes);
@@ -75,7 +75,7 @@ impl<'a> Places<'a> {
     }
 
     /// The keys of attention `unit` in the staging, or lane `lane`'s own.
-    // TODO(rusty-bends-overhaul): a lane's keys are where the copies of its prompt go, so no other lane's.
+    // TODO(proof #1217): a lane's keys are where the copies of its prompt go, so no other lane's.
     fn keys(&self, unit: u64, lane: Option<usize>) -> Answered<Span> {
         let staged = stable(&self.staging, &(self.names.kcache_name)(unit)).map_err(|e| e.to_string())?;
         let Some(lane) = lane else { return Ok(staged) };
@@ -101,7 +101,7 @@ impl<'a> Places<'a> {
 
     /// The output rows of layer `unit` in a step with `each` rows of every lane. (A step may have more
     /// slots than there are lanes; theirs come behind.)
-    // TODO(rusty-bends-overhaul): the rows of the lanes alone, in their order.
+    // TODO(proof #1217): the rows of the lanes alone, in their order.
     fn hidden_of_all(&self, unit: u64, each: u32) -> Answered<Span> {
         let all = Self::row_of(&self.shared, each, &(self.names.hidden_name)(unit))?;
         all.subspan(0, self.caches.len() as u64 * u64::from(each) * self.names.hidden_stride).map_err(|e| e.to_string())
@@ -120,7 +120,7 @@ impl<'a> Places<'a> {
 
     /// Routed expert IDs (`[top_k, lanes * each]` i32) of layer `unit` in a shared step,
     /// trimmed to the active lanes in lane order.
-    // TODO(rusty-bends-overhaul): the route rows of the active lanes alone, in their order.
+    // TODO(proof #1217): the route rows of the active lanes alone, in their order.
     fn routes_of_all(&self, unit: u64, each: u32, top_k: usize) -> Answered<Span> {
         let all = Self::row_of(&self.shared, each, &format!("L{unit}_rid"))?;
         let bytes = self.caches.len() as u64 * u64::from(each) * top_k as u64 * 4;

@@ -49,7 +49,7 @@ pub(super) fn off<'a>(cfg: &'a ServerConfig, id: &str) -> Option<&'a str> {
 /// Leaves out a file that does not fit the load its model is set to, and notes why. Only on a server whose
 /// model screen can change the formats (`managed`): elsewhere the command line names both, and [`open`]
 /// refuses what does not go together. A file chosen for this very start is taken or ends the trial.
-// TODO(rusty-bends-overhaul): on a managed server no kept file ends a start, whatever it holds and whatever
+// TODO(proof #1217): on a managed server no kept file ends a start, whatever it holds and whatever
 // formats, drafter or cards its model has now; and a file is attached only to a load it fits.
 pub(super) fn settle(cfg: &mut ServerConfig, managed: bool) -> Result<(), String> {
     if !managed && cfg.dfusion.as_ref().is_none_or(|o| o.origin != Origin::New) {
@@ -252,9 +252,9 @@ impl AppState {
                 && !slot.admin_parked;
             let waiting = slot.waiting.iter().sum();
             let turn = self.turn.pending();
-            // TODO(rusty-bends-overhaul): an idle lesson borrows exactly one
+            // TODO(proof #1217): an idle lesson borrows exactly one
             // ready slot only while no foreground ticket or card waiter exists.
-            if !crate::verified::recipe_idle_starts(
+            if !crate::decisions::recipe_idle_starts(
                 ready,
                 slot.active_requests,
                 waiting,

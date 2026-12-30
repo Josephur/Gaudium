@@ -27,7 +27,7 @@ fn decoder_turn(gone: &dyn Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
 struct Binding<'a>(&'a Mutex<MediaRuntime>);
 
 impl<'a> Binding<'a> {
-    // TODO(rusty-bends-overhaul): one request at a time has the cores, of a card that a worker has open.
+    // TODO(proof #1217): one request at a time has the cores, of a card that a worker has open.
     fn attach(media: &'a Mutex<MediaRuntime>) -> Result<Self, String> {
         let mut rt = media.lock().unwrap();
         if rt.is_bound() {
@@ -49,7 +49,7 @@ impl Drop for Binding<'_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): The materialized inputs must agree with
+// TODO(proof #1217): The materialized inputs must agree with
 // admission, including prompt positions and tower budgets.
 fn confirm(
     admitted: (&[i32], &RequestMedia),
@@ -91,7 +91,7 @@ impl AppState {
     /// [`Self::decode_on_resident`] for a request that does not have the card's turn yet: the
     /// decoder cores work beside the engines that write another reply. `None` when it has to wait
     /// for its turn: the model is not loaded, or its card is being closed.
-    // TODO(rusty-bends-overhaul): takes neither the card's turn nor `card_op`, so it never holds up
+    // TODO(proof #1217): takes neither the card's turn nor `card_op`, so it never holds up
     // a reply, and a model being closed waits for at most one picture.
     pub(super) fn decode_beside(
         &self,
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn a_card_that_no_worker_has_open_is_not_bound() {
         let cfg = crate::media::VdecConfig {
-            mode: crate::verified::VdecMode::VdecModeCpu,
+            mode: crate::decisions::VdecMode::VdecModeCpu,
             ..Default::default()
         };
         let rt = Mutex::new(MediaRuntime::init(&cfg, Some(0), 32).unwrap());

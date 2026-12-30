@@ -111,7 +111,7 @@ struct Work {
 
 impl Tile {
     /// A tile of `rows` rows whose position is a multiple of 64.
-    // TODO(rusty-bends-overhaul): whole chunks, and every stack of products is one the matrix
+    // TODO(proof #1217): whole chunks, and every stack of products is one the matrix
     // engines take: at most 256 members, or a multiple of 8 up to 1,024.
     pub(crate) fn new(heads: u32, repeat: u32, rows: u32) -> Result<Self> {
         let chunks = rows / CHUNK;
@@ -166,7 +166,7 @@ impl Tile {
 
     /// The operations of a tile, in order. `work`: [`Self::work_bytes`] of its own. No other byte is
     /// written twice than those of [`Self::rewritten`], so one program may hold several tiles.
-    // TODO(rusty-bends-overhaul): every operation reads what the definition states and what an
+    // TODO(proof #1217): every operation reads what the definition states and what an
     // earlier one wrote: chunk j the state behind chunk j - 1, and no state is written while a
     // chunk still reads it.
     pub(crate) fn lower(self, t: &Layer, work: Span) -> Result<Vec<Step>> {
@@ -324,7 +324,7 @@ fn size(t: &[Tensor], i: usize) -> std::result::Result<[u32; 5], PacketError> {
     Ok(t.get(i).ok_or(PacketError::Job)?.size)
 }
 
-// TODO(rusty-bends-overhaul): point i is key head i mod HK of chunk i / HK. It reads those rows of eg,
+// TODO(proof #1217): point i is key head i mod HK of chunk i / HK. It reads those rows of eg,
 // beta, cr and kq and writes its value heads' rows of the outputs, each once.
 fn coef(repeat: u32, t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [_, _, heads, n, _] = size(t, 2)?;
@@ -347,7 +347,7 @@ fn coef(repeat: u32, t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     exact(t, dims, 4, [heads * n, 1], sp)
 }
 
-// TODO(rusty-bends-overhaul): point i is the value heads 2 i and 2 i + 1 of a chunk and writes their
+// TODO(proof #1217): point i is the value heads 2 i and 2 i + 1 of a chunk and writes their
 // 64 rows of d once.
 fn rows(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [_, _, values, ..] = size(t, 0)?;
@@ -359,7 +359,7 @@ fn rows(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     exact(t, dims, 1, [values / 2, 1], sp)
 }
 
-// TODO(rusty-bends-overhaul): point i writes 32 rows of one value head's state once.
+// TODO(proof #1217): point i writes 32 rows of one value head's state once.
 fn next(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [_, _, values, ..] = size(t, 0)?;
     let state = [N, N, values];
@@ -369,7 +369,7 @@ fn next(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     exact(t, &[(F32, &state), (F32, &[CHUNK, CHUNK, values]), (F32, &state), (F32, &state)], 1, [4 * values, 1], sp)
 }
 
-// TODO(rusty-bends-overhaul): point i writes 32 rows of one value head's state once, and of the slot of
+// TODO(proof #1217): point i writes 32 rows of one value head's state once, and of the slot of
 // the chunk the prompt ends in a quarter of that head's pending rows, or nothing when it ends with it.
 fn last(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [[_, _, values, ..], [_, _, heads, n, _]] = [size(t, 0)?, size(t, 4)?];
@@ -393,7 +393,7 @@ fn last(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     exact(t, dims, 8, [4 * values, 1], sp)
 }
 
-// TODO(rusty-bends-overhaul): point i is value head i mod HV of chunk i / HV and writes its 64 rows of
+// TODO(proof #1217): point i is value head i mod HV of chunk i / HV and writes its 64 rows of
 // o once.
 fn out(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [_, _, values, n, _] = size(t, 0)?;

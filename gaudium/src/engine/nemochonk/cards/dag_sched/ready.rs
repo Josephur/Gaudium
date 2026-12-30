@@ -69,7 +69,7 @@ struct Timing {
 }
 
 impl Priority {
-    // TODO(rusty-bends-overhaul): only ready nodes are candidates, and input position resolves all ties.
+    // TODO(proof #1217): only ready nodes are candidates, and input position resolves all ties.
     pub(super) fn order(self, work: &mut [Work<'_>]) -> Result<Vec<usize>, String> {
         let n = work.len();
         let gentle = matches!(self, Self::GentleDecode | Self::GentlePrefill);
@@ -254,7 +254,7 @@ impl Clocks {
     }
 }
 
-// TODO(rusty-bends-overhaul): a move crosses no parent, improves at least one span and worsens neither.
+// TODO(proof #1217): a move crosses no parent, improves at least one span and worsens neither.
 fn polish(work: &[Work<'_>], children: &[Vec<usize>], order: &mut [usize]) {
     let n = work.len();
     let costs: Vec<_> = work.iter().map(|w| [w.size_cost(), w.duration()]).collect();

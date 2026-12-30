@@ -21,7 +21,7 @@ pub struct PciAddr {
 
 impl PciAddr {
     /// Parses either `bb:dd.f` (domain defaults to `0000`) or `dddd:bb:dd.f`.
-    // TODO(rusty-bends-overhaul): accepted PCI addresses always have device < 32 and function < 8.
+    // TODO(proof #1217): accepted PCI addresses always have device < 32 and function < 8.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let s = raw.trim();
         let (domain, rest) = match s.split(':').count() {
@@ -100,14 +100,14 @@ pub const CARDS_ENV: &str = "GAUDIUM_CARDS";
 /// The cards named for a model: its own list, else that of [`CARDS_ENV`] unless it is blank. The one place
 /// that says so, for what is loaded and what is checked before. `IG_PCI` is no such list: it tells which
 /// cards a job was given, and only NemoChonk, which cannot start without a list, falls back to it.
-// TODO(rusty-bends-overhaul): an own list always wins, and no list means the first card a process sees.
+// TODO(proof #1217): an own list always wins, and no list means the first card a process sees.
 pub fn named_cards(own: Option<&str>) -> Option<String> {
     own.map(str::to_owned).or_else(|| std::env::var(CARDS_ENV).ok().filter(|list| !list.trim().is_empty()))
 }
 
 /// Parses a comma-separated list of PCI addresses, preserving caller stage order and rejecting
 /// empty lists or duplicate cards.
-// TODO(rusty-bends-overhaul): every returned PCI address is unique and non-empty.
+// TODO(proof #1217): every returned PCI address is unique and non-empty.
 pub fn parse_pci_list(spec: &str) -> Result<Vec<PciAddr>, String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -237,7 +237,7 @@ pub fn discover_accel_cards() -> Result<BTreeMap<PciAddr, CardDeviceInfo>, Strin
 
 /// Resolves an ordered list of requested PCI addresses against discovered cards, preserving
 /// stage order and refusing if any requested PCI address is absent or duplicated.
-// TODO(rusty-bends-overhaul): output length equals requested length, with distinct cards in exact requested order.
+// TODO(proof #1217): output length equals requested length, with distinct cards in exact requested order.
 pub fn resolve_pci_cards_in(
     requested: &[PciAddr],
     discovered: &BTreeMap<PciAddr, CardDeviceInfo>,

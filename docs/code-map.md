@@ -1441,7 +1441,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/core/`
 
 - `inkling2.rs`: Inkling 2 geometry: the schedule of layer applications, block-state counts, ring sizes and the shape guard
-- `mod.rs`: Safe Rust Shell wrappers around the build-time verified Bend 2 core (`verified/*.bend`)
+- `mod.rs`: Wrappers around the decision crate (`gaudium/decisions/src/`)
 
 ### `gaudium/src/nic/`
 
@@ -2184,8 +2184,8 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
 - `prefix_park.rt`: Prefix parking of `gaudium_base::prefix_park`: what the options may ask for, how many slots a load plans and where their pieces lie, which slot the next prompt …
-- `snapshot_mem.rt`: The memory decisions of `gaudium_base::verified` that a load makes before it allocates: what of the card's memory is usable, whether a plan fits in it, how …
-- `snapshot_slots.rt`: The slot decisions of `gaudium_base::verified`: how many prefix slots a plan is granted, the life of a slot that is filled, read and retired, and the pool of …
+- `snapshot_mem.rt`: The memory decisions of `gaudium_base::decisions` that a load makes before it allocates: what of the card's memory is usable, whether a plan fits in it, how …
+- `snapshot_slots.rt`: The slot decisions of `gaudium_base::decisions`: how many prefix slots a plan is granted, the life of a slot that is filled, read and retired, and the pool of …
 
 ### `gaudium/rattle/rt/src/server_text/`
 
@@ -2266,8 +2266,8 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
 - `mod.rs`: The decisions that keep a card safe, made by the library in Rattle (`rt/src/safety/`), where each is proved never to panic and to keep what its contract says
 - `prefix_park.rs`: Prefix parking, as `rt/src/safety/prefix_park.rt` decides it
-- `snapshot_mem.rs`: The memory decisions of `gaudium_base::verified`, as `rt/src/safety/snapshot_mem.rt` makes them
-- `snapshot_slots.rs`: The slot decisions of `gaudium_base::verified`, as `rt/src/safety/snapshot_slots.rt` makes them
+- `snapshot_mem.rs`: The memory decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_mem.rt` makes them
+- `snapshot_slots.rs`: The slot decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_slots.rt` makes them
 
 ### `gaudium/rattle/src/server_text/`
 
@@ -2584,29 +2584,29 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/base/src/core/`
 
-- `a2ui.rs`: Rust Shell wrappers for the A2UI negotiation decisions of `verified/a2ui.bend`
+- `a2ui.rs`: Wrappers for the A2UI negotiation decisions of `gaudium/decisions/src/a2ui.rs`
 - `batch.rs`: The lifecycle of a request batch (`/v1/messages/batches`, `/v1/batches`): the batch's phase and each request's state, with the counts kept in step
-- `budget.rs`: Rust Shell wrappers for token/context budget arithmetic & sampler compatibility lattice
+- `budget.rs`: Wrappers for token/context budget arithmetic & sampler compatibility lattice
 - `card_share.rs`: The server as a member of the card queue (`docs/card-sharing.md`): its membership state and its idle rules
-- `cert.rs`: Rust Shell wrappers for the certificate-setup decisions of `verified/tls_cert.bend` (`gaudium --make-cert`)
+- `cert.rs`: Wrappers for the certificate-setup decisions of `gaudium/decisions/src/tls_cert.rs` (`gaudium --make-cert`)
 - `chunks.rs`: The K/V chunk counts a context has recipes for
-- `effort.rs`: Rust Shell wrapper for the reasoning-effort decisions of `verified/effort.bend`
-- `gemma4.rs`: Rust Shell wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal dimension guards, RoPE tables, and atomic chunked host-memory pinning
-- `hbm.rs`: Rust Shell wrappers for HBM pre-allocation planning & 5-category byte-exact ledger accounting
-- `kv_cache.rs`: K/V cache element type and the FP8 scale table of the trunk's attention: the Rust shell of `verified/kv_cache.bend`
-- `kv_pool.rs`: Rust Shell wrappers for KV-cache / host-RAM block pool accounting & prefix reuse rules
+- `effort.rs`: Wrapper for the reasoning-effort decisions of `gaudium/decisions/src/effort.rs`
+- `gemma4.rs`: Wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal dimension guards, RoPE tables, and atomic chunked host-memory pinning
+- `hbm.rs`: Wrappers for HBM pre-allocation planning & 5-category byte-exact ledger accounting
+- `kv_cache.rs`: K/V cache element type and the FP8 scale table of the trunk's attention: the wrapper of `gaudium/decisions/src/kv_cache.rs`
+- `kv_pool.rs`: Wrappers for KV-cache / host-RAM block pool accounting & prefix reuse rules
 - `lanes.rs`: Lanes of one loaded engine (`--parallel N`): several requests at once, each in a lane of its own (its own K/V rows, recurrent state and prefix table), decoded …
-- `lifecycle.rs`: Rust Shell wrappers for HPU device, Synapse recipe, MoE expert slot, request, multi-lane gate, and single-resident model router lifecycles
-- `listener.rs`: Rust Shell wrappers for the HTTPS listener decisions of `verified/tls_listener.bend`
-- `mod.rs`: Safe Rust Shell wrappers around the build-time verified Bend 2 core (`verified/*.bend`)
-- `proxy.rs`: Rust Shell wrappers for the MCP proxy decisions of `verified/mcp_proxy.bend`
-- `qwen4.rs`: Safe Rust Shell wrappers around the verified Qwen4-MoE, general MoE shared-expert, host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds …
-- `server_names.rs`: Rust Shell wrappers for the Host check of `verified/server_names.bend`
-- `shapes.rs`: Rust Shell wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, draft-tree bounds, and lane state-block …
-- `think_budget.rs`: Rust Shell wrapper for the thinking budget of `verified/think_budget.bend`
-- `tool_calls.rs`: Rust Shell wrappers for the tool-calling decisions of `verified/tool_calls.bend`
-- `vdec.rs`: Rust Shell wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing, and DPB/frame slot pool accounting
-- `vision.rs`: Rust shell wrappers for vision input admission, budgets and frame arithmetic
+- `lifecycle.rs`: Wrappers for HPU device, Synapse recipe, MoE expert slot, request, multi-lane gate, and single-resident model router lifecycles
+- `listener.rs`: Wrappers for the HTTPS listener decisions of `gaudium/decisions/src/tls_listener.rs`
+- `mod.rs`: Wrappers around the decision crate (`gaudium/decisions/src/`)
+- `proxy.rs`: Wrappers for the MCP proxy decisions of `gaudium/decisions/src/mcp_proxy.rs`
+- `qwen4.rs`: Wrappers around the verified Qwen4-MoE, general MoE shared-expert, host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds …
+- `server_names.rs`: Wrappers for the Host check of `gaudium/decisions/src/server_names.rs`
+- `shapes.rs`: Wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, draft-tree bounds, and lane state-block relocation
+- `think_budget.rs`: Wrapper for the thinking budget of `gaudium/decisions/src/think_budget.rs`
+- `tool_calls.rs`: Wrappers for the tool-calling decisions of `gaudium/decisions/src/tool_calls.rs`
+- `vdec.rs`: Wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing, and DPB/frame slot pool accounting
+- `vision.rs`: Wrappers for vision input admission, budgets and frame arithmetic
 
 ### `gaudium/base/src/graph/`
 

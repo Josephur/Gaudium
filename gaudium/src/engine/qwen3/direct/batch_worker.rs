@@ -21,7 +21,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
 };
 
 /// The worker of a model: one with routed experts opens on the images that route them.
-// TODO(rusty-bends-overhaul): a worker that routes experts never opens the stock MME image.
+// TODO(proof #1217): a worker that routes experts never opens the stock MME image.
 fn profile(moe: bool) -> WorkerProfile {
     WorkerProfile { environment: if moe { Environment::Routed } else { Environment::Stock }, ..PROFILE }
 }
@@ -29,9 +29,9 @@ fn profile(moe: bool) -> WorkerProfile {
 /// The options several lanes of the Qwen3 family take. They also keep an FP8 K/V. An FP8 checkpoint takes
 /// its scales without `--precision`, as it does on one lane. They draft with the block drafters of one lane
 /// and read images.
-// TODO(rusty-bends-overhaul): every format and drafter that passes reaches the worker.
+// TODO(proof #1217): every format and drafter that passes reaches the worker.
 pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
-    use crate::{engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod}, verified::KvDtype};
+    use crate::{engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod}, decisions::KvDtype};
     if !cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DSpine { .. } | SpecMethod::DFlash2 { .. })) {
         return Err("the Direct Qwen3 batch drafts with DSpine or DFlash2 only".into());
     }

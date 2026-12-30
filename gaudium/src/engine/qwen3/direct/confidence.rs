@@ -9,7 +9,7 @@ const ROW: usize = 64;
 const SCORE_WORDS: usize = EDGES * CANDIDATES * CANDIDATES;
 const RMS_WORDS: usize = (EDGES + 1) * ROW;
 
-// TODO(rusty-bends-overhaul): only choose between two prepared widths
+// TODO(proof #1217): only choose between two prepared widths
 // when either fits. Leave explicit widths and chunk tails to the caller.
 pub(super) fn choose(
     widths: &[u64],
@@ -28,7 +28,7 @@ pub(super) fn choose(
     Ok(Some(if wide(&scores, &scales)? { 15 } else { 7 }))
 }
 
-// TODO(rusty-bends-overhaul): follow the first eight greedy edges (lowest
+// TODO(proof #1217): follow the first eight greedy edges (lowest
 // index wins ties). Their likelihood never overrides a target decision, and
 // a score or scale that is not finite ends the walk, never the request.
 fn wide(scores: &[u32], scales: &[u32]) -> Result<bool> {

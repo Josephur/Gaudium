@@ -26,7 +26,7 @@ const VOCAB: usize = 248_320;
 const HIDDEN: usize = 2048;
 pub(super) const METHOD: &str = "q4-direct-batch";
 
-// TODO(rusty-bends-overhaul): map 1..=64 lanes to the smallest audited step width >= lanes
+// TODO(proof #1217): map 1..=64 lanes to the smallest audited step width >= lanes
 // in {1, 2, 4, 8, 16, 32, 64}, refusing 0 and > 64.
 pub fn step_width_for_lanes(lanes: u32) -> std::result::Result<u64, String> {
     if !(1..=64).contains(&lanes) {
@@ -43,7 +43,7 @@ pub fn step_width_for_lanes(lanes: u32) -> std::result::Result<u64, String> {
 /// (`49,152 = 12 * 4096` covers 4K, 8K+reply=12K, 16K, 32K, and 32K+reply=36,864..49,152
 /// while keeping every `qsa_dot` `Fp32Gemm` at `<= 3` tiles so command pages stay safely
 /// inside the 16,384-page Compact MME shared pool).
-// TODO(rusty-bends-overhaul): Prove command-page and completion-window fit before raising.
+// TODO(proof #1217): Prove command-page and completion-window fit before raising.
 pub(super) const WIDE_256_MAX_CTX: u64 = 49_152;
 
 /// Opt-in committed prompt-only width for single-lane Direct-SCAL Qwen4 batch mode.
@@ -120,7 +120,7 @@ pub(in crate::engine::qwen4::direct) enum Firmware {
 }
 
 /// Chooses the firmware from this process's environment. The card is not touched.
-// TODO(rusty-bends-overhaul): Choose the firmware offline. Never attempt
+// TODO(proof #1217): Choose the firmware offline. Never attempt
 // a second device open after an authentication or initialization failure.
 pub(in crate::engine::qwen4::direct) fn firmware() -> std::result::Result<Firmware, String> {
     if let Some(root) = crate::engine::direct_owner::staged_profile() {
@@ -155,7 +155,7 @@ pub(super) fn open_compact_session(
     Ok(session)
 }
 
-// TODO(rusty-bends-overhaul): Every admitted row is a real vocabulary ID and
+// TODO(proof #1217): Every admitted row is a real vocabulary ID and
 // the prompt cursor stays inside the lane, including the first prediction.
 pub(super) fn validate_request(prompt: &[i32], p: &GenParams, max_ctx: usize) -> Result<()> {
     if p.spec_k.is_some() || p.force_draft_k.is_some() {
@@ -249,7 +249,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     run_lanes(batch, cfg, requests)
 }
 
-// TODO(rusty-bends-overhaul): the verifier admits the entire requested reply or the row is refused before loading.
+// TODO(proof #1217): the verifier admits the entire requested reply or the row is refused before loading.
 fn check_room(ids: &[i32], p: &GenParams, ctx: u64) -> std::result::Result<(), String> {
     if p.max_new == 0 {
         return Err("Qwen4 batch needs a positive reply budget".into());

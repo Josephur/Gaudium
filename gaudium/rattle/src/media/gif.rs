@@ -51,7 +51,7 @@ struct Delays {
 }
 
 /// How long each image behind the one whose pixels begin at `from` is shown, in milliseconds.
-// TODO(rusty-bends-overhaul): no more delays are read than the library counted and had room for (`gr_gif_delays`
+// TODO(proof #1217): no more delays are read than the library counted and had room for (`gr_gif_delays`
 // proves `count <= length delays` of the Rattle text).
 pub fn delays(b: &[u8], mut from: usize) -> Vec<u32> {
     let (mut all, mut some) = (Vec::new(), [0u32; 64]);

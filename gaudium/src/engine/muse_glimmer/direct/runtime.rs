@@ -144,7 +144,7 @@ fn upload_padded_vocab<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: 
 
 /// What every layout stores beside its layers: the vocabulary matrices, the final norm and the
 /// RoPE tables, whose rows the threads compute.
-// TODO(rusty-bends-overhaul): a RoPE table holds one row per position its span has room for.
+// TODO(proof #1217): a RoPE table holds one row per position its span has room for.
 pub(super) fn upload_shared<'env>(
     pool: &Pool<'_, 'env>,
     store: &'env SafetensorsStore,
@@ -188,7 +188,7 @@ fn matrix<'a>(store: &'a SafetensorsStore, key: &str, shape: [u64; 2]) -> Result
 }
 
 /// Refuses a checkpoint with matrices this engine does not read, before the card is asked for.
-// TODO(rusty-bends-overhaul): every matrix that `upload_layer` reads is one of these.
+// TODO(proof #1217): every matrix that `upload_layer` reads is one of these.
 pub(super) fn check_matrices(model_dir: &Path, prefix: &str) -> std::result::Result<(), String> {
     let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))?;
     let layers = (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("{prefix}layers.{l}.{name}.weight"), [n.into(), k.into()])));
@@ -208,7 +208,7 @@ const DRAFT_HEAD: &str = "draft_lm_head";
 /// copied from the checkpoint or the cache as it is lies in mapped files. `fp8`: the files of a load with FP8
 /// weights; `coded`: the checkpoint's matrices are FP8, so every one that is not in the cache is decoded;
 /// `threads`: [`load_threads`](crate::engine::direct_load::packing::load_threads).
-// TODO(rusty-bends-overhaul): every copy of a weight matrix that a load makes in memory is part of a step.
+// TODO(proof #1217): every copy of a weight matrix that a load makes in memory is part of a step.
 pub(super) fn host_steps(fp8: Option<&Fp8Files>, coded: bool, drafter: Drafter, threads: usize) -> Vec<crate::hostmem::Stage> {
     let step = |what, scratch| crate::hostmem::Stage { what, keeps: 0, scratch };
     // (every checkpoint has its readout in BF16)
@@ -237,7 +237,7 @@ pub(super) fn load_fp8_files(
 /// (`[N_KV_HEADS * 128, K]`) go into `[even 0..63, odd 64..127]` lane order, so
 /// the sums of `PV256` feed `v_convert_f32_to_bf16_all_b` of the kernels that gate them directly, with
 /// zero extra deinterleave kernel.
-// TODO(rusty-bends-overhaul): prove v_lane_row is a bijection on rows within each
+// TODO(proof #1217): prove v_lane_row is a bijection on rows within each
 // 128-row KV head that maps row i -> 2*i and row 64+i -> 2*i+1 for i in 0..64.
 fn v_lane_row(r: usize) -> usize {
     let head = HEAD_DIM as usize;
@@ -262,7 +262,7 @@ fn upload_v_lanes<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: impl 
 
 // Single and batched attention use different KV layouts but store the same weights;
 // single-lane paired-V sets `permute_v_lanes = true` after quantization (preserving `--fp8-cache`).
-// TODO(rusty-bends-overhaul): K and V partition the projection span at the resolved element size.
+// TODO(proof #1217): K and V partition the projection span at the resolved element size.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload_layer<'env, S>(
     pool: &Pool<'_, 'env>,
@@ -445,7 +445,7 @@ struct Lbf16Spec<'a> {
 /// Returns barrier node IDs (all emitted `tile_join` nodes if any, else the last <=2
 /// `lbf16_4e` TPC nodes dominating both ping-pong bank chains) so the next non-`lbf16_4e`
 /// TPC node cannot interleave with `Cache::Resident` launches.
-// TODO(rusty-bends-overhaul): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
+// TODO(proof #1217): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
 // precedes every subsequent lbf16_4e TPC (Resident), and the returned barrier dominates all
 // lbf16_4e TPC nodes of this group.
 #[allow(clippy::too_many_arguments)]
@@ -1308,7 +1308,7 @@ const fn alone(c: usize, quads: usize) -> bool {
 }
 
 /// The programs that read the keys up to `end`, of a layer with the first `quads` quads and the single chunks `single`.
-// TODO(rusty-bends-overhaul): every page of keys below `end` is read by one program, and the chunks ascend.
+// TODO(proof #1217): every page of keys below `end` is read by one program, and the chunks ascend.
 fn chunk_runs(end: u32, quads: usize, single: impl Fn(usize) -> bool, mut run: impl FnMut(ChunkRun)) {
     let mut c = 0;
     while c / DECODE_QUAD_CHUNKS < quads && MG_GRID.group_pages(end, c + DECODE_QUAD_CHUNKS - 1) > 0 {
@@ -1547,7 +1547,7 @@ impl<'a> StepViews<'a> {
 
     /// Of a drafted block of each of `lanes`, whose rows lie one lane behind the other in the buffers of
     /// `all`; `wide`: the kernels over so many rows.
-    // TODO(rusty-bends-overhaul): the rows of `all` are those of `lanes`, each once and in their order.
+    // TODO(proof #1217): the rows of `all` are those of `lanes`, each once and in their order.
     pub(super) fn joint([one, wide]: [Slots; 2], all: &'a ModelLayout, lanes: &'a [ModelLayout], outs: [Span; PF_SWA_FUSED]) -> Self {
         let mut whole = DecodeView::new(true, wide, all);
         whole.t = ROWS * lanes.len() as u32;
@@ -1555,7 +1555,7 @@ impl<'a> StepViews<'a> {
     }
 
     /// Where the attention's output goes at `window`'s place in a program: of all rows, and of each lane.
-    // TODO(rusty-bends-overhaul): the lanes' parts are disjoint and fill the whole.
+    // TODO(proof #1217): the lanes' parts are disjoint and fill the whole.
     fn attention_out(&self, window: Option<usize>) -> Result<(Span, Vec<Span>)> {
         let of = |v: &DecodeView| f8_in(v.f8, |a| a.ao, v.ao_flat);
         let Some(whole) = window.and_then(|idx| self.outs.map(|outs| outs[idx])) else {
@@ -1681,7 +1681,7 @@ impl DecodeView {
     }
 }
 
-// TODO(rusty-bends-overhaul): the last verified position is inside the allocated KV cache.
+// TODO(proof #1217): the last verified position is inside the allocated KV cache.
 fn verifier_end(base: u32, max_kv: u32) -> Result<u32> {
     let end = base.checked_add(ROWS).filter(|&e| e <= max_kv)
         .ok_or("verifier block exceeds target context")?;
@@ -2758,7 +2758,7 @@ pub(super) enum Stream {
 
 impl Stream {
     /// The layers whose K/V rows it reads, and those whose it writes.
-    // TODO(rusty-bends-overhaul): no program of a prompt pair but the pages of a full-attention layer
+    // TODO(proof #1217): no program of a prompt pair but the pages of a full-attention layer
     // touches any other layer's rows.
     pub(super) fn rows(self) -> [Option<usize>; 2] {
         match self {
@@ -3875,7 +3875,7 @@ fn prepare_prefill_pair_dags(
     let skip = direct_trace::skip()?;
     // The pool: one tile's inputs of the dense products, behind them the other tile's (`s6`) or the window slots, and at the end
     // both tiles' gated attention outputs, which one program leaves for the next, behind the slots of the page programs between.
-    // TODO(rusty-bends-overhaul): no two of these overlap that are live at once.
+    // TODO(proof #1217): no two of these overlap that are live at once.
     let tiles = [
         (pf_a_hbm, fp8_a_hbm, pg.pf_swa_part[0], pg.pf_swa_stats[0]),
         (layout.prefill_b, layout.fp8.map(|f| f.prefill_b), pg.pf_swa_part_b, pg.pf_swa_stats_b),
@@ -4056,7 +4056,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         // - [0..39.0 MiB): 2 x 19.5 MiB LBF16 ping-pong banks (decode pre+swa & post DAGs)
         // - [39.0..47.75 MiB): decode_scores/probs + decode_swa_part[0]/stats[0] (100% disjoint)
         // - [0..12.0 MiB) aliased by full-attention chunk/quad DAGs (which never touch LBF16 banks)
-        // TODO(rusty-bends-overhaul): LBF16 decode banks [0..39 MiB) are strictly disjoint from
+        // TODO(proof #1217): LBF16 decode banks [0..39 MiB) are strictly disjoint from
         // decode_scores/probs/swa_part[0]/swa_stats[0] [39..47.75 MiB), and full-attention
         // decode_ao_part/stats [0..12 MiB) are disjoint from decode_scores/probs [39..47 MiB).
         let mut lb_off = 0u64;
@@ -4183,7 +4183,7 @@ fn pf_pair_programs<'a>(
 
 /// Puts `embeds` in the place of rows of the tile at `at`, which has `most`: `(row, values)`, in order.
 /// Rows that follow each other go up in one piece.
-// TODO(rusty-bends-overhaul): every row lands at its own place in the tile, and none outside it.
+// TODO(proof #1217): every row lands at its own place in the tile, and none outside it.
 fn upload_rows(session: &mut DagSession, hbm: ResidentBuffer, at: u64, most: u32, embeds: &[(u32, &[u16])]) -> Result<()> {
     for (first, bytes) in row_pieces(most, embeds)? {
         session.upload_range(hbm, at + u64::from(first) * u64::from(HIDDEN) * 2, &bytes)?;
@@ -4354,7 +4354,7 @@ impl ResidentModel {
     /// every layout). `drafter`: the DFlash2 drafter to lay out and prepare, if any.
     /// `for_calibrate`: also prepare per-layer block DAGs for FP8 calibration.
     /// `beside`: HBM bytes the caller allocates from the session after the load.
-    // TODO(rusty-bends-overhaul): prove a drafter is never prepared without the block
+    // TODO(proof #1217): prove a drafter is never prepared without the block
     // verifier, and that the block programs touch no drafter span.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_and_load_mode(
@@ -4476,7 +4476,7 @@ impl ResidentModel {
             preflight_lbf16_weights(&files.model, model_dir, spec, no_cache)?;
         }
 
-        // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
+        // TODO(proof #1217): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
         let retain = super::taps::retain_for(tapping.plan.as_ref(), tapping.capture)
             .or_else(|| retain_for_verify.then_some(super::layout::Retain::all(None)));
@@ -4766,7 +4766,7 @@ impl ResidentModel {
             let lease = tapping.lease.expect("Rapid supplied the active owner lease");
             use crate::engine::rapid_family;
             let pairs = model.prefill_pair_dags.is_some();
-            // TODO(rusty-bends-overhaul): a generation reset invalidates every program, so replace all handles before replay.
+            // TODO(proof #1217): a generation reset invalidates every program, so replace all handles before replay.
             if model.block_plan.is_some() || model.calib_dags.is_some() || model.draft_dags.is_some()
                 || model.steer.is_some() || model.taps.is_some() || model.pending_taps.is_some() {
                 c.closing("error");
@@ -4825,7 +4825,7 @@ impl ResidentModel {
     /// Prepares programs that read the chunks past [`INPLACE_CHUNKS`] in place for the decode steps, as many as the
     /// command pages everything else of the load has left hold: first the quads, from the shortest context up, since
     /// one saves every longer step its four copies; then the chunks that a step reads behind its last quad.
-    // TODO(rusty-bends-overhaul): called behind everything else a load prepares, so it takes no page anything needs,
+    // TODO(proof #1217): called behind everything else a load prepares, so it takes no page anything needs,
     // and a want of pages never fails a load.
     pub(super) fn fill_in_place(&mut self, before: impl Fn() -> std::result::Result<(), String>) -> Result<()> {
         let Some((texts, handles, slots)) = self.later.take() else { return Ok(()) };
@@ -5008,7 +5008,7 @@ impl ResidentModel {
 
     /// Upload what the programs of a block read from the host: its tokens, the position of its first row, and where its rows stand
     /// and what they see.
-    // TODO(rusty-bends-overhaul): the three spans lie one behind the other with nothing between them but the padding of their lines.
+    // TODO(proof #1217): the three spans lie one behind the other with nothing between them but the padding of their lines.
     fn put_block(&mut self, block: &BlockRows, base: u32) -> Result<()> {
         let sc = &self.layout.block;
         let (tokens, table) = (block.tokens.map(|t| (t as i32).to_le_bytes()), block.table());
@@ -5380,7 +5380,7 @@ impl ResidentModel {
 
     /// The token after row `row` of `rows`, whose input stands at `pos`: from the row's list, or from the row itself where
     /// the list does not decide it.
-    // TODO(rusty-bends-overhaul): stride over whole padded rows, but only expose the vocabulary to the target sampler. A
+    // TODO(proof #1217): stride over whole padded rows, but only expose the vocabulary to the target sampler. A
     // list and the row read in its place are the same row of the same pass.
     fn pick_row(&mut self, rows: Span, row: usize, list: Option<&[u8]>, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
         if let Some(id) = list.map(|l| pick.listed(l, pos)).transpose()?.flatten() {

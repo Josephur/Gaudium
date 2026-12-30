@@ -18,7 +18,7 @@ const TABLE_BYTES: u64 = 819_200;
 const LONGEST: u64 = 256 << 20;
 
 /// `path`, or for [`AUTO`] the file with the table of this machine's library.
-// TODO(rusty-bends-overhaul): what this returns for "auto" has the digest of the table this build runs.
+// TODO(proof #1217): what this returns for "auto" has the digest of the table this build runs.
 pub fn resolve(path: PathBuf) -> Result<PathBuf, String> {
     if path.as_os_str() != AUTO {
         return Ok(path);
@@ -55,7 +55,7 @@ fn extract(library: &Path, check: impl Fn(&Path) -> Result<(), String>) -> Resul
 }
 
 /// The bytes of [`TABLE`] in the 64-bit x86 library `file`.
-// TODO(rusty-bends-overhaul): the bytes are read only from one symbol of the right name, kind and size that lies within
+// TODO(proof #1217): the bytes are read only from one symbol of the right name, kind and size that lies within
 // one section with data, and every offset is computed without a wrap.
 fn table(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
     let head = at(file, 0, 64)?;

@@ -97,7 +97,7 @@ impl HostMemory {
     pub fn available(&self) -> u64 {
         self.groups.iter().fold(self.host_available, |left, g| {
             [g.limit, g.high].into_iter().fold(left, |left, bound| {
-                crate::verified::hc_chain_step(
+                crate::decisions::hc_chain_step(
                     left,
                     bound.is_some(),
                     bound.unwrap_or(0),

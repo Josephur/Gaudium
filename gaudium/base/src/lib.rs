@@ -43,5 +43,5 @@ pub use gaudium_both::panic_guard;
 pub use gaudium_both::{trial_panic, TRIAL_PANICS};
 pub use gaudium_files::{base64, json, safetensors};
 pub use gaudium_decisions as decisions;
-/// The name of [`decisions`] that most callers still use.
+/// The old name of [`decisions`], for branches that still use it.
 pub use gaudium_decisions as verified;

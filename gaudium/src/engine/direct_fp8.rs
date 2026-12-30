@@ -29,7 +29,7 @@ pub(crate) fn fp8(b: Span, pitch: u32) -> Fp8Matrix {
     Fp8Matrix::new(b.address(), b.bytes(), pitch, FP8_BIAS)
 }
 
-// TODO(rusty-bends-overhaul): A {rows, k}, B {columns, k} Nk and C {rows, columns}
+// TODO(proof #1217): A {rows, k}, B {columns, k} Nk and C {rows, columns}
 // are dense and exactly cover the product.
 /// The unscaled FP8 product `C = A B^T` of the Direct engines, B in Nk storage. Wide
 /// reductions and the long outputs take the long-K walk; the rest take the plain one.
@@ -47,7 +47,7 @@ pub(crate) fn product(rows: u32, k: u32, columns: u32, a: Span, b: Span, c: Span
     .map_err(|e| format!("FP8 M{rows} K{k} N{columns}: {e:?}"))
 }
 
-// TODO(rusty-bends-overhaul): the cast's complete vectors exactly cover the input.
+// TODO(proof #1217): the cast's complete vectors exactly cover the input.
 /// How the site cast walks `{k, rows}`: as `vectors` dense rows of `lanes` elements, a box of
 /// `box_rows` of them per TPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +115,7 @@ pub(crate) fn cast_kernel(lanes: u32) -> Result<(Plan, Vec<u8>)> {
     Ok((p, code))
 }
 
-// TODO(rusty-bends-overhaul): every table entry is a positive normal power of
+// TODO(proof #1217): every table entry is a positive normal power of
 // two, so BF16 holds it exactly and the scaled product rounds only once.
 /// BF16 bytes of positive, normal powers of two.
 pub(crate) fn encode(values: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
@@ -187,7 +187,7 @@ pub(crate) enum Derived {
 }
 
 impl Derived {
-    // TODO(rusty-bends-overhaul): a cast site has one scalar scale and a vector
+    // TODO(proof #1217): a cast site has one scalar scale and a vector
     // that divides its width; a scaled product has one scale per output column.
     /// The constant of an FP8 cast or scaled product node: its name, bytes and source.
     pub(crate) fn of_node(n: &NodeIoView<'_>) -> Result<Option<(String, u64, Self)>> {

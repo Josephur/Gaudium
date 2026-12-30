@@ -253,7 +253,7 @@ fn cluster(case: &Case) -> CardCluster {
 
 fn report() -> MemReport {
     let mut r = MemReport::new();
-    r.add(crate::verified::HbmCat::CatOther, "test", "made up", 5);
+    r.add(crate::decisions::HbmCat::CatOther, "test", "made up", 5);
     r
 }
 

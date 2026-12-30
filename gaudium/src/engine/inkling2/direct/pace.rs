@@ -113,7 +113,7 @@ impl Pace {
 
     /// The drafts of a step that one lane takes alone ([`DraftBudget::choose`]), where `ready` says of a count
     /// whether its programs are prepared, and the context chunks they read.
-    // TODO(rusty-bends-overhaul): the count is one of the request's and at most room, or 0.
+    // TODO(proof #1217): the count is one of the request's and at most room, or 0.
     pub(super) fn drafts(&self, seen: Option<&DraftBudget>, room: u64, left: usize, ready: &dyn Fn(u64) -> (bool, u64)) -> u64 {
         seen.map_or(0, |b| b.choose(room, left, &|n, tokens| self.cost(1, n + 1, ready(n), left as f64 / tokens)))
     }

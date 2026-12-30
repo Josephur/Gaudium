@@ -3,7 +3,7 @@
 //! byte per weight and a BF16 scale per block of 128 x 128) instead of as BF16 matrices. Every
 //! expert stays on the card.
 //!
-//! - **The plan** (`verified/moe_pack.bend`, `mp_plan`): the last layers are packed, none when
+//! - **The plan** (`gaudium/decisions/src/moe_pack.rs`, `mp_plan`): the last layers are packed, none when
 //!   everything fits in BF16, and the layout never takes more than the cap.
 //! - **A decode pass** of a packed layer numbers the experts its rows route to
 //!   (`gaudium_moe_pack_ids`), expands each of them once into BF16 scratch matrices
@@ -33,7 +33,7 @@
 
 use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
 use crate::model_spec::ModelSpec;
-use crate::verified::{
+use crate::decisions::{
     mp_bytes, mp_cache_batches, mp_code_budget, mp_cols_ok, mp_entries, mp_expert_bf16,
     mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan, mp_layer_packed, mp_layers,
     mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_slots_lanes_ok,
@@ -200,7 +200,7 @@ impl PackPlan {
                 gib(budget)
             )
         })?;
-        let spills = s.plan != crate::verified::MsPlan::MsAll;
+        let spills = s.plan != crate::decisions::MsPlan::MsAll;
         let pack = Self {
             plan: MpPlan::MpPacked(n),
             n,
@@ -253,7 +253,7 @@ pub struct CachePlan {
     pub pack: Option<PackPlan>,
 }
 
-/// Maps the CLI/server expert cache tier enum to the verified core's [`MpTier`].
+/// Maps the CLI/server expert cache tier enum to the decision crate's [`MpTier`].
 fn to_mp_tier(tier: MoeCacheTier) -> MpTier {
     match tier {
         MoeCacheTier::Auto => MpTier::MtAuto,
@@ -265,7 +265,7 @@ fn to_mp_tier(tier: MoeCacheTier) -> MpTier {
 }
 
 /// Whether `--moe-cache-mb` with `tier` may run batched decode steps across parallel lanes
-/// (`verified::mp_cache_batches`).
+/// (`decisions::mp_cache_batches`).
 pub fn tier_batches(spec: &ModelSpec, tier: MoeCacheTier, cache_mb: u64) -> bool {
     let cached = cache_mb > 0;
     let pack_ok = cached
@@ -293,7 +293,7 @@ impl CachePlan {
             match PackPlan::new(spec, budget) {
                 Ok(pack) => {
                     // every lane's rows may share one pass
-                    let pass = crate::verified::mp_batched_pass(lanes as u64, rows)
+                    let pass = crate::decisions::mp_batched_pass(lanes as u64, rows)
                         .ok_or_else(|| "moe cache: the batched pass rows overflow".to_string())?;
                     let hot = |p: PackPlan| if tier == MoeCacheTier::Packed { p } else { p.with_hot(spec.experts_per_tok, budget, pass) };
                     return Ok(Self { slots: None, pack: pack.map(hot) });
@@ -315,7 +315,7 @@ impl CachePlan {
                 match SlotPlan::new(spec, budget, host, rows) {
                     Ok(p) => {
                         return Ok(Self {
-                            slots: (p.plan != crate::verified::MsPlan::MsAll).then_some(p),
+                            slots: (p.plan != crate::decisions::MsPlan::MsAll).then_some(p),
                             pack: None,
                         })
                     }
@@ -346,7 +346,7 @@ impl CachePlan {
     /// that none is dropped without a word: a host store cap when no expert is kept in host
     /// memory, and asked hot slots the cap leaves no room for (packed without them, as the help
     /// says).
-    // TODO(rusty-bends-overhaul): an asked option the plan does not use always yields a line
+    // TODO(proof #1217): an asked option the plan does not use always yields a line
     pub fn unused_asks(&self, cfg: &Qwen3Config) -> Vec<String> {
         let mut v = Vec::new();
         if cfg.moe_cache_host_mb > 0 && self.slots.is_none() {
@@ -475,7 +475,7 @@ mod tests {
 
     #[test]
     fn packed_slots_keep_the_reserve_and_the_codes_under_the_cap() {
-        use crate::verified::{ms_device_bytes, ms_plan, MsPlan};
+        use crate::decisions::{ms_device_bytes, ms_plan, MsPlan};
         let (cb, sc) = (3u64 << 20, 384u64);
         for (cap, slots) in [(28u64, 225u64), (20, 155), (12, 85), (8, 50)] {
             let reserve = mp_reserve(N, NE, EB, sc).unwrap();
@@ -497,8 +497,8 @@ mod tests {
         for d in [0, 100, 256, 640, 1536 - 1, 8192] {
             assert_eq!(mp_cols_ok(d, MAX_COL_BLOCKS, FEW_COL_BLOCKS, COL_BLOCK_STEP), d == 0, "{d}");
         }
-        assert!(crate::verified::mp_pass_ok(8, 16, MAX_PASS_IDS).unwrap());
-        assert!(!crate::verified::mp_pass_ok(8, 17, MAX_PASS_IDS).unwrap());
+        assert!(crate::decisions::mp_pass_ok(8, 16, MAX_PASS_IDS).unwrap());
+        assert!(!crate::decisions::mp_pass_ok(8, 17, MAX_PASS_IDS).unwrap());
     }
 
     #[test]
@@ -519,9 +519,9 @@ mod tests {
             assert!(tier_batches(&spec, tier, 0), "{tier:?}");
         }
 
-        // Exact batched pass sizing pinned in Rust while Bend enforces the coverage bound.
+        // Exact batched pass sizing pinned here, while the decision crate enforces the coverage bound.
         for (lanes, rows, want) in [(0, 1, 1), (1, 1, 1), (4, 1, 4), (1, 8, 8), (4, 8, 32)] {
-            assert_eq!(crate::verified::mp_batched_pass(lanes, rows), Some(want));
+            assert_eq!(crate::decisions::mp_batched_pass(lanes, rows), Some(want));
         }
 
         // On-card tiers batch; host-spilled tiers do not.

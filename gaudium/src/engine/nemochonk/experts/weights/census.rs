@@ -113,7 +113,7 @@ fn encode(scan: &MoeLiveScan) -> Vec<u8> {
     bytes
 }
 
-// TODO(rusty-bends-overhaul): each bit selects one in-range row, with block offsets and padded counts derived from that same mask.
+// TODO(proof #1217): each bit selects one in-range row, with block offsets and padded counts derived from that same mask.
 fn decode(plan: &MoeWeightsPlan, bytes: &[u8]) -> Result<MoeLiveScan, String> {
     let dim = plan.expert_hidden_dim as usize;
     let stride = dim / 8 + 5;
@@ -219,7 +219,7 @@ fn size(plans: &[MoeWeightsPlan]) -> Result<usize, String> {
     })
 }
 
-// TODO(rusty-bends-overhaul): a trailing dot or relative checkpoint must still yield a sibling cache.
+// TODO(proof #1217): a trailing dot or relative checkpoint must still yield a sibling cache.
 fn cache_dir(dir: &Path) -> Result<std::path::PathBuf, String> {
     let model = dir.components().collect::<std::path::PathBuf>();
     let model = if model.file_name().is_none() {
@@ -234,7 +234,7 @@ fn cache_dir(dir: &Path) -> Result<std::path::PathBuf, String> {
 }
 
 impl Census {
-    // TODO(rusty-bends-overhaul): a load accepts only one complete, ordered census for this exact checkpoint and layout.
+    // TODO(proof #1217): a load accepts only one complete, ordered census for this exact checkpoint and layout.
     fn parse(plans: &[MoeWeightsPlan], key: [u8; 32], data: &[u8]) -> Result<Self, String> {
         if data.len() != size(plans)?
             || &data[..8] != VERSION
@@ -265,7 +265,7 @@ impl Census {
         Ok(out)
     }
 
-    // TODO(rusty-bends-overhaul): exact offsets, metadata, scales and overflow tables agree before upload.
+    // TODO(proof #1217): exact offsets, metadata, scales and overflow tables agree before upload.
     pub(crate) fn for_upload(
         &self,
         spec: &NemoChonkSpec,

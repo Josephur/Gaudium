@@ -18,7 +18,7 @@ fn range(base: Span, item: Span) -> Result<std::ops::Range<usize>> {
     Ok(i..i + item.bytes() as usize)
 }
 
-// TODO(rusty-bends-overhaul): Output tail padding is inside the scratch reservation and cannot overwrite the input.
+// TODO(proof #1217): Output tail padding is inside the scratch reservation and cannot overwrite the input.
 fn padded(scratch: Span, output: Span, input: Span) -> Result<Span> {
     if !scratch.contains(output)
         || !scratch.contains(input)
@@ -147,7 +147,7 @@ pub(in super::super) fn run(mut replay: Replay<'_>) -> Result<()> {
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): One full engine pair drains before any page rewrite or reuse of the current tensor planes.
+// TODO(proof #1217): One full engine pair drains before any page rewrite or reuse of the current tensor planes.
 fn attention(dev: &mut Device, replay: &mut Replay<'_>, hbm: Span) -> Result<(usize, u32, usize)> {
     let memory = dev.memory();
     let page = memory.pages.subspan(0, PAGE).map_err(error)?;

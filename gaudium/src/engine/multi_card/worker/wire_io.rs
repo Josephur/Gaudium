@@ -97,7 +97,7 @@ pub(super) fn put_counts(w: &mut impl Write, c: &Option<CardCounts>) -> io::Resu
         }
     }
 }
-// TODO(rusty-bends-overhaul): a window that crosses the socket has a positive, finite length and no
+// TODO(proof #1217): a window that crosses the socket has a positive, finite length and no
 // negative count, so every rate made of it is a number.
 pub(super) fn get_counts(r: &mut impl Read) -> io::Result<Option<CardCounts>> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("invalid card counts: {what}"));

@@ -30,7 +30,7 @@ impl Launch {
     }
 
     /// A step that verified `drafts` and handed out `tokens`.
-    // TODO(rusty-bends-overhaul): accepted <= min(emitted, drafted), and counts the leading tokens
+    // TODO(proof #1217): accepted <= min(emitted, drafted), and counts the leading tokens
     // that are the step's drafts.
     pub(super) fn step(drafts: &[i32], tokens: &[(usize, i32)]) -> Self {
         let accepted = drafts.iter().zip(tokens).take_while(|(d, t)| **d == t.1).count();
@@ -74,7 +74,7 @@ impl Link {
 }
 
 /// What a request that has `generated` tokens is shown of the `drafts` a worker sent.
-// TODO(rusty-bends-overhaul): only a request that asked is shown drafts, behind its first token, and
+// TODO(proof #1217): only a request that asked is shown drafts, behind its first token, and
 // only words of the vocabulary, no more than the tokens it still takes.
 pub(super) fn shown(p: &GenParams, vocab: usize, generated: u64, drafts: &[i32]) -> io::Result<Option<GhostDraft>> {
     if p.ghost.is_none() {
@@ -110,7 +110,7 @@ impl Feed {
         self.live.begin_request(prompt as u64, label, notes);
     }
 
-    // TODO(rusty-bends-overhaul): a launch is replayed only when the parent holds its tokens, so the
+    // TODO(proof #1217): a launch is replayed only when the parent holds its tokens, so the
     // counts the server shows never run ahead of the reply.
     pub(super) fn launch(&mut self, l: Launch, generated: usize) -> io::Result<()> {
         let told = self.told + match l {

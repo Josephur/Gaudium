@@ -43,7 +43,7 @@ impl Options {
     /// Single-lane aliases accept `(None, None)` or `(Some("reports"), Some("token"))`
     /// ([`Self::TOKEN`]); multi-lane batch aliases (`lanes > 1`) do not consume either
     /// flag and accept only `(None, None)`.
-    // TODO(rusty-bends-overhaul): a routed alias never accepts a reader or schedule its worker
+    // TODO(proof #1217): a routed alias never accepts a reader or schedule its worker
     // cannot consume, and explicit selectors are parsed before lane-count checks.
     pub fn routed(
         g2r1: Option<&str>,
@@ -104,7 +104,7 @@ impl Options {
                 )
             }
         };
-        // TODO(rusty-bends-overhaul): The token program is only admitted with
+        // TODO(proof #1217): The token program is only admitted with
         // per-window completion reports from both MME cores.
         if schedule == Schedule::Token && reader != Reader::G2r1Reports {
             return Err("--q4-direct-plan token needs --q4-direct-g2r1 reports".into());

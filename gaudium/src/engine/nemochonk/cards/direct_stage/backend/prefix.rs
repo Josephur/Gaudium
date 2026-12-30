@@ -47,7 +47,7 @@ struct Layout {
 }
 
 impl Layout {
-    // TODO(rusty-bends-overhaul): each field fits the bound lane, and no shifted row reads beyond the key.
+    // TODO(proof #1217): each field fits the bound lane, and no shifted row reads beyond the key.
     fn new(bound: &BoundLaneState, pos: u64, valid: u64, dim: usize) -> Result<Self, String> {
         let pos = u32::try_from(pos).map_err(|_| "invalid prefix length")?;
         if valid >= u64::from(pos) {
@@ -99,7 +99,7 @@ impl Layout {
         })
     }
 
-    // TODO(rusty-bends-overhaul): each reused interval starts at the same lane address and is a prefix of its new field.
+    // TODO(proof #1217): each reused interval starts at the same lane address and is a prefix of its new field.
     fn delta(&mut self, old: &Layout) -> Result<Vec<u8>, String> {
         let mut plan = Vec::new();
         let mut pair = |before: u64, after: u64| {
@@ -135,7 +135,7 @@ impl Layout {
         Ok(plan)
     }
 
-    // TODO(rusty-bends-overhaul): intersections partition the chunk and stay within each field.
+    // TODO(proof #1217): intersections partition the chunk and stay within each field.
     fn visit(
         &self,
         offset: u64,
@@ -165,7 +165,7 @@ impl Layout {
     }
 }
 
-// TODO(rusty-bends-overhaul): the transferred subrange belongs to the same arena as the lane.
+// TODO(proof #1217): the transferred subrange belongs to the same arena as the lane.
 fn region(base: Span, span: Span, from: usize, n: usize) -> Result<CardSpan, String> {
     let s = span
         .subspan(from as u64, n as u64)
@@ -290,7 +290,7 @@ fn copy_part(
             bytes,
         } => {
             let mut bytes = bytes.into_received()?;
-            // TODO(rusty-bends-overhaul): publish a lane cursor only after every ordered chunk was uploaded.
+            // TODO(proof #1217): publish a lane cursor only after every ordered chunk was uploaded.
             if layout.total != total || (offset != 0 && st.import != Some((pos, valid, offset))) {
                 return Err("incompatible or out-of-order prefix".into());
             }

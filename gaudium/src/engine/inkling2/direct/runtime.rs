@@ -48,7 +48,7 @@ use crate::engine::shared::lease::Lease;
 use crate::engine::shared::spec::{DraftBudget, StepTook};
 use crate::hostmem::Stage;
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::verified::mtp_ctx_seen;
+use crate::decisions::mtp_ctx_seen;
 use crate::vision::PreparedImage;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -100,7 +100,7 @@ pub(crate) struct Options {
 }
 
 /// Whether the experts run on FP8 codes at `precision`. Every other matrix is BF16.
-// TODO(rusty-bends-overhaul): a precision this engine does not run is refused, never replaced.
+// TODO(proof #1217): a precision this engine does not run is refused, never replaced.
 pub(super) fn fp8_experts(precision: WeightPrecision) -> Result<bool> {
     match precision {
         WeightPrecision::Auto | WeightPrecision::Bf16 => Ok(false),
@@ -222,7 +222,7 @@ pub(crate) struct Weights {
 /// The weights [`weights`] makes in host memory, for [`packing_stage`]. What goes to the card as
 /// the checkpoint stores it lies in mapped files and is not counted; every owned weight and its
 /// transient packing scratch is.
-// TODO(rusty-bends-overhaul): every non-bank weight that `weights()` allocates on the heap is
+// TODO(proof #1217): every non-bank weight that `weights()` allocates on the heap is
 // counted here with at least its kept bytes and transient scratch.
 pub(super) fn made_on_host(d: &IkDims, plan: &Plan) -> Vec<[u64; 2]> {
     let head_bytes = plan.buffers.get("W_head").copied().unwrap_or(0);
@@ -316,7 +316,7 @@ pub(super) fn made_on_host(d: &IkDims, plan: &Plan) -> Vec<[u64; 2]> {
 /// The steps of a Direct Inkling 2 load that take host memory ([`Stage`]), in the order they run:
 /// non-expert (and drafter) weight packing/upload, per-layer routed expert packing/upload, and the
 /// on-card vision tower's kept host front-end and upload scratch.
-// TODO(rusty-bends-overhaul): every stage of `Engine::load` that allocates anonymous host memory
+// TODO(proof #1217): every stage of `Engine::load` that allocates anonymous host memory
 // is represented in execution order, with `keeps` for long-lived host buffers and `scratch` for
 // transient packing/upload buffers.
 pub(super) fn host_steps(d: &IkDims, plan: &Plan, images: Option<&Images>, threads: usize) -> Result<Vec<Stage>> {
@@ -348,7 +348,7 @@ pub(super) fn host_steps(d: &IkDims, plan: &Plan, images: Option<&Images>, threa
 
 /// Refuses a load whose steps (plus any per-server request buffers in `requests`) need more host
 /// or cgroup memory than this process can take now, before opening the card.
-// TODO(rusty-bends-overhaul): every Direct Inkling 2 load checks host and cgroup memory with
+// TODO(proof #1217): every Direct Inkling 2 load checks host and cgroup memory with
 // `direct_load::host::check` before acquiring a device lease or opening a SCAL session.
 pub(super) fn check_host(model: &Model, images: Option<&Images>, requests: impl IntoIterator<Item = Stage>) -> Result<()> {
     let steps = host_steps(&model.d, &model.plan, images, load_threads())?;
@@ -427,7 +427,7 @@ struct Ready {
 /// before the next one is published, and with the last one on return. A failed one leaves a session that
 /// launches nothing more. So the graphs of a load, which share one scratch, never work in it together,
 /// whichever lane or prompt they belong to and wherever a request is cancelled.
-// TODO(rusty-bends-overhaul): no program is published while another one of the load works.
+// TODO(proof #1217): no program is published while another one of the load works.
 fn run(session: &mut DagSession, seq: &[&Ready], what: &str) -> std::result::Result<(), Failed> {
     let dags: Vec<&PreparedDag> = seq.iter().map(|r| &r.dag).collect();
     let reports = direct_trace::run_reported(session, &dags, false, what)?;
@@ -753,7 +753,7 @@ fn room_made(why: &str, released: Result<bool>) -> Result<bool> {
     released.map_err(|e| preparation_failed(why, Err(e)).to_string())
 }
 
-// TODO(rusty-bends-overhaul): a partially prepared step is returned only after successful preparation;
+// TODO(proof #1217): a partially prepared step is returned only after successful preparation;
 // otherwise rollback is attempted once and its failure prevents a capacity retry.
 fn finish_preparation<T>(built: Result<()>, step: T, undo: impl FnOnce(T) -> Result<()>) -> Result<T> {
     match built {
@@ -778,7 +778,7 @@ fn prepare(
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
     // (a buffer that stays has room for the step with the most rows)
-    // TODO(rusty-bends-overhaul): the logits of a step are the rows it writes, none of a step before it.
+    // TODO(proof #1217): the logits of a step are the rows it writes, none of a step before it.
     let logits = l.buffers.iter().position(|b| b.name == "logits").map(|i| spans[i].subspan(0, l.buffers[i].bytes)).transpose().map_err(s)?;
     let mut step = Step { programs: Vec::new(), words: Vec::new(), nodes: 0, used: 0, logits, lists: None };
     let programs = program::programs(l, &spans)?;
@@ -790,14 +790,14 @@ fn prepare(
             step.nodes += p.nodes;
             let (census, words) = program::place(l, &spans, &p, routes).map_err(|e| format!("{what}: {e}"))?;
             step.words.extend(words.map(|w| w.table));
-            // TODO(rusty-bends-overhaul): every read waits for its writers. The edges of the lowering say so
+            // TODO(proof #1217): every read waits for its writers. The edges of the lowering say so
             // (inferring them again costs more than the rest of the preparation), and the constructor refuses
             // a program where one is missing.
             let dag = session.prepare_tiled_mixed_pipeline(|b| {
                 let nodes = issued(program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?, step_order)?;
                 Ok(direct_trace::thin(nodes, direct_trace::skip()?))
             }).map_err(|e| format!("{what}: {e}"))?;
-            // TODO(rusty-bends-overhaul): no completion window overflows its group.
+            // TODO(proof #1217): no completion window overflows its group.
             let windows = dag.window_increments();
             let bounded = windows.iter().all(|n| (1..128).contains(n)) && windows.iter().sum::<u32>() == dag.increments();
             let checked = session.verify_program(&dag).map_err(s).and_then(|_| {
@@ -913,7 +913,7 @@ fn summary(raw: &[u8]) -> String {
 
 /// The first `rows` rows of a tile that images fill, as few pieces as they lie in: the first row of each
 /// piece and its values.
-// TODO(rusty-bends-overhaul): every row of `pictures` below `rows` is in one piece, at its place.
+// TODO(proof #1217): every row of `pictures` below `rows` is in one piece, at its place.
 fn picture_runs(pictures: &[(u32, &[u16])], rows: u64) -> Vec<(u32, Vec<u16>)> {
     let mut out: Vec<(u32, u32, Vec<u16>)> = vec![];
     for &(row, values) in pictures.iter().filter(|p| u64::from(p.0) < rows) {
@@ -1332,7 +1332,7 @@ impl Engine {
             .collect()
     }
 
-    // TODO(rusty-bends-overhaul): no weight file stays mapped once its load has ended.
+    // TODO(proof #1217): no weight file stays mapped once its load has ended.
     fn load(&mut self, o: &Options, files: WeightFiles, t0: Instant, taps: Option<(DirectPlan, &VerifiedArcs)>) -> Result<()> {
         let p = &self.model.plan;
         // The arena: every persistent buffer by name, then the prompt scratch.
@@ -1564,7 +1564,7 @@ impl Engine {
 
     /// Prepares the programs of the step graph uses `uses` (once each); they run together, so none makes
     /// room for another.
-    // TODO(rusty-bends-overhaul): Ok(()) => every one of uses is prepared.
+    // TODO(proof #1217): Ok(()) => every one of uses is prepared.
     fn ensure_uses(&mut self, uses: &[StepUse]) -> Result<()> {
         for &at in uses {
             let (lane, key) = at;
@@ -1639,7 +1639,7 @@ impl Engine {
     /// Releases programs for `pages` command pages in one piece, or for as many as there are: those of
     /// the prompt tiles and of the steps but `uses`, the ones that ran longest ago first. `false`: none
     /// is left.
-    // TODO(rusty-bends-overhaul): no program of uses is released.
+    // TODO(proof #1217): no program of uses is released.
     fn make_room(&mut self, uses: &[StepUse], pages: usize) -> Result<bool> {
         let ends = |p: &PreparedDag| p.command_span().address()..p.command_span().address() + p.command_span().bytes();
         let (stay, go): (Vec<_>, Vec<_>) = self.ages().into_iter().partition(|(_, k)| uses.contains(k));
@@ -1725,7 +1725,7 @@ impl Engine {
 
     /// Runs the prompt graph uses `keys` in order. What does not fit the command arena together
     /// runs in parts: a part that is done makes room for the next.
-    // TODO(rusty-bends-overhaul): every key runs exactly once, in order, and none is released
+    // TODO(proof #1217): every key runs exactly once, in order, and none is released
     // between its preparation and its run.
     fn run_prompt(&mut self, keys: &[PromptKey], what: &str) -> std::result::Result<(), Failed> {
         let mut ran = 0;
@@ -1777,7 +1777,7 @@ impl Engine {
 
     /// Reads the prompt tile of `ids` that starts at `pos` (the positions before it are read):
     /// returns the position after it and, after the last tile, the arg-max of the last row.
-    // TODO(rusty-bends-overhaul): pos < next <= ids.len() <= max_ctx, and the token is returned
+    // TODO(proof #1217): pos < next <= ids.len() <= max_ctx, and the token is returned
     // iff next == ids.len().
     pub(crate) fn prefill_tile(&mut self, ids: &[i32], pos: u64) -> std::result::Result<(u64, Option<i32>), Failed> {
         let len = ids.len() as u64;
@@ -1787,7 +1787,7 @@ impl Engine {
     /// Reads the prompt tile at `pos` of a prompt of `whole` tokens, no row at or past `len`; `half`: at
     /// most half as wide as the widest. `id`: the token of a row. `pictures`: rows from `pos` on, counted
     /// from there, that hold these values in place of a token's embedding.
-    // TODO(rusty-bends-overhaul): behind the embedding and in front of the first application, every row of
+    // TODO(proof #1217): behind the embedding and in front of the first application, every row of
     // the tile that `pictures` names holds its values, and every other one the embedding of its token.
     pub(super) fn tile(&mut self, pos: u64, len: u64, whole: u64, half: bool, id: &dyn Fn(u64) -> i32, pictures: &[(u32, &[u16])]) -> std::result::Result<(u64, Option<i32>), Failed> {
         if len == 0 || len > whole || len > self.model.plan.max_ctx || pos >= len {
@@ -1829,7 +1829,7 @@ impl Engine {
         let (ids_at, cursor_at) = (self.rows.ids.address() - base, self.rows.cursor.address() - base);
         let session = self.session.as_mut().expect("an open engine has a session");
         session.upload_range(hbm, ids_at, &tile_ids).map_err(|e| format!("write tile ids: {e}"))?;
-        // TODO(rusty-bends-overhaul): the second half of a tile starts t / 2 rows behind its first.
+        // TODO(proof #1217): the second half of a tile starts t / 2 rows behind its first.
         let mut cursors = [0u8; plan::CURSORS as usize];
         for (at, row) in [(0, pos), (bind::ALIGN as usize, pos + t / 2)] {
             cursors[at..at + 4].copy_from_slice(&i32::try_from(row).map_err(s)?.to_le_bytes());
@@ -1869,7 +1869,7 @@ impl Engine {
     /// could run, which writes over the same scratch. Nothing here notices a caller elsewhere: with several
     /// lanes there is always a step before it, so the room is a new one and never refuses. Whoever keeps
     /// something in the scratch from one turn to the next has to see to it that no lane encodes in between.
-    // TODO(rusty-bends-overhaul): no program and no pick reads scratch bytes from before a prompt tile or an
+    // TODO(proof #1217): no program and no pick reads scratch bytes from before a prompt tile or an
     // encoder run.
     pub(super) fn encode(&mut self, images: &[Arc<PreparedImage>]) -> std::result::Result<Vec<Vec<u16>>, Fault> {
         self.owner.lease.before_program().map_err(|e| Fault::Device(s(e)))?;
@@ -1883,7 +1883,7 @@ impl Engine {
     /// The logits row the last step or last prompt tile left, soft-capped as the sampled readout
     /// sees it with the card's arg-max still its top, one entry per vocabulary token: the tokens the model cannot emit hold the most
     /// negative finite BF16, as the card's sampler masks them. `None`: it has a NaN or an infinity.
-    // TODO(rusty-bends-overhaul): the row has exactly spec.vocab entries and no token at or past
+    // TODO(proof #1217): the row has exactly spec.vocab entries and no token at or past
     // vocab_out can win a pick.
     pub(crate) fn logits_of(&mut self, row: usize) -> Result<Vec<u16>> {
         let all = self.last_logits.as_ref().ok_or("no logits row to read")?.at;
@@ -1904,7 +1904,7 @@ impl Engine {
 
     /// The list of the best scores of row `row` of [`Self::logits_of`], as the host reads that row. `None`: read
     /// the row, for the card keeps no list of it or no room for the program that makes one.
-    // TODO(rusty-bends-overhaul): a list is one of the rows the last run left, and a run leaves none of the lists before it.
+    // TODO(proof #1217): a list is one of the rows the last run left, and a run leaves none of the lists before it.
     pub(crate) fn list_of(&mut self, row: usize) -> Result<Option<Vec<u8>>> {
         let mut left = self.last_logits.take().ok_or("no logits row to list")?;
         if left.lists.is_none() {
@@ -1962,7 +1962,7 @@ impl Engine {
 
     /// Writes the input words of a step, some of [`plan::HOST_WORDS`] in their order, in one transfer. What
     /// lies between them is cleared.
-    // TODO(rusty-bends-overhaul): the transfer starts and ends in inputs of the step, and between
+    // TODO(proof #1217): the transfer starts and ends in inputs of the step, and between
     // those lie only other inputs of it.
     fn upload(&mut self, inputs: &[(&str, &[u64])]) -> Result<()> {
         let lane = self.lane;
@@ -2033,7 +2033,7 @@ impl Engine {
 
     /// The same, with `n` drafts the drafter guesses behind `tok` in front of it (0: none). The step checks
     /// none of them.
-    // TODO(rusty-bends-overhaul): the block writes the step's token where the host does, and the step reads
+    // TODO(proof #1217): the block writes the step's token where the host does, and the step reads
     // no other row it writes.
     pub(super) fn step_beside(&mut self, tok: i32, pos: u64, n: u64) -> std::result::Result<(i32, Vec<i32>), Failed> {
         if pos >= self.model.plan.max_ctx {
@@ -2073,7 +2073,7 @@ impl Engine {
 
     /// The drafts a step at position `pos` can check: none without a drafter or where the block
     /// would leave the context.
-    // TODO(rusty-bends-overhaul): room(pos) > 0 => pos + room(pos) + 1 <= max_ctx.
+    // TODO(proof #1217): room(pos) > 0 => pos + room(pos) + 1 <= max_ctx.
     pub(crate) fn drafts_at(&self, pos: u64) -> usize {
         let block = self.model.drafter.as_ref().map_or(0, |g| g.c.block);
         if block > 0 && pos + block <= self.model.plan.max_ctx { block as usize - 1 } else { 0 }
@@ -2210,7 +2210,7 @@ impl Engine {
     /// Prepares the steps of a request that goes on at `pos`, plain and with every count of drafts, and those of
     /// the next longer context, while nothing has to make room for them and until `stop` says that a request
     /// has come. A reply then prepares none of them (#716).
-    // TODO(rusty-bends-overhaul): no program is released for one that is only likely.
+    // TODO(proof #1217): no program is released for one that is only likely.
     pub(super) fn prepare_near(&mut self, pos: u64, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         if self.model.drafter.is_none() {
             return Ok(());
@@ -2254,7 +2254,7 @@ impl Engine {
     /// One step of `rows` rows of each of `turns`, in the order of their lanes: what each lane's rows
     /// read behind its last token, and the picks behind all of them. Row `r` of lane `turns[i]` is row
     /// `i * rows + r` of the step ([`Self::logits_of`]).
-    // TODO(rusty-bends-overhaul): every row lies inside the context, and the lanes rise.
+    // TODO(proof #1217): every row lies inside the context, and the lanes rise.
     pub(super) fn lanes_step(&mut self, turns: &[Turn], rows: u64) -> std::result::Result<Vec<(Vec<i32>, Vec<i32>)>, Failed> {
         if turns.windows(2).any(|w| w[0].lane >= w[1].lane) || turns.iter().any(|t| t.pos + rows > self.model.plan.max_ctx || (t.drafts && self.drafts_at(t.pos) == 0)) {
             return Err(format!("no shared step of {rows} rows for {turns:?}").into());
@@ -2305,7 +2305,7 @@ impl Engine {
 
     /// Of the last drafting step `rows` rows are part of the reply: the next block starts from the
     /// last of them.
-    // TODO(rusty-bends-overhaul): the row is one the last pass wrote: 0 <= markov < its rows.
+    // TODO(proof #1217): the row is one the last pass wrote: 0 <= markov < its rows.
     pub(crate) fn kept(&mut self, rows: usize) {
         self.markov = (rows as u64).saturating_sub(1);
     }
@@ -2380,7 +2380,7 @@ impl Engine {
     /// Uploads `doses` (one scalar per active slot in the upcoming launch) to `steer_dose` when
     /// any slot differs from the last written value. Invalidates cached slots (`NaN`) before the
     /// upload so a failed H2D transfer never leaves a stale cached dose.
-    // TODO(rusty-bends-overhaul): every slot `[0..doses.len())` in `steer_dose` holds the exact
+    // TODO(proof #1217): every slot `[0..doses.len())` in `steer_dose` holds the exact
     // requested dose before launch, and any H2D error invalidates the cached slots.
     pub(super) fn steer_set_doses(&mut self, doses: &[f32]) -> Result<()> {
         let Some(st) = &mut self.steer else {
@@ -2419,7 +2419,7 @@ impl Engine {
 
     /// Evaluates the `Mode::Auto` prompt-boundary verdict on relative row `rel_row` of the last
     /// drained prompt tile (`steer_in` holds the exact unsteered BF16 residual of `steer_app`).
-    // TODO(rusty-bends-overhaul): `rel_row` lies within `steer_in` (`(rel_row + 1) * 2 * hid <= steer_in.bytes()`).
+    // TODO(proof #1217): `rel_row` lies within `steer_in` (`(rel_row + 1) * 2 * hid <= steer_in.bytes()`).
     pub(super) fn steer_eval_auto(&mut self, reading: Option<usize>, rel_row: usize) -> Result<AutoVerdict> {
         let Some(st) = &self.steer else {
             return Err("auto steering verdict requested without --steer".into());
@@ -2518,7 +2518,7 @@ impl Engine {
     }
 }
 
-// TODO(rusty-bends-overhaul): the session always closes after the readers and after any allowed releases.
+// TODO(proof #1217): the session always closes after the readers and after any allowed releases.
 fn close_lanes<S>(
     mut session: S,
     left: Left,
@@ -2532,7 +2532,7 @@ fn close_lanes<S>(
     both(both(readers, released), close(session)).map_err(s)
 }
 
-// TODO(rusty-bends-overhaul): both initial load and replay clear every mutable buffer and no weight.
+// TODO(proof #1217): both initial load and replay clear every mutable buffer and no weight.
 fn reset_names<'a>(d: &'a IkDims, p: &'a Plan) -> impl Iterator<Item = &'a String> {
     p.buffers.keys().filter(|n| plan::class(d, n) != plan::Class::Weight)
 }

@@ -187,7 +187,7 @@ const _: () = {
 };
 
 /// Computes `(slot_stride, bank_stride, total_bytes)` for a 2-bank shared-memory collective arena.
-// TODO(rusty-bends-overhaul): every (bank in 0..2, rank in 0..world_size) slot header and payload
+// TODO(proof #1217): every (bank in 0..2, rank in 0..world_size) slot header and payload
 // is 64-byte aligned, pairwise disjoint, and strictly inside total_bytes.
 pub fn shm_collective_bytes(
     world_size: usize,

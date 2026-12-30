@@ -35,7 +35,7 @@ fn plain_chunks(chain: bool, overlap: bool) -> Result<bool, String> {
 }
 
 /// The scratch the chains of a stage need for tiles of up to `max_rows` rows.
-// TODO(rusty-bends-overhaul): no canonical tile width up to max_rows needs more.
+// TODO(proof #1217): no canonical tile width up to max_rows needs more.
 pub(crate) fn chained_scratch(cfg: &MoeBlockConfig, max_rows: u32, slot_h: u32) -> Result<u64, String> {
     let widths = [64u32, 128, 256, 512, 1_024, 2_048, 4_096].into_iter().filter(|&t| t < max_rows);
     widths.chain((max_rows >= 64).then_some(max_rows)).try_fold(0, |best: u64, t| {
@@ -45,7 +45,7 @@ pub(crate) fn chained_scratch(cfg: &MoeBlockConfig, max_rows: u32, slot_h: u32) 
     })
 }
 
-// TODO(rusty-bends-overhaul): only the exact value 1 enables chaining, and malformed values refuse launch.
+// TODO(proof #1217): only the exact value 1 enables chaining, and malformed values refuse launch.
 fn parse(value: Option<&OsStr>, v2: bool) -> Result<bool, String> {
     match value {
         None => Ok(false),
@@ -59,7 +59,7 @@ fn parse(value: Option<&OsStr>, v2: bool) -> Result<bool, String> {
 }
 
 impl V2ScratchLayout {
-    // TODO(rusty-bends-overhaul): a chain gets one disjoint W1 result per chunk, charged once per stage.
+    // TODO(proof #1217): a chain gets one disjoint W1 result per chunk, charged once per stage.
     pub(crate) fn chain_bytes(&self) -> Result<u64, String> {
         let extra = u64::from(self.plan.n_chunks() - 1);
         extra
@@ -70,7 +70,7 @@ impl V2ScratchLayout {
 }
 
 impl WideMoeSchedule {
-    // TODO(rusty-bends-overhaul): partition the original programs once, joining post only with all its producers.
+    // TODO(proof #1217): partition the original programs once, joining post only with all its producers.
     pub(crate) fn prefill_groups(&self, chain: bool) -> impl Iterator<Item = Range<usize>> {
         let count = self.program_count();
         let join = chain
@@ -87,7 +87,7 @@ impl WideMoeSchedule {
         (0..count).step_by(width).map(move |i| i..i + width)
     }
 
-    // TODO(rusty-bends-overhaul): disjoint W1 results stay within scratch and each SRAM refill waits for its prior readers.
+    // TODO(proof #1217): disjoint W1 results stay within scratch and each SRAM refill waits for its prior readers.
     pub(crate) fn emit_prefill_chain(
         &self,
         group: Range<usize>,

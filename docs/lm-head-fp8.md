@@ -58,7 +58,7 @@ BF16 remains the default. The default recipes retain their previous fingerprints
 
 ## Which loads may ask for it
 
-The decision is the verified `lm_head_plan` (`gaudium/verified/lm_head.bend`); a request that
+The decision is the verified `lm_head_plan` (`gaudium/decisions/src/lm_head.rs`); a request that
 cannot run is refused at load with the reason, never run with the BF16 matrix in silence.
 
 | Load | Result |

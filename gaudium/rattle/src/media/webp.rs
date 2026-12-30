@@ -45,7 +45,7 @@ extern "C" {
 }
 
 /// The container and its frames. A still image has one, so the room for more is made only for an animation.
-// TODO(rusty-bends-overhaul): no more frames are read than the library counted and had room for.
+// TODO(proof #1217): no more frames are read than the library counted and had room for.
 pub fn layout(b: &[u8]) -> (Layout, Vec<Frame>) {
     let mut frames = Vec::<Frame>::with_capacity(1);
     loop {

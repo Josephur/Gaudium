@@ -66,7 +66,7 @@ fn hit(b: &[u8; 8], same: u64) -> u64 {
 }
 
 /// Goes on from `i` over blocks without the byte `c`. What is left begins with a block that has it, or is short.
-// TODO(rusty-bends-overhaul): no byte that is passed is `c`.
+// TODO(proof #1217): no byte that is passed is `c`.
 #[inline(always)]
 pub(crate) fn pass(text: &[u8], i: usize, c: u8) -> usize {
     let same = (c as u64).wrapping_mul(ONES);

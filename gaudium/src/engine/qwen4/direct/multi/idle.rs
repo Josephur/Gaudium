@@ -29,7 +29,7 @@ const fn values(kind: usize) -> u32 {
     ROW as u32 / [2, 1, 4][kind]
 }
 
-// TODO(rusty-bends-overhaul): every value of the rows is written once.
+// TODO(proof #1217): every value of the rows is written once.
 fn fits<const KIND: usize>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([rows], []) = (a, s) else { return Err(PacketError::Job) };
     if rows.size[1] == 0 || *g != SPACE {
@@ -39,7 +39,7 @@ fn fits<const KIND: usize>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::resu
 }
 
 /// Zeros in all of `rows`, whose values are of the format `dtype`.
-// TODO(rusty-bends-overhaul): in the format the readers of the rows take, and refused for one without a kernel.
+// TODO(proof #1217): in the format the readers of the rows take, and refused for one without a kernel.
 fn zeros(rows: Span, dtype: SynDataType) -> Result<Work> {
     if !rows.bytes().is_multiple_of(ROW) {
         return Err("rows without a lane of a broken width".into());
@@ -58,7 +58,7 @@ fn zeros(rows: Span, dtype: SynDataType) -> Result<Work> {
 impl Bound<'_> {
     /// Zeros for the slots without a lane where the node `n` joins the rows of all slots in one tensor
     /// (`None`: it does not, or every slot has a lane).
-    // TODO(rusty-bends-overhaul): the rows of every slot without a lane and no other, in each tensor whose
+    // TODO(proof #1217): the rows of every slot without a lane and no other, in each tensor whose
     // rows the slots write.
     pub(super) fn idle_rows(&self, n: &NodeIoView<'_>) -> Result<Option<Work>> {
         if n.guid != "concat" || n.outputs.iter().any(|o| crate::core::lanes::slot_bound(o.name).is_some()) {

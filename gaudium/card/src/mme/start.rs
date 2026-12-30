@@ -12,7 +12,7 @@ use g2cf_proto::mme_indirect as abi;
 use super::layout as fw;
 use crate::json::JsonValue;
 use crate::synapse::scal_fw;
-use crate::verified as v;
+use crate::decisions as v;
 
 /// Command-line flag naming the MME Engine ARC firmware image.
 pub const FLAG: &str = "--mme-firmware";
@@ -43,7 +43,7 @@ const V2_PINS: [(&str, u32); 5] = [
     ),
 ];
 
-// TODO(rusty-bends-overhaul): Only a full image pin selects a slot layout and live capability mask.
+// TODO(proof #1217): Only a full image pin selects a slot layout and live capability mask.
 fn pinned_caps(digest: &str) -> Option<u32> {
     V2_PINS.iter().find_map(|&(pin, caps)| (pin == digest).then_some(caps))
 }
@@ -166,7 +166,7 @@ fn checked_digest(bytes: &[u8]) -> Result<String, String> {
         return Err("it does not carry the G2M1 magic of G2CF_MME_INDIRECT_V1 firmware".into());
     }
     let digest = crate::synapse::recipe_cache::sha256_hex(bytes);
-    // TODO(rusty-bends-overhaul): A tagged V2 image must match the complete measured binary.
+    // TODO(proof #1217): A tagged V2 image must match the complete measured binary.
     // V1 leaves this IVT-to-text gap zero. The digest covers the V2 and optional compact tags
     // (G2M2, capabilities and both strides), including corruption of the tag itself.
     if hbm[0x80..0xa0] != [0; 32] && pinned_caps(&digest).is_none() {

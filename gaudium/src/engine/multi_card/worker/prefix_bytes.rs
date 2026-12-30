@@ -14,7 +14,7 @@ struct Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // TODO(rusty-bends-overhaul): the producer regains exclusive write access only after the last reader drops.
+        // TODO(proof #1217): the producer regains exclusive write access only after the last reader drops.
         if let Some(map) = self.map.take() {
             let _ = self.recycle.send(Some(map));
         }

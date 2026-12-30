@@ -138,7 +138,7 @@ Where a proof is missing, state the invariant in one line at the decision and na
 // TODO(proof #1217): <invariant to prove>
 ```
 
-The decision functions in `gaudium/decisions/` are ordinary code. You may relax a historical cap there or replace its caller with a shared helper. #1217 lists which of them have an OpenRattle proof, most critical first. Older marks `TODO(rusty-bends-overhaul)` mean the same issue.
+The decision functions in `gaudium/decisions/` are ordinary code. You may relax a historical cap there or replace its caller with a shared helper. #1217 lists which of them have an OpenRattle proof, most critical first. The marks `TODO(rusty-bends-overhaul)` left in pinned kernel sources mean the same issue.
 
 ## 3b. Share implementations across models
 

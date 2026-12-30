@@ -40,8 +40,8 @@ pub(crate) fn graph(d: &IkDims, layer: usize) -> Result<Lowered, String> {
     let p = u64::from(PIECES);
     let mut ops = vec![];
     for (up, pool, bank, inputs, tiles, out) in [
-        (true, "W13", IK_BANK_GU, d.hid, crate::verified::ikr_gu_tiles(d.ef), [2 * d.ef / p, d.hid, d.ne, p]),
-        (false, "W2", IK_BANK_DN, d.ef, crate::verified::ikr_dn_tiles(d.hid), [d.hid / p, d.ef, d.ne, p]),
+        (true, "W13", IK_BANK_GU, d.hid, crate::decisions::ikr_gu_tiles(d.ef), [2 * d.ef / p, d.hid, d.ne, p]),
+        (false, "W2", IK_BANK_DN, d.ef, crate::decisions::ikr_dn_tiles(d.hid), [d.hid / p, d.ef, d.ne, p]),
     ] {
         let ext = packer::routed_layer_extents(fmt, inputs, tiles, d.ne)?;
         let mut reads = vec![
@@ -78,7 +78,7 @@ pub(crate) fn sources(l: &Lowered) -> Result<Vec<(&Buffer, u64)>, String> {
 }
 
 /// Bytes of the area that holds any one layer's packed tensors.
-// TODO(rusty-bends-overhaul): every source of every layer lies inside the area, disjoint from the
+// TODO(proof #1217): every source of every layer lies inside the area, disjoint from the
 // layer's others.
 pub(crate) fn area(d: &IkDims) -> Result<u64, String> {
     let mut most = 0;

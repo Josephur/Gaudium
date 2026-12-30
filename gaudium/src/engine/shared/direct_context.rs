@@ -26,7 +26,7 @@ pub(crate) fn direct_context_pages(n: u64) -> bool {
 /// address. A context above 4,096 runs the long programs, limited to the context asked; whether
 /// it fits is the memory plan's answer. Keep this admission check available to server preflight
 /// on every platform.
-// TODO(rusty-bends-overhaul): a served context is a whole number of K/V pages, at least one,
+// TODO(proof #1217): a served context is a whole number of K/V pages, at least one,
 // and every position in it fits a signed 32-bit index.
 pub(crate) fn direct_context_supported(n: u64) -> bool {
     direct_context_pages(n) && n <= DIRECT_REACH

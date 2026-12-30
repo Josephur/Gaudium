@@ -17,7 +17,7 @@ pub(super) use crate::engine::direct_abi::ONE;
 type Result<T> = std::result::Result<T, String>;
 
 // Wave WAVE_SWIGLU, BF16. Each slot has exactly one live row. The kernel clamps the slot count to C and loads four vectors.
-// TODO(rusty-bends-overhaul): Enforce complete gate and up vectors and one bounded counter per slot.
+// TODO(proof #1217): Enforce complete gate and up vectors and one bounded counter per slot.
 pub(super) const ALL: IndexSpace = IndexSpace {
     grid: [EXPERTS as u32, 1, 1, 1, 1],
     ..ONE
@@ -147,7 +147,7 @@ pub(super) struct Outputs {
 }
 
 impl Outputs {
-    // TODO(rusty-bends-overhaul): Disjoint full rows with checked poison between all three matrix boundaries.
+    // TODO(proof #1217): Disjoint full rows with checked poison between all three matrix boundaries.
     pub fn verify(&self, data: &[u8], expected: [&[u8]; 3]) -> Result<()> {
         if data.len() as u64 != self.guarded.bytes() {
             return Err("short expert readback".into());
@@ -256,7 +256,7 @@ impl Layout {
         Ok((first, last))
     }
 
-    // TODO(rusty-bends-overhaul): Each slot owns a unique pair of command pages, both dependency edges and output row.
+    // TODO(proof #1217): Each slot owns a unique pair of command pages, both dependency edges and output row.
     pub fn build(
         &self,
         kernel: &Authenticated<'_>,
@@ -310,7 +310,7 @@ impl Layout {
     }
     // Each group has independent outputs. The caller must fully drain
     // W12 before the eight-slot TPC launch, and drain that before W3.
-    // TODO(rusty-bends-overhaul): Separate static pages cover each product and one full eight-slot work distribution.
+    // TODO(proof #1217): Separate static pages cover each product and one full eight-slot work distribution.
     pub fn stages(
         &self,
         kernel: &Authenticated<'_>,
@@ -342,7 +342,7 @@ impl Layout {
             dims(self.count, [n, 1, 1])?,
             dims(act, [N / 2, 1, n])?,
         ];
-        // TODO(rusty-bends-overhaul): The one-box chain only proves code
+        // TODO(proof #1217): The one-box chain only proves code
         // residency for its own ranks. Prefetch before using all eight boxes.
         let launch = kernel
             .launch(&owned, code, &args, &[], ALL, Cache::Prefetch)
@@ -377,7 +377,7 @@ pub(super) struct Page {
     pub image: Vec<u8>,
 }
 
-// TODO(rusty-bends-overhaul): The checked broadcast launch fits below its context and ECB.
+// TODO(proof #1217): The checked broadcast launch fits below its context and ECB.
 pub(super) fn tpc_page(page: Span, launch: &g2cf_exec::tpc::Launch) -> Result<(Job, Vec<u8>)> {
     use super::PAGE;
     let n = std::mem::size_of_val(launch.program());

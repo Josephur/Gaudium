@@ -41,7 +41,7 @@ pub struct DsaSramStreamPlan {
 impl DsaSramStreamPlan {
     /// Carves all 12 pairwise-disjoint, 256-byte-aligned transient spans inside `sram_arena`
     /// (`<= DSA_SRAM_ARENA_BYTES`, `panel_rows in 1..=256`).
-    // TODO(rusty-bends-overhaul): prove all 12 spans are 256B-aligned, pairwise disjoint, and
+    // TODO(proof #1217): prove all 12 spans are 256B-aligned, pairwise disjoint, and
     // lie within [sram_arena.address(), sram_arena.address() + DSA_SRAM_ARENA_BYTES) for all
     // validated DsaGeometry (idx_heads <= 8, topk == 2048) and panel_rows in 1..=256.
     pub fn bind(sram_arena: Span, geom: DsaGeometry, panel_rows: u32) -> Result<Self> {
@@ -182,7 +182,7 @@ pub(crate) fn dsa_step_access(step: &DsaStep) -> Access {
 /// shared [`direct_order::bounded_predecessors`], enabling automatic ping-pong MME/TPC overlap and
 /// chaining any fan-in above [`direct_order::MAX_WAITS`] (`64`) into parallel chains so every
 /// node fits the Direct-SCAL 64-edge packet bound.
-// TODO(rusty-bends-overhaul): prove `dsa_dag_predecessors` preserves every RAW/WAW/WAR dataflow
+// TODO(proof #1217): prove `dsa_dag_predecessors` preserves every RAW/WAW/WAR dataflow
 // edge over `dsa_step_access` spans (plus explicit `control` edges) and bounds every node's
 // wait list to `<= direct_order::MAX_WAITS` (`64`).
 pub fn dsa_dag_predecessors(
@@ -357,7 +357,7 @@ pub fn lower_indexer_sram_stream(
 /// The `tiles` of [`lower_indexer_sram_stream`]. The part with the newest keys starts the selection
 /// (`first`). A later part goes on with what the one before left in `sram`, and the part with
 /// tile 0 writes `out_pos`.
-// TODO(rusty-bends-overhaul): parts that together hold every tile up to the newest valid key, run from
+// TODO(proof #1217): parts that together hold every tile up to the newest valid key, run from
 // the top down with only the first marked `first`, select the same keys as the whole stream.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_indexer_sram_stream_part(
