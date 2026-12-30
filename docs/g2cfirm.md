@@ -326,8 +326,8 @@ alone selects read-only discovery. Qwen4's token schedule can also run
 Context Radar and Mind Reader after discovery. For a single asynchronous
 collector on the token plan or Direct DSpine, see the
 [inference observatory](observatory.md). Its observer image covers all
-three features. The legacy NIC flight recorder and NIC circuit breaker
-are unavailable on Direct serving. Steering and weight patches follow
+three features. The legacy NIC flight recorder is unavailable on Direct
+serving. Steering and weight patches follow
 the model's Direct capability.
 
 Set `PROFILE` to a new absolute directory beneath a private, trusted

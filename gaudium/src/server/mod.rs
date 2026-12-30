@@ -157,7 +157,7 @@ use stream_out::{ChunkForm, LpEntry, SseSink, StreamOut};
 
 pub use state::{DEFAULT_HSTS_MAX_AGE, hsts_max_age_for, DEFAULT_VISION_MAX_PATCHES, DEFAULT_VISION_MAX_TOKENS, DEFAULT_AUDIO_MAX_TOKENS, ModelSpecEntry, ServerConfig, MAX_SWITCH_HOLD_SECS, ModelRunOptions};
 use state::{MAX_REQUEST_BODY_BYTES, CANCEL_REPLY_WAIT, OWN_MTP_DRAFT_VOCAB, RegisteredModel, sampler_defaults_for_model, Lifecycle, EngineSlot, EventHub, AppState};
-use admission::{host_cache_of, planned_drafter_of, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models, check_bucket_targets};
+use admission::{host_cache_of, planned_drafter_of, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models};
 #[cfg(test)]
 use admission::{check_draft_format, copying_cards, CopyMemory, check_second_drafter, launch_checks};
 pub use shutdown::run_server;
@@ -173,7 +173,7 @@ pub(crate) use prompt_fmt::render_messages;
 use prompt_fmt::{assistant_message_json, logprob_request, LpSrc, logprob_entry, build_model_chat_prompt, builtin_format, ids_json, jq, dir_name, percent_decode, parse_query};
 
 #[cfg(test)]
-use admission::{bucket_targets, draft_step_of, own_mtp_width, planned_method, served_lanes, served_lanes_with_opts, widths_with_lookup, widths_within_block};
+use admission::{draft_step_of, own_mtp_width, planned_method, served_lanes, served_lanes_with_opts, widths_with_lookup, widths_within_block};
 #[cfg(test)]
 use handlers::{models_sse, resolve_static_rel, safe_join, InFlight};
 #[cfg(test)]
@@ -281,8 +281,13 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("GET", "/health") | ("GET", "/v1/health") => {
             let stopping = state.fault_exit.stopping().map(|since| (since, state.waits()));
             // (a server that stops waits for no lock here)
-            let closed = stopping.is_none() && state.slot.lock().unwrap_or_else(|p| p.into_inner()).teardown_failed.is_some();
-            let (status, json) = health(closed, stopping);
+            let (closed, failed) = if stopping.is_some() {
+                (false, false)
+            } else {
+                let slot = state.slot.lock().unwrap_or_else(|p| p.into_inner());
+                (slot.teardown_failed.is_some(), slot.worker_failed())
+            };
+            let (status, json) = health(closed, failed, stopping);
             write_json(&mut stream, status, &json);
         }
         ("GET", "/props") => {
@@ -449,7 +454,7 @@ fn _keep_btree(_: BTreeMap<String, String>) {}
 mod http_tests;
 
 /// Runs the process of a test of the panic guard, if `arg` names one.
-#[cfg(all(test, feature = "rattle-trial", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn panic_peer(arg: &str) {
     http_tests::panics::peer(arg);
 }

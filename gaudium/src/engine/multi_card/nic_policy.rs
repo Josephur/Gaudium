@@ -13,8 +13,7 @@
 //!     disabled for this model and recorded in [`NicPolicyDecision::options_off`]
 //!     (`Vec<crate::nic::options::Unavailable>`) for logs, `/props`, and the Web UI — never silent.
 //!   - Host/TPC-only counterparts (host `--flight-recorder`, TPC-only steering without ARC 48
-//!     readout, and `--prefix-park-copy d2d`) remain allowed. The command line refuses
-//!     `--circuit-breaker` itself on any model.
+//!     readout, and `--prefix-park-copy d2d`) remain allowed.
 
 use super::transport::TransportKind;
 use crate::nic::options::Unavailable;
@@ -28,8 +27,6 @@ pub enum NicCoreFeature {
     ContextRadarNic,
     /// `--observatory` (ARC 49).
     Observatory,
-    /// `--circuit-breaker-nic` (ARC 68).
-    CircuitBreakerNic,
     /// `--flight-recorder-nic` (ARC 47; plain host `--flight-recorder` stays allowed).
     FlightRecorderNic,
     /// `--steer` when using ARC 48 NIC readout/control (TPC-only steering stays allowed).
@@ -45,11 +42,10 @@ pub enum NicCoreFeature {
 }
 
 impl NicCoreFeature {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::MindReader,
         Self::ContextRadarNic,
         Self::Observatory,
-        Self::CircuitBreakerNic,
         Self::FlightRecorderNic,
         Self::SteeringNic,
         Self::NicFirmware,
@@ -64,7 +60,6 @@ impl NicCoreFeature {
             Self::MindReader => "--mind-reader",
             Self::ContextRadarNic => "--context-radar",
             Self::Observatory => "--observatory",
-            Self::CircuitBreakerNic => "--circuit-breaker-nic",
             Self::FlightRecorderNic => "--flight-recorder-nic",
             Self::SteeringNic => "--steer",
             Self::NicFirmware => "--nic-firmware",
@@ -80,7 +75,6 @@ impl NicCoreFeature {
             Self::MindReader => "NIC readout core",
             Self::ContextRadarNic => "NIC context-radar core",
             Self::Observatory => "NIC observatory core (ARC 49)",
-            Self::CircuitBreakerNic => "NIC circuit-breaker core (ARC 68)",
             Self::FlightRecorderNic => "NIC flight-recorder core (ARC 47)",
             Self::SteeringNic => "NIC steering core (ARC 48)",
             Self::NicFirmware => "scale-up NIC firmware image",
@@ -111,7 +105,6 @@ pub struct NicCoreFeatureRequest {
     pub mind_reader: FeatureAsk,
     pub context_radar_nic: FeatureAsk,
     pub observatory: FeatureAsk,
-    pub circuit_breaker_nic: FeatureAsk,
     pub flight_recorder_nic: FeatureAsk,
     pub steering_nic: FeatureAsk,
     pub nic_firmware: FeatureAsk,
@@ -119,7 +112,6 @@ pub struct NicCoreFeatureRequest {
     pub direct_nic: FeatureAsk,
     pub prefix_park_edma: FeatureAsk,
     // Non-NIC counterparts tracked explicitly so callers and tests verify they remain allowed:
-    pub circuit_breaker_host: bool,
     pub flight_recorder_host: bool,
     pub steering_tpc_only: bool,
     pub prefix_park_d2d: bool,
@@ -132,7 +124,6 @@ impl NicCoreFeatureRequest {
             NicCoreFeature::MindReader => self.mind_reader,
             NicCoreFeature::ContextRadarNic => self.context_radar_nic,
             NicCoreFeature::Observatory => self.observatory,
-            NicCoreFeature::CircuitBreakerNic => self.circuit_breaker_nic,
             NicCoreFeature::FlightRecorderNic => self.flight_recorder_nic,
             NicCoreFeature::SteeringNic => self.steering_nic,
             NicCoreFeature::NicFirmware => self.nic_firmware,
@@ -148,7 +139,6 @@ impl NicCoreFeatureRequest {
             NicCoreFeature::MindReader => self.mind_reader = ask,
             NicCoreFeature::ContextRadarNic => self.context_radar_nic = ask,
             NicCoreFeature::Observatory => self.observatory = ask,
-            NicCoreFeature::CircuitBreakerNic => self.circuit_breaker_nic = ask,
             NicCoreFeature::FlightRecorderNic => self.flight_recorder_nic = ask,
             NicCoreFeature::SteeringNic => self.steering_nic = ask,
             NicCoreFeature::NicFirmware => self.nic_firmware = ask,
@@ -167,7 +157,6 @@ impl NicCoreFeatureRequest {
         mind_reader: bool,
         context_radar_nic: bool,
         observatory: bool,
-        circuit_breaker_nic: bool,
         flight_recorder_nic: bool,
         steering_nic: bool,
         nic_firmware: bool,
@@ -188,7 +177,6 @@ impl NicCoreFeatureRequest {
             mind_reader: ask(mind_reader),
             context_radar_nic: ask(context_radar_nic),
             observatory: ask(observatory),
-            circuit_breaker_nic: ask(circuit_breaker_nic),
             flight_recorder_nic: ask(flight_recorder_nic),
             steering_nic: ask(steering_nic),
             nic_firmware: ask(nic_firmware),
@@ -216,7 +204,7 @@ pub struct NicPolicyDecision {
 /// - For multiple cards with a network transport:
 ///   - Any [`FeatureAsk::ExplicitForModel`] feature returns `Err` naming the feature and reason.
 ///   - Any [`FeatureAsk::ServerDefault`] feature is disabled and listed in `options_off`.
-///   - Non-NIC counterparts (`circuit_breaker_host`, `flight_recorder_host`, `steering_tpc_only`,
+///   - Non-NIC counterparts (`flight_recorder_host`, `steering_tpc_only`,
 ///     `prefix_park_d2d`) are unaffected.
 // TODO(rusty-bends-overhaul): on network hops, no NIC-core or network-eDMA feature is
 // silently enabled or silently dropped; explicit asks fail closed before any card open, and
@@ -318,7 +306,6 @@ pub fn check_and_note_process_nic_policy(
         mind_reader,
         context_radar_nic: ask_global(opts.radar),
         observatory: ask_global(opts.observatory),
-        circuit_breaker_nic: ask_global(opts.watchdog),
         flight_recorder_nic: ask_global(opts.recorder),
         steering_nic,
         nic_firmware: ask_global(nic_firmware_configured),
@@ -357,7 +344,6 @@ mod tests {
     #[test]
     fn single_card_keeps_every_nic_core_feature_unchanged() {
         let mut all_explicit = NicCoreFeatureRequest {
-            circuit_breaker_host: true,
             flight_recorder_host: true,
             steering_tpc_only: true,
             prefix_park_d2d: true,
@@ -402,7 +388,6 @@ mod tests {
     #[test]
     fn non_nic_counterparts_remain_allowed_on_multi_card_models() {
         let req = NicCoreFeatureRequest {
-            circuit_breaker_host: true,
             flight_recorder_host: true,
             steering_tpc_only: true,
             prefix_park_d2d: true,

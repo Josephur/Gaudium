@@ -16,16 +16,15 @@ pub(crate) mod source;
 pub(crate) use profile::VerifiedArcs;
 pub(crate) use source::{workspace_bytes, Blocks, OneLane, Step, TapSource, Taps};
 
-use super::{
-    fw, kv_cache, options, probes as probe_files, selftest, v, Cores, KeyCache, ProbeAsk, ProbeSet,
-    ProbeSetup, RadarGeometry, RadarPick, RadarSetup, SteerAsk, TapModel,
-};
+use super::{fw, kv_cache, options, probes as probe_files, v, ProbeAsk, ProbeSet, RadarPick, TapModel};
 use crate::engine::direct_close::both;
 use crate::nic::{
     cores::DirectLink,
     insight::{InsightTap, Item, ProbeFrame, RadarFrame},
+    radar::{KeyCache, RadarGeometry},
+    selftest,
     twin::RadarShape,
-    wire,
+    wire::{self, ProbeSetup, RadarSetup},
 };
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
@@ -194,7 +193,7 @@ impl Layout {
 }
 
 impl DirectPlan {
-    /// Use the same active model and feature decisions as Wave. The caller
+    /// Use the shared model and feature decisions ([`super::want`]). The caller
     /// must also enforce the backend's profile, schedule and lease policy.
     #[cfg(test)]
     pub(crate) fn new(
@@ -222,7 +221,7 @@ impl DirectPlan {
         model: TapModel, max_ctx: u64, lanes: Lanes, probes_file: Option<&Path>, captures: bool,
     ) -> Result<Option<Self>, String> {
         let o = options::get();
-        if o.watchdog || o.recorder || (!captures && o.capture_dir.is_some()) {
+        if o.recorder || (!captures && o.capture_dir.is_some()) {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
@@ -245,7 +244,7 @@ impl DirectPlan {
         radar_caps: u32,
     ) -> Result<Option<Self>, String> {
         let o = options::get();
-        if o.watchdog || o.recorder || (!captures && o.capture_dir.is_some()) {
+        if o.recorder || (!captures && o.capture_dir.is_some()) {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
@@ -265,15 +264,8 @@ impl DirectPlan {
             Some(path) if probe_files::pending(path) => ProbeAsk::Calibrate,
             file => ProbeAsk::File(file),
         };
-        let cores = Cores { radar_caps, ..Cores::all() };
-        // A separately owned capture has its own lane and tensor contract.
-        let readers;
-        let o = if captures && o.capture_dir.is_some() {
-            readers = options::Options { capture_dir: None, capture_tensors: vec![], ..o.clone() };
-            &readers
-        } else { o };
         let (radar, probes, unit) =
-            match super::want_with(o, &model, max_ctx, lanes.count, cores, ask, SteerAsk::Kernel)? {
+            match super::want(o, &model, max_ctx, lanes.count, radar_caps, ask)? {
                 Some(w) => (w.radar, w.probes, w.calibrate),
                 None if observe => (None, None, None),
                 None => return Ok(None),

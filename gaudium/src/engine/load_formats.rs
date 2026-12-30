@@ -523,11 +523,46 @@ mod tests {
         assert_eq!(pairs.len(), Cache::ALL.len(), "keys and values name the cache");
     }
 
+    /// Every model family.
+    const FAMILIES: [ModelFamily; 10] = [
+        ModelFamily::Qwen3,
+        ModelFamily::Qwen3Moe,
+        ModelFamily::Qwen35Dense,
+        ModelFamily::Qwen35Moe,
+        ModelFamily::Qwen4Moe,
+        ModelFamily::Gemma4,
+        ModelFamily::Gemma4Assistant,
+        ModelFamily::Inkling2,
+        ModelFamily::MuseGlimmer,
+        ModelFamily::NemoChonk,
+    ];
+
+    #[test]
+    fn families_are_complete() {
+        // an exhaustive match: adding a family fails to compile here until it is listed
+        for f in FAMILIES {
+            match f {
+                ModelFamily::Qwen3
+                | ModelFamily::Qwen3Moe
+                | ModelFamily::Qwen35Dense
+                | ModelFamily::Qwen35Moe
+                | ModelFamily::Qwen4Moe
+                | ModelFamily::Gemma4
+                | ModelFamily::Gemma4Assistant
+                | ModelFamily::Inkling2
+                | ModelFamily::MuseGlimmer
+                | ModelFamily::NemoChonk => {}
+            }
+        }
+        let distinct: std::collections::HashSet<String> = FAMILIES.iter().map(|f| format!("{f:?}")).collect();
+        assert_eq!(distinct.len(), FAMILIES.len());
+    }
+
     /// A reason is a sentence of its own for the owner: short, and without a flag or a word of the code.
     #[test]
     fn every_refusal_says_why_in_plain_words() {
         let of = |f: ModelFamily, experts, lanes, embeds| Shape { family: f, experts, lanes, embeds };
-        for family in crate::engine::option_support::FAMILIES {
+        for family in FAMILIES {
             for shape in [of(family, false, 1, false), of(family, true, 1, false), of(family, false, 4, false), of(family, false, 1, true)] {
                 let mut all: Vec<Support> = Weights::ALL.iter().map(|&w| weights(&shape, w)).collect();
                 all.extend(Cache::ALL.iter().flat_map(|&c| Weights::ALL.map(|w| cache(&shape, c, w))));

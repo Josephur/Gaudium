@@ -37,14 +37,13 @@
 //! verified functions; this module only reads and writes their inputs and outputs.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-pub use crate::verified::{Kv8Refusal, KvDecode, KvDtype, KvScaleMode};
+pub use crate::verified::KvDtype;
 use crate::verified::{
-    kv8_fit, kv8_load_check, kv8_min4, kv8_shape_ok, kv8_table_heads_ok, kv_elem_bytes,
-    kv_engine_setting_taken, kv_is_fp8, kv_is_k8v4, kv_k8v4_load_check, kv_k8v4_pack_ok,
-    kv_k_row_bytes, kv_row_bytes, kv_scale_mode_select, kv_setting_taken, kv_uniform_row_layout,
-    kv_uses_fp8_qk, kv_v_code_row_bytes, kv_v_scale_row_bytes, kv_vperm_rows,
+    kv8_fit, kv8_min4, kv8_shape_ok, kv_elem_bytes,
+    kv_engine_setting_taken, kv_is_fp8, kv_is_k8v4,
+    kv_k_row_bytes, kv_row_bytes, kv_setting_taken, kv_v_scale_row_bytes,
 };
 const _: () = assert!(KV8_ROW == 256, "the attention scale below assumes 256-channel rows");
 
@@ -58,9 +57,6 @@ pub const KV8_TABLE_LEN: u64 = 32;
 pub const K8V4_GROUP_SIZE: u64 = 64;
 /// Bytes per INT4-V group scale in `k8v4` (`bf16`).
 pub const K8V4_SCALE_BYTES: u64 = 2;
-/// File name of a model's K/V scale table in its `<model_dir>-gaudium-pc` directory.
-pub const KV_TABLE_FILE: &str = "kv_scales.txt";
-
 /// f32 exponent bias: a field e stands for 2^(e - 127).
 const F32_BIAS: u64 = 127;
 /// Exponent field of the Gaudi 2 `fp8_143` maximum (240 = 1.875 * 2^7) at the format's default
@@ -153,11 +149,6 @@ pub fn kv_dtype_name(d: KvDtype) -> &'static str {
     }
 }
 
-/// Whether `d` uses FP8 Q/K GEMMs and per-layer Q/K scale tables (`fp8` or `k8v4`).
-pub fn uses_fp8_qk(d: KvDtype) -> bool {
-    kv_uses_fp8_qk(d)
-}
-
 /// Bytes of one cache element (K element; symmetric V element for `bf16`/`fp8`).
 pub fn elem_bytes(d: KvDtype) -> u64 {
     kv_elem_bytes(d)
@@ -173,79 +164,9 @@ pub fn k_row_bytes(heads: u64, head_dim: u64, d: KvDtype) -> u64 {
     kv_k_row_bytes(heads, head_dim, d)
 }
 
-/// Bytes of one position of one layer's V code cache (`kv_v_code_row_bytes`).
-pub fn v_code_row_bytes(heads: u64, head_dim: u64, d: KvDtype) -> u64 {
-    kv_v_code_row_bytes(heads, head_dim, d)
-}
-
 /// Bytes of one position of one layer's V scale cache (`kv_v_scale_row_bytes`).
 pub fn v_scale_row_bytes(heads: u64, head_dim: u64, d: KvDtype) -> u64 {
     kv_v_scale_row_bytes(heads, head_dim, K8V4_GROUP_SIZE, K8V4_SCALE_BYTES, d)
-}
-
-/// Whether every K/V cache buffer of dtype `d` shares a single uniform row width
-/// (`kv_uniform_row_layout`), required by single-width layouts such as prefix parking.
-pub fn has_uniform_row_layout(d: KvDtype) -> bool {
-    kv_uniform_row_layout(d)
-}
-
-/// Selects whether `--kv-cache fp8` (or explicit-file refusal on `k8v4`) uses a calibration file
-/// or computes analytical bounds.
-pub fn select_scale_mode(
-    explicit_file: bool,
-    force_auto: bool,
-    default_exists: bool,
-) -> KvScaleMode {
-    kv_scale_mode_select(explicit_file, force_auto, default_exists)
-}
-
-/// Checks `k8v4` packing and chunk alignment (`kv_k8v4_pack_ok`).
-pub fn check_k8v4_pack(head_dim: u64, chunk_rows: u64) -> Result<(), String> {
-    let vperm = kv_vperm_rows(KvDtype::KvK8v4);
-    if kv_k8v4_pack_ok(head_dim, K8V4_GROUP_SIZE, chunk_rows, vperm) {
-        Ok(())
-    } else {
-        Err(format!(
-            "k8v4 requires even head_dim divisible by {K8V4_GROUP_SIZE} and chunk size divisible by {vperm} (got head_dim={head_dim}, chunk={chunk_rows})"
-        ))
-    }
-}
-
-/// Load check for `--kv-cache k8v4` (`kv_k8v4_load_check`).
-pub fn check_k8v4_load(l: &Kv8Load, chunk_rows: u64) -> Result<(), String> {
-    let vperm = kv_vperm_rows(KvDtype::KvK8v4);
-    match kv_k8v4_load_check(
-        l.kv_calibrate,
-        l.act_calibrate,
-        l.moe,
-        l.n_linear,
-        l.head_dim,
-        l.n_kv_heads,
-        KV8_ROW,
-        KV8_SLOTS,
-        K8V4_GROUP_SIZE,
-        chunk_rows,
-        vperm,
-        l.form,
-    ) {
-        Kv8Refusal::KrNone => Ok(()),
-        Kv8Refusal::KrCalibration => {
-            Err("a calibration load measures the BF16 graphs (leave --kv-cache at bf16)".into())
-        }
-        Kv8Refusal::KrFamily => Err(format!(
-            "k8v4 K/V is supported on dense hybrid Qwen3.5 / 3.8 models only (this model: {}{})",
-            l.family,
-            if l.moe { ", mixture of experts" } else { "" }
-        )),
-        Kv8Refusal::KrShape => Err(format!(
-            "k8v4 needs {KV8_ROW}-channel heads (divisible by {K8V4_GROUP_SIZE}), 1..={KV8_SLOTS} kv heads, and chunk multiple of {vperm} (got head_dim={}, n_kv_heads={}, chunk={chunk_rows})",
-            l.head_dim, l.n_kv_heads
-        )),
-        Kv8Refusal::KrDecode => Err(format!(
-            "k8v4 K/V has not been validated with {}: run it with --kv-cache bf16, or with K=0 / chain drafter",
-            l.form_name
-        )),
-    }
 }
 
 /// An engine whose graphs lack FP8 or `k8v4` attention kernels refuses the unsupported K/V
@@ -297,78 +218,6 @@ pub fn check_fp8_shape(head_dim: u64, n_kv_heads: u64) -> Result<(), String> {
     } else {
         Err(shape_refusal(head_dim, n_kv_heads))
     }
-}
-
-/// What decides whether a load configured for FP8 K/V takes it (`kv8_load_check`).
-#[derive(Debug, Clone, Copy)]
-pub struct Kv8Load<'a> {
-    /// A K/V calibration load (`--kv-calibrate`).
-    pub kv_calibrate: bool,
-    /// An activation-scale calibration load (`--fp8-calibrate`).
-    pub act_calibrate: bool,
-    pub moe: bool,
-    /// DeltaNet (linear-attention) layers of the model.
-    pub n_linear: u64,
-    pub head_dim: u64,
-    pub n_kv_heads: u64,
-    /// The decode form the load serves, and what it is (for the message).
-    pub form: KvDecode,
-    pub form_name: &'a str,
-    /// The model's family (for the message).
-    pub family: &'a str,
-}
-
-/// The load takes FP8 K/V (`kv8_load_check`) exactly when the check returns `KrNone`: the laws
-/// `kv8_accepted_*` state what that result rules out. The error says what refused it.
-pub fn check_fp8_load(l: &Kv8Load) -> Result<(), String> {
-    match kv8_load_check(
-        l.kv_calibrate,
-        l.act_calibrate,
-        l.moe,
-        l.n_linear,
-        l.head_dim,
-        l.n_kv_heads,
-        KV8_ROW,
-        KV8_SLOTS,
-        l.form,
-    ) {
-        Kv8Refusal::KrNone => Ok(()),
-        Kv8Refusal::KrCalibration => {
-            Err("a calibration load measures the BF16 graphs (leave --kv-cache at bf16)".into())
-        }
-        Kv8Refusal::KrFamily => Err(format!(
-            "FP8 K/V has run on the dense hybrid Qwen3.5 / 3.8 models only (this model: {}{})",
-            l.family,
-            if l.moe { ", mixture of experts" } else { "" }
-        )),
-        Kv8Refusal::KrShape => Err(shape_refusal(l.head_dim, l.n_kv_heads)),
-        Kv8Refusal::KrDecode => Err(format!(
-            "FP8 K/V has not been validated with {}: its tokens are not yet known to match FP8-K/V K=0 (run it with --kv-cache bf16, or without the drafter)",
-            l.form_name
-        )),
-    }
-}
-
-/// The calibration's V maxima of a layer cover the model's kv heads (`kv8_table_heads_ok`).
-pub fn check_table_heads(listed: usize, n_kv_heads: u64) -> Result<(), String> {
-    if kv8_table_heads_ok(listed as u64, n_kv_heads) {
-        Ok(())
-    } else {
-        Err(format!(
-            "it lists {listed} kv heads, the model has {n_kv_heads}"
-        ))
-    }
-}
-
-/// Default location of a model's K/V scale table.
-pub fn default_table_path(model_dir: &Path) -> PathBuf {
-    let name = model_dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "model".into());
-    model_dir
-        .with_file_name(format!("{name}-gaudium-pc"))
-        .join(KV_TABLE_FILE)
 }
 
 // ============================================================================
@@ -628,34 +477,6 @@ impl Kv8Layer {
         Ok(l)
     }
 
-    /// Calibration-free Q/K scale table: only q, K, and score scale are used (the V of `k8v4` has
-    /// dynamic per-64-group BF16 scales and its P stays BF16, and the Direct engine stores V / 2).
-    // TODO(rusty-bends-overhaul): one multiplier serves every head of a layer, so any number of
-    // heads of a width with a kernel takes the table.
-    pub fn new_qk_only(max_qn: f32, max_kn: f32, n_kv_heads: u64, head_dim: u64) -> Result<Self, String> {
-        if n_kv_heads == 0 || !matches!(head_dim, 128 | 256) {
-            return Err(format!("FP8 keys have kernels for heads of 128 or 256 channels, not {n_kv_heads} of {head_dim}"));
-        }
-        let root = (head_dim as f32).sqrt();
-        let eq = kv8_fit(field_of(max_qn)?, FP8_TOP, MARGIN_BOUND, CAP_FIELD);
-        let ek = kv8_fit(field_of(max_kn * root)?, FP8_TOP, MARGIN_BOUND, CAP_FIELD);
-        let (mq, mk) = (pow2_of(eq)?, pow2_of(ek)?);
-        let l = Self {
-            q: mq / root,
-            k: mk,
-            v: 1.0,
-            p: 1.0,
-            score: 1.0 / (mq * mk),
-            stats: 1.0,
-        };
-        for x in [l.q, l.score] {
-            if !x.is_normal() {
-                return Err(format!("an FP8 Q/K scale of {x} is not a normal f32"));
-            }
-        }
-        Ok(l)
-    }
-
     /// The multipliers of the Direct engine's FP8 keys and queries, by the largest norm weights of a
     /// layer. The matrix engines read both at exponent bias 3, not the 7 they are written with, so
     /// the product of two codes counts [`ROWS_GAIN`] times itself. The scores come in the unit of
@@ -741,42 +562,16 @@ mod tests {
         assert_eq!(elem_bytes(KvDtype::KvBf16), 2);
         assert_eq!(elem_bytes(KvDtype::KvFp8), 1);
         assert_eq!(elem_bytes(KvDtype::KvK8v4), 1);
-        assert!(!uses_fp8_qk(KvDtype::KvBf16));
-        assert!(uses_fp8_qk(KvDtype::KvFp8));
-        assert!(uses_fp8_qk(KvDtype::KvK8v4));
         // the 27B: 4 kv heads of 256 channels
         assert_eq!(row_bytes(4, 256, KvDtype::KvBf16), 2048);
         assert_eq!(row_bytes(4, 256, KvDtype::KvFp8), 1024);
         assert_eq!(k_row_bytes(4, 256, KvDtype::KvK8v4), 1024);
-        assert_eq!(v_code_row_bytes(4, 256, KvDtype::KvK8v4), 512);
         assert_eq!(v_scale_row_bytes(4, 256, KvDtype::KvK8v4), 32);
-        assert_eq!(
-            k_row_bytes(4, 256, KvDtype::KvK8v4)
-                + v_code_row_bytes(4, 256, KvDtype::KvK8v4)
-                + v_scale_row_bytes(4, 256, KvDtype::KvK8v4),
-            1568
-        );
-        assert!(has_uniform_row_layout(KvDtype::KvBf16));
-        assert!(has_uniform_row_layout(KvDtype::KvFp8));
-        assert!(!has_uniform_row_layout(KvDtype::KvK8v4));
-        // Today's scale-mode policy & defaults (explicit rules verified in Bend; defaults pinned here)
-        assert_eq!(select_scale_mode(true, true, false), KvScaleMode::KsFile);
-        assert_eq!(select_scale_mode(true, false, false), KvScaleMode::KsFile);
-        assert_eq!(select_scale_mode(false, true, true), KvScaleMode::KsAnalytical);
-        assert_eq!(select_scale_mode(false, false, false), KvScaleMode::KsAnalytical);
-        assert_eq!(select_scale_mode(false, false, true), KvScaleMode::KsFile);
-        // Today's k8v4 acceptance at kernel geometry (256 / 64 / 4096 / 128) and decode/family policies
+        // Today's k8v4 acceptance at kernel geometry (256 / 64 / 4096 / 128)
         assert!(crate::verified::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4096, 128));
         assert!(!crate::verified::kv_k8v4_pack_ok(255, K8V4_GROUP_SIZE, 4096, 128));
         assert!(!crate::verified::kv_k8v4_pack_ok(256, 60, 4096, 128));
         assert!(!crate::verified::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4000, 128));
-        assert!(check_k8v4_load(&load_27b(KvDecode::KdPlain), 4096).is_ok());
-        assert!(check_k8v4_load(&load_27b(KvDecode::KdChain), 4096).is_ok());
-        assert!(check_k8v4_load(&load_27b(KvDecode::KdTree), 4096).is_err());
-        assert!(check_k8v4_load(&load_27b(KvDecode::KdOther), 4096).is_err());
-        assert!(check_k8v4_load(&Kv8Load { moe: true, ..load_27b(KvDecode::KdPlain) }, 4096).is_err());
-        assert!(check_k8v4_load(&Kv8Load { n_linear: 0, ..load_27b(KvDecode::KdPlain) }, 4096).is_err());
-        assert!(check_k8v4_load(&load_27b(KvDecode::KdPlain), 4000).is_err());
         assert!(check_setting_taken(false, KvDtype::KvK8v4, "Gemma 4").is_err());
         assert!(check_setting_taken(true, KvDtype::KvK8v4, "Qwen3.5").is_ok());
         assert!(check_engine_setting_taken(false, false, KvDtype::KvBf16, "Gemma 4").is_ok());
@@ -822,62 +617,12 @@ mod tests {
         assert!(check_fp8_shape(256, 0).is_err());
     }
 
-    /// The 27B: dense hybrid, 48 DeltaNet layers, 4 kv heads of 256 channels.
-    fn load_27b(form: KvDecode) -> Kv8Load<'static> {
-        Kv8Load {
-            kv_calibrate: false,
-            act_calibrate: false,
-            moe: false,
-            n_linear: 48,
-            head_dim: 256,
-            n_kv_heads: 4,
-            form,
-            form_name: "test",
-            family: "Qwen35Dense",
-        }
-    }
-
-    /// Today's policies (decode forms, families), pinned here rather than in sealed laws.
+    /// Today's policy, pinned here rather than in sealed laws.
     #[test]
-    fn loads_and_decode_forms_today() {
-        assert!(check_fp8_load(&load_27b(KvDecode::KdPlain)).is_ok());
-        assert!(check_fp8_load(&load_27b(KvDecode::KdChain)).is_ok());
-        assert!(check_fp8_load(&load_27b(KvDecode::KdTree)).is_err());
-        assert!(check_fp8_load(&load_27b(KvDecode::KdOther)).is_err());
-        let refusal = |l: Kv8Load| {
-            kv8_load_check(
-                l.kv_calibrate,
-                l.act_calibrate,
-                l.moe,
-                l.n_linear,
-                l.head_dim,
-                l.n_kv_heads,
-                KV8_ROW,
-                KV8_SLOTS,
-                l.form,
-            )
-        };
-        let ok = load_27b(KvDecode::KdPlain);
-        let cases = [
-            (ok, Kv8Refusal::KrNone),
-            (Kv8Load { kv_calibrate: true, ..ok }, Kv8Refusal::KrCalibration),
-            (Kv8Load { act_calibrate: true, ..ok }, Kv8Refusal::KrCalibration),
-            // the 35B MoE's heads fit the kernels, its family has not run FP8 K/V
-            (Kv8Load { moe: true, n_kv_heads: 2, ..ok }, Kv8Refusal::KrFamily),
-            // plain Qwen3: no DeltaNet layers
-            (Kv8Load { n_linear: 0, ..ok }, Kv8Refusal::KrFamily),
-            (Kv8Load { n_kv_heads: 8, ..ok }, Kv8Refusal::KrShape),
-            (Kv8Load { form: KvDecode::KdTree, ..ok }, Kv8Refusal::KrDecode),
-        ];
-        for (l, want) in cases {
-            assert_eq!(refusal(l), want, "{l:?}");
-        }
+    fn settings_taken_today() {
         assert!(check_setting_taken(false, KvDtype::KvBf16, "Gemma 4").is_ok());
         assert!(check_setting_taken(false, KvDtype::KvFp8, "Gemma 4").is_err());
         assert!(check_setting_taken(true, KvDtype::KvFp8, "Qwen3.5").is_ok());
-        assert!(check_table_heads(4, 4).is_ok());
-        assert!(check_table_heads(2, 4).is_err());
-        assert!(check_table_heads(8, 4).is_err());
     }
 
     #[test]

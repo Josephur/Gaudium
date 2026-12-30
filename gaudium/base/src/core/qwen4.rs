@@ -6,12 +6,12 @@ use crate::verified::{
     q4_dflash2_tap_in_bounds, q4_drain_poison_next, q4_hc_dims_valid, q4_hc_fold_exact,
     q4_hc_stream_dim, q4_lanes_policy_ok, q4_moe_device_inter, q4_moe_shared_valid,
     q4_moe_wide_inter, q4_mtp_draft_vocab_ok, q4_mtp_drafts_fit, q4_mtp_gate_width,
-    q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_advance, q4_ple_batch_bytes, q4_ple_bounds_ok,
+    q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_shard_of, q4_ple_slot_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
     q4_qsa_dims_valid, q4_qsa_gather_row_bytes, q4_qsa_gather_slots, q4_qsa_qb_row, q4_qsa_qb_rows,
     q4_qsa_span_cols, q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_tile_take,
-    q4_vision_rope_hi, LaneDrafter, List as VerifiedList,
+    q4_vision_rope_hi, LaneDrafter,
 };
 
 /// Validated hyper-connection stream width (`hc_count * hidden`).
@@ -307,30 +307,10 @@ pub fn lanes_policy_ok(
     q4_lanes_policy_ok(lanes_asked, cached, cache_batches, drafter, shared_calib_state)
 }
 
-/// Byte size of a concatenated BF16 `ple_emb` batch tensor (`verified/qwen4_lanes.bend`:
-/// `q4_ple_batch_bytes`), returning `None` on `u64` overflow.
-pub fn ple_batch_bytes(rows: u64, ple_dim: u64) -> Option<u64> {
-    q4_ple_batch_bytes(rows, ple_dim)
-}
-
 /// Byte offset of a slot slice after `prefix_rows` in a packed BF16 `ple_emb` buffer
 /// (`verified/qwen4_lanes.bend`: `q4_ple_slot_off`), returning `None` on `u64` overflow.
 pub fn ple_slot_off(prefix_rows: u64, ple_dim: u64) -> Option<u64> {
     q4_ple_slot_off(prefix_rows, ple_dim)
-}
-
-/// Clamped token count to advance host `PleContext` after observing `a_out` across `slot_rows`
-/// (`verified/qwen4_lanes.bend`: `q4_ple_advance`), returning `None` on `u64` overflow.
-pub fn ple_advance(a_out: u64, slot_rows: u64) -> Option<u64> {
-    q4_ple_advance(a_out, slot_rows)
-}
-
-fn to_verified_nat_list(vals: &[u64]) -> VerifiedList<u64> {
-    let mut out = VerifiedList::Nil;
-    for &v in vals.iter().rev() {
-        out = VerifiedList::Con(v, Box::new(out));
-    }
-    out
 }
 
 /// Sticky stream drain poison transition (`verified/qwen4_lanes.bend`: `q4_drain_poison_next`).
@@ -441,6 +421,5 @@ mod tests {
         assert!(drain_poison_next(false, false));
         assert!(drain_poison_next(true, true));
         assert!(drain_poison_next(true, false));
-
     }
 }

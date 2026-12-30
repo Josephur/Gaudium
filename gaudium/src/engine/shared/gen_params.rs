@@ -80,11 +80,6 @@ pub struct Qwen3GenParams {
 }
 
 impl Qwen3GenParams {
-    /// The request's own steering control (`gaudium_steer`), if it named one.
-    pub fn steer_ask(&self) -> Option<crate::steer::Ask> {
-        self.steer.as_ref().and_then(|s| s.ask)
-    }
-
     /// What the request may take over, and what becomes of the rows it reads.
     pub fn reuse(&self) -> crate::engine::shared::prefix_cache::Reuse {
         use crate::engine::shared::prefix_cache::Reuse;

@@ -7,14 +7,10 @@ parts, a decode window and the current request's prefill entry. GB are 1e9 bytes
 the Gaudi 2 HBM2E specification, 2450 GB/s (vendor white paper and architecture page, tier B),
 and is only a scale.
 
-What the numbers rest on depends on the engine, and the block names it:
+The HBM traffic is counted by the card itself (`hbm_basis`; where it cannot be, `hbm_why` says why), and the
+parts of a step are on the host's clock (`split_basis`).
 
-| | Direct engines | graph engines |
-|---|---|---|
-| HBM traffic | counted by the card itself (`hbm_basis`); where it cannot be, `hbm_why` says why | modelled from the recipe's graph: no `hbm_basis` |
-| parts of a step | the host's clock (`split_basis`) | the step's time shared out by modelled bytes (`split_basis`) |
-
-## Decode on a Direct engine
+## Decode
 
 ```json
 "profile": {"level": 0, "phase": "decode", "window_steps": 41, "step_ms": 24.2,
@@ -53,27 +49,13 @@ What the numbers rest on depends on the engine, and the block names it:
 An engine that runs in a process of its own sends the block to the server with its tokens, so a reply's
 `live` events carry it whatever the engine.
 
-## Decode on a graph engine
+### The one-token loop of Qwen4
 
-All HBM figures are an **engine model, not a hardware counter**: every node of a recipe's graph
-description is charged the bytes of the persistent tensors it reads and writes (`Traffic`),
-split by data kind (`weights`, `kv`, `state`, `act`), and divided by host-clock time.
-
-Over the launches of about the last second:
-
-```json
-"profile": {"level": 0, "phase": "decode", "window_steps": 31, "step_ms": 7.69,
-  "dev_ms": 7.6, "busy_pct": 98.8, "idle_pct": 1.2, "gap_ms_mean": 0.05, "gap_ms_max": 0.2,
-  "gap_hist": [10, 20, 1, 0, 0], "host": {"enqueue_us": 40, "launch_us": 30, "wait_ms": 7.5},
-  "hbm": {"gbps": 1300.5, "gb_per_step": 10.0, "gbps_busy": 1316.2, "weights_gbps": 1250.0,
-          "kv_gbps": 30.1, "state_gbps": 15.2, "act_gbps": 5.2, "peak_gbps": 2450},
-  "tflops": 1.2, "split_ms": {"verify": 6.1, "drafts": 0.9, "readout": 0.6, "other": 0.0},
-  "split_basis": "...", "timing_basis": "...",
-  "prefill": { ... }}
-```
-
-A decode loop that keeps several launches in flight leaves out the device timing (`dev_ms`,
-`busy_pct`, gaps, `host`, `gbps_busy`); `timing_basis` and `split_basis` say which basis applies.
+`--generate --q4-direct` without a drafter also charges its step from the graph description: every node the
+bytes of the persistent tensors it reads and writes (`Traffic`), split by data kind (`weights`, `kv`, `state`,
+`act`) and divided by host-clock time. That is an **engine model, not a hardware counter**: a block without
+`hbm_basis` holds such numbers, with the rate of each kind (`weights_gbps`, `kv_gbps`, ...) beside `gbps`. What
+the model charges is under [the byte model](#what-the-byte-model-charges).
 
 ### Lanes (`--parallel`)
 
@@ -83,15 +65,7 @@ the HBM flow of every busy lane's steps together, `gb_per_step` the bytes of one
 (the weights once, plus each busy lane's caches, state and activations), and `step_ms` the
 interval between batched launches. That is the meaning the Web UI readout's HBM flow and step
 split show for a reply served in a lane. With one lane busy, a batched launch reads what a
-single stream's step reads. A Direct engine counts the same way: its steps are those of all lanes.
-
-On a graph engine, a batched step's byte model is built from the graph description its recipe is compiled from
-(`LiveReporter::step_with` for a speculative step, which may be queued ahead; a marked launch,
-`launch_begin_with`, for a `K = 0` step, which also gives `dev_ms` and `busy_pct`). Per slot,
-its caches, state and checkpoint writes are charged as in a single stream's step; the weights
-once for all slots, a routed expert stack for the experts the rows of every slot are expected to
-select. Covered: Qwen3 / Qwen3.5 / Qwen3.8, Qwen4 and Gemma 4 lanes. Inkling 2 lanes report
-their steps without a byte model, so their decode window has no `hbm` or `split_ms`.
+single stream's step reads.
 
 The server reads the block through the lane session (a lane's engine runs on the session's
 thread) and puts it in every `live` event of a reply served in a lane, with that reply's own
@@ -150,25 +124,9 @@ the server are therefore written where they occur, before anything goes on.
 
 ## Prefill
 
-From the first finished prefill tile on (and kept through decode), the `prefill` entry. On a graph engine:
-
-```json
-"prefill": {"ms": 41200.0, "gb": 58000.0, "gbps": 1407.8, "tflops": 9.1, "launches": 40000,
-  "weights_gbps": 1340.2, "kv_gbps": 60.3, "state_gbps": 4.1, "act_gbps": 3.2,
-  "hbm": {"gbps": 1395.0, "window_ms": 1012.4, "tiles": 23, "weights_gbps": 1330.0,
-          "kv_gbps": 58.0, "state_gbps": 4.0, "act_gbps": 3.0, "tflops": 9.0, "peak_gbps": 2450}}
-```
-
-| field | meaning |
-|---|---|
-| `ms` | time since the request began while prefilling; the time to first token afterwards |
-| `gb`, `launches` | modelled bytes and launches of every prefill tile so far |
-| `gbps`, `tflops` | running average: `gb` / `ms` (includes the time before the first tile) |
-| `weights_gbps` ... `act_gbps` | the running average by data kind (sums to `gbps`) |
-| `hbm` | the tiles that finished in about the last second: `gbps` and the per-kind rates over `window_ms`, from the newest tile mark at or before one second back to the newest tile; with tiles longer than a second, the last tile alone. `tiles` = tiles in the window |
-
-An engine family reports a tile's bytes with `LiveReporter::prefill_tile` once the tile has
-synchronised; one that only calls `prefill_progress` has no `prefill` entry while prefilling.
+From the first finished part of a prompt on (and kept through decode), the `prefill` entry: `ms` (the time since
+the request began while prefilling; the time to first token afterwards), `gb` and `gbps` (the traffic so far, and
+over `ms`), `launches`, `basis`, and `hbm` (the same over the parts that finished in about the last second).
 
 ## What the byte model charges
 
@@ -177,15 +135,11 @@ synchronised; one that only calls `prefill_progress` has no `prefill` entry whil
   `1 - (1 - k / E)^rows` for `k` of `E` experts per row (exact for one row; rows of a real
   prompt share experts more than uniform routing, so this is an upper estimate).
 - Attention caches: a cache update writes the pass's rows; a cache read is charged in full over
-  the chunks the recipe was built for. A prefill tile is charged at the chunk count its recipe
-  actually ran with (the context filled so far), never the configured maximum context.
+  the chunks the step was built for.
 - A custom gather kernel (`gaudium_*gather*`, e.g. the sparse attention's block gather) reads at
   most as many cache bytes as it writes into its largest output: it copies the selected rows.
 - RoPE tables are charged for the pass's rows, recurrent state one slot per read, checkpoint
   rings one slot per row; compiler intermediates (workspace) are not counted.
 
-A modelled rate above `peak_gbps` is a model error, not a measurement: the model then counts
-bytes the recipe does not move. Before the fixes above, a Qwen4 prefill past the chunked
-attention limit charged every 64-row tile (the width such tiles had then) the whole cache of
-the maximum context (10 layers x 2.1 GB at a 1M context) and every expert of the stack, and so
-reported 2.56-2.59 TB/s.
+A modelled rate above `peak_gbps` is a model error, not a measurement: the model then counts bytes the step does
+not move.

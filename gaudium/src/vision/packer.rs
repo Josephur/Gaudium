@@ -295,17 +295,19 @@ pub fn pos_embed(vs: &VisionSpec, table: &[u16], grid_h: usize, grid_w: usize) -
     Ok(out)
 }
 
-/// The tower's rotary tables for one grid, `[n_patches][hidden]` F32 each, rows in merge order,
+/// The reference of the host tower's rotary step: the tables for one grid, `[n_patches][hidden]` F32 each, rows in merge order,
 /// identical for every head: feature `d` of a head rotates by `(d % half < quarter ? row : col)
 /// * inv_freq[d % quarter]`. q's tables carry the attention scale `1 / sqrt(head_dim)`.
-pub struct VitRopeTables {
-    pub cos_q: Vec<f32>,
-    pub sin_q: Vec<f32>,
-    pub cos_k: Vec<f32>,
-    pub sin_k: Vec<f32>,
+#[cfg(test)]
+pub(super) struct VitRopeTables {
+    pub(super) cos_q: Vec<f32>,
+    pub(super) sin_q: Vec<f32>,
+    pub(super) cos_k: Vec<f32>,
+    pub(super) sin_k: Vec<f32>,
 }
 
-pub fn vit_rope_tables(vs: &VisionSpec, grid_h: usize, grid_w: usize) -> VitRopeTables {
+#[cfg(test)]
+pub(super) fn vit_rope_tables(vs: &VisionSpec, grid_h: usize, grid_w: usize) -> VitRopeTables {
     let (nh, dh) = (vs.n_heads as usize, vs.head_dim() as usize);
     let half = dh / 2;
     let quarter = dh / 4;

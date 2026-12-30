@@ -247,9 +247,6 @@ impl ActScale {
 /// it skip it.
 const TEXTS: &str = "# texts: ";
 
-/// The mark of a table measured on requests a server took.
-pub const LIVE_REQUESTS: &str = "live requests";
-
 /// What the table says about its texts.
 pub fn texts_of(table: &str) -> Option<&str> {
     table.lines().find_map(|l| l.strip_prefix(TEXTS)).map(str::trim)
@@ -564,7 +561,7 @@ mod tests {
         assert_eq!(load_act_scales(&path).unwrap(), table);
         // a site kept in BF16 comes back as one, and a reader that cannot keep it refuses the table
         let kept = BTreeSet::from(["L0_h".to_string()]);
-        store_act_scales(&path, &table, &kept, LIVE_REQUESTS).unwrap();
+        store_act_scales(&path, &table, &kept, "live requests").unwrap();
         assert_eq!(load_act_sites(&path).unwrap(), (table.clone(), kept));
         assert!(load_act_scales(&path).unwrap_err().to_string().contains("L0_h"));
         // the K/V table carries the same line among its notes

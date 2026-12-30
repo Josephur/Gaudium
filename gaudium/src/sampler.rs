@@ -679,8 +679,9 @@ fn draw_with(near: &Near, dev: &DevSampleParams, seq_pos: u32, noise: bool, st: 
 /// `{16, T}` (`[t][k]`), `cs` = the card's per-row scale (`alpha / rms_t`, its fourth output),
 /// `base` = the block anchor's sequence index. Returns the `S` drafts. Without `F_COUPLED` it is
 /// the greedy walk on the raw scores.
+#[cfg(test)]
 #[allow(clippy::needless_range_loop)] // lane-indexed on purpose: mirrors the kernel's lanes
-pub fn ds_cwalk(
+fn ds_cwalk(
     scores: &[f32],
     cand: &[i32],
     cs: &[f32],

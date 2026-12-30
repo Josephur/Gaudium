@@ -454,22 +454,12 @@ fn q4_direct_requires_the_qualified_text_path() {
         assert!(check(&[direct, name], 0., Bf16, 8192).unwrap_err().starts_with(name));
         assert!(check(&[direct, name, "--image"], 0., Bf16, 4096).unwrap_err().starts_with(name));
     }
-    let steps = "--q4-step-prefill";
-    assert!(check(&[steps, save, "--seed"], 0., Bf16, 4096).is_ok());
-    assert!(check(&[steps, "--sampling", "--cache-dir"], 0.7, Bf16, 4096).is_ok());
-    assert!(check(&[steps, save, "--sampling"], 0., Bf16, 4096).is_err());
-    assert!(check(&[steps, save], 0.1, Bf16, 4096).is_err());
-    assert!(check(&[steps], 0., Fp8, 4096).is_err());
-    for incompatible in [direct, resume, "--prefill", "--spec", "--image", "--q4-save-readout"] {
-        assert!(check(&[steps, incompatible], 0., Bf16, 4096).is_err());
-    }
     assert!(check(&[direct, "--seed"], 0.65, Bf16, 4096).is_ok());
     assert!(check(&[save, "--seed"], 0., Bf16, 4096).is_ok());
     assert!(check(&[direct, save, "--seed"], 0., Bf16, 4096).is_ok());
     assert!(check(&[direct, save], 0.65, Bf16, 4096).is_err());
     assert!(check(&[direct, save, resume], 0., Bf16, 4096).is_err());
     assert!(check(&[direct, save, "--q4-save-readout"], 0., Bf16, 4096).is_err());
-    assert!(check(&[direct, save, "--prefill"], 0., Bf16, 4096).is_err());
     for flag in ["--top-p", "--top-k", "--min-p", "--sampling"] {
         assert!(check(&[direct, flag], 0.65, Bf16, 4096).is_ok());
         assert!(check(&[save, flag], 0., Bf16, 4096).is_err());
@@ -478,7 +468,7 @@ fn q4_direct_requires_the_qualified_text_path() {
     assert!(check(&[direct], f32::NAN, Bf16, 4096).is_err());
     assert!(check(&[direct], -0.2, Bf16, 4096).is_err());
     assert!(check(
-        &[save, "--prefill", "--ple-tier", "--cache-dir"],
+        &[save, "--ple-tier", "--cache-dir"],
         0.,
         Bf16,
         4096
@@ -497,10 +487,8 @@ fn q4_direct_requires_the_qualified_text_path() {
     }
     for incompatible in [
         [save, resume],
-        [resume, "--prefill"],
         [resume, "--spec"],
         [resume, "--q4-direct-nic"],
-        [direct, "--prefill"],
         [save, "--spec"],
     ] {
         assert!(check(&incompatible, 0., Bf16, 4096).is_err());
@@ -2104,7 +2092,6 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     let err = turn.offer(&["--serve"], |turn| super::run_serve(&args[1..], turn)).unwrap().unwrap_err();
                     assert!(err.contains(reason), "{err}");
                     assert_eq!(packing::configured(), None);
-                    assert_eq!(std::env::var_os("HABANA_PROFILE"), None);
                 }
 
                 let mut calibration = vec_args(&[

@@ -12,7 +12,7 @@ use crate::synapse::ffi::{
 };
 use crate::verified::{DevEvent, HbmCat};
 
-use super::{HbmAllocRecord, HbmArena, HpuDevice};
+use super::{HbmAllocRecord, HpuDevice};
 
 impl HpuDevice {
     /// Queries `(free_bytes, total_bytes)` of HBM on this Gaudi 2 card.
@@ -61,17 +61,6 @@ impl HpuDevice {
             label,
         });
         Ok(addr)
-    }
-
-    /// Allocates a contiguous HBM arena before sealing.
-    pub fn alloc_arena(
-        &mut self,
-        bytes: u64,
-        category: HbmCat,
-        label: impl Into<String>,
-    ) -> Result<HbmArena, SynapseError> {
-        let base = self.dmalloc(bytes, category, label)?;
-        Ok(HbmArena::new(base, bytes))
     }
 
     /// Allocates the one shared recipe workspace (if `ws_bytes > 0`) and seals `AllocGuard`.

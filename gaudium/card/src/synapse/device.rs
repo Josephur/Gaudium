@@ -1,4 +1,4 @@
-//! Verified RAII Intel Gaudi 2 device, stream, HBM allocator (`AllocGuard`), arena, and DMA shell.
+//! Verified RAII Intel Gaudi 2 device, stream, HBM allocator (`AllocGuard`) and DMA shell.
 //!
 //! Every lifecycle transition delegates to `core::lifecycle::DeviceGuard` (proven in Bend 2),
 //! every HBM allocation is accounted in `core::hbm::HbmLedgerGuard`, and `Drop` ALWAYS drains
@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use crate::core::hbm::HbmLedgerGuard;
 use crate::core::lifecycle::DeviceGuard;
-use crate::core::shapes::align_up_safe;
 use crate::synapse::ffi::{
     syn_check, SynDeviceId, SynDeviceType, SynStreamHandle, SynapseApi, SynapseError, SYN_SUCCESS,
 };
@@ -37,53 +36,6 @@ pub struct HbmAllocRecord {
     pub bytes: u64,
     pub category: HbmCat,
     pub label: String,
-}
-
-/// Contiguous pre-allocated HBM arena for low-binding-count weight/state layouts (V2-ready).
-#[derive(Debug, Clone)]
-pub struct HbmArena {
-    base: u64,
-    capacity: u64,
-    cursor: u64,
-}
-
-impl HbmArena {
-    pub fn new(base: u64, capacity: u64) -> Self {
-        Self {
-            base,
-            capacity,
-            cursor: 0,
-        }
-    }
-
-    pub fn base(&self) -> u64 {
-        self.base
-    }
-
-    pub fn used(&self) -> u64 {
-        self.cursor
-    }
-
-    pub fn capacity(&self) -> u64 {
-        self.capacity
-    }
-
-    /// Sub-allocates `bytes` aligned up to `align` (div-by-zero safe via verified `align_up_safe`).
-    /// Returns `(device_addr, offset_in_arena)`.
-    pub fn suballoc(&mut self, bytes: u64, align: u64) -> Result<(u64, u64), SynapseError> {
-        let aligned_off = align_up_safe(self.cursor, align);
-        let end = aligned_off
-            .checked_add(bytes)
-            .ok_or_else(|| SynapseError::Guard("HbmArena offset overflow".into()))?;
-        if end > self.capacity {
-            return Err(SynapseError::Guard(format!(
-                "HbmArena exhausted: need {end} > capacity {}",
-                self.capacity
-            )));
-        }
-        self.cursor = end;
-        Ok((self.base + aligned_off, aligned_off))
-    }
 }
 
 /// What one [`HpuDevice::hbm_copy`] did.

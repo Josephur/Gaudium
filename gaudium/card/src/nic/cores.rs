@@ -316,12 +316,12 @@ const QUIET_WAIT: Duration = Duration::from_secs(2);
 pub struct NicCores {
     pub radar: Option<Arc<Mutex<CoreLink>>>,
     pub probes: Option<Arc<Mutex<CoreLink>>>,
-    /// The circuit breaker's watchdog (`--circuit-breaker-nic`).
+    /// The scan for NaNs and infinities, which only `--nic-selftest` asks.
     pub watchdog: Option<Arc<Mutex<CoreLink>>>,
     /// The flight recorder's core (`--flight-recorder-nic`), and its thread once started.
     pub recorder: Option<Arc<Mutex<CoreLink>>>,
     pub recorder_thread: Option<Arc<super::recorder::RecorderThread>>,
-    /// The steering patcher (`--steer`).
+    /// The steering patcher. Steering (`--steer`) runs in a kernel of the step and asks it nothing.
     pub patcher: Option<Arc<Mutex<CoreLink>>>,
 }
 
@@ -515,7 +515,7 @@ pub fn start_for_device() -> Option<NicCores> {
     let mut cores = NicCores {
         radar: open(fw::ARC_RADAR, fw::ROLE_RADAR, "context radar"),
         probes: open(fw::ARC_PROBES, fw::ROLE_PROBES, "mind reader"),
-        watchdog: open(fw::ARC_WATCHDOG, fw::ROLE_WATCHDOG, "circuit breaker"),
+        watchdog: open(fw::ARC_WATCHDOG, fw::ROLE_WATCHDOG, "watchdog"),
         recorder: open(fw::ARC_RECORDER, fw::ROLE_RECORDER, "flight recorder"),
         recorder_thread: None,
         patcher: open(fw::ARC_PATCHER, fw::ROLE_PATCHER, "steering"),

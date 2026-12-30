@@ -13,7 +13,7 @@ use super::fp8_graph::{MeasuresScales, WeightPrecision};
 use super::option_support::{check_direct_load, DirectEngine};
 use super::qwen3::spec::SpecMethod;
 use super::{
-    check_bucket_target, check_rope_scaling, EmbedOpts, EmbedReport, EngineConfig, GenEngine,
+    check_rope_scaling, EmbedOpts, EmbedReport, EngineConfig, GenEngine,
     GenParams, GenReport, LaneFeed,
 };
 use crate::model_spec::{ModelFamily, ModelSpec};
@@ -206,11 +206,6 @@ impl DirectLoad {
             return Err(
                 "Direct K/V scale calibration and reload are pending (#785). No scale table was written"
                     .into(),
-            );
-        }
-        if cfg.q4_step_prefill {
-            return Err(
-                "--q4-step-prefill has been retired. Use Qwen4 Direct generation or serving".into(),
             );
         }
         if !cfg.live_patches.is_empty() {
@@ -508,7 +503,6 @@ fn check_embedding_settings(cfg: &EngineConfig, spec: &ModelSpec) -> Result<bool
 /// The options every load of a checkpoint is checked for, a calibration as well, before its owner's own
 /// admission.
 fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> Result<(), String> {
-    check_bucket_target(cfg, spec)?;
     if cfg.ple_tier.is_some()
         && spec
             .qwen4
@@ -1058,12 +1052,6 @@ impl GenEngine for EditedEngine {
     fn media_device_id(&self) -> Option<u32> {
         self.engine.media_device_id()
     }
-    fn patch_weights(
-        &mut self,
-        selection: &crate::weight_patch::Selection,
-    ) -> Result<(), crate::weight_patch::LiveError> {
-        self.engine.patch_weights(selection)
-    }
     fn spec(&self) -> &ModelSpec {
         self.engine.spec()
     }
@@ -1125,9 +1113,6 @@ impl GenEngine for EditedEngine {
     fn spec_info(&self) -> Option<super::shared::spec::SpecInfo> {
         self.engine.spec_info()
     }
-    fn last_reset_ms(&self) -> f64 {
-        self.engine.last_reset_ms()
-    }
     fn is_poisoned(&self) -> bool {
         self.engine.is_poisoned()
     }
@@ -1152,9 +1137,6 @@ impl GenEngine for EditedEngine {
     fn release_vision_embeddings(&mut self) {
         self.engine.release_vision_embeddings()
     }
-    fn audio_budget(&self) -> Option<super::gemma4::audio::AudioBudget> {
-        self.engine.audio_budget()
-    }
     fn set_request_audio(
         &mut self,
         clips: Vec<crate::audio::ClipFeatures>,
@@ -1169,12 +1151,6 @@ impl GenEngine for EditedEngine {
     }
     fn fp8_calibration(&self) -> Option<super::fp8_graph::ActCalibrator> {
         self.engine.fp8_calibration()
-    }
-    fn kv_measure(&mut self, rows: u64) -> Result<(), String> {
-        self.engine.kv_measure(rows)
-    }
-    fn kv_calibration(&self) -> Option<crate::core::kv_cache::KvCalibration> {
-        self.engine.kv_calibration()
     }
     fn prefix_stats(&self) -> Option<super::shared::prefix_cache::PrefixStats> {
         self.engine.prefix_stats()

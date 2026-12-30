@@ -2255,7 +2255,7 @@ fn run_routed_server_inner(
     let ids = owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids));
     check_routed_options(ids, &cfg.per_model, None, cfg.card_queue.as_ref(), &cfg.profile)?;
     let options = crate::nic::options::get();
-    if options.watchdog || options.recorder {
+    if options.recorder {
         return Err(
             "Direct aliases support context radar, mind reader, observatory and steering".into(),
         );
