@@ -31,7 +31,6 @@ pub(super) struct DirectFront {
     breaker: Option<&'static str>,
     nic_firmware: bool,
     mme_firmware: bool,
-    #[allow(dead_code)]
     flight_recorder: bool,
     #[allow(dead_code)]
     flight_recorder_nic: bool,
@@ -121,6 +120,10 @@ impl DirectFront {
 
     pub(super) fn has_mme_firmware(&self) -> bool {
         self.mme_firmware
+    }
+
+    pub(super) fn has_flight_recorder(&self) -> bool {
+        self.flight_recorder
     }
 
     pub(super) fn has_park(&self) -> bool {

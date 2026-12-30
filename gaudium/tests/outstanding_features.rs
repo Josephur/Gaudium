@@ -216,7 +216,7 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
         }
     };
     front(&["--circuit-breaker"], "--circuit-breaker has been retired");
-    front(&["--flight-recorder", text(&recording)], general);
+    front(&["--flight-recorder", text(&recording)], "--flight-recorder is not supported by Direct engines");
     front(&["--flight-recorder-nic"], general);
     wrong += &wrong_lanes;
     assert!(wrong.is_empty(), "{wrong}");

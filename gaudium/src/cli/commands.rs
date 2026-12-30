@@ -251,6 +251,7 @@ pub(super) fn run_fp8_calibrate_with(
     if check.is_some() && out.is_some() {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
+    turn.front().check_mode("--fp8-calibrate", true);
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
@@ -416,6 +417,7 @@ pub(super) fn run_kv_calibrate(args: &[String], turn: &mut super::turn::Turn) ->
         i += 1;
     }
     turn.command()?;
+    turn.front().check_mode("--kv-calibrate", true);
     Err("Direct K/V scale calibration and reload are pending (#785). No scale table was written".into())
 }
 
@@ -911,6 +913,9 @@ pub(super) fn run_embed_with(
         None if mock_engine => PathBuf::new(),
         None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".into()),
     };
+    if task {
+        turn.front().check_mode("--embed", live);
+    }
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
