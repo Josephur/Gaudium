@@ -14,13 +14,13 @@ infinities; only `--nic-selftest` still asks it, because `--circuit-breaker-nic`
 It is opt-in and off by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --nic-selftest
+gaudium --nic-selftest eng_gaudium_nic.bin
 ```
 
 | Option | Meaning |
 |---|---|
 | `--nic-firmware <image>` | load this image on the NIC cores (needs `--no-comm-layer`); taken before the mode, like `--no-comm-layer` |
-| `--nic-selftest` | a mode: check the firmware on the card against the engine's model of it, and print what each request costs on a core |
+| `--nic-selftest <image>` | a mode: check this image on the card against the engine's model of it, and print what each request costs on a core. It opens the card as the Direct engines do, on a private staged profile, and takes none of the options here. `--nic-firmware <image> --nic-selftest` is the older form through the vendor's runtime |
 
 The image is built from `firmware/nic-core` (see its README: the build, and the two emulator checks an image
 must pass before it goes on a card). The repository holds no built image.

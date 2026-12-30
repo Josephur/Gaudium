@@ -52,7 +52,7 @@ The client checks the model's `/props` for available readouts. In interactive te
 
 Context radar starts off. Use `/settings radar on` to show the heat strip after a response, and `/settings radar off` to hide it. The setting lives in `$XDG_CONFIG_HOME/gaudium/settings.json` (default `~/.config/gaudium/settings.json`). For one invocation, `--insight` requests both radar and probe scores and `--no-insight` disables both. The server advertises these capabilities when configured with `--ghost-drafts`, `--context-radar` and `--mind-reader`. See [ghost drafts](../docs/ghost-drafts.md) and [context radar](../docs/context-radar.md).
 
-Use `--method` to require a particular active decoding method, `--thinking` or `--no-thinking` for the chat template, and `--show-reasoning` to see reasoning in terminal output. Sampling options include `--seed`, `--temperature` and `--max-tokens`.
+Use `--method` to require a particular active decoding method, `--thinking` or `--no-thinking` for the chat template, `--draft-tokens` (auto, off, a number, or max:3) to set how many tokens the drafter guesses ahead, and `--show-reasoning` to see reasoning in terminal output. Sampling options include `--seed`, `--temperature` and `--max-tokens`.
 
 ## Tool modes and limits
 

@@ -207,6 +207,9 @@ fn take_breaker(args: &mut Vec<String>) -> Option<&'static str> {
     Some(flag)
 }
 
+/// The name the setup is told for a check that reads its arguments by place and opens the card as the Direct engines do.
+pub(super) const DIRECT_CHECK: &str = "a check on the card";
+
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
 /// options (`turn.rs`): only its parser tells a request for help from a value. The command
@@ -599,7 +602,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
         }
-        let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"));
+        let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite" | DIRECT_CHECK));
         let opens_or_probes = opens || matches!(
             mode,
             Some("--hpu-smoke" | "--doctor" | "--probe-copy" | "--probe-park-copy")
@@ -963,7 +966,7 @@ pub(super) fn check_direct_options(
     }
     for &name in flags {
         match name {
-            "--spec" | "--draft-model" | "--draft-k" | "--compare-k0" if verify => {}
+            "--spec" | "--draft-model" | "--draft-k" | "--draft-tokens" | "--compare-k0" if verify => {}
             "--dfusion-file" if fusion => {}
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}

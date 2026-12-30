@@ -19,8 +19,9 @@ pub(super) use aliases::{
     leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
 };
 pub use aliases::{
-    complete_direct_selection, run_alias_server, run_managed_server_with_defaults,
-    run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+    complete_direct_selection, complete_direct_selection_for, run_alias_server,
+    run_managed_server_with_defaults, run_routed_server, run_routed_server_with_defaults,
+    DirectAliases, DirectDefaults,
 };
 
 #[cfg(test)]
@@ -529,7 +530,7 @@ pub fn run_dspine_server(
         );
     }
     if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
-        "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
+        "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-tokens" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
         | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
         | "--embeddings" | "--embed-batch" | "--pooling" | "--turn-prefill"

@@ -137,11 +137,17 @@ pub(super) fn print_operator_reference() {
          \x20                                           accessibility, NIC pcs_link_toggles, and host\n\
          \x20                                           sysctl/THP summary; respects --no-comm-layer).\n\
          \x20                                           Exit 0 clean, 2 warnings, 1 blocked\n\
-         \x20 gaudium --no-comm-layer --nic-firmware <image> --nic-selftest\n\
+         \x20 gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card\n\
+         \x20                                           with the compiled kernels, checked bit for bit\n\
+         \x20                                           against the host (docs/host-tuning.md). Needs no\n\
+         \x20                                           model. Exit 1 also when it fails\n\
+         \x20 gaudium --nic-selftest <image>\n\
          \x20                                           Check the engine's firmware on the card's NIC\n\
          \x20                                           cores against the engine's own model of it, at\n\
          \x20                                           the shapes of a real model (opens the card; no\n\
-         \x20                                           model is loaded; docs/nic-cores.md)\n\
+         \x20                                           model is loaded; docs/nic-cores.md).\n\
+         \x20                                           --nic-selftest-worker is its internal second\n\
+         \x20                                           process\n\
          \x20 gaudium --mme-firmware <image> --mme-selftest\n\
          \x20                                           Check external MME Engine ARC firmware\n\
          \x20                                           (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:\n\
@@ -974,8 +980,15 @@ pub(super) fn print_operator_reference() {
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20                       Requires a served DSpine model. MTP, DFlash2 and assistant\n\
          \x20                       models keep their engine defaults on mixed servers.\n\
-         \x20                       A request turns drafting off for itself with\n\
-         \x20                       \"gaudium_method\":\"0\".\n\
+         \x20 --draft-tokens <n>    Draft tokens a step may use when a request names no number:\n\
+         \x20                       auto (default: the engine chooses), off, a number such as 3\n\
+         \x20                       (that many in every step with room for them) or max:3 (the\n\
+         \x20                       engine chooses, never above 3). <id>=<n> sets it for one\n\
+         \x20                       model (repeatable). It holds for every drafter: DSpine,\n\
+         \x20                       DFlash2, MTP and assistant. A number that a served drafter\n\
+         \x20                       cannot do is refused at the start with the allowed range. A\n\
+         \x20                       request sets its own with \"gaudium_draft_tokens\". The reply\n\
+         \x20                       is the same at every number, only the speed changes.\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
          \x20 --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /\n\

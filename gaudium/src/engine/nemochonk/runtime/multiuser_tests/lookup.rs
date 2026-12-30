@@ -1,5 +1,6 @@
 //! Prompt lookup with several users against the replies without drafts.
 
+use crate::engine::shared::spec::DraftTokens;
 use super::*;
 use crate::engine::GenReport;
 
@@ -114,7 +115,9 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                 let observed = run(true, 0, &|_, p| p.spec_k = Some(0));
                 let mtp = run(true, 0, &|_, p| p.spec_k = Some(3));
                 if lanes >= 8 {
-                    let groups: Vec<_> = (0..lanes).step_by(4).map(|i| (i..i+4).collect::<Vec<_>>()).collect();
+                    let group_count = lanes.div_ceil(4).max(lanes.min(ranks));
+                    let width = lanes / group_count;
+                    let groups: Vec<_> = (0..lanes).step_by(width).map(|i| (i..i+width).collect::<Vec<_>>()).collect();
                     for (k, case) in [(0, &observed), (3, &mtp)] {
                         let waves = case.seen.waves.lock().unwrap();
                         let trace = &waves[0];
@@ -133,7 +136,7 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                             }
                         }
                         if k == 0 {
-                            assert_eq!(trace.len(), lanes * rounds / 4);
+                            assert_eq!(trace.len(), lanes * rounds / width);
                         }
                     }
                 }
@@ -145,9 +148,20 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                 assert_eq!(hit.stats.lookup_hit_rate(), 1.0);
                 assert_eq!(hit.stats.mean_lookup_accepted_tokens(), 15.0);
                 assert!(hit.seen.neural.lock().unwrap().is_empty());
+                // Numbers past the depth of the drafter and within the lookup, exactly and at most.
+                let past = |id: usize| 4 + id as u32 % 12;
+                let long = run(true, 15, &|id, p| {
+                    p.lookup_extra_tokens = k0.reports[id].generated_tokens.clone();
+                    p.draft_tokens = if id % 2 == 0 { DraftTokens::Fixed(past(id)) } else { DraftTokens::UpTo(past(id)) };
+                });
+                assert!(long.stats.lookup_hits >= lanes as u64);
+                assert!(long.stats.mean_lookup_accepted_tokens() > 3.0);
                 let pin = |id: usize, p: &mut GenParams| p.spec_k = Some(1 + id as u64 % 3);
                 let serial = run(false, 0, &pin);
                 let mixed = run(true, 0, &pin);
+                // The number that a request names is the same thing as a pin, with a policy beside it for a maximum.
+                let named = run(true, 0, &|id, p| p.draft_tokens = DraftTokens::Fixed(1 + id as u32 % 3));
+                let most = run(true, 0, &|id, p| p.draft_tokens = DraftTokens::UpTo(1 + id as u32 % 3));
                 assert_eq!(mixed.stats.mixed_depth_draft_batches > 0, lanes > 1);
                 assert_eq!(mixed.stats.lookup_hit_rate(), 0.0);
                 assert_eq!(mixed.stats.mean_lookup_accepted_tokens(), 0.0);
@@ -163,12 +177,13 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                 assert_eq!(primes(&mixed), primes(&serial));
                 for id in 0..lanes {
                     let expected = &k0.reports[id].generated_tokens;
-                    for case in [&observed, &mtp, &hit, &serial, &mixed] {
+                    for case in [&observed, &mtp, &hit, &serial, &mixed, &named, &most, &long] {
                         assert_eq!(&case.reports[id].generated_tokens, expected);
                     }
                     let counts = |r: &GenReport| (r.drafted, r.draft_accepted);
                     assert_eq!(counts(&hit.reports[id]), (15, 15));
                     assert_eq!(counts(&serial.reports[id]), counts(&mixed.reports[id]));
+                    assert_eq!(counts(&serial.reports[id]), counts(&named.reports[id]));
                 }
             }
         }
@@ -275,11 +290,13 @@ fn steady_packed_waves_sustain_four_lanes_per_command() {
                         baseline[index] = commands;
                     }
                     if lanes >= 8 {
-                        assert!(waves[..ranks].iter().flatten().all(|w| w.len() == 4), "{:?}", waves[0]);
-                        assert!(commands * 4 <= baseline[index] * lanes);
+                        let group_count = lanes.div_ceil(4).max(lanes.min(ranks));
+                        let width = lanes / group_count;
+                        assert!(waves[..ranks].iter().flatten().all(|w| w.len() == width), "{:?}", waves[0]);
+                        assert!(commands * width <= baseline[index] * lanes);
                         let batches = case.seen.draft_groups.lock().unwrap();
-                        assert!(batches.iter().all(|g| g.len() == 4));
-                        assert_eq!(batches.len() * 4, case.seen.neural.lock().unwrap().len());
+                        assert!(batches.iter().all(|g| g.len() == width));
+                        assert_eq!(batches.len() * width, case.seen.neural.lock().unwrap().len());
                         assert_eq!(!batches.is_empty(), k > 0);
                     }
                     eprintln!("steady ranks={ranks} B={lanes} K={k} sampled={sampled} target_commands={commands} peak_depth={}", case.stats.peak_wave_depth);

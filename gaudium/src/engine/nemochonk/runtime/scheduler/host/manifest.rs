@@ -126,6 +126,51 @@ mod tests {
     }
 
     #[test]
+    fn export_phase_spans_actual_read_frames() {
+        let (tx, rx) = mpsc::channel();
+        let live = LiveReporter::in_memory("gaudium", "test", "engine");
+        let worker = std::thread::spawn(move || {
+            let receive = || match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Microbatch::Host { cmd, reply } => (*cmd, reply),
+                _ => panic!("expected a host command"),
+            };
+            let send_frame = |expected_op, expected_seq| {
+                let (cmd, reply) = receive();
+                let WorkerCmd::Prefix { step_seq, epoch, part } = cmd else {
+                    panic!("expected a checkpoint frame");
+                };
+                assert_eq!((step_seq, part.op), (expected_seq, expected_op));
+                reply.send(WorkerReply::Prefix {
+                    step_seq,
+                    epoch,
+                    rank: 0,
+                    data: PrefixData { total: 1, rows_bytes: 1, bytes: vec![1] },
+                }).unwrap();
+            };
+            let note = |note| {
+                let (cmd, reply) = receive();
+                assert_eq!(cmd, WorkerCmd::LaneNote { lane: 0, note });
+                reply.send(WorkerReply::LaneNoted { lane: 0, counts: None }).unwrap();
+            };
+            send_frame(PrefixOp::Measure, 0);
+            note(LaneNote::ExportStart);
+            send_frame(PrefixOp::Read { offset: 0 }, 1);
+            note(LaneNote::ExportEnd);
+        });
+        let senders = [tx];
+        let mut next = 0;
+        let mut link = Link::new(&senders, &mut next, 0).report_export(&live);
+        let state = || live.profile_handle().request_summary().unwrap().phase;
+        link.exchange(0, 7, 16, 0, PrefixOp::Measure).unwrap();
+        assert_eq!(state(), "idle");
+        link.exchange(0, 7, 16, 0, PrefixOp::Read { offset: 0 }).unwrap();
+        assert_eq!(state(), "prefix-export");
+        link.finish_export().unwrap();
+        assert_eq!(state(), "idle");
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn stale_epoch_rank_or_sequence_cannot_acknowledge_a_snapshot() {
         for (seq, epoch, rank) in [(1, 7, 0), (0, 8, 0), (0, 7, 1)] {
             let (tx, rx) = mpsc::channel();
@@ -147,11 +192,8 @@ mod tests {
                     .unwrap();
             });
             let mut next = 0;
-            let mut link = Link {
-                stages: &[tx],
-                next: &mut next,
-                lane: 0,
-            };
+            let senders = [tx];
+            let mut link = Link::new(&senders, &mut next, 0);
             assert!(link
                 .exchange(0, 7, 16, 0, PrefixOp::Read { offset: 0 })
                 .is_err());

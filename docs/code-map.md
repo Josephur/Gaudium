@@ -71,6 +71,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `context.rs`: The context a registered model runs at, changed from the model screen
 - `ctx_budget.rs`: The context a server is configured with (`--max-ctx`, or a model's `--model-ctx`) is the total budget of that model
 - `direct.rs`: Matched externally leased Direct owners behind the ordinary HTTP server
+- `draft_tokens.rs`: The number of draft tokens as the server offers it: the start option `--draft-tokens`, the request field `gaudium_draft_tokens` and the range a client may …
 - `embeddings.rs`: OpenAI-compatible embeddings endpoint (`POST /v1/embeddings`, `POST /embeddings`) and cross-request dynamic batch coalescing queue (`EmbedHub`)
 - `fault_exit.rs`: `--exit-on-card-fault <dir>`: a server whose card is closed for good ends its process, so that a service manager starts a new one
 - `first_load.rs`: The model that a start loads by itself
@@ -286,6 +287,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `direct_close.rs`: How a Direct model closes behind a request that failed: one rule for every family, with one lane or several
 - `direct_dense.rs`: Dense projections of the Direct engines, shared by the model families, in BF16 or with FP8-143 operands (exponent bias 7, the scales left to the kernels before …
 - `direct_dflash2.rs`: The Direct launches of a block drafter's own kernels (`gaudium_df_*`, and the ring forms `gaudium_ds_ctxr` and `gaudium_ds_softr`) at the sizes of its graph's …
+- `direct_doctor.rs`: `--doctor --on-card <kernel_dir>`: one small calculation on the card, without a model, checked bit for bit
 - `direct_experts.rs`: The routed experts of a Direct program, shared by the Direct model families: the size of a pass, the node of the step graph that stands for it, and the …
 - `direct_f32_rows.rs`: The greedy tokens of FP32 readout rows, and the rows in BF16, without reading the rows
 - `direct_feed.rs`: What a Direct worker tells its parent of a request as it runs: the prompt rows read, the first token, each decode step and the drafts a step verifies
@@ -503,7 +505,9 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/src/engine/shared/spec/`
 
+- `budget.rs`: How many drafts the next step checks, with a plain step as one of the choices and a limit on the time that drafts may lose against plain steps
 - `info.rs`: The speculative runtime of a loaded engine as a readout names it
+- `length.rs`: How many draft tokens a request lets a step use: the user's word on it, and what a step makes of it
 - `lookup.rs`: Prompt lookup for every chain drafter: the lookup rows a step appends to the next block's ids (`dspine::append_lookup_tail`), and the host's own search of the …
 - `method.rs`: Which drafter a load runs and how wide it drafts: the choice every family reads from its configuration
 - `mod.rs`: Speculative decoding as every family configures and counts it
@@ -1279,6 +1283,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `link.rs`: What crosses a Direct worker's private socket for the taps: the features its parent selected for the model, and the readouts it sends back
 - `observer.rs`: A single read-only ARC follows retained Direct target rows
 - `profile.rs`: Release pins and read-only discovery checks shared by Direct-SCAL owners
+- `selftest.rs`: `--nic-selftest <image>` on a Direct session: the checks of `crate::nic::selftest` without a model
 - `source.rs`: The one interface a Direct engine implements for Radar, Mind Reader and the Observatory
 - `stock.rs`: A guarded NIC image beside stock compute firmware: the profile every Direct owner on the stock MME opens for its taps
 
@@ -1845,6 +1850,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `context.js`: Context use: the ring around the send button, the projection that triggers automatic compaction, and the fallback estimates
 - `db.js`: Conversations in the browser (IndexedDB "gaudium-ui"): "convs" holds the list (title, times, search text), "trees" the message tree of each
 - `dfusion.js`: The words and numbers of the DFusion panel (no DOM)
+- `drafts.js`: Draft tokens: how many tokens the model's drafter guesses ahead in a step (the request field gaudium_draft_tokens, docs/server.md 7.4)
 - `formats.js`: What a model is loaded in, as the server describes it (`load_options`)
 - `ghost.js`: Ghost drafts (gaudium --ghost-drafts; docs/ghost-drafts.md): what the server offers, what a request asks for, and the state the reply draws
 - `images.js`: One image request to the server, with its progress
@@ -1891,6 +1897,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `composer.js`: The message box: text, attachments (button, paste, drop), microphone recording (models with audio input), thinking / effort method, send and stop, and the …
 - `dfusion.js`: The DFusion panel of the model screen
 - `dialogs.js`: Dialogs: settings (incl. MCP servers), the engine and model, keyboard shortcuts, confirmation, the API key
+- `drafts.js`: The "draft tokens" control of the message box and of the settings (lib/drafts.js)
 - `follow.js`: Follow the bottom of a scrolling box while it grows (a streaming reply, the live reasoning): stay pinned while the reader is at the bottom, let go as soon as …
 - `formats.js`: The rows of the model screen for what is loaded: weights, cache, drafter and their formats
 - `h.js`: Preact + htm: components are plain functions returning html`...` (no build step, no JSX)
@@ -1937,6 +1944,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/engine/rapid/`
 
 - `group.rs`: Card-free validation for a single ordered set of workers and the evidence they return
+- `live.rs`: Open-ended Unix-socket live Rapid session for real-time single-candidate screening
 - `mod.rs`: The Rapid runner of the NemoChonk models: a resident load that replays candidate programs
 - `overlay.rs`: The candidate's programs that are on the card beside the load's own
 - `plan.rs`: Portable, card-free decisions shared by the experiment runner and host tests
@@ -2021,6 +2029,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `captures.py`: Identify which control, placement and workload produced a saved graph or kernel list
 - `example_order.py`: Example local planner for tools/rapid order
 - `kernels.py`: Build a single edited kernel with the engine's own make recipe
+- `live.py`: Client helpers for open-ended Rapid live card sessions (#1312)
 - `orders.py`: Compile a locally authored scheduling function into data, with no executable on the card host
 - `placement.py`: One bounded, line-oriented Direct planner session per offline preparation
 - `plans.py`: The JSON editing surface and bounded, non-executable runner input

@@ -258,6 +258,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[],
         beside_widths: Some(G4SpecCfg::beside_widths),
+        lookup: None,
     };
 
 /// A validated speculative configuration of a Gemma 4 load.
