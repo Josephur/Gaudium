@@ -359,12 +359,13 @@ pub(super) fn print_tail() {
          \x20                       three positions a lane for that, 0.15 GiB each, as many as\n\
          \x20                       fit. A context that does not fit is refused with\n\
          \x20                       the largest one that does. With --serve or --embed it\n\
-         \x20                       also embeds texts, on one lane with BF16 or FP8 weights: an\n\
-         \x20                       embedding checkpoint of this size, or --embeddings. Texts\n\
-         \x20                       are packed into tiles of up to 512 tokens and a longer text\n\
-         \x20                       is read alone, at every --embed-batch; NIC taps do not apply.\n\
-         \x20                       Images and videos are embedded too where the checkpoint has\n\
-         \x20                       a vision tower (--no-vision: text only).\n\
+         \x20                       also embeds texts, across memory-planned --parallel slots\n\
+         \x20                       with BF16 or FP8 weights (explicit --precision for quantised\n\
+         \x20                       GGUFs): an embedding checkpoint of this size, or --embeddings.\n\
+         \x20                       Texts are packed into tiles of up to 512 tokens and a longer\n\
+         \x20                       text is read alone, at every --embed-batch; NIC taps do not\n\
+         \x20                       apply. Images and videos are embedded too where the checkpoint\n\
+         \x20                       has a vision tower (--no-vision: text only).\n\
          \x20                       Qwen3.6-35B-A3B answers text and images on 1 to 8 lanes\n\
          \x20                       (--parallel), without a drafter or with its DFlash2\n\
          \x20                       drafter in BF16 (--spec dflash2 --draft-model DIR, seven\n\

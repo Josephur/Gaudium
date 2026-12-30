@@ -379,10 +379,7 @@ pub(super) fn served_lanes_with_opts(
         .map_or(&defaults, |(_, o)| o);
     let parallel = own.parallel.unwrap_or(cfg.parallel);
     if embed_settings_of(cfg, id, spec).is_ok_and(|(is_emb, _, _)| is_emb) {
-        return (
-            parallel.clamp(1, crate::engine::MAX_EMBED_LANES) as usize,
-            None,
-        );
+        return (parallel.max(1) as usize, None);
     }
     let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
     // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`;
@@ -617,8 +614,7 @@ pub(super) fn template_family(family: ModelFamily) -> &'static str {
 
 /// The context each request of the served model `id` runs at: its slot's share of `--max-ctx`
 /// (or the model's own `--model-ctx`, the total of its `--parallel` slots, `ctx_budget`) in whole
-/// KV chunks, clamped to the longest context the model offers (with its `--rope-scaling`). An
-/// embedding model's context is its input limit and is not split.
+/// KV chunks, clamped to the longest context the model offers (with its `--rope-scaling`).
 pub(super) fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
     served_max_ctx_over(cfg, id, dir, ctx_budget::CtxBudget::of(cfg, id))
 }
@@ -651,25 +647,24 @@ pub(super) fn served_max_ctx_over(
     dir: &Path,
     budget: ctx_budget::CtxBudget,
 ) -> u64 {
-    if let Ok(mt) = ModelText::open(dir) {
-        if let Ok(spec) = mt.spec() {
-            if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
-                let own_ctx = cfg
-                    .per_model
-                    .iter()
-                    .find(|(k, _)| k == id)
-                    .and_then(|(_, o)| o.max_ctx);
-                let asked = own_ctx.unwrap_or(cfg.max_ctx);
-                let cap_pos = mt.max_positions();
-                let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
-                return if clamped > embed_batch {
-                    let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
-                        clamped.min(mp / KV_CHUNK * KV_CHUNK)
-                    });
-                    crate::engine::align_served_ctx(limit)
-                } else {
-                    clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
-                };
+    if cfg.mock_engine.is_some() {
+        if let Ok(mt) = ModelText::open(dir) {
+            if let Ok(spec) = mt.spec() {
+                if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
+                    if budget.per_slot().is_err() || budget.total <= embed_batch {
+                        let asked = budget.total;
+                        let cap_pos = mt.max_positions();
+                        let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
+                        return if clamped > embed_batch {
+                            let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
+                                clamped.min(mp / KV_CHUNK * KV_CHUNK)
+                            });
+                            crate::engine::align_served_ctx(limit)
+                        } else {
+                            clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
+                        };
+                    }
+                }
             }
         }
     }

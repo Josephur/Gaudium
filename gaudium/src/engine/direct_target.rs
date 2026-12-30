@@ -135,6 +135,10 @@ pub(crate) fn check_weights(spec: &crate::model_spec::ModelSpec) -> Result<(), S
     ))
 }
 
+/// Refusal message for GGUF checkpoints that Direct does not load yet.
+pub(crate) const GGUF_PENDING: &str =
+    "Direct GGUF loading is pending (#783). Use a supported checkpoint directory";
+
 impl DirectTarget {
     pub fn for_model(family: ModelFamily) -> Result<Self, String> {
         use ModelFamily::*;
@@ -151,25 +155,66 @@ impl DirectTarget {
             .ok_or_else(|| format!("no Direct owner for {family:?}"))
     }
 
-    pub fn checkpoint(text: &ModelText) -> Result<Self, String> {
-        if text.gguf().is_some() {
-            return Err(
-                "Direct GGUF loading is pending (#783). Use a supported checkpoint directory"
-                    .into(),
-            );
+    /// Single authoritative GGUF admission rule: a GGUF passes only when it carries unambiguous
+    /// dense Qwen3 / Qwen3-VL embedding metadata (`gguf::qwen3::is_embedding_gguf`), OR when the
+    /// user explicitly requested embedding mode (`explicit_embed`) on a dense Qwen3 / Qwen3-VL GGUF.
+    // TODO(proof #1217): every GGUF checkpoint outside admitted dense Qwen3 embeddings
+    // fails closed with `#783` before a card is opened.
+    pub(crate) fn gguf_admitted(g: &crate::gguf::Gguf, explicit_embed: bool) -> bool {
+        crate::gguf::qwen3::is_embedding_gguf(g)
+            || (explicit_embed && crate::gguf::qwen3::is_family(g))
+    }
+
+    /// Rejects GGUF files outside [`Self::gguf_admitted`] before `ModelText::spec()` runs, so
+    /// unknown or deferred GGUF architectures always return `#783`.
+    pub(crate) fn check_gguf_head_for(text: &ModelText, explicit_embed: bool) -> Result<(), String> {
+        if let Some(g) = text.gguf() {
+            if !Self::gguf_admitted(g, explicit_embed) {
+                return Err(GGUF_PENDING.into());
+            }
         }
-        Self::from_spec(text, &text.spec()?)
+        Ok(())
+    }
+
+    /// Whether a GGUF checkpoint is supported on Direct for `explicit_embed`.
+    pub(crate) fn gguf_supported(
+        text: &ModelText,
+        spec: &crate::model_spec::ModelSpec,
+        explicit_embed: bool,
+    ) -> bool {
+        text.gguf()
+            .is_some_and(|g| Self::gguf_admitted(g, explicit_embed))
+            && spec.family == ModelFamily::Qwen3
+            && !spec.is_moe()
+            && (spec.is_embedding || explicit_embed)
+    }
+
+    pub fn checkpoint(text: &ModelText) -> Result<Self, String> {
+        Self::checkpoint_for(text, false)
+    }
+
+    pub fn checkpoint_for(text: &ModelText, explicit_embed: bool) -> Result<Self, String> {
+        Self::check_gguf_head_for(text, explicit_embed)?;
+        Self::from_spec_for(text, &text.spec()?, explicit_embed)
     }
 
     pub fn from_spec(
         text: &ModelText,
         spec: &crate::model_spec::ModelSpec,
     ) -> Result<Self, String> {
-        if text.gguf().is_some() {
-            return Err(
-                "Direct GGUF loading is pending (#783). Use a supported checkpoint directory"
-                    .into(),
-            );
+        Self::from_spec_for(text, spec, false)
+    }
+
+    pub fn from_spec_for(
+        text: &ModelText,
+        spec: &crate::model_spec::ModelSpec,
+        explicit_embed: bool,
+    ) -> Result<Self, String> {
+        if let Some(g) = text.gguf() {
+            if !Self::gguf_supported(text, spec, explicit_embed) {
+                return Err(GGUF_PENDING.into());
+            }
+            crate::gguf::qwen3::validate_tensors(g, spec)?;
         }
         check_weights(spec)?;
         Self::for_model(spec.family)

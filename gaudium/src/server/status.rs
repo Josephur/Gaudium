@@ -634,7 +634,7 @@ impl AppState {
         let (greedy, sampled, _, _) = readout::method_set(facts.drafter.as_ref());
         let kv_cache = (!m.is_embedding && m.spec.n_full_attention_layers() > 0)
             .then(|| facts.kv_name());
-        let view = if m.lanes > 1 {
+        let view = if m.lanes > 1 && !m.is_embedding {
             self.lanes.view(idx)
         } else {
             Vec::new()
@@ -646,17 +646,17 @@ impl AppState {
             }
             let v = view.get(lane);
             let state = v.map_or(
-                if m.lanes <= 1 && active > 0 {
+                if (lane as u64) < active {
                     "busy"
                 } else {
                     "free"
                 },
                 |v| v.state,
             );
-            let processing = if m.lanes > 1 {
+            let processing = if m.lanes > 1 && !m.is_embedding {
                 state != "free"
             } else {
-                active > 0
+                (lane as u64) < active
             };
             let precision = match (m.spec.nemochonk.is_some(), facts.fp8_weights, facts.fp8_moe_experts) {
                 (false, ..) => readout::precision_word(&facts),
@@ -761,19 +761,17 @@ impl AppState {
             m.spec.n_layers,
             m.spec.hidden,
         );
-        out.push_str(&format!(
-            ",\"embedding\":{},\"pooling\":{}",
-            m.is_embedding,
-            jq(m.pooling.as_str())
-        ));
-        if !m.is_embedding {
-            // the configured total, the slots it is split over and one slot's share
-            // (`context_length` above is that share, the limit of one request)
-            out.push_str(&format!(
-                ",\"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}}",
-                m.ctx_budget.total, m.ctx_budget.slots, m.max_ctx
-            ));
+        if let Some(disk) = &m.spec.disk_format {
+            out.push_str(&format!(",\"weights_on_disk\":{}", jq(disk)));
         }
+        out.push_str(&format!(
+            ",\"embedding\":{},\"pooling\":{},\"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}}",
+            m.is_embedding,
+            jq(m.pooling.as_str()),
+            m.ctx_budget.total,
+            m.ctx_budget.slots,
+            m.max_ctx
+        ));
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
         }

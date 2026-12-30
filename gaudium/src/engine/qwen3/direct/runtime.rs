@@ -1794,7 +1794,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     }
     let word = |fp8| if fp8 { "FP8" } else { "BF16" };
     let drafter = load.proposals.drafter().map_or(String::new(), |d| format!(", drafter: {}", word(d.fp8())));
-    eprintln!("[gaudium] Direct {source}: {} weights, K/V: {}{drafter}", word(layout.fp8), layout.numbers().name());
+    let on_disk = load
+        .model
+        .disk_format
+        .as_deref()
+        .map_or(String::new(), |d| format!(" (from {d} on disk)"));
+    eprintln!("[gaudium] Direct {source}: {} weights{on_disk}, K/V: {}{drafter}", word(layout.fp8), layout.numbers().name());
     if !layout.seed && layout.long() {
         eprintln!(
             "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",
@@ -1813,10 +1818,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
     let profile = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), park.as_ref(), [obs_pages, more(cfg)])?;
-    if matches!(purpose, Work::Lanes { .. }) != (cfg.lanes > 1) {
+    let multi_lane_gen = cfg.lanes > 1 && !load.model.is_embedding;
+    if matches!(purpose, Work::Lanes { .. }) != multi_lane_gen {
         return Err("a load of several lanes needs a server of them".into());
     }
-    let (choices, lanes) = if cfg.lanes > 1 {
+    let (choices, lanes) = if multi_lane_gen {
         let tapped = batch::Tapped::of(taps.as_ref());
         let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, &load.model, &layout, &gs, tapped)?)?;
         let gone = choice.left_out(without_lanes(profile, layout.paged_groups(), lanes.wide)?);
@@ -1868,7 +1874,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         host_caches,
         crate::engine::direct_load::packing::load_threads(),
     );
-    let lane_media = (cfg.lanes > 1)
+    let lane_media = multi_lane_gen
         .then(|| load.vision.as_ref().map(|vs| crate::engine::lane_media::LaneImages::stage(cfg, vs)))
         .flatten();
     crate::engine::direct_load::host::check(&steps, lane_media)?;
@@ -2368,7 +2374,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             None => None,
         };
-        let (of_one, of_lanes) = if cfg.lanes > 1 { (None, taps) } else { (taps, None) };
+        let (of_one, of_lanes) = if multi_lane_gen { (None, taps) } else { (taps, None) };
         if let (Some(vs), Some(tower)) = (&load.vision, tower) {
             lease.before_program()?;
             live.set_phase("loading", format!("loading Direct {source} vision tower"));
@@ -4016,7 +4022,7 @@ pub(super) fn plans(
     let vs = (cfg.vision_max_patches > 0 && images != Some(false))
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    if cfg.lanes > 1 {
+    if cfg.lanes > 1 && !model.is_embedding {
         return Ok(vec![lanes_plan(cfg, model, &layout, &gs, vs.as_ref(), taps.as_ref())?]);
     }
     let tower = vision_tower(cfg, vs.as_ref())?;

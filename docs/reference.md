@@ -1882,12 +1882,13 @@ Generate options:
                         three positions a lane for that, 0.15 GiB each, as many as
                         fit. A context that does not fit is refused with
                         the largest one that does. With --serve or --embed it
-                        also embeds texts, on one lane with BF16 or FP8 weights: an
-                        embedding checkpoint of this size, or --embeddings. Texts
-                        are packed into tiles of up to 512 tokens and a longer text
-                        is read alone, at every --embed-batch; NIC taps do not apply.
-                        Images and videos are embedded too where the checkpoint has
-                        a vision tower (--no-vision: text only).
+                        also embeds texts, across memory-planned --parallel slots
+                        with BF16 or FP8 weights (explicit --precision for quantised
+                        GGUFs): an embedding checkpoint of this size, or --embeddings.
+                        Texts are packed into tiles of up to 512 tokens and a longer
+                        text is read alone, at every --embed-batch; NIC taps do not
+                        apply. Images and videos are embedded too where the checkpoint
+                        has a vision tower (--no-vision: text only).
                         Qwen3.6-35B-A3B answers text and images on 1 to 8 lanes
                         (--parallel), without a drafter or with its DFlash2
                         drafter in BF16 (--spec dflash2 --draft-model DIR, seven

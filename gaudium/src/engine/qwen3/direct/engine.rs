@@ -347,14 +347,19 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
             cfg.max_ctx
         ));
     }
-    // TODO(proof #1217): lanes with a drafter are as many as a step verifies the drafts of.
+    // TODO(proof #1217): lanes with a drafter are as many as a step verifies the drafts of;
+    // embeddings accept any memory-planned parallel slot count >= 1 (#1213), checked in `qualify`.
     let most = match &cfg.spec {
-        None => 64,
-        Some(_) if seeded(cfg) => 1,
-        Some(_) => super::batch::MOST_DRAFTING,
+        None => None,
+        Some(_) if seeded(cfg) => Some(1),
+        Some(_) => Some(super::batch::MOST_DRAFTING),
     };
-    if !(1..=most).contains(&cfg.lanes) {
-        return Err(format!("Direct Qwen3 runs up to 64 lanes, up to {} with a drafter and one with a DFusion seed, not {}", super::batch::MOST_DRAFTING, cfg.lanes));
+    if cfg.lanes == 0 || most.is_some_and(|m| cfg.lanes > m) {
+        return Err(format!(
+            "Direct Qwen3 runs up to 64 lanes, up to {} with a drafter and one with a DFusion seed, not {}",
+            super::batch::MOST_DRAFTING,
+            cfg.lanes
+        ));
     }
     if !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8) {
         let asked = match cfg.kv_dtype {
@@ -488,6 +493,7 @@ pub(crate) fn label(family: ModelFamily) -> &'static str {
 // (`takes_kv8`), and one no kernel is built for never.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     crate::engine::direct_target::check_weights(&model)?;
+    crate::engine::fp8_graph::check_gguf_precision(cfg.precision, &model)?;
     let fp8 = cfg
         .precision
         .dense_fp8(model.fp8_quantized)
@@ -514,9 +520,11 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         super::batch::passes(cfg.lanes)?;
     }
     if embeds {
+        if cfg.lanes == 0 {
+            return Err("Direct embeddings require at least one parallel slot".into());
+        }
         let missing = [
             (kv8(cfg.kv_dtype), "FP8 K/V"),
-            (cfg.lanes != 1, "several lanes"),
             (cfg.steer_file.is_some(), "activation steering"),
             (super::commands::measured(&model), "this model"),
         ];
@@ -526,6 +534,12 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         if cfg.spec.is_some() {
             return Err("an embedding model generates nothing, so it takes no drafter".into());
         }
+    } else if cfg.lanes > 64 {
+        return Err(format!(
+            "Direct Qwen3 runs up to 64 lanes, up to {} with a drafter and one with a DFusion seed, not {}",
+            super::batch::MOST_DRAFTING,
+            cfg.lanes
+        ));
     }
     let own = cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
     let dspine = !own && cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DSpine { .. }));
@@ -575,7 +589,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool) -> Reply<()> {
     vision(cfg)?;
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
-    if cfg.lanes <= 1 {
+    if cfg.lanes <= 1 || model.is_embedding {
         calibration(cfg, &model)?;
         group_of(cfg, &model, nic)?;
     }
@@ -1136,10 +1150,10 @@ pub(crate) fn load_with_transport(
     remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_in_process_placement(cfg)?;
-    if cfg.lanes != 1 {
+    let (source, widths, model) = proposals(cfg)?;
+    if cfg.lanes != 1 && !model.is_embedding {
         return Err("this Direct Qwen3 owner runs one lane".into());
     }
-    let (source, widths, model) = proposals(cfg)?;
     let embed_batch = model.is_embedding.then(|| crate::engine::embed::normalize_embed_batch(cfg.embed_batch)).transpose()?;
     let seed = source.seed().is_some();
     let proposed = match &source {

@@ -192,6 +192,7 @@ pub(in crate::server) fn build_embed_harness(
         let spec = text.spec().unwrap();
         let tok = Arc::new(text.tokenizer().unwrap());
         let (is_embedding, eb, pool) = embed_settings_of(&cfg, &entry.id, &spec).unwrap();
+        let ctx_budget = super::ctx_budget::CtxBudget::of(&cfg, &entry.id);
         let mctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
         let lanes = lanes_of(&cfg, &entry.id, &spec);
         let switch_hold = switch_hold_of(&cfg, &entry.id);
@@ -203,7 +204,7 @@ pub(in crate::server) fn build_embed_harness(
             tokenizer: tok,
             extra_eos_ids: Vec::new(),
             max_ctx: mctx,
-            ctx_budget: super::ctx_budget::CtxBudget { total: mctx, slots: 1 },
+            ctx_budget,
             gemma_closes_thought: false,
             chat: None,
             qwen4_protocol: false,
@@ -909,4 +910,235 @@ fn the_model_screens_reads_never_touch_the_engine_and_a_load_names_who_asked() {
     // and so is another program's
     assert_eq!(h.post("/models/load", r#"{"model":"chat"}"#).0, 200);
     assert_eq!(s(&settle("chat"), &["load", "by"]), "program");
+}
+
+#[test]
+fn gguf_embedding_models_endpoint_reports_disk_and_card_formats_and_two_aliases() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("gaudium-gguf-http-{}-{id}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let gguf = root.join("Qwen3-VL-Embedding-8B-Q8_0.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &gguf,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts::compact_embed(),
+    );
+    let chat_dir = make_temp_model("gguf-chat-peer", false, None);
+    let _clean = TempClean(vec![root.clone(), chat_dir.clone()]);
+
+    let mut fp8_opts = ModelRunOptions::default();
+    fp8_opts.precision = Some(crate::engine::fp8_graph::WeightPrecision::Fp8);
+    fp8_opts.pooling = Some(PoolingType::Mean);
+    fp8_opts.embed_batch = Some(512);
+    fp8_opts.max_ctx = Some(32_768);
+    fp8_opts.parallel = Some(1);
+
+    let mut bf16_opts = ModelRunOptions::default();
+    bf16_opts.precision = Some(crate::engine::fp8_graph::WeightPrecision::Bf16);
+    bf16_opts.embed_batch = Some(1024);
+    bf16_opts.max_ctx = Some(65_536);
+    bf16_opts.parallel = Some(16);
+    bf16_opts.switch_hold_secs = Some(90);
+
+    let cfg = ServerConfig {
+        dfusion: None,
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: vec![
+            ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() },
+            ModelSpecEntry { id: "qwen3vl-embed-fp8".into(), dir: gguf.clone() },
+            ModelSpecEntry { id: "chat".into(), dir: chat_dir.clone() },
+        ],
+        kernels_dir: PathBuf::from("/nonexistent"),
+        ui_dir: None,
+        max_ctx: 65_536,
+        cache_dir: None,
+        no_cache: true,
+        lazy: true,
+        mock_engine: Some(10_000.0),
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        a2ui_prompt: None,
+        ghost_drafts: false,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: vec![
+            ("qwen3vl-embed".into(), bf16_opts),
+            ("qwen3vl-embed-fp8".into(), fp8_opts),
+        ],
+        draft_k: Vec::new(),
+        draft_step: crate::engine::step_opts::StepOpts::default(),
+        vision: false,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
+        audio_max_tokens: DEFAULT_AUDIO_MAX_TOKENS,
+        prefix_slots: 0,
+        prefix_cache_asked: false,
+        mcp_proxy: ProxyOptions::default(),
+        pdf: crate::pdf::Limits::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: 0,
+        http_head: Default::default(),
+        ple_tier: None,
+        cache_ram_bytes: None,
+        parallel: 2,
+        max_choices: DEFAULT_MAX_CHOICES,
+        profile: Vec::new(),
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        batches: Default::default(),
+        turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
+        embed_batch: 512,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
+        exit_on_card_fault: None,
+    };
+
+    let mut reg = Vec::new();
+    for entry in &cfg.models {
+        let text = ModelText::open(&entry.dir).unwrap();
+        let spec = text.spec().unwrap();
+        let tok = Arc::new(text.tokenizer_for(&spec).unwrap());
+        let (is_embedding, eb, pool) = embed_settings_of(&cfg, &entry.id, &spec).unwrap();
+        let ctx_budget = super::ctx_budget::CtxBudget::of(&cfg, &entry.id);
+        let mctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
+        let lanes = lanes_of(&cfg, &entry.id, &spec);
+        let switch_hold = switch_hold_of(&cfg, &entry.id);
+        let n_ctx_train = text.max_positions();
+        reg.push(RegisteredModel {
+            id: entry.id.clone(),
+            dir: entry.dir.clone(),
+            spec,
+            tokenizer: tok,
+            extra_eos_ids: Vec::new(),
+            max_ctx: mctx,
+            ctx_budget,
+            gemma_closes_thought: false,
+            chat: None,
+            qwen4_protocol: false,
+            tekken_meta: None,
+            format: OutputFormat::default(),
+            suppressed: Vec::new(),
+            begin_id: None,
+            images_left_out: None,
+            gen_defaults: SamplerDefaults::FALLBACK,
+            vision: None,
+            n_ctx_train,
+            n_ctx_max: n_ctx_train,
+            audio: None,
+            lanes,
+            cards: 1,
+            text,
+            is_embedding,
+            embed_batch: eb,
+            pooling: pool,
+            switch_hold,
+        });
+    }
+    assert_eq!(reg[0].embed_batch, 1024);
+    assert_eq!(reg[0].switch_hold, Duration::from_secs(90));
+    assert_eq!(reg[1].pooling, PoolingType::Mean);
+
+    let n = reg.len();
+    let state = Arc::new(AppState {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        images: None,
+        ui_page: Default::default(),
+        refused: Refusals::new(),
+        dfusion: None,
+        comparison: None,
+        cfg,
+        models: reg,
+        slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
+            engine: None,
+            resident_idx: None,
+            lifecycle: Lifecycle::Parked,
+            detail: String::new(),
+            since: Instant::now(),
+            last_activity: Instant::now(),
+            admin_parked: false,
+            hold: false,
+            active_requests: 0,
+            waiting: vec![0; n],
+            switches: 0,
+            last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
+            loads: Default::default(),
+            switching_for: None,
+            last_warmup_s: None,
+            last_live_json: None,
+            last_request_json: None,
+            hbm_bytes: None,
+            facts: None,
+            prefix_monitor: None,
+            prefix: None,
+            host_tier: None,
+            idle_due: false,
+            insight_off: vec![None; n],
+            teardown_failed: None,
+        }),
+        card_op: Mutex::new(()),
+        card: None,
+        cancels: Mutex::new(HashMap::new()),
+        next_req_id: AtomicU64::new(1),
+        hub: EventHub::new(),
+        dtypes: Mutex::new(HashMap::new()),
+        turns: TurnQueue::default(),
+        proxy: proxy::McpProxy::disabled(),
+        tls: None,
+        host_cache: None,
+        lanes: lanes::LaneHub::new(n),
+        recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        files: None,
+        batches: None,
+        turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
+        refused_prompts: Default::default(),
+        media: Mutex::new(crate::media::MediaRuntime::for_tests(32)),
+        embeds: embeddings::EmbedHub::new(n),
+    });
+
+    // Check /v1/models reports disk/card formats and context_budget for multi-slot GGUF aliases.
+    let v_bf16 = parsed(&state.model_entry_json(0));
+    assert_eq!(s(&v_bf16, &["meta", "precision"]), "bf16");
+    assert_eq!(s(&v_bf16, &["meta", "weights_on_disk"]), "GGUF Q8_0");
+    assert_eq!(at(&v_bf16, &["meta", "embedding"]).as_bool(), Some(true));
+    assert_eq!(at(&v_bf16, &["meta", "context_budget", "total"]).as_u64(), Some(65_536));
+    assert_eq!(at(&v_bf16, &["meta", "context_budget", "slots"]).as_u64(), Some(16));
+    assert_eq!(at(&v_bf16, &["meta", "context_budget", "per_slot"]).as_u64(), Some(4_096));
+
+    let v_fp8 = parsed(&state.model_entry_json(1));
+    assert_eq!(s(&v_fp8, &["meta", "precision"]), "fp8");
+    assert_eq!(s(&v_fp8, &["meta", "weights_on_disk"]), "GGUF Q8_0");
+
+    let v_chat = parsed(&state.model_entry_json(2));
+    assert_eq!(s(&v_chat, &["meta", "precision"]), "bf16");
+    assert!(v_chat.get("meta").unwrap().get("weights_on_disk").is_none());
+
+    // Check model_desc.precision surfaces both disk and card wording.
+    let desc_bf16 = parsed(&state.model_desc_with(0, &state.run_facts(0)));
+    assert_eq!(s(&desc_bf16, &["precision", "disk"]), "GGUF Q8_0");
+    assert!(s(&desc_bf16, &["precision", "weights"]).contains("BF16") && s(&desc_bf16, &["precision", "weights"]).contains("GGUF Q8_0"));
+
+    let desc_fp8 = parsed(&state.model_desc_with(1, &state.run_facts(1)));
+    assert_eq!(s(&desc_fp8, &["precision", "disk"]), "GGUF Q8_0");
+    assert!(s(&desc_fp8, &["precision", "weights"]).contains("FP8") && s(&desc_fp8, &["precision", "weights"]).contains("GGUF Q8_0"));
+
+    let desc_chat = parsed(&state.model_desc_with(2, &state.run_facts(2)));
+    assert!(desc_chat.get("precision").unwrap().get("disk").is_none());
 }

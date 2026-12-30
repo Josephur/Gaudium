@@ -198,10 +198,13 @@ impl ModelText {
     /// The model description.
     pub fn spec(&self) -> Result<ModelSpec, String> {
         let text = self.config_json()?;
-        let spec = ModelSpec::from_config_json(&text).map_err(|e| e.to_string())?;
-        // (a GGUF file states its own pooling)
-        match self.gguf {
-            Some(_) => Ok(spec),
+        let mut spec = ModelSpec::from_config_json(&text).map_err(|e| e.to_string())?;
+        // (a GGUF file states its own pooling and on-disk tensor encoding)
+        match self.gguf.as_deref() {
+            Some(g) => {
+                spec.disk_format = Some(crate::gguf::inspect::disk_weight_format(g));
+                Ok(spec)
+            }
             None => spec.pooled_as(&self.path).map_err(|e| e.to_string()),
         }
     }
