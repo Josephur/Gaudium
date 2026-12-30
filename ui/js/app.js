@@ -20,7 +20,7 @@ import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
-import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit, engineStatus } from './lib/model.js';
+import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
 import { restarting, setupJobs } from './lib/setupjob.js';
 import { loadInfo } from './lib/setup.js';
@@ -203,6 +203,7 @@ function effSettings(s) {
   if (!s) return s;
   const effort = effortFor(s.effort, effortLevels(S().props));   // only a level the model's template has
   if (effort !== s.effort) s = { ...s, effort };
+  if (s.thinking === 'off' && thinkingFixed(S().props)) s = { ...s, thinking: 'on' };   // the kept choice returns with another model
   if (!s.method || s.method === 'default') return s;
   const l = loadedMethods(s);
   return !l?.includes(s.method) ? { ...s, method: 'default' } : s;
@@ -974,7 +975,7 @@ export function App() {
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
-      <${Composer} settings=${effSet} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
+      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
         greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
         toolCount=${toolCount} notify=${toast} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
