@@ -41,7 +41,7 @@ fn print_run() {
          \x20 --max-new <N>       Reply limit (default: 64 tokens)\n\
          \x20 --max-ctx <N>       Context capacity (default: 4096 tokens)\n\
          \x20 --temperature <F>   Sampling temperature (default: 0, greedy)\n\
-         \x20 --precision <p>     Model-specific weight format (default: auto)\n\
+         \x20 --precision <p>     Weight format (default: as the checkpoint stores it)\n\
          \n\
          The checkpoint selects its Direct engine.\n\
          Legacy spelling: --generate. See gaudium --help-all for backend and model options.\n"
@@ -61,7 +61,7 @@ fn print_serve() {
          \x20 --max-ctx <N>           Default context capacity (4096 tokens)\n\
          \x20 --model-ctx <id>=<N>    Override context for one alias\n\
          \x20 --parallel <N|id=N>     Lanes globally or per alias (default: 1)\n\
-         \x20 --precision <id>=<p>    Weight format for one alias (default: auto)\n\
+         \x20 --precision <id>=<p>    Weight format for one alias (default: as stored)\n\
          \x20 --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)\n\
          \n\
          Each checkpoint selects its Direct engine.\n\
@@ -195,7 +195,8 @@ pub(super) fn print_operator_reference() {
          \x20                                           model: its tokenizer.chat_template)\n\
          \x20 gaudium --generate-image --model <pipeline> --prompt <text> --output <new.png>\n\
          \x20                       Experimental Qwen-Image 2.1 / Turbo on stock Direct-SCAL.\n\
-         \x20                       --precision auto|bf16|fp8, --size WIDTHxHEIGHT (1024x1024),\n\
+         \x20                       --precision bf16|fp8 (default: as stored),\n\
+         \x20                       --size WIDTHxHEIGHT (1024x1024),\n\
          \x20                       --steps N (base 40, Turbo 8), --seed N (0), --rgba for alpha.\n\
          \x20                       FP8 saves memory. In a 512x512 Turbo test it was slower\n\
          \x20                       than BF16 and less faithful to the reference image.\n\
@@ -854,8 +855,7 @@ pub(super) fn print_operator_reference() {
          \x20                       without raising): levels of minimal, low, medium, high,\n\
          \x20                       xhigh, max, or none for no effort setting. /props advertises\n\
          \x20                       them; a request's reasoning_effort goes to the nearest one\n\
-         \x20 --precision <id=p>    Weight precision of model <id>: auto (default: the format the\n\
-         \x20                       checkpoint is stored in), bf16, fp8 (a\n\
+         \x20 --precision <id=p>    Weight format of model <id>: bf16, fp8 (a\n\
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
          \x20                       its activation-scale table with --fp8-act). fp8 covers every\n\
          \x20                       matrix of the layers; of Qwen4 it covers the routed experts\n\
@@ -870,7 +870,13 @@ pub(super) fn print_operator_reference() {
          \x20                       lbf16 (opt-in lossless BF16 compression, 1-lane Direct\n\
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of\n\
-         \x20                       raw BF16; refused on other routes)\n\
+         \x20                       raw BF16; refused on other routes).\n\
+         \x20                       Default: the format the checkpoint is stored in. The engine\n\
+         \x20                       never picks one, so auto is refused\n\
+         \x20 --experts <id=p> / --dense <id=p> / --recurrent <id=p> / --attention <id=p> /\n\
+         \x20 --latent <id=p> / --draft-experts <id=p>\n\
+         \x20                       Weight format of one part of model <id>, bf16 or fp8, which\n\
+         \x20                       wins over --precision for that part (see under --generate)\n\
          \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
          \x20                       fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or\n\
          \x20                       Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the\n\

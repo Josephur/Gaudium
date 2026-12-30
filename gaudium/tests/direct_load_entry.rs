@@ -1780,8 +1780,8 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
     let act_path = s.0.join("nc-draft-act.txt");
     let cal_path = s.0.join("nc-draft-cal.txt");
     for (flag, extra_args) in [
-        ("--draft-fp8", vec!["--draft-fp8", "on"]),
-        // (taken by name since #1203: this checkpoint has no drafter for it)
+        // (both are taken by name since #1203: this checkpoint has no drafter for them)
+        ("no MTP block", vec!["--draft-fp8", "on"]),
         ("no MTP block", vec!["--draft-head", "fp8"]),
         ("--draft-fp8-act", vec!["--draft-fp8-act", act_path.to_str().unwrap()]),
         ("--draft-fp8-calibrate", vec!["--draft-fp8-calibrate", cal_path.to_str().unwrap()]),
@@ -1808,7 +1808,7 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
         draft_k: vec![],
     });
     for (flag, mutate) in [
-        ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
+        ("no MTP block", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
         ("no MTP block", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(gaudium::engine::step_opts::DraftHead::Fp8))),
         ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(act_path.clone()))),
         ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_path.clone()))),

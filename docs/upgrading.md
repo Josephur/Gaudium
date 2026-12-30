@@ -67,6 +67,7 @@ has one model or several.
 | `--probe-copy`, `--probe-park-copy` | Leave them out: they timed copies that no engine makes. |
 | `--nic-firmware IMAGE --nic-selftest` | `--nic-selftest IMAGE` |
 | `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
+| `--precision auto` | Leave `--precision` out for the format the checkpoint is stored in, or write the format. |
 | a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8`, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
 
 ### Name every number format
@@ -89,6 +90,9 @@ These starts had more in FP8 than their options said. Add the option to keep wha
 | NemoChonk with no `--precision`, one slot, on one or four cards | FP8 experts, and with drafts an FP8 output layer for the drafter | `--precision hybrid-moe-fp8`, and with drafts one of the next two |
 | NemoChonk with FP8 experts and drafts on one card, one slot | the drafter's output layer in FP8 groups, if they fitted | `--draft-head fp8-groups` |
 | NemoChonk with FP8 experts and drafts on several cards or with several slots | the drafter's whole output layer in FP8 | `--draft-head fp8` |
+
+`--experts`, `--dense`, `--recurrent`, `--attention`, `--latent` and `--draft-experts` name one part of the layers
+each and win over `--precision` for that part.
 
 On a server with several models, put the model's name in front: `--kv-cache <id>=bf16-fp8`. The variable
 `GAUDIUM_DIRECT_FP8_VALUES` is gone: `--kv-cache` names the values. A choice saved on the model screen names all

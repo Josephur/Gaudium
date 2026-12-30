@@ -225,6 +225,7 @@ impl Service {
                 || opts.kv_fp8_values.is_some()
                 || opts.kv_scales.is_some()
                 || opts.lm_head.is_some()
+                || opts.parts != Default::default()
                 || opts.max_ctx.is_some()
                 || opts.fp8_act.is_some()
                 || opts.fp8_cache.is_some()

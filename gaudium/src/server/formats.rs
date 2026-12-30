@@ -34,6 +34,7 @@ pub(super) struct Choice {
 #[derive(Debug, Clone)]
 pub(crate) struct Started {
     precision: Option<crate::engine::fp8_graph::WeightPrecision>,
+    parts: crate::engine::part_formats::PartFormats,
     kv: (Option<crate::decisions::KvDtype>, Option<bool>, Option<PathBuf>),
     drafter: (Option<PathBuf>, bool, Option<bool>, Option<crate::engine::step_opts::DraftHead>, Option<PathBuf>),
     fp8: (Option<PathBuf>, Option<PathBuf>),
@@ -43,6 +44,7 @@ impl Started {
     fn of(o: &ModelRunOptions) -> Self {
         Self {
             precision: o.precision,
+            parts: o.parts,
             kv: (o.kv_dtype, o.kv_fp8_values, o.kv_scales.clone()),
             drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8, o.draft_head, o.draft_beside.clone()),
             fp8: (o.fp8_act.clone(), o.fp8_cache.clone()),
@@ -50,7 +52,7 @@ impl Started {
     }
 
     fn restore(self, o: &mut ModelRunOptions) {
-        o.precision = self.precision;
+        (o.precision, o.parts) = (self.precision, self.parts);
         (o.kv_dtype, o.kv_fp8_values, o.kv_scales) = self.kv;
         (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_head, o.draft_beside) = self.drafter;
         (o.fp8_act, o.fp8_cache) = self.fp8;
@@ -265,6 +267,8 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     o.started = Some(Box::new(Started::of(o)));
     if from.as_ref().is_none_or(|f| f.weights != choice.weights) {
         o.precision = Some(choice.weights.precision().ok_or("Low-bit files are models of their own.")?);
+        // (the choice names the format of all layers and experts, in place of an option for one of them)
+        o.parts = crate::engine::part_formats::PartFormats { draft_experts: o.parts.draft_experts, ..Default::default() };
     }
     let fp8 = choice.weights.precision().is_some_and(|p| p.converts());
     if (fp8 || choice.draft_fp8 == Some(true)) && o.fp8_act.is_none() && o.fp8_cache.is_none() {

@@ -590,7 +590,7 @@ mod cases {
         direct::prepare(&mut c_fp8, [None, None, None, None, None, Some(&aliases)]).unwrap();
 
         // Every word of --precision that a Direct NemoChonk load runs is admitted; lossless packed
-        // weights and an FP8 head of the target, which it has not, are refused while the options are read.
+        // weights and an output layer with exact row scales, which it has not, are refused while the options are read.
         {
             use crate::engine::fp8_graph::WeightPrecision as P;
             for word in [P::Auto, P::Bf16, P::HybridMoeFp8, P::Fp8, P::Fp8All] {
@@ -602,11 +602,15 @@ mod cases {
             c.per_model.push(("nc".into(), ModelRunOptions { precision: Some(P::Lbf16), ..Default::default() }));
             let err = direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]).unwrap_err();
             assert!(err.contains("--precision lbf16"), "unexpected err: {err}");
-            let mut c = cfg.clone();
-            let lm_head = Some(crate::engine::lm_head::LmHeadPrecision::Fp8);
-            c.per_model.push(("nc".into(), ModelRunOptions { precision: Some(P::Fp8), lm_head, ..Default::default() }));
-            let err = direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]).unwrap_err();
-            assert!(err.contains("--lm-head"), "unexpected err: {err}");
+            // (the output layer runs in BF16 or FP8, with one kind of row scales)
+            use crate::engine::lm_head::LmHeadPrecision as Head;
+            for (head, runs) in [(Head::Bf16, true), (Head::Fp8, true), (Head::Fp8Amax, false)] {
+                let mut c = cfg.clone();
+                c.per_model.push(("nc".into(), ModelRunOptions { precision: Some(P::Fp8), lm_head: Some(head), ..Default::default() }));
+                let got = direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]);
+                assert_eq!(got.is_ok(), runs, "{head:?}: {got:?}");
+                assert!(got.err().is_none_or(|e| e.contains("--lm-head")), "{head:?}");
+            }
         }
 
         let mut c_mixed = cfg.clone();

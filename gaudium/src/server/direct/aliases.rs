@@ -1303,6 +1303,12 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
             });
             let own = &mut cfg.per_model[i].1;
             let initial = own.direct_family.is_none();
+            if family != ModelFamily::NemoChonk && own.parts != Default::default() {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let spec = crate::engine::model_spec(&entry.dir)?;
+                let asked = own.precision.unwrap_or(crate::engine::fp8_graph::WeightPrecision::Auto);
+                own.precision = Some(own.parts.with(asked, &spec).map_err(|e| format!("Direct alias {id}: {e}"))?);
+            }
             own.direct_family = Some(family);
             // (settings that were planned before are planned anew)
             if own.images_left_out.take().is_some() {

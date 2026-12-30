@@ -9,6 +9,7 @@ use crate::engine::draft_shortlist::{
     draft_shortlist_config, named_head, DraftShortlistConfig, DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV,
 };
 use crate::engine::fp8_graph::WeightPrecision;
+use crate::engine::part_formats::{PartFormat, PartFormats};
 use crate::engine::step_opts::DraftHead;
 use crate::engine::nemochonk::experts::weights::{
     DenseFfnWeightsPlan, DensePrecision, HeadWeightsPlan, MoeWeightsPlan,
@@ -37,6 +38,11 @@ pub const DENSE_ENV: &str = "GAUDIUM_NEMO_DENSE";
 /// `bf16` or `fp8`: the wide products of each recurrent mixer, `wqkv`, `wo_gate` and `wo`. Without
 /// it FP8 under [`FULL_FP8_ENV`] and BF16 otherwise, also in the FP8 mode.
 pub const MIXERS_ENV: &str = "GAUDIUM_NEMO_MIXERS";
+/// `bf16` or `fp8`: the projections `wq`, `wk`, `wv` and `wo` of each attention mixer. Without it FP8 under
+/// [`FULL_FP8_ENV`] and BF16 otherwise.
+pub const ATTENTION_ENV: &str = "GAUDIUM_NEMO_ATTENTION";
+/// `bf16` or `fp8`: `down_proj` and `up_proj` of each expert block. Without it as [`ATTENTION_ENV`].
+pub const LATENT_ENV: &str = "GAUDIUM_NEMO_LATENT";
 /// Block numbers, separated by commas, whose mixer stays BF16 in a load that has it in FP8: a
 /// recurrent mixer under [`MIXERS_ENV`]`=fp8`, any mixer under [`FULL_FP8_ENV`]`=1`.
 pub const MIXERS_BF16_ENV: &str = "GAUDIUM_NEMO_MIXERS_BF16";
@@ -103,6 +109,8 @@ pub struct FormatVars<'a> {
     pub lbf16_drafter: Option<&'a str>,
     pub lbf16_trunk: Option<&'a str>,
     pub v2_compact: Option<&'a str>,
+    pub attention: Option<&'a str>,
+    pub latent: Option<&'a str>,
 }
 
 /// The settings of one load as text, owned: what the parent resolved the load's formats from. It
@@ -126,11 +134,13 @@ pub struct FormatSettings {
     pub lbf16_drafter: Option<String>,
     pub lbf16_trunk: Option<String>,
     pub v2_compact: Option<String>,
+    pub attention: Option<String>,
+    pub latent: Option<String>,
 }
 
 impl FormatSettings {
     /// The variables of the settings, in the order of [`Self::fields`].
-    pub const NAMES: [&'static str; 16] = [
+    pub const NAMES: [&'static str; 18] = [
         FP8_MODE_ENV,
         FULL_FP8_ENV,
         MOE_V2_ENV,
@@ -147,6 +157,8 @@ impl FormatSettings {
         LBF16_DRAFTER,
         LBF16_TRUNK,
         compact::ENV,
+        ATTENTION_ENV,
+        LATENT_ENV,
     ];
 
     /// The settings of this process's environment.
@@ -161,26 +173,26 @@ impl FormatSettings {
 
     // TODO(proof #1217): `from_fields(s.fields().map(String::from)) == s` for every `s`
     // this type makes, so a worker has the settings its parent sent.
-    pub fn from_fields(fields: [String; 16]) -> Self {
+    pub fn from_fields(fields: [String; 18]) -> Self {
         let [
             fp8, full_fp8, moe_v2, mtp_moe_v2, dense, mixers, mixers_bf16, drafter_layers, target_head,
-            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact,
+            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact, attention, latent,
         ] = fields.map(|v| Some(v.trim().to_owned()).filter(|v| !v.is_empty()));
         Self {
             fp8, full_fp8, moe_v2, mtp_moe_v2, dense, mixers, mixers_bf16, drafter_layers, target_head,
-            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact,
+            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact, attention, latent,
         }
     }
 
     /// The values in the order of [`Self::NAMES`], empty where nothing is set.
-    pub fn fields(&self) -> [&str; 16] {
+    pub fn fields(&self) -> [&str; 18] {
         let Self {
             fp8, full_fp8, moe_v2, mtp_moe_v2, dense, mixers, mixers_bf16, drafter_layers, target_head,
-            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact,
+            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact, attention, latent,
         } = self;
         [
             fp8, full_fp8, moe_v2, mtp_moe_v2, dense, mixers, mixers_bf16, drafter_layers, target_head,
-            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact,
+            draft_head, draft_full_fp8, stage_balance, lbf16_head, lbf16_drafter, lbf16_trunk, v2_compact, attention, latent,
         ]
         .map(|v| v.as_deref().unwrap_or(""))
     }
@@ -203,6 +215,8 @@ impl FormatSettings {
             lbf16_drafter: self.lbf16_drafter.as_deref(),
             lbf16_trunk: self.lbf16_trunk.as_deref(),
             v2_compact: self.v2_compact.as_deref(),
+            attention: self.attention.as_deref(),
+            latent: self.latent.as_deref(),
         }
     }
 
@@ -249,6 +263,58 @@ impl FormatSettings {
         self.draft_head = Some(word.into());
         Ok(self)
     }
+
+    /// These settings with what the options of `cfg` name one by one: the parts, the target's head and the
+    /// drafter with its head of `vocab` rows. A variable that names another format of the same part is refused,
+    /// however it is spelled.
+    // Every format an option names is the one the workers are told.
+    pub fn with_options(self, o: &NamedParts, vocab: u64) -> Result<Self, String> {
+        let mut own = self.with_draft_head(o.draft_head, vocab)?;
+        let word = |f: PartFormat| f.word();
+        // (the checkpoint stores its experts in four bits: `file`)
+        let experts = |option: &str, f: Option<PartFormat>| match f {
+            Some(PartFormat::Bf16) => Err(format!("{option} bf16: these experts are stored in four bits: {option} file, or fp8")),
+            Some(PartFormat::File) => Ok(Some("0")),
+            Some(PartFormat::Fp8) => Ok(Some("1")),
+            None => Ok(None),
+        };
+        let p = o.parts;
+        for (option, name, slot, named) in [
+            ("--experts", MOE_V2_ENV, &mut own.moe_v2, experts("--experts", p.experts)?),
+            ("--dense", DENSE_ENV, &mut own.dense, p.dense.map(word)),
+            ("--recurrent", MIXERS_ENV, &mut own.mixers, p.recurrent.map(word)),
+            ("--attention", ATTENTION_ENV, &mut own.attention, p.attention.map(word)),
+            ("--latent", LATENT_ENV, &mut own.latent, p.latent.map(word)),
+            ("--draft-experts", MTP_MOE_V2_ENV, &mut own.mtp_moe_v2, experts("--draft-experts", p.draft_experts)?),
+            ("--lm-head", TARGET_HEAD_ENV, &mut own.target_head, o.target_head_fp8.map(|fp8| if fp8 { "fp8" } else { "bf16" })),
+            ("--draft-fp8", DRAFTER_LAYERS_ENV, &mut own.drafter_layers, o.draft_fp8.map(|fp8| if fp8 { "fp8" } else { "bf16" })),
+        ] {
+            let Some(named) = named else { continue };
+            if let Some(other) = slot.as_deref() {
+                let same = match name {
+                    MOE_V2_ENV | MTP_MOE_V2_ENV => switch(name, Some(other))? == switch(name, Some(named))?,
+                    _ => precision(name, Some(other), DensePrecision::Bf16)? == precision(name, Some(named), DensePrecision::Bf16)?,
+                };
+                if !same {
+                    return Err(format!("{option} and {name}={other} name two formats of one part: leave one out"));
+                }
+            }
+            *slot = Some(named.into());
+        }
+        Ok(own)
+    }
+}
+
+/// What the options of a load name one part at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NamedParts {
+    pub parts: PartFormats,
+    /// `--lm-head`: the output layer.
+    pub target_head_fp8: Option<bool>,
+    /// `--draft-fp8`: the drafter's own layers.
+    pub draft_fp8: Option<bool>,
+    /// `--draft-head`: the head the drafter scores with.
+    pub draft_head: Option<DraftHead>,
 }
 
 /// The longest context a load with wide prompt tiles was measured at.
@@ -416,8 +482,8 @@ impl StageFormats {
             v2_compact,
             dense: precision(DENSE_ENV, vars.dense, usual)?,
             recurrent_mixers: precision(MIXERS_ENV, vars.mixers, usual)?,
-            attention_mixers: usual,
-            moe_latent: usual,
+            attention_mixers: precision(ATTENTION_ENV, vars.attention, usual)?,
+            moe_latent: precision(LATENT_ENV, vars.latent, usual)?,
             // (no mode moves these: they are asked for by name)
             mtp_v2_experts: switch(MTP_MOE_V2_ENV, vars.mtp_moe_v2)?.unwrap_or(false),
             drafter_layers: precision(DRAFTER_LAYERS_ENV, vars.drafter_layers, DensePrecision::Bf16)?,
@@ -618,7 +684,15 @@ impl StageFormats {
     // TODO(proof #1217): a load asked for by a word of `--precision` runs that word or is
     // refused here, before a card is opened; `auto` without settings is `BF16`.
     pub fn of_load(spec: &NemoChonkSpec, precision: WeightPrecision, settings: FormatSettings) -> Result<(Self, FormatSettings), String> {
-        let settings = settings.with_precision(precision)?;
+        Self::of_named(spec, precision, settings, &NamedParts::default())
+    }
+
+    /// [`Self::of_load`] with the parts that options name: each wins over the word for all of them, and the
+    /// word is held against the other parts only.
+    // A part an option names runs in that format whatever `precision` says, every other
+    // part as without the option, and a variable that says the same as an option changes nothing.
+    pub fn of_named(spec: &NemoChonkSpec, precision: WeightPrecision, settings: FormatSettings, named: &NamedParts) -> Result<(Self, FormatSettings), String> {
+        let settings = settings.with_options(named, spec.vocab_size)?.with_precision(precision)?;
         let formats = Self::resolve(spec, settings.vars())?;
         let asked = match precision {
             WeightPrecision::Auto => None,
@@ -626,13 +700,38 @@ impl StageFormats {
             word => Some(word),
         };
         match asked {
-            Some(word) if formats.precision() != Some(word) => Err(format!(
-                "--precision {}: with this process's GAUDIUM_NEMO_* settings the load would run {} instead; drop the setting that contradicts it or use --precision auto",
+            Some(word) if formats.but_for(named, word).precision() != Some(word) => Err(format!(
+                "--precision {}: with this process's GAUDIUM_NEMO_* settings the load would run {} instead; drop the setting that contradicts it or leave --precision out",
                 precision.flag_name(),
                 formats.describe(spec.vocab_size),
             )),
             _ => Ok((formats, settings)),
         }
+    }
+
+    /// These formats with every named part in the format that `word` alone gives it.
+    fn but_for(mut self, named: &NamedParts, word: WeightPrecision) -> Self {
+        let (experts, rest) = (word != WeightPrecision::Bf16, if word == WeightPrecision::Fp8 { DensePrecision::Fp8 } else { DensePrecision::Bf16 });
+        let p = named.parts;
+        if p.experts.is_some() {
+            self.v2_experts = experts;
+        }
+        if p.draft_experts.is_some() {
+            self.mtp_v2_experts = false;
+        }
+        for (is_named, part, usual) in [
+            (p.dense.is_some(), &mut self.dense, rest),
+            (p.recurrent.is_some(), &mut self.recurrent_mixers, rest),
+            (p.attention.is_some(), &mut self.attention_mixers, DensePrecision::Bf16),
+            (p.latent.is_some(), &mut self.moe_latent, DensePrecision::Bf16),
+            (named.target_head_fp8.is_some(), &mut self.target_head, DensePrecision::Bf16),
+            (named.draft_fp8.is_some(), &mut self.drafter_layers, DensePrecision::Bf16),
+        ] {
+            if is_named {
+                *part = usual;
+            }
+        }
+        self
     }
 
     const fn mixer_of(&self, kind: DensePrecision, block: usize) -> DensePrecision {
@@ -871,7 +970,7 @@ mod tests {
             assert!(admitted_formats(&cfg, &spec).is_err());
             cfg.precision = P::Bf16;
             let changes: [fn(&mut EngineConfig); 7] = [
-                |c| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8,
+                |c| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8Amax,
                 |c| c.fp8_calibrate = true,
                 |c| c.fp8_act = Some("scales".into()),
                 |c| c.fp8_cache = Some("cache".into()),
@@ -989,6 +1088,105 @@ mod tests {
         assert_eq!(StageFormats::of_load(&odd, P::Bf16, none()).unwrap().0, StageFormats::BF16);
     }
 
+    /// Every option moves its own part of the load and no other, beside any `--precision`, and names a part
+    /// against no variable.
+    #[test]
+    fn an_option_of_a_part_moves_that_part_alone() {
+        let spec = flash_spec_for_tests();
+        let named = |all: &[(&str, &str)]| {
+            let mut o = NamedParts::default();
+            for (option, word) in all {
+                match *option {
+                    "--lm-head" => o.target_head_fp8 = Some(*word == "fp8"),
+                    "--draft-fp8" => o.draft_fp8 = Some(*word == "fp8"),
+                    _ => o.parts.set(option, word).unwrap(),
+                }
+            }
+            o
+        };
+        let load = |p, all: &[(&str, &str)]| {
+            StageFormats::of_named(&spec, p, FormatSettings::default(), &named(all)).map(|(f, _)| f.parts(spec.vocab_size))
+        };
+        for (option, low, places) in [
+            ("--experts", "file", 1), ("--dense", "bf16", 1), ("--recurrent", "bf16", 1), ("--attention", "bf16", 1),
+            ("--latent", "bf16", 1), ("--draft-experts", "file", 1), ("--lm-head", "bf16", 1), ("--draft-fp8", "bf16", 1),
+        ] {
+            let (none, off, on) = (load(WeightPrecision::Auto, &[]).unwrap(), load(WeightPrecision::Auto, &[(option, low)]).unwrap(), load(WeightPrecision::Auto, &[(option, "fp8")]).unwrap());
+            assert_eq!(none, off, "{option}: the default by its name");
+            let moved: Vec<_> = none.iter().zip(&on).filter(|(a, b)| a != b).collect();
+            assert_eq!(moved.len(), places, "{option}: {moved:?}");
+        }
+        // an option wins over the word for all of them
+        let all = load(WeightPrecision::Fp8, &[]).unwrap();
+        for (option, low) in [("--experts", "file"), ("--dense", "bf16"), ("--recurrent", "bf16")] {
+            let but = load(WeightPrecision::Fp8, &[(option, low)]).unwrap();
+            assert_eq!(all.iter().zip(&but).filter(|(a, b)| a != b).count(), 1, "{option}: {but:?}");
+        }
+        assert!(load(WeightPrecision::Auto, &[("--experts", "bf16")]).unwrap_err().contains("--experts file"));
+        let env = FormatSettings { attention: Some("bf16".into()), ..FormatSettings::default() };
+        assert!(env.with_options(&named(&[("--attention", "fp8")]), spec.vocab_size).unwrap_err().contains("two formats"));
+        // (every spelling of a variable agrees with the option that means the same, and with no other)
+        for (raw, fp8) in [("1", true), ("true", true), ("TRUE", true), ("0", false), ("false", false)] {
+            for (word, same) in [("fp8", fp8), ("file", !fp8)] {
+                let set = FormatSettings { moe_v2: Some(raw.into()), mtp_moe_v2: Some(raw.into()), ..FormatSettings::default() };
+                let both = set.with_options(&named(&[("--experts", word), ("--draft-experts", word)]), spec.vocab_size);
+                assert_eq!(both.is_ok(), same, "{raw} {word}: {both:?}");
+            }
+        }
+        for (raw, word, same) in [("FP8", "fp8", true), ("BF16", "bf16", true), ("Fp8", "bf16", false)] {
+            let set = FormatSettings { dense: Some(raw.into()), ..FormatSettings::default() };
+            assert_eq!(set.with_options(&named(&[("--dense", word)]), spec.vocab_size).is_ok(), same, "{raw} {word}");
+            let set = FormatSettings { target_head: Some(raw.into()), ..FormatSettings::default() };
+            assert_eq!(set.with_options(&named(&[("--lm-head", word)]), spec.vocab_size).is_ok(), same, "{raw} {word}");
+        }
+    }
+
+    /// Beside any `--precision`, a variable that says what an option says changes nothing, and one that says
+    /// another format of that part is refused (#1350).
+    #[test]
+    fn a_variable_that_repeats_an_option_changes_nothing() {
+        use WeightPrecision as P;
+        let spec = flash_spec_for_tests();
+        let set = |name: &str, value: &str| {
+            FormatSettings::from_fields(FormatSettings::NAMES.map(|n| if n == name { value.to_owned() } else { String::new() }))
+        };
+        for (option, name, low, high) in [
+            ("--experts", MOE_V2_ENV, "0", "1"), ("--draft-experts", MTP_MOE_V2_ENV, "0", "1"),
+            ("--dense", DENSE_ENV, "bf16", "fp8"), ("--recurrent", MIXERS_ENV, "bf16", "fp8"),
+            ("--attention", ATTENTION_ENV, "bf16", "fp8"), ("--latent", LATENT_ENV, "bf16", "fp8"),
+            ("--lm-head", TARGET_HEAD_ENV, "bf16", "fp8"), ("--draft-fp8", DRAFTER_LAYERS_ENV, "bf16", "fp8"),
+        ] {
+            for fp8 in [false, true] {
+                let mut named = NamedParts::default();
+                match option {
+                    "--lm-head" => named.target_head_fp8 = Some(fp8),
+                    "--draft-fp8" => named.draft_fp8 = Some(fp8),
+                    "--experts" | "--draft-experts" => named.parts.set(option, if fp8 { "fp8" } else { "file" }).unwrap(),
+                    _ => named.parts.set(option, if fp8 { "fp8" } else { "bf16" }).unwrap(),
+                }
+                let (same, other) = if fp8 { (high, low) } else { (low, high) };
+                for word in [P::Auto, P::Bf16, P::HybridMoeFp8, P::Fp8, P::Fp8All] {
+                    let load = |s| StageFormats::of_named(&spec, word, s, &named);
+                    let alone = load(FormatSettings::default());
+                    assert!(alone.is_ok(), "{option} {fp8} {word:?}: {alone:?}");
+                    assert_eq!(load(set(name, same)), alone, "{option} {fp8} {word:?}");
+                    assert!(load(set(name, other)).unwrap_err().contains("two formats"), "{option} {fp8} {word:?}");
+                }
+            }
+        }
+        // a part nobody named is still held against the word for all of them
+        let mut named = NamedParts::default();
+        named.parts.set("--dense", "bf16").unwrap();
+        assert!(StageFormats::of_named(&spec, P::Fp8, set(MIXERS_ENV, "bf16"), &named).unwrap_err().contains("--precision fp8"));
+        assert!(StageFormats::of_named(&spec, P::Bf16, set(MOE_V2_ENV, "1"), &named).unwrap_err().contains("--precision bf16"));
+        // a setting that needs FP8 in a part finds it in the option
+        let recurrent = spec.blocks.iter().position(|b| matches!(b.mixer, MixerSpec::Gdp(_))).unwrap();
+        let mut named = NamedParts::default();
+        named.parts.set("--recurrent", "fp8").unwrap();
+        let kept = StageFormats::of_named(&spec, P::Auto, set(MIXERS_BF16_ENV, &recurrent.to_string()), &named).unwrap().0;
+        assert_eq!((kept.recurrent_mixers, kept.mixers_bf16), (DensePrecision::Fp8, 1 << recurrent));
+    }
+
     /// The settings a worker gets are those its parent resolved from, field by field.
     #[test]
     fn the_settings_reach_a_worker_as_they_were() {
@@ -1005,7 +1203,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sent.fields(),
-            ["1", "", "", "", "fp8", "fp8", kept.as_str(), "", "", "", "", "decode", "", "", "", ""]
+            ["1", "", "", "", "fp8", "fp8", kept.as_str(), "", "", "", "", "decode", "", "", "", "", "", ""]
         );
         let got = FormatSettings::from_fields(sent.fields().map(String::from));
         assert_eq!(got, sent);

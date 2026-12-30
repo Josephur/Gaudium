@@ -605,14 +605,16 @@ pub(super) fn print_tail() {
          \x20                       file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts) or fp8\n\
          \x20                       (also GAUDIUM_NEMO_DENSE=fp8 and GAUDIUM_NEMO_MIXERS=fp8);\n\
          \x20                       attention and the experts' latent projections are BF16 without\n\
-         \x20                       GAUDIUM_NEMO_FULL_FP8=1, the target's head without\n\
-         \x20                       GAUDIUM_NEMO_TARGET_HEAD=fp8, the drafter's layers without\n\
-         \x20                       GAUDIUM_NEMO_DRAFTER_LAYERS=fp8 and the drafter's head without\n\
-         \x20                       --draft-head. Cards, slots, context and free memory never\n\
+         \x20                       --attention fp8 and --latent fp8 (or GAUDIUM_NEMO_FULL_FP8=1), the\n\
+         \x20                       target's head without --lm-head fp8 (GAUDIUM_NEMO_TARGET_HEAD=fp8),\n\
+         \x20                       the drafter's layers without --draft-fp8 1\n\
+         \x20                       (GAUDIUM_NEMO_DRAFTER_LAYERS=fp8) and the drafter's head without\n\
+         \x20                       --draft-head. --experts, --dense, --recurrent, --attention, --latent\n\
+         \x20                       and --draft-experts name one part each and win over --precision.\n\
+         \x20                       Cards, slots, context and free memory never\n\
          \x20                       change a format: what does not fit is refused.\n\
-         \x20                       A GAUDIUM_NEMO_* setting\n\
-         \x20                       that contradicts the word refuses the load before a card is\n\
-         \x20                       opened; auto leaves the formats to those settings. With --serve,\n\
+         \x20                       A GAUDIUM_NEMO_* setting that contradicts an option refuses the\n\
+         \x20                       load before a card is opened. With --serve,\n\
          \x20                       pass --nemochonk-direct-model <id> (repeatable) and\n\
          \x20                       --precision <id>=<p>.\n\
          \x20                       Host transport supports Context Radar, Mind Reader and\n\
@@ -666,6 +668,8 @@ pub(super) fn print_tail() {
          \x20                       routers, decay, beta and index projections, norms, embeddings, the\n\
          \x20                       drafter's layers and the target's head stay BF16 or FP32 (the last\n\
          \x20                       two have variables of their own), and a part's own variable wins,\n\
+         \x20                       GAUDIUM_NEMO_ATTENTION=bf16|fp8 and GAUDIUM_NEMO_LATENT=bf16|fp8 for\n\
+         \x20                       one of those two alone (as --attention and --latent),\n\
          \x20                       GAUDIUM_NEMO_MIXERS_BF16=<block,...> for blocks whose mixer stays\n\
          \x20                       BF16 in a load that has it in FP8,\n\
          \x20                       GAUDIUM_NEMO_DRAFTER_LAYERS=bf16|fp8 for the products of the\n\
@@ -1311,8 +1315,7 @@ pub(super) fn print_tail() {
          \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --build-cache         Retired. Direct engines compile no Synapse recipes.\n\
          \x20 --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.\n\
-         \x20 --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,\n\
-         \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
+         \x20 --precision <p>       Weight format: bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised\n\
          \x20                       at load per output channel, and so is a GGUF model of any tensor\n\
          \x20                       type, decoded first. Needs the model's activation scales: a\n\
@@ -1330,6 +1333,19 @@ pub(super) fn print_tail() {
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
          \x20                       BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).\n\
+         \x20                       Default: the format the checkpoint is stored in. The engine never\n\
+         \x20                       picks one, so auto is refused: leave the option out or name the format\n\
+         \x20 --experts <p>         Format of the routed experts: bf16, fp8 or file (the low-bit codes a\n\
+         \x20                       checkpoint such as Inkling 2 or NemoChonk stores)\n\
+         \x20 --dense <p>           Format of the dense feed-forward blocks and the shared experts\n\
+         \x20 --recurrent <p>       Format of the wide products of the recurrent mixers\n\
+         \x20 --attention <p>       Format of the attention's projections\n\
+         \x20 --latent <p>          Format of the projections into and out of the experts' latent space\n\
+         \x20 --draft-experts <p>   Format of the routed experts of a NemoChonk drafter\n\
+         \x20                       bf16 or fp8 each. An option wins over --precision for its part and\n\
+         \x20                       changes no other. NemoChonk has a format for each part. The other\n\
+         \x20                       families run their layers in one format and the experts in another at\n\
+         \x20                       most, and refuse what they cannot run with the reason\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
          \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
          \x20                       Qwen4, auto/ram/nvme load in the background after ready with\n\
@@ -1472,8 +1488,8 @@ pub(super) fn print_tail() {
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
-         \x20 --precision <p>       Weight precision of the measuring load, as the served one: auto\n\
-         \x20                       (default), bf16, fp8 or fp8-all (every matrix of Qwen4)\n\
+         \x20 --precision <p>       Weight precision of the measuring load, as the served one: bf16,\n\
+         \x20                       fp8 or fp8-all (every matrix of Qwen4; default: as stored)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table of an fp8 load\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices\n\
          \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\

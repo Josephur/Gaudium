@@ -626,14 +626,21 @@ pub(super) fn check_kernels(dir: &Path) -> Result<(), String> {
 }
 
 /// The formats that Rapid measures NemoChonk in: FP8 experts and BF16 elsewhere, as its guide lists them, for every
-/// layout alike. A session whose settings name a format of any part, or ask for joined BF16 experts, runs what they say.
+/// layout alike. Each part that the settings name runs in the format they give it.
 pub(super) fn formats_of(spec: &NemoChonkSpec) -> Result<(StageFormats, FormatSettings), String> {
     use crate::engine::{fp8_graph::WeightPrecision, nemochonk::cards::stage_loader::BF16_JOIN_ENV};
-    let mut settings = FormatSettings::from_env();
-    if settings == FormatSettings::default() && std::env::var_os(BF16_JOIN_ENV).is_none_or(|v| v != "1") {
+    let join = std::env::var_os(BF16_JOIN_ENV).is_some_and(|v| v == "1");
+    StageFormats::of_load(spec, WeightPrecision::Auto, with_measured_experts(FormatSettings::from_env(), join))
+}
+
+/// `settings` with the FP8 experts of the guide, unless one of them names the experts or joined BF16 experts were asked
+/// for (`join`). No other setting decides about the experts.
+fn with_measured_experts(mut settings: FormatSettings, join: bool) -> FormatSettings {
+    let named = settings.moe_v2.is_some() || settings.fp8.is_some() || settings.full_fp8.is_some();
+    if !named && !join {
         settings.moe_v2 = Some("1".into());
     }
-    StageFormats::of_load(spec, WeightPrecision::Auto, settings)
+    settings
 }
 
 fn command(args: &[String]) -> Result<(), String> {
@@ -949,6 +956,38 @@ mod tests {
         assert!(matches!(read_reply(&mut read).unwrap(), WorkerReply::Rapid(msg, scores) if msg == "done" && scores == [1.5, -2.0]));
         assert!(matches!(read_reply(&mut read).unwrap(), WorkerReply::Ack));
         assert!(read.is_empty());
+    }
+
+    /// Of all settings of a load, the three that name the experts decide about them. Each other one, on or off, is kept
+    /// and leaves the FP8 experts of the guide alone.
+    #[test]
+    fn only_a_setting_that_names_the_experts_decides_about_them() {
+        use super::{with_measured_experts, FormatSettings, StageFormats};
+        use crate::engine::nemochonk::cards::stage_loader::{FP8_MODE_ENV, FULL_FP8_ENV, MOE_V2_ENV};
+        let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let set = |name: &str, value: &str| FormatSettings::from_fields(FormatSettings::NAMES.map(|n| if n == name { value.to_owned() } else { String::new() }));
+        let experts = |s: &FormatSettings| StageFormats::resolve(&spec, s.vars()).map(|f| f.v2_experts);
+        let measured = with_measured_experts(FormatSettings::default(), false);
+        assert_eq!((measured.clone(), experts(&measured)), (set(MOE_V2_ENV, "1"), Ok(true)));
+        assert_eq!(with_measured_experts(FormatSettings::default(), true), FormatSettings::default(), "joined BF16 experts");
+        for name in FormatSettings::NAMES {
+            for value in ["0", "1", "bf16", "fp8"] {
+                let own = set(name, value);
+                let with = with_measured_experts(own.clone(), false);
+                if [MOE_V2_ENV, FP8_MODE_ENV, FULL_FP8_ENV].contains(&name) {
+                    assert_eq!(with, own, "{name}={value} names the experts");
+                    continue;
+                }
+                assert_eq!(with, FormatSettings { moe_v2: Some("1".into()), ..own }, "{name}={value}");
+                // (a value that this setting does not take, or packed weights beside FP8 experts, is refused with a reason)
+                if let Ok(fp8) = experts(&with) {
+                    assert!(fp8, "{name}={value}");
+                }
+            }
+        }
+        for (name, value) in [("GAUDIUM_NEMO_LBF16_DRAFTER", "0"), ("GAUDIUM_DRAFT_SHORTLIST", "0"), ("GAUDIUM_NEMO_DRAFTER_LAYERS", "bf16"), ("GAUDIUM_NEMO_MTP_MOE_V2", "0"), ("GAUDIUM_NEMO_DENSE", "bf16")] {
+            assert_eq!(experts(&with_measured_experts(set(name, value), false)), Ok(true), "{name}={value}");
+        }
     }
 
     #[test]

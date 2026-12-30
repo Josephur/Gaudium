@@ -226,12 +226,12 @@ pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<()
             Some((Some(_), "mtp", _)) => family == Some(ModelFamily::Gemma4),
             Some((None, "mtp", _)) => dir
                 .and_then(|d| ModelText::open(d).and_then(|t| t.spec()).ok())
-                .is_some_and(|s| s.family == ModelFamily::Inkling2),
+                .is_some_and(|s| matches!(s.family, ModelFamily::Inkling2 | ModelFamily::NemoChonk)),
             _ => false,
         };
         if !ok {
             return Err(format!(
-                "--draft-fp8 {id}: only the Inkling 2 MTP head, the DFlash2 drafter of a Muse Glimmer or Qwen3 model, the DSpine drafter of a Qwen3 or Qwen3.8 model and the assistant of a Gemma 4 model have a choice of format"
+                "--draft-fp8 {id}: only the MTP head of an Inkling 2 or NemoChonk model, the DFlash2 drafter of a Muse Glimmer or Qwen3 model, the DSpine drafter of a Qwen3 or Qwen3.8 model and the assistant of a Gemma 4 model have a choice of format"
             ));
         }
     }
@@ -950,8 +950,9 @@ pub(super) fn engine_config_of(
         if let Some(p) = opts.precision {
             qcfg.precision = p;
         }
+        qcfg.parts = opts.parts;
         if let Some(p) = opts.lm_head {
-            qcfg.lm_head = p;
+            (qcfg.lm_head, qcfg.lm_head_named) = (p, true);
         }
         qcfg.cards = crate::engine::multi_card::pci::named_cards(opts.cards.as_deref());
         if let Some(tr) = opts.nemochonk_transport {
