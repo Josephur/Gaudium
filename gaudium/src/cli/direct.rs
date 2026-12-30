@@ -1,6 +1,6 @@
 //! Parse coefficient overrides in one place. Only parsed option names reach
 //! this module. A prompt, system message or file name cannot select a backend.
-use gaudium::engine::direct_target::{default_h6, missing_h6_message as missing, DirectTarget, FAMILIES};
+use gaudium::engine::direct_target::{default_h6, h6_file, missing_h6_message as missing, DirectTarget, FAMILIES};
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
 use std::path::{Path, PathBuf};
@@ -203,11 +203,11 @@ impl DirectArgs {
                 })
             })
         {
-            return Ok(selected);
+            return Ok(Selection { h6: h6_file(selected.h6)?, ..selected });
         }
         let target = detect()?;
         let h6 = self.default_h6().ok_or_else(|| missing(target))?;
-        Ok(Selection { target, h6 })
+        Ok(Selection { target, h6: h6_file(h6)? })
     }
 
     /// Fill in every unassigned text alias. Preserve the two standalone
@@ -218,7 +218,10 @@ impl DirectArgs {
         standalone_q3: bool,
         diagnostic_q4: bool,
     ) -> Result<(), String> {
-        let common = self.default_h6();
+        for file in self.h6.iter_mut().chain([&mut self.common]).flatten() {
+            *file = h6_file(std::mem::take(file))?;
+        }
+        let common = self.default_h6().map(h6_file).transpose()?;
         let single = models.len() == 1
             && self.ids.iter().all(Vec::is_empty)
             && !models[0].dir.join("model_index.json").is_file();

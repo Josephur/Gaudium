@@ -1015,7 +1015,8 @@ impl Selection {
         } else {
             let h6 = self.defaults.h6.clone().ok_or_else(|| {
                 format!(
-                    "Direct needs an H6 file for {} '{id}'. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted)",
+                    "Direct needs an H6 file for {} '{id}'. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted). \
+                     --h6 auto takes the table from the vendor's library on this machine",
                     target.alias, target.flag
                 )
             })?;

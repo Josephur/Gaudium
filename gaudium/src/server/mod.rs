@@ -69,6 +69,7 @@ mod card_queue;
 pub use direct::check_q4_choice;
 pub use direct::check_routed_options;
 pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
+pub(crate) use card_queue::{device_state as card_state, DevState as CardState};
 mod anthropic;
 pub mod batches;
 mod audio_in;

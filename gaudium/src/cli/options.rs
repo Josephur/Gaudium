@@ -30,6 +30,7 @@ pub(super) struct DirectFront {
     observatory: bool,
     observatory_trace: bool,
     generation_first: bool,
+    own_card: bool,
 }
 
 impl DirectFront {
@@ -91,6 +92,12 @@ impl DirectFront {
     /// Whether `--observatory` or `--observatory-trace` is among them.
     pub(super) fn observatory(&self) -> bool {
         self.observatory
+    }
+
+    /// Whether this process holds the lock of the card itself (`--own-card-lock`). No engine is told of it, so it does
+    /// not count among the options that a Direct owner takes or refuses.
+    pub(super) fn own_card(&self) -> bool {
+        self.own_card
     }
 
     /// What a retired option among them, or one no engine serves, is refused with.
@@ -196,7 +203,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut breaker = None;
     let mut park = gaudium::prefix_park::FrontOptions::default();
     let mut prompts = gaudium::prompt_store::FrontOptions::default();
+    let mut own_card_args = 0;
     loop {
+        if args.get(1).is_some_and(|arg| arg == gaudium::own_card::FLAG) {
+            args.remove(1);
+            own_card_args += 1;
+            continue;
+        }
         if gaudium::synapse::comm_layer::take_flag(args) {
             comm_layer_off = true;
             continue;
@@ -368,7 +381,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    let front_count = original_count - args.len();
+    let front_count = original_count - args.len() - own_card_args;
     let front = DirectFront {
         count: front_count,
         taps: direct_tap_args,
@@ -387,6 +400,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         observatory,
         observatory_trace,
         generation_first,
+        own_card: own_card_args > 0,
     };
     let load_only = front.load_only();
     let retired = front.retired();
@@ -498,6 +512,23 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         if let Some(mut cfg) = prompts {
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
+        }
+        let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"));
+        // the last steps: for a line that has passed every other check, and in a process that still has one thread
+        let ready = if own_card_args > 0 && !opens {
+            Err(gaudium::own_card::no_card_command())
+        } else if opens && live {
+            // Install all process environment variables while single-threaded and before any vendor library is loaded;
+            // only then inspect the driver library (with signal dispositions saved and restored).
+            let card = if own_card_args > 0 { gaudium::own_card::take() } else { Ok(()) };
+            card.and_then(|()| gaudium::stock_config::supply())
+                .and_then(|()| if own_card_args > 0 { gaudium::own_card::check_driver_library() } else { Ok(()) })
+        } else {
+            Ok(())
+        };
+        if let Err(e) = ready {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
         }
     };
     Some((front, setup))

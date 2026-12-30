@@ -106,6 +106,10 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
     o.suite = suite
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| "--vision-suite <suite.json>".to_string())?;
+    o.own_card = turn.front().own_card();
+    if o.own_card {
+        gaudium::own_card::one_card(extra_flags.iter().any(|f| f == "--cards"))?;
+    }
     o.parse_generate_flags = Some(super::generate::parse_forwarded_flags);
     o.validate_child_command = Some(super::generate::validate_complete_generate_flags);
     turn.begin()?;

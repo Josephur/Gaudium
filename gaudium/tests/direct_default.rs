@@ -2030,6 +2030,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
         out_dir: root.join("out"),
         only: Vec::new(),
         extra: Vec::new(),
+        own_card: false,
         parse_generate_flags: None,
         validate_child_command: None,
     };

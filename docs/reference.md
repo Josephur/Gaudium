@@ -284,7 +284,8 @@ Usage: gaudium run --model <checkpoint> [options]
 
   --model <path>      Checkpoint directory (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --h6 <file>         Direct coefficient file, or auto to take it from the vendor's
+                      installed libSynapse.so (GAUDIUM_H6)
   --prompt <text>     Text input (default: "The capital of France is")
   --prompt-file <file>  Read prompt text from a file
   --chat              Apply the checkpoint's chat format
@@ -301,7 +302,8 @@ Usage: gaudium serve --model <id>=<checkpoint> [options]
 
   --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)
   --kernels <dir>         Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)
+  --h6 <file>             Direct coefficient file for every alias, or auto to take
+                          it from the vendor's installed libSynapse.so (GAUDIUM_H6)
   --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)
   --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)
   --max-ctx <N>           Default context capacity (4096 tokens)
@@ -317,7 +319,8 @@ Usage: gaudium embed --model <checkpoint> --prompt <text> [options]
 
   --model <path>      Embedding checkpoint (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --h6 <file>         Direct coefficient file, or auto to take it from the vendor's
+                      installed libSynapse.so (GAUDIUM_H6)
   --prompt <text>     Input text (repeat to batch several inputs)
   --max-ctx <N>       Context capacity (default: 4096 tokens)
   --embed-batch <N>   Packed token budget (default: 512)
@@ -509,6 +512,15 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         names them. Opt-in (default: the layer starts and the environment
                         is left as it is). Processes the engine starts (--vision-suite
                         rows) inherit the setting
+  --own-card-lock       For a machine without a card queue, where nothing else hands out
+                        the card: this process takes a lock of its own on its one card
+                        and keeps it until it ends. Without it a load that no queue
+                        started is refused. Refused itself where a queue is installed or
+                        one of its variables is set (GAUDI_CARD_OWNER,
+                        GAUDI_CARDLOCK_DIR, GAUDI_LIVE_DIR, GAUDIUM_LIVE_ROOT,
+                        GAUDIUM_QUEUE_CONFIG), with --card-queue, with --cards,
+                        GAUDIUM_CARDS or IG_PCI, and while another program has the card
+                        open. A card that was just given back is waited for up to 60 s
   --load-threads <n>    Threads that read and convert the weights of a Direct model
                         while they are uploaded, 1 to 256 (default: the cores this
                         process may use less one, at most 32). Each takes up to 16 MiB of
@@ -1586,6 +1598,10 @@ Engine environment variables:
   GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and
                         steered residual rows at the steering layer after each decode
                         step and verify every BF16 element against host arithmetic
+  SCAL_CFG_OVERRIDE_PATH  The scheduler configuration of a Direct load. Unset,
+                        and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH
+                        or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for
+                        the vendor's own firmware images and names it here
   GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8
                         and Muse Glimmer server workers alongside Qwen4.
                         Overrides the inherited SCAL patch and clears the private
@@ -3120,6 +3136,8 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
+| `GAUDIUM_TEST_OWN_CARD` | `own_card::tests::one_process_at_a_time_has_the_card` | Set by the test itself for the child processes it starts: `holder` or `second`. |
+| `GAUDIUM_TEST_STOCK_CONFIG` | `stock_config::tests::the_sdk_takes_the_file_that_is_written` | Set by the test itself for the isolated child process that checks `stock_config::supply()` against `g2cf-exec` preflight. |
 | `GAUDIUM_TEST_LONG_WORKER_TMPDIR` | `engine::multi_card::worker_sockets::tests` | Set by the parent test for the process it starts with a temporary folder whose path is longer than a socket address allows. |
 | `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |

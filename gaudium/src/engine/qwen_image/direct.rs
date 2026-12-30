@@ -365,8 +365,9 @@ impl Model {
             return Err("image editing requires --kernels or GAUDIUM_KERNELS".into());
         }
         DirectVit::preflight(tower, kernels).map_err(err)?;
-        let path = std::env::var_os("GAUDIUM_H6").ok_or("image editing requires GAUDIUM_H6")?;
-        direct_load::load_h6(Path::new(&path)).map_err(err)
+        let path = crate::engine::direct_target::default_h6().ok_or("image editing requires GAUDIUM_H6")?;
+        let path = crate::engine::direct_target::h6_file(path).map_err(err)?;
+        direct_load::load_h6(&path).map_err(err)
     }
 
     fn tower(&self) -> Result<Tower> {

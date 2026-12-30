@@ -33,6 +33,8 @@ pub struct SuiteOptions {
     pub only: Vec<String>,
     /// Options added to every child (after the suite's own).
     pub extra: Vec<String>,
+    /// True when the parent process holds `--own-card-lock` for one card; any row naming `--cards` is refused.
+    pub own_card: bool,
     /// Shared CLI `--generate` option parser used to inspect row options without duplicating
     /// flag/value arity rules (populated by the binary CLI).
     pub parse_generate_flags: Option<fn(&[String]) -> Result<Vec<String>, String>>,
@@ -166,6 +168,7 @@ pub fn child_command(
             a.extend(["--cache-dir".into(), c.display().to_string()]);
         }
     }
+    let raw_has_cards = row_extra.iter().any(|f| f == "--cards");
     a.extend(row_extra);
     let text = row_dir.join("text.txt");
     a.extend(["--prompt-file".into(), text.display().to_string()]);
@@ -201,6 +204,12 @@ pub fn child_command(
     } else {
         None
     };
+    if opts.own_card {
+        let has_cards = final_flags
+            .as_deref()
+            .map_or(raw_has_cards, |flags| flags.iter().any(|f| f == "--cards"));
+        crate::own_card::one_card(has_cards)?;
+    }
     if let Some(flags) = &final_flags {
         plan.opt_in_forks = Some(method.opt_in_with_flags(flags));
     }

@@ -2180,3 +2180,23 @@ fn direct_decode_capture_is_a_front_option_without_nic_requirements() {
         assert_eq!(front.captures_decode(), captures_decode);
     }
 }
+
+/// The lock of the card changes nothing about which owners take the other global options.
+#[test]
+fn the_own_card_lock_is_no_option_of_an_engine() {
+    let front = |words: &[&str]| {
+        let mut args = words.iter().map(|w| w.to_string()).collect();
+        let (front, _) = super::options::parse_front(&mut args).unwrap();
+        (args, front)
+    };
+    let lock = gaudium::own_card::FLAG;
+    for line in [&["gaudium", lock, "--serve"][..], &["gaudium", lock, "--load-threads", "4", lock, "--serve"]] {
+        let (args, front) = front(line);
+        assert_eq!(args, ["gaudium", "--serve"]);
+        assert!(front.own_card() && front.standalone() && front.routed() && front.load_only());
+    }
+    let (_, other) = front(&["gaudium", lock, "--busy-wait", "5", "--serve"]);
+    assert!(other.own_card() && !other.standalone() && !other.routed() && !other.load_only());
+    let (args, plain) = front(&["gaudium", "--generate", lock]);
+    assert!(!plain.own_card() && args.len() == 3);
+}

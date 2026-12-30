@@ -918,6 +918,9 @@ pub(super) fn run_generate_with(
     let q4_profile = direct_nic.is_some();
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
     direct.check_front(turn.front(), q4_profile, stock_profile);
+    if turn.front().own_card() {
+        gaudium::own_card::one_card(nc_cards.is_some())?;
+    }
     // What the files of the options hold, in the order of the options' kinds. They are read
     // once, after the global options took effect.
     let read_inputs = || -> Result<_, String> {

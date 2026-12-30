@@ -29,8 +29,9 @@ change, and this is not a stable release.
   compiler and header, so the archive has their sources and you build them once with your SDK
   installation.
 
-- **What a model start needs besides:** a grant for the card, the scheduler configuration and, for some
-  models, Gaudium's own firmware. **A machine of your own cannot run a model with this archive yet**
+- **What a model start needs besides:** a build of the driver library that the engine knows and, for some models,
+  Gaudium's own firmware. The vendor's package compiles that library on each machine, and the engine knows two builds
+  of it, so **most machines cannot run a model with this archive yet**
   (<https://github.com/Josephur/Gaudium/issues/1132>). `docs/upgrading.md` lists every part.
 
 ## Requirements
@@ -75,11 +76,13 @@ bin/gaudium                              # verified-core self-check (no card nee
 bin/gaudium --doctor                     # host readiness preflight (no card opened)
 bin/gaudium --hpu-smoke                  # small live test on the card
 
-bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 <h6_file> \
+bin/gaudium --own-card-lock --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 auto \
             --ui-dir "$PWD/ui" --max-ctx 32768    # API + Web UI on port 8090
 ```
 
-Set `GAUDIUM_H6` (or pass `--h6`) to the Direct coefficient file for your SDK installation.
+`--own-card-lock` says that this machine has no card queue, so the program takes a lock of its own on its one card.
+Leave it out where a queue hands out the card. `--h6 auto` (or `GAUDIUM_H6=auto`) takes the coefficient table of the
+Direct engines from the installed `libSynapse.so`. A file with the table can be named instead.
 The server stages `--weight-patch` views in a temporary directory by default. Use `--cache-dir <dir>`
 to choose a staging directory and cache Qwen DSpine tables there.
 

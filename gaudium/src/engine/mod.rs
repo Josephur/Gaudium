@@ -54,6 +54,8 @@ mod host_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct_load;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_h6;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_order;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_schedule;
@@ -1378,7 +1380,7 @@ mod neutral_graph_fixtures;
 mod serial_tests;
 
 #[cfg(test)]
-mod test_dir;
+pub(crate) mod test_dir;
 
 #[cfg(feature = "rapid-family")]
 pub mod rapid_family;

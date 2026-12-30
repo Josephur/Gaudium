@@ -16,6 +16,7 @@ pub mod nic_profile;
 pub mod park;
 pub mod ple_tier;
 pub mod prefix_cache;
+pub(crate) mod private_dir;
 pub mod sampling;
 pub(crate) mod session_size;
 pub mod spec;
