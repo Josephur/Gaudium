@@ -20,8 +20,11 @@ pub(crate) fn grant(asked: u64, slot_bytes: u64, planned: u64, usable: u64) -> u
 
 /// `pc_grant_checked`: all of the slots if they fit beside what is planned, else none of them.
 pub(crate) fn grant_checked(slots: u64, slot_bytes: u64, planned: u64, usable: u64) -> Option<u64>
+    ensures representable { (r : ℕ) → result ≡ Some r → planned + slots * slot_bytes ≤ 18446744073709551615 }
     ensures all_or_none { (r : ℕ) → result ≡ Some r → (r ≡ slots) ⊎ (r ≡ 0) }
     ensures beside { (r : ℕ) → result ≡ Some r → 0 < r → planned + r * slot_bytes ≤ usable }
+    ensures all_that_fit { planned + slots * slot_bytes ≤ usable → usable ≤ 18446744073709551615 → result ≡ Some slots }
+    ensures none { result ≡ None → 18446744073709551615 < planned + slots * slot_bytes }
 {
     let Some(bytes) = product(slots, slot_bytes) else { return None };
     let Some(total) = sum(planned, bytes) else { return None };
@@ -94,6 +97,8 @@ pub(crate) fn slot_access(state: u8) -> u8
     ensures reads { result ≡ 1 → (state ≡ 3) ⊎ (state ≡ 4) ⊎ (state ≡ 5) }
     ensures writes { result ≡ 2 → state ≡ 1 }
     ensures one { result ≤ 2 }
+    ensures each_read { ((state ≡ 3) ⊎ (state ≡ 4) ⊎ (state ≡ 5)) → result ≡ 1 }
+    ensures each_write { state ≡ 1 → result ≡ 2 }
 {
     match state {
         READY | RETIRING | RETIRING_EPOCH => READ,

@@ -1,10 +1,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Safety ⦃this_target : ThisTarget⦄ where
 from Rattle.gaudium_rt.crate.given use
+    safety-circuit_breaker-first_bad-given,
     safety-prefix_park-victim-given
-from RattleGenerated.Prelude use length, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Some, length, ℕ, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌*◌, ◌/◌, ◌%◌, ◌⊎◌
+from native.List use get_elem?
 
 abbrev pub safety-prefix_park-victim {𝓁} : safety-prefix_park-victim-given {𝓁, _}
 safety-prefix_park-victim = record {
-  loop-i = λ now. (now.best ≡ 18446744073709551615) ⊎ ((now.best < length now.args.first.now) × (now.best ≢ now.args.keep));
+  loop-i = λ now.
+    ((now.best ≡ 18446744073709551615) ⊎ ((now.best < length now.args.first.now) ×
+      (now.best < length now.args.free.now) × (now.best < length now.args.used.now) × (now.best ≢ now.args.keep))) ×
+    (now.best ≡ 18446744073709551615 → (at : ℕ) → at < now.i → at ≡ now.args.keep);
+}
+
+-- Every logit before this turn's is a number.
+abbrev pub safety-circuit_breaker-first_bad {𝓁} : safety-circuit_breaker-first_bad-given {𝓁, _}
+safety-circuit_breaker-first_bad = record {
+  loop-i = λ now. (now.i ≤ length now.row.now) ×
+    ((at : ℕ) → (bits : ℕ) → at < now.i → get_elem? now.row.now at ≡ Some bits → (bits / 128) % 256 < 255);
 }
