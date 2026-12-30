@@ -353,6 +353,67 @@ mod tests {
         move |t| drafts && t == 8
     }
 
+    /// The cast, the product and the scale of an FP8 output layer in the programs of one lane: a prompt's
+    /// last row, a decode row and the rows a drafter's step verifies, without a drafter and with each one.
+    #[test]
+    fn an_fp8_output_layer_binds_in_every_step_of_one_lane() -> Result<()> {
+        binds_heads(None)
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
+    fn an_fp8_output_layer_binds_with_built_kernels() -> Result<()> {
+        binds_heads(Some(Path::new(&std::env::var("GAUDIUM_KERNELS")?)))
+    }
+
+    fn binds_heads(built: Option<&Path>) -> Result<()> {
+        use crate::engine::{lm_head::{LmHeadPrecision, CAST_CS, CAST_SA, FP8_NAME, FP8_SCALE}, qwen3::direct::{engine::Proposals, Drafter}};
+        let dir = built.unwrap_or(Path::new(""));
+        let (small, mut dspine) = tests::model_8b_in(true);
+        let ctx = 8192;
+        crate::engine::qwen3::direct::plan_context(&mut dspine, ctx)?;
+        for (mut m, block) in [
+            (small, Some(Drafter::DSpine(dspine))),
+            (tests::model(true).0, Some(tests::dflash2_27b(ctx))),
+            (tests::model_35b(true), Some(tests::dflash2_35b(ctx))),
+        ] {
+            for source in std::iter::once(Proposals::Plain).chain(block.map(|block| Proposals::Drafter { draft: "d".into(), block })) {
+                let drafts = matches!(source, Proposals::Drafter { .. });
+                m.lm_head = LmHeadPrecision::Bf16;
+                let before = source.layout_observed(&m, ctx, true, false, false, None)?.1;
+                m.lm_head = LmHeadPrecision::Fp8;
+                let (gs, l) = source.layout_observed(&m, ctx, true, false, false, None)?;
+                assert!(!l.fields.contains_key("W_lm"));
+                assert_eq!(l.fields[FP8_NAME].bytes, m.hidden * m.vocab);
+                assert_eq!(l.fields[FP8_SCALE].bytes, 4 * m.vocab);
+                assert_eq!(l.fields[&crate::engine::direct_fp8::table_name(FP8_NAME)].bytes, 2 * m.vocab);
+                assert_eq!((l.fields[CAST_CS].bytes, l.fields[CAST_SA].bytes), (4, 4));
+                // (DSpine scores its candidates from BF16 rows of its own)
+                let own = l.fields.get("ds_W_lm").map_or(0, |f| f.bytes);
+                // (half the matrix goes; the scales, the cast rows and the f32 scores of the widest step come)
+                assert!(l.bytes - own < before.bytes - m.hidden * m.vocab + (8 << 20), "{} of {}", l.bytes, before.bytes);
+                let mut lib = if built.is_some() { Library::new() } else { Library::unread() };
+                let routes = Arena::hbm(0x1001_60f0_0000_0000, super::super::ROUTE_ARENA)?.backing();
+                lib.route_into(experts::Routes::new(routes));
+                let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+                let mut seen = vec![];
+                for (t, g) in gs.iter().filter(|(t, _)| [1, 8, 16, 64].contains(t)) {
+                    let parts = lower(g, l.bind(slab, *t, false)?, &mut lib, dir, false)?;
+                    if *t == 1 {
+                        let head = parts.last().ok_or("no output layer")?;
+                        assert_eq!(head.name, "h_final_lmcast");
+                        assert!(matches!(head.calls[..], [Call::Cast(..), Call::Project(..), ..]));
+                    }
+                    host::exact(&lib, &parts, &[slab, routes])?;
+                    seen.push(*t);
+                }
+                eprintln!("{} channels, drafts={drafts}, {seen:?} rows: {} -> {} bytes", m.hidden, before.bytes, l.bytes);
+                assert!(seen.contains(&1) && seen.contains(&64) && (!drafts || seen.contains(&8)));
+            }
+        }
+        Ok(())
+    }
+
     fn bind_35b(fp8: bool, ctx: u64, drafts: bool, dir: Option<&Path>) -> Result<()> {
         use g2cf_exec::{packets::dag::Dag, tpc::KERNEL_BYTES};
         let (gs, l) = tests::load_35b(fp8, ctx, drafts)?;

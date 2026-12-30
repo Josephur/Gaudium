@@ -109,8 +109,8 @@ impl Weights {
             Self::Bf16 => "every matrix in BF16",
             Self::Fp8 if nemochonk => "the experts, the dense blocks, the shared experts and the two wide products of each recurrent mixer in FP8; attention, the other projections, embedding, output layer and norms stay BF16",
             Self::Fp8Experts if nemochonk => "the experts in FP8 and the drafter's output layer; everything else in BF16",
-            Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
-            Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
+            Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding and norms stay BF16, the output layer has a format of its own",
+            Self::Fp8 => "the matrices of the layers in FP8; embedding and norms stay BF16, the output layer has a format of its own",
             Self::Fp8Experts => "only the experts in FP8, everything else in BF16: the usual FP8 of this model",
             Self::Lbf16 => "BF16 packed without loss, about a quarter smaller",
             Self::LowBit => "2 to 8 bits, as a GGUF or AutoRound file has them",
@@ -247,8 +247,13 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
 
 /// The output layer in FP8 (`--lm-head fp8`).
 // TODO(rusty-bends-overhaul): as above.
-pub fn fp8_head(_: &Shape) -> Support {
-    NotYet(ALL_FORMATS, "The output layer does not run in FP8 yet.")
+pub fn fp8_head(shape: &Shape) -> Support {
+    use ModelFamily::*;
+    match shape.family {
+        _ if shape.embeds => Never("An embedding model has no output layer for predicting tokens."),
+        Qwen3 | Qwen35Dense | Qwen35Moe => Built,
+        _ => NotYet(ALL_FORMATS, "The output layer of this model does not run in FP8 yet."),
+    }
 }
 
 /// Whether the family drafts with a `kind` of drafter. `own`: the checkpoint has an MTP head.
@@ -298,6 +303,7 @@ const fn no_direct() -> Support {
 /// The formats a Direct load of one configuration runs, read from the description its own admission makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Loaded {
+    pub head_fp8: bool,
     pub weights: Weights,
     pub cache: Cache,
     pub drafter: Option<Kind>,
@@ -369,7 +375,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
         }
     }
     let weights = own_weights.unwrap_or_else(|| Weights::of(WeightPrecision::resolved(&spec)).unwrap_or(Weights::Bf16));
-    Ok(Loaded { weights, cache: Cache::of(spec.kv_dtype, crate::engine::fp8_values(&spec)), drafter, draft_fp8 })
+    Ok(Loaded { head_fp8: spec.lm_head.is_fp8(), weights, cache: Cache::of(spec.kv_dtype, crate::engine::fp8_values(&spec)), drafter, draft_fp8 })
 }
 
 /// What the table calls a Direct NemoChonk load of `formats`: its word of `--precision`, and a mix
@@ -447,7 +453,7 @@ const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>,
 /// Whether a card run of this combination is recorded ([`RECORDED`]).
 pub fn ran_on_card(shape: &Shape, l: &Loaded) -> bool {
     let slots = if shape.lanes > 1 { 2 } else { 1 };
-    RECORDED.iter().any(|(family, experts, weights, cache, kind, fp8, seen)| {
+    !l.head_fp8 && RECORDED.iter().any(|(family, experts, weights, cache, kind, fp8, seen)| {
         (*family, *experts, *weights, *cache, *kind, *fp8) == (shape.family, shape.experts, l.weights, l.cache, l.drafter, l.draft_fp8) && seen & slots != 0
     })
 }
@@ -465,7 +471,7 @@ mod tests {
                 all.extend(kind.map(|k| drafter(&shape, k, true)));
                 all.extend(kind.zip(fp8).and_then(|(k, fp8)| draft_format(&shape, k, fp8)));
                 assert!(all.iter().all(|s| *s == Built), "line {i}: {all:?}");
-                assert!(ran_on_card(&shape, &Loaded { weights: w, cache: c, drafter: kind, draft_fp8: fp8 }));
+                assert!(ran_on_card(&shape, &Loaded { head_fp8: false, weights: w, cache: c, drafter: kind, draft_fp8: fp8 }));
             }
         }
     }

@@ -361,8 +361,8 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         };
         return Err(format!("Direct Qwen3 does not support --kv-cache {asked}: needs BF16 or FP8 K/V (#447)"));
     }
-    if !matches!(cfg.lm_head, LmHeadPrecision::Bf16) {
-        return Err("Direct Qwen3 does not support --lm-head fp8: needs a BF16 readout (#721)".into());
+    if cfg.lm_head == LmHeadPrecision::Fp8Amax {
+        return Err("Direct Qwen3 does not support --lm-head fp8-amax: it scales by powers of two only (--lm-head fp8)".into());
     }
     if cfg.kv_calibrate {
         return Err("Direct Qwen3 does not support --kv-calibrate: Direct K/V scale calibration and reload are pending (#785)".into());
@@ -554,6 +554,12 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
     }
     model.fp8_weights = fp8;
     model.is_embedding = embeds;
+    // TODO(rusty-bends-overhaul): an FP8 output layer has FP8 layers below it and power-of-two
+    // row scales, the only ones the channel table holds.
+    if cfg.lm_head.is_fp8() && (embeds || cfg.lm_head == LmHeadPrecision::Fp8Amax) {
+        return Err(format!("Direct {what} runs --lm-head fp8 when it generates text, not --lm-head {}{}", cfg.lm_head.name(), if embeds { " for embeddings" } else { "" }));
+    }
+    crate::engine::lm_head::resolve(cfg.lm_head, &mut model, false)?;
     with_values(ModelSpec { kv_dtype: cfg.kv_dtype, ..model }, cfg.kv_fp8_values)
 }
 

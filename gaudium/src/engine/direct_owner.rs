@@ -54,6 +54,9 @@ pub(super) fn send_weight_files(
             w.put_path(p)?
         }
     }
+    // TODO(rusty-bends-overhaul): preserve the requested head independently of trunk and KV.
+    w.put_flag(cfg.lm_head.is_fp8())?;
+    w.put_flag(cfg.lm_head == super::lm_head::LmHeadPrecision::Fp8Amax)?;
     w.put_flag(cfg.no_cache)?;
     w.put_flag(kv & 1 != 0)?;
     w.put_flag(kv & 2 != 0)
@@ -71,6 +74,13 @@ pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) 
     for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
         *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };
     }
+    use super::lm_head::LmHeadPrecision;
+    cfg.lm_head = match (w.get_flag()?, w.get_flag()?) {
+        (false, false) => LmHeadPrecision::Bf16,
+        (true, false) => LmHeadPrecision::Fp8,
+        (true, true) => LmHeadPrecision::Fp8Amax,
+        (false, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker output format")),
+    };
     cfg.no_cache = w.get_flag()?;
     let kv = u64::from(w.get_flag()?) + 2 * u64::from(w.get_flag()?);
     (cfg.kv_dtype, cfg.kv_fp8_values) = crate::core::kv_cache::of_word(kv)

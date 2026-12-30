@@ -1068,7 +1068,7 @@ impl Lower<'_> {
             let rows = self.v.layout.geom.draft_rows;
             // (DSpine keeps FP8 rows of its own, DFlash2 reads the head of the load)
             if (m, u64::from(k), cols, batches) != (rows, self.v.layout.geom.hidden, self.v.layout.vocab(), 1)
-                || (quant && (n.name != "blk_logits_gemm8" || !matches!(w.name, "ds_W_lmd_f8" | crate::engine::lm_head::FP8_NAME)))
+                || (quant && (!matches!((n.name, w.name), ("blk_logits_gemm8", "ds_W_lmd_f8") | ("blk_logits_gemm", crate::engine::lm_head::FP8_NAME))))
                 || (!quant && (n.name != "blk_logits_gemm" || w.name != "W_lm"))
             {
                 return Err(format!("unexpected draft head {:?} {:?}", w.name, y.name).into());
@@ -1754,7 +1754,9 @@ pub(super) fn lower(
             || full
             || (visual && j == 1)
             || n.name == "ctx_concat"
-            || (v.t == 1 && n.name == "logits_gemm")
+            // TODO(rusty-bends-overhaul): replaying the one-row readout after prefill or
+            // prefix reuse must cast the selected final row before projecting it.
+            || (v.t == 1 && (n.name == "h_final_lmcast" || (n.name == "logits_gemm" && n.guid == "gemm")))
             || ((v.t == v.layout.geom.draft_rows || v.own.is_some()) && n.name == "df_ids");
         if cut && !l.calls.is_empty() {
             parts.push(cut_off(&mut l, nodes[first].name.into()));

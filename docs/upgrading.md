@@ -64,7 +64,7 @@ has one model or several.
 | `--profile-steps` | Qwen4 with `--generate` still takes it. Elsewhere leave it out: [Rapid](rapid.md) measures the steps of a Direct engine. |
 | `--flight-recorder`, `--flight-recorder-nic` | Leave them out: [not available yet](outstanding-features.md#all-models). |
 | `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
-| a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8`, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
+| a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8` on a model outside the Qwen3 family, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
 
 ### Good to know
 
