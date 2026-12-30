@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card", "rattle"]
-default-members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card"]
+members = [".", "both", "decisions", "files", "text", "base", "pictures", "video", "card", "rattle"]
+default-members = [".", "both", "decisions", "files", "text", "base", "pictures", "video", "card"]
 
 [workspace.dependencies]
 g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "0b5d0ef47e6d874b604bff136b9f01815bbc16f9" }
@@ -13,7 +13,7 @@ name = "gaudium"
 default-run = "gaudium"
 version = "0.0.3"
 edition = "2021"
-description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
+description = "Intel Gaudi 2 inference engine"
 license = "MIT"
 
 # Only OpenRattle selects the native host adapters and the planner proof contracts.
@@ -29,11 +29,7 @@ rapid-family = []
 # coordinator starts the runner's stage workers, which carry no drafter. A direct stage
 # open without a Rapid session runs the engine's own programs.
 rapid-stage = []
-# RustyBends (Bend 2 + Lean 4 + law-lock build gate) is temporarily paused by default to
-# accelerate performance R&D. Re-enable anytime with `--features rusty-bends` (or restore
-# `default = ["rusty-bends"]` during the verification overhaul).
 default = []
-rusty-bends = ["dep:rusty-bends-build", "gaudium-text/rusty-bends", "gaudium-base/rusty-bends", "gaudium-card/rusty-bends"]
 # Parts of the engine written in Rattle, joined to the program after the link. Off by default; needs a Rattle
 # compiler and builds through `tools/rattle/cargo`. `rattle-trial` adds the panics that the tests raise.
 rattle = ["dep:gaudium-rattle", "gaudium-text/rattle", "gaudium-base/rattle", "gaudium-pictures/rattle", "gaudium-video/rattle", "gaudium-card/rattle"]
@@ -53,13 +49,9 @@ gaudium-pictures = { path = "pictures" }
 gaudium-video = { path = "video" }
 gaudium-card = { path = "card" }
 gaudium-rattle = { path = "rattle", optional = true }
-# Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
 g2cf-proto.workspace = true
 g2cf-mme-desc.workspace = true
 g2cf-exec.workspace = true
-
-[build-dependencies]
-rusty-bends-build = { path = "../rusty-bends-build", optional = true }
 
 [dev-dependencies]
 gaudium-text = { path = "text", features = ["test-support"] }

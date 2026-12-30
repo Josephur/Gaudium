@@ -2,8 +2,7 @@
 //! functions of `gaudium_base::verified` and of `prefix_park::plan`. Numbers at the limits of
 //! 64 bits and around each other, and whole runs of each state machine, compared step by step in every mode of
 //! `GAUDIUM_RATTLE`. Where Rust ends the process over a number that does not fit, Rattle says that there is none.
-// the twins `_in_rust` are functions of the snapshot: a build that generates `verified` has none
-#![cfg(all(feature = "rattle", not(feature = "rusty-bends")))]
+#![cfg(feature = "rattle")]
 use gaudium_base::both::{self, Dice, Part, Same};
 use gaudium_base::prefix_park::plan::{self, SlotAsk};
 use gaudium_base::verified as v;
@@ -54,7 +53,7 @@ fn or_none<T>(f: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
         let written = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let text = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied());
-            if !text.is_some_and(|t| t.contains("rusty-bends: Nat overflow")) {
+            if !text.is_some_and(|t| t.contains("a number past 64 bits")) {
                 written(info)
             }
         }));

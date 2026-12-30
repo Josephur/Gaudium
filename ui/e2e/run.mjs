@@ -377,7 +377,7 @@ async function main() {
       eq(pageReport.runs.length, 0, 'no invented live observations');
       await page.send('Page.navigate', { url: base + '/ui/observatory.html' });
       await page.until("document.querySelectorAll('.cell.on').length === 8", 'eight MoE routes');
-      eq(await page.eval("document.querySelector('#source-label').textContent"), 'Replay', 'capture source');
+      eq(await page.eval("document.querySelector('#source-label').textContent"), 'Demo', 'capture source');
       await page.eval("document.querySelector('#breakdown').click()");
       eq(await page.eval("document.querySelectorAll('#outliers button').length"), 5, 'slow-step links');
       await page.eval("document.querySelector('#outliers button').click()");

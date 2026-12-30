@@ -133,9 +133,7 @@ os_name=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") | or_unkno
 if [[ $builder == native ]]; then
   tools=$(python3 -B "$root/packaging/native-record.py" "$bin" "$stage") || die "the native build is not packed (see above)"
 else
-  tools="rustc             $(first_line rustc --version | or_unknown)
-bend              $(first_line bend version | or_unknown)
-lean              $(first_line lean --version | or_unknown)"
+  tools="rustc             $(first_line rustc --version | or_unknown)"
 fi
 cat > "$stage/BUILD-INFO.txt" <<INFO
 Gaudium $version
