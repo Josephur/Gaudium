@@ -18,6 +18,7 @@
 #   email    an e-mail address (example domains and noreply addresses excepted)
 #   size     a file over HYGIENE_MAX_KB (default 2048)
 #   build    build output, compiled kernels or recipes, model weights, logs and run droppings
+# and, for every tracked file at once, when docs/code-map.md is out of date (tools/code-map writes it)
 #
 # The site's own names (host names, domains, user names, its mount points) are an extended regex in
 # GAUDIUM_HYGIENE_SITE_RE, from the environment or from a `config.env` (gitignored) at the top of this checkout or of
@@ -295,6 +296,9 @@ for f in "${FILES[@]}"; do
   kb=$(( $(stat -c %s -- "$f") / 1024 ))
   (( kb > MAXKB )) && ! allowed size "$f" && bad "$f" size "$kb KB > $MAXKB KB (regenerable? ignore it; vendored? list it in tools/hygiene.allow)"
 done
+
+# --- code map -------------------------------------------------------------------------------------------------------
+[[ $MODE != tracked ]] || python3 -B tools/code-map --check || fail=1
 
 if [[ $fail == 0 ]]; then
   echo "[hygiene] OK (${#FILES[@]} files, mode $MODE$([[ -n $SITE ]] && echo ', site names checked' || echo ', no site names set'))"

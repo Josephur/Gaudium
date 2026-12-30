@@ -1,3 +1,5 @@
+//! Tests of the cluster and its workers over real sockets, without a card.
+
 use super::*;
 use super::super::lane_spread::LaneSpread;
 use super::super::pci::parse_pci_list;

@@ -1,3 +1,5 @@
+//! Tests of the layouts, programs and bindings of the Qwen3 family.
+
 use super::*;
 use crate::engine::{EngineConfig, GenParams, GenReport};
 use g2cf_exec::arena::{Arena, CACHE_LINE};
@@ -1196,8 +1198,7 @@ fn every_kv_option_plans_every_context() -> Result<()> {
     use crate::{core::kv_cache, engine::direct_pages::joint::Numbers, engine::fp8_graph::WeightPrecision};
     let plans = |target: fn() -> ModelSpec, drafts: fn(bool) -> (ModelSpec, DSpineCfg), longest: u64, fp8: bool| -> std::result::Result<usize, String> {
         let mut planned = 0;
-        let unasked = if fp8 && kv_cache::fp8_values_unasked(false, false) { Numbers::Values8 } else { Numbers::Bf16 };
-        for (word, want) in [(None, unasked), (Some("bf16"), Numbers::Bf16), (Some("bf16-fp8"), Numbers::Values8), (Some("fp8"), Numbers::Fp8)] {
+        for (word, want) in [(None, Numbers::Bf16), (Some("bf16"), Numbers::Bf16), (Some("bf16-fp8"), Numbers::Values8), (Some("fp8"), Numbers::Fp8)] {
             for ctx in [KV_CHUNK, 32_768, longest] {
                 let mut cfg = seed_config(ctx, &[7]);
                 cfg.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };

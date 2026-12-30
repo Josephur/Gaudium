@@ -1,3 +1,5 @@
+//! What a DFusion checkpoint belongs to: the target, its tokenizer and the drafter, by digest and in words.
+
 use super::wire::{Reader, Writer};
 use crate::dfusion::{curriculum::LabelCheck, model::Backend};
 use crate::synapse::recipe_cache::Sha256;

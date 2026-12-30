@@ -1,3 +1,5 @@
+//! Starts one process for each row of the suite and collects the results.
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use gaudium_base::process::{Command, Stdio};

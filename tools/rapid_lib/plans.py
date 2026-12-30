@@ -64,8 +64,8 @@ LADDER = (8192, 32768, 65536, 131072, 249856, 524288)
 WINDOWS = ("nano", "flash", "qwen3", "qwen3.6", "qwen3.8", "qwen4")
 # The longest replay of each checkpoint that ran to its end on a card, and a longer one that was tried and did not.
 # Evidence, not a limit: the plan says when a replay goes beyond it. The guide lists the sessions. Update both together.
-REPLAYED = {"nano": 1 << 20, "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "gemma4-31b": 262144,
-            "muse": 262144, "inkling2": 262144, "qwen3": 40960, "qwen3.8": 262144, "qwen4": 262144}
+REPLAYED = {"nano": 1 << 20, "flash": 8192, "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "gemma4-31b": 262144,
+            "muse": 262144, "inkling2": 262144, "qwen3": 40960, "qwen3.6": 8192, "qwen3.8": 262144, "qwen4": 262144}
 STOPPED = {"qwen4": (1 << 20, "the engine refused the load on the card for want of command pages (issue 748)")}
 # Prefill replays are long and steady. Decode replays are short and noisy, and cost little to repeat.
 SAMPLES = {"prefill": 5, "decode": 7}

@@ -1,3 +1,5 @@
+//! The command for pairs of requests with drafts, from a JSONL file.
+//!
 //! Paired JSONL admission. The live lanes own both the target and the drafter.
 use super::{Batch, VOCAB};
 use crate::engine::shared::spec::{SpecConfig, SpecMethod};

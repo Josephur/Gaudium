@@ -1,3 +1,5 @@
+//! Tests of the plan of a whole decode step, in BF16 and FP8.
+
 use super::*;
 use crate::engine::qwen4::tests::spec_35b;
 use std::sync::OnceLock;

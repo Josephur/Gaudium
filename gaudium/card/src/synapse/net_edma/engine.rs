@@ -1,3 +1,5 @@
+//! The network DMA transport of an open device: its rings, its submissions and its teardown.
+
 use super::commands::{encode_copy, plan_commands, EdmaError, EdmaStats};
 use super::scal::*;
 use super::*;

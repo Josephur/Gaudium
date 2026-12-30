@@ -1,3 +1,5 @@
+//! Tests of the host client of the MME firmware against a link in host memory.
+
 use super::*;
 
 fn fake_link(mem: &mut Vec<u32>, arc: u32, idx: u32) -> MmeCoreLink {

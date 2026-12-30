@@ -1,3 +1,5 @@
+//! Tests of the taps' owner: what it opens, and how it cleans up.
+
 use super::*;
 use crate::{
     core::kv_cache::KvDtype::{self, KvBf16, KvFp8, KvK8v4},

@@ -95,6 +95,7 @@ mod ghost;
 mod jinja;
 mod lane_launches;
 mod first_load;
+mod ui_page;
 mod load_origin;
 mod lanes;
 pub mod loop_guard;

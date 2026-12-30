@@ -1,3 +1,5 @@
+//! Tests of the heap meter, the limits of a PDF file and an orderly stop, as the native build runs them.
+//!
 //! One process for signal dispositions. Compile this file as an integration
 //! test with Cargo or as the entry point of the native OpenRattle host check.
 use gaudium_base::heap_meter::{reading, Meter, Metered};

@@ -1,3 +1,5 @@
+//! Tests of the expert pass of a step of a few rows.
+
 use super::*;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use g2cf_exec::arena::Arena;

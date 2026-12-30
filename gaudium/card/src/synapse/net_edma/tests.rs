@@ -1,3 +1,5 @@
+//! Tests of the network DMA commands and of the ring they go through.
+
 use super::*;
 
 

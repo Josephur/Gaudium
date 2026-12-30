@@ -1,3 +1,5 @@
+//! Tests of the bulk copies on a scripted device.
+
 use super::*;
 use std::cell::{Cell, RefCell};
 

@@ -1,3 +1,5 @@
+//! Tests of the reply reader, in pieces of every size.
+
 use super::*;
 use crate::json::parse_json;
 use std::collections::BTreeMap;

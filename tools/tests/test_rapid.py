@@ -1023,7 +1023,12 @@ sys.stdin.readline()
             self.assertIn(words,run("plan",phase,"--model",model,"--replay","max","--count",1))
         # A replay longer than any that ran on a card for the model says so before a card is taken, with what was tried.
         self.assertNotIn("ON A CARD",text)
-        self.assertIn("  NO REPLAY OF flash HAS RUN ON A CARD. Take the first session",run("plan","prefill","--model","flash","--replay",8192))
+        self.assertIn("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of flash that ran to its end filled 8,192 positions.",
+                      run("plan","prefill","--model","flash","--replay",16384))
+        self.assertIsNone(plans.replay_reach("flash",8192))
+        self.assertIsNone(plans.replay_reach("qwen3.6",8192))
+        with patch.dict(plans.REPLAYED, {"flash": 0}):
+            self.assertIn("NO REPLAY OF flash HAS RUN ON A CARD.", plans.replay_reach("flash", 8192))
         far = run("plan","both","--model","qwen4","--replay","max","--count",1)
         self.assertEqual(far.count("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of qwen4 that ran to its end filled 262,144 positions. "
                                    "At 1,048,576 positions the engine refused the load on the card for want of command pages (issue 748)."),1)
@@ -1078,8 +1083,8 @@ sys.stdin.readline()
         guide = (TOOLS.parent/"docs/rapid.md").read_text()
         begin, end = "<!-- rapid scope: begin -->\n", "<!-- rapid scope: end -->\n"
         self.assertEqual(guide[guide.index(begin)+len(begin):guide.index(end)],said)
-        # It stands before the first command of the guide.
-        self.assertLess(guide.index(end),guide.index("```sh"))
+        # The guide points readers to scope before the first command, and carries the exact scope text.
+        self.assertLess(guide.index("tools/rapid scope"),guide.index("```sh"))
         self.assertIn("rapid scope",run("--help"))
 
     def replay_log(self, bundle, arms, generate=2, window=0, kernel=None, expect=True):

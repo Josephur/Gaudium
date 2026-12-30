@@ -278,7 +278,7 @@ mod tests {
             ("src/engine/muse_glimmer/direct/runtime.rs", "open_and_load_inner"),
         ];
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (mut dirs, mut found, mut by_caller) = (["src", "card/src", "base/src", "files/src", "both/src", "snapshot/src", "text/src", "pictures/src", "video/src"].map(|d| root.join(d)).to_vec(), 0, BTreeSet::new());
+        let (mut dirs, mut found, mut by_caller) = (["src", "card/src", "base/src", "files/src", "both/src", "decisions/src", "text/src", "pictures/src", "video/src"].map(|d| root.join(d)).to_vec(), 0, BTreeSet::new());
         while let Some(dir) = dirs.pop() {
             for e in std::fs::read_dir(&dir).unwrap() {
                 let path = e.unwrap().path();

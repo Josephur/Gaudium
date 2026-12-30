@@ -1,3 +1,5 @@
+//! The commands and answers between the coordinator and a card worker, as bytes.
+
 use super::{PrefixData, PrefixOp, PrefixPart, PREFIX_CHUNK};
 use super::wire_io::{TAG_PREFIX, RTAG_PREFIX};
 use super::super::describe::{LaneStepSlice, TileArgs};

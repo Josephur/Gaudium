@@ -1,3 +1,5 @@
+//! What a card stage reads for the radar, the mind reader and the observatory.
+//!
 //! Stage-local observations. Decode retains proposed rows, and only the scheduler
 //! may publish their committed prefix. The radar owner joins hidden rows from host-memory peers.
 use super::*;

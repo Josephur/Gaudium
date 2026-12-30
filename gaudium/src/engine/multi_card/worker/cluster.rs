@@ -1,3 +1,5 @@
+//! The coordinator of a model on several cards: it owns their workers and sends each its commands.
+
 use super::super::describe::{LaneStepSlice, TileArgs};
 use super::super::telemetry::cluster_reporter;
 use super::super::transport::{HopTiming, ShmRingMapping};

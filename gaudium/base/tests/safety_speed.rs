@@ -7,8 +7,7 @@
 //!
 //! The first table is each decision alone, both languages in one process. The second is what the engine calls, in
 //! the language that `GAUDIUM_RATTLE` names: run it with `rust` and with `rattle` and compare the two.
-// the twins `_in_rust` are functions of the snapshot: a build that generates `verified` has none
-#![cfg(all(feature = "rattle", not(feature = "rusty-bends")))]
+#![cfg(feature = "rattle")]
 use gaudium_base::both::{self, race};
 use gaudium_base::prefix_park::{self, plan, plan::SlotAsk};
 use gaudium_base::verified as v;

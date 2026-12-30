@@ -1,3 +1,5 @@
+//! Tests of the drafter's own kernels against the launches of its plans.
+
 use super::*;
 use crate::engine::qwen4::{
     direct::{
