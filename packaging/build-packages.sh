@@ -116,7 +116,7 @@ for fmt in "${fmts[@]}"; do
   # the package's own file list, against the stage
   case $fmt in
     deb) listed=$(dpkg-deb --fsys-tarfile "$pkg" | tar -t) ;;
-    rpm) if command -v rpm >/dev/null 2>&1; then listed=$(rpm -qlp "$pkg" 2>/dev/null); else listed=""; fi ;;
+    rpm) if command -v rpm >/dev/null 2>&1; then listed=$(rpm -qlp "$pkg") || die "rpm cannot read $(basename "$pkg")"; else listed=""; fi ;;
     archlinux) listed=$(tar --zstd -tf "$pkg" | grep -v -E '^\.(PKGINFO|MTREE|BUILDINFO|INSTALL)$') ;;
   esac
   if [[ -n $listed ]]; then
