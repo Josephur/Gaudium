@@ -3296,7 +3296,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     if spec.lbf16_weights {
         return Err(LBF16_BATCH_REFUSAL.into());
     }
-    let formats = super::engine::batch_formats_of(&cfg)?;
+    let formats = super::engine::formats_of(&cfg)?;
     let files = load_fp8_files(&cfg, &spec)?;
     let teacher = BatchTeacher::open(df_args, &cfg, Some(tok.clone()))?;
     crate::engine::direct_load::host::check(&super::runtime::host_steps(files.as_ref(), spec.fp8_quantized, Drafter::Absent, formats, load_threads()), [])?;
