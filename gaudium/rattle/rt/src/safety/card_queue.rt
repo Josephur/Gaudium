@@ -110,7 +110,7 @@ pub(crate) fn ticket_moves(state: u8, event: u8, leaves: bool) -> bool
     ensures taken_off_the_card { result ≡ true → leaves ≡ false → (state ≡ 0) × (event ≡ 0) }
     ensures given_up { result ≡ true → leaves ≡ true → (state ≡ 1) × (0 < event) × (event ≤ 3) }
     ensures each_taken { state ≡ 0 → event ≡ 0 → leaves ≡ false → result ≡ true }
-    ensures each_given_up { state ≡ 1 → event ≡ 1 → leaves ≡ true → result ≡ true }
+    ensures each_given_up { state ≡ 1 → 0 < event → event ≤ 3 → leaves ≡ true → result ≡ true }
 {
     let next = step(state, event);
     if leaves { state == QUEUED && event <= REOPEN && next != QUEUED } else { state != QUEUED && next == QUEUED }
@@ -147,6 +147,7 @@ pub(crate) fn abandons_open(loading: bool, wanted: u64, since: u64, grace: u64, 
     ensures not_from_a_waiting_request {
         result ≡ true → parked ≡ false → stopping ≡ false → lost ≡ false → (wanted ≡ 0) × (grace ≤ since)
     }
+    ensures grace_expired { loading ≡ false → wanted ≡ 0 → grace ≤ since → result ≡ true }
     ensures when_closing { loading ≡ false → ((parked ≡ true) ⊎ (stopping ≡ true) ⊎ (lost ≡ true)) → result ≡ true }
 {
     !loading && (parked || stopping || lost || (wanted == 0 && grace <= since))

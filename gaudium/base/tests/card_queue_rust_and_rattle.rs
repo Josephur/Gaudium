@@ -66,6 +66,14 @@ fn every_step_and_what_it_asks_for_are_the_same() {
 }
 
 #[test]
+fn an_unused_grant_expires_at_the_grace_deadline() {
+    for (since, grace, expected) in [(4, 5, false), (5, 5, true), (6, 5, true), (0, 0, true), (u64::MAX, u64::MAX, true)] {
+        assert_eq!(v::cs_abandons_open(false, 0, since, grace, false, false, false), expected);
+        assert_eq!(queue::abandons_open(false, 0, since, grace, false, false, false), expected);
+    }
+}
+
+#[test]
 fn a_park_cannot_skip_queued_work_on_hold_even_at_the_wait_limit() {
     let l = queue::Limits { yield_s: 0, pause_s: 0, fair_s: 0, release_s: 0, max_wait_s: 1 };
     let limits = IdleLimits { max_wait_s: 1, ..IdleLimits::release_only(0) };
