@@ -81,7 +81,7 @@ impl PromptFormat {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a longer response must fit the same
+    // TODO(proof #1217): a longer response must fit the same
     // prompt reserve as a foreground request. The original 96-token
     // request still goes through each engine's ordinary length checks.
     pub(super) fn output_for(&self, prompt_len: u64, max_ctx: u64) -> u64 {
@@ -297,7 +297,7 @@ impl Trial {
             let Some((r, ms)) = call(false, model)? else {
                 return Ok(false);
             };
-            // TODO(rusty-bends-overhaul): no score may influence routing,
+            // TODO(proof #1217): no score may influence routing,
             // promotion or rollback unless all continuations equal K=0.
             if r.generated_tokens != k0.generated_tokens {
                 return Err("DFusion validation failed token identity against K=0".into());
@@ -532,7 +532,7 @@ fn grow(s: &mut State, o: &Options) -> Result<bool, String> {
     if next <= s.high_rank.max(rank) || o.available(next, s.binding.kind.extra()).is_err() {
         return Ok(false);
     }
-    // TODO(rusty-bends-overhaul): a successful resize fits both the persistent
+    // TODO(proof #1217): a successful resize fits both the persistent
     // head ceiling and the peak training reservation before it becomes live.
     let mut next_model = (*s.learner).clone();
     next_model.adapter.resize(next)?;

@@ -260,7 +260,7 @@ impl FileStore {
     /// Writes the id counter `next` to disk unless a larger value is there already: commits
     /// write it without the store lock, so a later commit's counter may land first, and the file
     /// must never go back (ids are not handed out again across restarts).
-    // TODO(rusty-bends-overhaul): the id counter on disk never decreases, and after a commit it is above the committed id.
+    // TODO(proof #1217): the id counter on disk never decreases, and after a commit it is above the committed id.
     pub(super) fn persist_next(&self, next: u64) -> Result<(), FileError> {
         let mut written = self.next_written.lock().unwrap_or_else(|e| e.into_inner());
         if next > *written {
@@ -274,7 +274,7 @@ impl FileStore {
     /// Grows the reservation `ticket` of an upload of unknown size to cover `need` bytes (at
     /// least doubling it, at most the cap and the free bytes). Whether it may grow again: it
     /// covers `need` and is still below the cap.
-    // TODO(rusty-bends-overhaul): a grown reservation is the old one given back (fs_delete) and a new fs_hold taken under one lock, so reservations never exceed the free bytes, the new room is at least the old one, and the old ticket is never given back twice.
+    // TODO(proof #1217): a grown reservation is the old one given back (fs_delete) and a new fs_hold taken under one lock, so reservations never exceed the free bytes, the new room is at least the old one, and the old ticket is never given back twice.
     pub(super) fn grow(&self, ticket: &mut FsEntry, need: u64) -> bool {
         let mut g = self.lock();
         let want = need.max(fs_size(*ticket).saturating_mul(2));
@@ -287,7 +287,7 @@ impl FileStore {
 
     /// Admits one more upload in progress when fewer than `max` are (`--files-max-uploads`); the
     /// admission ends when the guard drops. `None`: `max` uploads are already in progress.
-    // TODO(rusty-bends-overhaul): uploads in progress never exceed max, and each admission is given back exactly once.
+    // TODO(proof #1217): uploads in progress never exceed max, and each admission is given back exactly once.
     pub fn begin_upload(&self, max: u64) -> Option<UploadGuard<'_>> {
         self.uploads
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))

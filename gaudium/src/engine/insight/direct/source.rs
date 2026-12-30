@@ -182,7 +182,7 @@ pub(crate) struct Taps {
     clock: Instant,
 }
 
-// TODO(rusty-bends-overhaul): only the committed prefix of one step becomes
+// TODO(proof #1217): only the committed prefix of one step becomes
 // final KV, and no committed row past the context reaches a NIC core. Rows
 // after the prefix are the owner's own: a program may run past the served
 // context inside a cache its owner sized larger.
@@ -301,7 +301,7 @@ impl Taps {
     /// Run the owner's next `program`. A held step's readouts are published
     /// meanwhile on a thread of their own, which is joined before the
     /// program's result is returned.
-    // TODO(rusty-bends-overhaul): the reader thread touches no DAG state:
+    // TODO(proof #1217): the reader thread touches no DAG state:
     // it works on the copies `step` made and on the readers' links.
     pub(crate) fn beside<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
         let (ran, took) = self.during(Some(Instant::now()), program)?;
@@ -502,7 +502,7 @@ pub(crate) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> 
 impl DirectPlan {
     /// Whether the radar reads the keys and the queries of a load the way they `lie`. Rows of another
     /// order have the same bytes in all, so nothing else would notice: the scores would be wrong.
-    // TODO(rusty-bends-overhaul): a load is served with the radar only where its keys and queries have
+    // TODO(proof #1217): a load is served with the radar only where its keys and queries have
     // the blocks and rows the radar's core walks over.
     pub(crate) fn reads(&self, lie: [Blocks; 2]) -> Result<(), String> {
         let m: &TapModel = self.model();
@@ -536,7 +536,7 @@ fn check(plane: Option<View>, row: u64, width: u32, what: &str) -> Result<(), St
 
 /// Runs `program` while `read` runs on a thread of its own, which finds `over` set once the program is done.
 /// Returns behind both what the program returned and how long it took alone.
-// TODO(rusty-bends-overhaul): the time ends with the program, whatever the reader still needs: it is what the
+// TODO(proof #1217): the time ends with the program, whatever the reader still needs: it is what the
 // next step may give to waiting work, and must not grow by that work.
 fn beside_reader<R>(read: impl FnOnce() -> Result<(), String> + Send, over: &AtomicBool, program: impl FnOnce() -> R) -> Result<(R, Duration), String> {
     crate::threads::scope_result(|scope| {

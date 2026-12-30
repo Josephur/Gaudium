@@ -23,7 +23,7 @@ pub(super) struct Halves {
 }
 
 /// The two halves of each recurrent layer's states.
-// TODO(rusty-bends-overhaul): the halves are disjoint, equal and all of a layer's field.
+// TODO(proof #1217): the halves are disjoint, equal and all of a layer's field.
 fn halves(l: &Layout, slab: Span) -> Result<Vec<[Span; 2]>> {
     l.geom
         .recurrent()
@@ -66,7 +66,7 @@ impl Halves {
     }
 
     /// Another card's state lies, or will, in the `second` half, or in the first.
-    // TODO(rusty-bends-overhaul): it is behind the rows before the next tile, in the half that tile reads.
+    // TODO(proof #1217): it is behind the rows before the next tile, in the half that tile reads.
     pub(super) fn arrived(&mut self, second: bool) {
         self.second = second;
     }
@@ -90,7 +90,7 @@ impl Halves {
     /// A wide tile ran from the half `odd` names and left its state in the other. `rows` of its rows
     /// were the prompt's: the state belongs to the chunk they end in, and goes to its half when that is
     /// an odd one, whose rows follow in steps of up to 64.
-    // TODO(rusty-bends-overhaul): after an odd chunk's state nothing but such steps, or a move of it
+    // TODO(proof #1217): after an odd chunk's state nothing but such steps, or a move of it
     // with its rows, comes before the next even chunk.
     pub(super) fn crossed(&mut self, s: &mut DagSession, lease: &Lease, odd: bool, rows: usize) -> Result<()> {
         self.second = !odd;
@@ -112,7 +112,7 @@ const CHUNK: usize = crate::engine::direct_gdn::CHUNK as usize;
 
 /// The width of the next tile of a prompt with `remaining` rows from `pos` on, and how many of its
 /// rows are the prompt's, for a model with recurrent layers and no 512-row tile here.
-// TODO(rusty-bends-overhaul): a tile of 128 rows and more starts at an even chunk, a narrower one
+// TODO(proof #1217): a tile of 128 rows and more starts at an even chunk, a narrower one
 // ends at one or at the prompt's end, and only the last tile of a prompt is padded otherwise.
 pub(super) fn tile(pos: usize, remaining: usize) -> (usize, usize) {
     let into = pos % WIDE;

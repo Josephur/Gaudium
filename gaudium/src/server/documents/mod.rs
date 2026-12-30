@@ -18,7 +18,7 @@
 //!
 //! A `url` source (and a Responses `file_url`) is fetched only through the MCP proxy's
 //! outbound rules (`McpProxy::fetch_document`, a request of the server's own decided by the
-//! proxy's gate on the verdicts of the request that names it, `verified/mcp_proxy.bend`), and
+//! proxy's gate on the verdicts of the request that names it, `gaudium/decisions/src/mcp_proxy.rs`), and
 //! only when the server was started with the proxy on; otherwise it is refused with a 400 that
 //! says how to send the document instead. Uploaded files (`file` sources, `file_id` parts) are
 //! read from the file store before (`files.rs`), so they arrive here as inline data, text files
@@ -99,7 +99,7 @@ pub(super) fn last_own_message(messages: &[JsonValue]) -> Option<usize> {
 /// (`MediaPart::unusable`): it refuses the request when it came with the last user message, else the
 /// model reads a note (a `text_type` part) in its place and the client is told why. A conversation
 /// repeats its documents with every turn, so a refusal would repeat too.
-// TODO(rusty-bends-overhaul): a document outside the last user message never refuses the request.
+// TODO(proof #1217): a document outside the last user message never refuses the request.
 pub(super) fn unread(part: &mut JsonValue, current: bool, text_type: &str, why: String, told: &mut Vec<String>) -> R<()> {
     if current {
         return Err(why);

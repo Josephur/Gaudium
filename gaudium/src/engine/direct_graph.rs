@@ -57,7 +57,7 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
-    // TODO(rusty-bends-overhaul): two accesses to one byte of which one is a write are ordered
+    // TODO(proof #1217): two accesses to one byte of which one is a write are ordered
     // by a path of edges.
     pub(crate) fn push(&mut self, op: Operation, reads: &[Span], writes: &[Span]) {
         let id = self.nodes.len();
@@ -96,7 +96,7 @@ impl Graph {
 }
 
 /// The operations that copy `from` to `to`.
-// TODO(rusty-bends-overhaul): the pieces cover `from` exactly once, at the same offsets in `to`.
+// TODO(proof #1217): the pieces cover `from` exactly once, at the same offsets in `to`.
 pub(crate) fn copies(from: Span, to: Span) -> Result<Vec<Node>> {
     if from.bytes() != to.bytes() {
         return Err("a copy between buffers of different size".into());
@@ -173,7 +173,7 @@ pub(crate) struct Take {
 }
 
 impl Take {
-    // TODO(rusty-bends-overhaul): spans handed out are disjoint, line-aligned and inside `from`.
+    // TODO(proof #1217): spans handed out are disjoint, line-aligned and inside `from`.
     pub(crate) fn take(&mut self, elements: u32, rows: u32, el: u64) -> Result<Span> {
         let bytes = u64::from(elements) * u64::from(rows) * el;
         let span = self.from.subspan(self.used, bytes)?;

@@ -61,7 +61,7 @@ const SCALE_SUFFIXES: [&str; 2] = ["_scale_inv", "_scale"];
 
 /// Round-to-nearest-even `f32 -> fp8_143` code, bit-identical to [`crate::fp8::f32_to_e4m3`].
 /// Without a branch: this runs once per weight, and [`encode`] does many at a time.
-// TODO(rusty-bends-overhaul): equal to `f32_to_e4m3` for every f32.
+// TODO(proof #1217): equal to `f32_to_e4m3` for every f32.
 #[inline(always)]
 pub fn e4m3_rne(x: f32) -> u8 {
     let u = x.to_bits();
@@ -175,7 +175,7 @@ struct Src<'a> {
 }
 
 /// Part `e` of `bytes`, of `per` bytes each.
-// TODO(rusty-bends-overhaul): a part lies inside `bytes`, or it is refused.
+// TODO(proof #1217): a part lies inside `bytes`, or it is refused.
 fn part<'a>(bytes: &'a [u8], e: u64, per: u64, what: &str) -> Result<&'a [u8], String> {
     let range = e
         .checked_mul(per)
@@ -448,7 +448,7 @@ fn pack_threads() -> usize {
 
 /// The weights `[rows, cols]` of the checkpoint's matrix `full` in BF16, for a loader that takes whole
 /// matrices: the file's own bytes, or the values of its FP8 codes, rounded to nearest even.
-// TODO(rusty-bends-overhaul): borrowed bytes are a slice of the mapped file, `2 * rows * cols` of them.
+// TODO(proof #1217): borrowed bytes are a slice of the mapped file, `2 * rows * cols` of them.
 pub(crate) fn matrix_bf16<'a>(store: &'a SafetensorsStore, full: &str, [rows, cols]: [u64; 2]) -> Result<Cow<'a, [u8]>, String> {
     let src = Src::of(store, full, None, rows, cols)?;
     if !src.is_fp8() && src.lazy.is_none() {
@@ -464,7 +464,7 @@ pub(crate) fn matrix_bf16<'a>(store: &'a SafetensorsStore, full: &str, [rows, co
 
 /// Whether a checkpoint whose configuration names a quantisation is one a loader of [`matrix_bf16`]
 /// reads: `matrices` (`(name, rows, columns)`) are BF16 or FP8 with usable scales. Reads no weight.
-// TODO(rusty-bends-overhaul): every matrix the load asks for later is of the forms admitted here.
+// TODO(proof #1217): every matrix the load asks for later is of the forms admitted here.
 pub(crate) fn check_matrices(store: &SafetensorsStore, matrices: impl IntoIterator<Item = (String, [u64; 2])>) -> Result<(), String> {
     matrices.into_iter().try_for_each(|(full, [rows, cols])| Src::of(store, &full, None, rows, cols).map(drop))
 }
@@ -557,7 +557,7 @@ impl Q3Source {
 }
 
 /// Read the original site names for calibration comparisons. Older, untagged tables remain usable.
-// TODO(rusty-bends-overhaul): tagged scales belong to the checkpoint and cast layout being loaded.
+// TODO(proof #1217): tagged scales belong to the checkpoint and cast layout being loaded.
 pub fn read_q3_sites(path: &Path, dir: &Path) -> std::io::Result<ActSites> {
     crate::fp8::read_act_sites(path, |text| {
         let mut tags = text.lines().filter_map(|line| line.trim().strip_prefix(Q3_SOURCE));
@@ -582,7 +582,7 @@ pub(crate) fn q3_scales(path: &Path, dir: &Path, spec: &ModelSpec) -> Result<Act
 }
 
 /// The check that a Direct load of the checkpoint in `dir` makes of its table, for one that is to be kept.
-// TODO(rusty-bends-overhaul): a table passes exactly if the loader of its family takes its sites.
+// TODO(proof #1217): a table passes exactly if the loader of its family takes its sites.
 pub(crate) fn check_direct_table(path: &Path, dir: &Path, spec: &ModelSpec) -> Result<(), String> {
     use crate::model_spec::ModelFamily::{Gemma4, MuseGlimmer, Qwen4Moe};
     // (the Direct engines of the Qwen families run experts routed only)
@@ -603,7 +603,7 @@ thread_local! {
 /// `plan` as it is once the missing `tables` are measured, for memory plans before a first calibration.
 /// Every matrix counts as FP8: a table that then keeps feed-forward blocks in BF16 needs more memory,
 /// which the plan of the load itself counts.
-// TODO(rusty-bends-overhaul): only a named table that does not exist is taken as made, on this thread and
+// TODO(proof #1217): only a named table that does not exist is taken as made, on this thread and
 // until `plan` returns or panics. A load never runs inside.
 pub fn with_tables_to_come<T>(tables: impl IntoIterator<Item = PathBuf>, plan: impl FnOnce() -> T) -> T {
     struct Back(BTreeSet<PathBuf>);
@@ -672,7 +672,7 @@ fn checked_table(path: &Path, spec: &ModelSpec, table: std::io::Result<ActSites>
             spec.n_layers
         ));
     }
-    // TODO(rusty-bends-overhaul): every kept site names matrices of this model's layers.
+    // TODO(proof #1217): every kept site names matrices of this model's layers.
     let mut kept = BTreeSet::new();
     for site in &sites {
         kept.insert(match split_layer_name(site) {
@@ -743,7 +743,7 @@ impl<'a> ExtPacker<'a> {
 
     /// For a load whose graphs read the routed experts in FP8 wherever the model's precision has
     /// them so (`ModelSpec::has_fp8_moe`). The stock graphs do that for Qwen4 alone.
-    // TODO(rusty-bends-overhaul): a load packs its experts in the format its graphs read.
+    // TODO(proof #1217): a load packs its experts in the format its graphs read.
     pub(crate) fn with_fp8_experts(mut self) -> Self {
         self.fp8_experts = self.spec.moe_routed && self.spec.has_fp8_moe();
         self
@@ -963,11 +963,11 @@ impl<'a> ExtPacker<'a> {
                 let mut map = vec![(0u32, 0u32); kvd as usize];
                 for g in 0..nkv {
                     for c in 0..dh {
-                        // [kv8] the cache dtype's V row order (`verified/kv_cache.bend`)
+                        // [kv8] the cache dtype's V row order (`gaudium/decisions/src/kv_cache.rs`)
                         let dc = if !chunked_attn {
                             c
                         } else {
-                            crate::verified::kv_wv_row(
+                            crate::decisions::kv_wv_row(
                                 c,
                                 dh,
                                 crate::engine::qwen3::kv8::trunk_dtype(m),
@@ -1027,7 +1027,7 @@ impl<'a> ExtPacker<'a> {
     /// Whether cached `codes` and `scale` are what this load would make of the planned matrix, by two
     /// of its rows. The files are named after the tensor alone, so a directory may hold those of
     /// another checkpoint, whose every matrix looks alike but for the numbers.
-    // TODO(rusty-bends-overhaul): a matrix whose sampled rows differ is never handed out.
+    // TODO(proof #1217): a matrix whose sampled rows differ is never handed out.
     fn made_here(&self, plan: &MatPlan<'_>, rule: RowScale, codes: &[u8], scale: &[f32]) -> bool {
         let (mut row, mut want) = (vec![0.0f32; plan.k], vec![0u8; plan.k]);
         // (files of an earlier version may hold a scale of 0 for a dead channel)
@@ -1135,10 +1135,10 @@ impl<'a> ExtPacker<'a> {
                 .iter()
                 .any(|s| name.ends_with(s));
         // [kv8] and so do the V projections of FP8 K/V loads (their rows in the FP8 V order)
-        let kv8_rows = crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(
+        let kv8_rows = crate::decisions::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(
             self.spec,
         )) && name.ends_with("_W_v");
-        // TODO(rusty-bends-overhaul): such a load neither writes nor reads a cache of its experts.
+        // TODO(proof #1217): such a load neither writes nor reads a cache of its experts.
         let cache_dir = self.cache_dir.as_ref().filter(|_| !(self.fp8_experts && ["_EW12", "_EW3"].iter().any(|s| name.ends_with(s))));
         let entry = if shared_only {
             format!("{name}_shared")
@@ -1212,7 +1212,7 @@ impl<'a> ExtPacker<'a> {
                     .qwen4
                     .as_ref()
                     .ok_or_else(|| "FP8 readout: Qwen4Moe spec missing qwen4 metadata".to_owned())?;
-                let rw = crate::verified::q4_hc_stream_dim(q4.hc_count, self.spec.hidden)
+                let rw = crate::decisions::q4_hc_stream_dim(q4.hc_count, self.spec.hidden)
                     .ok_or_else(|| {
                         format!(
                             "FP8 readout: hyper-connection width overflow: {} * {}",
@@ -1345,8 +1345,8 @@ impl<'a> ExtPacker<'a> {
         }
 
         // static activation cast scales of the FP8 graphs
-        // TODO(rusty-bends-overhaul): separate dense vs routed-expert FP8 in q4_routed_moe_mode
-        let is_q4_fp8_routed = self.fp8_experts || crate::verified::q4_moe_is_hf8(crate::verified::q4_routed_moe_mode(
+        // TODO(proof #1217): separate dense vs routed-expert FP8 in q4_routed_moe_mode
+        let is_q4_fp8_routed = self.fp8_experts || crate::decisions::q4_moe_is_hf8(crate::decisions::q4_routed_moe_mode(
             m.moe_routed,
             m.has_fp8_moe(),
             false,
@@ -1367,8 +1367,8 @@ impl<'a> ExtPacker<'a> {
             for e in 0..m.n_experts {
                 let entry = self.act.get(&format!("L{layer}_me{e}")).copied();
                 let expert_pos = entry.is_some_and(|a| a.amax.is_finite() && a.amax > 0.0);
-                let src = crate::verified::q4_expert_scale_source(entry.is_some(), expert_pos);
-                let sc = if crate::verified::q4_uses_expert_scale(src) {
+                let src = crate::decisions::q4_expert_scale_source(entry.is_some(), expert_pos);
+                let sc = if crate::decisions::q4_uses_expert_scale(src) {
                     entry.expect("q4_expert_scale_missing_falls_back guarantees entry is Some")
                 } else {
                     fallback
@@ -2170,7 +2170,7 @@ mod tests {
             .map(|&b| f32::from_le_bytes(b))
             .collect();
         for (c, &sb) in sc_f32.iter().enumerate() {
-            let dst = crate::verified::lane256(c as u64) as usize;
+            let dst = crate::decisions::lane256(c as u64) as usize;
             assert_eq!(eff_f32[dst].to_bits(), (0.125f32 * sb).to_bits());
         }
         // a NaN code is refused as the load-time expansion refuses it

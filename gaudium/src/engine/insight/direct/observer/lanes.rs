@@ -46,7 +46,7 @@ const MOST: u64 = 64;
 const END_WAIT: Duration = Duration::from_millis(20);
 
 /// The rows of each lane that are copied of a step with `each` of every one of `lanes`.
-// TODO(rusty-bends-overhaul): at least one row of every lane, no more than the step has of it or the
+// TODO(proof #1217): at least one row of every lane, no more than the step has of it or the
 // firmware reads at once, and those of all lanes fit the place.
 fn taken(each: u64, lanes: u64) -> u64 {
     each.min(u64::from(fw::OBS_ROWS)).min((MOST / lanes.max(1)).max(1))
@@ -66,7 +66,7 @@ fn line_at(row: u64, layer: u64) -> u64 {
 /// Splits `views` (one `(buffer, span)` per layer) into per-buffer `(buffer, [(src, dst)])` copy
 /// groups for rows `rows`, keeping each layer's destination at `line_at(to, layer)` in `place`.
 /// When all layers share one buffer (the unsteered case), returns a single group (zero extra DAGs).
-// TODO(rusty-bends-overhaul): every `(row, layer)` appears once in exactly one group, inside its
+// TODO(proof #1217): every `(row, layer)` appears once in exactly one group, inside its
 // source buffer and inside `place`, so every layer lands at `line_at(to, layer)`.
 fn lines_by_buffer<B: Copy + PartialEq>(
     views: &[(B, Span)],
@@ -102,7 +102,7 @@ fn lines_by_buffer<B: Copy + PartialEq>(
 }
 
 /// The first line of rows `rows` of every plane, `stride` bytes a row, and where each goes in `place`.
-// TODO(rusty-bends-overhaul): the line of every layer and row comes once, to a place of its own.
+// TODO(proof #1217): the line of every layer and row comes once, to a place of its own.
 #[cfg(test)]
 fn lines(planes: &[Span], stride: u64, rows: &[u64], place: Span) -> Result<Vec<(Span, Span)>, String> {
     if planes.len() as u64 * CACHE_LINE > u64::from(fw::OBS_STRIDE) {
@@ -119,7 +119,7 @@ fn lines(planes: &[Span], stride: u64, rows: &[u64], place: Span) -> Result<Vec<
 }
 
 /// What the firmware is told of the lines of a lane whose first row lies at `address`.
-// TODO(rusty-bends-overhaul): every address is a line of the place, which lies inside one ARC window.
+// TODO(proof #1217): every address is a line of the place, which lies inside one ARC window.
 fn layer_words(address: u64, layers: u64) -> Vec<u32> {
     (0..layers).map(|layer| address + line_at(0, layer)).flat_map(|a| [a as u32, (a >> 32) as u32]).collect()
 }
@@ -152,7 +152,7 @@ struct Copies<P> {
 impl<P> Copies<P> {
     /// The lines of lane `lane`'s rows of the last program, a step `of`, which `run` copies. The lanes of
     /// one program share a copy. `None`: the reader still takes what lies there.
-    // TODO(rusty-bends-overhaul): no line is written over while the reader may still take it, and none is
+    // TODO(proof #1217): no line is written over while the reader may still take it, and none is
     // told of before all programs of its copy ran.
     fn copied(&mut self, of: StepPlanes, lane: usize, run: impl FnMut(&P) -> Result<(), String>) -> Result<Option<Copied>, String> {
         let part = of.part(self.lanes, lane);
@@ -371,7 +371,7 @@ fn tell(core: &mut CoreLink, model: &Model, (address, rows): (u64, u32)) -> Resu
 }
 
 /// Reads the rows of `copy`. `told`: the address and the rows the core was told of last.
-// TODO(rusty-bends-overhaul): the core never reads other rows than those of `copy`, and one that failed
+// TODO(proof #1217): the core never reads other rows than those of `copy`, and one that failed
 // is asked nothing more.
 fn read(core: &mut CoreLink, model: &Model, told: &mut (u64, u32), copy: &Copied) -> Sample {
     let (at, start) = ((copy.address, copy.rows), Instant::now());
@@ -785,7 +785,7 @@ impl LaneGather {
         }
     }
 
-    // TODO(rusty-bends-overhaul): `gen_before == gen_after` ensures no new step overwrote the
+    // TODO(proof #1217): `gen_before == gen_after` ensures no new step overwrote the
     // gathered rows; every returned buffer is a private host copy of one step.
     fn capture(
         &mut self,
@@ -1068,7 +1068,7 @@ impl LaneObserver {
 impl<P> LaneObserver<P> {
     /// What the counted programs took since the last call. Behind a step the drafter made the drafts of
     /// the next one: they are kept for the lanes that had rows there.
-    // TODO(rusty-bends-overhaul): drafts made behind a step count once, in the next step of each lane that
+    // TODO(proof #1217): drafts made behind a step count once, in the next step of each lane that
     // had rows in it and still has its request.
     fn reports(&mut self) -> [Reports; 2] {
         let mut took = take_reports();
@@ -1095,7 +1095,7 @@ impl<P> LaneObserver<P> {
 
     /// [`Self::told`], gating both `Copies::copied` and `LaneGather::capture` on `watched` BEFORE
     /// any copy starts so an unwatched server pays zero copy/gather/NIC work per step.
-    // TODO(rusty-bends-overhaul): a counted program that read rows of a prompt or ran a step is in the
+    // TODO(proof #1217): a counted program that read rows of a prompt or ran a step is in the
     // record of the lanes it did that for, and in no other's; when `!watched` no copy program runs
     // and no uncopied line is handed to the reader.
     fn hears_with_watch(

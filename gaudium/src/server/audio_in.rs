@@ -78,7 +78,7 @@ impl RequestClips {
 /// Prepares a request's clips, checked against what the model takes. A clip that is too long or cannot
 /// be read is refused or left out by [`MediaPart::unusable`]. Clips of the last user message that do not
 /// fit together are refused with the numbers; the others are left out, the oldest first.
-// TODO(rusty-bends-overhaul): the clips heard fit the request's budget together, every clip of the last
+// TODO(proof #1217): the clips heard fit the request's budget together, every clip of the last
 // user message is one of them, and the earlier ones that fit are the newest.
 pub fn prepare_clips(refs: &[&MediaPart], serve: &AudioServe, limits: &MediaLimits) -> Result<RequestClips, String> {
     let budget = &serve.budget;

@@ -33,7 +33,7 @@ pub(crate) struct Running(#[allow(dead_code)] Arc<()>);
 pub(crate) struct Loan<'a>(PhantomData<&'a mut Room>);
 
 impl Room {
-    // TODO(rusty-bends-overhaul): nobody works in the room, or has yet to read there, when a request begins.
+    // TODO(proof #1217): nobody works in the room, or has yet to read there, when a request begins.
     fn quiet(&self) -> Result<()> {
         if Arc::strong_count(&self.running) > 1 {
             return Err("a step still works in the workspace, or its results are not read".into());
@@ -60,7 +60,7 @@ impl Room {
         self.lend()
     }
 
-    // TODO(rusty-bends-overhaul): a loan exists only between the beginning of a request and its first step.
+    // TODO(proof #1217): a loan exists only between the beginning of a request and its first step.
     pub(crate) fn lend(&mut self) -> Result<Loan<'_>> {
         self.quiet()?;
         if self.stepped {
@@ -78,7 +78,7 @@ impl Room {
 }
 
 /// Refuses an encoder that works in the workspace of the steps (`borrowed`) without leave.
-// TODO(rusty-bends-overhaul): an encoder without a workspace of its own runs only under a loan.
+// TODO(proof #1217): an encoder without a workspace of its own runs only under a loan.
 pub(super) fn may_run(borrowed: bool, loan: Option<&Loan<'_>>) -> Result<()> {
     if borrowed && loan.is_none() {
         return Err("the vision encoder works in the workspace of the steps, which nobody lent it".into());

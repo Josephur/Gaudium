@@ -41,7 +41,7 @@ fn dense(count: u32, [m, k, n]: [u32; 3]) -> u64 {
 /// estimate each call. A fused call has several source nodes; charge it
 /// only once. A section that routes experts keeps its order: its route words are placed by the
 /// descriptors before each pass (`experts::place`).
-// TODO(rusty-bends-overhaul): no product moves past a pass of experts once its words are placed.
+// TODO(proof #1217): no product moves past a pass of experts once its words are placed.
 pub(super) fn estimate(
     parts: &mut [Section],
     nodes: &[NodeIoView<'_>],

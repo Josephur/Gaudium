@@ -276,7 +276,7 @@ impl Header {
     }
 
     /// The header of a file, read by the language that `GAUDIUM_RATTLE` names.
-    // TODO(rusty-bends-overhaul): an accepted header lies inside the file with its masks, and has a width and a
+    // TODO(proof #1217): an accepted header lies inside the file with its masks, and has a width and a
     // height above 0 and 1 to 32 bits a pixel (`gr_bmp_head` in gaudium/rattle/rt/src/media/bmp.rt proves it of the
     // Rattle text).
     #[cfg_attr(feature = "rattle", track_caller)]

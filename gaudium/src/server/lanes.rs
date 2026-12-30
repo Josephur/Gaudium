@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
-use crate::verified::SessionMove;
+use crate::decisions::SessionMove;
 
 #[derive(Default)]
 struct ModelLanes {
@@ -234,7 +234,7 @@ impl LaneFeed for HubFeed<'_> {
         if self.ended || self.yielded {
             return None;
         }
-        // TODO(rusty-bends-overhaul): the request taken is the one `head` described. When that one has
+        // TODO(proof #1217): the request taken is the one `head` described. When that one has
         // left the line since, none is: the next one may have to run alone.
         let shown = self.shown.take();
         let same = |j: &LaneJob| shown.as_ref().is_none_or(|s| Arc::ptr_eq(s, &j.cancel));

@@ -1,4 +1,4 @@
-//! The memory decisions of `gaudium_base::verified` that a load makes before it allocates: what of the card's memory
+//! The memory decisions of `gaudium_base::decisions` that a load makes before it allocates: what of the card's memory
 //! is usable, whether a plan fits in it, how many lanes do, the budget of host memory, alignment, and the bytes of
 //! K/V rows.
 #![dialect(Rust)]

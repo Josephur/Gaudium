@@ -64,7 +64,7 @@ impl Field {
         heads * rows * width
     }
 
-    // TODO(rusty-bends-overhaul): Each live logical row maps injectively within
+    // TODO(proof #1217): Each live logical row maps injectively within
     // the head's allocation. No inactive slot is exported or reused.
     fn pack(
         &self,
@@ -177,7 +177,7 @@ pub(in super::super) struct Archive {
 }
 
 impl Archive {
-    // TODO(rusty-bends-overhaul): Both prompt parities map every restored
+    // TODO(proof #1217): Both prompt parities map every restored
     // field to its own complete span, separate from the normalization
     // output and weights needed by the read-only first prediction.
     pub(super) fn check_bindings(&self, view: &super::planner::Bindings<'_>) -> Result<()> {
@@ -207,7 +207,7 @@ impl Archive {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): Only the local graph defines names, order,
+    // TODO(proof #1217): Only the local graph defines names, order,
     // extents and types. No address, shape or length is supplied by the file.
     pub(in super::super) fn open(
         dir: &Path,

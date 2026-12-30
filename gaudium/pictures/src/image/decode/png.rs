@@ -526,7 +526,7 @@ impl<'a> ChunkReader<'a> {
     }
 
     /// The next chunk, or `None` at the end of the file.
-    // TODO(rusty-bends-overhaul): the data of a chunk and its checksum lie inside the file (`gr_png_chunk` in
+    // TODO(proof #1217): the data of a chunk and its checksum lie inside the file (`gr_png_chunk` in
     // gaudium/rattle/rt/src/media/png.rt proves it of the Rattle text).
     #[cfg_attr(feature = "rattle", track_caller)]
     fn next(&mut self) -> Result<Option<Chunk<'a>>, String> {
@@ -550,7 +550,7 @@ impl<'a> ChunkReader<'a> {
 }
 
 /// Reads IHDR, which must be the first chunk.
-// TODO(rusty-bends-overhaul): an accepted header has a width and a height of 1 to 2^31 - 1 and at most 64 bits
+// TODO(proof #1217): an accepted header has a width and a height of 1 to 2^31 - 1 and at most 64 bits
 // a pixel, so the bytes of a row fit 64 bits (`gr_png_ihdr` proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn read_header(chunks: &mut ChunkReader) -> Result<Header, String> {

@@ -52,7 +52,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
 };
 
 /// The draft counts `cfg` asks for (`None`: a load without the drafter; empty: [`COUNTS`]).
-// TODO(rusty-bends-overhaul): every count is at least 1, and a drafter that is not the checkpoint's
+// TODO(proof #1217): every count is at least 1, and a drafter that is not the checkpoint's
 // own is refused.
 fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
     let Some(SpecConfig { method, draft_k }) = &cfg.spec else {
@@ -162,7 +162,7 @@ pub(super) struct Admitted {
 
 /// The options and the model of a load of several lanes, with what they keep of their prompts:
 /// [`lanes_config`] says how the lanes, the prompt tiles and the kept positions share the card.
-// TODO(rusty-bends-overhaul): the plan takes no more than the card's budget, and a worker told its
+// TODO(proof #1217): the plan takes no more than the card's budget, and a worker told its
 // parent's kept counts makes the same one.
 fn lanes_of(cfg: &EngineConfig, mut options: Options) -> Reply<(Options, Model)> {
     let sized = |options: &Options, c: &EngineConfig| -> Reply<(Options, Model)> {
@@ -193,7 +193,7 @@ fn lanes_of(cfg: &EngineConfig, mut options: Options) -> Reply<(Options, Model)>
 /// [`lanes_config`] for a model whose prompt tiles are narrower the less room there is. `plan`: the rows of
 /// a load's tiles, and its bytes. The first kept position of a lane comes before wider tiles; further ones
 /// and shelves come behind them, as a tile reads most of the experts whatever its width.
-// TODO(rusty-bends-overhaul): the tiles of a load that keeps positions are as wide as those of one that
+// TODO(proof #1217): the tiles of a load that keeps positions are as wide as those of one that
 // keeps a single position a lane.
 fn keeping(cfg: &EngineConfig, card: u64, asked: u64, plan: impl Fn(&EngineConfig) -> Reply<(u64, u64)>) -> Reply<EngineConfig> {
     let one = EngineConfig { prefix_slots: 1, direct_tall: Some(false), park: None, park_told: None, prompt_store: None, ..cfg.clone() };
@@ -208,7 +208,7 @@ fn keeping(cfg: &EngineConfig, card: u64, asked: u64, plan: impl Fn(&EngineConfi
 }
 
 /// Plans the load of `cfg` without the card, or says what Direct does not serve of it.
-// TODO(rusty-bends-overhaul): a worker told its parent's kept counts plans the same bytes.
+// TODO(proof #1217): a worker told its parent's kept counts plans the same bytes.
 pub(super) fn admit(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Reply<Admitted> {
     admit_with_budget(cfg, h6, nic, parent, direct_hbm::limit_for(cfg)?)
 }
@@ -318,7 +318,7 @@ impl StepRows for Readout<'_> {
 
 /// The draft counts of a request that a load of `max_ctx` positions with `counts` serves, or why it does
 /// not: the request ends with it, and the model stays.
-// TODO(rusty-bends-overhaul): an admitted prompt is non-empty, leaves room for one generated token and
+// TODO(proof #1217): an admitted prompt is non-empty, leaves room for one generated token and
 // names only rows of the embedding.
 fn served(a: &BatchLaneAdmit, max_ctx: u64, vocab: u64, counts: &[u64]) -> Reply<Vec<u64>> {
     let n = a.prompt.len();
@@ -836,7 +836,7 @@ pub(super) fn drafter_spec_info(counts: Vec<u64>) -> Option<SpecInfo> {
 /// Starts the worker `cfg` describes, after the parent planned the load: a configuration Direct
 /// does not serve is refused here, before the card. `nic`: the folder of its images, where that holds the
 /// readers of the step taps too.
-// TODO(rusty-bends-overhaul): a display somebody asked for is served, or the start says why it is not.
+// TODO(proof #1217): a display somebody asked for is served, or the start says why it is not.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     if let Some(store) = &cfg.prompt_store {

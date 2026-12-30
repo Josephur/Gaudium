@@ -140,7 +140,7 @@ static READOUTS: &[&[Entry]] = &[
 ];
 /// The contract of a sampler node over another vocabulary: the listed one's text, operands and
 /// scalars, with one step per 1,024 tokens (and row).
-// TODO(rusty-bends-overhaul): the blocks of a contract made here cover the whole vocabulary, the
+// TODO(proof #1217): the blocks of a contract made here cover the whole vocabulary, the
 // last one stopping at its end.
 pub(super) fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<super::catalog::made::Shape> {
     if guid == ROW_LIST {

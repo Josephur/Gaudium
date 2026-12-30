@@ -17,7 +17,7 @@ impl WeightFiles {
     }
 
     /// Asked with the card open, before the first copy: the wait for the card may have been long.
-    // TODO(rusty-bends-overhaul): no tensor is copied from a file that is not the one whose header was checked.
+    // TODO(proof #1217): no tensor is copied from a file that is not the one whose header was checked.
     pub(crate) fn unchanged(&self) -> Result<(), String> {
         std::iter::once(&self.model).chain(&self.drafters).try_for_each(SafetensorsStore::unchanged).map_err(|e| e.to_string())
     }
@@ -111,7 +111,7 @@ mod tests {
 
     /// Every place in the loads of these families that opens a file of the checkpoint or parses one: all of them run
     /// ahead of the grant. A new one belongs there too, or in [`WeightFiles`]; then it is added here.
-    // TODO(rusty-bends-overhaul): no function that a load calls behind its grant is on this list.
+    // TODO(proof #1217): no function that a load calls behind its grant is on this list.
     #[test]
     fn the_places_that_read_a_checkpoint_are_known() {
         const READS: [&str; 17] = [
@@ -220,7 +220,7 @@ mod tests {
 
     /// Host tests cannot run what follows a grant, so this holds the order of it: each opener of a card closes the
     /// trial parts first, and each load looks at its files again before the first one goes to the card.
-    // TODO(rusty-bends-overhaul): no card is opened ahead of `before_a_card`, and no weight file is packed ahead of `unchanged`.
+    // TODO(proof #1217): no card is opened ahead of `before_a_card`, and no weight file is packed ahead of `unchanged`.
     #[test]
     fn each_opener_and_each_load_has_its_check_in_front() {
         const CLOSE: &str = "before_a_card()";
@@ -265,7 +265,7 @@ mod tests {
 
     /// Every place that opens a card, found in the source: Rattle is closed ahead of it in the same function, by the
     /// grant or by hand, or the function takes the `Lease` of a grant. The few whose caller holds the grant are named.
-    // TODO(rusty-bends-overhaul): no function outside this rule opens a card.
+    // TODO(proof #1217): no function outside this rule opens a card.
     #[test]
     fn every_opener_of_a_card_is_behind_the_close() {
         const OPENS: [&str; 5] = ["DagSession::open", "custom::open_", ".hlthunk_open)(", ".syn_device_acquire_by_type)(", "open(DEVICE_GAUDI2"];

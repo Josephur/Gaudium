@@ -26,7 +26,7 @@ impl DeclaredWeights {
 
 /// Reads the declaration of `root`. AutoRound and GPTQ have a reader of their own
 /// (`engine/moe_autoround.rs`), which is asked first.
-// TODO(rusty-bends-overhaul): `Fp8` only for a declaration of E4M3 codes, and every declaration that
+// TODO(proof #1217): `Fp8` only for a declaration of E4M3 codes, and every declaration that
 // is neither those nor the family's own is `Unread`.
 pub(crate) fn declared_weights(family: ModelFamily, root: &JsonValue) -> DeclaredWeights {
     use DeclaredWeights::*;

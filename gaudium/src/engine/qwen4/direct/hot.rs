@@ -65,7 +65,7 @@ pub(super) struct Schema {
 }
 
 impl Schema {
-    // TODO(rusty-bends-overhaul): Replay only complete one-tile products, with input/output inside the live scratch slab.
+    // TODO(proof #1217): Replay only complete one-tile products, with input/output inside the live scratch slab.
     #[cfg(test)]
     pub fn new(spec: &ModelSpec) -> Result<Self> {
         Self::for_version(spec, MAGIC)
@@ -219,7 +219,7 @@ impl Schema {
 
 // A host oracle for selection only. The production TPC kernel also computes
 // route weights, which require coefficient tables and are not emulated here.
-// TODO(rusty-bends-overhaul): Finite f32 logits sort descending, signed zeros tie and lower IDs win.
+// TODO(proof #1217): Finite f32 logits sort descending, signed zeros tie and lower IDs win.
 pub(super) fn selected(logits: &[u8]) -> Result<[u32; EXPERTS]> {
     let scores: Vec<f32> = logits.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
     if logits.len() != WIDTH * 4 {
@@ -272,7 +272,7 @@ fn range(base: Span, span: Span) -> Result<std::ops::Range<usize>> {
     Ok(offset..offset + span.bytes() as usize)
 }
 
-// TODO(rusty-bends-overhaul): Every hot parameter is written once, preserving scratch and all alignment gaps.
+// TODO(proof #1217): Every hot parameter is written once, preserving scratch and all alignment gaps.
 pub(super) fn prepare<'a>(
     schema: &'a Schema,
     rows: Rows<'a>,

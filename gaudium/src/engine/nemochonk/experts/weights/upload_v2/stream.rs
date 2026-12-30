@@ -14,7 +14,7 @@ pub struct V2PhaseTimes {
 /// `threads >= 2`): covers `max_live` full-width `V2_STREAM_BATCH`-expert packed batches,
 /// complete overflow tables (plus serialization copy), and `direct_load::packing::sending(threads)`.
 /// Propagates every arithmetic overflow as `Err`.
-// TODO(rusty-bends-overhaul): never below peak retained V2 packed batches + overflow buffers +
+// TODO(proof #1217): never below peak retained V2 packed batches + overflow buffers +
 // pool transfer buffers for any live-channel density in `0..=d_exp`.
 pub fn v2_stream_host_scratch_bytes(
     d_exp: u64,
@@ -59,7 +59,7 @@ pub fn v2_stream_host_scratch_bytes(
 ///   `Vec<u8>` copies (`2x` total table bytes),
 /// - `Expanded` staging (`pairs` + contiguous `w1`/`w2` buffers) when `V2Matrices::Expanded`,
 /// - any concurrently executing host draft-head packing scratch (`concurrent_draft_scratch`).
-// TODO(rusty-bends-overhaul): never below actual single-rank peak anonymous host allocations
+// TODO(proof #1217): never below actual single-rank peak anonymous host allocations
 // during `enqueue_moe_block_weights_v2_with_pool` plus concurrent draft-head packing.
 pub fn v2_post_scan_host_scratch_bytes(
     v2_plan: &V2Fp8WeightsPlan,
@@ -150,7 +150,7 @@ pub fn v2_post_scan_host_scratch_bytes(
 /// against `mem` via the shared cgroup-aware `HostMemory::admit_load` (checking host available
 /// memory AND every ancestor cgroup's `limit` and `high` bounds) BEFORE allocating V2 batches
 /// or overflow tables.
-// TODO(rusty-bends-overhaul): refuses iff `world_size * scratch` exceeds `mem.available()`
+// TODO(proof #1217): refuses iff `world_size * scratch` exceeds `mem.available()`
 // (minimum over host available and every ancestor cgroup's `limit` and `high`, checked_mul).
 pub fn check_v2_post_scan_host_budget(
     mem: &crate::hostmem::HostMemory,
@@ -177,7 +177,7 @@ pub fn check_v2_post_scan_host_budget(
 /// Bounds the number of simultaneously retained `Arc` V2 packed expert batches across sub-batches
 /// and across MoE block boundaries within one `direct_load::Pool` stage load. Permits are released
 /// only in [`Drop`] of the last `Arc` held by `Pool` fill closures (including on error/cancel).
-// TODO(rusty-bends-overhaul): `live_batches() <= max_live()` (`1` for `threads == 1`, `2` for
+// TODO(proof #1217): `live_batches() <= max_live()` (`1` for `threads == 1`, `2` for
 // `threads >= 2`) at every instant across all blocks, and `live_batches() == 0` after `Pool` exits.
 pub(crate) struct V2BatchLimiter {
     gate: Arc<BatchGate>,
@@ -274,7 +274,7 @@ pub(super) struct V2BlockMeta {
 /// Recomputes the full layout from `(&v2_plan.base, scan)` with checked raw overflow count before
 /// `.max(1)` sentinel padding and requires exact structural & flag equality (`has_ovf`, every
 /// tensor offset/size, tile split, pair total, and `d_exp_live`).
-// TODO(rusty-bends-overhaul): rejects any stale/mismatched packed or expanded plan (including
+// TODO(proof #1217): rejects any stale/mismatched packed or expanded plan (including
 // same-W2-total different-W1-tiles and raw 0 vs 1 overflow) before any piece or DMA is emitted.
 pub(super) fn validate_v2_block_and_exp_meta<'b>(
     v2_plan: &V2Fp8WeightsPlan,
@@ -660,7 +660,7 @@ fn run_v2_sync_assembly(
     })
 }
 
-// TODO(rusty-bends-overhaul): each emitted slice stays in the checked V2 layout for both trunk and MTP.
+// TODO(proof #1217): each emitted slice stays in the checked V2 layout for both trunk and MTP.
 pub(super) fn emit_v2_pool(
     v2_plan: &V2PoolUploadDesc,
     scan: &MoeLiveScan,
@@ -983,7 +983,7 @@ pub(super) fn emit_v2_pool(
 /// (`<= 1` batch at `threads == 1`, `<= 2` at `threads >= 2`, across sub-batches and block
 /// boundaries). Validates full plan/scan/overflow consistency before emitting any piece (even
 /// dense) and bounds every subspan strictly inside its target tensor slice.
-// TODO(rusty-bends-overhaul): emitted bytes over `0..v2_plan.total_bytes` are bit-identical to
+// TODO(proof #1217): emitted bytes over `0..v2_plan.total_bytes` are bit-identical to
 // `emit_moe_block_weights_v2(..., 1, ...)` for every `threads >= 1`, including `V2_W2_TAIL_PAIRS`
 // zero tails and FP32 overflow tables; active workers <= `pool.threads()`; retained batches <=
 // `limiter.max_live` across block boundaries; stale/undersized plans emit 0 pieces.

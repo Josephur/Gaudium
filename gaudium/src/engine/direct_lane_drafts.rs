@@ -73,7 +73,7 @@ impl Drafting {
 /// A request goes on from a ring only if that was written for its own first tokens and pictures, and for no
 /// more of them than it has itself: its prompt then writes over all that is not its own. Else its ring
 /// begins with zeros, as for a prompt that is read from the start.
-// TODO(rusty-bends-overhaul): no drafter reads a row that was computed from another request's tokens,
+// TODO(proof #1217): no drafter reads a row that was computed from another request's tokens,
 // whichever way the rows before the prompt came: from memory, a file, a shelf, another lane or this one.
 pub(super) struct Rings(Vec<Ring>);
 
@@ -157,7 +157,7 @@ impl Rings {
 
     /// The steering of lane `lane` changes while its request runs: some rows of its ring are of one dose and
     /// some of another, also if the first comes back. No other request goes on from them.
-    // TODO(rusty-bends-overhaul): a ring whose rows were not all computed under the marks of its record
+    // TODO(proof #1217): a ring whose rows were not all computed under the marks of its record
     // has no record, until the lane's next request writes it.
     pub(super) fn mixes(&mut self, lane: usize) {
         let own = &mut self.0[lane];
@@ -228,7 +228,7 @@ pub(super) fn round_words(at: &[u32], states: &[u32], tokens: &[u32], rows: usiz
 
 /// What lane `lane` of `lanes` read and chose in a drafted step of `rows` rows each, `k` of them drafts:
 /// `raw` begins with the lines of the tokens and ends with the lines of the choices.
-// TODO(rusty-bends-overhaul): a lane's reply holds its own rows alone, its last token and `k` drafts.
+// TODO(proof #1217): a lane's reply holds its own rows alone, its last token and `k` drafts.
 pub(super) fn round_reply(raw: &[u8], lanes: usize, lane: usize, rows: usize, last: i32, k: usize) -> Told<Verified> {
     let choices = raw.len().checked_sub((lanes * rows * 4).next_multiple_of(LINE)).ok_or("a short readback")?;
     let token = |row: usize| word_at(raw, (lane * rows + row) * LINE).map(|x| x as i32);

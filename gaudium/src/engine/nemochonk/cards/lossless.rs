@@ -28,7 +28,7 @@ pub(super) mod trunk;
 
 const BANK: u64 = crate::engine::nemochonk::experts::wide::SRAM_BANK_BUDGET_BYTES;
 
-// TODO(rusty-bends-overhaul): each full-K tile and its tail are 128-column aligned and fit one bank.
+// TODO(proof #1217): each full-K tile and its tail are 128-column aligned and fit one bank.
 fn width(n: u32, k: u32) -> Result<u32, String> {
     if k == 0 || !k.is_multiple_of(128) || n == 0 || !n.is_multiple_of(128) {
         return Err(format!("invalid LBF16 NK [{n},{k}]"));
@@ -42,7 +42,7 @@ fn width(n: u32, k: u32) -> Result<u32, String> {
 
 const SECOND_BANK: u64 = crate::engine::nemochonk::sparse::DSA_SRAM_ARENA_BYTES - MAX_SRAM_BANK_BYTES;
 
-// TODO(rusty-bends-overhaul): score tiles divide a complete score block and fit either bank without splitting K.
+// TODO(proof #1217): score tiles divide a complete score block and fit either bank without splitting K.
 pub(super) fn tile_width(n: u32, k: u32, head: bool) -> Result<u32, String> {
     if !head {
         return width(n, k);
@@ -58,7 +58,7 @@ pub(super) fn tile_width(n: u32, k: u32, head: bool) -> Result<u32, String> {
     Err("no aligned score tile fits SRAM".into())
 }
 
-// TODO(rusty-bends-overhaul): keep both spans inside the allocated sparse arena. Each score tile fits both banks.
+// TODO(proof #1217): keep both spans inside the allocated sparse arena. Each score tile fits both banks.
 fn unpack_banks(sram: Span) -> Result<Lbf16SramPlan, String> {
     let left = MAX_SRAM_BANK_BYTES;
     let right = crate::engine::nemochonk::sparse::DSA_SRAM_ARENA_BYTES
@@ -92,7 +92,7 @@ pub(super) fn head_plan(spec: &NemoChonkSpec, f: &StageFormats) -> Result<HeadWe
     Ok(h)
 }
 
-// TODO(rusty-bends-overhaul): recompute each enclosing slice from its compact children, preserving the raw pool headroom.
+// TODO(proof #1217): recompute each enclosing slice from its compact children, preserving the raw pool headroom.
 fn place(cur: &mut LayoutCursor, s: &mut SpanSlice, bytes: u64) -> Result<(), String> {
     (s.offset, s.bytes) = cur.alloc(bytes)?;
     Ok(())
@@ -244,7 +244,7 @@ pub(super) fn join_bytes(spec: &NemoChonkSpec, f: &StageFormats) -> Result<u64, 
     })
 }
 
-// TODO(rusty-bends-overhaul): bind the full source digest, checkpoint, geometry and ABI to every validated v7 entry.
+// TODO(proof #1217): bind the full source digest, checkpoint, geometry and ABI to every validated v7 entry.
 fn cached(
     dir: &Path,
     checkpoint: &[u8; 32],
@@ -296,7 +296,7 @@ fn cached(
     Ok(mapped)
 }
 
-// TODO(rusty-bends-overhaul): both fresh and mapped entries match the admitted geometry, aligned bytes and active reads.
+// TODO(proof #1217): both fresh and mapped entries match the admitted geometry, aligned bytes and active reads.
 fn check_mapping(m: &MappedLbf16Tiled, n: u32, k: u32, head: bool, audited: Option<(u64, u64)>) -> Result<(), String> {
     let tile = tile_width(n, k, head)?;
     let Some((bytes, reads)) = audited else {
@@ -342,7 +342,7 @@ fn checkpoint(dir: &Path) -> Result<[u8; 32], String> {
 
 pub(super) type Prepared = BTreeMap<String, MappedLbf16Tiled>;
 
-// TODO(rusty-bends-overhaul): admit all selected sources, validate every tile and pin before opening a stage.
+// TODO(proof #1217): admit all selected sources, validate every tile and pin before opening a stage.
 pub(super) fn prepare(f: &StageFormats, spec: &NemoChonkSpec, dir: &Path) -> Result<Prepared, String> {
     let mut entries = vec![];
     if f.lbf16_trunk {
@@ -361,7 +361,7 @@ pub(super) fn prepare_stage(a: &StageArenaPlan, spec: &NemoChonkSpec, dir: &Path
 }
 
 // Borrow single, unpadded matrices directly from the validated shard mapping.
-// TODO(rusty-bends-overhaul): every source byte belongs to the declared tensor, with zero padding only after the last source.
+// TODO(proof #1217): every source byte belongs to the declared tensor, with zero padding only after the last source.
 fn source<'a>(store: &'a SafetensorsStore, e: &trunk::Entry) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     let size = e.tensor.bytes().map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
@@ -460,7 +460,7 @@ fn head_and_drafter<'a>(f: &StageFormats, spec: &'a NemoChonkSpec) -> Result<Vec
     Ok(selected)
 }
 
-// TODO(rusty-bends-overhaul): both the declared matrix and its mapped source contain BF16 words of the same shape.
+// TODO(proof #1217): both the declared matrix and its mapped source contain BF16 words of the same shape.
 fn check_source(store: &SafetensorsStore, t: &TensorSpec) -> Result<(), String> {
     dimensions(t)?;
     let meta = store.get(&t.name).map_err(|e| e.to_string())?;

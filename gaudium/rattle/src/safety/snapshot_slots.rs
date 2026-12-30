@@ -1,4 +1,4 @@
-//! The slot decisions of `gaudium_base::verified`, as `rt/src/safety/snapshot_slots.rt` makes them.
+//! The slot decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_slots.rt` makes them.
 use super::Num;
 
 /// A slot of expert weights as the library numbers it: 0 free, 1 filling, 2 loaded, 3 ready, 4 retiring, 5 retiring

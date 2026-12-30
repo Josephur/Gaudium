@@ -26,7 +26,7 @@ pub use super::resize::resize_rgb;
 
 /// A thin strip's short side is raised to one factor, which can lift the area over the budget
 /// again: its long side then ends at the budget.
-// TODO(rusty-bends-overhaul): the area is <= max(max_pixels, factor^2), and a size already within
+// TODO(proof #1217): the area is <= max(max_pixels, factor^2), and a size already within
 // the budget is unchanged.
 fn bound_strip(h: f64, w: f64, f: f64, max_pixels: f64) -> (f64, f64) {
     if h * w <= max_pixels {
@@ -133,7 +133,7 @@ pub struct PreparedImage {
     pub pixels: Vec<u16>,
 }
 
-// TODO(rusty-bends-overhaul): only a complete patch grid at the configured
+// TODO(proof #1217): only a complete patch grid at the configured
 // merge factor can fit the remaining image budget. Check before allocating.
 pub(crate) fn checked_direct_image(vs: &VisionSpec, im: &PreparedImage, left: &mut usize) -> std::io::Result<usize> {
     let bad = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);

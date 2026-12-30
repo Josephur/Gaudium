@@ -59,7 +59,7 @@ impl LiveReporter {
     }
 
     /// The owner's busy count includes this lane. A lane view may already include it too.
-    // TODO(rusty-bends-overhaul): admissions and snapshots assign the same absolute count.
+    // TODO(proof #1217): admissions and snapshots assign the same absolute count.
     pub fn begin_lane(&self, lane: usize, prompt: u64, method: &str, running: usize) {
         let Some(s) = &self.shared else { return };
         let alone = running == 1;
@@ -95,7 +95,7 @@ impl LiveReporter {
     }
 
     /// Workers without a lane view publish the count after removing the request.
-    // TODO(rusty-bends-overhaul): only the last release ends the session and closes its counters.
+    // TODO(proof #1217): only the last release ends the session and closes its counters.
     pub fn end_lane(&self, lane: usize, remaining: usize, outcome: &str) {
         if remaining == 0 {
             self.end_request_with(outcome);
@@ -160,7 +160,7 @@ impl LiveReporter {
     }
 
     /// What the card ran since the last step decoded nothing: the next step begins here.
-    // TODO(rusty-bends-overhaul): a step's time and its parts begin at the same moment.
+    // TODO(proof #1217): a step's time and its parts begin at the same moment.
     pub fn no_step(&self) {
         let Some(s) = &self.shared else { return };
         let mut st = s.state.lock().unwrap();

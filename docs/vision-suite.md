@@ -5,7 +5,7 @@ the engine's own non-speculative K=0 run, greedy and sampled with the same seed,
 answer the picture correctly. `gaudium --vision-suite` checks exactly that on the card, for every
 model and method listed in a suite file. A drafter is served beside a model's vision tower only
 once the suite has passed for that pairing (the table `vis_drafter_ok` in
-`gaudium/verified/vision_budget.bend`; any other pairing is served text only).
+`gaudium/decisions/src/vision_budget.rs`; any other pairing is served text only).
 
 ## What one row checks
 
@@ -43,7 +43,7 @@ before the colors appeared. The shorter run matched the first 48 IDs on
 both the deployed and Reports MME images. The prompts, expected words and
 identity checks are shared with the other rows.
 
-The verdict itself is verified code (`gaudium/verified/vision_suite.bend`): no fork passes a
+The verdict itself is verified code (`gaudium/decisions/src/vision_suite.rs`): no fork passes a
 default method, an untraced fork or a missing report never passes, a diverged run passes an
 opt-in method only when its replay completed, traced the first divergence and found only ties,
 a method is opt-in only when the suite file marks it and its options select an opt-in form, no

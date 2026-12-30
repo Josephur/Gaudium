@@ -104,7 +104,7 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   of each FP8 code. Another type is refused at load. (The firmware also reads packed 8-bit rows; Direct does not
   offer them to it.)
 - **Lanes.** With `--parallel` above 1 the summary table is split evenly between the lanes: lane `j` owns
-  chunks `j*per .. (j+1)*per` (`rd_lane_chunk` in `verified/insight_taps.bend`), the chunk size is chosen so
+  chunks `j*per .. (j+1)*per` (`rd_lane_chunk` in `gaudium/decisions/src/insight_taps.rs`), the chunk size is chosen so
   that one lane's context fits in its share, and a lane's scores are read only from its own chunks. A lane's
   summaries are never mixed with another's, and a readout reaches only the request of the lane whose buffers
   the core read.
@@ -114,7 +114,7 @@ the hottest in one step, and fell behind the first chunks of the context as the 
 - **Where it runs.** On every model family, with every drafter: each describes its step tensors for the shared tap
   layer (`src/engine/insight/`), and `tests/tap_contract.rs` fails for one that does not. A model that cannot take
   it (a layer, head shape, K/V type or context the firmware does not take) is never served with it silently
-  missing (`it_use` in `verified/insight_taps.bend`):
+  missing (`it_use` in `gaudium/decisions/src/insight_taps.rs`):
   - on a server of several models it loads with the radar off, and `/props` for that model says why
     (below); the Web UI shows the reason in place of the panel;
   - a process that serves that model alone (`--generate`, or a server of one model) refuses the load with
@@ -336,11 +336,11 @@ per set.
 
 ## What is verified
 
-`verified/radar.bend`: which chunk size is taken (`rd_chunk_ok`: it divides the cache chunk, one summary holds
+`gaudium/decisions/src/radar.rs`: which chunk size is taken (`rd_chunk_ok`: it divides the cache chunk, one summary holds
 its positions, the context needs no more summaries than the core keeps), how many chunks cover a run of
 positions and how many are whole inside it (`rd_chunks_for`, `rd_ready`), where a chunk's rows lie in the key
 cache (`rd_per`, `rd_kv_chunk`, `rd_row0`, with `kv_batch_off` and `kv_range_inside`), and which summaries are
-kept for the next request (`rd_keep`). With `verified/nic_core.bend`: the cutting at address-window ends, the
+kept for the next request (`rd_keep`). With `gaudium/decisions/src/nic_core.rs`: the cutting at address-window ends, the
 summary rows, the query rows, where a buffer is placed in the room planned for it so that it lies in one
 window (`nc_window_room`, `nc_window_place`: never outside the room; `nc_in_window`, checked at load), which
 of a tapped tensor's buffers a launch writes (`nc_tap_slot`,

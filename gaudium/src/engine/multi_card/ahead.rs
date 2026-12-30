@@ -13,7 +13,7 @@ impl Ahead {
     /// The command to prepare now, if any. `step` and `tile` are the next of their kind whose input
     /// is not here yet. While a step waits no tile is prepared: that can take a second, and the
     /// input of the step may arrive at any moment.
-    // TODO(rusty-bends-overhaul): every sequence number is returned at most once while it stays at
+    // TODO(proof #1217): every sequence number is returned at most once while it stays at
     // the front, a tile is never returned beside a waiting step, and only commands that carry a
     // sequence number are returned.
     pub(super) fn pick<'a>(

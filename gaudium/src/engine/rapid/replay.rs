@@ -28,7 +28,7 @@ impl Cluster {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a joined run can start only after every expected opener confirms a matching rank, slice and allocation.
+    // TODO(proof #1217): a joined run can start only after every expected opener confirms a matching rank, slice and allocation.
     pub(super) fn verify(
         &mut self,
         pcis: &[String],
@@ -78,7 +78,7 @@ impl Cluster {
         Ok(settings)
     }
 
-    // TODO(rusty-bends-overhaul): no work follows a missing, stale or partial acknowledgement from any group member.
+    // TODO(proof #1217): no work follows a missing, stale or partial acknowledgement from any group member.
     fn exchange(&mut self, operation: &str) -> Result<Vec<(String, Vec<f32>)>, String> {
         if !self.cards.is_healthy() || self.pids.len() != self.cards.members.len() {
             return Err("incomplete worker group".into());
@@ -191,7 +191,7 @@ impl Cluster {
 
     // Use the same per-card command pump as the runtime. A slot returns
     // only once every stage has replied, even with overlapping borders.
-    // TODO(rusty-bends-overhaul): a switch or snapshot cannot overtake a tile or its acknowledgement on any worker.
+    // TODO(proof #1217): a switch or snapshot cannot overtake a tile or its acknowledgement on any worker.
     fn pipeline(&mut self, s: &Session, t: &Trial, tokens: &[i32]) -> Result<Output, String> {
         use std::sync::mpsc;
         let tiles = tokens.len() / t.tile;
@@ -835,7 +835,7 @@ impl Walks {
 /// it, or with windows the blocks around every depth of the ladder, and the control repeats
 /// its own after it. With windows the control also replays them once before the first
 /// candidate, in a candidate's order.
-// TODO(rusty-bends-overhaul): no candidate replays before the control's own replay has shown that all of them fit the lease.
+// TODO(proof #1217): no candidate replays before the control's own replay has shown that all of them fit the lease.
 fn stream(s: &mut Session, b: &mut Cluster, n: usize, batch: &Batch) -> Result<bool, String> {
     let begun = Instant::now();
     let Batch {
@@ -898,7 +898,7 @@ fn stream(s: &mut Session, b: &mut Cluster, n: usize, batch: &Batch) -> Result<b
 }
 
 /// Measure one round. False means its candidates do not fit the lease, so none was measured.
-// TODO(rusty-bends-overhaul): no candidate starts before the round's own control has shown that the whole round fits.
+// TODO(proof #1217): no candidate starts before the round's own control has shown that the whole round fits.
 pub(super) fn round(
     s: &mut Session,
     b: &mut Cluster,

@@ -48,7 +48,7 @@ pub fn kept_site(suffix: &str) -> Option<&'static str> {
 }
 
 /// Is matrix `name` (`L3_W_o`) one of those whose site is in `sites`?
-// TODO(rusty-bends-overhaul): every FP8 matrix has exactly one such site.
+// TODO(proof #1217): every FP8 matrix has exactly one such site.
 pub fn kept_in_bf16(sites: &BTreeSet<String>, name: &str) -> bool {
     !sites.is_empty()
         && matches!(split_layer_name(name), Some((Some(l), s)) if kept_site(s).is_some_and(|k| sites.contains(&format!("L{l}_{k}"))))
@@ -68,7 +68,7 @@ pub fn fp8_eff_site(matrix_suffix: &str) -> Option<&'static str> {
 /// Select the V2 dense slot for a complete FP8-143 descriptor with BF16 output.
 /// Relative to bias 7 on each input, the product scales by 2^(14 - a - b).
 /// The caller must also audit the recipe and the next static register reload.
-// TODO(rusty-bends-overhaul): One bias represents every channel exactly or the scale op stays.
+// TODO(proof #1217): One bias represents every channel exactly or the scale op stays.
 pub fn dense_bias_slot(sa: f32, sb: &[f32]) -> Option<G2cfMmeSlotV2> {
     fn exponent(x: f32) -> Option<i32> {
         (x.is_normal() && x > 0.0 && x.to_bits() & 0x7f_ffff == 0)

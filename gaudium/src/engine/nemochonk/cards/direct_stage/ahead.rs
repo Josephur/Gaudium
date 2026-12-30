@@ -10,7 +10,7 @@ use crate::engine::multi_card::worker::WorkerCmd;
 
 /// What a worker hears of a preparation ahead. The run of the same command prepares again whatever only failed
 /// here, and reports it. A program that stayed on the card it never meets again.
-// TODO(rusty-bends-overhaul): no command runs behind a release that failed in a preparation ahead.
+// TODO(proof #1217): no command runs behind a release that failed in a preparation ahead.
 pub(super) fn told(prepared: Result<(), String>) -> Result<(), String> {
     prepared.or_else(|e| if left_something(&e) { Err(e) } else { Ok(()) })
 }
@@ -35,7 +35,7 @@ pub(super) fn wanted_by_env() -> bool {
 impl DirectStageBackend {
     /// Fills the program caches with what `cmd` will look up there. It takes the keys from the
     /// functions the run takes them from, launches nothing and changes no lane.
-    // TODO(rusty-bends-overhaul): between the last command of a lane and its next one,
+    // TODO(proof #1217): between the last command of a lane and its next one,
     // `prepare_waiting` leaves `lane_states`, the borders and the state of every lane as they were,
     // and every key it prepares is the key the run of `cmd` asks for.
     pub(super) fn prepare_waiting(&mut self, cmd: &WorkerCmd) -> Result<(), String> {
@@ -139,7 +139,7 @@ impl DirectStageBackend {
         // Under GAUDIUM_NEMO_PREFILL_POOL_PIN=1, throttle prepare_ahead whenever preparing the
         // next prefill bucket cannot fit by dropping only stale/unpinned prefill_cache entries
         // (never evicting wide_moe_cache or decode_cache speculatively).
-        // TODO(rusty-bends-overhaul): throttled prepare_ahead returns Ok(()) without touching
+        // TODO(proof #1217): throttled prepare_ahead returns Ok(()) without touching
         // wide_moe_cache or decode_cache whenever free_pages < target_free after prefill-only reclaim.
         let one_moe_min_free = if self.prefill_pool_pin {
             let budget = self.stage_prefill_pool_budget(key.sub_rows, key.ctx_bucket)?;

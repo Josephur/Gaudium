@@ -143,7 +143,7 @@ its reset: the scheduler zeroes a set's counters one after another, so a sample 
 it. A frame whose counters were seen going to zero one after another is marked (amber in the Web UI); its
 counts are the launch's, not the half-reset ones.
 
-What is verified (`verified/flight_waterfall.bend`): the machine (`fw_sm3_step`: an active launch never
+What is verified (`gaudium/decisions/src/flight_waterfall.rs`): the machine (`fw_sm3_step`: an active launch never
 loses its highest counts, a counter that goes down starts the reset and commits nothing, the frame is
 committed with the held counts once all three are back at zero, a clean zero commits at once) and the
 ring's cursor (`fw_wf_pending`, `fw_wf_oldest`, `fw_wf_drain_next`: a reader never gets more than the ring

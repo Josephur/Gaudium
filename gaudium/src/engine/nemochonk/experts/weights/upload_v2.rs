@@ -162,7 +162,7 @@ pub(crate) fn upload_mtp_v2_with_threads(
     threads: usize,
 ) -> Result<V2UploadStats, String> {
     let plan = &v2_plan.base;
-    // TODO(rusty-bends-overhaul): MTP layer index, scan count, and upload extent agree before any DMA.
+    // TODO(proof #1217): MTP layer index, scan count, and upload extent agree before any DMA.
     if layer.layer_idx != plan.layer_idx
         || scan.block_idx != plan.layer_idx
         || scan.experts.len() != plan.num_experts as usize

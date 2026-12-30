@@ -45,7 +45,7 @@ const ROUTE_SPACE: u64 = WIDTH as u64 * 64 * 4;
 
 // TPC publishers write only their own 16-word intervals. The intervening
 // stock WDs must see zero even when SCAL reuses a previous allocation.
-// TODO(rusty-bends-overhaul): Each body and parity starts with a fully
+// TODO(proof #1217): Each body and parity starts with a fully
 // cleared route span before any of its commands can be prepared.
 fn initialize_routes(
     bytes: u64,
@@ -128,7 +128,7 @@ enum Work {
     },
 }
 
-// TODO(rusty-bends-overhaul): The full projection is one checked product.
+// TODO(proof #1217): The full projection is one checked product.
 // Only the final WD stores C and signals. Both consume passthrough slots.
 fn dense(product: Gemm) -> Result<Operation> {
     if product.tile_count() == 1 {
@@ -308,7 +308,7 @@ impl<'a> Graph<'a> {
         )
     }
 
-    // TODO(rusty-bends-overhaul): Verify all 16 routed views, including the
+    // TODO(proof #1217): Verify all 16 routed views, including the
     // slot order shared by the two complete matrices and the TPC publisher.
     fn routed(&self, layer: usize, down: bool, routes: Span) -> Result<Work> {
         let (op, k, n, input, bank, output, offset) = if down {
@@ -365,12 +365,12 @@ impl<'a> Graph<'a> {
         self.lower(group, end, odd, storage, false)
     }
 
-    // TODO(rusty-bends-overhaul): The firmware cursor advances once per WD,
+    // TODO(proof #1217): The firmware cursor advances once per WD,
     // including both halves of a paired reduction. Every publisher writes
     // exactly the next 16 route words. All other words remain zero.
     // Lower consecutive groups as one program. Only a span that starts at
     // the first body can continue into the head.
-    // TODO(rusty-bends-overhaul): A joined span keeps the node order, route
+    // TODO(proof #1217): A joined span keeps the node order, route
     // cursor and publications of its groups lowered one after another.
     fn lower(
         &self,
@@ -497,7 +497,7 @@ fn route_bytes(group: usize, end: usize) -> u64 {
 /// the next consumer. Keep TPC and Compact operations as individual steps
 /// so the routing publication and its two trains stay ordered. The SDK
 /// validates every read against the full set of overlapping producers.
-/// TODO(rusty-bends-overhaul): Each contiguous matrix group has disjoint
+/// TODO(proof #1217): Each contiguous matrix group has disjoint
 /// writes and no internal data dependencies, including through reshapes.
 fn dependencies(ops: &[Work]) -> Vec<Vec<usize>> {
     let matrix = |op: &Work| matches!(op, Work::Dense(_) | Work::Parallel(..) | Work::Fp32(_));
@@ -513,7 +513,7 @@ fn dependencies(ops: &[Work]) -> Vec<Vec<usize>> {
 
 // The SDK also checks the live stream depth. The qualified 128-slot
 // stream must retain one free credit, even at an interior boundary.
-// TODO(rusty-bends-overhaul): Nonempty windows account for every graph
+// TODO(proof #1217): Nonempty windows account for every graph
 // increment exactly once. A cursor reset is outside the graph.
 fn valid_windows(windows: &[u32], total: u32) -> bool {
     !windows.is_empty()
@@ -521,7 +521,7 @@ fn valid_windows(windows: &[u32], total: u32) -> bool {
         && windows.iter().try_fold(0u32, |acc, &n| acc.checked_add(n)) == Some(total)
 }
 
-// TODO(rusty-bends-overhaul): Each pair belongs to a single router in
+// TODO(proof #1217): Each pair belongs to a single router in
 // layer order, with no intervening passthrough slots in its 64 bytes.
 fn observer_planes(storage: Span, ops: &[Work]) -> Result<Vec<Span>> {
     let mut slots = ops.iter().filter_map(|op| match op {
@@ -576,7 +576,7 @@ impl Programs {
         self.token.is_some()
     }
 
-    // TODO(rusty-bends-overhaul): Each group reads an immutable
+    // TODO(proof #1217): Each group reads an immutable
     // parity and writes its complement. Only a completely drained step swaps.
     pub(super) fn prepare(
         g: Graph<'_>,

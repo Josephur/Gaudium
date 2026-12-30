@@ -15,7 +15,7 @@ use g2cf_mme_desc::{BLayout, Input};
 // The output descriptor reserves a whole bank for the SDK's ordered reuse
 // check. Its pitch remains 512 words. The kernel's cyclic loop is bounded by
 // the input rows and scalar counts. No consumer may read the unused suffix.
-// TODO(rusty-bends-overhaul): the live prefix meets the original kernel contract and cannot overrun the reserved SRAM.
+// TODO(proof #1217): the live prefix meets the original kernel contract and cannot overrun the reserved SRAM.
 fn validate_bank(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [e4, low, lut, esc, out] = t else {
         return Err(PacketError::Job);
@@ -64,7 +64,7 @@ fn extend(after: &mut Vec<usize>, more: &[usize]) {
     }
 }
 
-// TODO(rusty-bends-overhaul): every 256-row chunk contains consecutive column panels, including the shorter final rows and columns.
+// TODO(proof #1217): every 256-row chunk contains consecutive column panels, including the shorter final rows and columns.
 fn panel_offset(row: u32, n: u32, rows: u32, column: u32) -> u64 {
     u64::from(row) * u64::from(n) + u64::from(rows) * u64::from(column)
 }
@@ -82,7 +82,7 @@ impl Packed {
         self.lower(l, base, group, None)
     }
 
-    // TODO(rusty-bends-overhaul): all products keep complete K, every original dependency reaches its new consumers, and both kinds of unpack wait on the last readers.
+    // TODO(proof #1217): all products keep complete K, every original dependency reaches its new consumers, and both kinds of unpack wait on the last readers.
     pub(in crate::engine::nemochonk::cards) fn lower(
         &self,
         launcher: &dyn PinnedLauncher,
@@ -271,7 +271,7 @@ impl Packed {
                         after: std::mem::take(&mut readers[slot]),
                     });
                     tails[slot].clear();
-                    // TODO(rusty-bends-overhaul): every panel keeps all K and partitions its C slice into the original row chunks.
+                    // TODO(proof #1217): every panel keeps all K and partitions its C slice into the original row chunks.
                     for row in (0..m).step_by(256) {
                         let rows = (m - row).min(256);
                         let x = x

@@ -51,7 +51,7 @@ pub(in crate::engine::nemochonk::cards) fn push_dsa_step(
 /// [`dsa_dag_predecessors`], attaching `entry_deps` to every root step and returning the
 /// sink node indices (nodes with no later consumer inside `steps`).
 /// `made` names memory that earlier nodes fill: a step that reads it waits for its node.
-// TODO(rusty-bends-overhaul): a step that reads a span of `made` always waits for the node that fills it.
+// TODO(proof #1217): a step that reads a span of `made` always waits for the node that fills it.
 ///
 /// Unlocks MME/TPC overlap inside two-stage indexer scans (`MME(b+1) || score/sel1/pack1(b)`),
 /// parallel indexer projections (`layernorm+wq_b || wk || weights_proj`), and concurrent attention
@@ -251,7 +251,7 @@ pub(in crate::engine::nemochonk::cards) fn decode_indexer_scan(
         let s_cand_pos = sc.take(geom.topk, n_chunks * rows, 4)?;
         let ng2 = bitmap_groups(n_chunks * geom.topk);
         let s_bm2 = sc.take(64, ng2 * rows, 4)?;
-        // TODO(rusty-bends-overhaul): prove `raw_alt` is only allocated when `decode_idx_fastpath`
+        // TODO(proof #1217): prove `raw_alt` is only allocated when `decode_idx_fastpath`
         // is enabled, `n_batches >= 2`, and `sc.remaining_bytes()` covers `raw_bytes + 4 MiB`
         // downstream headroom so ping-pong never triggers a stage scratch overflow.
         let raw_bytes = u64::from(batch_keys)

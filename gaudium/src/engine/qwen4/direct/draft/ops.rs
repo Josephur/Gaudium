@@ -205,7 +205,7 @@ pub(in crate::engine::qwen4::direct) fn launch(
 
 /// Every kernel of the plan in order: its launch, or `None` for one of
 /// Gaudium's own drafter kernels.
-// TODO(rusty-bends-overhaul): No product and no kernel of the section reads an output its program does not write, and each such output is scratch.
+// TODO(proof #1217): No product and no kernel of the section reads an output its program does not write, and each such output is scratch.
 pub(in crate::engine::qwen4::direct) fn section(
     plan: &DraftPlan,
 ) -> Result<Vec<Option<Launch>>, String> {
@@ -276,7 +276,7 @@ fn flat(kernel: &Kernel, elements: u64) -> Vec<View> {
         .collect()
 }
 
-// TODO(rusty-bends-overhaul): A flat view is taken only when every operand has the graph's shape of the output, BF16 elements and the program's element count, so no operand is broadcast.
+// TODO(proof #1217): A flat view is taken only when every operand has the graph's shape of the output, BF16 elements and the program's element count, so no operand is broadcast.
 fn elementwise(kernel: &Kernel, inputs: usize, elements: u64) -> Result<(), String> {
     let [out] = kernel.outputs.as_slice() else {
         return Err(refuse(kernel, "one output is expected"));
@@ -300,7 +300,7 @@ fn elementwise(kernel: &Kernel, inputs: usize, elements: u64) -> Result<(), Stri
 
 type Lowered = (Program, Vec<View>, Vec<String>);
 
-// TODO(rusty-bends-overhaul): The five parts and the sum have 2048 T elements, and 16 T points of 128 elements cover them once.
+// TODO(proof #1217): The five parts and the sum have 2048 T elements, and 16 T points of 128 elements cover them once.
 fn fold_sum(kernel: &Kernel, rows: u64) -> Result<Lowered, String> {
     let shape = [HIDDEN, rows];
     let [out] = kernel.outputs.as_slice() else {
@@ -343,7 +343,7 @@ fn fold_sum(kernel: &Kernel, rows: u64) -> Result<Lowered, String> {
 // Gaudium's row norm: FP32 sums, one reciprocal square root per row and one
 // rounding. One point is one row, so a row has one result whatever the pass
 // width. The graph's second output is not produced.
-// TODO(rusty-bends-overhaul): R points read and write R whole rows of 2048 channels, and the scalar is the node's epsilon.
+// TODO(proof #1217): R points read and write R whole rows of 2048 channels, and the scalar is the node's epsilon.
 fn norm(kernel: &Kernel) -> Result<Lowered, String> {
     let ([x, w], [y, reciprocals]) = (kernel.inputs.as_slice(), kernel.outputs.as_slice()) else {
         return Err(refuse(
@@ -390,7 +390,7 @@ fn norm(kernel: &Kernel) -> Result<Lowered, String> {
     Ok((program, views, vec![reciprocals.name.clone()]))
 }
 
-// TODO(rusty-bends-overhaul): Eight points copy eight whole rows of the table, and a token outside the table reads nothing.
+// TODO(proof #1217): Eight points copy eight whole rows of the table, and a token outside the table reads nothing.
 fn embed(kernel: &Kernel) -> Result<Lowered, String> {
     let ([table, ids], [rows]) = (kernel.inputs.as_slice(), kernel.outputs.as_slice()) else {
         return Err(refuse(kernel, "a table, tokens and rows are expected"));
@@ -419,7 +419,7 @@ fn embed(kernel: &Kernel) -> Result<Lowered, String> {
     Ok((program, views, vec![]))
 }
 
-// TODO(rusty-bends-overhaul): 128 points map 128 candidates, and a row outside the 98304-row table reads nothing.
+// TODO(proof #1217): 128 points map 128 candidates, and a row outside the 98304-row table reads nothing.
 fn draft_vocabulary(kernel: &Kernel) -> Result<Lowered, String> {
     let ([table, rows], [ids]) = (kernel.inputs.as_slice(), kernel.outputs.as_slice()) else {
         return Err(refuse(kernel, "a table, rows and tokens are expected"));
@@ -448,7 +448,7 @@ fn draft_vocabulary(kernel: &Kernel) -> Result<Lowered, String> {
     Ok((program, views, vec![]))
 }
 
-// TODO(rusty-bends-overhaul): 32 points read 4096 BF16 elements and write 4096 FP32 elements, each from its own position.
+// TODO(proof #1217): 32 points read 4096 BF16 elements and write 4096 FP32 elements, each from its own position.
 fn cast(kernel: &Kernel) -> Result<Lowered, String> {
     let ([x], [y]) = (kernel.inputs.as_slice(), kernel.outputs.as_slice()) else {
         return Err(refuse(kernel, "one input and one output are expected"));

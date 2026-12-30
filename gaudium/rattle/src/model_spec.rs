@@ -228,7 +228,7 @@ pub struct Spec<'a> {
 
 impl<'a> Spec<'a> {
     /// A text model with more than `max_layers` layers is refused before a list of them is counted or written.
-    // TODO(rusty-bends-overhaul): no more of the three buffers is read than the library counted and had room for.
+    // TODO(proof #1217): no more of the three buffers is read than the library counted and had room for.
     pub fn of(json: &'a str, max_layers: u64) -> Result<Self, Wrong> {
         let input = Text::Checked(json);
         let mut nodes = Vec::<Node>::with_capacity(json.len() / 4 + 8);

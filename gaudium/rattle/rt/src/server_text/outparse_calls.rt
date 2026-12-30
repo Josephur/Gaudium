@@ -59,7 +59,7 @@ fn to_close(tb: &[u8], close: &[u8]) -> Step {
 }
 
 /// `<function=NAME><parameter=P>VALUE</parameter>...</function>`, or a JSON object, up to `close`. `state` is `Ts`.
-// TODO(rusty-bends-overhaul): `at + n` and `cut` lie in the text, between two characters.
+// TODO(proof #1217): `at + n` and `cut` lie in the text, between two characters.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reply_params(tb: &[u8], state: u8, last: bool, close: &[u8], out: &mut Step) {
     *out = match state {
@@ -145,7 +145,7 @@ fn width(c: u8) -> usize {
 
 /// `NAME{key:value,...}` up to `close`, with strings between `open_str` and `close_str`. `state` is `Cs`, and
 /// `in_array` says what the innermost open container is.
-// TODO(rusty-bends-overhaul): `at + n` and `cut` lie in the text, between two characters.
+// TODO(proof #1217): `at + n` and `cut` lie in the text, between two characters.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reply_call(tb: &[u8], state: u8, in_array: bool, last: bool, open_str: &[u8], close_str: &[u8], close: &[u8], out: &mut Step) {
     let k = blanks(tb);
@@ -259,7 +259,7 @@ pub struct Balance {
 }
 
 /// `NAME[ARGS]{...}`: the name up to `sep`, and then (`json`) the object up to the brace that closes it.
-// TODO(rusty-bends-overhaul): END is the brace that closes the first one, with none in a string counted.
+// TODO(proof #1217): END is the brace that closes the first one, with none in a string counted.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reply_args(tb: &[u8], json: bool, last: bool, sep: &[u8], b: &mut Balance, out: &mut Step) {
     if !json {

@@ -63,7 +63,7 @@ const SECOND: [(&str, u64); 4] = [("conv_group_size", 16), ("conv_kernel_size", 
 impl G4DFlash {
     /// Reads either published form: the drafter's own fields with a `dflash_config`, or a speculators
     /// file, whose decoder is in `transformer_layer_config`.
-    // TODO(rusty-bends-overhaul): an accepted drafter has whole heads over its kv heads, layers of the two
+    // TODO(proof #1217): an accepted drafter has whole heads over its kv heads, layers of the two
     // known kinds and only the convolutions and tables its kernels are written for.
     pub fn from_config_json(dir: &Path, text: &str) -> Result<Self, String> {
         let bad = |what: &str| format!("block drafter {}: {what}", dir.display());

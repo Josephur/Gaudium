@@ -1,10 +1,10 @@
-//! Rust Shell wrappers for the A2UI negotiation decisions of `verified/a2ui.bend`.
+//! Wrappers for the A2UI negotiation decisions of `gaudium/decisions/src/a2ui.rs`.
 //!
 //! Whether a request gets the A2UI instructions, where they go in the conversation and how many
-//! catalog identifiers are compared all delegate to the verified core; nothing here decides.
+//! catalog identifiers are compared all delegate to the decision crate; nothing here decides.
 
-pub use crate::verified::{A2uiDecision, A2uiPlace};
-use crate::verified::{
+pub use crate::decisions::{A2uiDecision, A2uiPlace};
+use crate::decisions::{
     a2ui_decide, a2ui_ids_scanned, a2ui_injects, a2ui_msg_count, a2ui_notes, a2ui_place,
     a2ui_prompt_loads, a2ui_prompt_pick, a2ui_prompt_size_ok, a2ui_prompt_warns, a2ui_refuses,
     A2PromptPick,
@@ -56,7 +56,7 @@ pub fn ids_scanned(listed: usize, limit: usize) -> usize {
     a2ui_ids_scanned(listed as u64, limit as u64) as usize
 }
 
-/// What a look at the instructions file does (`verified/a2ui.bend` section 5).
+/// What a look at the instructions file does (`gaudium/decisions/src/a2ui.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptPick(A2PromptPick);
 

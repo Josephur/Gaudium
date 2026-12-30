@@ -16,7 +16,7 @@ const SCALE: f32 = 1.4;
 /// The tokens expected of a step of one row, of two, and so on.
 pub(super) type Expected = [f64; STEPS + 1];
 
-// TODO(rusty-bends-overhaul): the walk starts with the anchor, follows the
+// TODO(proof #1217): the walk starts with the anchor, follows the
 // first maximum at each edge, and only selects an available verify width.
 // The budget clips expected emissions, never the target's acceptance test.
 pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
@@ -25,7 +25,7 @@ pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
 
 /// [`choose`], and the tokens a step of any rows is expected to give. A score that is not finite ends the
 /// walk: nothing is expected of the drafts from there on, and the reply goes on.
-// TODO(rusty-bends-overhaul): no score of a drafter ends a request, and a table without a finite first
+// TODO(proof #1217): no score of a drafter ends a request, and a table without a finite first
 // edge asks for the smallest step.
 pub(super) fn expect(bytes: &[u8], left: usize) -> Result<(usize, Expected)> {
     if bytes.len() != TABLE * 4 || left == 0 {
