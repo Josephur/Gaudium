@@ -13,6 +13,27 @@ gaudium --no-comm-layer --doctor    # single-card mode without HCCL/RDMA verbs
 `gaudium --doctor` exits `0` when all checks pass, `2` when advisory warnings are reported, and
 `1` when a wedged `D`-state holder blocks opening `/dev/accel/accel*`.
 
+### A first test of the card, without a model
+
+```bash
+gaudium --own-card-lock --doctor --on-card build/kernels
+```
+
+After the checks above this opens the card the way the engines do and calculates once: the matrix engines multiply
+256 rows of BF16 numbers with a matrix of 1,024 columns into FP32 scores, and one of the engine's own kernels rounds them
+to BF16 and picks the largest score of each row on the TPC cores. It does so twice with different numbers and compares every
+FP32 score, every rounded score and every pick with the host's, bit for bit. Leave out `--own-card-lock` where a card queue hands out the card.
+
+| A pass shows | A pass does not show |
+|---|---|
+| The driver opens the card, and the stock firmware takes work | The speed of the card |
+| The one kernel it uses, `direct_f32_rows_gaudi2.o`, belongs to this version, and the TPC cores run it | The other kernels of the folder: a load checks those it needs |
+| The matrix engines and the TPC cores work one behind the other | Every engine and core at full load |
+| Copies to the card and back arrive whole | All of the card's memory: it uses under 4 MiB |
+| The card closes again cleanly | Links to other cards, NIC firmware (`--nic-selftest`), or that a model fits: its load tells that |
+
+It exits `1` when the calculation fails, or before it opens the card when the checks above block the open.
+
 ---
 
 ## 1. Kernel 6.8+ Requires `iommu=pt` (Identity IOMMU Domain)

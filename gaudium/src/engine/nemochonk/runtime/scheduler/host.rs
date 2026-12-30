@@ -22,17 +22,21 @@ use writeback::Writer;
 
 use super::*;
 use crate::cache_ram::{digest128, EngineId, HostCache, SharedCache};
+use crate::engine::multi_card::telemetry::ExportProgress;
 use crate::engine::multi_card::worker::{PrefixData, PrefixOp, PrefixPart, PREFIX_CHUNK};
 use crate::engine::nemochonk::cards::stage_loader::StageFormats;
 use crate::engine::shared::prefix_cache::FileStats;
 use crate::engine::shared::tier_report::{Tier, TierFacts, TierReport};
+use crate::live_report::LiveReporter;
 use crate::prompt_store::{Config, Key, Store};
 use crate::synapse::recipe_cache::Sha256;
 use std::sync::Arc;
+use std::time::Duration;
 
 // One request in flight. Account for the pump's command, socket input, reply and
 // worker copy. The device session already owns the pinned transfer buffers.
 const STAGING: u64 = 4 * PREFIX_CHUNK as u64;
+const PREFIX_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Host {
@@ -181,9 +185,51 @@ pub(super) struct Link<'a> {
     pub stages: &'a [mpsc::Sender<Microbatch>],
     pub next: &'a mut u64,
     pub lane: usize,
+    export: Option<PostReplyExport<'a>>,
 }
 
-impl Link<'_> {
+struct PostReplyExport<'a> {
+    live: &'a LiveReporter,
+    progress: Option<ExportProgress>,
+}
+
+impl<'a> Link<'a> {
+    pub(super) fn new(stages: &'a [mpsc::Sender<Microbatch>], next: &'a mut u64, lane: usize) -> Self {
+        Self { stages, next, lane, export: None }
+    }
+
+    pub(super) fn report_export(mut self, live: &'a LiveReporter) -> Self {
+        self.export = Some(PostReplyExport { live, progress: None });
+        self
+    }
+
+    fn export_note(&self, note: LaneNote) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        for stage in self.stages {
+            stage.send(Microbatch::Host {
+                cmd: Box::new(WorkerCmd::LaneNote { lane: self.lane, note }),
+                reply: reply.clone(),
+            }).map_err(|_| "stage stopped during checkpoint export notification")?;
+        }
+        drop(reply);
+        for _ in self.stages {
+            if !matches!(rx.recv_timeout(PREFIX_TIMEOUT),
+                Ok(WorkerReply::LaneNoted { lane, .. }) if lane == self.lane)
+            {
+                return Err("stage did not acknowledge checkpoint export notification".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_export(&mut self) -> Result<(), String> {
+        if let Some(export) = self.export.take().filter(|e| e.progress.is_some()) {
+            self.export_note(LaneNote::ExportEnd)?;
+            ExportProgress::end(export.live);
+        }
+        Ok(())
+    }
+
     fn exchange(
         &mut self,
         rank: usize,
@@ -192,6 +238,13 @@ impl Link<'_> {
         valid: usize,
         op: PrefixOp,
     ) -> Result<PrefixData, String> {
+        let reading = op.reads_frame();
+        if reading && self.export.as_ref().is_some_and(|e| e.progress.is_none()) {
+            self.export_note(LaneNote::ExportStart)?;
+            if let Some(export) = &mut self.export {
+                export.progress = Some(ExportProgress::begin(export.live));
+            }
+        }
         let (reply, rx) = mpsc::channel();
         let step_seq = *self.next;
         *self.next += 1;
@@ -211,14 +264,21 @@ impl Link<'_> {
                 reply,
             })
             .map_err(|_| format!("stage {rank} stopped during prefix copy"))?;
-        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+        match rx.recv_timeout(PREFIX_TIMEOUT) {
             // TODO(proof #1217): a rank may acknowledge only its own frame in this snapshot.
             Ok(WorkerReply::Prefix {
                 step_seq: seq,
                 epoch: saved,
                 rank: from,
                 data,
-            }) if (seq, saved, from) == (step_seq, epoch, rank) => Ok(data),
+            }) if (seq, saved, from) == (step_seq, epoch, rank) => {
+                if reading {
+                    if let Some(PostReplyExport { live, progress: Some(progress) }) = &mut self.export {
+                        progress.frame(live, data.bytes.len());
+                    }
+                }
+                Ok(data)
+            }
             _ => Err(format!("stage {rank} failed to complete prefix copy")),
         }
     }

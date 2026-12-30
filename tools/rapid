@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from rapid_lib import adapter, kernels, orders, plans, results, scope
+from rapid_lib import adapter, facts, kernels, live, orders, plans, results, scope
 
 
 def parser():
@@ -18,6 +18,7 @@ def parser():
         description="Rapid checks many Direct programs on one model load.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Start here
+  rapid facts                                        Living Gaudi 2 hardware facts (read before a session)
   rapid scope                                        What Rapid can show and what it cannot
   rapid plan prefill --model flash --count 6          Check six ideas offline
   rapid run prefill --model flash --count 6 --wait 120
@@ -75,7 +76,7 @@ Use order, kernel or changes to generate lists for code experiments."""
         else:
             a.add_argument("--prefill", action="append", metavar="JSON", help="prefill list for both phases. Repeat to combine files")
             a.add_argument("--decode", action="append", metavar="JSON", help="decode list for both phases. Repeat to combine files")
-        a.add_argument("--prefix", type=int, help="real tokens before the measured rows, multiples of 32 through 8192, limited by prompt and context (default 0 prefill or 1024 decode)")
+        a.add_argument("--prefix", type=int, help="real tokens before the measured rows, multiples of 32 through context, limited by prompt and context (default 0 prefill or 1024 decode)")
         a.add_argument("--samples", type=int, help="warm samples per arm, 2..20 (default 5 for prefill and 7 for decode)")
         a.add_argument("--replay", metavar="TOKENS|max", help="check the candidates over a long context in place of one timed tile: fill this many "
                        "positions, a multiple of 4096, or with max the whole rated context. A block of 4096 is read wide from a long real "
@@ -147,6 +148,23 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("commit", help="commit with TPC source edits and updated pins")
             a.add_argument("--out", required=True, help="new output directory for reproducible edits")
     cmds.add_parser("scope", help="what Rapid is good at, what works only with limits, and what it cannot show")
+    fa = cmds.add_parser("facts", help="read or extend the living Gaudi 2 hardware facts document (docs/gaudi2-facts.md)")
+    fa.add_argument("--path", help="path to facts markdown file (defaults to docs/gaudi2-facts.md)")
+    fa.add_argument("--recent", type=int, help="show only the newest N entries as a compact summary")
+    fa.add_argument("--state", choices=facts.STATES, help="filter entries by state")
+    fa.add_argument("--json", action="store_true", help="print parsed entries as JSON")
+    fcmds = fa.add_subparsers(dest="facts_cmd")
+    fadd = fcmds.add_parser("add", help="append one validated Gaudi 2 hardware fact safely under concurrent writers")
+    fadd.add_argument("--path", help="path to facts markdown file (defaults to docs/gaudi2-facts.md)")
+    fadd.add_argument("--title", required=True, help="short descriptive title")
+    fadd.add_argument("--fact", required=True, help="observed or documented Gaudi 2 hardware/compiler/scheduling fact")
+    fadd.add_argument("--guidance", required=True, help="what kernel authors or schedulers should do")
+    fadd.add_argument("--numbers", required=True, help="measured or spec numbers (or 'none' if qualitative)")
+    fadd.add_argument("--evidence", required=True, choices=facts.EVIDENCE, help="AGENTS.md §2 evidence class: A, B, C, or D")
+    fadd.add_argument("--source", required=True, help="card run ID, vendor doc/header, commit, or issue")
+    fadd.add_argument("--state", required=True, choices=facts.STATES, help="verified, suspected, or disproved (evidence D cannot be verified)")
+    fadd.add_argument("--category", choices=facts.CATEGORIES, default="hardware", help="topic category (default hardware)")
+    fadd.add_argument("--date", help="YYYY-MM-DD (defaults to today)")
     a = cmds.add_parser("order", help="run trusted local Python planners on captured graphs and save their checked orders")
     a.epilog = "GAUDIUM_DIRECT_PLANNER optionally names a trusted local Direct planner executable. See docs/rapid.md."
     a.add_argument("graphs", help="graphs-NNN.tsv from a previous round")
@@ -167,6 +185,58 @@ Use order, kernel or changes to generate lists for code experiments."""
     a.add_argument("session", help="session ID printed by run")
     a = cmds.add_parser("cancel", help="withdraw a queued session, or stop a running one after its current arm")
     a.add_argument("session", help="session ID printed by run")
+    lv = cmds.add_parser("live", help="open-ended single-candidate live card session (one command in, one JSON line out)")
+    lcmds = lv.add_subparsers(required=True, dest="live_cmd")
+    ls = lcmds.add_parser("start", help="start a live resident Nano session on a dedicated yielding card")
+    ls.add_argument("--model", type=str.lower, choices=("nano",), default="nano")
+    ls.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
+    ls.add_argument("--context", type=int, default=8192)
+    ls.add_argument("--reserve-mib", default="auto")
+    ls.add_argument("--prompt", choices=("a", "b", "ab", "stream"), default="stream")
+    ls.add_argument("--idle", type=int, default=900, help="idle silence cutoff in seconds, 1..900 (default 900)")
+    ls.add_argument("--engine", help="committed revision (site pin if installed, otherwise HEAD)")
+    ls.add_argument("--build", dest="builder", choices=adapter.BUILDERS, default="auto")
+    ls.add_argument("--prepare-only", action="store_true")
+    ls.add_argument("--reload", action="store_true", help="automatically reload after clean queue yields (exit 75/143) when health passes")
+    for name, help_text in (
+        ("workload", "set phase, prefix, rows, prompt and control cadence on a live session"),
+        ("try", "send one candidate (order, switch or kernel) and print one JSON line"),
+        ("control", "run an explicit bit-exact control check and print one JSON line"),
+        ("status", "print live session status, timings and code headroom as one JSON line"),
+        ("stop", "cleanly drain and stop a live session"),
+    ):
+        la = lcmds.add_parser(name, help=help_text)
+        la.add_argument("target", help="live session ID or local Unix socket path")
+        if name == "workload":
+            la.add_argument("phase", choices=("prefill", "decode"))
+            la.add_argument("--prefix", type=int)
+            la.add_argument("--rows", type=int)
+            la.add_argument("--tile", type=int)
+            la.add_argument("--chain", dest="chain", action="store_true", default=None)
+            la.add_argument("--no-chain", dest="chain", action="store_false")
+            la.add_argument("--time", dest="time", action="store_true", default=None)
+            la.add_argument("--no-time", dest="time", action="store_false")
+            la.add_argument("--samples", type=int)
+            la.add_argument("--control-every", type=int, default=5)
+            la.add_argument("--prompt-path", help="optional real prompt file on the card host for held-out or custom checks")
+            la.add_argument("--context", type=int, default=1 << 20, help="context upper bound for offline validation")
+        elif name == "try":
+            la.add_argument("--id", required=True, help="unique candidate identifier")
+            la.add_argument("--tile", type=int)
+            la.add_argument("--chain", dest="chain", action="store_true", default=None)
+            la.add_argument("--no-chain", dest="chain", action="store_false")
+            la.add_argument("--time", dest="time", action="store_true", default=None)
+            la.add_argument("--no-time", dest="time", action="store_false")
+            la.add_argument("--priority", help='JSON priority weights, e.g. \'{"matrix":128}\'')
+            la.add_argument("--order", help="path to a checked .order TSV file")
+            la.add_argument("--kernel", action="append", metavar="TARGET:PATH",
+                            help="replacement kernel TARGET.o:SOURCE.c or TARGET.o:OBJECT.o (repeatable)")
+            la.add_argument("--define", action="append", default=[], metavar="KEY=VAL",
+                            help="extra -D compiler define(s) when --kernel names a .c source")
+            la.add_argument("--engine", help="engine revision for compiling .c kernels")
+            la.add_argument("--samples", type=int)
+            la.add_argument("--force", action="store_true", help="re-measure even if program signature matches an earlier try")
+            la.add_argument("--force-control", action="store_true", help="run a paired control check immediately after this try")
     return p
 
 
@@ -192,6 +262,39 @@ def main():
     args = parser().parse_args()
     if args.cmd == "scope":
         print(scope.text(), end="")
+        return 0
+    if args.cmd == "facts":
+        target = Path(args.path).resolve() if args.path else facts.default_path(adapter.ROOT)
+        if args.facts_cmd == "add":
+            entry = facts.append_entry(
+                target,
+                title=args.title,
+                fact=args.fact,
+                guidance=args.guidance,
+                numbers=args.numbers,
+                evidence=args.evidence,
+                source=args.source,
+                state=args.state,
+                category=args.category,
+                when=args.date,
+            )
+            print(f"Added [{entry['id']}] ({entry['state']}, evidence {entry['evidence']}) to {target}: {entry['title']}")
+            return 0
+        if not target.is_file():
+            raise ValueError(f"hardware facts file not found: {target}")
+        if args.json or args.recent is not None or args.state is not None:
+            entries = facts.load_entries(target)
+            if args.state is not None:
+                entries = [e for e in entries if e.get("state") == args.state]
+            if args.recent is not None:
+                plans.bounded("recent", args.recent, 1, 1000)
+                entries = entries[-args.recent:]
+            if args.json:
+                print(json.dumps(entries, indent=2))
+            else:
+                print(facts.render_summary(entries))
+            return 0
+        print(target.read_text(encoding="utf-8"), end="")
         return 0
     if args.cmd == "order":
         orders.build(args)
@@ -276,6 +379,75 @@ def main():
         if line:
             print(f"The control runs {plans.describe_control(line)}. A candidate inherits what it does not set.", file=sys.stderr)
         return 0
+    if args.cmd == "live":
+        if args.live_cmd == "start":
+            plans.bounded("context", args.context, 1024, 1 << 20)
+            if args.context % 1024:
+                raise ValueError("context must be a multiple of 1024")
+            plans.bounded("idle", args.idle, 1, 900)
+            if args.reserve_mib != "auto":
+                plans.bounded("reserve-mib", int(args.reserve_mib), 0, 16384)
+            facts_path = facts.default_path(adapter.ROOT)
+            if facts_path.is_file():
+                print(facts.startup_banner(facts_path), flush=True)
+            return site(args, "-")
+        target = args.target
+        is_sock = "/" in target or target.endswith(".sock") or Path(target).is_socket()
+        if args.live_cmd == "status":
+            req = {"cmd": "status"}
+        elif args.live_cmd == "control":
+            req = {"cmd": "control"}
+        elif args.live_cmd == "stop":
+            req = {"cmd": "stop"}
+        elif args.live_cmd == "workload":
+            req = live.build_workload_request(
+                args.phase,
+                prefix=args.prefix,
+                rows=args.rows,
+                tile=args.tile,
+                chain=args.chain,
+                time=args.time,
+                samples=args.samples,
+                control_every=args.control_every,
+                prompt_path=args.prompt_path,
+                context=args.context,
+            )
+        elif args.live_cmd == "try":
+            order_sha, order_path = (live.prepare_order(args.order) if args.order else (None, None))
+            kernel_specs = []
+            if args.kernel:
+                tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
+                defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools() / "rapid-site").is_file() else {}
+                rev = adapter.revision(tree, args.engine or defaults.get("engine", "HEAD"))
+                helper = local_tools() / "rapid-compile"
+                compiler = helper if helper.is_file() else None
+                defines = [f"-D{d}" for d in args.define]
+                cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "gaudium/rapid-live-kernels"
+                for spec in args.kernel:
+                    k_target, k_path = live.parse_kernel_arg(spec)
+                    if k_path.suffix == ".o":
+                        kernel_specs.append(live.precompiled_kernel(k_target, k_path))
+                    else:
+                        kernel_specs.append(live.compile_kernel(tree, rev, k_target, k_path, cache_dir, compiler=compiler, defines=defines))
+            req = live.build_try_request(
+                args.id,
+                tile=args.tile,
+                chain=args.chain,
+                time=args.time,
+                priority=args.priority,
+                order_path=order_path,
+                order_sha384=order_sha,
+                kernel_specs=kernel_specs,
+                samples=args.samples,
+                force=args.force,
+                force_control=args.force_control,
+            )
+        if is_sock:
+            reply = live.send(target, req)
+            print(json.dumps(reply, separators=(",", ":")))
+            return 0 if reply.get("ok") else 1
+        args.payload = req
+        return site(args, "-")
     if args.cmd in ("status","finish","attach","collect","cancel"):
         return site(args, "-")
     if args.cmd == "next":

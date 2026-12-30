@@ -65,6 +65,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: Some(DIRECT_LANE_WIDTH),
         fixed_widths: &[],
         beside_widths: None,
+        lookup: None,
     };
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -88,14 +89,13 @@ pub(crate) fn open_weights(
     }
     let g = crate::gguf::Gguf::open(model).map_err(|e| format!("open GGUF: {e}"))?;
     if crate::gguf::qwen3::is_family(&g) {
-        drop(g);
         if sc.is_some_and(|sc| matches!(sc.method, spec::SpecMethod::Mtp { .. })) {
             return Err(format!(
                 "--spec mtp: {} is a dense qwen3 GGUF with no MTP block",
                 model.display()
             ));
         }
-        return crate::gguf::qwen3::open_store(model, verbose);
+        return crate::gguf::qwen3::open_store_from(std::sync::Arc::new(g), verbose);
     }
     drop(g);
     let (store, head) = crate::gguf::qwen35::open_store(model, verbose)?;

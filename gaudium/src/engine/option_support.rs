@@ -402,10 +402,10 @@ pub fn props_member(off: Option<&[crate::nic::options::Unavailable]>) -> String 
 }
 
 /// The draft widths a speculative request of an engine loaded with widths `ks` lets its width
-/// policy choose from: `ks`, or the one width the request pins (`spec_k` / `force_draft_k`,
-/// measurement runs). A pinned width the engine was not loaded with is refused, never served by
-/// the policy under the pinned label.
-// TODO(proof #1217): Ok(w) => w == ks when unpinned, else w == [k] with k in ks.
+/// policy choose from: `ks`, those for the number of drafts it names (`DraftTokens::widths`), or the
+/// one width it pins (`spec_k` / `force_draft_k`, measurement runs). What the engine was not loaded
+/// with is refused, never served by the policy under the pinned label.
+// TODO(proof #1217): Ok(w) => w is a part of ks, all of it when nothing is named, and [k] for a pin k.
 pub fn pinned_widths(ks: &[u64], params: &GenParams) -> Result<Vec<u64>, String> {
     let pin = match (params.spec_k, params.force_draft_k) {
         (Some(a), Some(b)) if a != b => {
@@ -414,7 +414,8 @@ pub fn pinned_widths(ks: &[u64], params: &GenParams) -> Result<Vec<u64>, String>
         (a, b) => a.or(b),
     };
     match pin {
-        None => Ok(ks.to_vec()),
+        None => params.draft_tokens.widths(ks),
+        Some(_) if params.draft_tokens != Default::default() => Err("a pinned draft width beside a number of draft tokens".into()),
         Some(k) if ks.contains(&k) => Ok(vec![k]),
         Some(k) => Err(format!(
             "draft width {k} is not one this engine was loaded with ({ks:?})"
@@ -448,6 +449,7 @@ pub fn lane_refusal(params: &GenParams) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::shared::spec::DraftTokens;
 
     #[test]
     fn options_are_complete_and_flags_distinct() {
@@ -519,6 +521,13 @@ mod tests {
         assert_eq!(pinned_widths(&[6, 2], &p(Some(6), Some(6))).unwrap(), vec![6]);
         assert!(pinned_widths(&[6, 2], &p(Some(4), None)).unwrap_err().contains("width 4"));
         assert!(pinned_widths(&[6, 2], &p(Some(6), Some(2))).unwrap_err().contains("conflicting"));
+        let named = |draft_tokens| GenParams { draft_tokens, ..GenParams::default() };
+        assert_eq!(pinned_widths(&[6, 2], &named(DraftTokens::Fixed(4))).unwrap(), vec![6]);
+        assert_eq!(pinned_widths(&[6, 2], &named(DraftTokens::UpTo(4))).unwrap(), vec![6, 2]);
+        assert!(pinned_widths(&[6, 2], &named(DraftTokens::Fixed(7))).unwrap_err().contains("1 to 6"));
+        assert!(pinned_widths(&[6, 2], &GenParams { draft_tokens: DraftTokens::Fixed(2), ..p(Some(2), None) }).is_err());
+        // (a lane takes a number of drafts: it is a limit, no width)
+        assert!(lane_refusal(&named(DraftTokens::Fixed(4))).is_none() && lane_pin(&named(DraftTokens::Fixed(4))).is_none());
         assert!(lane_refusal(&p(Some(2), None)).is_some());
         assert!(lane_refusal(&p(None, None)).is_none());
         // Direct lanes: every width but 0 is refused, unless the request drafts nothing at all

@@ -139,12 +139,37 @@ pub(super) fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// The drafter of [`planned_drafter_of`] with the widths its load will have, and whether it drafts for
+/// sampled requests: a family has its own set, and a DSpine checkpoint none past its block unless an option
+/// lengthens the step.
+pub(super) fn planned_widths(
+    cfg: &ServerConfig,
+    id: &str,
+    family: ModelFamily,
+    lanes: usize,
+) -> Option<(Option<PathBuf>, &'static str, Vec<u64>, bool)> {
+    let (dir, kind, mut widths) = planned_drafter_of(cfg, id)?;
+    let beside = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_beside.as_deref());
+    let samples = crate::engine::direct_target::DirectTarget::planned_drafting(family, kind, lanes, beside, &mut widths);
+    let step = draft_step_of(cfg, id);
+    if let ("dspine", Some(dir), None | Some(0), None) = (kind, &dir, step.draft_lookup, step.draft_block) {
+        let block = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|t| crate::engine::qwen3::spec::dspine::DSpineCfg::from_json(&t).ok())
+            .map(|c| c.block);
+        widths = widths_within_block(&widths, block);
+    }
+    widths.sort_unstable_by(|a, b| b.cmp(a));
+    Some((dir, kind, widths, samples))
+}
+
 /// Validates cross-model drafter settings (`--draft-k`, `--draft-fp8`, `--draft-beside`)
 /// shared by server startup (`run_server_with`, `run_routed_server_inner`, `measure_first`).
 // TODO(proof #1217): invalid drafter settings are rejected by one shared check
 // before any first-load calibration or card open.
 pub(super) fn check_startup_drafters(cfg: &ServerConfig) -> Result<(), String> {
     check_draft_k_target(cfg)?;
+    super::draft_tokens::check_start(cfg)?;
     check_draft_format(cfg)?;
     check_second_drafter(cfg)?;
     Ok(())
@@ -163,7 +188,7 @@ pub(super) fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
     {
         return Ok(());
     }
-    Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint.".into())
+    Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint. --draft-tokens sets the default number of draft tokens of every drafter.".into())
 }
 
 /// `--draft-beside` reaches only a load that hands over between two drafters.
@@ -354,10 +379,7 @@ pub(super) fn served_lanes_with_opts(
         .map_or(&defaults, |(_, o)| o);
     let parallel = own.parallel.unwrap_or(cfg.parallel);
     if embed_settings_of(cfg, id, spec).is_ok_and(|(is_emb, _, _)| is_emb) {
-        return (
-            parallel.clamp(1, crate::engine::MAX_EMBED_LANES) as usize,
-            None,
-        );
+        return (parallel.max(1) as usize, None);
     }
     let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
     // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`;
@@ -592,8 +614,7 @@ pub(super) fn template_family(family: ModelFamily) -> &'static str {
 
 /// The context each request of the served model `id` runs at: its slot's share of `--max-ctx`
 /// (or the model's own `--model-ctx`, the total of its `--parallel` slots, `ctx_budget`) in whole
-/// KV chunks, clamped to the longest context the model offers (with its `--rope-scaling`). An
-/// embedding model's context is its input limit and is not split.
+/// KV chunks, clamped to the longest context the model offers (with its `--rope-scaling`).
 pub(super) fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
     served_max_ctx_over(cfg, id, dir, ctx_budget::CtxBudget::of(cfg, id))
 }
@@ -626,25 +647,24 @@ pub(super) fn served_max_ctx_over(
     dir: &Path,
     budget: ctx_budget::CtxBudget,
 ) -> u64 {
-    if let Ok(mt) = ModelText::open(dir) {
-        if let Ok(spec) = mt.spec() {
-            if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
-                let own_ctx = cfg
-                    .per_model
-                    .iter()
-                    .find(|(k, _)| k == id)
-                    .and_then(|(_, o)| o.max_ctx);
-                let asked = own_ctx.unwrap_or(cfg.max_ctx);
-                let cap_pos = mt.max_positions();
-                let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
-                return if clamped > embed_batch {
-                    let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
-                        clamped.min(mp / KV_CHUNK * KV_CHUNK)
-                    });
-                    crate::engine::align_served_ctx(limit)
-                } else {
-                    clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
-                };
+    if cfg.mock_engine.is_some() {
+        if let Ok(mt) = ModelText::open(dir) {
+            if let Ok(spec) = mt.spec() {
+                if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
+                    if budget.per_slot().is_err() || budget.total <= embed_batch {
+                        let asked = budget.total;
+                        let cap_pos = mt.max_positions();
+                        let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
+                        return if clamped > embed_batch {
+                            let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
+                                clamped.min(mp / KV_CHUNK * KV_CHUNK)
+                            });
+                            crate::engine::align_served_ctx(limit)
+                        } else {
+                            clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
+                        };
+                    }
+                }
             }
         }
     }

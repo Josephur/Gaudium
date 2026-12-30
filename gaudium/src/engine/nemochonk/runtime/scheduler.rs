@@ -27,7 +27,7 @@ pub(crate) mod host;
 use crate::engine::shared::tier_report::TierReport;
 
 use super::drafter::{
-    verify_draft_block, DraftContext, DrafterKind, NemoDrafter, NullDrafter, VerifyOutcome,
+    longest_lookup, verify_draft_block, DraftContext, DrafterKind, NemoDrafter, NullDrafter, VerifyOutcome,
 };
 use crate::engine::direct_image::ImageLimits;
 use crate::engine::direct_lanes::{LanePace, Way};
@@ -44,6 +44,7 @@ use crate::engine::nemochonk::cards::worker::{
 use crate::engine::nemochonk::vision::pixtral_image_positions;
 use crate::engine::shared::prefix_cache::{pixel_digest, PrefixStats};
 use crate::engine::shared::spec::lookup::{prompt_lookup_min, SuffixLookup};
+use crate::engine::shared::spec::DraftTokens;
 use crate::engine::shared::fork_record::ForkRecord;
 use crate::engine::{
     FeedHead, GenParams, GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneSteps, LaneView,
@@ -774,6 +775,11 @@ fn verify_draft_room(anchor: u64, max_ctx: u64) -> u64 {
     end.saturating_sub(anchor).saturating_sub(1)
 }
 
+/// Whether a request takes drafts at all.
+fn drafts_wanted(p: &GenParams) -> bool {
+    !p.non_speculative && p.spec_k != Some(0) && p.draft_tokens != DraftTokens::Off
+}
+
 /// The widest draft a lane may verify after `anchor`, for every drafter: what the reply still needs, the room of
 /// [`verify_draft_room`], and the request's own width.
 // TODO(proof #1217): never more than `verify_draft_room(anchor, max_ctx)`, so K=0 and every drafter score a
@@ -916,7 +922,7 @@ struct ActiveLane {
     /// Number of tiles/steps for this lane currently traveling through stages `0..N`.
     in_flight: usize,
     /// Keep a draining packed group together until its original requests leave.
-    grouped: bool,
+    grouped: u16,
     /// True while a local card `N - 1` `MtpDraft` request is in flight for this lane.
     draft_in_flight: bool,
     /// Wall clock when the in-flight `MtpDraft` started so `LanePace` measures full draft+verify.
@@ -1011,13 +1017,19 @@ impl ActiveLane {
     }
 
     fn spec_enabled(&self) -> bool {
-        !self.job.params.non_speculative && self.job.params.spec_k != Some(0)
+        drafts_wanted(&self.job.params)
+    }
+
+    /// The request names the number of its drafts, so no pace decides whether they are made.
+    fn fixed_drafts(&self) -> bool {
+        let p = &self.job.params;
+        p.spec_k.or(p.force_draft_k).is_some() || matches!(p.draft_tokens, DraftTokens::Fixed(_))
     }
 
     fn draft_capacity(&self, max_ctx: u64) -> usize {
         let remaining = self.max_tokens().saturating_sub(self.emitted_tokens.len());
         let pinned = self.job.params.spec_k.or(self.job.params.force_draft_k);
-        draft_width_limit(remaining, self.committed_pos, max_ctx, pinned)
+        draft_width_limit(remaining, self.committed_pos, max_ctx, pinned).min(self.job.params.draft_tokens.most())
     }
 
     fn eos_tokens(&self, default_eos: Option<i32>) -> Vec<i32> {
@@ -1743,7 +1755,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             let mut captured = false;
             for (lane, slot) in captures.iter_mut().enumerate() {
                 if !slot.is_empty() {
-                    let mut link = host::Link { stages: &stage_txs, next: &mut next_seq, lane };
+                    let mut link = host::Link::new(&stage_txs, &mut next_seq, lane);
                     match host::Capture::advance(slot, &mut link) {
                         Ok(progress) => captured |= progress,
                         Err(e) => {
@@ -1826,6 +1838,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                             })));
                             continue;
                         }
+                        // (a lookup may draft past the depth of the built-in drafter)
+                        let own = drafter.kind().max_draft_k().max(cfg.builtin_mtp_depth);
+                        let longest = own.max(longest_lookup(cfg.prompt_lookup_max, lookup_min));
+                        if let Err(e) = job.params.draft_tokens.check(longest as u64) {
+                            fail_job(&mut job, e);
+                            continue;
+                        }
                         if job.has_images() {
                             // Hold image jobs until any in-flight decoder microbatches drain so
                             // vision encoding runs cleanly on idle cards without interleaving.
@@ -1849,7 +1868,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         }
                         // A live request takes precedence over an unfinished export of this lane.
                         captures[lane_idx].clear();
-                        let link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
+                        let link = host::Link::new(&stage_txs, &mut next_seq, lane_idx);
                         let (matched, mtp_gap, host_report) =
                             match prefix.resume(link, &cfg, &job, &[], matched) {
                                 Ok(r) => r,
@@ -1926,13 +1945,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                             (job.out)(LaneOut::PromptCached(reused as u64));
                         }
                         let req_spec_on =
-                            !job.params.non_speculative && job.params.spec_k != Some(0);
+                            drafts_wanted(&job.params);
                         let req_max_k = if cfg.builtin_mtp_depth > 0 {
                             cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max)
                         } else {
                             drafter.kind().max_draft_k()
                         };
-                        let pace_widths = [req_max_k as u64];
+                        let pace_widths = [req_max_k.min(job.params.draft_tokens.most()) as u64];
                         pace.begins(
                             lane_idx,
                             if req_spec_on && req_max_k > 0 { &pace_widths } else { &[] },
@@ -1951,7 +1970,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             draft_in_flight: false,
                             draft_started_at: None,
                             unread: None,
-                            grouped: false,
+                            grouped: 0,
                             pending_drafts: None,
                             committed_pos: reused as u64,
                             committed_tokens,
@@ -2035,7 +2054,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     };
                     let started_at = Instant::now();
                     captures[lane_idx].clear();
-                    let link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
+                    let link = host::Link::new(&stage_txs, &mut next_seq, lane_idx);
                     let (matched, mtp_gap, host_report) =
                         match prefix.resume(link, &cfg, &job, &img_digests, matched) {
                             Ok(r) => r,
@@ -2283,13 +2302,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                         (job.out)(LaneOut::PromptCached(reused as u64));
                     }
                     let req_spec_on =
-                        !job.params.non_speculative && job.params.spec_k != Some(0);
+                        drafts_wanted(&job.params);
                     let req_max_k = if cfg.builtin_mtp_depth > 0 {
                         cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max)
                     } else {
                         drafter.kind().max_draft_k()
                     };
-                    let pace_widths = [req_max_k as u64];
+                    let pace_widths = [req_max_k.min(job.params.draft_tokens.most()) as u64];
                     pace.begins(
                         lane_idx,
                         if req_spec_on && req_max_k > 0 { &pace_widths } else { &[] },
@@ -2308,7 +2327,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         draft_in_flight: false,
                         draft_started_at: None,
                         unread: None,
-                        grouped: false,
+                        grouped: 0,
                         pending_drafts: None,
                         committed_pos: reused as u64,
                         committed_tokens,
@@ -2398,7 +2417,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             pending_control_acks += n_stages;
                         }
                         if let (Some(host), Some(mut report)) = (&mut prefix.host, done.host_report.filter(|_| !after_reply)) {
-                            let mut link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
+                            let mut link = host::Link::new(&stage_txs, &mut next_seq, lane_idx);
                             if let Err(e) = host.save(&mut link, &done, &mut captures[lane_idx], &mut report) {
                                 fail_job(&mut done.job, e.clone());
                                 fatal = Some(e);
@@ -2504,8 +2523,12 @@ pub(crate) fn serve_lane_feed_with_vision(
                     // TODO(proof #1217): no admission can replace this lane before export returns.
                     if after_reply {
                         if let (Some(host), Some(mut report)) = (&mut prefix.host, done.host_report) {
-                            let mut link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
-                            if let Err(e) = host.save(&mut link, &done, &mut captures[lane_idx], &mut report) {
+                            let mut link = host::Link::new(&stage_txs, &mut next_seq, lane_idx)
+                                .report_export(live);
+                            let export = host.save(&mut link, &done, &mut captures[lane_idx], &mut report)
+                                .and_then(|()| link.finish_export());
+                            if let Err(e) = export {
+                                live.set_phase("closing", "Draining a failed checkpoint export");
                                 fatal = Some(format!("post-reply checkpoint export failed: {e}"));
                                 break 'main;
                             }
@@ -2563,9 +2586,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                 .filter(|a| a.has_more_prompt_to_inject()).nth(1).is_some();
             // A packed program binds an ordered set of lane addresses. Stabilize that set
             // independently of whether the pipeline counts physical waves or logical lanes.
+            // Only an active `cfg.wave_pack` requests multi-stage cohort sizing; `interleave`
+            // with explicit `wave_pack = false` keeps the existing width-4 slot grouping.
             // TODO(proof #1217): grouping only restricts ready choices, never the ring limits.
-            let mut groups = if packed && (interleave || cfg.max_lanes > PACKED_MAX_LANES) {
-                waves::Cohorts::decoding(&lanes, &cfg)
+            let stage_waves = if cfg.wave_pack && n_stages > 1 { n_stages } else { 1 };
+            let cohort_threshold = if stage_waves > 1 { stage_waves } else { PACKED_MAX_LANES };
+            let mut groups = if packed && (interleave || cfg.max_lanes > cohort_threshold) {
+                waves::Cohorts::decoding(&lanes, &cfg, stage_waves)
             } else { None };
             let mut ready = batching::Ready::default();
             let mut drafted_entry = None;
@@ -2672,7 +2699,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     let width = next.pending_drafts.as_ref().map_or_else(
                         || if !next.spec_enabled() { 0 } else if cfg.builtin_mtp_depth > 0 {
                             cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max).min(next.draft_capacity(cfg.max_ctx))
-                        } else { drafter.kind().max_draft_k() },
+                        } else { drafter.kind().max_draft_k().min(next.job.params.draft_tokens.most()) },
                         Vec::len,
                     );
                     ready.len() >= cap || ready.rows().saturating_add(1).saturating_add(width) > row_limit
@@ -2835,13 +2862,11 @@ pub(crate) fn serve_lane_feed_with_vision(
                     stats.peak_pipeline_depth = stats.peak_pipeline_depth.max(in_flight_total);
                 } else {
                     let lane_idx = decode_cand.unwrap();
-                    if let Some(g) = &mut groups {
-                        g.take(lane_idx);
-                    }
+                    let cohort = groups.as_mut().map_or(0, |g| g.take(lane_idx));
                     next_decode_rr = (lane_idx + 1) % cfg.max_lanes;
 
                     let active = lanes[lane_idx].as_mut().unwrap();
-                    active.grouped = groups.is_some();
+                    active.grouped = cohort;
                     let eos = active.eos_tokens(cfg.eos_id);
                     let rem_tok = active.max_tokens().saturating_sub(active.emitted_tokens.len());
                     let rem_ctx = verify_draft_room(active.committed_pos, cfg.max_ctx);
@@ -2852,13 +2877,12 @@ pub(crate) fn serve_lane_feed_with_vision(
                     //  1) If K=0 / non_speculative -> empty drafts.
                     //  2) Already-fetched `pending_drafts` from an in-flight `MtpDraft` proceed.
                     //  3) Try the host suffix before pacing neural drafts, even on the first step.
-                    //  4) Otherwise ask the shared `LanePace` (unless draft width is explicitly
-                    //     pinned via `spec_k`/`force_draft_k`): when measured drafted steps cost
+                    //  4) Otherwise ask the shared `LanePace` (unless the request names the number of
+                    //     its drafts, `ActiveLane::fixed_drafts`): when measured drafted steps cost
                     //     more time per token than K=0, `LanePace` returns `Way::Step` and pauses
                     //     drafting until the next trial, producing identical tokens.
                     let has_drafter = cfg.builtin_mtp_depth > 0
                         || drafter.kind() != DrafterKind::None;
-                    let pinned_k = active.job.params.spec_k.or(active.job.params.force_draft_k);
                     let available = active.draft_capacity(cfg.max_ctx);
                     active.lookup_step = false;
                     let drafts = if !active.spec_enabled() || !has_drafter || available == 0 {
@@ -2885,7 +2909,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         active.lookup_step = true;
                         active.draft_started_at = None;
                         tokens
-                    } else if pinned_k.is_none()
+                    } else if !active.fixed_drafts()
                         && cfg.adaptive_depth
                         && pace.way(std::iter::once(lane_idx), false, true) == Way::Step
                     {
@@ -2928,7 +2952,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             lane: lane_idx,
                             anchor_pos: active.committed_pos,
                             anchor_token,
-                            remaining_tokens: rem_tok,
+                            remaining_tokens: rem_tok.min(active.job.params.draft_tokens.most().saturating_add(1)),
                             remaining_ctx: rem_ctx,
                             eos_tokens: &eos,
                         };
@@ -7745,6 +7769,29 @@ mod tests {
             let rep = out.lock().unwrap().take().unwrap();
             rep
         };
+
+        // A number past the drafter's depth ends the request with the range, and the pipeline goes on.
+        for n in [4, 16] {
+            let mut c = make_cluster(1, Arc::new(Mutex::new(Vec::new())));
+            let cfg = SchedulerConfig::for_cluster(1, 1_048_576, 1_024, 1).with_builtin_mtp(3, 0);
+            let said = Arc::new(Mutex::new(None));
+            let to = Arc::clone(&said);
+            let job = LaneJob {
+                id: 1,
+                prompt: vec![3; 40],
+                params: GenParams { max_new: 4, draft_tokens: DraftTokens::Fixed(n), ..GenParams::default() },
+                images: None,
+                audio: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                out: Box::new(move |o| {
+                    if let LaneOut::Done(d) = o {
+                        *to.lock().unwrap() = Some(d.report);
+                    }
+                }),
+            };
+            serve_single_with_prefix(&mut c, &mut NullDrafter, cfg, job, &mut PrefixTracker::new(1, 1_024)).unwrap();
+            assert!(said.lock().unwrap().take().unwrap().unwrap_err().contains("1 to 3"));
+        }
 
         let test_lengths = [
             1usize, 7, 63, 64, 65, 511, 512, 1_009, 1_024, 8_181, 8_192, 32_506, 32_768,

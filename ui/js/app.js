@@ -20,6 +20,7 @@ import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
+import { draftRange, draftPlan, savedDraft, withDraft } from './lib/drafts.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
 import { restarting, setupJobs } from './lib/setupjob.js';
@@ -32,6 +33,7 @@ import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
 import { ownPage, isOld, keepForReload, takeKept, lossText } from './lib/oldpage.js';
 import { OldPageNotice } from './ui/oldpage.js';
 import { blocksOfPath, syncRuntime, wrapMessage, errorMessage, adoptCalls, callIsA2ui, RENDER_TOOL } from './lib/a2ui.js';
+import { perModel, settingsFor, withOption, resetOptions, changedOptions, idleOptions } from './lib/options.js';
 import { loadSettings, saveSettings, applyTheme, effectiveDark, loadDockCollapsed, saveDockCollapsed, loadInsightTab, saveInsightTab } from './lib/settings.js';
 
 const settings0 = loadSettings();
@@ -125,7 +127,7 @@ const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
 
 // ------------------------------------------------------------------------------------------------- settings
 function setSetting(k, v) {
-  const s = { ...S().settings, [k]: v };
+  const s = perModel(k) && servedModel() ? withOption(S().settings, servedModel(), k, v) : { ...S().settings, [k]: v };
   saveSettings(s);
   set({ settings: s });
   if (k === 'theme') { applyTheme(v); set({ themeKey: effectiveDark() ? 'd' : 'l' }); }
@@ -200,6 +202,9 @@ function engineInfo() {
   const s = S(); const i = (s.engine && s.engine.info) || {}; const h = s.hello || {}; const hm = h.methods || {};
   return { greedy: i.greedy || hm.greedy || '', sampled: i.sampled || hm.sampled || '', selectable: i.selectable ?? hm.selectable, greedyOnly: i.greedy_only ?? hm.greedy_only, precision: i.precision || h.precision || '' };
 }
+// The settings as the served model has them (lib/options.js).
+const chosen = () => settingsFor(S().settings, servedModel());
+function resetReply() { const s = resetOptions(S().settings, servedModel()); saveSettings(s); set({ settings: s }); }
 // The methods the loaded engine runs, or null while it has not said. A saved method the engine does not run (picked on
 // another model: DSpine on the 27B, then Flash-Next loaded) is treated as unset, so it is never listed or sent; the saved
 // choice itself stays, and comes back when a model that runs it is loaded.
@@ -212,10 +217,11 @@ function effSettings(s) {
   if (effort !== s.effort) s = { ...s, effort };
   if (s.thinking === 'off' && thinkingFixed(S().props)) s = { ...s, thinking: 'on' };   // the kept choice returns with another model
   if (!s.method || s.method === 'default') return s;
+  if (s.method === '0' && draftRange(S().engine, S().hello)) return { ...s, method: 'default' };   // the draft tokens say it now
   const l = loadedMethods(s);
   return !l?.includes(s.method) ? { ...s, method: 'default' } : s;
 }
-// A greedy-only method picked while the request would sample (docs/ui.md 3.1). The engine refuses that, so:
+// A greedy-only method picked while the request would sample (docs/ui.md 3.2). The engine refuses that, so:
 // - temperature left empty: picking the method is the choice, the request runs it greedy
 //   (temperature 0), with a "greedy" chip;
 // - an explicit temperature > 0: sampling is the choice, the UI sends the sampled default instead, with a chip naming the sampled method.
@@ -224,13 +230,24 @@ function methodPlan(s) {
   s = effSettings(s);
   return methodPlanFor(s, engineInfo(), predictedGreedy(s));
 }
+// The number of draft tokens (lib/drafts.js) of the served model, and what a request does with it.
+const servedModel = () => (S().hello && S().hello.model) || '';
+function draftNow(s = chosen()) {
+  const range = draftRange(S().engine, S().hello);
+  const plan = methodPlan(s);
+  return { range, ...draftPlan(range, savedDraft(s, servedModel()), predictedGreedy(s) || !!(plan && plan.kind === 'greedy')) };
+}
+function setDraft(value) {
+  if (chosen().method === '0') setSetting('method', 'default');
+  setSetting('draftTokens', withDraft(S().settings, servedModel(), value));
+}
 // the settings a request is built from: temperature 0 when the plan is greedy
 // (interactive interfaces are declared only to a server that offers them: it refuses the declaration otherwise)
 const a2uiOffered = () => !!(S().props && S().props.a2ui && S().props.a2ui.enabled);
 // X-ray mode only on a server started with --xray: otherwise no toggle, and no request asks for logprobs
 const xrayOffered = () => !!(S().props && S().props.xray === true);
 function sendSettings(convId = S().conv.id) {
-  let s = effSettings(S().settings);
+  let s = effSettings(chosen());
   if (s.a2ui && !a2uiOffered()) s = { ...s, a2ui: false };
   s = { ...s, ghost: ghostWanted(S().props, s) };   // ghost drafts: asked for only where the server offers them
   s = { ...s, insight: insightWanted(S().props, s) };   // the NIC-core readouts: asked for only where the server offers them
@@ -239,20 +256,22 @@ function sendSettings(convId = S().conv.id) {
   // a reply under way keeps the day it began with, however long its tools take (forTurn settled it)
   if (c) s = { ...s, day: st && st.convId === convId ? c.conv.day : chatDay(c.conv, c.messages) };
   if (s.xray && !xrayOffered()) s = { ...s, xray: false };
-  return requestMethodSettings(s, methodPlan(s));
+  return { ...requestMethodSettings(s, methodPlan(s)), draftSent: draftNow().sent };
 }
 function defaultMethod(snap) {
   const e = engineInfo(); const g = snap && snap.greedy != null ? snap.greedy : predictedGreedy(snap || {});
   return g ? e.greedy : e.sampled;
 }
 function requestSnapshot() {
-  const s = effSettings(S().settings);
+  const s = effSettings(chosen());
   const snap = { temperature: s.temperature, top_k: s.top_k, top_p: s.top_p, min_p: s.min_p, seed: s.seed, max_tokens: s.max_tokens, method: s.method === 'default' ? '' : s.method, thinking: s.thinking, effort: s.effort };
   const plan = methodPlan(s);
   if (plan) snap.methodPlan = plan;
   if (plan && plan.kind === 'greedy') { snap.forcedGreedy = true; snap.temperature = 0; }
   if (plan && plan.kind === 'fallback') snap.method = plan.used;
   snap.greedy = predictedGreedy(snap);
+  const drafts = draftNow();
+  if (drafts.sent) snap.drafts = drafts.used;
   return snap;
 }
 function newAssistant() { return { id: uid('a'), role: 'assistant', segments: [], created: Date.now(), request: requestSnapshot() }; }
@@ -349,7 +368,7 @@ async function run(convId, aid, { compactFirst = false } = {}) {
   const snap = (getConv(convId).messages[aid] || {}).request || requestSnapshot();
   const st = newStreamState(convId, aid, ctl, snap);
   set({ streaming: st });
-  const s = S().settings;
+  const s = chosen();
   let retried = false;
   try {
     for (let turn = 0; turn < Math.max(1, s.maxToolTurns); turn++) {
@@ -431,7 +450,7 @@ function canCompactFor(convId, aid) { const x = getConv(convId); return !!x && c
 
 // Before a pass: 'ok' (room, or nothing to compact) | 'aborted'. force: compact whatever the projection says.
 async function ensureRoom(st, convId, aid, { force = false } = {}) {
-  const s = S().settings; const nCtx = nCtxNow();
+  const s = chosen(); const nCtx = nCtxNow();
   if (!force && (!s.autoCompact || !nCtx)) return 'ok';
   const { messages } = getConv(convId);
   const { inTurn, target } = compactionTarget(messages, aid);
@@ -473,7 +492,7 @@ async function summarize(st, convId, targetId, srcPath, { focus = '', compacted 
   const cont = { continue_final_message: true, add_generation_prompt: false };
   const msgs = await fitForSummary(compactionMessages(srcPath, { ...apiOpts(), focus }), tools.defs, nCtx ? nCtx - maxT : Infinity, cont, st.abort.signal, convId);
   if (st.abort.signal.aborted) { markStopped(convId, targetId); return { aborted: true }; }
-  const body = api.buildBody(msgs, sendSettings(convId), tools.defs, { logprobs: false });
+  const body = api.buildBody(msgs, sendSettings(convId), tools.defs, { logprobs: false, plain: true });
   Object.assign(body, cont, { max_tokens: maxT, gaudium_turn_prefill: false });   // its own turn is never reused: no background prefill
   return streamPass(st, convId, targetId, body, { kind: 'compaction', compacted, canCompact: false });
 }
@@ -520,7 +539,7 @@ const ctxCache = new Map();
 let ctxTimer = 0, ctxSeq = 0;
 const hashStr = (t) => { let h = 0; for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0; return (h >>> 0).toString(36); };
 function ctxKeyOf(conv, path) {
-  const leaf = path[path.length - 1]; const s = S().settings;
+  const leaf = path[path.length - 1]; const s = chosen();
   return [conv.id, leaf ? leaf.id : '-', leaf ? (leaf.segments || []).length : 0, hashStr(apiOpts().system), s.thinking, s.effort, s.sendReasoning ? 1 : 0, s.a2ui && a2uiOffered() ? 1 : 0,
     collectTools().defs.map((t) => t.function && t.function.name).join(',')].join('|');
 }
@@ -902,8 +921,11 @@ export function App() {
   const desc = useMemo(() => modelDesc(s.hello, s.engine), [s.hello, s.engine && s.engine.info]);
   setDfName(dfFamilyName(desc));   // the df family's name in every method label below (DFlash or DFlash2: the drafter this engine loaded)
   const precision = precisionShort(desc, ei.precision);
-  const methods = loadedMethods(s.settings) || [];
-  const effSet = effSettings(s.settings);
+  const mine = chosen(), changed = changedOptions(s.settings, servedModel());
+  const drafts = draftNow(mine);
+  // (with the draft tokens there is a control that turns drafts off: the methods are the ways to draft)
+  const methods = (loadedMethods(mine) || []).filter((m, _, all) => m !== '0' || !drafts.range || !drafts.range.max || all.length === 1);
+  const effSet = effSettings(mine);
   const efforts = useMemo(() => effortLevels(s.props), [s.props]);
   const vision = !s.props || !s.props.modalities || s.props.modalities.vision !== false;
   const audio = !!(s.props && s.props.modalities && s.props.modalities.audio);   // only when the server advertises audio support
@@ -1006,8 +1028,8 @@ export function App() {
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
-      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
-        greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
+      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} drafts=${drafts} onDrafts=${setDraft} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
+        greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(mine)} changed=${changed.filter((o) => !o.here)} openReplies=${() => set({ dialog: 'settings', settingsTab: 'replies' })} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
         toolCount=${toolCount} notify=${toast} onFiles=${(n) => { attached = n; }} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
@@ -1024,9 +1046,8 @@ export function App() {
           steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} chatSteer=${s.conv.steer} onChatSteer=${(change) => setChatSteer(s.conv.id, change)} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}
       </div>` : null}
     </div>
-    ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}
-        greedyMethod=${ei.greedy} sampledMethod=${ei.sampled}
-        greedyOnlyList=${ei.greedyOnly}
+    ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props}
+        reply=${{ tools: toolCount, model: desc.name || servedModel(), changed, idle: idleOptions(s.settings, servedModel()), onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
     ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => { set({ dialog: null }); jobs.clear(); }}

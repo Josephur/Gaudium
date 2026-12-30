@@ -140,15 +140,54 @@ over: it reaches only the connection that asked for it.
 
 Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ lists the shortcuts.
 
-### 3.1 The speculative method
+### 3.1 Settings of a reply
+
+The message box has the controls for every day: thinking, effort, drafts and the way to draft. Settings,
+Replies has these and all others in groups, each with one line of help:
+
+| Group | Settings |
+|---|---|
+| Sampling | temperature, top-p, top-k, min-p, seed, presence, frequency and repetition penalty |
+| Output | text, JSON or JSON by a schema (`response_format`), stop texts, longest reply |
+| Thinking | on or off, effort, longest thinking (`thinking_budget_tokens`) |
+| Speed | draft tokens, drafting method, reuse of what was read (`cache_prompt`) |
+| Tools | whether the model calls tools (`tool_choice`), several calls at once |
+| Rarely needed | loop guard, token bias, `coupled`, `draft_trunc`, `ignore_eos` |
+
+Values are kept in this browser for each model. A value from before that applies to every model until it is
+changed for one.
+
+- An empty field uses the model's own default, which the field shows.
+- A value that is not at its default is marked "changed". The message box then shows how many of the
+  settings it does not show itself are changed, and opens the panel. **Reset to defaults** puts all of them
+  back for the loaded model.
+- A number out of range is marked with the range. If it is sent anyway, the server refuses it.
+- A setting that the loaded model cannot use, or that does not go together with another one, stays in
+  place, switched off, with the reason. It is not sent then.
+- "At least one" tool holds for your message. After a tool's answer the model may write its own.
+- A summary of the chat (compaction) is not shaped by the output settings.
+
+### 3.2 Draft tokens and the speculative method
+
+**Draft tokens** ("drafts:" beside the message box, and Settings, Replies) sets how many tokens the
+drafter guesses ahead in each step. It is there for every model that is loaded with a drafter, and its
+numbers are the range the server reports (`draft_tokens`, see `server.md` 7.4):
+
+- **auto**: the engine chooses. This is the default unless the server was started with `--draft-tokens`,
+  and the first entry always names the default
+- **off**: no drafts. The readout then shows plain decoding
+- **Exactly this many**: 1 to the drafter's maximum
+- **Engine chooses, at most**: automatic, never above the number
+
+The reply is the same at every setting. Only the speed changes. The choice is sent as
+`gaudium_draft_tokens` when it differs from the default, is kept in this browser for each model, and the
+line under a reply names it. A kept number that a newly loaded drafter cannot do is not sent: the default
+applies and the control says so. With a drafter that works at temperature 0 only, the control is off
+while the request samples, and its tooltip gives the reason.
 
 The method picker lists the method IDs the server says a request may name (`hello.methods.selectable`,
-see `server.md` 7.4): the engine's default, its other method if it has one, and **Off (no speculation)**
-whenever the model has a drafter its engine can leave out of a request (every engine served one request
-at a time; in lanes, all but Gemma 4). Off sends `gaudium_method: "0"`: the request decodes without the
-drafter, at its own temperature, and its readout shows plain decoding. A model without a drafter, or with
-one method and no Off, shows its method as a badge instead of a picker. An older server without the list
-offers the greedy and sampled IDs from `hello.methods`.
+see `server.md` 7.4) when the engine has more than one way to draft. With one, its name is a badge. An
+older server without the list offers the greedy and sampled IDs from `hello.methods`.
 Each ID is sent intact as `gaudium_method`, including any commas in its draft-width list.
 At temperature 0 the sampled-only method is not offered. Picking a greedy-only method while the request would sample:
 
@@ -160,7 +199,7 @@ At temperature 0 the sampled-only method is not offered. Picking a greedy-only m
 A saved choice the loaded model does not run is treated as `default` while that model is loaded and comes
 back when a model that runs it is loaded.
 
-### 3.2 Thinking, effort, and steering
+### 3.3 Thinking, effort, and steering
 
 **Thinking** turns the model's reasoning on or off (`chat_template_kwargs`); with it on, the effort picker
 lists the template's reasoning-effort levels (`/props` `chat_template_caps`). For a model whose chat format
@@ -185,7 +224,7 @@ running take effect from the next message. For a model without a patch or on a r
 switch is shown disabled with the server's reason and `gaudium_steer` is never sent (including after
 switching models mid-chat); on a server started without `--steer` the switch is not shown.
 
-### 3.3 Attachments
+### 3.4 Attachments
 
 The clip button, drag and drop, and paste attach files:
 
@@ -310,7 +349,8 @@ ring's panel. A reply that failed because the conversation no longer fits offers
 | `thinking`, `effort` | `on`, `default` | reasoning, and its effort level (3.2) |
 | `showReasoning` | `stream` | open while it streams then fold, `always` or `never` |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `max_tokens` | empty | sampling; empty = the model's defaults |
-| `method` | `default` | `gaudium_method` (3.1); `0` = Off (no speculation) |
+| `method` | `default` | `gaudium_method` (3.1) |
+| `draftTokens` | empty | `gaudium_draft_tokens` of each model (3.1); no entry = the server's default |
 | `sendReasoning` | on | send earlier turns' reasoning back |
 | `pdfMode` | `text` | PDFs as text or page images (3.3) |
 | `videoFps`, `videoMaxFrames`, `videoMaxSide` | 2, 64, 768 | how video files are drawn into frames |

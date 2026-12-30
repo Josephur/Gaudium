@@ -10,6 +10,7 @@ that covers it. Needs only git and Python, and no build.
 """
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -32,8 +33,11 @@ SOURCES = {".rs", ".rt", ".py", ".js", ".mjs", ".c", ".h", ".s", ".S", ".cpp", "
 
 def files(root=ROOT):
     """The files of the checkout that git tracks or would add."""
-    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                            cwd=root, capture_output=True, text=True, check=True).stdout
+    # A Git hook passes on which repository and index to use, and `root` decides that here.
+    hook = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True).stdout.split()
+    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root,
+                            env={k: v for k, v in os.environ.items() if k not in hook},
+                            capture_output=True, text=True, check=True).stdout
     return sorted({f for f in listed.split("\0") if f and (root / f).is_file()})
 
 

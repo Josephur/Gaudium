@@ -25,6 +25,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RATTLE_TOOLS = REPO_ROOT / "tools" / "rattle"
+# Git tells a hook, and what it starts, which repository to use. The tests make repositories of their own.
+for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+    os.environ.pop(name, None)
 sys.path.insert(0, str(RATTLE_TOOLS))
 
 import identity  # noqa: E402

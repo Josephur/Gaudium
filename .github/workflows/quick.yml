@@ -1,6 +1,7 @@
 name: Short checks
 
 # The checks that take about a minute, on every push to a pull request, draft or not, and on main and tags.
+# A pull request that changes the web page or the tools gets their tests here too, about three minutes more.
 # They are no substitute for the full set (ci.yml), which a draft does not get.
 
 on:
@@ -27,6 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         id: checkout
+        with:
+          fetch-depth: 2  # a pull request is checked out merged: its first parent is the main it was merged with
       # What a commit publishes (AGENTS.md section 7): secrets, private addresses and paths, large files, build output.
       - name: "Repository hygiene: the checks catch what they should"
         timeout-minutes: 5
@@ -49,3 +52,32 @@ jobs:
       - name: Project layout and workflow tests
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: python3 -B -m unittest tools/tests/test_project_layout.py tools/tests/test_ci_workflow.py
+      # Main and tags run these tests in the full set. The project's merge check asks for these two steps by their names:
+      # a skipped one does not count as passed.
+      - name: Which tests the changed files need
+        id: changed
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && github.event_name == 'pull_request' }}
+        run: |
+          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+          if grep -qE '^ui/' <<< "$files"; then echo "page=yes" >> "$GITHUB_OUTPUT"; fi
+          if grep -qE '^(tools|packaging|\.github)/|^docs/rapid\.md$' <<< "$files"; then echo "tools=yes" >> "$GITHUB_OUTPUT"; fi
+      - name: Node for the page tests
+        if: ${{ !cancelled() && steps.changed.outputs.page == 'yes' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: "20.19.2"  # as in ci.yml: other versions read the folder below as one test file
+      - name: Page tests
+        if: ${{ !cancelled() && steps.changed.outputs.page == 'yes' }}
+        working-directory: ui
+        run: node --test test/
+      - name: Tool tests
+        if: ${{ !cancelled() && steps.changed.outputs.tools == 'yes' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-numpy
+          (cd gaudium && cargo fetch --locked)  # two tests ask cargo about the crates, without a network
+          failed=
+          for folder in bench tests steer gate quality; do
+            python3 -B -m unittest discover -s "tools/$folder" -p 'test_*.py' || failed+=" $folder"
+          done
+          if [ -n "$failed" ]; then echo "::error::tool tests failed:$failed"; exit 1; fi

@@ -153,6 +153,19 @@ pub(super) fn try_dispatch(args: &[String]) -> bool {
         if let Err(e)=result{eprintln!("FAIL: {e}");process::exit(2)}
         return true;
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use gaudium::engine::insight::nic_selftest as selftest;
+        if args.len() == 3 && args[1] == selftest::WORKER {
+            gaudium::signals::install();
+            if let Err(e) = gaudium::own_card::accept_env_thunks().and_then(|()| selftest::serve(Path::new(&args[2]))) {
+                gaudium::engine::direct_left::tell_fault();
+                eprintln!("NIC SELFTEST FAIL: {e}");
+                process::exit(1);
+            }
+            return true;
+        }
+    }
     if args.get(1).is_some_and(|a| a == "--q4-nic-profile") {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let result = gaudium::signals::run_direct_command(|| {

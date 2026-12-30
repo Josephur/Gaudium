@@ -192,6 +192,7 @@ pub(super) fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, image
     link.tag(u8::from(p.non_speculative))?;
     link.send_width(p.spec_k)?;
     link.send_width(p.force_draft_k)?;
+    link.send_draft_tokens(p)?;
     link.tag(p.reuse().word())?;
     link.tag(u8::from(p.insight.is_some()))?;
     link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
@@ -212,6 +213,7 @@ pub(super) fn recv_request(link: &mut Link, lane: usize, srv: &mut dyn LaneServe
     params.non_speculative = flag(link)?;
     params.spec_k = link.recv_width()?;
     params.force_draft_k = link.recv_width()?;
+    params.draft_tokens = link.recv_draft_tokens()?;
     params.set_reuse(link.code()?)?;
     let wants = flag(link)?;
     let base = link.recv_u64()?;

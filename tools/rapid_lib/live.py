@@ -1,0 +1,390 @@
+"""Client helpers for open-ended Rapid live card sessions (#1312)."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+
+from . import kernels, orders, plans
+
+MIN_RELOAD_WAIT_S = 30
+MAX_CONSECUTIVE_FAILURES = 3
+YIELD_EXIT_CODES = (75, 143)
+MAX_REPLY_BYTES = 256 * 1024
+
+
+def send(sock_path, payload, timeout=300.0):
+    """Send one compact JSON line to a live Unix socket and read one JSON line reply."""
+    data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > 64 * 1024:
+        raise ValueError("live request exceeds 64 KiB")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout)
+        conn.connect(str(sock_path))
+        conn.sendall(data)
+        conn.shutdown(socket.SHUT_WR)
+        chunks = []
+        total = 0
+        while True:
+            part = conn.recv(4096)
+            if not part:
+                break
+            total += len(part)
+            if total > MAX_REPLY_BYTES:
+                raise ValueError("live reply exceeded 256 KiB")
+            chunks.append(part)
+            if b"\n" in part:
+                break
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise ValueError("live session closed without a reply")
+    return json.loads(raw.splitlines()[0])
+
+
+def parse_priority(raw):
+    if raw is None:
+        return None
+    obj = json.loads(raw) if isinstance(raw, str) else raw
+    plans.exact(obj, plans.FEATURES)
+    return {k: plans.bounded(k, obj[k], -1024, 1024) for k in obj}
+
+
+def build_workload_request(phase, prefix=None, rows=None, tile=None, chain=None, time=None,
+                           samples=None, control_every=5, prompt_path=None, context=1 << 20):
+    if phase not in ("prefill", "decode"):
+        raise ValueError("phase must be prefill or decode")
+    if prefix is None:
+        prefix = 1024 if phase == "decode" else 0
+    if rows is None:
+        rows = 1 if phase == "decode" else 1024
+    plans.validate_work(phase, rows, prefix, context)
+    if tile is not None:
+        plans.bounded("tile", tile, 1, min(rows, 1024))
+        if phase == "prefill" and (tile % 32 or rows % tile):
+            raise ValueError(f"tile must be a multiple of 32 dividing {rows}")
+    if phase == "decode" and chain is not None:
+        raise ValueError("decode workload takes no chain flag")
+    if samples is not None:
+        plans.bounded("samples", samples, 2, 20)
+    plans.bounded("control_every", control_every, 1, 20)
+    req = {
+        "cmd": "workload",
+        "phase": phase,
+        "prefix": prefix,
+        "rows": rows,
+        "control_every": control_every,
+    }
+    if tile is not None:
+        req["tile"] = tile
+    if chain is not None:
+        req["chain"] = bool(chain)
+    if time is not None:
+        req["time"] = bool(time)
+    if samples is not None:
+        req["samples"] = samples
+    if prompt_path is not None:
+        req["prompt_path"] = str(prompt_path)
+    return req
+
+
+def build_try_request(name, tile=None, chain=None, time=None, priority=None,
+                      order_path=None, order_sha384=None, kernel_specs=None,
+                      samples=None, force=False, force_control=False):
+    if not isinstance(name, str) or not plans.NAME.fullmatch(name) or name == "control":
+        raise ValueError("each try needs a short id matching [a-zA-Z0-9][a-zA-Z0-9._-]{0,79}; 'control' is reserved")
+    req = {"cmd": "try", "id": name}
+    if tile is not None:
+        req["tile"] = plans.bounded("tile", tile, 1, 1024)
+    if chain is not None:
+        req["chain"] = bool(chain)
+    if time is not None:
+        req["time"] = bool(time)
+    pri = parse_priority(priority)
+    if pri:
+        req["priority"] = pri
+    if order_path is not None or order_sha384 is not None:
+        if not (order_path and order_sha384):
+            raise ValueError("provide both order_path and order_sha384")
+        req["order_path"] = str(order_path)
+        req["order_sha384"] = str(order_sha384)
+    if kernel_specs:
+        if len(kernel_specs) > 16:
+            raise ValueError("at most 16 replacement kernels per try")
+        req["kernels"] = list(kernel_specs)
+    if samples is not None:
+        req["samples"] = plans.bounded("samples", samples, 2, 20)
+    if force:
+        req["force"] = True
+    if force_control:
+        req["force_control"] = True
+    return req
+
+
+def prepare_order(order_file, check_order=None):
+    """Validate a raw .order TSV file (and sibling graphs.tsv when present) and return (order_sha384, absolute_path)."""
+    p = Path(order_file).resolve()
+    if not p.is_file():
+        raise ValueError(f"order file not found: {p}")
+    size = p.stat().st_size
+    if size == 0 or size > 4 << 20:
+        raise ValueError("order file is empty or exceeds 4 MiB")
+    blob = p.read_bytes()
+    catalog = None
+    sibling_graphs = p.parent / "graphs.tsv"
+    if sibling_graphs.is_file():
+        catalog = orders.graphs(sibling_graphs)
+    seen = set()
+    with orders.validation(check_order) as check:
+        for line in blob.decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) != 2:
+                raise ValueError("malformed order line; expected KEY<tab>INDICES")
+            key, seq = parts
+            if key in seen:
+                raise ValueError(f"duplicate graph key {key}")
+            cols = list(map(int, seq.split(",")))
+            if catalog is not None:
+                if key not in catalog:
+                    raise ValueError(f"unknown graph key {key} for sibling graphs.tsv")
+                check(catalog[key], cols)
+            elif sorted(cols) != list(range(len(cols))):
+                raise ValueError("order line must be a permutation of 0..N-1")
+            seen.add(key)
+    if not seen:
+        raise ValueError("order file contains no graph schedules")
+    return orders.sha(blob), str(p)
+
+
+def compile_kernel(tree, rev, target, source, out_dir, compiler=None, defines=()):
+    """Compile one edited TPC .c source for live replacement and return its kernel descriptor."""
+    if not plans.NAME.fullmatch(target) or not target.endswith(".o"):
+        raise ValueError("choose a target ending in .o from tools/rapid kernels")
+    src_path = Path(source).resolve()
+    if not src_path.is_file() or src_path.stat().st_size > 2 << 20 or src_path.suffix != ".c":
+        raise ValueError(f"{src_path} must be a .c file below 2 MiB")
+    content = src_path.read_bytes()
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        root = Path(tmp)
+        with subprocess.Popen(["git", "-C", str(tree), "archive", rev, "kernels"], stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "-xf", "-", "-C", str(root)], stdin=archive.stdout, check=True)
+            if archive.wait():
+                raise ValueError("could not export kernel sources")
+        src_name, cmd = kernels.command(root, target)
+        (root / "kernels/tpc" / src_name).write_bytes(content)
+        tmp_obj = root / target
+        pin = kernels.compile_one(compiler, root, [*cmd, *defines], tmp_obj)
+        dest_obj = out / f"{pin}.o"
+        if not dest_obj.exists():
+            dest_obj.write_bytes(tmp_obj.read_bytes())
+    return {
+        "target": target,
+        "path": str(dest_obj),
+        "pin": pin,
+        "source": str(src_path),
+        "source_sha256": hashlib.sha256(content).hexdigest(),
+    }
+
+
+def parse_kernel_arg(spec):
+    """Parse TARGET:PATH where PATH is either a .c source or a precompiled .o object."""
+    if ":" not in spec:
+        raise ValueError(f"expected TARGET:PATH for --kernel, got {spec!r}")
+    target, path = spec.split(":", 1)
+    if not plans.NAME.fullmatch(target) or not target.endswith(".o"):
+        raise ValueError(f"invalid kernel target {target!r}")
+    p = Path(path).resolve()
+    if not p.is_file():
+        raise ValueError(f"kernel file not found: {p}")
+    return target, p
+
+
+def precompiled_kernel(target, obj_path):
+    """Verify a precompiled .o ELF and return its live kernel descriptor."""
+    blob = Path(obj_path).read_bytes()
+    pin = hashlib.sha384(plans.machine_text(blob)).hexdigest()
+    return {"target": target, "path": str(Path(obj_path).resolve()), "pin": pin}
+
+
+class ReloadPolicy:
+    """Enforce queue-safe reload discipline after clean yields on an open-ended card grant."""
+
+    def __init__(self, min_wait_s=MIN_RELOAD_WAIT_S, max_failures=MAX_CONSECUTIVE_FAILURES):
+        self.min_wait_s = max(int(min_wait_s), MIN_RELOAD_WAIT_S)
+        self.max_failures = max(int(max_failures), 1)
+        self.consecutive_failures = 0
+        self.reloads = 0
+        self.total_load_s = 0.0
+        self.total_prefix_fill_s = 0.0
+        self.total_tries = 0
+        self.total_wall_s = 0.0
+
+    def record_session(self, exit_code, health_passed, load_s=0.0, prefix_fill_s=0.0, tries=0, wall_s=0.0):
+        """Record one finished card grant and return (should_reload, wait_s, reason)."""
+        self.total_load_s += max(0.0, float(load_s))
+        self.total_prefix_fill_s += max(0.0, float(prefix_fill_s))
+        self.total_tries += max(0, int(tries))
+        self.total_wall_s += max(0.0, float(wall_s))
+        if not health_passed:
+            self.consecutive_failures += 1
+            return False, 0, "health check did not pass; stopping immediately (alert queue owner)"
+        if exit_code == 0:
+            self.consecutive_failures = 0
+            return False, 0, "session ended cleanly"
+        if exit_code in YIELD_EXIT_CODES:
+            self.consecutive_failures = 0
+            self.reloads += 1
+            return True, self.min_wait_s, f"clean yield (exit {exit_code}); reloading after {self.min_wait_s}s"
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= self.max_failures:
+            return False, 0, f"stopped after {self.consecutive_failures} consecutive failed starts"
+        return True, self.min_wait_s, f"start failed (exit {exit_code}); retry {self.consecutive_failures}/{self.max_failures} after {self.min_wait_s}s"
+
+    def effective_tries_per_hour(self):
+        if self.total_tries == 0 or self.total_wall_s <= 0.0:
+            return 0.0
+        return round(self.total_tries * 3600.0 / self.total_wall_s, 2)
+
+
+def update_top20(ledger_path, top20_path, session_label="", limit=20):
+    """Rebuild the human-readable current Top-20 Markdown table atomically from a live ledger."""
+    ledger = Path(ledger_path)
+    out = Path(top20_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = out.with_suffix(out.suffix + ".lock")
+    with lock_path.open("a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        return _write_top20_locked(ledger, out, session_label=session_label, limit=limit)
+
+
+def _write_top20_locked(ledger, out, session_label="", limit=20):
+    by_sig = {}
+    wl_ctrl_ms = {}
+    wl_max_drift = {}
+    counts = dict(tries=0, exact=0, duplicates=0, wrong=0, refused=0, controls=0)
+    last_rate = 0.0
+    last_slots = None
+    last_workload = ""
+    cur_wl_key = None
+    if ledger.is_file():
+        for raw in ledger.read_text(errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            cmd = rec.get("cmd")
+            if rec.get("code_slots_left") is not None:
+                last_slots = rec["code_slots_left"]
+            if rec.get("effective_tries_per_hour") is not None:
+                last_rate = float(rec["effective_tries_per_hour"])
+            status = str(rec.get("status") or "")
+            if cmd == "workload" and rec.get("ok"):
+                wl = rec.get("workload") or {}
+                if wl:
+                    cur_wl_key = (wl.get("phase", ""), wl.get("prefix", 0), wl.get("rows", 0))
+                    last_workload = f"{wl.get('phase','')} prefix={wl.get('prefix',0)} rows={wl.get('rows',0)}"
+                    cms = rec.get("control_ms")
+                    if cms and float(cms) > 0:
+                        wl_ctrl_ms.setdefault(cur_wl_key, []).append(float(cms))
+            elif cmd == "control" and rec.get("ok"):
+                counts["controls"] += 1
+                if cur_wl_key is not None:
+                    cms = rec.get("control_ms")
+                    if cms and float(cms) > 0:
+                        wl_ctrl_ms.setdefault(cur_wl_key, []).append(float(cms))
+                    dp = abs(float(rec.get("drift_pct") or 0.0))
+                    wl_max_drift[cur_wl_key] = max(wl_max_drift.get(cur_wl_key, 0.0), dp)
+            elif cmd == "try" or (cmd is None and not rec.get("ok") and status == "code-budget-full"):
+                if not rec.get("ok") and status == "yielding":
+                    continue
+                counts["tries"] += 1
+                phase = rec.get("phase") or ""
+                prefix = rec.get("prefix", 0)
+                rows = rec.get("rows", 0)
+                wkey = (phase, prefix, rows)
+                if rec.get("control_ms") and float(rec["control_ms"]) > 0:
+                    if rec.get("control_checked") or wkey not in wl_ctrl_ms:
+                        wl_ctrl_ms.setdefault(wkey, []).append(float(rec["control_ms"]))
+                dp = abs(float(rec.get("drift_pct") or 0.0))
+                wl_max_drift[wkey] = max(wl_max_drift.get(wkey, 0.0), dp)
+                if not rec.get("ok"):
+                    counts["refused"] += 1
+                elif status == "ok" and rec.get("exact"):
+                    counts["exact"] += 1
+                    sig = str(rec.get("signature") or rec.get("id") or counts["tries"])
+                    key = (phase, prefix, rows, sig)
+                    prev = by_sig.get(key)
+                    if prev is None or float(rec.get("delta_pct", -1e9)) > float(prev.get("delta_pct", -1e9)):
+                        by_sig[key] = rec
+                elif status.startswith("duplicate-"):
+                    counts["duplicates"] += 1
+                else:
+                    counts["wrong"] += 1
+    wl_drift_span = {}
+    for wkey, vals in wl_ctrl_ms.items():
+        span = ((max(vals) - min(vals)) / min(vals) * 100.0) if len(vals) >= 2 and min(vals) > 0 else 0.0
+        wl_drift_span[wkey] = max(span, wl_max_drift.get(wkey, 0.0))
+    ranked = sorted(
+        by_sig.values(),
+        key=lambda r: (float(r.get("delta_pct", -1e9)), float(r.get("compute_delta_pct", -1e9))),
+        reverse=True,
+    )[:limit]
+    lines = [
+        f"# Rapid Live — Current Best {limit}" + (f" ({session_label})" if session_label else ""),
+        "",
+        (
+            f"- **Distinct exact programs:** {len(by_sig)} | **Total tries:** {counts['tries']} "
+            f"(exact={counts['exact']}, duplicates={counts['duplicates']}, wrong={counts['wrong']}, refused={counts['refused']})"
+        ),
+        (
+            f"- **Active workload:** {last_workload or 'none'} | **Effective rate:** {last_rate:.1f} tries/hr | "
+            f"**Code slots left:** {last_slots if last_slots is not None else 'n/a'}"
+        ),
+        "",
+        "| Rank | Workload | ID | Program Hash | What Changed | Time (ms) | Control (ms) | Gain (%) | Compute Gain (%) | Drift (%) | Signal |",
+        "|---:|---|---|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for rank, r in enumerate(ranked, 1):
+        wkey = (r.get("phase") or "", r.get("prefix", 0), r.get("rows", 0))
+        wl = f"{wkey[0]} p={wkey[1]} r={wkey[2]}".strip()
+        sig = str(r.get("signature") or "")[:12]
+        chg = str(r.get("change") or r.get("id") or "").replace("|", "/")
+        delta = float(r.get("delta_pct", 0.0))
+        row_drift = abs(float(r.get("drift_pct", 0.0)))
+        eff_drift = max(row_drift, wl_drift_span.get(wkey, 0.0))
+        n_ctrl = len(wl_ctrl_ms.get(wkey, ()))
+        if delta <= 0.0:
+            signal = "tie" if abs(delta) < 0.005 else "slower"
+        elif r.get("unstable") or (eff_drift > 0.0 and delta <= eff_drift):
+            signal = f"<= drift ({eff_drift:.1f}%)"
+        elif n_ctrl < 2:
+            signal = "needs repeat (1 ctrl)"
+        else:
+            signal = "above drift — repeat"
+        lines.append(
+            f"| {rank} | {wl} | `{r.get('id','')}` | `{sig}` | {chg} | "
+            f"{float(r.get('med_ms',0)):.3f} | {float(r.get('control_ms',0)):.3f} | "
+            f"{delta:+.2f}% | {float(r.get('compute_delta_pct',0)):+.2f}% | "
+            f"{row_drift:.2f}% | {signal} |"
+        )
+    if not ranked:
+        lines.append("| — | — | — | — | No exact candidates measured yet | — | — | — | — | — | — |")
+    body = "\n".join(lines) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(body)
+        os.replace(tmp_name, out)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return out

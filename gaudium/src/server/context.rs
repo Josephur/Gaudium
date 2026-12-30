@@ -161,7 +161,9 @@ pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
         own.direct_family = own.direct_family.or_else(|| direct::family_of(id));
     }
     check_draft_k_target(&cfg)
-        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.".into())
+        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.")?;
+    // TODO(proof #1217): a change that the start would refuse for `--draft-tokens` is refused before the restart.
+    super::draft_tokens::check_start(&cfg)
 }
 
 /// What a passed check knows of the load.
@@ -178,10 +180,13 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         crate::nic::options::set_several_models(serves_several_models(&cfg));
         let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
-        if let Ok(spec) = ModelText::open(&dir).and_then(|t| t.spec()) {
-            if !embed_settings_of(&cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
-                ctx_budget::CtxBudget::of(&cfg, id).per_slot()?;
-            }
+        if cfg.mock_engine.is_none()
+            || ModelText::open(&dir)
+                .and_then(|t| t.spec())
+                .ok()
+                .is_none_or(|spec| !embed_settings_of(&cfg, id, &spec).is_ok_and(|(emb, _, _)| emb))
+        {
+            ctx_budget::CtxBudget::of(&cfg, id).per_slot()?;
         }
         let ctx = served_max_ctx(&cfg, id, &dir);
         vision_serve_of(&cfg, id, &dir, ctx)?;

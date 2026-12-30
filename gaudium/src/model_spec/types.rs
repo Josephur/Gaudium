@@ -401,6 +401,9 @@ pub struct ModelSpec {
     pub is_embedding: bool,
     /// Sequence pooling mode for embedding checkpoints (`Last` by default).
     pub pooling: PoolingType,
+    /// Weight encoding stored on disk when the checkpoint is a GGUF file (e.g. `"GGUF Q8_0"`),
+    /// derived from its actual tensor metadata; `None` for safetensors checkpoints.
+    pub disk_format: Option<String>,
 }
 
 /// [moe] Where the routed experts of a MoE trunk live (`engine/moe_slots.rs`): the verified plan

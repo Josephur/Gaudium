@@ -17,7 +17,7 @@ use super::batch::BatchLaneServer;
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, Stepped, Environment, Features, WorkerProfile};
 
 const BATCH: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"MGBDRAW1"),
+    version: u64::from_le_bytes(*b"MGBDRAW2"),
     worker_arg: "--mg-direct-worker",
     long_name: "Muse Glimmer Direct batch",
     short_name: "Muse Glimmer",
@@ -184,7 +184,7 @@ const VERIFYING: u8 = 30;
 const STEER_DOSE: u8 = 31;
 const STEER_AUTO: u8 = 32;
 const STEER_VERDICT: u8 = 33;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERJ");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERK");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
@@ -377,6 +377,7 @@ impl Link {
         self.tag(p.reuse().word())?;
         self.send_width(p.spec_k)?;
         self.send_width(p.force_draft_k)?;
+        self.send_draft_tokens(p)?;
         for word in Together::words(p.together) {
             self.send_u64(word)?;
         }
@@ -401,6 +402,7 @@ impl Link {
         p.set_reuse(self.code()?)?;
         p.spec_k = self.recv_width()?;
         p.force_draft_k = self.recv_width()?;
+        p.draft_tokens = self.recv_draft_tokens()?;
         let who = [self.recv_u64()?, self.recv_u64()?];
         p.together = Together::of_words(who).map_err(bad)?;
         if !flag(self.code()?)? {
@@ -1260,7 +1262,12 @@ fn recv_one_lane_open(
     // (what the parent planned and admitted: nothing else is parked here)
     cfg.park_told = Some(park);
     cfg.prompt_store = crate::prompt_store::from_frame(store);
-    cfg.step.draft_fp8 = Some(draft_fp8);
+    // TODO(proof #1217): a load without a drafter names no format of one, and one with a drafter the
+    // format its parent admitted.
+    if draft_fp8 && !mode.has_drafter() {
+        return Ok(Err("the Muse Glimmer Direct open frame names the format of a drafter it has not".into()));
+    }
+    cfg.step.draft_fp8 = mode.has_drafter().then_some(draft_fp8);
     cfg.spec = match (mode, draft_dir.is_empty()) {
         (Mode::Plain, true) => None,
         (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {
@@ -2557,6 +2564,34 @@ mod tests {
             assert_eq!(lanes, 1);
             assert_eq!(got.hbm_limit_bytes, cap);
             assert_eq!(got.cards, None);
+        }
+
+        // The format of a drafter crosses the border, and a load without one names none.
+        for (mode, drafter, want) in [
+            (Mode::Plain, Drafter::Absent, Some(None)),
+            (Mode::Seed, Drafter::Absent, Some(None)),
+            (Mode::Assistant, Drafter::Bf16, Some(Some(false))),
+            (Mode::Assistant, Drafter::Fp8, Some(Some(true))),
+            (Mode::Plain, Drafter::Fp8, None),
+            (Mode::Seed, Drafter::Fp8, None),
+        ] {
+            let (mut parent, mut child) = pair();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.max_ctx = 65_536;
+            let method = match mode {
+                Mode::Plain => None,
+                Mode::Seed => Some(SpecMethod::DFusion),
+                Mode::Assistant => Some(SpecMethod::DFlash2 { draft_model: "drafter".into() }),
+            };
+            cfg.spec = method.map(|method| SpecConfig { method, draft_k: vec![fusion::WIDTH] });
+            send_one_lane_open(&mut parent, direct_owner::OPEN, &cfg, (0, 0), mode, drafter, (mode == Mode::Assistant).then_some(Path::new("drafter")), None, &taps::Ask::default(), &spec).unwrap();
+            assert_eq!(child.code().unwrap(), direct_owner::OPEN);
+            let version = child.recv_u64().unwrap();
+            match (recv_one_lane_open(&mut child, version).unwrap(), want) {
+                (Ok((got, ..)), Some(want)) => assert_eq!(got.step.draft_fp8, want, "{mode:?} {drafter:?}"),
+                (Err(e), None) => assert!(e.contains("format of a drafter"), "{e}"),
+                (got, _) => panic!("{mode:?} {drafter:?}: {:?}", got.map(|_| "opened")),
+            }
         }
 
         // Missing physical card in worker: inherited cap must fail closed before load_owner.

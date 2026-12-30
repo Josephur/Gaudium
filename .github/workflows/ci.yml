@@ -6,6 +6,7 @@ name: CI
 #
 # A draft gets only the short checks (quick.yml). Here all its jobs are skipped, so GitHub shows the run as
 # skipped, not as passed. A pull request that changes only documents gets no run here at all.
+# The long Rust tests of a pull request from this repository run on the project's own machines (job `tests`).
 #
 # No job opens a Gaudi card (the runner has none) and nothing here runs on a schedule.
 #
@@ -82,9 +83,11 @@ jobs:
 
   # The whole of `cargo test --locked`, in three parts at the same time, apart from the packaging: on a runner
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
+  # Not for a pull request from a branch of this repository: the project's own machines run these tests there, and the
+  # commit status "Own full suite" on the exact commit has the result. The job `rapid` runs the few it leaves out.
   tests:
     name: Rust tests (${{ matrix.part.name }})
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -95,9 +98,6 @@ jobs:
             args: --lib --bins --examples engine::nemochonk
           - name: library, everything else
             args: --lib --bins --examples -- --skip engine::nemochonk
-          # both runners of Rapid are behind features, so no other part runs their tests
-          - name: library, Rapid runners
-            args: --features rapid-family,rapid-stage --lib rapid
           - name: integration and documentation
             args: --test '*'
             then: --doc
@@ -119,6 +119,33 @@ jobs:
         if: matrix.part.then
         working-directory: gaudium
         run: cargo test --locked ${{ matrix.part.then }}
+
+  # Both runners of Rapid are behind features, so no other job runs their tests.
+  rapid:
+    name: Rust tests (library, Rapid runners)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Say where the other Rust tests run
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          echo '::notice title=The other Rust tests did not run here::They are skipped, not passed. The commit status "Own full suite" on this exact commit has their result.'
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+      - name: Rust tests
+        working-directory: gaudium
+        run: cargo test --locked --features rapid-family,rapid-stage --lib rapid
+      # The job `tests` runs them everywhere else.
+      - name: Tests inside the examples
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: gaudium
+        run: cargo test --locked --examples
 
   build:
     name: Build, test and package
@@ -169,6 +196,10 @@ jobs:
 
       - name: Install numpy for the tool tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends python3-numpy
+
+      - name: Crates for the tool tests, which ask cargo about them without a network
+        working-directory: gaudium
+        run: cargo fetch --locked
 
       - name: Rapid client and workflow tests (no card)
         run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
@@ -358,7 +389,7 @@ jobs:
   release:
     name: Draft the GitHub Release
     if: github.ref_type == 'tag'
-    needs: [build, tests, verify]
+    needs: [build, tests, rapid, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

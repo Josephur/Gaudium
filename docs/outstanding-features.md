@@ -19,7 +19,7 @@ do and the Direct engines cannot do yet. [Upgrading](upgrading.md) says how to m
 
 | Missing | Refused before the card | Now | Issue |
 |---|---|---|---|
-| Models from GGUF files (Qwen3.5 / 3.8, Qwen3.6, Inkling 2, Qwen3-VL-Embedding) | yes | `Direct GGUF loading is pending (#783)`. Use a checkpoint directory. `--inspect-model` still reads the file. | [#783](https://github.com/Josephur/Gaudium/issues/783) |
+| Models from GGUF files other than dense Qwen3 / Qwen3-VL embeddings (Qwen3 causal LMs, Qwen3.5 / 3.8, Qwen3.6, Inkling 2, plus Qwen3-VL GGUF vision projectors / mmproj) | yes | `Direct GGUF loading is pending (#783)`. Use a checkpoint directory. Dense Qwen3 / Qwen3-VL text embedding GGUFs load on Direct with an explicit card weight format (`--precision bf16`, or `--precision fp8` with an activation-scale table, #1203) and memory-planned `--parallel N` slots (#1213). `--inspect-model` still reads every GGUF file. | [#783](https://github.com/Josephur/Gaudium/issues/783) |
 | Weights in 2, 3 or 4 bits (AutoRound, GPTQ) | yes | `Direct does not load … weights yet (#1036)`. Use a BF16 or FP8 checkpoint. | [#1036](https://github.com/Josephur/Gaudium/issues/1036) |
 | The circuit breaker (`--circuit-breaker` and its settings) | yes | `--circuit-breaker has been retired`. [What does its work now, and what has no successor](server.md#79-the-repetition-guard---loop-guard) | will not come back ([#1120](https://github.com/Josephur/Gaudium/issues/1120)) |
 | The host's flight recorder (`--flight-recorder FILE`): a file of the counters and a coarse timeline | yes | `--flight-recorder is not supported by Direct engines`. Old files can still be read with `tools/flight_recorder.py`. | [#1133](https://github.com/Josephur/Gaudium/issues/1133) |
