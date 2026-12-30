@@ -267,19 +267,15 @@ fn bind(
         None => 1,
         Some(p) => p
             .as_u64()
-            .filter(|&n| crate::decisions::ln_lanes_arg_ok(n, crate::engine::MAX_EMBED_LANES))
-            .ok_or_else(|| {
-                format!(
-                    "Parallel slots must be between 1 and {}.",
-                    crate::engine::MAX_EMBED_LANES
-                )
-            })?,
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| "Parallel slots must be at least 1.".to_string())?,
     };
     let text = ModelText::open(&dir)?;
     let spec = text.spec()?;
     spec.validate().map_err(|e| e.to_string())?;
     text.tokenizer_for(&spec)?;
     if dir.is_dir()
+        && !crate::gguf::looks_like_gguf(&dir)
         && !fs::read_dir(&dir)
             .map_err(|e| e.to_string())?
             .flatten()
@@ -332,7 +328,7 @@ fn bind(
     // checking until Phase 2 evaluates the effective context (and recheck on fallback if skipped).
     // TODO(proof #1217): no non-embedding alias survives restore with `per_slot()` failing,
     // while a valid saved context override is never rejected against a smaller superseded base context.
-    if !defer.context && !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
+    if !defer.context {
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
     if let Some(sel) = selection {
@@ -888,11 +884,14 @@ fn restore_lines(
                 let mut fallback_err = added[pos].deferred_draft_err.clone();
                 if fallback_err.is_none() {
                     if let Some(dir) = cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone()) {
-                        if let Ok(spec) = ModelText::open(&dir).and_then(|t| t.spec()) {
-                            if !super::embed_settings_of(cfg, &id, &spec).is_ok_and(|(emb, _, _)| emb) {
-                                if let Err(err) = super::ctx_budget::CtxBudget::of(cfg, &id).per_slot() {
-                                    fallback_err = Some(err);
-                                }
+                        if cfg.mock_engine.is_none()
+                            || ModelText::open(&dir)
+                                .and_then(|t| t.spec())
+                                .ok()
+                                .is_none_or(|spec| !super::embed_settings_of(cfg, &id, &spec).is_ok_and(|(emb, _, _)| emb))
+                        {
+                            if let Err(err) = super::ctx_budget::CtxBudget::of(cfg, &id).per_slot() {
+                                fallback_err = Some(err);
                             }
                         }
                         if fallback_err.is_none() {

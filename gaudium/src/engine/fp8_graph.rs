@@ -67,6 +67,27 @@ pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(),
     require_formats(cfg, route, false)
 }
 
+/// Refuses omitted weight precision (`WeightPrecision::Auto`) when a GGUF checkpoint stores
+/// weights in an encoding the card cannot run natively (such as `GGUF Q8_0`), requiring the user
+/// to name the on-card weight format explicitly (`--precision bf16` or `--precision fp8`).
+// TODO(proof #1217): a GGUF whose stored format cannot run on the card never silently
+// converts to BF16 or FP8 when `--precision` is omitted.
+pub fn check_gguf_precision(
+    precision: WeightPrecision,
+    spec: &super::ModelSpec,
+) -> Result<(), String> {
+    if precision == WeightPrecision::Auto {
+        if let Some(disk) = spec.disk_format.as_deref().filter(|&d| d != "GGUF BF16") {
+            return Err(format!(
+                "weights are stored as {disk}, which the card cannot run directly; name the card \
+                 format explicitly with --precision bf16 (or --precision <id>=bf16) or \
+                 --precision fp8 (with --fp8-act)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`require_bf16`] for a loader that also converts weights to FP8. The KV and the
 /// prediction head stay BF16, and calibration stays with the graphs.
 pub(crate) fn require_bf16_or_converted(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
