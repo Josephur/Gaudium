@@ -1,3 +1,5 @@
+//! Tests of the command line: which word selects the command, and which options each takes.
+//!
 //! Only the command selects the mode. Prompt text is data, even when it
 //! names another command. Stop at an unknown option before any model load.
 //! A command is named where its own parser reads an option, so options may

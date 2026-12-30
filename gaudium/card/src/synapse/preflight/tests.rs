@@ -1,3 +1,5 @@
+//! Tests of the preflight report on made-up hosts.
+
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};

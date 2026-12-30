@@ -1,3 +1,5 @@
+//! Conversations of several users kept in host memory and on disk, over four host workers.
+
 mod delta;
 mod flash;
 use super::*;

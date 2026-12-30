@@ -1,3 +1,5 @@
+//! Tests of the prompt programs: options, sharing, binding and dataflow.
+
 mod pages;
 mod pieces;
 mod share;

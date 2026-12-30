@@ -1,3 +1,5 @@
+//! Expert programs that only read a prompt, chained without a stop between their parts.
+//!
 //! Prompt-only Compact trains. Reuse the two weight slots and the activation,
 //! never a Compact destination or its route slice inside the same program.
 use super::{

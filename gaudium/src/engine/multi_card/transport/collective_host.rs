@@ -1,3 +1,5 @@
+//! Exchanges between several cards through host memory ([`super::collective_arena`]).
+
 use super::collective_arena::{
     CardCollective, ExchangeTag, ShmCollectiveArena, StepDecision, MAX_COLLECTIVE_RANKS,
 };

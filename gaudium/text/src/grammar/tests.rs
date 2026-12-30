@@ -1,3 +1,5 @@
+//! Tests of constrained replies: JSON mode, schemas and tool calls.
+
 use std::sync::Arc;
 
 use super::build::{self, Answer, CallForm, CallTags, ToolDef};

@@ -1,3 +1,4 @@
+// The observatory's time axis.
 import { clamp, ms, split } from './trace.js';
 
 const $ = id => document.getElementById(id);

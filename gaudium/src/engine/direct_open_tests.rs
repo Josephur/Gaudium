@@ -1,3 +1,5 @@
+//! Tests of what a Direct load checks and starts before the card opens.
+
 use super::*;
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};

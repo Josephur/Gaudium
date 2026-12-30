@@ -1,3 +1,5 @@
+//! The engine families in the source tree, for the tests that must cover every one.
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};

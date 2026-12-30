@@ -1,4 +1,4 @@
-//! Prompt tiles on Direct: the graph-compiler path's tile graphs (embedding, one graph per
+//! Prompt tiles on Direct: the family's tile graphs (embedding, one graph per
 //! application kind, final mix, one-row head), each bound per use.
 //!
 //! An application graph names its tensors generically (`x_in`, `S0..S3`, `L_*`, `A_*`, ...).

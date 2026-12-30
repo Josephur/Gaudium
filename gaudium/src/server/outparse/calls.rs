@@ -1,3 +1,5 @@
+//! Reads the tool calls inside a reply, in each family's form.
+
 use crate::core::tool_calls::CallEvent;
 use crate::json::{parse_json, JsonValue};
 

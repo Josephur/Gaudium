@@ -1,3 +1,5 @@
+//! Turns the edited weights of a model on and off (`POST /gaudium/patch`).
+//!
 //! Model-wide weight changes load the model again. They never enter the per-token activation
 //! control path.
 use super::*;

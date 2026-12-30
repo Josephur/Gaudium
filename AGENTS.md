@@ -21,30 +21,37 @@ Gaudium is a clean-room inference engine for Intel Gaudi 2 (HL-225). The release
 
 ## Project layout
 
-Start here before searching the tree. Each file opens with a `//!` line that says what it does, so `grep -m1 '^//!' gaudium/src/engine/*.rs` lists a folder's contents. When you add, move or remove a folder named here, update this section in the same PR.
+To find a part, search the [code map](docs/code-map.md): it has one line for every source file, and a list of where to start for frequent work. For example `grep -i 'prompt lookup' docs/code-map.md`. The line is the first sentence of the `//!` text each file opens with, so keep that true when you change a file. After you add, move or remove a file, run `tools/code-map` and commit the result. When a folder named below changes, update this section in the same PR. `tools/hygiene.sh` checks all of it.
 
 **Direct is the only engine.** It builds its own command lists and launches them through the G2CFirm SDK. The older engine that used the vendor's graph compiler is gone. `gaudium_base::graph` remains as the neutral description that Direct code lowers into programs. Remaining uses of "Wave" or "recipe" are leftovers or helpers, not a second path to extend.
 
 | Work on | Where |
 |---|---|
 | Command line, help, options | `gaudium/src/cli/`, entry point `gaudium/src/main.rs` |
-| HTTP server, model loading and switching, tools, chat formats | `gaudium/src/server/` (`routes.rs`, `admission.rs`, `lifecycle.rs`, `ctx_budget.rs` for the context split, `lanes.rs`) |
-| Reading a checkpoint's configuration | `gaudium/src/model_spec/`, GGUF in `gaudium/src/gguf/` |
-| Parts all models share: loading, prompts, lanes, scheduling, sampling, drafting, workers | `gaudium/src/engine/direct_*` and `gaudium/src/engine/shared/` |
+| HTTP server, model loading and switching, tools, chat formats | `gaudium/src/server/` (`routes.rs`, `admission.rs`, `lifecycle.rs`, `ctx_budget.rs` for the context split, `lanes.rs`), chat text in `gaudium/src/model_text/` |
+| Reading a checkpoint's configuration | `gaudium/src/model_spec/`, GGUF in `gaudium/src/gguf/`, edited weights in `gaudium/src/weight_patch/` |
+| Parts all models share: loading, prompts, lanes, scheduling, sampling, workers | `gaudium/src/engine/direct_*`, `gaudium/src/engine/shared/` and the single files `gaudium/src/engine/*.rs` |
+| Drafting | `gaudium/src/engine/shared/drafts/`, `gaudium/src/engine/shared/spec/`, `gaudium/src/engine/spec*`, `gaudium/src/engine/draft_*` |
 | Which formats and options each family supports | `gaudium/src/engine/load_formats.rs`, `gaudium/src/engine/option_support.rs` |
 | Several cards | `gaudium/src/engine/multi_card/` |
-| One model family | `gaudium/src/engine/{gemma4,inkling2,muse_glimmer,qwen3,qwen4}/direct/`, `gaudium/src/engine/qwen_image/` |
+| One model family | `gaudium/src/engine/{gemma4,inkling2,muse_glimmer,qwen3,qwen4}/direct/`, the family's other files `gaudium/src/engine/{gemma4,inkling2,muse_glimmer,qwen3,qwen4}*`, `gaudium/src/engine/qwen_image/` |
 | NemoChonk (Nano, Flash) | `gaudium/src/engine/nemochonk/`: `runtime/` scheduler and drafter, `cards/` placement and prefill and decode programs, `experts/` routed experts, `recurrent/`, `sparse/` attention and index |
-| Weight formats | `gaudium/src/engine/fp8_pack/`, `gaudium/src/engine/w4/`, `gaudium/src/engine/lbf16/` |
-| Radar, mind reader, observatory, steering | `gaudium/src/engine/insight/`, `gaudium/src/observatory/`, `gaudium/src/steer/` |
-| Learned drafts, prompt cache, prompts on disk | `gaudium/src/dfusion/`, `gaudium/src/cache_ram/`, `gaudium/src/prompt_store/` |
+| Weight formats | `gaudium/src/engine/fp8_*`, `gaudium/src/engine/w4/`, `gaudium/src/engine/lbf16/` |
+| Radar, mind reader, observatory, steering | `gaudium/src/engine/insight/`, `gaudium/src/observatory/`, `gaudium/src/steer/`, tools in `tools/nic_insight/` and `tools/steer/` |
+| Learned drafts, prompt cache, prompts on disk | `gaudium/src/dfusion/`, `gaudium/src/cache_ram/`, `gaudium/src/prompt_store/`, drafter training in `tools/draft_distill/` |
 | Images and video for models | `gaudium/src/vision/`, `gaudium/src/engine/direct_vit/` |
+| Other single parts of the engine crate | `gaudium/build.rs`, `gaudium/src/*.rs`, `gaudium/src/{core,nic,sampler,tokenizer}/` |
 | Programs that run on the card | `kernels/tpc/` (C and assembly), pins in `kernels/tpc/direct_sources.txt`, simulator in `kernels/sim/` |
-| Browser code | `ui/js/`, tests in `ui/test/` |
+| Our firmware for the NIC cores | `firmware/nic-core/` |
+| Browser code | `ui/`, scripts in `ui/js/`, tests in `ui/test/` |
 | Terminal client | `cli/` |
-| Tuning, quality and measurement tools | `tools/rapid` with `tools/rapid_lib/`, `tools/quality/`, `tools/bench/`, `tools/gate/` |
-| OpenRattle builds and proofs | `tools/rattle/`, `tools/check-native`, [guide](docs/rattle.md) |
+| Tuning, quality and measurement tools | `tools/rapid` with `tools/rapid_lib/` and `gaudium/src/engine/rapid*`, `tools/quality/`, `tools/bench/`, `tools/gate/`, `tools/api_check/`, single scripts `tools/*.py` and `tools/pdf/` |
+| Host programs beside the engine | `gaudium/src/bin/` (the Rapid runners), `gaudium/examples/`, `gaudium/checkpoint/` |
+| Tests of the whole engine | `gaudium/tests/` |
+| OpenRattle parts, builds and proofs | `gaudium/rattle/`, `tools/rattle/`, `tools/check-native`, [guide](docs/rattle.md) |
+| Repository checks | `tools/hygiene.sh`, `tools/code-map`, `tools/githooks/`, `tools/tests/`, `.github/workflows/` |
 | Releases and packages | `packaging/`, [guide](docs/releasing.md) |
+| Guides and recorded measurements | `docs/`, `docs/measurements/` |
 
 The crates below the engine, lowest first. A crate uses only those above it in this table.
 
@@ -58,7 +65,7 @@ The crates below the engine, lowest first. A crate uses only those above it in t
 | `gaudium/pictures/`, `gaudium/video/` | Media readers and the video decoder |
 | `gaudium/card/` | Device access, firmware start, transfers, live telemetry |
 
-`gaudium/rattle/` stands beside them: `rt/src/` holds the OpenRattle modules, `rt/proofs/` their proofs, `src/` the safe Rust border and `planner/` the native schedule planner. Tests that check the whole engine are in `gaudium/tests/`. Import rules between families and crates are in [module ownership](docs/module-ownership.md). `gaudium/verified/` and `rusty-bends-build/` belong to the paused RustyBends work (§3).
+`gaudium/rattle/` stands beside them: `rt/src/` holds the OpenRattle modules, `rt/proofs/` their proofs, `src/` the safe Rust border and `planner/` the native schedule planner. Import rules between families and crates are in [module ownership](docs/module-ownership.md). `gaudium/verified/` and `rusty-bends-build/` belong to the paused RustyBends work (§3).
 
 ## 1. Design for Gaudi 2
 
@@ -80,12 +87,9 @@ Investigate routed MoE traffic, wide speculation, concurrent serving, prefill an
 
 ### Rapid for prefill and decode
 
-1. After profiling, use [Rapid](docs/rapid.md) first for compatible Direct work. For Muse, Gemma, Inkling or Qwen, [select the checkpoint](docs/rapid.md#pick-the-model-first) and use `tools/rapid plan both --model gemma4 --count 2` with your model, then replace `plan` with `run` and add `--prepare-only`. These experimental paths support one card, BF16, priority and captured orders. Check final logits and elapsed time. Qualify generation separately. For NemoChonk, start with `tools/rapid plan prefill --model flash --count 6`. Flash defaults to four cards, Nano to one. Check the engine, precision, placement, rows and prefix. Keep `--reserve-mib auto` when HBM allows.
-2. Prepare ideas together. Use `init` for editable JSON, `order` for a custom scheduler and, on NemoChonk only, `kernel` for edited TPC source or `changes --active` with a control capture for a kernel commit. Review code and pins. Check the actual workload off card with `tools/rapid run both --model flash --prepare-only`.
-3. Follow local queue rules. Only an authorized owner runs `tools/rapid run both --model flash` for 20 prefill and 20 decode candidates on one load. Add `--wait 120` for more batches and use `next ID decode --count 6`, `status ID --until-ready` and `finish ID`. A further `run` with the same settings joins your queued or running session and needs no second load. If the terminal of `run` is lost, use `attach ID`, or `collect ID` once the card job has ended. Others send manifests to the owner. Never borrow an identity.
-4. Check `report ID` and the release evidence. Link the full local review, including rejected trials. Count distinct exact programs. Check that the report names the control as the served program. Otherwise set `--baseline`, or treat the saving as one against the engine default only. A `PARTIAL SESSION` and a `compute lead` are reasons to repeat, never results. Recheck contenders in reverse order on held-out input, then qualify end to end under §5. A stage result alone cannot establish a serving gain.
-5. Before the long §5 runs, screen a changed program over a long context with `tools/rapid run prefill --model nano --replay max`, or `decode` for a changed step. The replay fills the context in blocks of 4,096: it reads a real text wide and generates the last tokens of every block. On the NemoChonk and Qwen models a candidate replays only windows around the ladder depths. Add `--full` to check every block. On the other models every candidate fills the whole context. Book the `--minutes` that `--prepare-only` prints, never the maximum as a margin. **Reading is not generating.** Report the read and generated counts and the mode the tool prints. `REPLAY EXACT` is a passed screen and never a result: generate from scratch under §5, without drafts and with them, at the ladder lengths before you claim a context, a reply or a speed.
-6. **Know what Rapid cannot show.** Read `tools/rapid scope` before you plan and before you report. It lists what Rapid is good at, what works only with limits and what it cannot do. Work that Rapid cannot express is measured directly under §5. That work is not second-class, and it needs no Rapid result.
+1. **Profile first, then check scope.** Read `tools/rapid scope` and [docs/rapid.md](docs/rapid.md) before you plan and before you report. Use Rapid first for compatible Direct work; work Rapid cannot express (multi-lane, drafts, load-time format/memory changes, small gains < 3%) is measured directly under §5, is not second-class, and needs no Rapid result.
+2. **Prepare off-card, follow local queue rules.** Prepare candidates with `plan`, `init`, `order`, `kernel`/`changes` (NemoChonk only), and `run ... --prepare-only` off-card. Review edited kernel code and pins, keep `--reserve-mib auto` on NemoChonk when HBM allows, and book the `--minutes` that `--prepare-only` prints (never the maximum as a margin). Only an authorized queue owner runs without `--prepare-only`; others send manifests to the owner. Never borrow an identity.
+3. **Verify reports, screen long contexts, and qualify under §5.** Check `report ID` and link the full local review, including rejected trials. Name model, card count, resolved formats, and distinct exact programs; check that the report names the control as the served program (otherwise set `--baseline`, or treat the saving as against that control only — e.g. `GAUDIUM_NEMO_WIDE_COMMANDS=0` on 1-card Nano <= 262K, #745). Treat `PARTIAL SESSION`, `UNSTABLE`, and `compute lead` as reasons to repeat, never results. A stage result alone cannot establish a serving gain: recheck timed contenders in reverse order on held-out input (`--repeat 2 --prompt b`), then screen the changed program over a long context before the long §5 runs (`tools/rapid run prefill --model nano --replay max`, or `decode` for a changed step). For `--replay`, report read and generated counts and the mode printed: **reading is not generating**, and `REPLAY EXACT` is a passed screen, never a result — generate from scratch under §5, without drafts and with them, at the ladder lengths before claiming a context, a reply, or a speed.
 
 ### Finish promising optimizations before rotating
 
@@ -148,9 +152,13 @@ Generate scales, probes and calibration tables with shared procedures. Key cache
 
 Resolve each served alias from its checkpoint, backend, lanes, context, drafter and requested formats. Use that decision for admission, memory planning, worker startup, execution and advertised capabilities. Reject unsupported combinations before acquiring the card. Never silently downgrade, switch backends or drop request fields.
 
+**Number formats are the user's choice.** The user names the format of each part of a model: weights, experts, keys, values, output head, drafter, encoders. The engine loads exactly that or refuses with the reason. It never picks, changes or implies a format, and the number of slots or cards, the context and free memory never alter one. A part nobody named has one fixed, documented default: the format stored in the checkpoint, and BF16 for the K/V cache. The engine may still choose what leaves the arithmetic alone, such as order, tile width and chaining. The state per family is in `gaudium/src/engine/load_formats.rs`, remaining violations in #1203.
+
+**The user can set what the engine decides.** A feature with a choice that matters to the user, such as the number of draft tokens, is finished only when all three places offer it: a start option for the default, a request field, and a control on the web page. This holds for every drafter (DFlash2, DSpine, MTP, prompt lookup) and every family through one shared path. "Automatic" is one of the choices, never the only one. A value the model cannot do is refused with the allowed range. State an exception and its reason in the PR.
+
 ## 3c. When model support is complete
 
-Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. Implement and test each identified gain before moving on, or record the evidence for rejecting it. For blocked work, record the blocker, owner and next check in its issue and link the follow-up PR. Review the coverage matrix for every affected consumer before declaring a migration complete. **A clear refusal proves error handling only. Missing implementations remain incomplete.**
+Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. Implement and test each identified gain before moving on, or record the evidence for rejecting it. For blocked work, record the blocker, owner and next check in its issue and link the follow-up PR. Review the coverage matrix for every affected consumer before declaring a migration complete. **A clear refusal proves error handling only. Missing implementations remain incomplete.** A family with an applicable feature or format still missing may be merged, but its PR, the README and the docs call it **incomplete** and name the open issues.
 
 For each family and backend, record implementation status and test evidence separately. Use **implemented**, **missing** or **inapplicable** with a reason. For implemented cells show **untested**, **host-tested** or **card-qualified** and the exact configurations exercised. Skips and mock output cannot qualify a card path.
 
@@ -159,6 +167,7 @@ For each family and backend, record implementation status and test evidence sepa
 | Precision | BF16, FP8 conversion, native FP8 checkpoints, hybrid dense/expert MoE, low-bit weights, KV, recurrent state, readout and drafter formats. Check loaded formats and memory accounting. |
 | Routing | CLI and HTTP, one and multiple lanes, long-context single-lane batch routes, two aliases of one checkpoint, worker round trips with nondefault settings. |
 | Generation | K=0 and compatible drafters, greedy and seeded sampling, bias, penalties, constrained output, logprobs, streaming, cancellation and recovery. Verify tokens and returned data. |
+| Control | Draft length, sampling, formats, context, slots and every other user choice: start option, request field and web page. Check the reported range, the refusal and that the default is unchanged. |
 | Integration | Prefix reuse, media, telemetry, context radar, observatory and mind reader. Verify visibility and isolation across requests. |
 
 Check ordinary requests for added allocations, copies, dispatch and transfers. Apply §5 before accepting a performance tradeoff.
@@ -175,7 +184,7 @@ tools/hygiene.sh
 
 The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `release` (the list a release is built with), `rapid-family` and `rapid-stage`. When changing code in the mixed build, run `tools/rattle/cargo check --locked --all-targets --features rattle-trial` and the affected tests with the same wrapper and feature. For changes to proved code or contracts under `gaudium/rattle/rt/`, also set `RATTLE_PROOFS` to a writable Bazel output directory and run `tools/rattle/prove`. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
 
-Hosted CI runs `tools/check-native --source-only` with the quick checks. When you change code that the native build uses, run the [native host check](docs/rattle.md#native-host-check) with the pinned compiler and SDK before opening a PR. The private CI launcher uses the same command.
+Hosted CI gives a draft only the short checks (`quick.yml`). The full set (`ci.yml`) runs once the PR is ready for review and on every push after that, except for a PR that changes only documents. A skipped or missing full set is not a pass. The short checks include `tools/check-native --source-only`. When you change code that the native build uses, run the [native host check](docs/rattle.md#native-host-check) with the pinned compiler and SDK before opening a PR. The private CI launcher uses the same command.
 
 Rapid's NemoChonk runner is engine code behind the feature `rapid-stage`. Keep each of its entry points in the engine under that feature and beside the served code, never in place of it, so that a build without the feature stays the same. CI runs Rapid's tests. Run `python3 -B -m unittest tools/tests/test_rapid.py` when you change the tool.
 

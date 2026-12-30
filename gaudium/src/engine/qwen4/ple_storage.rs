@@ -1,5 +1,4 @@
-//! The device table and its gather recipes are shared by prefill, decode and lanes.
-//! Resolve their capacity after compiling the model so the actual workspace is reserved.
+//! The host memory that a Direct Qwen4 load leaves for its lookup table and its kept prompts.
 use super::*;
 use crate::hostmem::HostMemory;
 

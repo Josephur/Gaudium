@@ -1,3 +1,5 @@
+//! Tests of the flight recorder's options, file format and polling schedule.
+
 use super::recorder::Schedule;
 use super::storage::RecordFile;
 use super::*;

@@ -1,3 +1,5 @@
+//! The sparse attention of a step: its products and their memory.
+//!
 //! QSA uses the gathered K and V planes in their original physical order.
 //! Each product reduces all of K into FP32 before any subsequent TPC work.
 use super::{Bf16Matrix, Bindings, NodeIoView, Result, Shape, Span};

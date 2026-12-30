@@ -1,3 +1,5 @@
+//! Turns the document parts of a request into text and page images, for each of the three APIs.
+
 use crate::json::JsonValue;
 use crate::pdf;
 

@@ -1,3 +1,5 @@
+//! Tests of the recipe fingerprint and of the checks before a graph is compiled.
+
 use super::*;
 use crate::synapse::ffi::SynDataType;
 
