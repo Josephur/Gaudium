@@ -220,6 +220,17 @@ pub fn kv_range_inside(off: u64, len: u64, bytes: u64) -> bool {
     ((((off) <= (bytes))) && (((len) <= ((bytes).saturating_sub(off)))))
 }
 
+/// Offset and length of a nonempty range of append-only rows within the backing buffer.
+#[inline]
+pub fn kv_rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64) -> Result<(u64, u64), &'static str> {
+    let off = start.checked_mul(row_bytes).ok_or("append-only slice offset overflow")?;
+    let len = count.checked_mul(row_bytes).ok_or("append-only slice length overflow")?;
+    if len == 0 || !kv_range_inside(off, len, bytes) {
+        return Err("append-only slice exceeds cache buffer");
+    }
+    Ok((off, len))
+}
+
 /// The bytes of the next copy of a read of `len` bytes with `done` of them copied, through a
 /// staging buffer of `piece` bytes.
 #[inline]

@@ -7,6 +7,14 @@ struct Fit {
     amount: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Rows {
+    ok: bool,
+    off: u64,
+    len: u64,
+}
+
 extern "C" {
     fn gr_safety_usable(total: u64, driver_base: u64, spare: u64) -> Num;
     fn gr_safety_fit(planned: u64, usable: u64) -> Fit;
@@ -18,6 +26,8 @@ extern "C" {
     fn gr_safety_align_up(x: u64, align: u64) -> Num;
     fn gr_safety_kv_row_bytes(heads: u64, width: u64, elem: u64) -> Num;
     fn gr_safety_range_inside(off: u64, len: u64, bytes: u64) -> bool;
+    fn gr_safety_rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64, out: &mut Rows);
+    fn gr_safety_code_slots_left(total: u64, control: u64) -> u64;
     fn gr_safety_piece_len(done: u64, len: u64, piece: u64) -> u64;
 }
 
@@ -86,6 +96,20 @@ pub fn kv_row_bytes(heads: u64, width: u64, elem: u64) -> Option<u64> {
 #[inline]
 pub fn range_inside(off: u64, len: u64, bytes: u64) -> bool {
     unsafe { gr_safety_range_inside(off, len, bytes) }
+}
+
+/// As `kv_rows_span`: offset and length.
+#[inline]
+pub fn rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64) -> Option<(u64, u64)> {
+    let mut rows = Rows::default();
+    unsafe { gr_safety_rows_span(start, count, row_bytes, bytes, &mut rows) };
+    rows.ok.then_some((rows.off, rows.len))
+}
+
+/// As `code_slots_left`.
+#[inline]
+pub fn code_slots_left(total: u64, control: u64) -> u64 {
+    unsafe { gr_safety_code_slots_left(total, control) }
 }
 
 /// As `kv_piece_len`.

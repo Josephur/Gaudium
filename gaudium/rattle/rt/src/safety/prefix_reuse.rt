@@ -1,0 +1,306 @@
+//! Which rows and which kept state of an earlier prompt a new one may go on from, as `gaudium_decisions` decides it in
+//! `prefix_reuse`, `kv_pool` and `prefix_park`: only what the two prompts share, only a state that is whole, and no
+//! slot that somebody still reads or writes.
+//!
+//! Where the Rust function ends the process over a number that does not fit 64 bits, these answer that there is none.
+#![dialect(Rust)]
+use super::{num, product, Num};
+
+// What a slot holds, in the order of `PcSlot`.
+pub(crate) const EMPTY: u8 = 0;
+pub(crate) const WRITING: u8 = 1;
+pub(crate) const HELD: u8 = 2;
+/// A number does not fit 64 bits, or the slot is none.
+pub(crate) const NO_SLOT: u8 = 255;
+
+/// A slot for the state after `tiles` whole tiles of a prompt. An empty one has 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Slot {
+    pub(crate) state: u8,
+    pub(crate) tiles: u64,
+}
+
+fn slot(state: u8, tiles: u64) -> Slot
+    ensures { (result.state ≡ state) × (result.tiles ≡ tiles) }
+{
+    Slot { state, tiles }
+}
+
+/// `pc_retain`: what a slot is worth for a prompt that shares `cap` rows with the held one.
+pub(crate) fn retain(s: Slot, cap: u64, tile: u64) -> Slot
+    ensures only_shared_rows { result.state ≡ 2 → (s.state ≡ 2) × (result.tiles ≡ s.tiles) × (s.tiles * tile ≤ cap) }
+    ensures nothing_half_written { s.state ≤ 2 → result.state ≢ 1 }
+    ensures dropped { result.state ≡ 0 → result.tiles ≡ 0 }
+    ensures kept { s.state ≡ 2 → s.tiles * tile ≤ cap → result.state ≡ 2 }
+    ensures no_number { s.state ≡ 2 → result.state ≡ 255 → 18446744073709551615 < s.tiles * tile }
+{
+    if s.state > HELD {
+        return slot(NO_SLOT, 0);
+    }
+    if s.state != HELD {
+        return slot(EMPTY, 0);
+    }
+    match product(s.tiles, tile) {
+        Some(rows) => if rows <= cap { s } else { slot(EMPTY, 0) },
+        None => slot(NO_SLOT, 0),
+    }
+}
+
+/// `pc_commit_done`: a slot once `done` whole tiles have finished on the card.
+pub(crate) fn commit_done(s: Slot, done: u64) -> Slot
+    ensures held_behind_its_tile { result.state ≡ 2 → (s.state ≡ 2) ⊎ ((s.state ≡ 1) × (s.tiles ≤ done)) }
+    ensures same_position { result.tiles ≡ s.tiles }
+    ensures not_yet { s.state ≡ 1 → done < s.tiles → result.state ≡ 1 }
+    ensures finished { s.state ≡ 1 → s.tiles ≤ done → result.state ≡ 2 }
+    ensures others_stay { s.state ≢ 1 → result.state ≡ s.state }
+{
+    if s.state == WRITING && s.tiles <= done { slot(HELD, s.tiles) } else { s }
+}
+
+/// `pc_abort`: a slot after a request that ended early.
+pub(crate) fn abort(s: Slot) -> Slot
+    ensures nothing_half_written { result.state ≢ 1 }
+    ensures dropped { s.state ≡ 1 → (result.state ≡ 0) × (result.tiles ≡ 0) }
+    ensures others_stay { s.state ≢ 1 → (result.state ≡ s.state) × (result.tiles ≡ s.tiles) }
+{
+    if s.state == WRITING { slot(EMPTY, 0) } else { s }
+}
+
+/// `pc_victim_class`: 0 free, 1 holds a position, 2 holds the one that this request starts from, 3 not to be taken.
+pub(crate) fn victim_class(state: u8, resumed: bool, same_tile: bool) -> u64
+    ensures classes { result ≤ 3 }
+    ensures never_one_that_is_written { state ≡ 1 → result ≡ 3 }
+    ensures never_one_that_its_tile_reads { state ≡ 2 → resumed ≡ true → same_tile ≡ true → result ≡ 3 }
+    ensures empty_first { state ≡ 0 → result ≡ 0 }
+    ensures only_empty_is_free { result ≡ 0 → state ≡ 0 }
+    ensures the_start_is_the_last_resort { state ≡ 2 → resumed ≡ true → same_tile ≡ false → result ≡ 2 }
+    ensures held { state ≡ 2 → resumed ≡ false → result ≡ 1 }
+{
+    if state == EMPTY {
+        return 0;
+    }
+    if state != HELD {
+        return 3;
+    }
+    if !resumed { 1 } else if same_tile { 3 } else { 2 }
+}
+
+/// `pc_may_take` with `pc_class_usable`: whether a position that costs `new_cost` takes a slot of this class and cost.
+pub(crate) fn may_take(new_cost: u64, class: u64, cost: u64) -> bool
+    ensures none_in_use { result ≡ true → class < 3 }
+    ensures only_for_less { result ≡ true → 0 < class → new_cost < cost }
+    ensures free_always { class ≡ 0 → result ≡ true }
+    ensures each { class < 3 → new_cost < cost → result ≡ true }
+{
+    class == 0 || (class < 3 && new_cost < cost)
+}
+
+/// `pc_victim_better`: whether slot `a` is the better one to take.
+pub(crate) fn better_victim(a_class: u64, a_cost: u64, b_class: u64, b_cost: u64) -> bool
+    ensures lower_class { a_class < b_class → result ≡ true }
+    ensures higher_class { b_class < a_class → result ≡ false }
+    ensures worth_less { a_class ≡ b_class → (result ≡ true → b_cost < a_cost) × (b_cost < a_cost → result ≡ true) }
+{
+    a_class < b_class || (a_class == b_class && a_cost > b_cost)
+}
+
+/// `pc_capture_ok`: whether a request keeps the state after `tiles` tiles.
+pub(crate) fn may_capture(tiles: u64, resumed: u64, prompt: u64, tile: u64) -> u8
+    ensures computed_here { result ≡ 1 → resumed < tiles }
+    ensures before_the_end { result ≡ 1 → tiles * tile < prompt }
+    ensures each { resumed < tiles → tiles * tile < prompt → result ≡ 1 }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < tiles * tile }
+    ensures flag { result ≤ 2 }
+{
+    if resumed >= tiles {
+        return 0;
+    }
+    match product(tiles, tile) {
+        Some(rows) => if rows < prompt { 1 } else { 0 },
+        None => 2,
+    }
+}
+
+/// `pfx_reuse_valid`, and with `saved` rows of an entry in host memory `hc_resume_valid`: whether a prompt of `prompt`
+/// rows that shares `shared` rows may go on from row `at`. Each drafter that is needed must have its rows up to there.
+pub(crate) fn may_resume(at: u64, shared: u64, prompt: u64, tile: u64, mtp: bool, mtp_upto: u64, ring: bool, ring_upto: u64, saved: u64) -> bool
+    ensures inside_what_is_shared { result ≡ true → (0 < at) × (at < shared) × (at < prompt) }
+    ensures whole_tiles { result ≡ true → (0 < tile) × (at % tile ≡ 0) }
+    ensures drafters_have_it { result ≡ true → (mtp ≡ true → at ≤ mtp_upto) × (ring ≡ true → at ≤ ring_upto) }
+    ensures memory_has_it { result ≡ true → at ≤ saved }
+    ensures each {
+        0 < at → at < shared → at < prompt → 0 < tile → at % tile ≡ 0 → ((mtp ≡ false) ⊎ (at ≤ mtp_upto)) →
+        ((ring ≡ false) ⊎ (at ≤ ring_upto)) → at ≤ saved → result ≡ true
+    }
+{
+    at > 0 && tile > 0 && at % tile == 0 && at < shared && at < prompt && (!mtp || at <= mtp_upto) && (!ring || at <= ring_upto) && at <= saved
+}
+
+/// `pc_image_limit` of one pair of images: where reuse ends.
+pub(crate) fn image_limit(same: bool, held: u64, new: u64, later: u64) -> u64
+    ensures never_past_the_rest { result ≤ later }
+    ensures before_a_different_image { same ≡ false → (result ≤ held) × (result ≤ new) }
+    ensures same_goes_on { same ≡ true → result ≡ later }
+{
+    if same {
+        return later;
+    }
+    let first = if held < new { held } else { new };
+    if first < later { first } else { later }
+}
+
+/// `pc_ring_after`: the first row that a drafter's ring of `ring` rows still holds, after a request that went on from
+/// row `resumed` and wrote up to `end`.
+pub(crate) fn ring_from(from: u64, resumed: u64, end: u64, ring: u64) -> u64
+    ensures not_written_over { (row : ℕ) → 0 < ring → result ≤ row → end ≤ row + ring }
+    ensures written_then_or_before { 0 < ring → (from ≤ result) ⊎ (resumed ≤ result) }
+    ensures no_ring { ring ≡ 0 → result ≡ from }
+{
+    if ring == 0 {
+        return from;
+    }
+    let first = if from < resumed { from } else { resumed };
+    let left = if ring <= end { end - ring } else { 0 };
+    if first < left { left } else { first }
+}
+
+/// `pc_anchor_tiles`: the tiles of the first position that a request keeps, `guard` rows before the end of its prompt.
+pub(crate) fn anchor_tiles(prompt: u64, tile: u64, guard: u64) -> u64
+    ensures before_the_guard { 0 < result → result * tile + guard < prompt }
+    ensures the_last_such { 0 < tile → guard < prompt → prompt ≤ (result + 1) * tile + guard }
+    ensures no_tile { tile ≡ 0 → result ≡ 0 }
+{
+    if tile == 0 || prompt <= guard {
+        return 0;
+    }
+    (prompt - guard - 1) / tile
+}
+
+/// `pc_boundary`: the row after `tiles` whole tiles.
+pub(crate) fn boundary(tiles: u64, tile: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ tiles * tile }
+    ensures none { result ≡ None → 18446744073709551615 < tiles * tile }
+{
+    product(tiles, tile)
+}
+
+/// `pk_save_first`: the first tile that a save of `parked` tiles copies into a slot whose entry has `held` tiles, of
+/// which the prompt shares `shared` rows. The tiles before it are in the slot already.
+pub(crate) fn save_first(readable: bool, shared: u64, held: u64, tile: u64, parked: u64) -> u64
+    ensures only_what_a_whole_entry_has { 0 < result → (readable ≡ true) × (result ≡ held) }
+    ensures only_shared_rows { result * tile ≤ shared }
+    ensures no_more_than_parked { result ≤ parked }
+    ensures all_that_is_there { readable ≡ true → held ≤ parked → 0 < tile → held * tile ≤ shared → result ≡ held }
+{
+    if !readable || held > parked || tile == 0 || held > shared / tile { 0 } else { held }
+}
+
+/// `pk_restore_from`: the first tile that a restore copies. The card holds the rows before it.
+pub(crate) fn restore_from(shared: u64, tile: u64, held: u64) -> u64
+    ensures only_shared_rows { result * tile ≤ shared }
+    ensures inside_the_entry { result ≤ held }
+    ensures all_that_is_there { 0 < tile → result < held → shared < (result + 1) * tile }
+{
+    let whole = if tile == 0 { 0 } else { shared / tile };
+    if held < whole { held } else { whole }
+}
+
+/// `pk_restore_pick`: whether a request is restored from this entry, which has the state after `at` rows.
+pub(crate) fn may_restore(readable: bool, best: u64, offered: u64, at: u64) -> bool
+    ensures whole { result ≡ true → readable ≡ true }
+    ensures at_its_own_state { result ≡ true → offered ≡ at }
+    ensures further { result ≡ true → best < offered }
+    ensures each { readable ≡ true → offered ≡ at → best < offered → result ≡ true }
+{
+    readable && offered == at && best < offered
+}
+
+/// `hc_can_evict`: whether an entry may leave host memory.
+pub(crate) fn may_evict(pins: u64, busy: bool, target: bool) -> bool
+    ensures nobody_uses_it { result ≡ true → (pins ≡ 0) × (busy ≡ false) }
+    ensures not_the_new_one { result ≡ true → target ≡ false }
+    ensures each { pins ≡ 0 → busy ≡ false → target ≡ false → result ≡ true }
+{
+    pins == 0 && !busy && !target
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_retain(s: Slot, cap: u64, tile: u64) -> Slot {
+    retain(s, cap, tile)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_commit_done(s: Slot, done: u64) -> Slot {
+    commit_done(s, done)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_abort(s: Slot) -> Slot {
+    abort(s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_victim_class(state: u8, resumed: bool, same_tile: bool) -> u64 {
+    victim_class(state, resumed, same_tile)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_may_take(new_cost: u64, class: u64, cost: u64) -> bool {
+    may_take(new_cost, class, cost)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_better_victim(a_class: u64, a_cost: u64, b_class: u64, b_cost: u64) -> bool {
+    better_victim(a_class, a_cost, b_class, b_cost)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_may_capture(tiles: u64, resumed: u64, prompt: u64, tile: u64) -> u8 {
+    may_capture(tiles, resumed, prompt, tile)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_may_resume(at: u64, shared: u64, prompt: u64, tile: u64, mtp: bool, mtp_upto: u64, ring: bool, ring_upto: u64, saved: u64) -> bool {
+    may_resume(at, shared, prompt, tile, mtp, mtp_upto, ring, ring_upto, saved)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_image_limit(same: bool, held: u64, new: u64, later: u64) -> u64 {
+    image_limit(same, held, new, later)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_ring_from(from: u64, resumed: u64, end: u64, ring: u64) -> u64 {
+    ring_from(from, resumed, end, ring)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_anchor_tiles(prompt: u64, tile: u64, guard: u64) -> u64 {
+    anchor_tiles(prompt, tile, guard)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_boundary(tiles: u64, tile: u64) -> Num {
+    num(boundary(tiles, tile))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_save_first(readable: bool, shared: u64, held: u64, tile: u64, parked: u64) -> u64 {
+    save_first(readable, shared, held, tile, parked)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_restore_from(shared: u64, tile: u64, held: u64) -> u64 {
+    restore_from(shared, tile, held)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_may_restore(readable: bool, best: u64, offered: u64, at: u64) -> bool {
+    may_restore(readable, best, offered, at)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_may_evict(pins: u64, busy: bool, target: bool) -> bool {
+    may_evict(pins, busy, target)
+}

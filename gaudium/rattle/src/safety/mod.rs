@@ -3,12 +3,18 @@
 //!
 //! Where a number does not fit 64 bits the library says so, and these give `None`: the Rust functions they stand for
 //! end the process there, which is left to the caller.
+pub mod cache_pieces;
+pub mod cache_store;
 pub mod card_queue;
 pub mod circuit_breaker;
 pub mod ctx_budget;
+pub mod heap_table;
+pub mod lanes;
 pub mod nic_core;
 pub mod prefix_park;
+pub mod prefix_reuse;
 pub mod radar;
+pub mod slabs;
 pub mod snapshot_mem;
 pub mod snapshot_slots;
 

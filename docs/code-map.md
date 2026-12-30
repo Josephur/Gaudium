@@ -2130,7 +2130,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `model_text.rt`: Shared chat-segment writer, iterative JSON serializer, and whitespace helpers for Mistral v15 (`mistral.rt`) and Qwen4 (`qwen4.rt`) segment-safe chat protocols
 - `nemochonk_spec.rt`: NemoChonk (Mistral 5) `params.json` parser and validator with proven layer bounds
 - `retention.rt`: Load-time sizes of what the lanes of a Direct load keep of their prompts: a copy of the overwritten state at every kept position, and on each shelf whole …
-- `safety.rt`: The decisions that keep a card safe, as `gaudium_base` makes them in Rust, each with what it promises: the first line of each file says which
+- `safety.rt`: Safety decisions for memory, addresses and state
 - `server_text.rt`: The parts of the server (`gaudium/src/server`) that work through text it did not write: a model's chat template and the reply of a model
 - `tokenizer.rt`: Proved `#![never_panics]` tokenizer core, split into focused submodules for the `text` layer: UTF-8 decoding and byte helpers (`mod.rt`), Unicode NFC …
 - `trial.rs`: Panics that the tests of the panic guard raise
@@ -2191,12 +2191,18 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/rattle/rt/src/safety/`
 
+- `cache_pieces.rt`: Positions and bounds of saved prompt tiles in card and host memory, as decided by `gaudium_decisions::host_cache`
+- `cache_store.rt`: The prompt cache in host memory, as `gaudium_decisions::host_cache` keeps its books: what an entry holds while it is written and read, which rows of the card …
 - `card_queue.rt`: Who has the card: the server as a member of the card queue, as `gaudium_decisions::card_share` decides it
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
+- `heap_table.rt`: The table in which the heap meter records its blocks, and what a frame is charged, as `gaudium_decisions::heap_meter` decides it
+- `lanes.rt`: Several requests in one engine, as `gaudium_decisions::lanes` runs them: the life of a slot, the rows of a step, and the memory of all slots together
 - `nic_core.rt`: What a network core that runs our firmware is given, as `gaudium_decisions::nic_core` and `device_block` decide it: the state of a core and when it reads the …
 - `prefix_park.rt`: Prefix parking of `gaudium_base::prefix_park`: what the options may ask for, how many slots a load plans and where their pieces lie, which slot the next prompt …
+- `prefix_reuse.rt`: Which rows and which kept state of an earlier prompt a new one may go on from, as `gaudium_decisions` decides it in `prefix_reuse`, `kv_pool` and …
 - `radar.rt`: Which rows of the K/V cache and which places of its table the context radar's core is given, as `gaudium_decisions::radar` and `insight_taps` decide it: how …
+- `slabs.rt`: Parts of one piece of memory, as `gaudium_decisions` lays them out: the nine tables of an image in the slab that the vision tower works in on the host …
 - `snapshot_mem.rt`: The memory decisions of `gaudium_base::decisions` that a load makes before it allocates: what of the card's memory is usable, whether a plan fits in it, how …
 - `snapshot_slots.rt`: The slot decisions of `gaudium_base::decisions`: how many prefix slots a plan is granted, the life of a slot that is filled, read and retired, and the pool of …
 
@@ -2275,13 +2281,19 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/rattle/src/safety/`
 
+- `cache_pieces.rs`: Where the pieces of a saved prompt lie and how they are copied, as `rt/src/safety/cache_pieces.rt` decides it
+- `cache_store.rs`: What the prompt cache in host memory holds and how much a save may take, as `rt/src/safety/cache_store.rt` decides it
 - `card_queue.rs`: Who has the card, as `rt/src/safety/card_queue.rt` decides it
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
+- `heap_table.rs`: The table of the heap meter and what a frame is charged, as `rt/src/safety/heap_table.rt` decides it
+- `lanes.rs`: The life, the rows and the memory of the slots of an engine, as `rt/src/safety/lanes.rt` decides them
 - `mod.rs`: The decisions that keep a card safe, made by the library in Rattle (`rt/src/safety/`), where each is proved never to panic and to keep what its contract says
 - `nic_core.rs`: What a network core with our firmware is given, as `rt/src/safety/nic_core.rt` decides it
 - `prefix_park.rs`: Prefix parking, as `rt/src/safety/prefix_park.rt` decides it
+- `prefix_reuse.rs`: Which rows and which kept state of an earlier prompt a new one goes on from, as `rt/src/safety/prefix_reuse.rt` decides it
 - `radar.rs`: Which rows and places the context radar's core is given, as `rt/src/safety/radar.rt` decides it
+- `slabs.rs`: Parts of one piece of memory, as `rt/src/safety/slabs.rt` lays them out
 - `snapshot_mem.rs`: The memory decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_mem.rt` makes them
 - `snapshot_slots.rs`: The slot decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_slots.rt` makes them
 
