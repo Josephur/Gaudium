@@ -974,8 +974,15 @@ pub(super) fn print_operator_reference() {
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20                       Requires a served DSpine model. MTP, DFlash2 and assistant\n\
          \x20                       models keep their engine defaults on mixed servers.\n\
-         \x20                       A request turns drafting off for itself with\n\
-         \x20                       \"gaudium_method\":\"0\".\n\
+         \x20 --draft-tokens <n>    Draft tokens a step may use when a request names no number:\n\
+         \x20                       auto (default: the engine chooses), off, a number such as 3\n\
+         \x20                       (that many in every step with room for them) or max:3 (the\n\
+         \x20                       engine chooses, never above 3). <id>=<n> sets it for one\n\
+         \x20                       model (repeatable). It holds for every drafter: DSpine,\n\
+         \x20                       DFlash2, MTP and assistant. A number that a served drafter\n\
+         \x20                       cannot do is refused at the start with the allowed range. A\n\
+         \x20                       request sets its own with \"gaudium_draft_tokens\". The reply\n\
+         \x20                       is the same at every number, only the speed changes.\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
          \x20 --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /\n\

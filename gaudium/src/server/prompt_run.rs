@@ -1,6 +1,7 @@
 //! Core request execution pipeline (`PreparedPrompt` and `run_prompt`).
 
 use super::*;
+use crate::engine::shared::spec::DraftTokens;
 
 /// A request's prompt, ready for the card: what [`run_prompt`] takes from the endpoint.
 pub(super) struct PreparedPrompt {
@@ -288,14 +289,30 @@ pub(super) fn run_prompt(
         .get("gaudium_method")
         .and_then(|v| v.as_str())
         .filter(|w| !w.is_empty() && *w != "default");
-    let spec_off = want_method == Some(readout::METHOD_OFF);
+    // How many drafts a step may use: the request's number, else the model's default.
+    let named_drafts = match draft_tokens::asked(val) {
+        Ok(n) => n,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+            return;
+        }
+    };
+    let default_drafts = draft_tokens::default_of(&state.cfg, &m.id, drafter);
+    let mut drafts = match draft_tokens::settle(named_drafts, want_method, default_drafts, drafter) {
+        Ok(n) => n,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+            return;
+        }
+    };
+    let spec_off = drafts == DraftTokens::Off;
     // A drafting Direct lane verifies the host's choice against the proposed ID, and scores it.
     // Preserve explicit K=0 and the mock engine's host-pick fallback.
     let host_verified = state.comparison.as_ref().is_some_and(|c| c.verifies_host_picks(&m.id));
     let host_requires_plain = penalised && !host_verified;
     let fusion_ready = dfusion.map_or_else(
         || drafter.is_none_or(|d| d.kind != "dfusion"),
-        |runtime| runtime.uses_drafter(&prompt_ids, fusion_request),
+        |runtime| runtime.uses_drafter(&prompt_ids, fusion_request, matches!(drafts, DraftTokens::Fixed(_))),
     );
     let uses_spec = crate::core::lanes::slot_uses_spec_req(
         spec_off,
@@ -307,6 +324,18 @@ pub(super) fn run_prompt(
         (host_verified || (m.card_lanes() <= 1 && crate::engine::spec_logprobs(m.spec.family)))
             && drafter.is_some_and(|d| d.tree.is_none()),
     );
+    // A number asked for by name is never dropped in silence. A default or a maximum allows none.
+    if let (Some(n @ DraftTokens::Fixed(_)), false) = (named_drafts, uses_spec) {
+        let why = draft_tokens::cannot_draft(n, !is_greedy, fusion_ready);
+        refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &why);
+        return;
+    }
+    // A number as the method of a NemoChonk request (`"3"`) is that many drafts, unpaced.
+    if let (None, ModelFamily::NemoChonk, Some(n)) = (named_drafts, m.spec.family, want_method.and_then(|w| w.parse().ok())) {
+        if n > 0 {
+            drafts = DraftTokens::Fixed(n);
+        }
+    }
     let method = if !uses_spec {
         readout::method_label(None, !is_greedy)
     } else if is_greedy {
@@ -814,14 +843,9 @@ pub(super) fn run_prompt(
             .unwrap_or(true),
         penalties,
         grammar,
-        // `gaudium_method: "0"`: the plain K=0 decode, the drafter left out of this request.
-        // An explicit numeric `gaudium_method` on NemoChonk (e.g. `"3"`) pins that draft depth
-        // for unpaced measurement, while omitted / `"default"` leaves `spec_k = None` so shared
-        // `LanePace` decides from measured step times.
+        // no drafts: the plain K=0 decode, the drafter left out of this request
         non_speculative: spec_off,
-        spec_k: (m.spec.family == ModelFamily::NemoChonk)
-            .then(|| want_method.and_then(|w| w.parse::<u64>().ok()).filter(|&k| k > 0))
-            .flatten(),
+        draft_tokens: drafts,
         ..Qwen3GenParams::default()
     };
     // Each generation's own log-probability tap (the engine pushes one entry per token it
@@ -1950,6 +1974,10 @@ pub(super) fn run_prompt(
             ",\"ttft_ms\":{t:.2},\"reset_ms\":{:.2}",
             (t - rep.ttft_ms).max(0.0)
         ));
+    }
+    // the number of drafts the reply was made with, in the words of the request field
+    if drafter.is_some() {
+        details.push_str(&format!(",\"draft_tokens\":{}", jq(&(if uses_spec { drafts } else { DraftTokens::Off }).to_string())));
     }
     if let Some(l) = launches {
         details.push_str(&format!(",\"steps\":{l}"));

@@ -1837,6 +1837,11 @@ pub(crate) fn serve_lane_feed_with_vision(
                             })));
                             continue;
                         }
+                        let deepest = drafter.kind().max_draft_k().max(cfg.builtin_mtp_depth);
+                        if let Err(e) = job.params.draft_tokens.check(deepest as u64) {
+                            fail_job(&mut job, e);
+                            continue;
+                        }
                         if job.has_images() {
                             // Hold image jobs until any in-flight decoder microbatches drain so
                             // vision encoding runs cleanly on idle cards without interleaving.

@@ -809,8 +809,8 @@ mod cases {
             "T=0.2 k=40 p=1 mp=0"
         );
 
-        // Omitted / "default" gaudium_method leaves spec_k=None (paced via shared LanePace);
-        // explicit numeric gaudium_method ("3") pins spec_k=Some(3) on NemoChonk.
+        // Omitted / "default" gaudium_method leaves the number of drafts to the engine (paced via the shared
+        // LanePace); an explicit numeric gaudium_method ("3") names that many on NemoChonk.
         {
             let mut facts = h_nc.state.run_facts(0);
             facts.from_engine = true;
@@ -824,18 +824,18 @@ mod cases {
             });
             h_nc.state.slot.lock().unwrap().facts = Some(facts);
         }
-        h_nc.script("{spec_k}");
+        h_nc.script("{draft_tokens}");
         let (st, body3) = h_nc.chat("");
         assert_eq!(st, 200, "{}", body3.dump());
-        assert_eq!(s(&body3, &["choices", "0", "message", "reasoning_content"]), "None");
-        h_nc.script("{spec_k}");
+        assert_eq!(s(&body3, &["choices", "0", "message", "reasoning_content"]), "auto");
+        h_nc.script("{draft_tokens}");
         let (st, body3d) = h_nc.chat(r#","gaudium_method":"default""#);
         assert_eq!(st, 200, "{}", body3d.dump());
-        assert_eq!(s(&body3d, &["choices", "0", "message", "reasoning_content"]), "None");
-        h_nc.script("{spec_k}");
+        assert_eq!(s(&body3d, &["choices", "0", "message", "reasoning_content"]), "auto");
+        h_nc.script("{draft_tokens}");
         let (st, body4) = h_nc.chat(r#","gaudium_method":"3""#);
         assert_eq!(st, 200, "{}", body4.dump());
-        assert_eq!(s(&body4, &["choices", "0", "message", "reasoning_content"]), "Some(3)");
+        assert_eq!(s(&body4, &["choices", "0", "message", "reasoning_content"]), "3");
         // Exercise the complete streaming request used for concurrent MTP vs K=0 comparisons.
         for method in ["0", "3"] {
             for temperature in [0.0, 0.7] {

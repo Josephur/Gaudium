@@ -1,0 +1,178 @@
+//! The number of draft tokens as the server offers it: the start option `--draft-tokens`, the request field
+//! `gaudium_draft_tokens` and the range a client may choose from.
+
+use super::admission::{planned_drafter_of, planned_widths};
+use super::readout::{jq, DrafterFacts, METHOD_OFF};
+use super::ServerConfig;
+use crate::json::JsonValue;
+use crate::engine::shared::spec::DraftTokens;
+use crate::model_text::ModelText;
+
+/// The request field.
+pub(super) const FIELD: &str = "gaudium_draft_tokens";
+/// The start option.
+pub const FLAG: &str = "--draft-tokens";
+
+/// The number a request names (`None`: it leaves the choice to the server's default).
+pub(super) fn asked(body: &JsonValue) -> Result<Option<DraftTokens>, String> {
+    let read = |text: &str| DraftTokens::parse(text).map(Some).map_err(|e| format!("'{FIELD}': {e}"));
+    match body.get(FIELD) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Str(text)) => read(text),
+        Some(v) => match v.as_u64() {
+            Some(n) => read(&n.to_string()),
+            None => read(&v.dump()),
+        },
+    }
+}
+
+/// The default of model `id` as the start names it, whether or not the model has a drafter.
+fn named(cfg: &ServerConfig, id: &str) -> Option<DraftTokens> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_tokens);
+    own.or(cfg.draft_tokens)
+}
+
+/// What a request of model `id` gets when it names no number. A model without a drafter has nothing to set.
+pub(super) fn default_of(cfg: &ServerConfig, id: &str, drafter: Option<&DrafterFacts>) -> DraftTokens {
+    drafter.and_then(|_| named(cfg, id)).unwrap_or_default()
+}
+
+/// The most drafts a step of `drafter` verifies (0: there is none).
+fn most(drafter: Option<&DrafterFacts>) -> u64 {
+    drafter.and_then(|d| d.draft_k.iter().copied().max()).unwrap_or(0)
+}
+
+/// Refuses a default that a served model cannot do: a start that takes it would refuse every request.
+// TODO(rusty-bends-overhaul): an accepted default is one that every model it applies to can run.
+pub(super) fn check_start(cfg: &ServerConfig) -> Result<(), String> {
+    // (a drafter that is left out of this load may be what the number is for)
+    let waits = cfg.dfusion.as_ref().is_some_and(|o| o.off.is_some());
+    let mut used = waits || cfg.models.is_empty();
+    for m in &cfg.models {
+        let own = cfg.per_model.iter().find(|(k, _)| *k == m.id).map(|(_, o)| o);
+        let widest = planned_drafter_of(cfg, &m.id).map(|(_, _, ks)| {
+            // (without a default to check, no checkpoint is read)
+            let family = || own.and_then(|o| o.direct_family).or_else(|| Some(ModelText::open(&m.dir).ok()?.spec().ok()?.family));
+            let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1) as usize;
+            let planned = named(cfg, &m.id).and_then(|_| planned_widths(cfg, &m.id, family()?, lanes)).map(|p| p.2);
+            planned.unwrap_or(ks).into_iter().max().unwrap_or(0)
+        });
+        used |= widest.is_some();
+        match (named(cfg, &m.id), widest) {
+            (Some(wish), Some(widest)) => wish.check(widest).map_err(|e| format!("{FLAG} for {}: {e}", m.id))?,
+            (Some(wish), None) if !waits && own.is_some_and(|o| o.draft_tokens.is_some()) => {
+                wish.check(0).map_err(|e| format!("{FLAG} for {}: {e}", m.id))?
+            }
+            _ => {}
+        }
+    }
+    match cfg.draft_tokens {
+        Some(wish) if !used => wish.check(0).map_err(|_| format!("{FLAG} {wish}: no served model has a drafter")),
+        _ => Ok(()),
+    }
+}
+
+/// What a request's steps do, from what it `named`, the method it names and the model's `default`.
+/// `Err`: the two contradict each other, or the drafter cannot do the number.
+pub(super) fn settle(
+    named: Option<DraftTokens>,
+    method: Option<&str>,
+    default: DraftTokens,
+    drafter: Option<&DrafterFacts>,
+) -> Result<DraftTokens, String> {
+    if method == Some(METHOD_OFF) {
+        return match named {
+            Some(n @ (DraftTokens::Fixed(_) | DraftTokens::UpTo(_))) => {
+                Err(format!("'{FIELD}' asks for {n} and 'gaudium_method' for no drafts: name one of the two"))
+            }
+            _ => Ok(DraftTokens::Off),
+        };
+    }
+    if let (Some(DraftTokens::Off), Some(m)) = (named, method) {
+        return Err(format!("'{FIELD}' turns drafts off and 'gaudium_method' asks for '{m}': name one of the two"));
+    }
+    // (a request that names a drafting method wants drafts, whatever the default says)
+    let wish = named.unwrap_or(if method.is_some() && default == DraftTokens::Off { DraftTokens::Auto } else { default });
+    wish.check(most(drafter)).map_err(|e| format!("'{FIELD}': {e}"))?;
+    Ok(wish)
+}
+
+/// Why a request that asks for exactly `n` drafts gets none.
+pub(super) fn cannot_draft(n: DraftTokens, sampled: bool, ready: bool) -> String {
+    let why = if !ready {
+        "its drafter is switched off or has not learned enough yet"
+    } else if sampled {
+        "the drafter of this model cannot be combined with the sampling, penalties, output format or probabilities that it asks for"
+    } else {
+        "the drafter of this model cannot be combined with the penalties, output format or probabilities that it asks for"
+    };
+    format!("'{FIELD}': this request cannot use {n} draft tokens: {why}. Send \"auto\", \"max:{n}\" or \"off\"")
+}
+
+/// The range a client may choose from: `max` 0 and a `reason` when there is nothing to choose.
+pub(super) fn range_json(cfg: &ServerConfig, id: &str, drafter: Option<&DrafterFacts>) -> String {
+    let most = most(drafter);
+    let default = default_of(cfg, id, drafter);
+    let mut out = format!("{{\"min\":{},\"max\":{most},\"default\":{}", most.min(1), jq(&default.to_string()));
+    match drafter.filter(|_| most > 0) {
+        Some(d) => {
+            let mut widths = d.draft_k.clone();
+            widths.sort_unstable();
+            let widths: Vec<String> = widths.iter().map(u64::to_string).collect();
+            out.push_str(&format!(",\"drafter\":{},\"widths\":[{}],\"sampled\":{}", jq(&d.kind), widths.join(","), d.samples));
+        }
+        None => out.push_str(&format!(",\"reason\":{}", jq("This model is loaded without a drafter."))),
+    }
+    out.push('}');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse_json;
+
+    fn drafter(widths: &[u64]) -> DrafterFacts {
+        DrafterFacts { kind: "dspine".into(), draft_k: widths.to_vec(), samples: true, tree: None, matrix: None, checkpoint: None }
+    }
+
+    #[test]
+    fn a_request_names_a_number_as_text_or_as_a_number() {
+        let read = |v: &str| asked(&parse_json(&format!("{{\"{FIELD}\":{v}}}")).unwrap());
+        for (v, want) in [
+            ("null", None),
+            ("\"auto\"", Some(DraftTokens::Auto)),
+            ("\"off\"", Some(DraftTokens::Off)),
+            ("0", Some(DraftTokens::Off)),
+            ("3", Some(DraftTokens::Fixed(3))),
+            ("\"3\"", Some(DraftTokens::Fixed(3))),
+            ("\"max:7\"", Some(DraftTokens::UpTo(7))),
+        ] {
+            assert_eq!(read(v), Ok(want), "{v}");
+        }
+        for bad in ["-1", "2.5", "true", "[3]", "{}", "\"\"", "\"three\"", "\"max:0\"", "1000"] {
+            assert!(read(bad).unwrap_err().contains(FIELD), "{bad}");
+        }
+        assert_eq!(asked(&parse_json("{}").unwrap()), Ok(None));
+    }
+
+    #[test]
+    fn the_request_comes_before_the_default_and_a_contradiction_is_refused() {
+        use DraftTokens::{Auto, Fixed, Off, UpTo};
+        let d = drafter(&[7, 15]);
+        let go = |named, method, default| settle(named, method, default, Some(&d));
+        assert_eq!(go(None, None, Auto), Ok(Auto));
+        assert_eq!(go(None, None, Fixed(3)), Ok(Fixed(3)));
+        assert_eq!(go(Some(Auto), None, Fixed(3)), Ok(Auto));
+        assert_eq!(go(Some(UpTo(15)), None, Off), Ok(UpTo(15)));
+        assert_eq!(go(None, Some(METHOD_OFF), Fixed(3)), Ok(Off));
+        assert_eq!(go(Some(Off), Some(METHOD_OFF), Auto), Ok(Off));
+        assert_eq!(go(None, Some("ds-ap"), Off), Ok(Auto), "a named drafting method wants drafts");
+        assert_eq!(go(None, Some("ds-ap"), Fixed(3)), Ok(Fixed(3)));
+        assert!(go(Some(Fixed(3)), Some(METHOD_OFF), Auto).is_err());
+        assert!(go(Some(Off), Some("ds-ap"), Auto).is_err());
+        assert!(go(Some(Fixed(16)), None, Auto).unwrap_err().contains("1 to 15"));
+        assert!(settle(Some(Fixed(1)), None, Auto, None).unwrap_err().contains("without a drafter"));
+        assert_eq!(settle(Some(Off), None, Auto, None), Ok(Off));
+    }
+}

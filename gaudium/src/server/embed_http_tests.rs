@@ -151,6 +151,7 @@ pub(in crate::server) fn build_embed_harness(
         xray: false,
         per_model,
         draft_k: Vec::new(),
+        draft_tokens: None,
         draft_step: crate::engine::step_opts::StepOpts::default(),
         vision: false,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,

@@ -1188,6 +1188,10 @@ pub(super) fn print_tail() {
          \x20                       acceptance (mtp: every step then drafts the widest listed block;\n\
          \x20                       --parallel lanes: each lane at the narrowest or the widest\n\
          \x20                       listed in the replay form, else at the narrowest)\n\
+         \x20 --draft-tokens <n>    Draft tokens a step may use: auto (default), off, a number\n\
+         \x20                       such as 3, or max:3 (the engine chooses, never above 3). A\n\
+         \x20                       number runs in the narrowest loaded --draft-k step that\n\
+         \x20                       covers it. The output is unchanged. Needs --spec\n\
          \x20 --sweep-draft-k       Measurement: with several --draft-k widths, run every request once\n\
          \x20                       per listed width as a fixed-width run, then once with the width\n\
          \x20                       policy (one engine load for a whole width sweep)\n\

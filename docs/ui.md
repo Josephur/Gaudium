@@ -140,15 +140,27 @@ over: it reaches only the connection that asked for it.
 
 Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ lists the shortcuts.
 
-### 3.1 The speculative method
+### 3.1 Draft tokens and the speculative method
+
+**Draft tokens** ("drafts:" beside the message box, and Settings, Sampling) sets how many tokens the
+drafter guesses ahead in each step. It is there for every model that is loaded with a drafter, and its
+numbers are the range the server reports (`draft_tokens`, see `server.md` 7.4):
+
+- **auto**: the engine chooses. This is the default unless the server was started with `--draft-tokens`,
+  and the first entry always names the default
+- **off**: no drafts. The readout then shows plain decoding
+- **Exactly this many**: 1 to the drafter's maximum
+- **Engine chooses, at most**: automatic, never above the number
+
+The reply is the same at every setting. Only the speed changes. The choice is sent as
+`gaudium_draft_tokens` when it differs from the default, is kept in this browser for each model, and the
+line under a reply names it. A kept number that a newly loaded drafter cannot do is not sent: the default
+applies and the control says so. With a drafter that works at temperature 0 only, the control is off
+while the request samples, and its tooltip gives the reason.
 
 The method picker lists the method IDs the server says a request may name (`hello.methods.selectable`,
-see `server.md` 7.4): the engine's default, its other method if it has one, and **Off (no speculation)**
-whenever the model has a drafter its engine can leave out of a request (every engine served one request
-at a time; in lanes, all but Gemma 4). Off sends `gaudium_method: "0"`: the request decodes without the
-drafter, at its own temperature, and its readout shows plain decoding. A model without a drafter, or with
-one method and no Off, shows its method as a badge instead of a picker. An older server without the list
-offers the greedy and sampled IDs from `hello.methods`.
+see `server.md` 7.4) when the engine has more than one way to draft. With one, its name is a badge. An
+older server without the list offers the greedy and sampled IDs from `hello.methods`.
 Each ID is sent intact as `gaudium_method`, including any commas in its draft-width list.
 At temperature 0 the sampled-only method is not offered. Picking a greedy-only method while the request would sample:
 
@@ -310,7 +322,8 @@ ring's panel. A reply that failed because the conversation no longer fits offers
 | `thinking`, `effort` | `on`, `default` | reasoning, and its effort level (3.2) |
 | `showReasoning` | `stream` | open while it streams then fold, `always` or `never` |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `max_tokens` | empty | sampling; empty = the model's defaults |
-| `method` | `default` | `gaudium_method` (3.1); `0` = Off (no speculation) |
+| `method` | `default` | `gaudium_method` (3.1) |
+| `draftTokens` | empty | `gaudium_draft_tokens` of each model (3.1); no entry = the server's default |
 | `sendReasoning` | on | send earlier turns' reasoning back |
 | `pdfMode` | `text` | PDFs as text or page images (3.3) |
 | `videoFps`, `videoMaxFrames`, `videoMaxSide` | 2, 64, 768 | how video files are drawn into frames |

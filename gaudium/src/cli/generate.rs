@@ -617,6 +617,10 @@ pub(super) fn run_generate_with(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
             }
+            "--draft-tokens" => {
+                params.draft_tokens = gaudium::engine::shared::spec::DraftTokens::parse(&options.value()?)
+                    .map_err(|e| format!("--draft-tokens: {e}"))?;
+            }
             "--oracle-file" => {
                 options.repeatable();
                 oracle_streams.push((Text::File("--oracle-file", options.value()?), oracle_corrupt.clone()));
@@ -1620,6 +1624,20 @@ pub(super) fn run_generate_with(
         );
     }
 
+    {
+        use gaudium::engine::shared::spec::DraftTokens::{Auto, Fixed, Off, UpTo};
+        match params.draft_tokens {
+            Fixed(_) | UpTo(_) if cfg.spec.is_none() => {
+                return Err("--draft-tokens with a number needs --spec <method>".into())
+            }
+            Fixed(_) | UpTo(_) | Off if sweep_draft_k || width_sweep => {
+                return Err("--draft-tokens and --sweep-draft-k / --width-sweep both set the width of a step: use one".into())
+            }
+            Off => settings.iter_mut().for_each(|s| s.non_speculative = true),
+            Auto | Fixed(_) | UpTo(_) => {}
+        }
+    }
+
     // The requests, built on the host before anything is loaded. Every `--prompt-ids-file`
     // after the first is one more request served by the same loaded engine.
     let mut all_prompts: Vec<Vec<i32>> = vec![prompt_ids];
@@ -1806,6 +1824,7 @@ pub(super) fn run_generate_with(
             } else if wants_k0 {
                 let mut p0 = params.clone();
                 p0.non_speculative = true;
+                p0.draft_tokens = Default::default();
                 // the reference is the plain K=0 loop, also for a non-speculative engine (whose
                 // greedy requests otherwise decode enqueue-ahead)
                 p0.k0_plain = true;

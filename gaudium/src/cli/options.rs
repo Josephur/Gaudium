@@ -963,7 +963,7 @@ pub(super) fn check_direct_options(
     }
     for &name in flags {
         match name {
-            "--spec" | "--draft-model" | "--draft-k" | "--compare-k0" if verify => {}
+            "--spec" | "--draft-model" | "--draft-k" | "--draft-tokens" | "--compare-k0" if verify => {}
             "--dfusion-file" if fusion => {}
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}

@@ -270,21 +270,7 @@ impl AppState {
             kv_dtype: kv_asked.unwrap_or(kv_default),
             fp8_values,
             indexer_kv_dtype: idx_asked.or(m.spec.indexer_kv_dtype),
-            drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
-                let beside = self
-                    .cfg
-                    .per_model
-                    .iter()
-                    .find(|(id, _)| *id == m.id)
-                    .and_then(|(_, o)| o.draft_beside.as_deref());
-                let samples = crate::engine::direct_target::DirectTarget::planned_drafting(
-                    m.spec.family,
-                    kind,
-                    m.card_lanes(),
-                    beside,
-                    &mut ks,
-                );
-                ks.sort_unstable_by(|a, b| b.cmp(a));
+            drafter: planned_widths(&self.cfg, &m.id, m.spec.family, m.card_lanes()).map(|(dir, kind, ks, samples)| {
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
@@ -341,6 +327,11 @@ impl AppState {
         )
     }
 
+    /// The numbers of draft tokens a request of model `idx` may name ([`draft_tokens::range_json`]).
+    fn draft_range(&self, idx: usize, facts: &RunFacts) -> String {
+        draft_tokens::range_json(&self.cfg, &self.models[idx].id, facts.drafter.as_ref())
+    }
+
     pub(super) fn engine_info_json(&self, idx: usize, startup_s: Option<f64>) -> String {
         let m = &self.models[idx];
         let facts = self.run_facts(idx);
@@ -353,7 +344,7 @@ impl AppState {
             .unwrap_or_default();
         format!(
             "{{\"model\":{},\"precision\":{},\"n_ctx\":{},\"greedy\":{},\"sampled\":{},\
-             \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"speculative\":{},\"build\":{}{startup_str},\
+             \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"draft_tokens\":{},\"speculative\":{},\"build\":{}{startup_str},\
              \"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}},\"model_desc\":{desc}}}",
             jq(&m.id),
             jq(readout::precision_word(&facts)),
@@ -367,6 +358,7 @@ impl AppState {
                 .collect::<Vec<_>>()
                 .join(","),
             jq_list(&selectable),
+            self.draft_range(idx, &facts),
             facts.drafter.is_some(),
             jq(&format!("gaudium-rust {}", crate::version())),
             m.ctx_budget.total,
@@ -393,7 +385,7 @@ impl AppState {
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
              \"speculative\":{},\"logprobs\":{},\"precision\":{},\
-             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\
+             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\"draft_tokens\":{},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
              \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"page\":{}}},\
@@ -410,6 +402,7 @@ impl AppState {
             jq(&loaded),
             greedy_only.iter().map(|g| jq(g)).collect::<Vec<_>>().join(","),
             jq_list(&selectable),
+            self.draft_range(res_idx, &facts),
             jq(&format!("gaudium-rust {}", crate::version())),
             jq(state_str),
             self.ui_page_json(),
@@ -424,12 +417,12 @@ impl AppState {
 
     pub(super) fn engine_status_json(&self, include_type: bool) -> String {
         // per-model facts first: `run_facts` takes the slot lock itself
-        let per_model: Vec<(bool, &'static str, String, String, Vec<String>)> = (0..self.models.len())
+        let per_model: Vec<(bool, &'static str, String, String, Vec<String>, String)> = (0..self.models.len())
             .map(|i| {
                 let f = self.run_facts(i);
                 let (g, smp, _, _) = readout::method_set(f.drafter.as_ref());
                 let sel = readout::selectable_methods(f.drafter.as_ref());
-                (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel)
+                (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel, self.draft_range(i, &f))
             })
             .collect();
         let s = self.slot.lock().unwrap();
@@ -482,7 +475,7 @@ impl AppState {
             };
             let is_res = s.resident_idx == Some(i) && matches!(shown, Lifecycle::Ready(_));
             models_arr.push_str(&format!(
-                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{}}}",
+                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{},\"draft_tokens\":{}}}",
                 jq(&m.id),
                 jq(mstate),
                 is_res,
@@ -496,6 +489,7 @@ impl AppState {
                 jq(&per_model[i].2),
                 jq(&per_model[i].3),
                 jq_list(&per_model[i].4),
+                per_model[i].5,
             ));
         }
         models_arr.push(']');
@@ -780,6 +774,9 @@ impl AppState {
         }
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
+        }
+        if !m.is_embedding {
+            out.push_str(&format!(",\"draft_tokens\":{}", self.draft_range(idx, &facts)));
         }
         out.push('}');
         if self.models.len() > 1 {

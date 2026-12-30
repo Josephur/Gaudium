@@ -20,6 +20,7 @@ import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
+import { draftRange, draftPlan, savedDraft, withDraft } from './lib/drafts.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
 import { restarting, setupJobs } from './lib/setupjob.js';
@@ -212,6 +213,7 @@ function effSettings(s) {
   if (effort !== s.effort) s = { ...s, effort };
   if (s.thinking === 'off' && thinkingFixed(S().props)) s = { ...s, thinking: 'on' };   // the kept choice returns with another model
   if (!s.method || s.method === 'default') return s;
+  if (s.method === '0' && draftRange(S().engine, S().hello)) return { ...s, method: 'default' };   // the draft tokens say it now
   const l = loadedMethods(s);
   return !l?.includes(s.method) ? { ...s, method: 'default' } : s;
 }
@@ -223,6 +225,17 @@ function effSettings(s) {
 function methodPlan(s) {
   s = effSettings(s);
   return methodPlanFor(s, engineInfo(), predictedGreedy(s));
+}
+// The number of draft tokens (lib/drafts.js) of the served model, and what a request does with it.
+const servedModel = () => (S().hello && S().hello.model) || '';
+function draftNow(s = S().settings) {
+  const range = draftRange(S().engine, S().hello);
+  const plan = methodPlan(s);
+  return { range, ...draftPlan(range, savedDraft(s, servedModel()), predictedGreedy(s) || !!(plan && plan.kind === 'greedy')) };
+}
+function setDraft(value) {
+  if (S().settings.method === '0') setSetting('method', 'default');
+  setSetting('draftTokens', withDraft(S().settings, servedModel(), value));
 }
 // the settings a request is built from: temperature 0 when the plan is greedy
 // (interactive interfaces are declared only to a server that offers them: it refuses the declaration otherwise)
@@ -239,7 +252,7 @@ function sendSettings(convId = S().conv.id) {
   // a reply under way keeps the day it began with, however long its tools take (forTurn settled it)
   if (c) s = { ...s, day: st && st.convId === convId ? c.conv.day : chatDay(c.conv, c.messages) };
   if (s.xray && !xrayOffered()) s = { ...s, xray: false };
-  return requestMethodSettings(s, methodPlan(s));
+  return { ...requestMethodSettings(s, methodPlan(s)), draftSent: draftNow().sent };
 }
 function defaultMethod(snap) {
   const e = engineInfo(); const g = snap && snap.greedy != null ? snap.greedy : predictedGreedy(snap || {});
@@ -253,6 +266,8 @@ function requestSnapshot() {
   if (plan && plan.kind === 'greedy') { snap.forcedGreedy = true; snap.temperature = 0; }
   if (plan && plan.kind === 'fallback') snap.method = plan.used;
   snap.greedy = predictedGreedy(snap);
+  const drafts = draftNow();
+  if (drafts.sent) snap.drafts = drafts.used;
   return snap;
 }
 function newAssistant() { return { id: uid('a'), role: 'assistant', segments: [], created: Date.now(), request: requestSnapshot() }; }
@@ -902,7 +917,9 @@ export function App() {
   const desc = useMemo(() => modelDesc(s.hello, s.engine), [s.hello, s.engine && s.engine.info]);
   setDfName(dfFamilyName(desc));   // the df family's name in every method label below (DFlash or DFlash2: the drafter this engine loaded)
   const precision = precisionShort(desc, ei.precision);
-  const methods = loadedMethods(s.settings) || [];
+  const drafts = draftNow(s.settings);
+  // (with the draft tokens there is a control that turns drafts off: the methods are the ways to draft)
+  const methods = (loadedMethods(s.settings) || []).filter((m, _, all) => m !== '0' || !drafts.range || !drafts.range.max || all.length === 1);
   const effSet = effSettings(s.settings);
   const efforts = useMemo(() => effortLevels(s.props), [s.props]);
   const vision = !s.props || !s.props.modalities || s.props.modalities.vision !== false;
@@ -1006,7 +1023,7 @@ export function App() {
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
-      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
+      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} drafts=${drafts} onDrafts=${setDraft} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
         greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
         toolCount=${toolCount} notify=${toast} onFiles=${(n) => { attached = n; }} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
@@ -1024,7 +1041,7 @@ export function App() {
           steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} chatSteer=${s.conv.steer} onChatSteer=${(change) => setChatSteer(s.conv.id, change)} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}
       </div>` : null}
     </div>
-    ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}
+    ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} drafts=${drafts} onDrafts=${setDraft} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}
         greedyMethod=${ei.greedy} sampledMethod=${ei.sampled}
         greedyOnlyList=${ei.greedyOnly}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}

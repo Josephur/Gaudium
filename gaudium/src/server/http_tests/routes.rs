@@ -228,6 +228,7 @@ pub(super) mod cases {
             xray: false,
             per_model: vec![("a".into(), opts), ("moe".into(), own)],
             draft_k: Vec::new(),
+            draft_tokens: None,
             draft_step: crate::engine::step_opts::StepOpts::default(),
             vision: true,
             vision_max_patches: DEFAULT_VISION_MAX_PATCHES,

@@ -161,7 +161,9 @@ pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
         own.direct_family = own.direct_family.or_else(|| direct::family_of(id));
     }
     check_draft_k_target(&cfg)
-        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.".into())
+        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.")?;
+    // TODO(rusty-bends-overhaul): a change that the start would refuse for `--draft-tokens` is refused before the restart.
+    super::draft_tokens::check_start(&cfg)
 }
 
 /// What a passed check knows of the load.
