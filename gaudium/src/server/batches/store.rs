@@ -185,7 +185,7 @@ impl BatchStore {
     }
 
     /// Stores a new batch of `items` (`custom_id`, the request's url, its body) and returns it.
-    // TODO(rusty-bends-overhaul): a batch is stored only when its bytes fit the quota with every other batch's.
+    // TODO(proof #1217): a batch is stored only when its bytes fit the quota with every other batch's.
     pub(super) fn create(
         &self,
         shape: Shape,
@@ -279,7 +279,7 @@ impl BatchStore {
     /// Appends request `i`'s end to the batch's results.
     pub(super) fn record(&self, b: &mut Batch, used: &mut u64, i: usize, state: ItemState, status: u16, body: &str) {
         let mut line = result_line(i, state, status, body);
-        // TODO(rusty-bends-overhaul): a result past the quota is recorded as a short error, never dropped.
+        // TODO(proof #1217): a result past the quota is recorded as a short error, never dropped.
         if used.saturating_add(line.len() as u64) > self.opts.quota_bytes {
             let msg = format!(
                 "the reply ({} bytes) does not fit the batch store ({} of {} bytes used; --batch-quota-gb)",

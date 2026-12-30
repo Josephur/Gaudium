@@ -165,7 +165,7 @@ fn block(file: &[u8], at: (usize, usize), number_wanted: u64, cluster: i64, key:
 }
 
 /// Reads the first video track of a file. Times are in microseconds.
-// TODO(rusty-bends-overhaul): the frames do not overlap and lie inside the file.
+// TODO(proof #1217): the frames do not overlap and lie inside the file.
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn demux(file: &[u8]) -> Res<Mp4VideoTrack> {
     #[cfg(feature = "rattle")]

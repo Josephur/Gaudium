@@ -196,7 +196,7 @@ pub(super) mod wide {
     }
 
     /// [`column`] for a whole row, 16 bytes and two rows at a time.
-    // TODO(rusty-bends-overhaul): every load and store lies inside `rows` and `out`, and the sums are those of `column`.
+    // TODO(proof #1217): every load and store lies inside `rows` and `out`, and the sums are those of `column`.
     #[cfg(not(feature = "openrattle-native"))]
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn column_avx2(rows: &[u8], k: &[i16], precision: u32, out: &mut [u8]) {
@@ -231,7 +231,7 @@ pub(super) mod wide {
     }
 
     /// [`column`] for a whole row: the whole blocks of 16 bytes in the assembly leaf, the rest plainly.
-    // TODO(rusty-bends-overhaul): every load and store lies inside `rows`, `k` and `out`, and the sums are those of `column`.
+    // TODO(proof #1217): every load and store lies inside `rows`, `k` and `out`, and the sums are those of `column`.
     #[cfg(feature = "openrattle-native")]
     pub(crate) unsafe fn column_avx2(rows: &[u8], k: &[i16], precision: u32, out: &mut [u8]) {
         let len = out.len();
@@ -261,8 +261,8 @@ pub(super) mod wide {
         pub(crate) const BEHIND: usize = 16;
 
         pub(crate) fn of(ax: &AxisWeights, width: usize) -> Self {
-            // TODO(rusty-bends-overhaul): every group begins at a pixel of the row, or is dropped here as empty.
-            // TODO(rusty-bends-overhaul): `reach` is at least `lo + 12 each + 4` of every window, and at most
+            // TODO(proof #1217): every group begins at a pixel of the row, or is dropped here as empty.
+            // TODO(proof #1217): `reach` is at least `lo + 12 each + 4` of every window, and at most
             // 3 width + BEHIND.
             let each = ax.n.iter().max().map_or(0, |n| n.div_ceil(4));
             let mut w = vec![[0i16; 4]; ax.lo.len() * each];
@@ -297,7 +297,7 @@ pub(super) mod wide {
     ///
     /// # Safety
     /// The processor has AVX2.
-    // TODO(rusty-bends-overhaul): every load lies inside `row`, and the sums are those of `row_across`.
+    // TODO(proof #1217): every load lies inside `row`, and the sums are those of `row_across`.
     #[cfg(not(feature = "openrattle-native"))]
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn row_avx2(lo: &[usize], w: &[[i16; 4]], each: usize, precision: u32, row: &[u8], out: &mut [u8]) {
@@ -338,7 +338,7 @@ pub(super) mod wide {
     /// # Safety
     /// The processor has AVX2, and every window ends inside `row`: its `lo + 12 each + 4` is at most `row.len()`
     /// ([`Quads::row`] holds the row against [`Quads::reach`], once).
-    // TODO(rusty-bends-overhaul): every load lies inside `row`, `lo` and `w`, every store inside `out`, and the sums are those of `row_across`.
+    // TODO(proof #1217): every load lies inside `row`, `lo` and `w`, every store inside `out`, and the sums are those of `row_across`.
     #[cfg(feature = "openrattle-native")]
     pub(crate) unsafe fn row_avx2(lo: &[usize], w: &[[i16; 4]], each: usize, precision: u32, row: &[u8], out: &mut [u8]) {
         assert!(each != 0 && (1..32).contains(&precision));

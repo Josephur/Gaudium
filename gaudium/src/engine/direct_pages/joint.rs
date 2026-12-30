@@ -169,7 +169,7 @@ pub(crate) type Slots = Places<2>;
 impl<const N: usize> Places<N> {
     /// Bytes one place of `parts` takes, with every part starting on a [`CACHE_LINE`] boundary.
     /// `None` if `N == 0`, any part is zero, or the aligned sum overflows.
-    // TODO(rusty-bends-overhaul): each part is nonempty, cache-line aligned, and the sum does not overflow.
+    // TODO(proof #1217): each part is nonempty, cache-line aligned, and the sum does not overflow.
     pub(crate) fn place_bytes(parts: [u64; N]) -> Option<u64> {
         if N == 0 {
             return None;
@@ -189,7 +189,7 @@ impl<const N: usize> Places<N> {
 
     /// How many places of `parts` fit `free` bytes (up to `want`, and at least `least`), or `None`
     /// to refuse at plan time. Subtract co-resident bytes from `free` before calling.
-    // TODO(rusty-bends-overhaul): if Some(n) is returned, least <= n <= want and n * place_bytes(parts) <= free.
+    // TODO(proof #1217): if Some(n) is returned, least <= n <= want and n * place_bytes(parts) <= free.
     pub(crate) fn fit(free: u64, parts: [u64; N], want: u64, least: u64) -> Option<u64> {
         if least == 0 || want < least {
             return None;
@@ -207,7 +207,7 @@ impl<const N: usize> Places<N> {
 
     /// `n` places of `parts` one after the other in `area`, each part starting on a [`CACHE_LINE`]
     /// boundary and pairwise disjoint.
-    // TODO(rusty-bends-overhaul): every carved span is nonempty, cache-line aligned, inside `area`,
+    // TODO(proof #1217): every carved span is nonempty, cache-line aligned, inside `area`,
     // and pairwise disjoint across all places and parts.
     pub(crate) fn cut(area: Span, parts: [u64; N], n: u64) -> Result<Self> {
         if n == 0 {
@@ -247,7 +247,7 @@ impl<const N: usize> Places<N> {
     /// reader since the last write (which transitively covers the prior writer via SDK RAW
     /// inference), or from the prior writer if no other node read the part, then records `node` as
     /// the new writer.
-    // TODO(rusty-bends-overhaul): no node writes a part before every earlier writer and reader of it,
+    // TODO(proof #1217): no node writes a part before every earlier writer and reader of it,
     // and no duplicate or self-edge is emitted.
     pub(crate) fn write(&mut self, place: usize, part: usize, node: usize, edges: &mut Vec<(usize, usize)>) {
         let track = &mut self.tracks[place][part];
@@ -316,7 +316,7 @@ const VALUE_BIAS: u8 = 7;
 impl Attend {
     /// The K/V heads whose rows share a product in a step or tile of `t` tokens: as many as give it
     /// 512 or 1,024 channels and at most [`SHARED_ROWS`] rows, or one, as in every prompt tile.
-    // TODO(rusty-bends-overhaul): the products of a page hold every K/V head once.
+    // TODO(proof #1217): the products of a page hold every K/V head once.
     pub(crate) fn joint(self, t: u32) -> u64 {
         let Heads { kv, queries, width } = self.heads;
         let fits = |j: u64| kv.is_multiple_of(j) && matches!(j * width, 512 | 1024) && j * queries * u64::from(t) <= SHARED_ROWS;
@@ -366,7 +366,7 @@ impl Attend {
         !self.single && m >= 1024 && m.is_multiple_of(512)
     }
     /// The columns of the K/V heads from `head` on in the first `keys` rows of a page.
-    // TODO(rusty-bends-overhaul): a product reads the columns of its own heads in the rows of its
+    // TODO(proof #1217): a product reads the columns of its own heads in the rows of its
     // own page, and nothing past them.
     fn columns(self, page: Span, keys: u32, head: u64, kind: Element) -> Result<Span> {
         let skip = head * self.heads.width * kind.bytes();
@@ -429,7 +429,7 @@ impl Attend {
     /// Every query row of a tile of `t` tokens against one page: `q` and `out` hold the queries and the
     /// scores of the K/V heads one after the other. A product an owner takes as single tiles only
     /// goes in runs of 512 rows.
-    // TODO(rusty-bends-overhaul): the products of a page cover every query row of each head once.
+    // TODO(proof #1217): the products of a page cover every query row of each head once.
     pub(crate) fn scores(self, t: u32, q: Span, page: Span, keys: u32, out: Span) -> Result<Vec<Operation>> {
         self.tiles(t).map(|(h, n, i, m)| self.score([h, 1], m, part(q, n, i)?, page, keys, part(out, n, i)?)).collect()
     }
@@ -440,7 +440,7 @@ impl Attend {
     /// The sums of one page of values for the probabilities `p` of all query rows of `t` tokens, by the
     /// products a step or tile of that many shares ([`Self::joint`]). `p` and `out` hold what they read
     /// and write one behind the other.
-    // TODO(rusty-bends-overhaul): the products of a page cover every query row of each head once.
+    // TODO(proof #1217): the products of a page cover every query row of each head once.
     pub(crate) fn sums(self, t: u32, p: Span, page: Span, keys: u32, out: Span) -> Result<Vec<Operation>> {
         let (j, n) = (self.joint(t), self.products(t));
         if j == 1 {
@@ -529,7 +529,7 @@ impl Attend {
     /// multiple of 512 keys of the first one. A unit is one product of one page: its scores, its
     /// probabilities and its part of the answer. The nodes join a program that has `at` before
     /// them, and `edges` gets what the SDK does not infer.
-    // TODO(rusty-bends-overhaul): every page and head has one unit, and no place of `slots` is
+    // TODO(proof #1217): every page and head has one unit, and no place of `slots` is
     // written before the last unit that used it is done with it.
     pub(crate) fn reply(self, t: u32, reach: u32, l: &Layer, slots: &mut Slots, at: usize, edges: &mut Vec<(usize, usize)>) -> Result<Vec<Step>> {
         let (page, all) = (PAGE as u32, u64::from(reach));

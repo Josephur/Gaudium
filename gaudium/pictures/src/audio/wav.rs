@@ -50,7 +50,7 @@ fn format_refused(tag: u16, bits: u16) -> String {
 }
 
 /// The framing of a file, read by the language that `GAUDIUM_RATTLE` names.
-// TODO(rusty-bends-overhaul): a framing that is accepted has its samples inside the file, one channel or more and
+// TODO(proof #1217): a framing that is accepted has its samples inside the file, one channel or more and
 // samples of 1 to 8 bytes (`gr_wav` in gaudium/rattle/rt/src/media/wav.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn framing(bytes: &[u8]) -> Result<Framing, String> {
@@ -164,13 +164,13 @@ pub const MAX_RATE: u32 = 192_000;
 /// lower of the two Nyquist rates. Only the input those output samples need is read.
 pub fn resample(samples: &[f32], from: u32, to: u32, max_out: usize) -> Vec<f32> {
     if from == to || samples.is_empty() {
-        let n = gaudium_base::verified::af_samples(samples.len() as u64, max_out as u64) as usize;
+        let n = gaudium_base::decisions::af_samples(samples.len() as u64, max_out as u64) as usize;
         return samples[..n].to_vec();
     }
     let ratio = f64::from(from) / f64::from(to);
     let fc = (1.0 / ratio).min(1.0);
     let half = 32.0 / fc;
-    let n_out = gaudium_base::verified::af_resampled(
+    let n_out = gaudium_base::decisions::af_resampled(
         samples.len() as u64,
         u64::from(from),
         u64::from(to),

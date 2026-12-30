@@ -174,7 +174,7 @@ extern "C" {
 
 /// Formats `root` in `tape` as spaced JSON (`dump_json_spaced` when `!dedup_keys && !py_floats`,
 /// or `py_json` when `dedup_keys && py_floats`).
-// TODO(rusty-bends-overhaul): no piece or byte beyond `n_pieces`/`n_text` is read.
+// TODO(proof #1217): no piece or byte beyond `n_pieces`/`n_text` is read.
 pub fn dump_json_spaced(tape: &TapeBuilder, root: usize, dedup_keys: bool, py_floats: bool) -> String {
     const STACK_PIECES: usize = 64;
     let mut stack_pieces = [const { MaybeUninit::<PieceOut>::uninit() }; STACK_PIECES];

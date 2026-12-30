@@ -64,7 +64,7 @@ pub(super) mod cases {
     fn every_choice_returns_the_generation_it_reads() {
         let h = harness();
         let n = 5usize;
-        let runs = crate::verified::ch_runs(n as u64, true) as usize;
+        let runs = crate::decisions::ch_runs(n as u64, true) as usize;
         for _ in 0..runs {
             h.script("hm</think>\n\nRun {seed}.");
         }

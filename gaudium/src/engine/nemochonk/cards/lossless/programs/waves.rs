@@ -35,7 +35,7 @@ impl PinnedLauncher for Record<'_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): relocate complete contiguous FP32 outputs and their sole reader together, within the unused end of block work.
+// TODO(proof #1217): relocate complete contiguous FP32 outputs and their sole reader together, within the unused end of block work.
 fn relocate(
     launcher: &dyn PinnedLauncher,
     reads: &mut VecDeque<Consumer>,
@@ -113,7 +113,7 @@ pub(super) fn eligible(rows: u32) -> bool {
     matches!(rows, 2048 | 4096)
 }
 
-// TODO(rusty-bends-overhaul): never cross a conditional, DMA or block boundary. Every root of a later wave waits for all earlier sinks.
+// TODO(proof #1217): never cross a conditional, DMA or block boundary. Every root of a later wave waits for all earlier sinks.
 pub(in crate::engine::nemochonk::cards::lossless) fn build(
     l: &dyn PinnedLauncher,
     rows: u32,
@@ -199,7 +199,7 @@ pub(in crate::engine::nemochonk::cards::lossless) fn build(
 
 // Groups of up to four for an extended tile. Leave room for the projection
 // unpacks and joins that follow this pass. Shorter groups reuse the same slab.
-// TODO(rusty-bends-overhaul): restart the group before any relocated byte passes the block boundary.
+// TODO(proof #1217): restart the group before any relocated byte passes the block boundary.
 fn wave_offset(work: Span, (lo, hi): (u64, u64), waves: u64) -> Result<u64, String> {
     let start = lo.checked_sub(work.address()).ok_or("attention below block")?;
     let len = hi

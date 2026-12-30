@@ -7,7 +7,7 @@ use crate::engine::{
 };
 type Reply<T> = std::result::Result<T, String>;
 
-// TODO(rusty-bends-overhaul): allocate whole KV pages covering the logical trial limit.
+// TODO(proof #1217): allocate whole KV pages covering the logical trial limit.
 fn capacity(logical: u32) -> u64 {
     u64::from(logical).next_multiple_of(super::super::KV_CHUNK)
 }
@@ -94,7 +94,7 @@ struct Tile {
 
 /// Where a stream read from `pos` to `end` ends a prompt part: at the next multiple of [`ALIGN`]
 /// when it starts off one (behind decode steps), and at `end`.
-// TODO(rusty-bends-overhaul): the parts cover [pos, end) once, in order, and none is empty.
+// TODO(proof #1217): the parts cover [pos, end) once, in order, and none is empty.
 fn stops(pos: usize, end: usize) -> impl Iterator<Item = usize> {
     let aligned = pos.next_multiple_of(ALIGN);
     Some(aligned).filter(|&a| a > pos && a < end).into_iter().chain((end > pos).then_some(end))
@@ -102,7 +102,7 @@ fn stops(pos: usize, end: usize) -> impl Iterator<Item = usize> {
 
 /// The tiles that read rows `[pos, end)` of a stream whose state is in bank `odd`: each part of
 /// [`stops`] in the tiles a prompt that ends there is read in from that row.
-// TODO(rusty-bends-overhaul): the tiles cover [pos, end) once, in order, each is the tile serving
+// TODO(proof #1217): the tiles cover [pos, end) once, in order, each is the tile serving
 // reads a prompt of its part's end with at that row and bank, and one schedule of calls gives one
 // list of tiles.
 fn tiles(t: &Tiling, pos: usize, end: usize, odd: bool) -> Vec<Tile> {
@@ -140,7 +140,7 @@ struct Mark {
 /// Attention keeps nothing else: a row at position p writes K/V row p alone and reads rows up to
 /// its own, so the rows below a mark stay as they are and those from it on are written again before
 /// any row reads them.
-// TODO(rusty-bends-overhaul): the ranges are disjoint, inside the state, hold no K/V byte and
+// TODO(proof #1217): the ranges are disjoint, inside the state, hold no K/V byte and
 // every byte of every other state field.
 fn kept_state(l: &Layout) -> Result<Vec<(u64, u64)>> {
     let mut fields: Vec<_> = l
@@ -196,7 +196,7 @@ pub(super) fn screen(c: &Config, r: &mut Runner<'_>) -> Result<()> {
 impl Adapter<'_, '_> {
     /// Reads `ids` as rows `base..` of the request, as a prompt that ends with them: the one-row
     /// readout runs behind the last row, and behind no other.
-    // TODO(rusty-bends-overhaul): a paired tile crosses both state banks and reads the last valid late row.
+    // TODO(proof #1217): a paired tile crosses both state banks and reads the last valid late row.
     fn prompt(&mut self, ids: &[i32], base: usize) -> Result<()> {
         let ids: Vec<_> = ids.iter().map(|&id| id as u32).collect();
         let all = tiles(&self.r.tiling(), base, base + ids.len(), self.odd);
@@ -266,7 +266,7 @@ impl Adapter<'_, '_> {
     }
 
     /// Keeps the request's position in `slot`, in place of what that slot held.
-    // TODO(rusty-bends-overhaul): a mark holds every state byte outside the K/V caches and all the adapter
+    // TODO(proof #1217): a mark holds every state byte outside the K/V caches and all the adapter
     // knows of the rows in front of it; no mark is taken of a request a failed read left.
     fn keep(&mut self, slot: usize) -> Result<bool> {
         let slot = rapid_family::mark_slot(slot)?;
@@ -287,7 +287,7 @@ impl Adapter<'_, '_> {
     /// Returns to the mark in `slot`, shallower or deeper than the last row read. The K/V rows stay as
     /// they are: those below the mark are the ones it was taken behind, and a row from it on is written
     /// again before any row reads it.
-    // TODO(rusty-bends-overhaul): behind a rewind the state outside the K/V caches, the bank, the half
+    // TODO(proof #1217): behind a rewind the state outside the K/V caches, the bank, the half
     // of the recurrent state and the position are those of the mark, and the mark stays.
     fn back(&mut self, slot: usize) -> Result<()> {
         let Self { r, replay, odd, .. } = self;

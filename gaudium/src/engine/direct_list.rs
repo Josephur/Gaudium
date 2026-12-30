@@ -261,7 +261,7 @@ pub(crate) fn choose(nodes: &[Node], time: &[u32]) -> Result<Option<Vec<usize>>>
 }
 
 /// `nodes` and their estimates in the issue order `order`, every wait renumbered.
-// TODO(rusty-bends-overhaul): Ok means order is a permutation that keeps every wait backwards,
+// TODO(proof #1217): Ok means order is a permutation that keeps every wait backwards,
 // and node k of the result is node order[k] waiting for the same operations.
 pub(crate) fn reissue(nodes: Vec<Node>, time: &[u32], order: &[usize]) -> Result<(Vec<Node>, Vec<u32>)> {
     if order.len() != nodes.len() || time.len() != nodes.len() || order.iter().any(|&k| k >= nodes.len()) {
@@ -441,7 +441,7 @@ const PAIR_PRIORITIES: [i64; 6] = [0, 3, 7, 15, 30, 60];
 /// estimates) are ranked with `best_order` including 64-descriptor MME
 /// dispatch barriers and TPC fresh-list cuts; otherwise the plain earliest-
 /// finish merge (`merge_order`) is used.
-// TODO(rusty-bends-overhaul): prove merge_pair preserves every intra-stream
+// TODO(proof #1217): prove merge_pair preserves every intra-stream
 // dependency and rejects any pair whose views create a cross-stream edge.
 pub(crate) fn merge_pair(
     b: &DagBinder<'_>,

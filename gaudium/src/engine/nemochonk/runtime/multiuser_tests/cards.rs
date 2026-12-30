@@ -172,7 +172,7 @@ impl Stage {
 
     /// Takes `rows` rows of `lane` from `at` in the buffer of the card before (the tokens
     /// themselves on the first card), and returns the token behind each.
-    // TODO(rusty-bends-overhaul): a card appends to a lane only at the lane's end, only rows of
+    // TODO(proof #1217): a card appends to a lane only at the lane's end, only rows of
     // that lane, and never beyond the lane's slot.
     fn take_rows(&mut self, at: usize, lane: usize, start: u64, rows: usize, tokens: &[i32]) -> Result<Vec<i32>, String> {
         let rank = self.rank;

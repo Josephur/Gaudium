@@ -26,7 +26,7 @@ use super::tries::{self, Budget, Keys};
 use super::{merge, regex};
 use super::{Grammar, Node, NodeId, ObjDef, Pat, PropDef, TrieNode, FINISH, MAX_ALIVE};
 use crate::json::{quote_json, JsonValue};
-use crate::verified;
+use crate::decisions;
 
 /// Schema nesting levels (objects and arrays inside each other) a request may declare.
 pub const MAX_SCHEMA_DEPTH: u64 = 32;
@@ -431,14 +431,14 @@ impl Builder {
 
     /// Charges `bytes` to the compile budget; `false` (and over from then on) past it.
     fn charge(&mut self, bytes: u64) -> bool {
-        let ok = verified::gram_budget_ok(self.used, bytes, self.cap);
-        self.used = verified::gram_budget_charge(self.used, bytes, self.cap);
+        let ok = decisions::gram_budget_ok(self.used, bytes, self.cap);
+        self.used = decisions::gram_budget_charge(self.used, bytes, self.cap);
         ok
     }
 
     /// A charge was refused.
     fn over(&self) -> bool {
-        !verified::gram_budget_ok(self.used, 0, self.cap)
+        !decisions::gram_budget_ok(self.used, 0, self.cap)
     }
 
     fn push(&mut self, n: Node) -> NodeId {
@@ -513,7 +513,7 @@ impl Builder {
     }
 
     /// `v` as the values compiled now are written; `None` when the form can not write it.
-    // TODO(rusty-bends-overhaul): the reply parser reads a written literal back as `v`.
+    // TODO(proof #1217): the reply parser reads a written literal back as `v`.
     fn written(&self, v: &JsonValue) -> Option<String> {
         let Some((open, close)) = &self.bare else {
             return Some(v.dump());
@@ -629,7 +629,7 @@ impl Builder {
     /// The node of a JSON value of `schema` at `path`, `depth` containers deep.
     fn value(&mut self, schema: &JsonValue, path: &str, depth: u64) -> Result<NodeId, String> {
         self.check_size()?;
-        if !verified::gram_push_ok(self.levels, MAX_SCHEMA_LEVELS) {
+        if !decisions::gram_push_ok(self.levels, MAX_SCHEMA_LEVELS) {
             return Err(format!(
                 "response schema: passes through more than {MAX_SCHEMA_LEVELS} schemas (anyOf, allOf, $ref, objects and arrays) at {path}"
             ));
@@ -709,7 +709,7 @@ impl Builder {
             let Some(list) = list.as_array().filter(|l| !l.is_empty()) else {
                 return Err(kw_err(path, kw, "must be a non-empty array"));
             };
-            if !verified::gram_alive_ok(list.len() as u64, MAX_ALIVE) {
+            if !decisions::gram_alive_ok(list.len() as u64, MAX_ALIVE) {
                 return Err(kw_err(
                     path,
                     kw,
@@ -740,7 +740,7 @@ impl Builder {
                     "leaves no value that meets every combined schema",
                 ));
             }
-            if !verified::gram_alive_ok(alts.len() as u64, MAX_ALIVE) {
+            if !decisions::gram_alive_ok(alts.len() as u64, MAX_ALIVE) {
                 return Err(kw_err(path, "allOf", &format!("expands to more than {MAX_ALIVE} alternatives")));
             }
             let mut nodes = Vec::with_capacity(alts.len());
@@ -874,7 +874,7 @@ impl Builder {
     }
 
     fn nest(path: &str, depth: u64) -> Result<u64, String> {
-        if !verified::gram_push_ok(depth, MAX_SCHEMA_DEPTH) {
+        if !decisions::gram_push_ok(depth, MAX_SCHEMA_DEPTH) {
             return Err(format!(
                 "response schema: nests deeper than {MAX_SCHEMA_DEPTH} objects and arrays at {path}"
             ));
@@ -1021,7 +1021,7 @@ impl Builder {
         }
         let texts: Vec<&str> = patterns.iter().map(|(_, p)| *p).collect();
         let avoid: Vec<&[u8]> = self.forbid.iter().map(|p| p.bytes.as_slice()).collect();
-        // TODO(rusty-bends-overhaul): charge the pattern DFA's table before keeping it.
+        // TODO(proof #1217): charge the pattern DFA's table before keeping it.
         let dfa = regex::compile(&texts, min, max, &avoid).map_err(|(i, why)| {
             // (an error of the combination names the first keyword: the format when there is one)
             let kw = patterns.get(i).or(patterns.first()).map_or("pattern", |(k, _)| *k);
@@ -1043,7 +1043,7 @@ impl Builder {
             Some(JsonValue::Array(a)) if !a.is_empty() => a.as_slice(),
             Some(_) => return Err(kw_err(path, "prefixItems", "must be a non-empty array of schemas")),
         };
-        // TODO(rusty-bends-overhaul): charge every positional node ID before allocating the table.
+        // TODO(proof #1217): charge every positional node ID before allocating the table.
         if !self.charge((list.len() * std::mem::size_of::<NodeId>()) as u64) {
             return Err(budget_err());
         }
@@ -1267,7 +1267,7 @@ impl Builder {
         let mut run = 0u64;
         for (_, _, required) in &props {
             run = if *required { 0 } else { run + 1 };
-            if !verified::gram_alive_ok(run + 1, MAX_ALIVE) {
+            if !decisions::gram_alive_ok(run + 1, MAX_ALIVE) {
                 return Err(format!(
                     "{path}: more than {} optional parameters in a row can not be held in this model's call form (make some required, or group them in an object parameter)",
                     MAX_ALIVE - 1

@@ -3,7 +3,7 @@
 //! `<|content_model_end_sampling|>` (or by another role's header, if the model writes one).
 //!
 //! The text is cut into events at the markers; where each piece goes and when a call is read are
-//! decided by the verified block reader (`verified/message_blocks.bend`: `mb_next`, `mb_act`,
+//! decided by the verified block reader (`gaudium/decisions/src/message_blocks.rs`: `mb_next`, `mb_act`,
 //! `mb_call_event`). A call block holds `{"name": NAME, "args": {...}}` and is read whole when
 //! its block ends: its header and arguments go out together, so a partial call never streams.
 //! A marker cut across two pieces of text is held back until it is complete.
@@ -12,7 +12,7 @@ use super::scan::Words;
 use super::{CallStyle, Delta, OutputFormat, OutputParser};
 use crate::core::tool_calls::CallEvent;
 use crate::json::{parse_json, JsonValue};
-use crate::verified::{
+use crate::decisions::{
     mb_act, mb_call_event, mb_fresh, mb_next, mb_start, MbAct, MbEvent, MbFresh, MbState,
 };
 use std::sync::LazyLock;

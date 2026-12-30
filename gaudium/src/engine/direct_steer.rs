@@ -74,7 +74,7 @@ pub(crate) fn steer_kernel_spec() -> g2cf_exec::tpc::KernelSpec<'static> {
 const STEER_KERNELS: [TableKernel; 1] = [STEER_KERNEL];
 
 /// Index space `{R, S}` cut into at most `CORES` (24) boxes, covering every `(row, slot)` once.
-// TODO(rusty-bends-overhaul): every `(row, slot)` in `[0..rows_per_slot) x [0..slots)` is covered
+// TODO(proof #1217): every `(row, slot)` in `[0..rows_per_slot) x [0..slots)` is covered
 // exactly once and the total box count is in `1..=24`.
 pub(crate) fn steer_space(rows_per_slot: u32, slots: u32) -> Result<IndexSpace> {
     if rows_per_slot == 0 || slots == 0 {
@@ -88,7 +88,7 @@ pub(crate) fn steer_space(rows_per_slot: u32, slots: u32) -> Result<IndexSpace> 
     Ok(split([rows_per_slot, slots], [r_box, s_box]))
 }
 
-// TODO(rusty-bends-overhaul): every operand is dense and cache-line aligned, output `y` overlaps
+// TODO(proof #1217): every operand is dense and cache-line aligned, output `y` overlaps
 // no input, `C % 128 == 0`, `P == R * S`, and `space` covers `{R, S}` once on `<= 24` cores.
 fn validate_steer(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> std::result::Result<(), PacketError> {
     if args.len() != 4 || !scalars.is_empty() || space.first_tpc != 0 || space.base != [0; 5] {
@@ -208,7 +208,7 @@ impl SteerBytes {
 
     /// Records the steering allocations in `report` (`CatWeights` + `CatScratch`).
     pub(crate) fn add_to_report(self, report: &mut MemReport) {
-        use crate::verified::HbmCat::{CatScratch, CatWeights};
+        use crate::decisions::HbmCat::{CatScratch, CatWeights};
         if self.direction > 0 {
             report.add(CatWeights, "steer direction", "unit steering vector (f32)", self.direction);
         }
@@ -237,7 +237,7 @@ pub(crate) struct SteerSpans {
 #[allow(dead_code)]
 impl SteerSpans {
     /// Allocates `r`, `doses`, and (if `include_out`) `out` from `arena`.
-    // TODO(rusty-bends-overhaul): allocated spans are disjoint, cache-line aligned, and total
+    // TODO(proof #1217): allocated spans are disjoint, cache-line aligned, and total
     // bytes equal `plan.bytes(include_out).total()`.
     pub(crate) fn alloc(arena: &mut Arena, plan: &SteerPlan, include_out: bool) -> Result<Self> {
         let b = plan.bytes(include_out);
@@ -292,7 +292,7 @@ pub(crate) fn patch_digest(st: &Steering) -> [u64; 2] {
 /// Encodes `r` (`f32 {hidden}`, zero-padded to `padded_hidden`) into the lane order expected by
 /// `kernels/tpc/steer_gaudi2.c`: inside each block of 128 channels, even `c` maps to `c / 2` and
 /// odd `c` maps to `64 + c / 2`.
-// TODO(rusty-bends-overhaul): every element of `r` is written once to a distinct f32 slot in
+// TODO(proof #1217): every element of `r` is written once to a distinct f32 slot in
 // `[0..padded_hidden)`, and any padding channels `[hidden..padded_hidden)` are exact `0.0f32`.
 pub(crate) fn direction_bytes(r: &[f32], padded_hidden: u64) -> std::result::Result<Vec<u8>, String> {
     if padded_hidden == 0 || !padded_hidden.is_multiple_of(128) || (r.len() as u64) > padded_hidden {
@@ -373,7 +373,7 @@ impl AutoVerdict {
 }
 
 /// Resolves a manual control's exact fixed-point dose (`0.0` when disabled).
-// TODO(rusty-bends-overhaul): disabled control yields exact `0.0`, enabled manual control yields
+// TODO(proof #1217): disabled control yields exact `0.0`, enabled manual control yields
 // a finite value inside `[-DOSE_LIMIT, +DOSE_LIMIT]` on the fixed-point grid.
 #[cfg(test)]
 pub(crate) fn manual_dose(ctl: &Control) -> std::result::Result<f32, String> {
@@ -403,12 +403,12 @@ pub(crate) struct ResolvedStart {
 /// - Always calls `req.begin_run()` on Run 1 regardless of initial mode so a request that began
 ///   disabled or manual never evaluates `Mode::Auto` on an extended prompt after a restart
 ///   (matching `steer/mod.rs`), and preserves Run 1's armed verdict across Run 2+ live toggles.
-// TODO(rusty-bends-overhaul): `req.begin_run()` is called on every run regardless of initial mode
+// TODO(proof #1217): `req.begin_run()` is called on every run regardless of initial mode
 // so at most Run 1 probes `Mode::Auto`; disabled control yields `Fixed(0.0)`; resumed runs carry
 // `prior_verdict` from Run 1.
 /// - Tells the request when it does not begin unsteered: it then goes on from no row that was only read
 ///   ahead for an unsteered one ([`Reuse::Asked`](crate::engine::qwen3::prefix_cache::Reuse::Asked)).
-// TODO(rusty-bends-overhaul): a request whose start is anything but `Fixed(0.0)` is marked as steered
+// TODO(proof #1217): a request whose start is anything but `Fixed(0.0)` is marked as steered
 // before it is handed to a card.
 pub(crate) fn resolve_start(
     st: &Steering,
@@ -456,7 +456,7 @@ fn resolve_plan(st: &Steering, req: Option<&steer::Request>, prompt: &[i32]) -> 
 /// Resolves the live dose for an in-flight unpinned request when server control changes via
 /// `POST /gaudium/patch`. When control is `Mode::Auto`, applies `verdict_dose(rule, armed)`
 /// (defaulting to unarmed `0.0` if the request did not take a prompt verdict).
-// TODO(rusty-bends-overhaul): disabled control always yields `0.0`; `Mode::Auto` without a prior
+// TODO(proof #1217): disabled control always yields `0.0`; `Mode::Auto` without a prior
 // armed verdict yields `0.0`.
 pub(crate) fn resolve_live_dose(st: &Steering, armed: Option<bool>) -> f32 {
     let ctl = st.control();
@@ -473,7 +473,7 @@ pub(crate) fn resolve_live_dose(st: &Steering, armed: Option<bool>) -> f32 {
 /// (`bf16_row` of at least `patch.hidden * 2` bytes), using the exact same fixed-point arithmetic
 /// (`nic::twin::steer_cells`, `reads_fixed` / `rule_fixed`, strict `dot > threshold`, and
 /// `steer::verdict_dose`) as the NIC patcher twin.
-// TODO(rusty-bends-overhaul): verdict matches `nic::twin::steer_cells` + `SteerLane` bit-for-bit;
+// TODO(proof #1217): verdict matches `nic::twin::steer_cells` + `SteerLane` bit-for-bit;
 // unarmed always produces exact `dose == 0.0`, and armed produces `verdict_dose(&patch.rule, true)`.
 pub(crate) fn eval_prompt_verdict(
     patch: &steer::SteerPatch,
@@ -546,7 +546,7 @@ pub(crate) fn eval_prompt_verdict(
 pub(crate) const STEER_VERDICT_BODY_BYTES: usize = 37;
 
 /// Encodes `verdict` into a fixed-size little-endian body with field validation.
-// TODO(rusty-bends-overhaul): every finite `AutoVerdict` round-trips bit-for-bit through
+// TODO(proof #1217): every finite `AutoVerdict` round-trips bit-for-bit through
 // `encode_steer_verdict` / `decode_steer_verdict` in exactly `STEER_VERDICT_BODY_BYTES` bytes.
 pub(crate) fn encode_steer_verdict(verdict: &AutoVerdict) -> std::io::Result<[u8; STEER_VERDICT_BODY_BYTES]> {
     if !verdict.dose.is_finite()
@@ -721,7 +721,7 @@ pub(crate) fn effective_manual_dose_for(
 /// one row of length `patch.layers.len()`, with the trigger layer's `h . r` and `|h|` in
 /// `patch.trigger` (all other cells `0.0`), `applied = Some(verdict.dose)`, `mode = "auto"`,
 /// and `reading = Some((i, verdict.reading_dot))` when a prompt-specific reading decided `armed`.
-// TODO(rusty-bends-overhaul): every prompt-boundary steering frame on Direct has `prompt == true`,
+// TODO(proof #1217): every prompt-boundary steering frame on Direct has `prompt == true`,
 // `step == 0`, `gen_from == 0`, `dot.len() == 1`, `dot[0].len() == patch.layers.len()`, and
 // `applied == Some(verdict.dose)`.
 pub(crate) fn prompt_steer_frame(
@@ -806,7 +806,7 @@ pub(crate) const NO_READOUT_REASON: &str =
 /// Number of residual units a steering patch may target on `model`:
 /// Inkling 2 targets applications of its looped trunk (`0..n_apps`), while all other families
 /// target decoder layers (`0..n_layers`).
-// TODO(rusty-bends-overhaul): returns `core::inkling2::schedule(model, ik).len()` for Inkling 2
+// TODO(proof #1217): returns `core::inkling2::schedule(model, ik).len()` for Inkling 2
 // and `model.n_layers as usize` for all other families.
 pub(crate) fn model_steer_units(model: &crate::model_spec::ModelSpec) -> usize {
     if model.family == crate::model_spec::ModelFamily::Inkling2 {
@@ -854,7 +854,7 @@ pub(crate) fn resolve_patch(
 impl SteerPlan {
     /// Validates `source` (`cfg.steer_file`) against the model's dimensions and kernel directory
     /// BEFORE opening the card. Returns `Ok(None)` when steering is not configured.
-    // TODO(rusty-bends-overhaul): an admitted plan has `padded_hidden % 128 == 0`,
+    // TODO(proof #1217): an admitted plan has `padded_hidden % 128 == 0`,
     // `patch.hidden == hidden <= padded_hidden`, `layer < n_layers`, and `steer_gaudi2.o` present.
     pub(crate) fn validate(
         source: Option<&SteerSource>,
@@ -912,7 +912,7 @@ impl SteerPlan {
 
     /// Exact HBM bytes required for steering (`include_out`: whether `SteerSpans` allocates the
     /// shared `steer_out` buffer itself rather than the family allocating it per pass).
-    // TODO(rusty-bends-overhaul): every component is cache-line aligned and non-overflowing.
+    // TODO(proof #1217): every component is cache-line aligned and non-overflowing.
     pub(crate) fn bytes(&self, include_out: bool) -> SteerBytes {
         let direction = (self.padded_hidden * 4).next_multiple_of(CACHE_LINE);
         let doses = (DOSE_CELL_BYTES * u64::from(self.lanes)).next_multiple_of(CACHE_LINE);
@@ -950,7 +950,7 @@ pub(crate) fn unique_mark() -> ImageId {
 /// Whether a request follows live `POST /gaudium/patch` control updates while in flight.
 /// A request that names its own `gaudium_steer` keeps that setting until it ends; live control
 /// changes affect only requests that did not supply an override.
-// TODO(rusty-bends-overhaul): `ask.is_some()` never follows live `POST /gaudium/patch` updates.
+// TODO(proof #1217): `ask.is_some()` never follows live `POST /gaudium/patch` updates.
 pub(crate) fn follows_live_control(ask: Option<&crate::steer::Ask>) -> bool {
     ask.is_none()
 }
@@ -958,7 +958,7 @@ pub(crate) fn follows_live_control(ask: Option<&crate::steer::Ask>) -> bool {
 /// Whether a prompt's cached state may be stored in card/host/disk prefix caches.
 /// Any prompt whose rows were read under more than one dose (`steer_dirty == true`) must never
 /// be stored or resumed under its starting dose mark.
-// TODO(rusty-bends-overhaul): a prompt whose dose changed mid-read (`steer_dirty == true`) stores
+// TODO(proof #1217): a prompt whose dose changed mid-read (`steer_dirty == true`) stores
 // zero prefix rows on tile completion, cancellation, or normal finish.
 pub(crate) fn prompt_may_store(steer_dirty: bool) -> bool {
     !steer_dirty
@@ -974,7 +974,7 @@ pub(crate) struct InitialDose {
 }
 
 impl InitialDose {
-    // TODO(rusty-bends-overhaul): `dose` and `mark` are derived from the same single atomic read.
+    // TODO(proof #1217): `dose` and `mark` are derived from the same single atomic read.
     pub(crate) fn snapshot(
         cell: &std::sync::atomic::AtomicU32,
         plan: Option<&SteerPlan>,
@@ -992,7 +992,7 @@ impl InitialDose {
 /// - `dose != 0.0`: deterministic digest of `(patch_digest, layer, dose_fixed, Mode::Manual)`
 ///   so identical fixed doses reuse on card & host RAM, while unsteered or differently dosed
 ///   requests share 0 rows and disk `--prompt-store` skips steered prompts.
-// TODO(rusty-bends-overhaul): `dose == 0.0` produces `None` (normal reuse), and any two distinct
+// TODO(proof #1217): `dose == 0.0` produces `None` (normal reuse), and any two distinct
 // non-zero fixed doses or patches produce distinct marks at `start: 0`.
 pub(crate) fn fixed_dose_mark(plan: &SteerPlan, dose: f32) -> Option<ImageId> {
     let fixed = steer::dose_fixed(f64::from(dose));
@@ -1051,7 +1051,7 @@ pub(crate) struct SteerRuntime {
 /// Updates a cached HBM dose slot around an upload closure.
 /// Invalidates the slot (`f32::NAN`) BEFORE calling `upload` so a failed upload never leaves a
 /// stale cached dose that could cause a future write for the old dose to be skipped.
-// TODO(rusty-bends-overhaul): a failed dose upload invalidates the cached cell (`NaN`), so no
+// TODO(proof #1217): a failed dose upload invalidates the cached cell (`NaN`), so no
 // subsequent request can skip writing its dose due to a stale cache.
 fn update_cached_dose(
     slot: &mut f32,
@@ -1112,7 +1112,7 @@ impl SteerRuntime {
     /// Updates `lane`'s dose cell mid-request (between drained launches).
     /// Returns `true` if the dose actually changed (in which case the caller MUST taint/drop the
     /// lane's held prefix state so rows written under mixed doses are never reused).
-    // TODO(rusty-bends-overhaul): a non-zero dose change sets `dirty[lane]` and returns `true`,
+    // TODO(proof #1217): a non-zero dose change sets `dirty[lane]` and returns `true`,
     // and writes only `lane`'s own 256-byte cell.
     pub(crate) fn update_dose(
         &mut self,
@@ -1141,7 +1141,7 @@ impl SteerRuntime {
 
     /// Mirrors `lane`'s active dose into the shared 1-lane `prefill_dose` cell before a prompt
     /// tile runs for `lane` (no-op when `prefill_dose` is absent or already holds that dose).
-    // TODO(rusty-bends-overhaul): `prefill_dose` holds `written[lane]` before any tile for `lane`
+    // TODO(proof #1217): `prefill_dose` holds `written[lane]` before any tile for `lane`
     // launches, and never touches any lane's own batched decode dose cell.
     pub(crate) fn prepare_prefill(
         &mut self,
@@ -1173,7 +1173,7 @@ impl SteerRuntime {
 
     /// Resets `lane`'s dose cell to `0.0` and clears its dirty flag when the lane finishes,
     /// cancels, or is cleared, so idle/parked lanes never retain a stale non-zero dose.
-    // TODO(rusty-bends-overhaul): a retired lane holds exact `0.0` in its dose cell and `dirty == false`.
+    // TODO(proof #1217): a retired lane holds exact `0.0` in its dose cell and `dirty == false`.
     pub(crate) fn retire_lane(
         &mut self,
         session: &mut DagSession,
@@ -1399,7 +1399,7 @@ impl LaneSteerState {
 
     /// Clears `lane`'s host state and invokes `reset_lane` to zero its device cell, recording any
     /// device error so the session fails before admitting another request.
-    // TODO(rusty-bends-overhaul): a failed steering dose reset on retirement poisons the session
+    // TODO(proof #1217): a failed steering dose reset on retirement poisons the session
     // before another admission can proceed.
     pub(crate) fn retire_lane(
         &mut self,
@@ -1417,7 +1417,7 @@ impl LaneSteerState {
 
     /// Clears every lane's host state and resets each lane's device cell, stopping on the FIRST
     /// device error so subsequent lanes never submit H2D work after a device fault.
-    // TODO(rusty-bends-overhaul): on session clear, stop issuing dose-reset uploads on the first
+    // TODO(proof #1217): on session clear, stop issuing dose-reset uploads on the first
     // device error so subsequent lanes never submit H2D work after a device fault.
     pub(crate) fn reset_all(
         &mut self,
@@ -1505,7 +1505,7 @@ pub(crate) fn read_worker_digest<C>(
 }
 
 /// Checks that the worker loaded the exact same steering patch content as the parent process.
-// TODO(rusty-bends-overhaul): a worker with a different patch digest than its parent is never
+// TODO(proof #1217): a worker with a different patch digest than its parent is never
 // accepted into serving, even when the HBM ledger matches.
 pub(crate) fn verify_worker_digest(
     parent: Option<&Steering>,

@@ -111,7 +111,7 @@ const ATTN_WATCH: [(&str, [u8; 48]); 2] = [
 /// channels, eight of keys and values with four of queries each, and the drafter's taps; or two
 /// heads of 256 channels with eight of queries each, a recurrence of 16 key and 32 value heads, and
 /// the router of 256 experts with a shared one.
-// TODO(rusty-bends-overhaul): a model that passes has a contract for every node of its graphs.
+// TODO(proof #1217): a model that passes has a contract for every node of its graphs.
 pub(in super::super) fn built(m: &crate::model_spec::ModelSpec) -> bool {
     let heads = (m.hidden, m.head_dim, m.n_kv_heads, m.n_heads);
     if !m.is_moe() {
@@ -157,7 +157,7 @@ fn pairs(rows: u32, heads: u32) -> Option<IndexSpace> {
 
 /// `points` steps for each of `rows` rows: a box is a block of rows with every step of them, or
 /// where there are fewer rows than TPCs the smallest box of steps and rows that they all fit.
-// TODO(rusty-bends-overhaul): the boxes cover every step of every row once, and there are at most 24.
+// TODO(proof #1217): the boxes cover every step of every row once, and there are at most 24.
 fn split(points: u32, rows: u32) -> Option<IndexSpace> {
     if points == 0 || rows == 0 {
         return None;
@@ -191,7 +191,7 @@ fn whole(n: u32) -> bool {
 
 /// The rule of each kernel: the relations of its operands' shapes it was written for, and the
 /// index space and scalars they give.
-// TODO(rusty-bends-overhaul): the index space of a rule covers exactly the elements of its
+// TODO(proof #1217): the index space of a rule covers exactly the elements of its
 // outputs, and the kernel reads no element outside its operands at these shapes and scalars.
 fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
     const B: Operand = Input(Bf16);
@@ -384,7 +384,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             shape(file, text, ops![B, F, F, F, I, OF, OF, OF, OF, OF], &[t, *flags], Some(space([32 + hv, 1, 1, 1, 1], [4, 1, 1, 1, 1])))
         }
         // the same of a whole step, which reads the row a word names on one side and writes to the other
-        // TODO(rusty-bends-overhaul): the operand holds two sides of at least the step's rows. The engine
+        // TODO(proof #1217): the operand holds two sides of at least the step's rows. The engine
         // checks the word before every launch (`sides`).
         ("gaudium_gdn_prep_sides", [], [&[z, t], &[c, 4], &[1], q @ &[128, hv, _], k, v, &[kept, 3, rows]])
             if matches!(t, 1..=16) && c == 128 * (32 + hv) && [c, c + 128 * hv].contains(&z) && kept == c
@@ -411,7 +411,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             shape(file, text, ops![F, OF, OF, OF], &[t, 64, 16], line(2 * t))
         }
         // the recurrence of a step of up to 64 rows: a step of the space is a key head
-        // TODO(rusty-bends-overhaul): 64 rows meet one chunk end at most, and a step of two rows or more has two slots.
+        // TODO(proof #1217): 64 rows meet one chunk end at most, and a step of two rows or more has two slots.
         ("gaudium_gdn_grid", [], [&[128, hv, t], k, v, &[64, a], &[64, b], &[1], &[1], states, keys, pending, o])
             if matches!(t, 1..=16 | 64) && [a, b] == [t; 2] && [k, v, o].iter().all(|d| **d == [128, hv, t])
                 && **states == [128, 128, hv, 2] && **keys == [64, 256, 16, 2] && **pending == [64, 192, hv, 2] =>
@@ -420,10 +420,10 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             shape(file, text, ops![F, F, F, F, F, I, I, OF, OF, OF, OF], &[t], line(16))
         }
         // the whole layer of one row, whose gate lies behind the rest of its projection
-        // TODO(rusty-bends-overhaul): the launch loads no element that it stores, but for the keys, of which it
+        // TODO(proof #1217): the launch loads no element that it stores, but for the keys, of which it
         // takes this row's lane from its own.
         // In a whole step it reads the row a word names on one side of its convolution rows and writes to the other.
-        // TODO(rusty-bends-overhaul): the operand holds two sides. The engine checks the word before every launch (`sides`).
+        // TODO(proof #1217): the operand holds two sides. The engine checks the word before every launch (`sides`).
         (GDN_ONE | GDN_ONE_FP8 | GDN_ONE_SIDES | GDN_ONE_SIDES_FP8, [], [&[z, 1], &[c, 4], ..]) if c > 4096 && c.is_multiple_of(128) => {
             let (fp8, sides) = (usize::from(matches!(guid, GDN_ONE_FP8 | GDN_ONE_SIDES_FP8)), matches!(guid, GDN_ONE_SIDES | GDN_ONE_SIDES_FP8));
             let hv = c / 128 - 32;
@@ -528,7 +528,7 @@ struct Made {
 static MADE: RwLock<Made> = RwLock::new(Made { by_shape: BTreeMap::new(), by_text: Vec::new() });
 
 /// The contract the rule of `guid` gives a node of these parameters and operands, if it has one.
-// TODO(rusty-bends-overhaul): one node shape has one contract, whose operands are the node's.
+// TODO(proof #1217): one node shape has one contract, whose operands are the node's.
 pub(in super::super) fn made(guid: &str, params: &[u32], args: &[(Operand, &[u32])]) -> Result<Option<Program>> {
     let dims: Vec<&[u32]> = args.iter().map(|a| a.1).collect();
     let Some(shape) = rule(guid, params, &dims).or_else(|| super::super::sampler::rule(guid, params, &dims)) else {
@@ -576,7 +576,7 @@ fn keep(key: Key, shape: Shape) -> Result<Program> {
 
 /// The operands, scalars and index space of a launch are those of a contract of the kernel text at
 /// `A * 16 + B` of the table: the SDK hands a check no kernel, so each text has a check of its own.
-// TODO(rusty-bends-overhaul): a launch passes only by a contract made for its own kernel text.
+// TODO(proof #1217): a launch passes only by a contract made for its own kernel text.
 fn check<const A: usize, const B: usize>(x: &[Tensor], p: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let table = MADE.read().unwrap_or_else(|e| e.into_inner());
     let own = table.by_text.get(A * 16 + B).map_or(&[][..], |t| &t.1);

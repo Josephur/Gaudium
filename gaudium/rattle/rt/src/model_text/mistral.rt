@@ -314,7 +314,7 @@ fn ms_emit_tools(t: &Tree, tool_nodes: &[usize], w: &mut Writer) {
 }
 
 /// Formats Mistral v15 / Tekken messages, tools, and settings into segment pieces.
-// TODO(rusty-bends-overhaul): prove `gr_mistral_format` never panics on any message, tool, think, or JSON input.
+// TODO(proof #1217): prove `gr_mistral_format` never panics on any message, tool, think, or JSON input.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_mistral_format(
     nodes: &[Node],

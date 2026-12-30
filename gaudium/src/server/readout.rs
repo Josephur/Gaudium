@@ -71,11 +71,11 @@ pub(super) struct RunFacts {
     /// the model is not resident: every expert on the card).
     pub moe_slots: MoeSlots,
     /// [kv8] The K/V cache setting of the load (`--kv-cache`): the trunk's caches follow it.
-    pub kv_dtype: crate::verified::KvDtype,
+    pub kv_dtype: crate::decisions::KvDtype,
     /// The keys are BF16 and the values FP8 (Direct Qwen3 and Muse Glimmer with FP8 weights).
     pub fp8_values: bool,
     /// Sparse-attention indexer key cache format (`--indexer-cache`; `None`: not applicable).
-    pub indexer_kv_dtype: Option<crate::verified::KvDtype>,
+    pub indexer_kv_dtype: Option<crate::decisions::KvDtype>,
     pub drafter: Option<DrafterFacts>,
     /// Every part of the weights with the format the load runs it in, for a family whose load
     /// decides more parts than the two flags above say (empty: the flags say all).
@@ -127,7 +127,7 @@ pub(super) fn run_spec(spec: &ModelSpec, facts: &RunFacts) -> ModelSpec {
 /// `card_gb` counts the MLP tensors of the step graph, without the prefill's staging tensors.
 fn placement_json(spec: &ModelSpec, ms: &MoeSlots, dt: Option<&StepDtypes>) -> String {
     let (n, ne) = (spec.n_layers, spec.n_experts);
-    let packed = crate::verified::mp_layers(ms.pack);
+    let packed = crate::decisions::mp_layers(ms.pack);
     let layers: Vec<(u64, u64)> = (0..n)
         .map(|l| (l, ms.layer_slots(l, n, ne)))
         .filter(|&(_, s)| s < ne)
@@ -236,7 +236,7 @@ pub(super) fn aseq(log: &[LaunchRec]) -> String {
 /// same steps as one that stopped at the flag (#351). `false`: the log is shorter than the kept
 /// tokens (it holds at most its cap of launches) and is left as it is.
 pub(super) fn keep_launches(sum: &mut RequestSummary, decode: u64) -> bool {
-    // TODO(rusty-bends-overhaul): the kept log's emitted tokens add up to `decode` and it
+    // TODO(proof #1217): the kept log's emitted tokens add up to `decode` and it
     // holds no launch after the one that committed the last kept token.
     let mut left = decode;
     let mut keep = 0;
@@ -322,9 +322,9 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     if let Some(nc) = spec.nemochonk.as_deref() {
         let dense = if facts.fp8_weights { "FP8" } else { "BF16" };
         let experts = if facts.fp8_moe_experts { "FP8" } else { "MXFP4" };
-        let kv = if crate::verified::kv_is_fp8(facts.kv_dtype) { "FP8" } else { "BF16" };
+        let kv = if crate::decisions::kv_is_fp8(facts.kv_dtype) { "FP8" } else { "BF16" };
         let indexer_keys = match facts.indexer_kv_dtype {
-            Some(d) => if crate::verified::kv_is_fp8(d) { "FP8" } else { "BF16" },
+            Some(d) => if crate::decisions::kv_is_fp8(d) { "FP8" } else { "BF16" },
             None => if nc.dsa.fp8_indexer { "FP8" } else { "BF16" },
         };
         let state = "FP32";
@@ -399,10 +399,10 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     let mut out = format!("{{\"weights\":{}", jq(&weights));
     // StepDtypes samples the key tensor (none: no full attention). A family whose graphs are not described
     // here runs what its load settled on.
-    let own = if crate::verified::kv_is_fp8(facts.kv_dtype) { SynDataType::Fp8_143 } else { SynDataType::Bf16 };
+    let own = if crate::decisions::kv_is_fp8(facts.kv_dtype) { SynDataType::Fp8_143 } else { SynDataType::Bf16 };
     if let Some(kv) = dt.map_or(Some(own), |d| d.kv) {
         // With k8v4 the values are packed separately.
-        let label = if crate::verified::kv_is_k8v4(facts.kv_dtype) {
+        let label = if crate::decisions::kv_is_k8v4(facts.kv_dtype) {
             "FP8 K / INT4 V"
         } else if facts.fp8_values {
             "BF16 keys, FP8 values"
@@ -528,8 +528,8 @@ impl Timings {
     /// verified split (`pc_reused_rows` + `pc_prefill_rows` == the prompt).
     pub fn of_prompt(prompt: u64, reused: u64) -> Self {
         Self {
-            cache_n: crate::verified::pc_reused_rows(prompt, reused),
-            prompt_n: crate::verified::pc_prefill_rows(prompt, reused),
+            cache_n: crate::decisions::pc_reused_rows(prompt, reused),
+            prompt_n: crate::decisions::pc_prefill_rows(prompt, reused),
             ..Self::default()
         }
     }
@@ -1044,7 +1044,7 @@ mod tests {
             lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
-            kv_dtype: crate::verified::KvDtype::KvBf16,
+            kv_dtype: crate::decisions::KvDtype::KvBf16,
             fp8_values: false,
             indexer_kv_dtype: None,
             drafter: Some(dspine(&[15, 7])),
@@ -1103,7 +1103,7 @@ mod tests {
             lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
-            kv_dtype: crate::verified::KvDtype::KvBf16,
+            kv_dtype: crate::decisions::KvDtype::KvBf16,
             fp8_values: false,
             indexer_kv_dtype: None,
             drafter: None,
@@ -1129,7 +1129,7 @@ mod tests {
 
         // an FP8 K/V load: the description follows the load's cache setting, not the checkpoint
         let fp8_kv = RunFacts {
-            kv_dtype: crate::verified::KvDtype::KvFp8,
+            kv_dtype: crate::decisions::KvDtype::KvFp8,
             ..facts.clone()
         };
         let dt8 = crate::engine::qwen3_traffic::step_dtypes(&run_spec(&spec, &fp8_kv)).unwrap();
@@ -1177,7 +1177,7 @@ mod tests {
             lm_head: crate::engine::lm_head::LmHeadPrecision::Fp8,
             moe_routed: true,
             moe_slots: MoeSlots::default(),
-            kv_dtype: crate::verified::KvDtype::KvBf16,
+            kv_dtype: crate::decisions::KvDtype::KvBf16,
             fp8_values: false,
             indexer_kv_dtype: None,
             drafter: None,
@@ -1203,7 +1203,7 @@ mod tests {
             lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
-            kv_dtype: crate::verified::KvDtype::KvBf16,
+            kv_dtype: crate::decisions::KvDtype::KvBf16,
             fp8_values: false,
             indexer_kv_dtype: None,
             drafter: None,
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn the_expert_placement_says_what_is_on_the_card_and_what_in_host_memory() {
-        use crate::verified::{MpPlan, MsPlan};
+        use crate::decisions::{MpPlan, MsPlan};
         let spec = crate::engine::moe::tests::qwen36_moe_spec();
         let of = |ms: MoeSlots, b: u64| {
             let dt = StepDtypes { matrix: None, head: None, kv: None, state: None, mlp_bytes: b };

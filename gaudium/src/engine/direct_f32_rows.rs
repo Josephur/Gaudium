@@ -34,7 +34,7 @@ pub(crate) struct Readout {
 
 impl Readout {
     /// None: the kernel does not take rows of `scores` scores in blocks of `width`.
-    // TODO(rusty-bends-overhaul): the blocks hold every score of the row once and nothing else.
+    // TODO(proof #1217): the blocks hold every score of the row once and nothing else.
     pub(crate) fn of(scores: u32, width: u32, rows: u32) -> Option<Self> {
         let whole = width > 0 && width.is_multiple_of(128) && scores > 0 && scores.is_multiple_of(width) && rows > 0;
         whole.then(|| Self { width, rows, blocks: scores / width })
@@ -55,7 +55,7 @@ impl Readout {
     }
 
     /// The blocks of a row are spread over the cores that its share of them allows.
-    // TODO(rusty-bends-overhaul): the boxes cover every block of every row once, at most one box a core.
+    // TODO(proof #1217): the boxes cover every block of every row once, at most one box a core.
     pub(crate) fn space(self) -> IndexSpace {
         let per_row = (CORES / self.rows).max(1);
         split([self.blocks, self.rows], [self.blocks.div_ceil(per_row), self.rows.div_ceil(CORES)])
@@ -65,7 +65,7 @@ impl Readout {
 pub(crate) const SPEC: KernelSpec<'static> =
     KernelSpec { text_sha384: PIN, operands: OPS, scalar_words: 1, validate: checked };
 
-// TODO(rusty-bends-overhaul): a launch reads whole blocks of one readout and writes its rows and their largest scores to ranges of their own.
+// TODO(proof #1217): a launch reads whole blocks of one readout and writes its rows and their largest scores to ranges of their own.
 fn checked(args: &[Tensor], scalars: &[u32], given: &IndexSpace) -> Result<(), PacketError> {
     let [scores, rows, best] = args else { return Err(PacketError::Job) };
     let of = Readout { width: scores.size[0], rows: scores.size[1], blocks: scores.size[2] };
@@ -81,7 +81,7 @@ fn checked(args: &[Tensor], scalars: &[u32], given: &IndexSpace) -> Result<(), P
 }
 
 /// The first token of the largest score of each row, from what the kernel left of `of`.
-// TODO(rusty-bends-overhaul): the token is the first of the row's largest FP32 score, and a row with a score that is no finite number gives an error.
+// TODO(proof #1217): the token is the first of the row's largest FP32 score, and a row with a score that is no finite number gives an error.
 pub(crate) fn tokens(of: Readout, best: &[u8]) -> Result<Vec<i32>, String> {
     if best.len() as u64 != of.best_bytes() {
         return Err(format!("{} bytes of largest scores for {of:?}", best.len()));

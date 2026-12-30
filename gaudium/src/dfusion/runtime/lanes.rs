@@ -43,7 +43,7 @@ impl Runtime {
 }
 
 impl Capture<'_> {
-    // TODO(rusty-bends-overhaul): each successful choice has fresh history,
+    // TODO(proof #1217): each successful choice has fresh history,
     // the prompt counts once, and a revoked permission cannot be restored
     // for an old request by a concurrent pause/resume.
     pub(crate) fn finish(self, prompt: &[i32], reports: &[Result<GenReport, String>]) {

@@ -111,10 +111,10 @@ pub(super) fn print_operator_reference() {
     let store_n = gaudium::server::DEFAULT_RESPONSE_STORE_ENTRIES;
     let store_mb = gaudium::server::DEFAULT_RESPONSE_STORE_MIB;
     print!(
-        "Gaudium — Intel Gaudi 2 Inference Engine (RustyBends v1)\n\
+        "Gaudium — Intel Gaudi 2 Inference Engine\n\
          \n\
          Usage:\n\
-         \x20 gaudium                                   Run verified-core self-check\n\
+         \x20 gaudium                                   Run a self-check of the decision functions\n\
          \x20 gaudium --inspect-model <dir|file.gguf>   Validate config.json & Safetensors, or a GGUF\n\
          \x20                                           model (a .gguf file, any shard of a split one,\n\
          \x20                                           or a directory of them without config.json):\n\

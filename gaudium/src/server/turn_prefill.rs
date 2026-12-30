@@ -40,7 +40,7 @@ use crate::engine::qwen3::prefix_cache::PrefixStats;
 use crate::json::{self, JsonValue};
 use crate::signals::LoadStop;
 use crate::steer::{Ask, Steering};
-use crate::verified::{pc_anchor_tiles, tp_fits, tp_starts};
+use crate::decisions::{pc_anchor_tiles, tp_fits, tp_starts};
 use crate::vision::media::{MediaPart, RequestMedia};
 
 /// The text the next message is rendered as while the opening is cut: private-use characters,
@@ -76,7 +76,7 @@ impl Steer {
     }
 
     /// Whether it ran without steering up to now. A request that names nothing follows the server's control.
-    // TODO(rusty-bends-overhaul): never for a request that any run or step of was steered.
+    // TODO(proof #1217): never for a request that any run or step of was steered.
     fn off(&self) -> bool {
         !self.on && (self.ask.is_some() || self.of.as_ref().is_none_or(|st| st.version() == self.version))
     }
@@ -153,7 +153,7 @@ pub(super) struct Counts {
 
 impl Counts {
     /// What becomes of the rows `read`, now that a request went on from row `reused`, or none ever will.
-    // TODO(rusty-bends-overhaul): every token read ahead is counted as used or as thrown away once.
+    // TODO(proof #1217): every token read ahead is counted as used or as thrown away once.
     fn settle(&self, read: (u64, u64), reused: u64) {
         let used = reused.min(read.1).saturating_sub(read.0);
         let unused = read.1 - read.0 - used;
@@ -225,7 +225,7 @@ impl TurnPrefill {
     /// before the card can be idle again. `steered`: a request that began with steering on really was steered
     /// (with a dose of 0 none is), and used none of it.
     /// What [`Self::put`] is to know the request by.
-    // TODO(rusty-bends-overhaul): with one lane no opening is read behind another conversation's request.
+    // TODO(proof #1217): with one lane no opening is read behind another conversation's request.
     pub fn ran(&self, idx: usize, lanes: usize, prompt: &[i32], reused: u64, steer: &Steer, steered: bool) -> u64 {
         let reused = if steer.on && steered { 0 } else { reused };
         let mut chats = self.chats.lock().unwrap();
@@ -240,7 +240,7 @@ impl TurnPrefill {
 
     /// `chat`, whose last request was the one `ran` names, is to be read ahead. No model has more of them
     /// than lanes.
-    // TODO(rusty-bends-overhaul): with one lane an opening is left only while its own request is the last
+    // TODO(proof #1217): with one lane an opening is left only while its own request is the last
     // that ran, however late its client took the reply.
     fn put(&self, chat: Ahead, lanes: usize, ran: u64) {
         let mut chats = self.chats.lock().unwrap();
@@ -400,14 +400,14 @@ pub(super) fn opening_ids(a2ui: bool, m: &RegisteredModel, body: &JsonValue, med
 /// Whether a reply's next turn may be read ahead, before anything is rendered. `ended`: the reply ended
 /// whole (not cancelled or failed); `keeps`: its request lets later ones go on from it; `steer`: its
 /// steering.
-// TODO(rusty-bends-overhaul): never without the flag.
+// TODO(proof #1217): never without the flag.
 fn may_offer(flag: bool, ended: bool, keeps: bool, steer: &Steer) -> bool {
     flag && ended && keeps && steer.off()
 }
 
 /// The rows of an opening of `n` tokens a later prompt can go on from, in tiles of `tile` (0: the engine
 /// tells none, and all are read), and the tokens that are handed over for them.
-// TODO(rusty-bends-overhaul): a prompt of so many tokens keeps the state behind those rows, and the tokens
+// TODO(proof #1217): a prompt of so many tokens keeps the state behind those rows, and the tokens
 // are not more than the opening's.
 fn worth(n: usize, tile: u64) -> (u64, usize) {
     if tile == 0 {
@@ -481,7 +481,7 @@ pub(super) fn run(state: &AppState) {
     let stats = engine.prefix_stats().unwrap_or_default();
     let (rows, tokens) = worth(chat.ids.len(), stats.tile);
     // (a prompt that ends inside an image would be refused)
-    // TODO(rusty-bends-overhaul): an opening with media is handed over with every row of each.
+    // TODO(proof #1217): an opening with media is handed over with every row of each.
     let ids = if chat.media.is_empty() { &chat.ids[..tokens] } else { &chat.ids[..] };
     let heard: Vec<_> = chat.media.clips.heard().cloned().collect();
     // (the next turn would begin with these rows)
@@ -501,7 +501,7 @@ pub(super) fn run(state: &AppState) {
         engine.release_vision_embeddings();
         if !chat.media.is_empty() {
             // (what no lane took is not the next request's)
-            // TODO(rusty-bends-overhaul): behind a read ahead the engine holds no media for a request.
+            // TODO(proof #1217): behind a read ahead the engine holds no media for a request.
             let _ = (engine.set_request_images(Vec::new()), engine.set_request_audio(Vec::new()));
         }
         match ran {

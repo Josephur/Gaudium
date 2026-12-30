@@ -4,13 +4,13 @@ use super::*;
 use crate::engine::shared::spec::{SpecConfig, SpecMethod};
 use crate::engine::direct_owner;
 use crate::prompt_store;
-use crate::verified::VisDevice;
+use crate::decisions::VisDevice;
 
 pub(super) const REFINE: u8 = 31;
 /// The proposer word of an owner without a drafter or a seed (0: DFlash2, else a seed's width).
 const ALONE: u64 = u64::MAX;
 
-// TODO(rusty-bends-overhaul): both endpoints agree on one target context,
+// TODO(proof #1217): both endpoints agree on one target context,
 // one count of kept prompt positions (the parent's memory plan), one weight format with its
 // table and code cache, one seed width, an external model or neither, and the same optional
 // host tower.
@@ -37,7 +37,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     }
 }
 
-// TODO(rusty-bends-overhaul): both endpoints plan the same encoder: its device, its largest image
+// TODO(proof #1217): both endpoints plan the same encoder: its device, its largest image
 // and the image tokens of a request.
 pub(super) fn send_vision(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     w.send(cfg.vision_max_patches)?;
@@ -160,7 +160,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): a refinement frame can only describe the
+// TODO(proof #1217): a refinement frame can only describe the
 // next block. Both endpoints check the width, anchor and all IDs before use.
 fn valid(ids: &[i32], anchor: Option<&i32>, k: u64) -> bool {
     matches!(ids.len(), 2 | 4 | 8)

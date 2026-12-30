@@ -33,7 +33,7 @@ pub(super) const COUNTS: [u64; 3] = crate::engine::inkling2::DIRECT_MTP_WIDTHS;
 
 /// Chooses the drafts of a request's steps between `counts`, by the acceptance seen so far and
 /// what the load's steps took ([`super::pace::Pace::drafts`]). One count is a fixed one; between several, a plain step is a choice too.
-// TODO(rusty-bends-overhaul): every choice is one of counts, or 0.
+// TODO(proof #1217): every choice is one of counts, or 0.
 pub(super) fn policy(counts: &[u64]) -> Option<WidthPolicy> {
     let plain = (counts.len() > 1).then_some(0);
     let of: Vec<u64> = counts.iter().copied().chain(plain).collect();
@@ -65,7 +65,7 @@ pub(super) fn with(mut d: IkDims, c: MtpConfig) -> Result<IkDims> {
 }
 
 /// The drafter's geometry in a load of `d` at `max_ctx` positions with prompt tiles of `tile` rows.
-// TODO(rusty-bends-overhaul): the ring holds the window beside the widest pass that writes it.
+// TODO(proof #1217): the ring holds the window beside the widest pass that writes it.
 pub(super) fn geom(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Option<MtpGeom>> {
     let Some(c) = &d.drafter else { return Ok(None) };
     let mut g = MtpGeom::new(c.clone(), d, max_ctx, tile.max(c.block))?;
@@ -103,7 +103,7 @@ pub(super) fn fold(g: &MtpGeom, rows: u64) -> Result<Lowered> {
 }
 
 /// The windows of [`fold`] over `total` rows.
-// TODO(rusty-bends-overhaul): the windows partition 0..total in order.
+// TODO(proof #1217): the windows partition 0..total in order.
 pub(super) fn windows(total: u64) -> impl Iterator<Item = std::ops::Range<u64>> {
     (0..total).step_by(FOLD_ROWS as usize).map(move |r| r..(r + FOLD_ROWS).min(total))
 }
@@ -140,7 +140,7 @@ pub(super) fn step_taps(d: &IkDims) -> Vec<String> {
 }
 
 /// The buffers of `l` behind a step; those of a context begin at row `row` of the step's.
-// TODO(rusty-bends-overhaul): the rows a context of a lane reads are that lane's of the step.
+// TODO(proof #1217): the rows a context of a lane reads are that lane's of the step.
 pub(super) fn step_names(g: &MtpGeom, d: &IkDims, l: &Lowered, bufs: &BTreeMap<String, Span>, row: u64) -> Result<BTreeMap<String, Span>> {
     let of = l.buffers.iter().filter(|b| b.persistent);
     of.map(|b| {

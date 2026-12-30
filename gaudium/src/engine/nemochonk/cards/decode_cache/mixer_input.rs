@@ -33,7 +33,7 @@ pub(in crate::engine::nemochonk::cards) enum MixerFormats {
 }
 
 impl MixerFormats {
-    // TODO(rusty-bends-overhaul): a mixer with a BF16 reader never gets its input in FP8 alone.
+    // TODO(proof #1217): a mixer with a BF16 reader never gets its input in FP8 alone.
     pub(in crate::engine::nemochonk::cards) fn of(fp8_products: bool, bf16_reader: bool) -> Self {
         match (fp8_products, bf16_reader) {
             (false, _) => Self::Bf16,
@@ -105,7 +105,7 @@ impl MixerInput {
     }
 
     /// The `rows` rows from `first` on, of width `d`.
-    // TODO(rusty-bends-overhaul): both formats of a slice hold the same rows of their buffers.
+    // TODO(proof #1217): both formats of a slice hold the same rows of their buffers.
     pub(in crate::engine::nemochonk::cards) fn slice(&self, d: u32, first: u32, rows: u32) -> Result<Self, String> {
         let cut = |span: Span, row_bytes: u64| {
             span.subspan(u64::from(first) * row_bytes, u64::from(rows) * row_bytes).map_err(|e| e.to_string())

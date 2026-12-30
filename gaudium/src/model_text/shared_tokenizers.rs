@@ -39,7 +39,7 @@ impl Files {
         })
     }
 
-    // TODO(rusty-bends-overhaul): equal files give equal tokenizers: every file a tokenizer is made
+    // TODO(proof #1217): equal files give equal tokenizers: every file a tokenizer is made
     // of is compared, byte for byte.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {

@@ -1,0 +1,175 @@
+//! Alignment, tensor shapes, the lane order of packed rows and the bounds of a draft tree.
+
+#[inline]
+pub(crate) fn align_up_rem_if(x: u64, align: u64, rem: u64, rem_is_zero: bool) -> u64 {
+    match rem_is_zero {
+        true => x,
+        false => (x).checked_add((align).saturating_sub(rem)).expect("a number past 64 bits"),
+    }
+}
+
+#[inline]
+fn align_up_rem_if_or_none(x: u64, align: u64, rem: u64, rem_is_zero: bool) -> Option<u64> {
+    Some(match rem_is_zero {
+        true => x,
+        false => (x).checked_add((align).saturating_sub(rem))?,
+    })
+}
+
+#[inline]
+pub(crate) fn align_up_if(x: u64, align: u64, align_is_zero: bool) -> u64 {
+    match align_is_zero {
+        true => x,
+        false => align_up_rem_if(x, align, { let __a = x; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }, (({ let __a = x; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))),
+    }
+}
+
+#[inline]
+fn align_up_if_or_none(x: u64, align: u64, align_is_zero: bool) -> Option<u64> {
+    Some(match align_is_zero {
+        true => x,
+        false => align_up_rem_if_or_none(x, align, { let __a = x; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }, (({ let __a = x; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64)))?,
+    })
+}
+
+/// Safe upward alignment (div-by-zero safe: align == 0 returns x).
+#[inline]
+pub fn align_up(x: u64, align: u64) -> u64 {
+    align_up_if(x, align, ((align) == (0_u64)))
+}
+
+#[inline]
+pub(crate) fn align_up_or_none(x: u64, align: u64) -> Option<u64> {
+    Some(align_up_if_or_none(x, align, ((align) == (0_u64)))?)
+}
+
+#[inline]
+pub fn align128(x: u64) -> u64 {
+    align_up(x, 128_u64)
+}
+
+/// Deinterleaved 128-lane order: even -> c/2, odd -> 64 + c/2.
+#[inline]
+pub(crate) fn lane128_if(half: u64, is_even: bool) -> u64 {
+    match is_even {
+        true => half,
+        false => (64_u64).checked_add(half).expect("a number past 64 bits"),
+    }
+}
+
+#[inline]
+pub fn lane128(c: u64) -> u64 {
+    lane128_if({ let __a = { let __a = c; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }; let __b = 2_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } }, (({ let __a = { let __a = c; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }; let __b = 2_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64)))
+}
+
+#[inline]
+pub fn lane256(c: u64) -> u64 {
+    (({ let __a = c; let __b = 128_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_mul(128_u64).expect("a number past 64 bits")).checked_add(lane128(c)).expect("a number past 64 bits")
+}
+
+/// FP8 KV V-row permutation within each 128-row block.
+#[inline]
+pub(crate) fn kv8_vpos128_if(i: u64, j: u64, low_pair: bool) -> u64 {
+    match low_pair {
+        true => ((2_u64).checked_mul(i).expect("a number past 64 bits")).checked_add(j).expect("a number past 64 bits"),
+        false => (64_u64).checked_add(((2_u64).checked_mul(i).expect("a number past 64 bits")).checked_add((j).saturating_sub(2_u64)).expect("a number past 64 bits")).expect("a number past 64 bits"),
+    }
+}
+
+#[inline]
+pub fn kv8_vpos128(q: u64) -> u64 {
+    kv8_vpos128_if({ let __a = { let __a = q; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }; let __b = 4_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } }, { let __a = { let __a = q; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }; let __b = 4_u64; if __b == 0_u64 { __a } else { __a % __b } }, (({ let __a = { let __a = q; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }; let __b = 4_u64; if __b == 0_u64 { __a } else { __a % __b } }) < (2_u64)))
+}
+
+#[inline]
+pub fn kv8_vpos(q: u64) -> u64 {
+    (({ let __a = q; let __b = 128_u64; if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_mul(128_u64).expect("a number past 64 bits")).checked_add(kv8_vpos128(q)).expect("a number past 64 bits")
+}
+
+#[inline]
+pub fn gqa_dims_valid(n_heads: u64, n_kv_heads: u64, head_dim: u64) -> bool {
+    ((((n_kv_heads) > (0_u64))) && (((((n_heads) > (0_u64))) && ((((({ let __a = n_heads; let __b = n_kv_heads; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && (((((head_dim) == (128_u64))) || (((head_dim) == (256_u64))))))))))
+}
+
+#[inline]
+pub fn gdn_dims_valid(k_heads: u64, v_heads: u64, conv_k: u64) -> bool {
+    ((((k_heads) > (0_u64))) && (((((v_heads) > (0_u64))) && (((((v_heads) <= (64_u64))) && ((((({ let __a = v_heads; let __b = k_heads; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && (((conv_k) == (4_u64))))))))))
+}
+
+#[inline]
+pub fn hidden_dims_valid(hidden: u64, vocab: u64) -> bool {
+    ((((hidden) > (0_u64))) && (((((hidden) <= (6144_u64))) && ((((({ let __a = hidden; let __b = 256_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && (((((vocab) > (0_u64))) && ((({ let __a = vocab; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))))))
+}
+
+#[inline]
+pub fn moe_dims_valid(ne: u64, ek: u64, ef: u64) -> bool {
+    ((((ne) > (0_u64))) && (((((ne) <= (512_u64))) && ((((({ let __a = ne; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && (((((ek) > (0_u64))) && (((((ek) <= (12_u64))) && (((((ek) <= (ne))) && (((((ef) > (0_u64))) && ((({ let __a = ef; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))))))))))))
+}
+
+/// Draft-tree bounds: parameterized by adapter max_nodes (e.g. 32 for u32 ancestor bitmasks), caterpillar depth/rank checks.
+#[inline]
+pub fn tree_shape_bounds_valid(n_nodes: u64, spine: u64, max_nodes: u64, max_depth: u64, topk: u64) -> bool {
+    ((((n_nodes) >= (2_u64))) && (((((n_nodes) <= (max_nodes))) && (((((spine) >= (1_u64))) && (((((spine) <= (max_depth))) && ((((n_nodes).saturating_sub(1_u64)) <= ((topk).checked_mul(spine).expect("a number past 64 bits")))))))))))
+}
+
+#[inline]
+pub fn tree_node_valid(idx: u64, parent: u64, depth: u64, parent_depth: u64, rank: u64, spine: u64, topk: u64) -> bool {
+    ((((parent) < (idx))) && (((((depth) == ((parent_depth).checked_add(1_u64).expect("a number past 64 bits")))) && (((((parent) < (spine))) && (((((depth) <= (spine))) && (((rank) < (topk))))))))))
+}
+
+/// Rows of a context ring: whole 128-row blocks that hold a sliding window, the rows one context
+/// pass may write past the cursor, and the guard that keeps the two swept slot ranges apart.
+#[inline]
+pub fn ds_ring_rows(window: u64, pass_rows: u64, guard: u64) -> u64 {
+    align128(((window).checked_add(pass_rows).expect("a number past 64 bits")).checked_add(guard).expect("a number past 64 bits"))
+}
+
+#[inline]
+pub(crate) fn ds_ring_pick_if(rows: u64, use_ring: bool) -> u64 {
+    match use_ring {
+        true => rows,
+        false => 0_u64,
+    }
+}
+
+/// Rows of the rings to keep, 0 = linear caches (one row per context position): rings need their
+/// kernels, a window shorter than the context, and fewer rows than a linear cache has.
+#[inline]
+pub fn ds_ring_pick(have_ring: bool, window: u64, lmax: u64, rows: u64) -> u64 {
+    ds_ring_pick_if(rows, ((have_ring) && (((((window) < (lmax))) && (((rows) < (lmax)))))))
+}
+
+#[inline]
+pub(crate) fn ds_ctx_rows_if(ring: u64, lmax: u64, linear: bool) -> u64 {
+    match linear {
+        true => lmax,
+        false => (ring).min(lmax),
+    }
+}
+
+/// Rows of one context cache: the ring's (never more than a linear cache's), or with no ring
+/// (`ring` = 0) one per context position.
+#[inline]
+pub fn ds_ctx_rows(ring: u64, lmax: u64) -> u64 {
+    ds_ctx_rows_if(ring, lmax, ((ring) == (0_u64)))
+}
+
+#[inline]
+pub(crate) fn ds_draft_rows_if(asked: u64, vocab: u64, every_row: bool) -> u64 {
+    match every_row {
+        true => vocab,
+        false => asked,
+    }
+}
+
+#[inline]
+pub fn ds_draft_rows(asked: u64, vocab: u64, fp8_head: bool) -> u64 {
+    ds_draft_rows_if(asked, vocab, ((fp8_head) && (((asked) == (0_u64)))))
+}
+
+/// Does the draft readout need the row-to-token map? Today: a non-empty proper subset of the
+/// rows (the lowest ids plus a control-token block, so a row index is not a token id).
+#[inline]
+pub fn ds_draft_mapped(nvd: u64, vocab: u64) -> bool {
+    ((((nvd) > (0_u64))) && (((nvd) < (vocab))))
+}

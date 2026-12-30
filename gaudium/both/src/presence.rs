@@ -56,7 +56,7 @@ impl Presence {
 
     /// Whether the child has not ended, down to its last thread. It takes no descriptor and leaves the child to
     /// whoever waits for it.
-    // TODO(rusty-bends-overhaul): only the kernel's word that the child has ended, or is none of this process's,
+    // TODO(proof #1217): only the kernel's word that the child has ended, or is none of this process's,
     // makes it gone. Every other answer counts as a child that is there.
     pub fn there(&self) -> bool {
         match self.look() {

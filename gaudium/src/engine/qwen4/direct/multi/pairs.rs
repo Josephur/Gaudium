@@ -57,7 +57,7 @@ fn accesses(w: &Work) -> Option<(Vec<Bytes>, Vec<Bytes>)> {
 }
 
 /// The columns of a one-row BF16 product, `TILE` at a time. Any other product stays whole.
-// TODO(rusty-bends-overhaul): the tiles read the whole input, and their weight columns and
+// TODO(proof #1217): the tiles read the whole input, and their weight columns and
 // outputs partition those of the product in order.
 fn tiles(g: Gemm) -> Result<Vec<Gemm>> {
     let [m, k, n] = g.dimensions();
@@ -99,7 +99,7 @@ fn narrow(g: &Gemm) -> bool {
 }
 
 /// The earlier product `g` can run beside.
-// TODO(rusty-bends-overhaul): moving `g` up to its partner crosses no route publication, and no
+// TODO(proof #1217): moving `g` up to its partner crosses no route publication, and no
 // operation it crosses reads or writes its output or writes what it reads.
 fn partner(ops: &[Work], taken: &[ParallelGemm], g: &Gemm) -> Option<usize> {
     if !narrow(g) {
@@ -139,7 +139,7 @@ pub(super) fn join(ops: &mut Vec<Work>, pairs: &mut Vec<ParallelGemm>, start: us
 }
 
 /// The pairs of the operations `at`, by their place among those.
-// TODO(rusty-bends-overhaul): consecutive ranges share out every pair once, each with its node.
+// TODO(proof #1217): consecutive ranges share out every pair once, each with its node.
 pub(super) fn within(pairs: &[ParallelGemm], at: std::ops::Range<usize>) -> Vec<ParallelGemm> {
     pairs.iter().filter(|p| at.contains(&p.node)).map(|p| ParallelGemm { node: p.node - at.start, ..*p }).collect()
 }
@@ -154,7 +154,7 @@ fn meets(w: &Work, [a, b, c]: [Bytes; 3]) -> bool {
 /// Moves the products the next kernel waits for before the others of their run, so that it starts
 /// while the engines are still busy with the rest: the route kernel reads the router's product and the
 /// shared expert's gate alone, and the shared expert's two products then run beside it.
-// TODO(rusty-bends-overhaul): a product crosses only products that neither read nor write what it
+// TODO(proof #1217): a product crosses only products that neither read nor write what it
 // writes nor write what it reads, and no kernel, so every operation reads the bytes it did and the
 // route words before every publisher add up to the same offset.
 pub(super) fn needed_first(ops: &mut [Work], labels: &mut [String], pairs: &mut [ParallelGemm]) {

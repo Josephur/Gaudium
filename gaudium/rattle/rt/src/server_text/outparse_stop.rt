@@ -57,7 +57,7 @@ pub struct Found {
 }
 
 /// The first word in a text, and of several at one place the first of them.
-// TODO(rusty-bends-overhaul): no byte before `at` is part of a word of the list, and with NONE what is held back is
+// TODO(proof #1217): no byte before `at` is part of a word of the list, and with NONE what is held back is
 // the longest end of the text that begins one.
 #[inline(always)]
 pub(crate) fn scan<W: Words>(text: &[u8], words: &W) -> Found

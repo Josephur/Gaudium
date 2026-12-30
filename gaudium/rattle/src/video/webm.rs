@@ -15,14 +15,14 @@ extern "C" {
 }
 
 /// Demuxes the primary video track from an untrusted WebM / Matroska buffer.
-// TODO(rusty-bends-overhaul): every returned sample span and parameter-set span lies within `file`.
+// TODO(proof #1217): every returned sample span and parameter-set span lies within `file`.
 pub fn demux(file: &[u8]) -> Result<DemuxedTrack, VideoTrackInfo> {
     run_demux(file, gr_webm_demux)
 }
 
 /// Demuxes a WebM / Matroska buffer and converts the borrowed Rattle slices directly into caller
 /// types without allocating intermediate `Vec` copies on small containers.
-// TODO(rusty-bends-overhaul): slices passed to `build` are initialized and bounded by `file.len()`.
+// TODO(proof #1217): slices passed to `build` are initialized and bounded by `file.len()`.
 pub fn demux_with<T>(
     file: &[u8],
     build: impl FnOnce(&VideoTrackInfo, &[ParamSpan], &[VideoSample]) -> T,

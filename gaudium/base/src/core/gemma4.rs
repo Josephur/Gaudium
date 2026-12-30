@@ -1,9 +1,9 @@
-//! Rust Shell wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal
+//! Wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal
 //! dimension guards, RoPE tables, and atomic chunked host-memory pinning.
 //!
-//! All dimension predicates and host-pinning transitions delegate to `verified/gemma4_bounds.bend`.
+//! All dimension predicates and host-pinning transitions delegate to `gaudium/decisions/src/gemma4_bounds.rs`.
 
-use crate::verified::{
+use crate::decisions::{
     g4_audio_ctx_valid, g4_heads_valid, g4_kv_share_valid, g4_lane, g4_nat, g4_ple_valid,
     g4_vision_heads_valid, pin_add_extent, pin_is_usable, pin_mapped_count, pin_rollback, PinState,
 };

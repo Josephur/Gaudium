@@ -198,7 +198,7 @@ impl Encoder {
 
     /// The soft tokens of every one of `images`: bf16 rows as wide as the decoder's padded hidden rows.
     /// Images share the tower's runs and the products' rows.
-    // TODO(rusty-bends-overhaul): image i's rows are the products of its own inputs alone, whichever
+    // TODO(proof #1217): image i's rows are the products of its own inputs alone, whichever
     // images share its runs.
     pub(super) fn encode(&self, r: &mut Resident, e: &Embedder, images: &[&PreparedImage], lease: &Lease) -> Result<Vec<Vec<u16>>> {
         let (hid, row) = (self.d.hid as usize, self.d.row_len() as usize);
@@ -283,7 +283,7 @@ fn layer_norm(ln: &LayerNormWeights, x: &[u16]) -> Reply<Vec<u16>> {
 
 /// The mean of every `ppt` consecutive rows of `hid` values, times `sqrt(hid)`, then
 /// `(x - bias) scale` where the tower standardises its rows; BF16 where the reference rounds.
-// TODO(rusty-bends-overhaul): row i of the result is a function of rows i ppt .. (i + 1) ppt.
+// TODO(proof #1217): row i of the result is a function of rows i ppt .. (i + 1) ppt.
 fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>) -> Reply<Vec<u16>> {
     let root = (hid as f32).sqrt();
     let mut out = vec![0u16; rows.len() / (hid * ppt) * hid];
@@ -312,7 +312,7 @@ pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip,
 }
 
 /// The product of the rows `x` with the matrix `w`, by a program for `rows` of them.
-// TODO(rusty-bends-overhaul): row i of the result is the product of row i of `x`, whichever run of the
+// TODO(proof #1217): row i of the result is the product of row i of `x`, whichever run of the
 // program it falls in, and no row is left out.
 fn in_parts(x: &[u16], w: Mat, rows: u32, mut product: impl FnMut(&[u16]) -> Result<Vec<u16>>) -> Result<Vec<u16>> {
     let (k, n) = (w.k as usize, w.n as usize);
@@ -324,7 +324,7 @@ fn in_parts(x: &[u16], w: Mat, rows: u32, mut product: impl FnMut(&[u16]) -> Res
 }
 
 /// How many of the first inputs of `sizes` rows a program for `rows` takes at once, one at least.
-// TODO(rusty-bends-overhaul): never 0 while there is an input, and more than one only if they fit.
+// TODO(proof #1217): never 0 while there is an input, and more than one only if they fit.
 fn within(sizes: impl Iterator<Item = usize>, rows: usize) -> usize {
     let mut sum = 0usize;
     sizes.enumerate().take_while(|&(i, n)| { sum = sum.saturating_add(n); i == 0 || sum <= rows }).count()
@@ -367,7 +367,7 @@ pub(super) use crate::engine::direct_prompt::Tile as Cut;
 
 /// End a tile before an image it cannot hold whole, or at the next kept position.
 /// A block that straddles that position must still be read in one piece.
-// TODO(rusty-bends-overhaul): at < result <= end and no admitted image crosses the cut.
+// TODO(proof #1217): at < result <= end and no admitted image crosses the cut.
 pub(super) fn cut_end(at: usize, end: usize, blocks: &[(usize, usize)]) -> usize {
     if blocks.is_empty() {
         return end;
@@ -392,7 +392,7 @@ pub(super) fn cut(at: usize, len: usize, ctx: usize, blocks: &[(usize, usize)]) 
 impl Cut {
     /// The tile's tokens. The rows of `spans` hold none of their own: they are `pad`, which is what
     /// the per-layer inputs read for them, like the rows behind the prompt.
-    // TODO(rusty-bends-overhaul): row p of the tile is prompt token start + p, or pad inside a span
+    // TODO(proof #1217): row p of the tile is prompt token start + p, or pad inside a span
     // and from `end` on.
     pub(super) fn words(&self, ids: &[u32], spans: &[(usize, usize)], pad: u32) -> Vec<u32> {
         let mut words = ids[self.start..self.end].to_vec();
@@ -404,7 +404,7 @@ impl Cut {
     }
 
     /// By row of the tile, how many positions after its own it attends in a sliding layer.
-    // TODO(rusty-bends-overhaul): row p of block [a, a + n) sees up to a + n - 1 and never past
+    // TODO(proof #1217): row p of block [a, a + n) sees up to a + n - 1 and never past
     // the tile's end; every other row sees nothing after itself.
     pub(super) fn ext(&self, blocks: &[(usize, usize)]) -> Vec<u32> {
         let mut v = vec![0u32; TILE as usize];

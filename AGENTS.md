@@ -17,7 +17,7 @@ Gaudium is a clean-room inference engine for Intel Gaudi 2 (HL-225). The release
 - For model or feature work, follow §3b–3c. A working demo does not complete model support.
 - For performance work, start with §1a. For hardware questions, follow §2.
 - Before opening a card, follow §6 and the local queue rules. After testing, follow §8.
-- Verify critical invariants with OpenRattle (§3). Only RustyBends verification is paused. Run the host checks in §4.
+- Prove critical decisions with OpenRattle in the PR that adds or changes them (§3). Run the host checks in §4.
 
 ## Project layout
 
@@ -40,7 +40,7 @@ To find a part, search the [code map](docs/code-map.md): it has one line for eve
 | Radar, mind reader, observatory, steering | `gaudium/src/engine/insight/`, `gaudium/src/observatory/`, `gaudium/src/steer/`, tools in `tools/nic_insight/` and `tools/steer/` |
 | Learned drafts, prompt cache, prompts on disk | `gaudium/src/dfusion/`, `gaudium/src/cache_ram/`, `gaudium/src/prompt_store/`, drafter training in `tools/draft_distill/` |
 | Images and video for models | `gaudium/src/vision/`, `gaudium/src/engine/direct_vit/` |
-| Other single parts of the engine crate | `gaudium/build.rs`, `gaudium/src/*.rs`, `gaudium/src/{core,nic,sampler,tokenizer}/` |
+| Other single parts of the engine crate | `gaudium/src/*.rs`, `gaudium/src/{core,nic,sampler,tokenizer}/` |
 | Programs that run on the card | `kernels/tpc/` (C and assembly), pins in `kernels/tpc/direct_sources.txt`, simulator in `kernels/sim/` |
 | Our firmware for the NIC cores | `firmware/nic-core/` |
 | Browser code | `ui/`, scripts in `ui/js/`, tests in `ui/test/` |
@@ -58,14 +58,14 @@ The crates below the engine, lowest first. A crate uses only those above it in t
 | Crate | Holds |
 |---|---|
 | `gaudium/both/` | Processes, signals, panics, and the choice between Rust and OpenRattle parts |
-| `gaudium/snapshot/` | Decision functions copied from the paused Bend proofs |
+| `gaudium/decisions/` | Decision functions of numbers that every crate shares, one file per topic: memory, lanes, slots, cache rows, requests |
 | `gaudium/files/` | JSON, base64, safetensors headers |
 | `gaudium/text/` | Tokenizers and grammars |
 | `gaudium/base/` | States and memory plans, host memory, neutral graph, TLS |
 | `gaudium/pictures/`, `gaudium/video/` | Media readers and the video decoder |
 | `gaudium/card/` | Device access, firmware start, transfers, live telemetry |
 
-`gaudium/rattle/` stands beside them: `rt/src/` holds the OpenRattle modules, `rt/proofs/` their proofs, `src/` the safe Rust border and `planner/` the native schedule planner. Import rules between families and crates are in [module ownership](docs/module-ownership.md). `gaudium/verified/` and `rusty-bends-build/` belong to the paused RustyBends work (§3).
+`gaudium/rattle/` stands beside them: `rt/src/` holds the OpenRattle modules, `rt/proofs/` their proofs, `src/` the safe Rust border and `planner/` the native schedule planner. Import rules between families and crates are in [module ownership](docs/module-ownership.md).
 
 ## 1. Design for Gaudi 2
 
@@ -130,13 +130,15 @@ Set `RATTLE_HOME` explicitly to the pinned OpenRattle source checkout with its b
 
 Prioritize OpenRattle proofs of bounds, address arithmetic, resource accounting, command validation and state transitions. Record the exact properties checked, assumptions and uncovered boundaries. A whole-binary proof is optional. An unproved link or a passing test supplies no proof. Retain runtime checks at FFI, device and input boundaries.
 
-The default build copies `gaudium/snapshot/src/verified_snapshot.rs` into `OUT_DIR/verified.rs`. Keep the opt-in `rusty-bends` feature intact. Unless explicitly asked to resume RustyBends verification, leave `.bend` files, Lean proofs, `gaudium/rusty-bends.lock` and `rusty-bends-build/` untouched. Skip RustyBends Lean verdicts and RustyBends mutation tests.
+**Who adds or changes a critical decision writes the OpenRattle module with its proof in the same PR, or names the open issue for it.** Critical is a decision about memory, addresses, bounds, alignment, state, or slot and cache accounting. It also gets a fast Rust test. A proof of the `.rt` module does not cover the `.rs` version that the release compiles, so a test compares the two.
 
-You may relax a historical cap in the snapshot or replace its caller with a shared helper. For every edited snapshot function and new safety-critical decision, add a fast Rust test and a one-line invariant. This includes memory accounting, bounds, alignment, slot or cache conservation and device addresses.
+Where a proof is missing, state the invariant in one line at the decision and name the issue:
 
 ```rust
-// TODO(rusty-bends-overhaul): <invariant to prove>
+// TODO(proof #1217): <invariant to prove>
 ```
+
+The decision functions in `gaudium/decisions/` are ordinary code. You may relax a historical cap there or replace its caller with a shared helper. #1217 lists which of them have an OpenRattle proof, most critical first. The marks `TODO(rusty-bends-overhaul)` left in pinned kernel sources mean the same issue.
 
 ## 3b. Share implementations across models
 
