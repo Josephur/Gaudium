@@ -213,7 +213,7 @@ tools/rapid live try <SID> --id ord-1 --order path/to/plan.order
 tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c
 ```
 
-**4. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
+**4. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Kernel tries also record a structured `kernels` provenance array (`target`, `source`, `source_sha256`, `object`, `object_sha256`, `text_sha384`, `text_bytes`, and any `-D` `defines`) on the reply and in `client-ledger.jsonl`, and order tries record `order` (`path`, `sha384`). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
 
 **5. Explicit control check, status, and clean stop:**
 ```bash

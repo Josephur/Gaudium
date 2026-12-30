@@ -16,9 +16,21 @@ YIELD_EXIT_CODES = (75, 143)
 MAX_REPLY_BYTES = 256 * 1024
 
 
+def wire_request(payload):
+    """Return a compact wire-safe copy of a live request for the 64 KiB Unix socket."""
+    if not isinstance(payload, dict) or not payload.get("kernels"):
+        return payload
+    out = dict(payload)
+    out["kernels"] = [
+        {"target": k["target"], "path": k["path"], "pin": k["pin"]}
+        for k in payload["kernels"]
+    ]
+    return out
+
+
 def send(sock_path, payload, timeout=300.0):
     """Send one compact JSON line to a live Unix socket and read one JSON line reply."""
-    data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    data = (json.dumps(wire_request(payload), separators=(",", ":")) + "\n").encode("utf-8")
     if len(data) > 64 * 1024:
         raise ValueError("live request exceeds 64 KiB")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
@@ -182,14 +194,29 @@ def compile_kernel(tree, rev, target, source, out_dir, compiler=None, defines=()
         pin = kernels.compile_one(compiler, root, [*cmd, *defines], tmp_obj)
         dest_obj = out / f"{pin}.o"
         if not dest_obj.exists():
-            dest_obj.write_bytes(tmp_obj.read_bytes())
-    return {
+            blob = tmp_obj.read_bytes()
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{pin}.", suffix=".tmp", dir=str(out))
+            try:
+                with os.fdopen(fd, "wb") as tmp_file:
+                    tmp_file.write(blob)
+                os.replace(tmp_name, dest_obj)
+            except BaseException:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
+        obj_blob = dest_obj.read_bytes()
+        text_bytes = len(plans.machine_text(obj_blob))
+    entry = {
         "target": target,
         "path": str(dest_obj),
         "pin": pin,
         "source": str(src_path),
         "source_sha256": hashlib.sha256(content).hexdigest(),
+        "object_sha256": hashlib.sha256(obj_blob).hexdigest(),
+        "text_bytes": text_bytes,
     }
+    if defines:
+        entry["defines"] = list(defines)
+    return entry
 
 
 def parse_kernel_arg(spec):
@@ -207,9 +234,84 @@ def parse_kernel_arg(spec):
 
 def precompiled_kernel(target, obj_path):
     """Verify a precompiled .o ELF and return its live kernel descriptor."""
-    blob = Path(obj_path).read_bytes()
-    pin = hashlib.sha384(plans.machine_text(blob)).hexdigest()
-    return {"target": target, "path": str(Path(obj_path).resolve()), "pin": pin}
+    resolved = Path(obj_path).resolve()
+    blob = resolved.read_bytes()
+    text = plans.machine_text(blob)
+    pin = hashlib.sha384(text).hexdigest()
+    return {
+        "target": target,
+        "path": str(resolved),
+        "pin": pin,
+        "object_sha256": hashlib.sha256(blob).hexdigest(),
+        "text_bytes": len(text),
+    }
+
+
+def kernel_provenance(kernel_specs):
+    """Build structured ledger provenance entries for replacement kernels (#1406)."""
+    items = []
+    for k in kernel_specs:
+        obj_path = str(k.get("object") or k.get("path") or "")
+        obj_sha256 = k.get("object_sha256")
+        text_bytes = k.get("text_bytes")
+        pin = k.get("text_sha384") or k.get("pin")
+        if obj_path and (obj_sha256 is None or text_bytes is None or pin is None):
+            p = Path(obj_path)
+            if p.is_file():
+                blob = p.read_bytes()
+                if obj_sha256 is None:
+                    obj_sha256 = hashlib.sha256(blob).hexdigest()
+                if text_bytes is None or pin is None:
+                    text = plans.machine_text(blob)
+                    if text_bytes is None:
+                        text_bytes = len(text)
+                    if pin is None:
+                        pin = hashlib.sha384(text).hexdigest()
+        rec = {
+            "target": str(k["target"]),
+            "object": obj_path,
+            "object_sha256": obj_sha256,
+            "text_sha384": pin,
+            "text_bytes": text_bytes,
+        }
+        if k.get("source"):
+            rec["source"] = str(k["source"])
+        if k.get("source_sha256"):
+            rec["source_sha256"] = str(k["source_sha256"])
+        if k.get("defines"):
+            rec["defines"] = list(k["defines"])
+        items.append(rec)
+    return items
+
+
+def enrich_ledger_entry(reply, request):
+    """Attach local kernel/order provenance from a live try request to its reply record (#1406)."""
+    if not isinstance(reply, dict) or not isinstance(request, dict):
+        return reply
+    if request.get("cmd") != "try":
+        return reply
+    out = dict(reply)
+    if request.get("kernels"):
+        out["kernels"] = kernel_provenance(request["kernels"])
+    if request.get("order_path") and request.get("order_sha384"):
+        out["order"] = {
+            "path": str(request["order_path"]),
+            "sha384": str(request["order_sha384"]),
+        }
+    return out
+
+
+def append_ledger(ledger_path, record):
+    """Append one compact JSON record to a live ledger under an exclusive file lock."""
+    ledger = Path(ledger_path)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = ledger.with_suffix(ledger.suffix + ".lock")
+    line = json.dumps(record, separators=(",", ":")) + "\n"
+    with lock_path.open("a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        with ledger.open("a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
 
 
 class ReloadPolicy:
