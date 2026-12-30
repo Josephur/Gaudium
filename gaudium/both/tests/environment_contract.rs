@@ -1,3 +1,5 @@
+//! Tests of the process settings that are installed before a vendor library loads.
+//!
 //! No test harness threads. Each case runs in a fresh CPU process with a
 //! known initial environment and observes libc independently of the engine.
 use gaudium_both::{environment, process::Command};

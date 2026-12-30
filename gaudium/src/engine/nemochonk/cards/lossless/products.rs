@@ -1,3 +1,5 @@
+//! The products of prompt tiles and of the output head with compressed weights.
+//!
 //! Standalone readouts and prefill panels. Short writing steps share the banks in inline.rs.
 use super::super::decode_cache::{JoinedNodeGroup, PinnedLauncher};
 use super::super::stage_loader::MtpWeightSpans;

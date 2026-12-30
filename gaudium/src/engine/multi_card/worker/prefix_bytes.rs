@@ -1,3 +1,5 @@
+//! The bytes of one frame of a kept prompt on their way to a card worker.
+//!
 //! A prefetched prefix frame is shared by the pump and its pending command.
 //! The worker receives the same byte string as an ordinary write.
 use crate::hostmem::AnonMap;

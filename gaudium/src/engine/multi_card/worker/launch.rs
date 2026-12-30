@@ -1,3 +1,5 @@
+//! Starts the card workers, connects them and pumps commands and answers.
+
 use super::super::telemetry::fold;
 use super::super::transport::{CardRank, ShmRingMapping};
 use super::wire_cmd::{read_reply, write_cmd};

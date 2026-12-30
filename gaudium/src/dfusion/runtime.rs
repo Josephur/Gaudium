@@ -1,3 +1,5 @@
+//! DFusion beside a served model: learning, evaluation and checkpoints.
+//!
 //! The device stays with Gaudium's normal owner. A bounded CPU worker
 //! consumes verified examples and checkpoints snapshots off the decode path.
 //! Background target calls are short, cancellable jobs on that same owner.

@@ -1,3 +1,5 @@
+// The DFusion panel of the model screen.
+//
 // Mounted only while Engine & Model is open. Refreshes stop when the
 // capability is absent. Never send training samples or a checkpoint path.
 import { html, cx } from './h.js';

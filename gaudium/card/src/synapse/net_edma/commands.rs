@@ -1,3 +1,5 @@
+//! The commands of a copy on the network DMA engines: their encoding, and how ranges are cut into them.
+
 use super::*;
 
 // ---- command bytes ----

@@ -1,3 +1,5 @@
+//! Tests of the layouts of steps of several rows.
+
 use super::*;
 use crate::engine::qwen4::tests::spec_35b;
 use g2cf_exec::arena::Arena;

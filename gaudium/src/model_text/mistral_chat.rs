@@ -88,6 +88,11 @@ impl MistralChatOptions {
         opts
     }
 
+    /// Whether a request may switch the reasoning off: only with a level `none`.
+    pub fn takes_none(&self) -> bool {
+        self.allowed_efforts.iter().any(|l| l == "none")
+    }
+
     /// Resolves and validates the effective reasoning effort.
     pub fn resolve_effort(&self) -> Result<Option<String>, String> {
         let allowed: Vec<&str> = if self.allowed_efforts.is_empty() {

@@ -1,3 +1,5 @@
+//! The reader's main loop: which part of a reply the text belongs to.
+
 use crate::core::tool_calls::{CallEvent, CallStream};
 use crate::json::{parse_json, JsonValue};
 use crate::verified::MbState;

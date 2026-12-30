@@ -1,3 +1,5 @@
+//! Tests of the drafter's layout and plans.
+
 use super::*;
 use crate::engine::qwen4::{
     direct::planner::DecodePlan,

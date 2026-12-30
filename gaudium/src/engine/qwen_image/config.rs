@@ -1,3 +1,5 @@
+//! Reads and checks the configuration files of an image pipeline, and its time schedule.
+
 use super::*;
 use crate::json::{parse_json, JsonValue as J};
 use crate::model_spec::ModelSpec;

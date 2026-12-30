@@ -1,3 +1,4 @@
+// CRC-32C with the processor's own instruction.
 // Linux x86-64 System V ABI. Preserve the caller's RBX across CPUID.
 .text
 .globl gaudium_prompt_has_sse42

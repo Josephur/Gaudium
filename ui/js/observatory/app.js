@@ -1,3 +1,4 @@
+// The observatory page: playback, controls and the live connection.
 import { followed, windowFor, livePlayback, ms, clamp } from './trace.js';
 import { icon } from './icons.js';
 import { stage } from './scene.js';

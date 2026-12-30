@@ -1,3 +1,5 @@
+//! Tests of the sequence kernels' contracts.
+
 use super::*;
 use crate::{
     engine::qwen4::{

@@ -1,3 +1,5 @@
+//! Finds the string literals of Rust and C sources, and which of them stand in test code.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

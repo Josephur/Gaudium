@@ -1,3 +1,5 @@
+//! Tests of the drafter's checkpoint reader.
+
 use super::*;
 use crate::engine::shared::drafts::dflash2::packer_dflash2 as tables;
 use crate::engine::qwen4::direct::draft::Layout;

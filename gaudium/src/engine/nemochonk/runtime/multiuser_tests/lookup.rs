@@ -1,3 +1,5 @@
+//! Prompt lookup with several users against the replies without drafts.
+
 use super::*;
 use crate::engine::GenReport;
 

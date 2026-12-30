@@ -1,3 +1,4 @@
+// Draws the observatory on a flat canvas where WebGL is missing.
 import { at, banks, buses } from './geometry.js';
 import { cellBytes, expertCount, topCells } from './trace.js';
 
