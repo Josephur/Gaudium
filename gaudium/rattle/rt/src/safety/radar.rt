@@ -42,6 +42,10 @@ pub(crate) fn chunk_ok(tokens: u64, context: u64, cap: u64, kv_chunk: u64, most:
     ensures every_position_has_a_place { (p : ℕ) → result ≡ 1 → p < context → p / tokens < cap }
     ensures no_number { result ≡ 2 → 18446744073709551615 < context + tokens }
     ensures flag { result ≤ 2 }
+    ensures each {
+        0 < tokens → tokens ≤ most → kv_chunk % tokens ≡ 0 → context ≤ cap * tokens → context + tokens ≤ 18446744073709551615 →
+        result ≡ 1
+    }
 {
     // (as in Rust, the chunks are counted only where the size itself will do)
     if tokens == 0 || tokens > most || kv_chunk % tokens != 0 {
@@ -72,6 +76,7 @@ pub(crate) fn kv_chunk_of(c: u64, per: u64) -> u64
 pub(crate) fn first_row(c: u64, per: u64, tokens: u64) -> Option<u64>
     ensures inside { (r : ℕ) → result ≡ Some r → 0 < per → r + tokens ≤ per * tokens }
     ensures place { (r : ℕ) → result ≡ Some r → 0 < per → (c / per) * (per * tokens) + r ≡ c * tokens }
+    ensures none { result ≡ None → 0 < per → 18446744073709551615 < c * tokens }
 {
     let at = if per == 0 { c } else { c % per };
     product(at, tokens)
@@ -84,6 +89,7 @@ pub(crate) fn head_off(chunk: u64, head: u64, heads: u64, bytes: u64) -> Option<
     ensures inside {
         (r : ℕ) → (chunks : ℕ) → result ≡ Some r → chunk < chunks → head < heads → r + bytes ≤ (chunks * heads) * bytes
     }
+    ensures none { result ≡ None → 0 < bytes → 18446744073709551615 < (chunk * heads + head) * bytes }
 {
     let Some(before) = product(chunk, heads) else { return None };
     let Some(at) = sum(before, head) else { return None };
@@ -91,11 +97,14 @@ pub(crate) fn head_off(chunk: u64, head: u64, heads: u64, bytes: u64) -> Option<
 }
 
 /// `rd_lane_chunk`: the place in the core's table of chunk `c` of slot `lane`, at `per` places a slot. It is inside the
-/// table, and no other slot has it.
+/// table, and no other slot has it. With the count of the slot's chunks for `c` it is where a score of the slot ends.
 pub(crate) fn lane_place(lane: u64, per: u64, c: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ lane * per + c }
     ensures inside {
         (r : ℕ) → (lanes : ℕ) → (cap : ℕ) → result ≡ Some r → lane < lanes → c < per → lanes * per ≤ cap → r < cap
+    }
+    ensures end_inside {
+        (r : ℕ) → (lanes : ℕ) → (cap : ℕ) → result ≡ Some r → lane < lanes → c ≤ per → lanes * per ≤ cap → r ≤ cap
     }
     ensures after_the_slots_before {
         (r : ℕ) → (other : ℕ) → (d : ℕ) → result ≡ Some r → d < per → other < lane → other * per + d < r
@@ -103,6 +112,7 @@ pub(crate) fn lane_place(lane: u64, per: u64, c: u64) -> Option<u64>
     ensures before_the_slots_after {
         (r : ℕ) → (other : ℕ) → (d : ℕ) → result ≡ Some r → c < per → lane < other → r < other * per + d
     }
+    ensures none { result ≡ None → 18446744073709551615 < lane * per + c }
 {
     let Some(before) = product(lane, per) else { return None };
     sum(before, c)
@@ -131,6 +141,10 @@ pub(crate) fn takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden
     ensures made_for_it { result ≡ 1 → (bf16 ≡ true) × (file_hidden ≡ hidden) × (file_layer < layers) }
     ensures no_number { result ≡ 2 → 18446744073709551615 < 4 * most }
     ensures flag { result ≤ 2 }
+    ensures each {
+        bf16 ≡ true → file_hidden ≡ hidden → file_layer < layers → stride % 2 ≡ 0 → 0 < hidden → hidden * 2 ≤ stride →
+        hidden ≤ most → stride ≤ 4 * most → 4 * most ≤ 18446744073709551615 → result ≡ 1
+    }
 {
     // (as in Rust, the last limit is counted only where the rest will do)
     if !bf16 || file_hidden != hidden || file_layer >= layers || stride % 2 != 0 || hidden > stride / 2 {

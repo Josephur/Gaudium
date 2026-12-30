@@ -56,6 +56,7 @@ fn windows_rows_and_words_are_the_same() {
         let (a, b, c) = (num(&mut d), num(&mut d), num(&mut d));
         alike(|| or_none(|| v::nc_row_off(a, b)), || nic::row_off(a, b));
         alike(|| or_none(|| v::nc_rows_bytes(a, b)), || nic::row_off(a, b));
+        alike(|| or_none(|| v::fr_obj_offset(a, b)), || nic::row_off(a, b));
         alike(|| or_none(|| v::nc_bf16_row(a)), || nic::row_off(a, 2));
         let room = near(&mut d, a.wrapping_mul(b));
         let fits = alike(|| v::nc_count_fits(a, b, room), || nic::count_fits(a, b, room));

@@ -48,9 +48,13 @@ fn or_none<T>(f: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
     catch_unwind(f).ok()
 }
 
-/// Both answers to one question, and Rust's back: a difference fails the test in `both::compare`.
+/// Both answers to one question, and Rust's back. A difference fails the test in every profile (`both::compare` alone
+/// only writes it in a release build).
+#[track_caller]
 fn alike<T: PartialEq>(rust: impl Fn() -> T, rattle: impl Fn() -> T) -> T {
-    both::compare(Part::SafetyCore, 8, || Same(rust()), || Same(rattle())).0 .0
+    let (answer, same) = both::compare(Part::SafetyCore, 8, || Same(rust()), || Same(rattle()));
+    assert!(same, "Rust and Rattle differ");
+    answer.0
 }
 
 /// How often each answer came up, so that a test of refusals alone does not pass.
