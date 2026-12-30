@@ -2194,11 +2194,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             steps = Some(step::whole::Steps::plan(&graphs, &layout, slab.span(), sram, &mut lib, &cfg.kernels_dir, tables, late)?);
         }
         lease.before_program()?;
+        let mark_pages = crate::engine::direct_trace::mark_pages();
         let mut short = step::pages::ShortGroups::default();
         if wide > 0 && lanes.is_none() && routed && load.model.fp8_weights && layout.tall()
             && layout.paged_groups() > 1 && !layout.half_attention() && step::pages::ShortGroups::enabled()
         {
-            short.reserve(&mut s, super::clear::LONG_TILE)?;
+            short.reserve(&mut s, super::clear::LONG_TILE, mark_pages)?;
         }
         let mut long_plan = layout
             .long()
@@ -2436,7 +2437,6 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             lease.before_program()?;
             whole_pages += lanes.fill(plan, &mut s, &kernels, loaded)?;
         }
-        let mark_pages = crate::engine::direct_trace::mark_pages();
         if let Some(steps) = &mut steps {
             let order: Vec<u32> = steps.forms.iter().map(|f| f.pages).collect();
             let left = &mut steps.left;

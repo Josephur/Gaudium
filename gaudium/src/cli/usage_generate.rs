@@ -291,6 +291,9 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_DIRECT_BF16_TAILS  0 = keep four pages in the last attention group of\n\
          \x20                       Qwen3 Direct 512-row prompt tiles over BF16 keys and values.\n\
          \x20                       By default spare command pages let the tile skip unseen pages.\n\
+         \x20                       Zero also keeps scores and probabilities in HBM. With spare\n\
+         \x20                       command pages, routed FP8 loads can use SRAM for full groups\n\
+         \x20                       unless step profiling needs the command space.\n\
          \x20 GAUDIUM_DIRECT_QK_AHEAD  0 = start every 4-page attention program of a 512-row\n\
          \x20                       prompt tile with its own first score product. Default on:\n\
          \x20                       the previous program of the tile computes it while its last\n\

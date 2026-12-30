@@ -801,11 +801,16 @@ impl ShortGroups {
         opt_out(&ON, "GAUDIUM_DIRECT_BF16_TAILS")
     }
 
-    /// Only the wide single-lane plan has room for the additional commands.
-    // TODO(proof #1217): both head slots fit in addition to the reset tile.
-    pub(in super::super) fn reserve(&mut self, s: &mut DagSession, reset: u64) -> Result<()> {
-        let bytes = Slots::bytes(HEAD_PARTS, 2).ok_or("invalid prompt head slots")?;
-        if bytes <= s.sram_remaining().saturating_sub(reset) {
+    /// The trace allocator needs a contiguous suffix. Releasing old full
+    /// programs creates holes counted as free pages, so traced loads retain
+    /// their original programs and never allocate the head slots.
+    // TODO(proof #1217): no replacements with marks, both head slots fit beside the reset tile.
+    fn pipeline_bytes(free: u64, reset: u64, mark_pages: usize) -> Option<u64> {
+        Slots::bytes(HEAD_PARTS, 2).filter(|&bytes| mark_pages == 0 && bytes <= free.saturating_sub(reset))
+    }
+
+    pub(in super::super) fn reserve(&mut self, s: &mut DagSession, reset: u64, mark_pages: usize) -> Result<()> {
+        if let Some(bytes) = Self::pipeline_bytes(s.sram_remaining(), reset, mark_pages) {
             self.area = Some(s.alloc_sram_aligned(bytes, LINE)?.span());
         }
         Ok(())
@@ -1343,6 +1348,19 @@ mod tests {
         let mut short = ShortGroups::default();
         let plan = Plan::lower(l, slab, &mut lib, "".as_ref(), None, Forms::NONE, Some(&mut short))?;
         Ok((plan.0, short, lib))
+    }
+
+    #[test]
+    fn traced_loads_keep_the_full_programs_and_the_command_suffix() {
+        let reset = crate::engine::qwen3::direct::clear::LONG_TILE;
+        let bytes = Slots::bytes(HEAD_PARTS, 2).unwrap();
+        let room = reset + bytes;
+        assert_eq!(ShortGroups::pipeline_bytes(room, reset, 0), Some(bytes));
+        assert_eq!(ShortGroups::pipeline_bytes(room - 1, reset, 0), None);
+        assert_eq!(ShortGroups::pipeline_bytes(0, reset, 0), None);
+        for marks in [1, 1024] {
+            assert_eq!(ShortGroups::pipeline_bytes(u64::MAX, reset, marks), None);
+        }
     }
 
     #[test]
