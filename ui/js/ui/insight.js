@@ -4,7 +4,11 @@ import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { minimapGrid, chunkAt, chunkRange, heatAlpha, probeValue, probeShare, yesStrength, tokenLabel, insightTabs, shownTab } from '../lib/insight.js';
 import { fmtInt } from '../lib/stats.js';
+import { Icon } from './icons.js';
 import { SteerCards, WeightCard } from './steer.js';
+
+// The icon of each tab; "Not available" has none, it is the quiet one.
+const TAB_ICON = { radar: 'pulse', mind: 'brain', steer: 'sliders', weights: 'chip' };
 
 function cssVar(el, name) { return getComputedStyle(el).getPropertyValue(name).trim() || '#888'; }
 
@@ -49,7 +53,7 @@ export function RadarMap({ radar, picked, onPick, themeKey }) {
 // The radar's panel: the minimap, what it means, and the passage of a picked chunk.
 export function RadarPanel({ radar, live, passage, onPick, themeKey }) {
   return html`<section class="insight-card">
-    <h3>Context radar${live ? html`<span class="live-dot" title="following the reply"></span>` : null}</h3>
+    <h3 class="tab-name">Context radar${live ? html`<span class="live-dot" title="following the reply"></span>` : null}</h3>
     ${radar && radar.n ? html`
       <div class="insight-sub">${fmtInt(radar.n)} chunks of ${fmtInt(radar.chunkTokens)} positions · decode step ${fmtInt(radar.step + 1)} · ${fmtInt(Math.round(radar.coreUs))} µs on a NIC core</div>
       <${RadarMap} radar=${radar} picked=${passage ? passage.chunk : -1} onPick=${onPick} themeKey=${themeKey} />
@@ -82,7 +86,7 @@ export function MindPanel({ mind, info, live, picked, onProbe }) {
     spans.push(html`<span class=${cx('tok', v == null && 'none')} style=${v == null ? '' : `--yes:${yesStrength(v).toFixed(2)}`} title=${v == null ? 'no value yet' : `${cur.title}: ${v > 0 ? 'yes' : 'no'} (${v.toFixed(2)})`}>${lab.text}</span>${lab.br ? html`<br />` : null}`);
   }
   return html`<section class="insight-card">
-    <h3>Mind reader${live ? html`<span class="live-dot" title="following the reply"></span>` : null}</h3>
+    <h3 class="tab-name">Mind reader${live ? html`<span class="live-dot" title="following the reply"></span>` : null}</h3>
     <div class="insight-sub">${probes.length} probes on the hidden state after layer ${info.layer}${mind && mind.coreUs ? html` · ${fmtInt(Math.round(mind.coreUs))} µs on a NIC core for the last step` : null}</div>
     <div class="probe-list" role="radiogroup" aria-label="Probe">
       ${probes.map((p, i) => {
@@ -118,7 +122,13 @@ export function InsightPanel({ tab, onTab, weights, weightKey, weightsBusy, weig
   const cur = shownTab(tabs, tab);
   const at = tabs.findIndex((t) => t.id === cur);
   const body = useRef(null);
+  const row = useRef(null);
   useEffect(() => { if (body.current) body.current.scrollTop = 0; }, [cur]);
+  // A row wider than the panel scrolls: the chosen tab moves to its middle, so its neighbours come into reach.
+  useEffect(() => {
+    const r = row.current, b = r && r.children[at];
+    if (b) r.scrollLeft = b.offsetLeft - r.offsetLeft - (r.clientWidth - b.offsetWidth) / 2;
+  }, [cur, tabs.length]);
   const onKeyDown = (e) => {
     const to = { ArrowRight: (at + 1) % tabs.length, ArrowLeft: (at + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }[e.key];
     if (to === undefined) return;
@@ -126,9 +136,10 @@ export function InsightPanel({ tab, onTab, weights, weightKey, weightsBusy, weig
     const b = e.currentTarget.children[to]; if (b) b.focus();
   };
   return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Model insights">
-    ${tabs.length > 1 ? html`<div class="tabs insight-tabs" role="tablist" aria-label="Parts of the model insights" onKeyDown=${onKeyDown}>
+    ${tabs.length > 1 ? html`<div class="tabs insight-tabs" ref=${row} role="tablist" aria-label="Parts of the model insights" onKeyDown=${onKeyDown}>
       ${tabs.map((t) => html`<button key=${t.id} type="button" role="tab" id=${`insight-tab-${t.id}`} aria-controls="insight-body" aria-selected=${t.id === cur} tabIndex=${t.id === cur ? 0 : -1}
-        class=${cx('tab', t.id === cur && 'on')} onClick=${() => onTab(t.id)}>${t.title}</button>`)}</div>` : null}
+        class=${cx('tab', t.id === cur && 'on', t.id === 'off' && 'quiet')} onClick=${() => onTab(t.id)}>${TAB_ICON[t.id] ? html`<span class="tab-icon"><${Icon} name=${TAB_ICON[t.id]} />${
+          live && t.id === cur && (cur === 'radar' || cur === 'mind') ? html`<span class="live-dot" aria-hidden="true" title="following the reply"></span>` : null}</span>` : null}${t.title}</button>`)}</div>` : null}
     <div class="insight-body" id="insight-body" ref=${body} role=${tabs.length > 1 ? 'tabpanel' : undefined} aria-labelledby=${tabs.length > 1 ? `insight-tab-${cur}` : undefined}>
     ${none ? html`<${UnavailableCard} feature="This reply" lead="Some steps gave no readout" why=${none} />` : null}
     ${cur === 'radar' ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
