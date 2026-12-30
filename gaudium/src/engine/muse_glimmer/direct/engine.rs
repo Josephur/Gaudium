@@ -2705,7 +2705,7 @@ mod tests {
     fn the_kept_positions_of_lanes_give_way_to_their_context() {
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
             let fp8 = matches!(precision, WeightPrecision::Fp8);
-            let c = EngineConfig { max_ctx: 131_072, prefix_slots: 8, precision, ..cfg(2, None) };
+            let c = EngineConfig { max_ctx: 131_072, prefix_slots: 8, precision, kv_fp8_values: Some(fp8), ..cfg(2, None) };
             let plan = |n| super::super::batch::serving_bytes_batch_mode(2, 131_072, fp8, crate::engine::direct_lanes::LaneKeep { slots: n, ..Default::default() }).unwrap();
             for (card, n) in [(plan(8), 8), (plan(8) - 1, 7), (plan(1), 1), (plan(1) - 1, 0), (plan(0), 0)] {
                 let kept = kept_beside(&c, false, || Some(card)).unwrap();
