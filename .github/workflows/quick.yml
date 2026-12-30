@@ -14,7 +14,7 @@ permissions:
 
 # As in ci.yml: a new push replaces the running check of a pull request, and every commit on main keeps its own.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

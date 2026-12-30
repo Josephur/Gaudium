@@ -24,9 +24,9 @@ REPO = "owner/engine"
 TRUSTED_ONLY = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 
 
-def pull_request(head, draft=False):
+def pull_request(head, draft=False, action="synchronize"):
     return {"event_name": "pull_request", "ref_type": "branch", "repository": REPO,
-            "event": {"pull_request": {"draft": draft, "head": {"repo": {"full_name": head}}}}}
+            "event": {"action": action, "pull_request": {"draft": draft, "head": {"repo": {"full_name": head}}}}}
 
 
 EVENTS = {
@@ -35,6 +35,7 @@ EVENTS = {
     "push to main": {"event_name": "push", "ref_type": "branch", "repository": REPO, "event": {}},
     "draft": pull_request(REPO, draft=True),
     "fork draft": pull_request("someone/engine", draft=True),
+    "closed pull request": pull_request(REPO, action="closed"),
     "tag": {"event_name": "push", "ref_type": "tag", "repository": REPO, "event": {}},
 }
 STATUS = ("success", "failure", "cancelled", "always")
@@ -160,7 +161,8 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(event=event):
                 started = {n for n, r in run_jobs(self.jobs, github).items() if r != "skipped"}
                 # when every job is skipped, GitHub shows the whole run as skipped and not as passed
-                self.assertEqual(started, set() if "draft" in event else full | ({"verify", "release"} if event == "tag" else set()))
+                none = "draft" in event or "closed" in event
+                self.assertEqual(started, set() if none else full | ({"verify", "release"} if event == "tag" else set()))
                 self.assertEqual(run_jobs(self.quick["jobs"], github), {"quick": "success"})
 
     def test_only_documents_that_no_test_of_the_full_set_reads_go_without_it(self):
@@ -277,10 +279,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.quick[True], {"pull_request": None, "push": push})  # YAML 1.1 reads the key `on` as true
         self.assertEqual(self.workflow[True]["push"], push)
         self.assertEqual(self.workflow[True]["pull_request"]["types"],
-                         ["opened", "synchronize", "reopened", "ready_for_review"])
+                         ["opened", "synchronize", "reopened", "ready_for_review", "closed"])
         self.assertEqual(set(self.workflow[True]), {"pull_request", "push"})
         self.assertNotEqual(self.workflow["name"], self.quick["name"])  # the name is part of the concurrency group
+        # closing a merged pull request must reach the group of its running check, and its ref is another one then
         self.assertEqual(self.workflow["concurrency"], self.quick["concurrency"])
+        self.assertEqual(self.workflow["concurrency"], {
+            "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"})
         for workflow in (self.workflow, self.quick):
             self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertFalse(self.jobs.keys() & self.quick["jobs"].keys())

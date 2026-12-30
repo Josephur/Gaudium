@@ -17,7 +17,8 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # `closed` runs nothing. It stops the check of a pull request that was merged or closed: main checks the merged commit.
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     # Documents alone need no build. The ones named again below are read by tests of the full set.
     paths:
       - "**"
@@ -34,10 +35,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request replaces its running check. On main every commit keeps a check of its own: in a
+# A new push to a pull request replaces its running check, and closing it ends the check. The group has the number,
+# because the ref of a closed pull request differs. On main every commit keeps a check of its own: in a
 # shared group GitHub lets only one run wait, and each merge would cancel the one before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -63,7 +65,7 @@ jobs:
   # Every target of every crate, as it is served by default and with the features the other builds use. (Not with `rattle`, which needs its own compiler.)
   warnings:
     name: No compiler warnings
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -87,7 +89,7 @@ jobs:
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
   tests:
     name: Rust tests (${{ matrix.part.name }})
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -125,7 +127,7 @@ jobs:
 
   build:
     name: Build, test and package
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
