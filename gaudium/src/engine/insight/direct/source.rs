@@ -15,7 +15,7 @@ use g2cf_exec::runtime::dag::DagSession;
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// How the rows of a key cache or of a query block lie: `count` blocks of rows one after the other,
@@ -304,35 +304,25 @@ impl Taps {
     // TODO(rusty-bends-overhaul): the reader thread touches no DAG state:
     // it works on the copies `step` made and on the readers' links.
     pub(crate) fn beside<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
-        let since = Instant::now();
-        let ran = self.during(Some(since), program)?;
-        self.active.step_took(since.elapsed());
+        let (ran, took) = self.during(Some(Instant::now()), program)?;
+        self.active.step_took(took);
         Ok(ran)
     }
 
     /// The same around a prompt tile. The key chunks of the rows before it are summed up meanwhile, where the
     /// owner leaves them to its programs ([`DirectTaps::beside_programs`]).
     pub(crate) fn beside_tile<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
-        self.during(None, program)
+        self.during(None, program).map(|(ran, _)| ran)
     }
 
-    fn during<R>(&mut self, since: Option<Instant>, program: impl FnOnce() -> R) -> Result<R, String> {
+    /// What `program` returned, and how long it took.
+    fn during<R>(&mut self, since: Option<Instant>, program: impl FnOnce() -> R) -> Result<(R, Duration), String> {
         if !self.active.holds() && !self.active.keys_wait(since.is_none()) {
-            return Ok(program());
+            let since = Instant::now();
+            return Ok((program(), since.elapsed()));
         }
         let (active, over) = (&mut self.active, &AtomicBool::new(false));
-        crate::threads::scope_result(|scope| {
-            let read = move || active.settle_held().and_then(|()| active.keys_beside(since, over));
-            let reader = crate::threads::spawn_scoped_on(
-                std::thread::Builder::new().name("direct-readouts".into()), scope, read,
-            )
-                .map_err(|e| format!("start the Direct readout thread: {e}"))?;
-            let ran = program();
-            over.store(true, Ordering::Release);
-            crate::threads::wait(reader)
-                .map_err(|_| "Direct readout thread panicked".to_string())??;
-            Ok(ran)
-        })
+        beside_reader(move || active.settle_held().and_then(|()| active.keys_beside(since, over)), over, program)
     }
 
     /// The request ended: a held step is published and the last records
@@ -541,6 +531,45 @@ fn check(plane: Option<View>, row: u64, width: u32, what: &str) -> Result<(), St
         Some(_) => Err(format!(
             "Direct {what} tap of a {width}-row step is not {row} bytes per row inside its owner"
         )),
+    }
+}
+
+/// Runs `program` while `read` runs on a thread of its own, which finds `over` set once the program is done.
+/// Returns behind both what the program returned and how long it took alone.
+// TODO(rusty-bends-overhaul): the time ends with the program, whatever the reader still needs: it is what the
+// next step may give to waiting work, and must not grow by that work.
+fn beside_reader<R>(read: impl FnOnce() -> Result<(), String> + Send, over: &AtomicBool, program: impl FnOnce() -> R) -> Result<(R, Duration), String> {
+    crate::threads::scope_result(|scope| {
+        let reader = crate::threads::spawn_scoped_on(std::thread::Builder::new().name("direct-readouts".into()), scope, read)
+            .map_err(|e| format!("start the Direct readout thread: {e}"))?;
+        let since = Instant::now();
+        let ran = program();
+        let took = since.elapsed();
+        over.store(true, Ordering::Release);
+        crate::threads::wait(reader).map_err(|_| "Direct readout thread panicked".to_string())??;
+        Ok((ran, took))
+    })
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    /// A reader that goes on behind the program does not lengthen the step the next one is planned by (#1305).
+    #[test]
+    fn a_step_is_timed_without_its_reader() {
+        let (over, slow) = (AtomicBool::new(false), Duration::from_millis(200));
+        let read = || {
+            while !over.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(slow);
+            Ok(())
+        };
+        let since = Instant::now();
+        let (ran, took) = beside_reader(read, &over, || 7).unwrap();
+        assert!(ran == 7 && since.elapsed() >= slow && took < slow / 2, "{took:?}");
+        assert_eq!(beside_reader(|| Err("a reader's fault".into()), &over, || ()).unwrap_err(), "a reader's fault");
     }
 }
 
