@@ -1046,7 +1046,7 @@ pub(in crate::engine) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The engine's block limit is the one the kernel and its glue are built with.
+    /// The engine's block limit matches the kernel and the simulator launch fixture.
     #[test]
     fn qsa_block_limit_matches_the_kernel_sources() {
         use graphs::{QSA_SELECT_BLOCKS_PER_VECTOR as PER, QSA_SELECT_VLM_VECTORS as NVV};
@@ -1054,8 +1054,8 @@ pub(in crate::engine) mod tests {
         let kernel = std::fs::read_to_string(root.join("tpc/qsa_select_gaudi2.c")).unwrap();
         assert!(kernel.contains(&format!("#define NVV {NVV}\n")));
         assert!(kernel.contains(&format!("NVV * {PER} = {QSA_SELECT_MAX_BLOCKS} blocks")));
-        let glue = std::fs::read_to_string(root.join("glue/gdn_glue.cpp")).unwrap();
-        assert!(glue.contains(&format!("QSA_SELECT_MAX_BLOCKS = {NVV} * {PER};")));
+        let fixture = std::fs::read_to_string(root.join("sim/fixtures/gdn_glue.cpp")).unwrap();
+        assert!(fixture.contains(&format!("QSA_SELECT_MAX_BLOCKS = {NVV} * {PER};")));
     }
 
     /// A checkpoint the kernels compute differently, and options the engine does not run yet,
