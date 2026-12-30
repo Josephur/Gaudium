@@ -57,6 +57,17 @@ pub fn retired_breaker(flag: &str, mode: &str) -> String {
     format!("{flag} has been retired: the logits of every request are checked for NaN and infinity without it.{loops} Omit --circuit-breaker and its settings")
 }
 
+pub const DIRECT_NIC_FIRMWARE: &str =
+    "--nic-firmware is not used by Direct engines: stage a profile and pass --direct-nic <dir> (or --q4-direct-nic <dir> for Qwen4) for --context-radar, --mind-reader and --observatory; --steer needs no firmware";
+pub const DIRECT_MME_FIRMWARE: &str =
+    "--mme-firmware is not used by Direct engines: set SCAL_CFG_OVERRIDE_PATH / HABANA_SCAL_BIN_PATH or GAUDIUM_DIRECT_ROUTED_PROFILE for routed-expert MME images, --q4-direct-nic <dir> for Qwen4 readers, and --direct-nic <dir> for stock-MME readers (see docs/g2cfirm.md)";
+pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
+    "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
+pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =
+    "--no-comm-layer has no effect: the Direct engines do not start that layer";
+pub const DIRECT_BUSY_WAIT_NOTICE: &str =
+    "--busy-wait has no effect: the Direct engines do not wait through Synapse";
+
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
         if detected != self.target {
@@ -366,10 +377,38 @@ pub(super) fn check_steering(engine: DirectEngine, front: &DirectFront) {
     }
 }
 
+/// One shared lookup for non-retired global front options refused by Direct engines, used by both
+/// one-model and multi-model starts as well as early mode checks. `serve`: whether the command is
+/// `--serve` or `serve` (which accepts prefix parking). Retired global options (including
+/// mode-specific `--circuit-breaker` retirement) are checked before this by [`refuse_front_for`].
+// TODO(rusty-bends-overhaul): one-model and multi-model Direct starts refuse the same front
+// options with the same message before reading checkpoints or opening a card.
+pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static str> {
+    if front.has_nic_firmware() {
+        return Some(DIRECT_NIC_FIRMWARE);
+    }
+    if front.has_mme_firmware() {
+        return Some(DIRECT_MME_FIRMWARE);
+    }
+    if !serve && front.has_park() {
+        return Some(DIRECT_PREFIX_PARK_SERVE_ONLY);
+    }
+    None
+}
+
+/// Refuses retired global options and any front option in [`front_refusal`] before mode setup or
+/// checkpoint reads.
+pub(super) fn refuse_front_for(front: &DirectFront, mode: &str) {
+    front.refuse_retired(mode);
+    if let Some(e) = front_refusal(front, mode == "--serve") {
+        eprintln!("FAIL: {e}");
+        std::process::exit(2);
+    }
+}
+
 fn refuse_front(front: &DirectFront) -> ! {
-    // (a server has refused a retired option before it reads its Direct ones)
-    front.refuse_retired("--generate");
-    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on supported Direct models, --prompt-store and --load-threads)");
+    refuse_front_for(front, if front.is_serve_first() { "--serve" } else { "--generate" });
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on supported Direct models, --prompt-store, --prefix-park-gb on --serve, and --load-threads)");
     std::process::exit(2);
 }
 

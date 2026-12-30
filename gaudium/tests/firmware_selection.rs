@@ -19,7 +19,7 @@ fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() 
     let plain = run(&[]);
     assert!(plain.contains("/missing"), "{plain}");
     assert_eq!(run(&store), plain);
-    assert!(run(&["--prefix-park-gb", "1"]).contains("without global runtime options"));
+    assert!(run(&["--prefix-park-gb", "1"]).contains("--prefix-park-gb"));
     assert!(run(&store[2..4]).contains("--prompt-save needs --prompt-store"));
 }
 
@@ -41,7 +41,7 @@ fn only_a_command_without_a_direct_owner_keeps_its_global_options() {
     };
     let firmware = ["--mme-firmware", "missing-image"];
     for command in [&["--serve"][..], &["--generate"], &["--embed", "x"]] {
-        assert!(run(&firmware, command).contains("without global runtime options"), "{command:?}");
+        assert!(run(&firmware, command).contains("--mme-firmware is not used by Direct engines"), "{command:?}");
         for front in [&firmware[..], &["--no-comm-layer"]] {
             let retired = run(front, &[command, &["--build-cache"]].concat());
             assert!(retired.contains("--build-cache has been retired"), "{command:?} {retired}");
@@ -95,7 +95,7 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("without global runtime options"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--mme-firmware is not used by Direct engines"));
 
     for (args, message) in [
         (vec!["--q4-step-prefill"], "--q4-step-prefill has been retired"),
@@ -316,11 +316,15 @@ fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
             ),
             (
                 vec!["--context-radar", "--nic-firmware", "missing"],
-                "without global runtime options",
+                "--nic-firmware is not used by Direct engines",
             ),
             (
-                vec!["--no-comm-layer", "--context-radar"],
-                "without global runtime options",
+                vec!["--busy-wait", "50", "--context-radar"],
+                "Direct NIC taps require --q4-direct-nic",
+            ),
+            (
+                vec!["--mme-firmware", "missing", "--context-radar"],
+                "--mme-firmware is not used by Direct engines",
             ),
         ] {
             let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))

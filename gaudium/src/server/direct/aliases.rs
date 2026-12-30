@@ -653,9 +653,15 @@ fn resolve_lanes(
     images: Option<crate::verified::VisDevice>,
     tiles: bool,
 ) -> Result<(), String> {
-    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
-    if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() {
-        return Err("runs several lanes without MTP or embedding options".into());
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe, Qwen4Moe};
+    if own.own_mtp {
+        if matches!(family, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe) {
+            return Err("cannot use checkpoint MTP on several lanes: Direct checkpoint MTP for Qwen is pending (#784)".into());
+        }
+        return Err("runs several lanes without MTP".into());
+    }
+    if own.pooling.is_some() || own.embed_batch.is_some() {
+        return Err("runs several lanes without embedding options".into());
     }
     if own.draft_model.is_some() && (!matches!(family, Qwen35Dense | Qwen4Moe | MuseGlimmer) || seeded) {
         return Err("runs several lanes at K=0: only those of the Qwen3 family, Qwen4 and Muse Glimmer take a drafter, and no DFusion seed beside it".into());
@@ -1716,6 +1722,16 @@ fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen
     }
     let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
     if par > 1 {
+        if plan.lanes <= 1 && plan.prefix_slots > 1 && own.is_some_and(|o| !o.moe_lanes) {
+            let slots_desc = if plan.prefix_cache_asked {
+                format!("--prefix-cache {}", plan.prefix_slots)
+            } else {
+                format!("default --prefix-cache {}", plan.prefix_slots)
+            };
+            return Err(told(format!(
+                "--moe-lanes {id}=off leaves one lane (overriding --parallel {par}), and Direct Qwen3 keeps at most one resident prefix on one lane ({slots_desc}); omit --moe-lanes {id}=off or pass --parallel {id}=1 / --prefix-cache 1"
+            )));
+        }
         configure_block(&mut plan);
         validate_q3_batch(&plan).map_err(told)?;
     } else {
@@ -2710,7 +2726,12 @@ mod tests {
             assert_eq!(resolve_lanes(&mut own, family, seeded, None, true).is_ok(), runs);
         }
         let mut own = ModelRunOptions { own_mtp: true, ..Default::default() };
-        assert!(resolve_lanes(&mut own, Qwen35Dense, false, None, true).is_err());
+        for family in [ModelFamily::Qwen3, Qwen35Dense, ModelFamily::Qwen35Moe, Qwen4Moe] {
+            let err = resolve_lanes(&mut own, family, false, None, true).unwrap_err();
+            assert!(err.contains("#784"), "{family:?}: {err}");
+        }
+        let err = resolve_lanes(&mut own, MuseGlimmer, false, None, true).unwrap_err();
+        assert!(err.contains("without MTP"), "{err}");
     }
 
     /// Server-wide radar, reader and observatory options leave these aliases alone.

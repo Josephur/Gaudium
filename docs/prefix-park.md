@@ -4,9 +4,6 @@
 prompts on the card after another conversation has taken the lane. Several lanes of a
 Direct engine do the same ([below](#several-lanes)).
 
-> A server with **one** model refuses these options at the moment, although its engine can park
-> ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). A server with several models takes them.
-
 ## What it does
 
 An engine resumes a request from the rows of its prompt that the card still holds

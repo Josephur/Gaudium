@@ -49,16 +49,16 @@ it refuses options it does not know, but it does not look at the engine, the mod
 
 ## Options to change
 
-With one model, each option in this table is refused when the program starts, unless its line says something else. A
-server with two or more models is less strict: see [below the table](#good-to-know).
+Each option in this table is refused or replaced as shown when the program starts, whether the server
+has one model or several.
 
 | Old | Now |
 |---|---|
 | no `--h6` | Add `--h6 auto` or `--h6 FILE`, or set `GAUDIUM_H6` to one of them. |
-| `--no-comm-layer` before `--serve` or `--generate` | Leave it out. The Direct engines do not start that layer. `--no-comm-layer --doctor` and the card tests (`--nic-selftest`, `--mme-selftest`, `--probe-copy`, `--probe-park-copy`) still take it. |
+| `--no-comm-layer` before `--serve` or `--generate` | Accepted with a one-line notice: the Direct engines do not start that layer. You can leave it out. `--no-comm-layer --doctor` and the card tests (`--nic-selftest`, `--mme-selftest`, `--probe-copy`, `--probe-park-copy`) still take it. |
 | `--nic-firmware IMAGE` with `--context-radar`, `--mind-reader` or `--observatory` | Stage a profile once and name it with `--direct-nic DIR`. Qwen4 needs `--q4-direct-nic DIR --q4-direct-plan token --q4-direct-g2r1 reports` instead. See [Direct NIC profiles](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). |
 | `--nic-firmware IMAGE` with `--steer` | Leave out `--nic-firmware`. |
-| `--busy-wait N` | Leave it out. |
+| `--busy-wait N` | Accepted with a one-line notice: the Direct engines do not wait through Synapse. You can leave it out. |
 | `--build-cache`, `--build-cache-chunks`, `--build-cache-only`, `--prepare-recipes` | Leave them out. Nothing is compiled at a start. |
 | `--trim-cache`, `--cache-max-gb`, `--cache-keep-days`, `--cache-trim-every` | Leave them out and [delete the old recipes](#files-that-stay-and-files-that-do-not) by hand. |
 | `--circuit-breaker` and its settings | Leave them out. A server watches for repeated text by itself: [`--loop-guard`](server.md#79-the-repetition-guard---loop-guard). For `--generate`, limit the reply with `--max-new`. |
@@ -66,17 +66,13 @@ server with two or more models is less strict: see [below the table](#good-to-kn
 | `--prefill` with its tuning words, `--draft-vocab`, `--draft-ring`, `--vision-gelu-bf16` | Leave them out. |
 | `--profile-steps` | Qwen4 with `--generate` still takes it. Elsewhere leave it out: [Rapid](rapid.md) measures the steps of a Direct engine. |
 | `--flight-recorder`, `--flight-recorder-nic` | Leave them out: [not available yet](outstanding-features.md#all-models). |
-| `--prefix-park-gb` before `--serve` with one model | Leave it out for now. With several models it is taken ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). |
+| `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
 | a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8`, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
 
 ### Good to know
 
 - Options that chose a Direct engine for a family (`--q3-direct`, `--g4-direct` and the like) are no longer
   needed. They still work.
-- **A server with two or more models is less strict:** it takes `--no-comm-layer`, `--busy-wait` and
-  `--flight-recorder` without a word, and the last two do nothing
-  ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). `--flight-recorder-nic` is refused there too, but the
-  message asks for `--nic-firmware`, which does not help.
 - These variables have no effect any more, and the program says so in one line at the start:
   `GAUDIUM_Q4_CAPTURE_HOT`, `GAUDIUM_Q4_CAPTURE_W12`, `GAUDIUM_PREFILL_LOGITS_DUMP`,
   `GAUDIUM_STEER_ROWS_DUMP`, `GAUDIUM_REQUEST_RESET`, `GAUDIUM_SPEC_DEFER`, `GAUDIUM_PREFILL`, `GAUDIUM_G4_NORM`,

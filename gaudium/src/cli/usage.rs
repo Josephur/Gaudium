@@ -279,7 +279,10 @@ pub(super) fn print_operator_reference() {
          \n\
          Options for every mode (first, before the mode, in any order:\n\
          gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):\n\
-         \x20 --no-comm-layer       Start the SynapseAI runtime without its collective-communication\n\
+         \x20 --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or\n\
+         \x20                       --generate, which print a notice and do not start that layer;\n\
+         \x20                       still applies to --doctor and card self-tests). Starts the\n\
+         \x20                       SynapseAI runtime without its collective-communication\n\
          \x20                       (multi-card) layer, which Gaudium does not use, so the device\n\
          \x20                       memory that layer holds is free for the model. Sets\n\
          \x20                       ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in\n\
@@ -302,7 +305,10 @@ pub(super) fn print_operator_reference() {
          \x20                       process may use less one, at most 32). Each takes up to 16 MiB of\n\
          \x20                       host memory. Overrides GAUDIUM_LOAD_THREADS for the command\n\
          \x20                       and its Direct load workers\n\
-         \x20 --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step\n\
+         \x20 --busy-wait <us>      Legacy Synapse option (has no effect on Direct --serve or\n\
+         \x20                       --generate, which print a notice and do not wait through\n\
+         \x20                       Synapse; still applies to legacy Synapse waits). Opt-in\n\
+         \x20                       (default: 0, off). The stream and event waits of a step\n\
          \x20                       first poll the runtime's query call, which reads the counter\n\
          \x20                       the driver maps into the process and never sleeps, for up to\n\
          \x20                       <us> microseconds (at most 250000), then calls the blocking wait\n\
@@ -1078,11 +1084,10 @@ pub(super) fn print_operator_reference() {
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per\n\
-         \x20                       position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
-         \x20                       INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8\n\
-         \x20                       hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its\n\
-         \x20                       drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present\n\
-         \x20                       or falls back to analytical Cauchy-Schwarz bounds. A Direct\n\
+         \x20                       position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
+         \x20                       supported on Direct engines yet (#447).\n\
+         \x20                       Direct engines compute FP8 K/V scales analytically and\n\
+         \x20                       read no K/V scale table. A Direct\n\
          \x20                       Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,\n\
          \x20                       on one lane or several, and no table. With FP8 weights its\n\
          \x20                       default is bf16-fp8: BF16 keys and FP8 values, which take a\n\
@@ -1099,9 +1104,9 @@ pub(super) fn print_operator_reference() {
          \x20 --indexer-cache <id=d>\n\
          \x20                       Sparse-attention indexer key cache of model <id> (NemoChonk Direct):\n\
          \x20                       fp8 (default, group-128) or bf16\n\
-         \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
-         \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
-         \x20                       if present, else analytical)\n\
+         \x20 --kv-scales <id=file> K/V calibration of model <id>: 'auto' for calibration-free\n\
+         \x20                       analytical bounds (a file path is refused pending #785; Direct\n\
+         \x20                       engines read no K/V scale table)\n\
          \x20 --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:\n\
          \x20                       auto (default), off, yarn or yarn:FACTOR, as for --generate\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\

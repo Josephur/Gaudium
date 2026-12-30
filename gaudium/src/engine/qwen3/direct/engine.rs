@@ -313,7 +313,12 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
     let (draft_model, name, of_block): (_, _, &[u64]) = match &setup.method {
         SpecMethod::DSpine { draft_model } => (draft_model, "DSpine", &[15, 7]),
         SpecMethod::DFlash2 { draft_model } => (draft_model, "DFlash2", &[7]),
-        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
+        _ => {
+            return Err(format!(
+                "Direct Qwen3 does not support --spec {} (requires a DSpine or DFlash2 drafter or a DFusion seed)",
+                setup.method_name()
+            ));
+        }
     };
     // (several lanes verify the drafts of all in one step of one width)
     let of_block = if cfg.lanes > 1 { &[crate::engine::qwen3::DIRECT_LANE_WIDTH] } else { of_block };
@@ -335,7 +340,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     cfg.step.check_direct_step_flags("Direct Qwen3")?;
     if !super::supported_context(cfg.max_ctx) {
         return Err(format!(
-            "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
+            "Direct Qwen3 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
             super::REACH,
             cfg.max_ctx
         ));
@@ -349,17 +354,33 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     if !(1..=most).contains(&cfg.lanes) {
         return Err(format!("Direct Qwen3 runs up to 64 lanes, up to {} with a drafter and one with a DFusion seed, not {}", super::batch::MOST_DRAFTING, cfg.lanes));
     }
-    if !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
-        || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
-        || cfg.kv_calibrate
-        || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
-        || cfg.lanes <= 1 && cfg.prefix_slots > 1
-        || cfg.weight_patch.is_some()
-        || !cfg.live_patches.is_empty()
-        || cfg.q4_save_prefill.is_some()
-        || cfg.q4_resume_prefill.is_some()
-    {
-        return Err("Direct Qwen3.8 needs BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without a K/V calibration, a K/V scale table or patches".into());
+    if !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8) {
+        let asked = match cfg.kv_dtype {
+            KvDtype::KvK8v4 => "k8v4",
+            _ => "this K/V format",
+        };
+        return Err(format!("Direct Qwen3 does not support --kv-cache {asked}: needs BF16 or FP8 K/V (#447)"));
+    }
+    if !matches!(cfg.lm_head, LmHeadPrecision::Bf16) {
+        return Err("Direct Qwen3 does not support --lm-head fp8: needs a BF16 readout (#721)".into());
+    }
+    if cfg.kv_calibrate {
+        return Err("Direct Qwen3 does not support --kv-calibrate: Direct K/V scale calibration and reload are pending (#785)".into());
+    }
+    if cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto") {
+        return Err("Direct Qwen3 does not support --kv-scales: Direct computes FP8 K/V scales analytically and reads no K/V scale table (#785)".into());
+    }
+    if cfg.lanes <= 1 && cfg.prefix_slots > 1 {
+        return Err(format!(
+            "Direct Qwen3 keeps at most one resident prefix on one lane (got {} slots; pass --prefix-cache 1 or use multiple lanes)",
+            cfg.prefix_slots
+        ));
+    }
+    if cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
+        return Err("Direct Qwen3 does not support weight patches here".into());
+    }
+    if cfg.q4_save_prefill.is_some() || cfg.q4_resume_prefill.is_some() {
+        return Err("Direct Qwen3 does not support --q4-save-prefill or --q4-resume-prefill".into());
     }
     Ok(())
 }
@@ -923,7 +944,12 @@ pub(crate) fn loaded_spec_info_for_test(cfg: &EngineConfig) -> Reply<Option<Spec
     let method = match &setup.method {
         SpecMethod::DSpine { .. } => "dspine",
         SpecMethod::DFlash2 { .. } => "dflash2",
-        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
+        _ => {
+            return Err(format!(
+                "Direct Qwen3 does not support --spec {} (requires a DSpine or DFlash2 drafter or a DFusion seed)",
+                setup.method_name()
+            ));
+        }
     };
     Ok(Some(block_spec_info(method, draft_k, false)))
 }

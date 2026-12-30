@@ -1384,10 +1384,8 @@ pub(super) fn print_tail() {
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V\n\
-         \x20                       bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
-         \x20                       packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense\n\
-         \x20                       Qwen3.5 / 3.8 hybrids, K=0, DSpine or DFlash2; its K=0 stream is the\n\
-         \x20                       reference of its speculation; prefill runs 256-row tiles.\n\
+         \x20                       bytes), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
+         \x20                       supported on Direct engines yet (#447).\n\
          \x20                       A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,\n\
          \x20                       without a table, and keeps its 512-row prompt tiles. With\n\
          \x20                       FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.\n\
@@ -1399,9 +1397,9 @@ pub(super) fn print_tail() {
          \x20                       FP8 weights, bf16-fp8, its default there\n\
          \x20 --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8\n\
          \x20                       (default, group-128) or bf16\n\
-         \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
-         \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
-         \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
+         \x20 --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for\n\
+         \x20                       calibration-free analytical Cauchy-Schwarz V bounds (a file path\n\
+         \x20                       is refused pending #785; Direct engines read no K/V scale table)\n\
          \x20 --rope-scaling <s>    Positions past the context the model was trained on: auto\n\
          \x20                       (default) runs a request that fits that context with the model's\n\
          \x20                       own positions and a longer one with the YaRN extension its model\n\

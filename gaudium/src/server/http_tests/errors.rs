@@ -1432,5 +1432,60 @@ mod cases {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Row 5 of #1135: `--moe-lanes <id>=off` with `--parallel 2` and default 8 prefix slots
+    /// names `--moe-lanes q36=off`, `--parallel 2`, and `default --prefix-cache 8`.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn q3_moe_lanes_off_names_trigger_and_default_prefix_slots() {
+        use direct::DirectAliases;
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-q3-moe-lanes-off-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("q36")).unwrap();
+        let quantized = r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#;
+        fs::write(
+            dir.join("q36/config.json"),
+            crate::engine::moe::tests::QWEN36_MOE_CONFIG.replace(quantized, ""),
+        )
+        .unwrap();
+        let h6 = dir.join("h6");
+        fs::write(&h6, b"h6").unwrap();
+        let mut cfg = harness().state.cfg.clone();
+        cfg.parallel = 2;
+        cfg.max_ctx = 16_384;
+        cfg.prefix_slots = 8;
+        cfg.prefix_cache_asked = false;
+        cfg.models = vec![ModelSpecEntry {
+            id: "q36".into(),
+            dir: dir.join("q36"),
+        }];
+        cfg.per_model = vec![(
+            "q36".into(),
+            crate::server::ModelRunOptions {
+                moe_lanes: false,
+                ..Default::default()
+            },
+        )];
+        let ids = ["q36".to_string()];
+        let err = direct::routes_of(
+            &cfg,
+            [Some(DirectAliases { ids: &ids, h6, profile: None }), None, None, None, None, None],
+            None,
+            None,
+            false,
+        )
+        .map(|r| r.len())
+        .unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.contains("--moe-lanes q36=off")
+                && err.contains("--parallel 2")
+                && err.contains("default --prefix-cache 8"),
+            "expected named --moe-lanes off + prefix-cache refusal, got: {err}"
+        );
+    }
+
 
 }
