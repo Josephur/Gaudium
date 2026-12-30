@@ -1,6 +1,6 @@
 // End-to-end checks of the Web UI in a real headless browser against the real server, with no card.
 //
-//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--chrome <binary>] [--webgl] [--shots <dir>] [--keep]
+//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--draft-model <its drafter>] [--chrome <binary>] [--webgl] [--shots <dir>] [--keep]
 //
 // Starts `gaudium --serve --mock-engine` (the card-free stand-in engine, which reads only the model's
 // config.json, tokenizer, chat template and image settings) on a free loopback port with this checkout's
@@ -16,7 +16,8 @@
 // reaches the engine; an interface (A2UI) in a scripted reply is drawn, filled in and sent back, and a faulty one
 // leaves the chat whole (--shots saves pictures of both, wide and narrow, light and dark); both chats are still listed after a reload and open with their messages; the Engine &
 // Model dialog switches to a second alias of the checkpoint, which then answers; every request named the local day
-// on which its chat began, and a chat changes that day only after 12 hours without a message. Exit status 0 when every check passed.
+// on which its chat began, and a chat changes that day only after 12 hours without a message; the number of draft tokens is offered up to what the
+// drafter takes and sent as picked, or shown switched off with the reason without a drafter. Exit status 0 when every check passed.
 
 import { spawn } from 'node:child_process';
 import { attach, findChrome, launch, sleep } from './browser.mjs';
@@ -90,6 +91,7 @@ async function main() {
   // 40 tokens a second: a reply streams for about two seconds, long enough to stop it
   const server = spawn(a.gaudium, ['--serve', '--mock-engine', '--mock-speed', '40', '--host', '127.0.0.1',
     '--port', String(port), '--model', `${a.model}=${a['model-dir']}`, '--model', `${alt}=${a['model-dir']}`, '--ui-dir', UI_DIR, '--idle-park', '0',
+    ...(a['draft-model'] ? ['--draft-model', `${a.model}=${a['draft-model']}`, '--draft-model', `${alt}=${a['draft-model']}`] : []),
     '--cache-ram', '0', '--max-ctx', '32768', '--a2ui'], { stdio: ['ignore', fd, fd] });
   const base = `http://127.0.0.1:${port}`;
   let browser;
@@ -336,6 +338,30 @@ async function main() {
       await names(today(late), 'an edited message', () => edit('user'));
       await edit('assistant');
       await names(today(late), 'a summary', () => page.send_message('/compact'));
+    });
+
+    await check('the number of draft tokens is offered as the model takes it', async () => {
+      const field = `document.querySelector('.overlay #s-drafts')`;
+      await page.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Settings').click()`);
+      await page.eval(`[...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Sampling').click()`);
+      await page.until(`!!${field}`, 'the field in the settings');
+      if (!a['draft-model']) {
+        ok(await page.eval(`${field}.disabled && ${field}.title.includes('without a drafter')`), 'switched off, with the reason');
+        await page.eval(`document.querySelector('.dlg-close').click()`);
+        return;
+      }
+      const range = (await (await fetch(`${base}/gaudium/engine`)).json()).models[0].draft_tokens;
+      const values = await page.eval(`[...${field}.options].map((o) => o.value)`);
+      for (const v of ['', 'off', '1', String(range.max)]) ok(values.includes(v), `the choice ${v}`);
+      ok(!values.includes(String(range.max + 1)), 'nothing above the largest');
+      const pick = (v) => page.eval(`{ const s = document.querySelector('#s-drafts') || document.querySelector('.composer .draft-pick'); s.value = ${JSON.stringify(v)}; s.dispatchEvent(new Event('change', { bubbles: true })); }`);
+      await pick('1');
+      await page.eval(`document.querySelector('.dlg-close').click()`);
+      eq(await page.eval(`document.querySelector('.composer .draft-pick').value`), '1', 'the message box follows the settings');
+      const ask = async (text) => { const n = sent.length; await page.send_message(text); while (sent.length === n) await sleep(50); await page.idle(); return sent.at(-1).gaudium_draft_tokens; };
+      eq(await ask('One draft.'), '1', 'the number sent');
+      await pick('');
+      eq(await ask('As the engine likes.'), undefined, 'nothing sent for the default');
     });
 
     await check('the Direct observatory replays both hardware captures without a card', async () => {
