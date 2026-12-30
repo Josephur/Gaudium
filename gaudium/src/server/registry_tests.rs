@@ -2525,37 +2525,55 @@ mod direct_binding {
         let start_takes_it = || fs::rename(reg.join("pending"), reg.join("active")).unwrap();
         let model = r#"{"id":"other","path":"/models/other","draft":"","context":8192}"#;
         let trial = text("pending");
-        let size = |ctx: u64, name: &str| {
-            let (ok, body) = ask(TEST_CARD_BYTES, "set_context", &format!(r#","context":{ctx},"change":"{name}""#));
-            assert!(ok && body.contains(&format!(r#""change":"{name}""#)), "{body}");
+        let size = |ctx: u64| {
+            let (ok, body) = ask(TEST_CARD_BYTES, "set_context", &format!(r#","context":{ctx},"change":"edit""#));
+            assert!(ok, "{body}");
+            let v = json::parse_json(&body).unwrap();
+            let name = v.get("change").unwrap().as_str().unwrap();
+            assert_ne!(name, "edit", "only the server names the change");
+            name.to_string()
         };
         let undo = |name: &str| ask(TEST_CARD_BYTES, "undo", &format!(r#","change":"{name}""#));
         publish(&reg, "active", model).unwrap();
-        size(32_768, "a");
-        let (ok, why) = undo("a");
+        let first = size(32_768);
+        let (ok, why) = undo(&first);
         assert!(!ok && why.contains("in between"), "a change that no start has taken is not undone: {why}");
         start_takes_it();
-        assert!(!ask(TEST_CARD_BYTES, "undo", "").0 && !undo("b").0 && !undo("no name").0, "only by its name");
-        assert!(undo("a").0);
+        assert!(!ask(TEST_CARD_BYTES, "undo", "").0 && !undo("edit").0 && !undo("no name").0, "only by its name");
+        assert!(undo(&first).0);
         assert_eq!(text("pending"), model);
         start_takes_it();
-        assert!(!undo("a").0, "once");
-        // a late undo of the first change after a second one, of the same model or of another, or one with the same result
-        size(32_768, "a");
+        assert!(!undo(&first).0, "once");
+        // #1399: two requests with the same client name, including a return to a previous result.
+        let a = size(32_768);
         start_takes_it();
-        size(16_384, "b");
+        assert!(!undo(&first).0);
+        let b = size(16_384);
         start_takes_it();
+        assert_ne!(a, b);
         let second = text("active");
-        assert!(!undo("a").0 && !reg.join("pending").exists());
-        assert!(undo("b").0 && text("pending").contains("32768"));
-        publish(&reg, "active", &second).unwrap();
-        fs::remove_file(reg.join("pending")).unwrap();
-        size(16_384, "c");
+        assert!(!undo(&a).0 && !undo("edit").0 && !reg.join("pending").exists());
+        assert!(undo(&b).0 && text("pending").contains("32768"));
         start_takes_it();
-        assert!(!undo("b").0, "the second one was replaced by a third with the same result");
+        let c = size(16_384);
+        start_takes_it();
+        assert_eq!(second, text("active"));
+        assert!(!undo(&b).0, "a later change with the same result");
+        // #1422: saving the identical settings is still a new edit and its undo works just once.
+        let same = size(16_384);
+        assert_eq!(second, text("pending"));
+        assert!(!undo(&same).0, "the identical save has not been accepted yet");
+        start_takes_it();
+        assert!(!undo(&c).0 && !reg.join("pending").exists());
+        assert!(undo(&same).0);
+        start_takes_it();
+        assert_eq!(second, text("active"));
+        assert!(!undo(&same).0 && !reg.join("pending").exists(), "an identical restore consumes the record");
+        let last = size(16_384);
+        start_takes_it();
         let added = format!("{}{{\"context\":8192,\"id\":\"other\"}}\n", text("active"));
         publish(&reg, "active", &added).unwrap();
-        assert!(!undo("c").0, "another model was changed since");
+        assert!(!undo(&last).0, "another model was changed since");
         assert_eq!(text("active"), added);
         // a change without a name gets one, which the answer tells
         let (_, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":32768"#);

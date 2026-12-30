@@ -66,7 +66,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   async function configure(plan) {
     let base = plan.instance, lost = false, sent = 0;
     const change = () => (plan.undo ? api.change('undo', { id: plan.target, change: plan.change, disabled_taps: plan.disabled }) : plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
-      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, change: plan.change, disabled_taps: plan.disabled,
+      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, disabled_taps: plan.disabled,
         ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...plan.room, ...(plan.formats && { formats: plan.formats }) }));
     tell({ step: 'Checking the configuration…' });
     await hold(async () => {
@@ -80,7 +80,11 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
         }
         lost = false;
       }
-      try { sent++; await change(); } catch (e) { lost = isUnreachable(e); if (!lost) sent--; throw e; }
+      try {
+        sent++;
+        const reply = await change();
+        if (!plan.undo) plan.change = reply?.change;
+      } catch (e) { lost = isUnreachable(e); if (!lost) sent--; throw e; }
     }, true);
     tell({ step: 'Restarting the server with the new configuration…', restart: Date.now() });
     for (;;) {
@@ -147,7 +151,9 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
       tell({ ended: 'ok', step: '', waiting: '' });
     } catch (e) {
       let error = e.message;
-      if (resized && !stop) {   // what was chosen passed the server's checks and then did not load: back to what ran before
+      if (resized && !stop && !plan.change) {
+        error += ' The server did not return a change ID. Check the current settings before trying again.';
+      } else if (resized && !stop) {   // what was chosen passed the server's checks and then did not load: back to what ran before
         // (one saved state on the server, put back in one step: context, slots, images, formats and draft)
         const { earlier } = plan, size = !plan.formats && !plan.room && !plan.head;
         const was = size ? `${tokens(earlier.context)} tokens` : 'its earlier settings';
@@ -169,8 +175,8 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     // Resolves when the job has ended; a second start while one runs is refused.
     start(plan) {
       if (job && !job.ended) return null;
-      // (each press names its change: what goes back later is this one, not one that somebody made after it)
-      plan = { ...plan, change: Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => b.toString(36)).join('') };
+      // Only the answer to this job's edit can identify what to undo, even if a restart lost the answer.
+      plan = { ...plan, change: null };
       stop = false; job = { plan, step: '', waiting: '', stops: '', since: '', restart: 0, ended: '', error: '' };
       return run(plan);
     },

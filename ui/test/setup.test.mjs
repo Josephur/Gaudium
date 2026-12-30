@@ -146,7 +146,7 @@ function server(over = {}) {
     read:async action => { gate(); return action === 'setup' ? setup() : { heads:[] }; },
     change:async (action, data) => { gate(); s.posts.push([action, data]); if (s.busy > 0) { s.busy--; no(409, 'busy'); }
       if (action === 'undo') s.context = s.was; else { s.was = { ...s.context }; s.context[data.id] = data.context; } s.instance++; s.ending = s.stops; s.down = 2; s.state = 'parked';
-      if (s.loseAnswer) { s.loseAnswer = false; throw new HttpError(502, null); } return { restarting:true }; },
+      if (s.loseAnswer) { s.loseAnswer = false; throw new HttpError(502, null); } return { restarting:true, change:'edit-' + s.instance }; },
     load:async (model, disabled) => { gate(); s.posts.push(['load', model, disabled]); if (s.busy > 0) { s.busy--; no(409, 'busy'); }
       if (!(s.resident === model && s.state === 'ready')) { s.load = { model, active:true, error:'' }; s.left = s.slow; }
       return { status:record() }; },
@@ -218,6 +218,24 @@ test('a context change is sent once even when its answer is lost in the restart'
   assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
   assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load']);
   assert.equal(s.context.B, 16384);
+});
+test('a lost edit answer never lets a failed load undo another change', async () => {
+  const s = server({ loseAnswer:true, refuse:() => 'too large' });
+  await s.jobs.start({ ...planB, change:'old', context:16384, earlier:{ context:8192, disabled:0 } });
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load']);
+  assert.match(s.jobs.get().error, /too large.*did not return a change ID/);
+  assert.equal(s.context.B, 16384);
+});
+test('losing the undo reply after an identical save does not send a second undo', async () => {
+  const s = server({ refuse:() => s.instance === 2 ? 'load failed' : '' }), change = s.api.change;
+  s.api.change = (action, data) => {
+    if (action === 'undo') s.loseAnswer = true;
+    return change(action, data);
+  };
+  await s.jobs.start({ ...planB, context:8192, earlier:{ context:8192, disabled:0 } });
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load', 'undo', 'load']);
+  assert.equal(s.posts[2][1].change, 'edit-2');
+  assert.match(s.jobs.get().error, /load failed.*back at 8,192 tokens/);
 });
 test('after a change the server loads the model by itself, and the page follows that load', async () => {
   const s = server({ slow:4 }), away = []; const change = s.api.change;
@@ -362,9 +380,9 @@ test('new slots, images and draft go to the server in one change, and all of it 
   await s.jobs.start({ ...plan });
   assert.match(s.jobs.get().error, /^needs more memory The model is back at its earlier settings\./);
   assert.deepEqual(s.row, { slotsSet:null, imagesSet:'off', head:'old.dfusion', context:8192 }, 'the draft goes back too');
-  assert.deepEqual(s.posts.filter(p => p[0] === 'undo').map(p => p[1]), [{ id:'B', change:s.posts[0][1].change, disabled_taps:6 }], 'one step, with the features it had');
-  assert.match(s.posts[0][1].change, /^[a-z0-9]{9,64}$/, 'a name that the server takes');
-  const first = s.posts[0][1].change; await s.jobs.start({ ...plan }); assert.notEqual(s.jobs.get().plan.change, first, 'each press has its own');
+  assert.deepEqual(s.posts.filter(p => p[0] === 'undo').map(p => p[1]), [{ id:'B', change:'edit-2', disabled_taps:6 }], 'one step, with the features it had');
+  assert.ok(!('change' in s.posts[0][1]), 'the server alone names a change');
+  const first = s.jobs.get().plan.change; await s.jobs.start({ ...plan }); assert.notEqual(s.jobs.get().plan.change, first, 'each press has its own');
   // it is said only when it is so
   s = wire({ ...full, stuck:true });
   await s.jobs.start({ ...plan });

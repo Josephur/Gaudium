@@ -80,7 +80,9 @@ whether the card or the server's processor does it. A choice that does not fit i
 loads before you press the button.
 
 If changing the context, slots, images or formats of an existing entry passes startup checks but the device load
-fails, the screen reports the error and tries to restore the previous settings.
+fails, the screen reports the error and tries to restore the previous settings. It can undo the change
+only once, and only if nobody has saved settings for any model since. If the restart interrupted the reply
+that identifies the change, the screen asks you to check the current settings instead.
 
 **Add model** registers a text model. Pick a supported checkpoint folder or enter its absolute path
 on the server, inside a configured model store. For Direct text serving the folder needs a model

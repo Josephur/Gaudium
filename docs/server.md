@@ -728,9 +728,10 @@ repeats itself ends at `--max-new`.
   `setup` has the reason in `formatsLost`. A later change of only the context drops such a choice, because the
   new context was not checked with it; the screen says so before the restart. Both actions need the rights of `set_context`.
 - `{"action": "undo", "id", "change"}` puts back, in one restart, everything the last change of the registry replaced: context, slots,
-  images, formats and draft. The page asks for it when a change that passed the checks does not load. `change` is the
-  name of that change: the one sent with it (up to 64 letters, digits and `-`), or the one in its answer. It works once, and
-  is refused when anybody changed anything since, also for another model.
+  images, formats and draft. Send the same model `id` and the `change` ID returned by the server for that edit.
+  Only the server assigns IDs. It ignores a `change` sent with a new edit. Undo works once, even after an identical
+  save, and only until the next edit of any model. If a load fails, the page asks for undo only when it received
+  the ID. If the restart lost that reply, the page asks you to check the current settings.
 - Slots and images go beside the context: `set_context`, `set_formats` and `select_head` take `slots` (any number that fits, the
   parallel slots that share the context) and `images` (`on`: on the card, `host`: on the server's processor, `off`).
   With one of them `context` must be there too, because all three are planned from the same memory. Left out keeps

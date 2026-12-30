@@ -414,20 +414,34 @@ fn active(base: &Path) -> Result<String, String> {
     }
 }
 
-/// Keeps the registry as it is before the change `name` makes it `lines`, in one file.
-fn remember(base: &Path, name: &str, lines: &str) -> Result<(), String> {
-    let text = format!(r#"{{"change":{},"before":{},"after":{}}}"#, jq(name), jq(&active(base)?), jq(lines));
-    publish(base, "change", &text).map_err(|e| e.to_string())
+/// Only the server names an edit. A caller may repeat its request, even with the same settings.
+fn remember(base: &Path, id: &str, lines: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("Cannot name the settings change: {e}"))?;
+    let name = format!("{:032x}", u128::from_le_bytes(bytes));
+    let text = format!(
+        r#"{{"change":{},"id":{},"before":{},"after":{}}}"#,
+        jq(&name), jq(id), jq(&active(base)?), jq(lines)
+    );
+    publish(base, "change", &text).map_err(|e| e.to_string())?;
+    Ok(name)
 }
 
 /// The registry as it was before the change `name`, all of it at once. Refused when that is not the last change that
 /// the server took, whoever made the later one and for whichever model.
 // TODO(proof #1217): what goes back is the state before the named change, and only while its own result is in force.
-fn earlier(base: &Path, name: &str) -> Result<String, String> {
+fn earlier(base: &Path, id: &str, name: &str) -> Result<String, String> {
     let kept = fs::read_to_string(base.join("change")).ok().and_then(|t| json::parse_json(&t).ok());
     let text = |k: &str| kept.as_ref().and_then(|v| v.get(k)).and_then(JsonValue::as_str);
     match text("before") {
-        Some(before) if text("change") == Some(name) && text("after") == Some(&active(base)?) => Ok(before.into()),
+        Some(before) if text("change") == Some(name)
+            && text("id") == Some(id)
+            && !base.join("pending").try_exists().map_err(|e| e.to_string())?
+            && !base.join("trial").try_exists().map_err(|e| e.to_string())?
+            && text("after") == Some(&active(base)?) => Ok(before.into()),
         _ => Err("The settings were changed again in between, so the earlier ones are not put back.".into()),
     }
 }
@@ -1312,10 +1326,7 @@ pub(super) fn handle_in(
         };
     }
     let (mut refused, mut notice) = (400, None);
-    // (the name that a page gives its change, so that it takes back this one and no other)
-    let named = super::load_origin::client_tag(v.get("change").and_then(JsonValue::as_str));
-    let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()).to_string();
-    let change = named.unwrap_or(&made);
+    let mut change = None;
     let _edit = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> Result<Option<String>, String> {
         let id = label(field(v, "id"))?;
@@ -1358,7 +1369,9 @@ pub(super) fn handle_in(
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else if action == "undo" {
-            lines = earlier(base, named.ok_or("Name the change to take back.")?)?;
+            let name = super::load_origin::client_tag(v.get("change").and_then(JsonValue::as_str))
+                .ok_or("Name the change to take back.")?;
+            lines = earlier(base, id, name)?;
             String::new()
         } else {
             let saved = heads(state, id, asked(id)?.as_ref(), &roots)?;
@@ -1428,8 +1441,11 @@ pub(super) fn handle_in(
         // (held until the trial is written, so no request starts in between)
         let _slot = idle().inspect_err(|_| refused = 409)?;
         publish(base, CHOSEN, &chosen).map_err(|e| e.to_string())?;
-        if action != "undo" {
-            remember(base, change, &lines)?;
+        if action == "undo" {
+            // TODO(proof #1217): consume the record under EDIT before publishing even a byte-identical restore.
+            publish(base, "change", "").map_err(|e| e.to_string())?;
+        } else {
+            change = Some(remember(base, id, &lines)?);
         }
         publish(base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
@@ -1438,7 +1454,7 @@ pub(super) fn handle_in(
         Err(msg) => write_error(stream, refused, "invalid_request_error", &msg),
         Ok(Some(data)) => write_json(stream, 200, &data),
         Ok(None) => {
-            write_json(stream, 200, &format!(r#"{{"restarting":true,"change":{},"notice":{}}}"#, jq(change), notice.as_deref().map_or("null".into(), jq)));
+            write_json(stream, 200, &format!(r#"{{"restarting":true,"change":{},"notice":{}}}"#, change.as_deref().map_or("null".into(), jq), notice.as_deref().map_or("null".into(), jq)));
             crate::signals::term_flag().store(true, Ordering::Release);
         }
     }
