@@ -447,10 +447,11 @@ pub(super) struct PagesScratch {
     pub(super) stage_v: Span,
     /// Decode ping-pong BF16 scores `[256 x 4096]` each (SRAM `[0..4 MiB)`).
     pub(super) decode_scores: [Span; PF_SLOTS],
-    /// The scores of the joined launches of a one-row step, one place for each launch of a program: no slot can be written again
-    /// head by head once a launch has read it as a whole. A window layer takes the place of its number in the program, a chunk
-    /// beside window layers the last one, and a program of four chunks all of them.
+    /// The scores of the joined launches of a one-row step over a chunk, one place for each chunk of a program: no place can be
+    /// written again head by head once a launch has read it as a whole. A program of one chunk takes the first.
     pub(super) row_scores: [Span; DECODE_QUAD_SLOTS],
+    /// The same for the window layers of a program, each at its number in it.
+    pub(super) swa_scores: [Span; PF_SWA_FUSED],
     /// Decode ping-pong BF16 probabilities `[256 x 4096]` each (SRAM `[4..8 MiB)`).
     pub(super) decode_probs: [Span; PF_SLOTS],
     /// Decode single-assignment chunk PV256 partials `[256, 256, 8]` F32 x 4 (SRAM `[8..16 MiB)`).
@@ -488,6 +489,9 @@ pub(super) struct PagesScratch {
 
 impl PagesScratch {
     pub(super) const DECODE_SLOT_BYTES: u64 = BLOCK_Q_ROWS as u64 * PF_PAGE as u64 * 2;
+    /// The BF16 scores of one row over a chunk, and over the ring of a window layer: both K/V heads.
+    pub(super) const ROW_SCORES_BYTES: u64 = N_KV_HEADS as u64 * T1_Q_ROWS as u64 * KV_CHUNK as u64 * 2;
+    pub(super) const SWA_SCORES_BYTES: u64 = N_KV_HEADS as u64 * T1_Q_ROWS as u64 * SWA_RING as u64 * 2;
 
     /// View of the leading `kv_chunks` cursor cache lines (`[32, kv_chunks]` I32).
     pub(super) fn group_cursors_view(&self, kv_chunks: u32) -> Result<Span> {
@@ -1266,6 +1270,7 @@ impl ModelLayout {
                 ],
                 // (set below)
                 row_scores: [pf_ao_flat; DECODE_QUAD_SLOTS],
+                swa_scores: [pf_ao_flat; PF_SWA_FUSED],
                 decode_probs: [
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
@@ -1315,8 +1320,16 @@ impl ModelLayout {
             };
             // (a writing step runs beside no prompt program, so its scores may lie where those have theirs)
             let place = pages.pf_slots.first::<1>()[0][0];
-            for (i, scores) in pages.row_scores.iter_mut().enumerate() {
-                *scores = place.subspan(i as u64 * PagesScratch::DECODE_SLOT_BYTES, PagesScratch::DECODE_SLOT_BYTES)?;
+            let mut at = 0;
+            let mut take = |bytes: u64| {
+                at += bytes;
+                place.subspan(at - bytes, bytes)
+            };
+            for scores in &mut pages.row_scores {
+                *scores = take(PagesScratch::ROW_SCORES_BYTES)?;
+            }
+            for scores in &mut pages.swa_scores {
+                *scores = take(PagesScratch::SWA_SCORES_BYTES)?;
             }
             pages
         };

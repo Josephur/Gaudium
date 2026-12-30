@@ -2016,7 +2016,7 @@ fn append_decode_swa_nodes(
     idx_in_group: usize,
 ) -> Result<()> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores[idx_in_group..=idx_in_group])?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.swa_scores[idx_in_group..=idx_in_group])?;
     for (v, layout) in &views.lanes {
         let (ls, pg) = (&layout.layers[layer], &layout.pages);
         pipe.run(b, nodes, &RowRun {
@@ -2215,7 +2215,7 @@ fn decode_chunk_nodes(
     first: bool,
 ) -> Result<Vec<Node>> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores[PF_SWA_FUSED..])?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores[..1])?;
     let mut nodes = Vec::with_capacity(views.lanes.len() * (pages * N_KV_HEADS as usize * 3 + 1));
     for (v, layout) in &views.lanes {
         let pg = &layout.pages;
@@ -3989,9 +3989,35 @@ fn prepare_prefill_pair_dags(
 ///   programs between the pairs;
 /// - prefill full attention (disjoint pf_pages DAGs): scores/weights, two slots of BF16 values in 32 MiB
 ///   [0..32M), three of FP8 values in 36 MiB [0..36M);
-/// - decode attention (all decode DAGs, disjoint from prefill): 22.25 MiB [0..22.25M) scores/probs/partials/stats.
+/// - decode attention (disjoint from prefill): 22.25 MiB for scores, probabilities and partials,
+///   plus the scores of four chunks and three window layers. LBF16 shares space with unpacked weights as below.
 /// Every class runs alone, so a batched layout's decode slots may alias the pool's start as well.
 pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> Result<ResidentBuffer> {
+    let sram = session.alloc_sram_aligned(sram_pool_bytes(layout), 128)?;
+    assign_sram(sram.span(), layout)?;
+    Ok(sram)
+}
+
+/// The bytes of the pool of [`place_sram`].
+// TODO(proof #1217): the pool holds every class of programs, and is at most the SRAM of the card.
+fn sram_pool_bytes(layout: &ModelLayout) -> u64 {
+    let dense = match &layout.fp8 {
+        Some(f) => 2 * f.prefill.nrm_a.bytes() + f.prefill.act.bytes() + 3 * f.prefill.ao.bytes() + PfSlots::total(SWA_RING, layout.values8),
+        None => 2 * layout.prefill.nrm_a.bytes() + layout.prefill.mlp_act.bytes() + 3 * layout.prefill.ao_flat.bytes(),
+    };
+    // LBF16 decode needs 2 x 19.5 MiB ping-pong banks [0..39M) disjoint from decode SWA scores/probs/part[0]/stats[0] and the
+    // place of one window layer's joined scores: 50,233,344 B <= 50,329,600 B stock SRAM.
+    let pg = &layout.pages;
+    let lbf16 = if layout.lbf16.is_some() {
+        2 * LBF16_BANK_BYTES + 4 * PagesScratch::DECODE_SLOT_BYTES + pg.decode_swa_part[0].bytes() + pg.decode_swa_stats[0].bytes() + PagesScratch::SWA_SCORES_BYTES
+    } else {
+        0
+    };
+    (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense).max(lbf16)
+}
+
+/// Points `layout` into `sram`, the pool of [`place_sram`].
+fn assign_sram(sram: Span, layout: &mut ModelLayout) -> Result<()> {
     let (sz_nrm, sz_act, sz_ao) = match &layout.fp8 {
         Some(f) => (f.prefill.nrm_a.bytes(), f.prefill.act.bytes(), f.prefill.ao.bytes()),
         None => (
@@ -4000,25 +4026,14 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
             layout.prefill.ao_flat.bytes(),
         ),
     };
-    let window = if layout.fp8.is_some() { PfSlots::total(SWA_RING, layout.values8) } else { 0 };
-    let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3 + window;
     let ds = PagesScratch::DECODE_SLOT_BYTES;
     let dp = layout.pages.decode_ao_part[0].bytes();
     let dst = layout.pages.decode_stats[0].bytes();
     let swp = layout.pages.decode_swa_part[0].bytes();
     let sws = layout.pages.decode_swa_stats[0].bytes();
-    // LBF16 decode needs 2 x 19.5 MiB ping-pong banks [0..39M) disjoint from decode SWA
-    // scores/probs/part[0]/stats[0] [39..47.75M) = 50,069,504 B <= 50,329,600 B stock SRAM.
-    let lbf16_sram = if layout.lbf16.is_some() {
-        2 * LBF16_BANK_BYTES + (4 + layout.pages.row_scores.len() as u64) * ds + swp + sws
-    } else {
-        0
-    };
-    let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram).max(lbf16_sram);
-    let sram = session.alloc_sram_aligned(total_sram, 128)?;
     let mut off = 0u64;
     let mut take = |len: u64| -> Result<Span> {
-        let sp = sram.span().subspan(off, len)?;
+        let sp = sram.subspan(off, len)?;
         off += len;
         Ok(sp)
     };
@@ -4042,20 +4057,21 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
     let mut pf_off = 0u64;
     layout.pages.pf_slots = PfSlots::new(PF_PAGE, layout.values8, |len| {
         pf_off += len;
-        Ok(sram.span().subspan(pf_off - len, len)?)
+        Ok(sram.subspan(pf_off - len, len)?)
     })?;
 
     if let Some(lb) = layout.lbf16.as_mut() {
-        // LBF16 decode SRAM map (47.75 MiB):
+        // LBF16 decode SRAM map (47.75 MiB plus 160 KiB):
         // - [0..39.0 MiB): 2 x 19.5 MiB LBF16 ping-pong banks (decode pre+swa & post DAGs)
-        // - [39.0..47.75 MiB): decode_scores/probs + decode_swa_part[0]/stats[0] (100% disjoint)
-        // - [0..12.0 MiB) aliased by full-attention chunk/quad DAGs (which never touch LBF16 banks)
+        // - [39.0..47.75 MiB): decode_scores/probs + decode_swa_part[0]/stats[0]
+        // - [47.75 MiB..47.75 MiB + 160 KiB): joined window scores
+        // - [0..16.0 MiB) aliased by full-attention chunk/quad DAGs (which never touch LBF16 banks)
         // TODO(proof #1217): LBF16 decode banks [0..39 MiB) are strictly disjoint from
-        // decode_scores/probs/swa_part[0]/swa_stats[0] [39..47.75 MiB), and full-attention
-        // decode_ao_part/stats [0..12 MiB) are disjoint from decode_scores/probs [39..47 MiB).
+        // the window scratch above 39 MiB, and full-attention
+        // decode_ao_part/stats/row_scores [0..16 MiB) are disjoint from decode_scores/probs [39..47 MiB).
         let mut lb_off = 0u64;
         let mut take_lb = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(lb_off, len)?;
+            let sp = sram.subspan(lb_off, len)?;
             lb_off += len;
             Ok(sp)
         };
@@ -4064,20 +4080,23 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_probs = [take_lb(ds)?, take_lb(ds)?];
         layout.pages.decode_swa_part[0] = take_lb(swp)?;
         layout.pages.decode_swa_stats[0] = take_lb(sws)?;
-        layout.pages.row_scores = [take_lb(ds)?, take_lb(ds)?, take_lb(ds)?, take_lb(ds)?];
+        // (the unpacked weights leave one window layer to a program, so the other two places are never used)
+        layout.pages.swa_scores[0] = take_lb(PagesScratch::SWA_SCORES_BYTES)?;
         let mut full_off = 0u64;
         let mut take_full = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(full_off, len)?;
+            let sp = sram.subspan(full_off, len)?;
             full_off += len;
             Ok(sp)
         };
         layout.pages.decode_ao_part = [take_full(dp)?, take_full(dp)?, take_full(dp)?, take_full(dp)?];
         layout.pages.decode_stats = [take_full(dst)?, take_full(dst)?, take_full(dst)?, take_full(dst)?];
+        let rs = PagesScratch::ROW_SCORES_BYTES;
+        layout.pages.row_scores = [take_full(rs)?, take_full(rs)?, take_full(rs)?, take_full(rs)?];
     } else {
-        // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
+        // The joined scores follow the 22.25 MiB of per-head scores, probabilities and partials.
         let mut dec_off = 0u64;
         let mut take_dec = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(dec_off, len)?;
+            let sp = sram.subspan(dec_off, len)?;
             dec_off += len;
             Ok(sp)
         };
@@ -4087,9 +4106,11 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_stats = [take_dec(dst)?, take_dec(dst)?, take_dec(dst)?, take_dec(dst)?];
         layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
         layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
-        layout.pages.row_scores = [take_dec(ds)?, take_dec(ds)?, take_dec(ds)?, take_dec(ds)?];
+        let (rs, ss) = (PagesScratch::ROW_SCORES_BYTES, PagesScratch::SWA_SCORES_BYTES);
+        layout.pages.row_scores = [take_dec(rs)?, take_dec(rs)?, take_dec(rs)?, take_dec(rs)?];
+        layout.pages.swa_scores = [take_dec(ss)?, take_dec(ss)?, take_dec(ss)?];
     }
-    Ok(sram)
+    Ok(())
 }
 
 /// Zero all K/V cache spans once at startup using an 8 MiB zero tile in SRAM via stock eDMA
@@ -5683,20 +5704,38 @@ mod exact_tests {
         let check = |b: &HostBinder, nodes: Vec<Node>, reuse: &[Span], what: &str| {
             direct_trace::edges_by(|n| b.edges(n, reuse).map_err(|e| e.to_string()), nodes, &[], what)
         };
-        for (weights, values8) in [(WeightMode::Bf16, false), (WeightMode::Fp8, false), (WeightMode::Fp8, true), (WeightMode::Lbf16, false)] {
-            let layout = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 512 << 30, Drafter::resolve(true, false), Formats { weights, values8 }, None, 131_072).unwrap();
+        // (as laid out, and as a load moves its scratch into the SRAM of the card)
+        for (weights, values8, moved) in [(WeightMode::Bf16, false), (WeightMode::Fp8, false), (WeightMode::Fp8, true), (WeightMode::Lbf16, false)]
+            .into_iter().flat_map(|(w, v)| [(w, v, false), (w, v, true)])
+        {
+            let mut layout = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 512 << 30, Drafter::resolve(true, false), Formats { weights, values8 }, None, 131_072).unwrap();
+            let mut owned = vec![g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes).unwrap().backing()];
+            if moved {
+                let pool = sram_pool_bytes(&layout);
+                assert!(pool <= g2cf_exec::arena::SRAM_BYTES - g2cf_exec::arena::SCAL_BARRIER_BYTES, "{weights:?} weights need {pool} bytes of SRAM");
+                let sram = g2cf_exec::arena::Arena::sram(g2cf_exec::arena::SRAM_BYTES - g2cf_exec::arena::SCAL_BARRIER_BYTES)
+                    .unwrap().backing().subspan(0, pool).unwrap();
+                assign_sram(sram, &mut layout).unwrap();
+                owned.push(sram);
+            }
+            // The unpacked weights of LBF16 share the SRAM: a program of theirs holds one window layer, whose scratch lies beside them.
+            let banks = layout.lbf16.as_ref().filter(|_| moved).map(|lb| lb.sram_banks);
+            let fused = if banks.is_some() { 1 } else { PF_SWA_FUSED };
+            let pg = &layout.pages;
+            let window: Vec<Span> = [&pg.decode_scores[..], &pg.decode_probs, &pg.decode_swa_part[..fused], &pg.decode_swa_stats[..fused], &pg.swa_scores[..fused]].concat();
+            assert!(window.iter().enumerate().all(|(i, s)| window[..i].iter().chain(banks.iter().flatten()).all(|o| !o.overlaps(*s))), "{weights:?} {moved}");
             let rk = RowPageKernels::on_host(values8);
-            let b = HostBinder::new(&[g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes).unwrap().backing()]).unwrap();
+            let b = HostBinder::new(&owned).unwrap();
             for block in [false, true] {
-                let what = format!("{weights:?} weights, FP8 values {values8}, block {block}");
+                let what = format!("{weights:?} weights, FP8 values {values8}, in SRAM {moved}, block {block}");
                 let views = StepViews::one(block, Slots::default(), &layout);
                 let reuse = views.reuse();
                 let each = if block { N_KV_HEADS as usize } else { 1 };
                 let mut group = Vec::new();
-                for idx in 0..PF_SWA_FUSED {
+                for idx in 0..fused {
                     append(&mut group, &b, &rk, &views, idx);
                 }
-                assert_eq!(launches(&group), PF_SWA_FUSED * each, "{what}");
+                assert_eq!(launches(&group), fused * each, "{what}");
                 check(&b, group, &reuse, "window layers").unwrap_or_else(|e| panic!("{what}: {e}"));
                 for pages in 1..=PF_PAGES {
                     let chunk = decode_chunk_nodes(&b, &rk, &views, Some((PF_SWA_FUSED, 0)), pages, true).unwrap();
@@ -5710,14 +5749,17 @@ mod exact_tests {
                 check(&b, quad, &decode_quad_reuse(v, pg).unwrap(), "four chunks").unwrap_or_else(|e| panic!("{what}: {e}"));
             }
             // The place of an earlier launch cannot be written again: this is what a load refused.
+            if banks.is_some() {
+                continue;
+            }
             let mut same = layout.clone();
-            same.pages.row_scores = [same.pages.row_scores[0]; DECODE_QUAD_CHUNKS];
+            same.pages.swa_scores = [same.pages.swa_scores[0]; PF_SWA_FUSED];
             let views = StepViews::one(false, Slots::default(), &same);
             let mut group = Vec::new();
             for idx in 0..2 {
                 append(&mut group, &b, &rk, &views, idx);
             }
-            let again = [&views.reuse()[..], &same.pages.row_scores[..1]].concat();
+            let again = [&views.reuse()[..], &same.pages.swa_scores[..1]].concat();
             assert!(b.edges(group, &again).is_err(), "{weights:?}");
         }
     }
