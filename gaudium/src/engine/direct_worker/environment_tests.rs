@@ -48,7 +48,7 @@ fn left_out(key: &str) -> Option<&'static str> {
         "GAUDIUM_MG_DRAFT_DEBUG" | "GAUDIUM_MG_KERNELS" | "GAUDIUM_MG_FP8_TRACE" | "GAUDIUM_MG_LANE_PAGES"
         | "GAUDIUM_MG_PF_PAIR" | "GAUDIUM_MG_PF_PROF" | "GAUDIUM_MG_TIMING" | "GAUDIUM_PAGES_BENCH"
         | "GAUDIUM_PAGES_BENCH_DENSE" => "Muse worker inherits the environment",
-        "GAUDIUM_IK_APPS" => "Inkling batch worker inherits the environment",
+        "GAUDIUM_IK_APPS" | "GAUDIUM_IK_PAGES" => "Inkling batch worker inherits the environment",
         _ => return None,
     })
 }
