@@ -970,6 +970,7 @@ fn gguf_embedding_models_endpoint_reports_disk_and_card_formats_and_two_aliases(
             ("qwen3vl-embed-fp8".into(), fp8_opts),
         ],
         draft_k: Vec::new(),
+        draft_tokens: None,
         draft_step: crate::engine::step_opts::StepOpts::default(),
         vision: false,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
