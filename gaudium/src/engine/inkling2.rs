@@ -318,8 +318,8 @@ impl IkDims {
     }
 
     /// Whether a prompt tile of `t` rows that reads `nch` chunks computes its global attention page by page,
-    /// with its scores and probabilities in SRAM. Below [`PAGES_FROM`] chunks they fit HBM's way well, and
-    /// a group of pages would compute more than the tile reads.
+    /// with its scores and probabilities in SRAM. Below [`PAGES_FROM`] chunks a group of pages would
+    /// compute more than the tile reads.
     pub(crate) fn pages(&self, t: u64, nch: u64) -> bool {
         self.paged != 0 && t == self.paged && nch >= PAGES_FROM
     }
