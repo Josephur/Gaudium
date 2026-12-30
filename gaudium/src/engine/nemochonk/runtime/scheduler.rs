@@ -1743,7 +1743,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             let mut captured = false;
             for (lane, slot) in captures.iter_mut().enumerate() {
                 if !slot.is_empty() {
-                    let mut link = host::Link { stages: &stage_txs, next: &mut next_seq, lane };
+                    let mut link = host::Link::new(&stage_txs, &mut next_seq, lane);
                     match host::Capture::advance(slot, &mut link) {
                         Ok(progress) => captured |= progress,
                         Err(e) => {
@@ -1849,7 +1849,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         }
                         // A live request takes precedence over an unfinished export of this lane.
                         captures[lane_idx].clear();
-                        let link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
+                        let link = host::Link::new(&stage_txs, &mut next_seq, lane_idx);
                         let (matched, mtp_gap, host_report) =
                             match prefix.resume(link, &cfg, &job, &[], matched) {
                                 Ok(r) => r,
@@ -2035,7 +2035,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     };
                     let started_at = Instant::now();
                     captures[lane_idx].clear();
-                    let link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
+                    let link = host::Link::new(&stage_txs, &mut next_seq, lane_idx);
                     let (matched, mtp_gap, host_report) =
                         match prefix.resume(link, &cfg, &job, &img_digests, matched) {
                             Ok(r) => r,
@@ -2398,7 +2398,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             pending_control_acks += n_stages;
                         }
                         if let (Some(host), Some(mut report)) = (&mut prefix.host, done.host_report.filter(|_| !after_reply)) {
-                            let mut link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
+                            let mut link = host::Link::new(&stage_txs, &mut next_seq, lane_idx);
                             if let Err(e) = host.save(&mut link, &done, &mut captures[lane_idx], &mut report) {
                                 fail_job(&mut done.job, e.clone());
                                 fatal = Some(e);
@@ -2504,8 +2504,12 @@ pub(crate) fn serve_lane_feed_with_vision(
                     // TODO(proof #1217): no admission can replace this lane before export returns.
                     if after_reply {
                         if let (Some(host), Some(mut report)) = (&mut prefix.host, done.host_report) {
-                            let mut link = host::Link { stages: &stage_txs, next: &mut next_seq, lane: lane_idx };
-                            if let Err(e) = host.save(&mut link, &done, &mut captures[lane_idx], &mut report) {
+                            let mut link = host::Link::new(&stage_txs, &mut next_seq, lane_idx)
+                                .report_export(live);
+                            let export = host.save(&mut link, &done, &mut captures[lane_idx], &mut report)
+                                .and_then(|()| link.finish_export());
+                            if let Err(e) = export {
+                                live.set_phase("closing", "Draining a failed checkpoint export");
                                 fatal = Some(format!("post-reply checkpoint export failed: {e}"));
                                 break 'main;
                             }

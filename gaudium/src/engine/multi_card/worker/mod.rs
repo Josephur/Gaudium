@@ -265,6 +265,12 @@ pub enum PrefixOp {
     Write { offset: u64, total: u64, bytes: PrefixBytes },
 }
 
+impl PrefixOp {
+    pub(crate) fn reads_frame(&self) -> bool {
+        matches!(self, Self::Read { .. } | Self::Delta { offset: Some(_), .. })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefixPart {
     pub lane: usize,
@@ -367,6 +373,10 @@ pub enum LaneNote {
     /// A prompt of `prompt` tokens, of which the lane has `cached` already.
     Begin { prompt: u64, cached: u64 },
     End(Outcome),
+    /// The retiring lane keeps its card for post-reply prefix reads.
+    ExportStart,
+    /// The reads have drained and the lane can take another request.
+    ExportEnd,
 }
 
 /// How a request ended.
