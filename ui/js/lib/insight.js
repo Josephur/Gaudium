@@ -49,20 +49,24 @@ export function insightOffered(props) {
   };
 }
 // The tabs of the panel, in their order: one for each part there is something to show of (the model has it, or the reply
-// shown was read with it), and a last one for the features this model was loaded without.
+// shown was read with it), and one in the same place for each feature this model was loaded without. `why` is the reason
+// it was loaded without it; `off` marks a tab that has nothing but that reason to show.
 export function insightTabs({ offered, mindInfo, weights, steerInfo }) {
   return [
-    offered.radar && { id: 'radar', title: 'Context radar' },
-    (offered.mind || mindInfo) && { id: 'mind', title: 'Mind reader' },
-    (offered.steer || steerInfo) && { id: 'steer', title: 'Steering' },
-    weights && { id: 'weights', title: 'Weights' },
-    offered.unavailable.length > 0 && { id: 'off', title: 'Not available' },
-  ].filter(Boolean);
+    { id: 'radar', title: 'Context radar', has: offered.radar },
+    { id: 'mind', title: 'Mind reader', has: offered.mind || mindInfo },
+    { id: 'steer', title: 'Steering', has: offered.steer || steerInfo },
+    { id: 'weights', title: 'Weights', has: weights },
+    { id: 'observatory', title: 'Observatory', has: false },   // (a page of its own: here only to say why it is missing)
+  ].map(({ id, title, has }) => {
+    const u = offered.unavailable.find((x) => x.feature === title);
+    return has || u ? { id, title, off: !has, why: u ? u.why : null } : null;
+  }).filter(Boolean);
 }
-// The tab to show: the chosen one while the model has it, the first otherwise. The choice itself stays, so it is back
-// with the next model that has the part.
+// The tab to show: the chosen one while it is there, else the first the model has. The choice itself stays, so it is
+// back with the next model that has the part.
 export function shownTab(tabs, chosen) {
-  return (tabs.find((t) => t.id === chosen) || tabs[0] || { id: null }).id;
+  return (tabs.find((t) => t.id === chosen) || tabs.find((t) => !t.off) || tabs[0] || { id: null }).id;
 }
 export const anyInsight = (o) => !!(o && (o.radar || o.mind || o.steer));
 

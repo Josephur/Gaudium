@@ -148,9 +148,13 @@ Generate scales, probes and calibration tables with shared procedures. Key cache
 
 Resolve each served alias from its checkpoint, backend, lanes, context, drafter and requested formats. Use that decision for admission, memory planning, worker startup, execution and advertised capabilities. Reject unsupported combinations before acquiring the card. Never silently downgrade, switch backends or drop request fields.
 
+**Number formats are the user's choice.** The user names the format of each part of a model: weights, experts, keys, values, output head, drafter, encoders. The engine loads exactly that or refuses with the reason. It never picks, changes or implies a format, and the number of slots or cards, the context and free memory never alter one. A part nobody named has one fixed, documented default: the format stored in the checkpoint, and BF16 for the K/V cache. The engine may still choose what leaves the arithmetic alone, such as order, tile width and chaining. The state per family is in `gaudium/src/engine/load_formats.rs`, remaining violations in #1203.
+
+**The user can set what the engine decides.** A feature with a choice that matters to the user, such as the number of draft tokens, is finished only when all three places offer it: a start option for the default, a request field, and a control on the web page. This holds for every drafter (DFlash2, DSpine, MTP, prompt lookup) and every family through one shared path. "Automatic" is one of the choices, never the only one. A value the model cannot do is refused with the allowed range. State an exception and its reason in the PR.
+
 ## 3c. When model support is complete
 
-Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. Implement and test each identified gain before moving on, or record the evidence for rejecting it. For blocked work, record the blocker, owner and next check in its issue and link the follow-up PR. Review the coverage matrix for every affected consumer before declaring a migration complete. **A clear refusal proves error handling only. Missing implementations remain incomplete.**
+Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. Implement and test each identified gain before moving on, or record the evidence for rejecting it. For blocked work, record the blocker, owner and next check in its issue and link the follow-up PR. Review the coverage matrix for every affected consumer before declaring a migration complete. **A clear refusal proves error handling only. Missing implementations remain incomplete.** A family with an applicable feature or format still missing may be merged, but its PR, the README and the docs call it **incomplete** and name the open issues.
 
 For each family and backend, record implementation status and test evidence separately. Use **implemented**, **missing** or **inapplicable** with a reason. For implemented cells show **untested**, **host-tested** or **card-qualified** and the exact configurations exercised. Skips and mock output cannot qualify a card path.
 
@@ -159,6 +163,7 @@ For each family and backend, record implementation status and test evidence sepa
 | Precision | BF16, FP8 conversion, native FP8 checkpoints, hybrid dense/expert MoE, low-bit weights, KV, recurrent state, readout and drafter formats. Check loaded formats and memory accounting. |
 | Routing | CLI and HTTP, one and multiple lanes, long-context single-lane batch routes, two aliases of one checkpoint, worker round trips with nondefault settings. |
 | Generation | K=0 and compatible drafters, greedy and seeded sampling, bias, penalties, constrained output, logprobs, streaming, cancellation and recovery. Verify tokens and returned data. |
+| Control | Draft length, sampling, formats, context, slots and every other user choice: start option, request field and web page. Check the reported range, the refusal and that the default is unchanged. |
 | Integration | Prefix reuse, media, telemetry, context radar, observatory and mind reader. Verify visibility and isolation across requests. |
 
 Check ordinary requests for added allocations, copies, dispatch and transfers. Apply §5 before accepting a performance tradeoff.
