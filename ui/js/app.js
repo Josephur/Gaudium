@@ -76,11 +76,14 @@ function mutate(convId, fn, opts) {
   commit(r.conv || x.conv, r.messages || x.messages, opts);
 }
 
-async function openConv(id) {
+let choice = 0;   // counts the chats asked for: a chat that loads slowly must not replace a later choice
+async function openConv(id, wanted = () => true) {
+  const mine = ++choice;
   if (S().conv.id === id) { closeRailOnPhone(); return; }
   let x = cache.get(id);
   if (!x) {
     const c = S().convs.find((k) => k.id === id); const m = await db.loadTree(id);
+    if (mine !== choice || !wanted()) return;
     if (!c || !m) { toast('That chat could not be loaded.'); return; }
     x = { conv: c, messages: m }; cache.set(id, x);
   }
@@ -89,6 +92,7 @@ async function openConv(id) {
   closeRailOnPhone();
 }
 function newChat() {
+  choice++;
   const n = newConversation(); cache.set(n.conv.id, n);
   set({ conv: n.conv, messages: n.messages, saved: false, focusKey: S().focusKey + 1 });
   closeRailOnPhone();
@@ -796,10 +800,13 @@ export async function boot() {
   });
   events = api.connectEvents(onEvent, onStream);
   loadProps();
+  const before = choice;
   const list = await db.listConversations();
   set({ convs: list });
   let last = null; try { last = localStorage.getItem('gaudium-ui.last'); } catch { last = null; }
-  if (last && list.find((c) => c.id === last)) openConv(last);
+  // the last chat opens by itself only while nothing else was opened or written
+  const untouched = () => !S().saved;
+  if (before === choice && untouched() && last && list.find((c) => c.id === last)) openConv(last, untouched);
   for (const srv of S().settings.mcpServers) if (srv.enabled) mcpConnect(srv);
 }
 

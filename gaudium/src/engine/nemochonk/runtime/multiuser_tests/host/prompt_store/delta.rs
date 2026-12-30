@@ -29,6 +29,7 @@ fn turn(
             rank: ranks - 1,
             upload: false,
             cancel: Some(flag.clone()),
+            short_frame: false,
         });
     }
     let mut job = snapshot_job(flag);
