@@ -115,7 +115,9 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                 let observed = run(true, 0, &|_, p| p.spec_k = Some(0));
                 let mtp = run(true, 0, &|_, p| p.spec_k = Some(3));
                 if lanes >= 8 {
-                    let groups: Vec<_> = (0..lanes).step_by(4).map(|i| (i..i+4).collect::<Vec<_>>()).collect();
+                    let group_count = lanes.div_ceil(4).max(lanes.min(ranks));
+                    let width = lanes / group_count;
+                    let groups: Vec<_> = (0..lanes).step_by(width).map(|i| (i..i+width).collect::<Vec<_>>()).collect();
                     for (k, case) in [(0, &observed), (3, &mtp)] {
                         let waves = case.seen.waves.lock().unwrap();
                         let trace = &waves[0];
@@ -134,7 +136,7 @@ fn wide_lookup_and_mixed_depth_match_greedy_and_seeded_k0() {
                             }
                         }
                         if k == 0 {
-                            assert_eq!(trace.len(), lanes * rounds / 4);
+                            assert_eq!(trace.len(), lanes * rounds / width);
                         }
                     }
                 }
@@ -288,11 +290,13 @@ fn steady_packed_waves_sustain_four_lanes_per_command() {
                         baseline[index] = commands;
                     }
                     if lanes >= 8 {
-                        assert!(waves[..ranks].iter().flatten().all(|w| w.len() == 4), "{:?}", waves[0]);
-                        assert!(commands * 4 <= baseline[index] * lanes);
+                        let group_count = lanes.div_ceil(4).max(lanes.min(ranks));
+                        let width = lanes / group_count;
+                        assert!(waves[..ranks].iter().flatten().all(|w| w.len() == width), "{:?}", waves[0]);
+                        assert!(commands * width <= baseline[index] * lanes);
                         let batches = case.seen.draft_groups.lock().unwrap();
-                        assert!(batches.iter().all(|g| g.len() == 4));
-                        assert_eq!(batches.len() * 4, case.seen.neural.lock().unwrap().len());
+                        assert!(batches.iter().all(|g| g.len() == width));
+                        assert_eq!(batches.len() * width, case.seen.neural.lock().unwrap().len());
                         assert_eq!(!batches.is_empty(), k > 0);
                     }
                     eprintln!("steady ranks={ranks} B={lanes} K={k} sampled={sampled} target_commands={commands} peak_depth={}", case.stats.peak_wave_depth);

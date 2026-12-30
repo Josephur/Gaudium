@@ -942,9 +942,10 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_DIRECT_PROMPT_LOOKUP minimum. Its value 0 disables\n\
          \x20                       lookup. Each hit skips neural drafting. The anchor and drafts\n\
          \x20                       must fit the admitted verify rows on every stage.\n\
-         \x20                       GAUDIUM_NEMO_WAVE_PACK=0|1 (default 0) groups five or more\n\
-         \x20                       decoding lanes into stable batches of up to four. Smaller\n\
-         \x20                       multi-card sets use stage balancing and measured pacing.\n\
+         \x20                       GAUDIUM_NEMO_WAVE_PACK=0|1 (default 1 on multi-card\n\
+         \x20                       pipelines, 0 on one card) balances decoding lanes across\n\
+         \x20                       all pipeline stages into stable waves of up to four, with\n\
+         \x20                       stage balancing and measured pacing for smaller sets.\n\
          \x20                       Other values are refused before opening.\n\
          \x20                       GAUDIUM_NEMO_PACKED_STEP=0 disables automatic packed trunk steps\n\
          \x20                       (2..=4 ready lanes, <=16 rows). GAUDIUM_NEMO_BATCHED_DRAFT=0\n\
