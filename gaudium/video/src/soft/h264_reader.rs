@@ -132,7 +132,7 @@ pub(crate) struct Macroblock {
 }
 
 impl Macroblock {
-    fn new(qp: i32) -> Self {
+    pub(super) fn new(qp: i32) -> Self {
         Self {
             kind: Kind::Skipped,
             parts: [Part::default(); 16],
@@ -620,7 +620,10 @@ impl<C: Code> Reader<'_, C> {
 #[cfg(test)]
 mod tests {
     use crate::native::bits::units;
+    use crate::native::h264::tests::CAVLC_INTER;
     use crate::native::h264::{check_h264, check_within};
+    use crate::soft::Decoder;
+    use crate::MediaCodec;
     use std::time::Duration;
 
     /// 64x48, 8 pictures: P and B with 4 references, two slices each, large transform.
@@ -700,6 +703,22 @@ mod tests {
         f68d18f9dd1c53f8eeec9472c795edebe20befce01318edbc835503130fd7cea86df42e1c5dcdab230bcd857709137bd642b66b5dd4a\
         94f0f9dfa17731937978ef7a76793097d94b6d28ffa6391eae89bf7729";
 
+    /// 64x48, 7 pictures: B whose blocks take their references from another picture, one slice each.
+    const TEMPORAL: &str = "\
+        000000016764000aacd9447b011000000300100000030100f12259600000000168ebe0c4b22c000001658884017fd427d01d0e4b1f08\
+        6ef7299c8e6ba03eabf03d5401953782d933b2633bf07d610d4b0a366b2ec22947a34b7e213fbe9518ea148f538db07c7cb0dbf27462\
+        f1d3bb1c37fdea1db3dd6ff97ffd08d51c1f9a720975522f8beeacff01c4d08b802c77d37b5d2e2fc6f988be681a1f010ffd46be7689\
+        f6aaf925e0fed475c9dd5eea727393bc9783ffa3aa92fea96c54ee10b6e66bb01e8c6097bc5043296d9fb7fdb4f6410a872d627d800f\
+        72c50913749d7bf390e1e3d6cc9f6af429d392c78194242eff206a9bf5aed980d465334e350f8df99382957e7ce7a9da9a27dfe990f2\
+        9ad1c00b97c1d4795162e91fcbf49deb1ac06515e4bbd575881f54e212d88791897a887e8eaac6786b78654b9bac957c543a1b965436\
+        85869cd25d44fd3496cca988c1b47245d01777a77901dfa8d37f97ae32aeeceb835738ccdf1f48acbee8d96dafdbe2b1fa67a121bc56\
+        cea003c648da8584864cb8f3d0b50f8c7d5b9b21695ef882bdca0da726527e853d30daa1f857f70fd55138d087a486cbd3400dbe9604\
+        6e38fb48b004a129dbfbafb0d0009abdf15eb6c5ab7f425d987b8a3ef8b63e49a62d07dd90c1c665cc12f28a66124849216a49c7ab85\
+        ce3057b660979c99a82bf0e5202d959137ad99c26a4ae9f3fb1d5cc1f7b1a44adfe95653d7fd4fb778ee0b0c6e9d61a45bce7a09eb7b\
+        e3571dd1387fe100000001419a246c447fe7bff39c2870c0b024e37d7828a0417067b000000001419e423888fff5926340f83fe2eabb\
+        00000001019e6134477ffa2a1c304200000001019e636a477fab8100000001419a6649a84168994c14f1dff7900c2ee100000001019e\
+        852a477fab81";
+
     fn packets(hex: &str) -> Vec<Vec<u8>> {
         let b: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
         let mut all: Vec<Vec<u8>> = vec![Vec::new()];
@@ -718,7 +737,7 @@ mod tests {
 
     #[test]
     fn good_slices_are_read_to_their_last_bit() {
-        for (hex, n) in [(INTER, 8), (DEEP, 8), (RAW, 1)] {
+        for (hex, n) in [(INTER, 8), (DEEP, 8), (TEMPORAL, 7), (RAW, 1)] {
             assert_eq!(check_h264(&packets(hex)), Ok(n));
         }
     }
@@ -759,6 +778,94 @@ mod tests {
             let mut p = good.clone();
             p[1] = order.iter().flat_map(|&i| [&[0, 0, 1][..], u[i]].concat()).collect();
             assert!(check_h264(&p).is_err(), "{order:?}");
+        }
+    }
+
+    /// Every slice that is left is whole, but the pictures after a lost reference do not fit.
+    #[test]
+    fn a_lost_reference_picture_is_noticed() {
+        for hex in [INTER, DEEP, TEMPORAL] {
+            let good = packets(hex);
+            for k in 0..good.len() - 1 {
+                let mut p = good.clone();
+                let lost = p.remove(k);
+                let reference = units(&lost).iter().any(|u| matches!(u[0] & 31, 1 | 5) && u[0] & 0x60 != 0);
+                // (without one that is no reference, the stream is a legal one)
+                assert_eq!(check_h264(&p).is_err(), reference, "picture {k}");
+            }
+        }
+    }
+
+    /// One changed bit in a repeated parameter set says CAVLC: the slices after it are still read.
+    #[test]
+    fn a_stream_does_not_leave_cabac_unread() {
+        // The key frame twice: the headers of its slices can be read in both ways.
+        let first = packets(INTER).swap_remove(0);
+        let at = first.windows(3).position(|w| w == [1, 0x68, 0xe9]).unwrap() + 2;
+        let mut second = first.clone();
+        // (the numbers of both sets, then the bit)
+        second[at] ^= 0x20;
+        assert_eq!(check_h264(&[first.clone(), first.clone()]), Ok(2));
+        assert_eq!(check_h264(&[second.clone()]), Ok(1));
+        assert!(check_h264(&[first, second]).unwrap_err().starts_with("picture 1"));
+    }
+
+    /// One changed bit in a slice header, and every list is still full. Only the blocks show that a
+    /// picture is missing, some of them through the references of another picture. The decoder, which
+    /// finds the vectors as well, ends at the same picture; whatever passes here it decodes.
+    #[test]
+    fn a_block_without_its_picture_is_refused_where_the_decoder_ends() {
+        let decode = |p: &[Vec<u8>]| {
+            let mut d = Decoder::new(MediaCodec::H264, (4096, 4096)).unwrap();
+            p.iter().enumerate().try_for_each(|(n, p)| d.picture(p, true).map(|_| ()).map_err(|e| format!("picture {n}: {e}")))
+        };
+        let good = packets(TEMPORAL);
+        let mut passed = 0;
+        for k in 1..good.len() {
+            for bit in 0..8 * good[k].len().min(16) {
+                let mut p = good.clone();
+                p[k][bit / 8] ^= 0x80 >> (bit % 8);
+                let checked = check_h264(&p);
+                if let Some((_, _, ends)) = [(1, 52, 6), (2, 51, 3), (2, 52, 6), (3, 51, 3), (5, 51, 6)].iter().find(|f| (f.0, f.1) == (k, bit)) {
+                    let e = format!("picture {ends}: a picture that is needed for a later one is missing");
+                    assert_eq!((checked.as_ref(), decode(&p).as_ref()), (Err(&e), Err(&e)), "picture {k}, bit {bit}");
+                }
+                if checked.is_ok() {
+                    assert_eq!(decode(&p), Ok(()), "picture {k}, bit {bit}");
+                    passed += 1;
+                }
+            }
+        }
+        assert!(passed > 5, "{passed}");
+    }
+
+    /// Both ways to write slices in one file, each from a key frame on.
+    #[test]
+    fn a_stream_may_change_between_cavlc_and_cabac() {
+        let (cavlc, cabac) = (packets(CAVLC_INTER), packets(INTER));
+        assert_eq!(check_h264(&[&cavlc[..], &cabac].concat()), Ok(16));
+        assert_eq!(check_h264(&[&cabac[..], &cavlc, &cabac].concat()), Ok(24));
+    }
+
+    /// A set for CABAC that no slice uses: from there on the CAVLC slices are read to their end, too.
+    #[test]
+    fn cavlc_slices_are_read_behind_a_set_for_cabac() {
+        let good = packets(CAVLC_INTER);
+        // Set 1 of sequence 0, then the bit for CABAC.
+        let set = [0, 0, 0, 1, 0x68, 0x5b, 0x8e, 0x20];
+        for k in 0..good.len() {
+            let mut p = good.clone();
+            p[k].splice(0..0, set);
+            assert_eq!(check_h264(&p), Ok(good.len()), "set before picture {k}");
+            // (the last slices of the others are shorter than what is read of a header)
+            for at in [0, 1, 2, 4, 7] {
+                let (mut cut, mut plain) = (p.clone(), good.clone());
+                for p in [&mut cut[at], &mut plain[at]] {
+                    p.truncate(p.len() - 1);
+                }
+                assert_eq!(check_h264(&plain), Ok(good.len()), "picture {at}");
+                assert_eq!(check_h264(&cut).is_err(), at >= k, "set before picture {k}, picture {at} cut");
+            }
         }
     }
 

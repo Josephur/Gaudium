@@ -14,6 +14,7 @@ use super::regs::{self, base, h264 as f, Regs};
 use super::{Coded, Host, Look};
 use crate::mp4::Mp4VideoTrack;
 use crate::soft::h264_reader::{self, Rules, Start, ZIGZAG_4X4};
+use crate::soft::h264_vectors::{Lists, Taken};
 use crate::Colour;
 
 /// Context start values, picture order of 16 references and the current picture, scaling matrices.
@@ -372,7 +373,7 @@ fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
         }
         let sps = sets.of(&h)?;
         let poc = dpb.start(sps, &h)?;
-        check_slices(&slices, &sets, &dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
+        dpb.taken = check_slices(&slices, &sets, &dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
         dpb.finish(sps, &h, poc, ());
     }
     Ok(())
@@ -611,14 +612,15 @@ pub(crate) fn rules(s: &Sps, p: &Pps, until: Instant) -> Rules {
 }
 
 /// Looks at every slice of a picture before a core gets it. The slices must agree on what the core is
-/// told once for the whole picture, and the references that they name must be there. CABAC slices are
-/// also read to their end: see [`h264_reader`].
-// TODO(proof #1217): a core never gets a slice that names a missing reference, or a CABAC
-// slice that this did not read to its end.
-fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
+/// told once for the whole picture, and the references that they name must be there. The slices of
+/// a stream with CABAC are also read to their end (see [`h264_reader`]), and so are the references of
+/// each macroblock. Returns the pictures that they take from, which stays empty for other streams.
+// TODO(proof #1217): a core never gets a slice that names a missing reference, or one of a
+// stream with CABAC that this did not read to its end or that takes from a picture not there.
+fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<Taken, String> {
     let p = sets.pps[first.pps].as_ref().ok_or("missing PPS")?;
     let s = sets.sps[p.sps].as_ref().ok_or("missing SPS")?;
-    if p.cabac && sent.len() > MB_BYTES * (s.width_mbs * s.height_mbs) as usize + 4096 {
+    if sets.cabac && sent.len() > MB_BYTES * (s.width_mbs * s.height_mbs) as usize + 4096 {
         return Err("damaged H.264: more data than a picture can have".into());
     }
     let units = units(sent);
@@ -630,12 +632,13 @@ fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order:
 }
 
 /// [`check`] for the slices of a picture as units.
-fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps }: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
+fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps, cabac }: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<Taken, String> {
     let p = pps[first.pps].as_ref().ok_or("missing PPS")?;
     let s = sps[p.sps].as_ref().ok_or("missing SPS")?;
     let rules = rules(s, p, Instant::now() + limit);
     let all = rules.width_mbs * rules.height_mbs;
     dpb.check_marking(s, first, order)?;
+    let mut taken = if *cabac { Taken::new(rules.width_mbs, rules.height_mbs) } else { Taken::default() };
     let mut next = 0;
     for u in units {
         let h = Slice::read(u, sps, pps)?;
@@ -645,7 +648,7 @@ fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps }: &Sets, dpb: &Dpb<F
         }
         dpb.check_references(s, &h, order)?;
         let at = h.start.first_mb;
-        if !p.cabac {
+        if !*cabac {
             // (without its data nobody knows where the slice before ends)
             if at < next || next == 0 && at > 0 || at >= all {
                 return Err("damaged H.264: a slice is missing or out of order".into());
@@ -656,12 +659,13 @@ fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps }: &Sets, dpb: &Dpb<F
         if at != next {
             return Err("damaged H.264: a slice is missing".into());
         }
-        next = h264_reader::slice(&payload(&u[1..])?, &rules, &h.start, |_, _| Ok(()))?;
+        let lists = dpb.taken_from(s, &h, order);
+        next = h264_reader::slice(&payload(&u[1..])?, &rules, &h.start, |at, mb| Ok(taken.add(&lists, at, mb)?))?;
     }
-    if p.cabac && next != all {
+    if *cabac && next != all {
         return Err("damaged H.264: the picture is not complete".into());
     }
-    Ok(())
+    Ok(taken)
 }
 
 const MISSING: &str = "a picture that is needed for a later one is missing";
@@ -673,6 +677,10 @@ pub(crate) struct Ref<F> {
     pub frame_num: u32,
     pub long: Option<u32>,
     pub poc: [i32; 2],
+    /// Counts the pictures from 1.
+    id: u32,
+    /// The pictures that it takes from, by `id`, if [`check`] looked.
+    taken: Arc<Taken>,
 }
 
 /// The reference pictures, each in a fixed slot until it is dropped, and the counters that picture
@@ -686,6 +694,9 @@ pub(crate) struct Dpb<F> {
     prev_poc_msb: i32,
     prev_poc_lsb: i32,
     prev_reset: bool,
+    pictures: u32,
+    /// What [`check`] says about the picture that [`Self::finish`] gets next.
+    taken: Taken,
 }
 
 impl<F: Clone> Dpb<F> {
@@ -698,6 +709,8 @@ impl<F: Clone> Dpb<F> {
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
             prev_reset: false,
+            pictures: 0,
+            taken: Taken::default(),
         }
     }
 
@@ -894,6 +907,17 @@ impl<F: Clone> Dpb<F> {
         Ok(())
     }
 
+    /// The lists of a slice, by the numbers of the pictures.
+    fn taken_from(&self, s: &Sps, h: &Slice, order: i32) -> Lists {
+        let lists = self.named(s, h, order).map(|l| l.iter().map(|i| i.and_then(|i| self.slots[i].as_ref())).collect::<Vec<_>>());
+        Lists {
+            other: lists[1].first().copied().flatten().map(|r| r.taken.clone()),
+            of: lists.map(|l| l.iter().map(|r| r.map_or(0, |r| r.id)).collect()),
+            spatial: h.spatial,
+            first_mb: h.start.first_mb,
+        }
+    }
+
     /// Refuses a picture that marks one that is not there, keeps more than the stream may, or has the
     /// place of another one in the order of showing.
     // TODO(proof #1217): after a picture that passes at most `max_refs` pictures are held.
@@ -981,13 +1005,15 @@ impl<F: Clone> Dpb<F> {
             frame_num = 0;
             (self.prev_poc_msb, self.prev_poc_lsb) = (0, poc[0]);
         }
+        let taken = Arc::new(std::mem::take(&mut self.taken));
         self.prev_reset = reset;
         self.prev_frame_num = frame_num;
         if h.reference {
             self.prev_ref_frame_num = frame_num;
             self.slide(SLOTS, frame_num, max);
+            self.pictures += 1;
             if s.max_refs > 0 {
-                self.put(Ref { frame, frame_num, long, poc });
+                self.put(Ref { frame, frame_num, long, poc, id: self.pictures, taken });
             }
         }
         reset
@@ -1012,7 +1038,7 @@ pub(crate) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize
         let sps = s.of(&h)?;
         let poc = dpb.start(sps, &h).map_err(|e| format!("picture {n}: {e}"))?;
         let sent: Vec<u8> = slices.iter().flat_map(|u| [&[0, 0, 0, 1][..], u].concat()).collect();
-        check(&sent, &s, &dpb, &h, poc[0].min(poc[1]), limit).map_err(|e| format!("picture {n}: {e}"))?;
+        dpb.taken = check(&sent, &s, &dpb, &h, poc[0].min(poc[1]), limit).map_err(|e| format!("picture {n}: {e}"))?;
         dpb.finish(sps, &h, poc, ());
         n += 1;
     }
@@ -1023,11 +1049,15 @@ pub(crate) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize
 pub(crate) struct Sets {
     pub sps: Vec<Option<Sps>>,
     pub pps: Vec<Option<Pps>>,
+    /// Whether any set so far was for CABAC: one changed bit can make a later one say CAVLC. The slices
+    /// before that set were not read, so a block that takes its reference from one of their pictures is
+    /// refused.
+    cabac: bool,
 }
 
 impl Sets {
     pub fn new() -> Self {
-        Self { sps: vec![None; 32], pps: vec![None; 256] }
+        Self { sps: vec![None; 32], pps: vec![None; 256], cabac: false }
     }
 
     /// Reads the parameter sets of one access unit, and returns its first slice header and slices.
@@ -1052,6 +1082,7 @@ impl Sets {
                 }
                 8 => {
                     let (id, p) = Pps::read(&mut Bits::new(&u[1..], usize::MAX), &self.sps)?;
+                    self.cabac |= p.cabac;
                     self.pps[id] = Some(p);
                 }
                 2..=4 => return Err("H.264 with data partitions".into()),
@@ -1111,7 +1142,7 @@ impl Stream {
         }
         let stream = host.stream(slices.iter().copied())?;
         // What is read here is the copy that the core gets.
-        check(&host.sent()[..stream.len()], &self.sets, &self.dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
+        self.dpb.taken = check(&host.sent()[..stream.len()], &self.sets, &self.dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
         let tables = write_tables(host.tables(TABLE_BYTES)?, &sps, &pps, &self.dpb, poc)?;
         let win = sps.window()?;
         let mut r = self.regs(&sps, &pps, &h, poc, &out, stream, tables)?;
@@ -1249,7 +1280,7 @@ fn write_tables(to: &mut DmaBuf, s: &Sps, p: &Pps, dpb: &Dpb<Arc<Frame>>, poc: [
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1385,6 +1416,9 @@ mod tests {
         assert_eq!(d.named(&s, &with(&[(0, 0), (0, 6)]), 6)[0].len(), 1);
         assert!(d.check_references(&s, &with(&[(0, 0), (0, 6)]), 6).is_err());
 
+        // The lists by the numbers of the pictures, the last one first.
+        assert_eq!(d.taken_from(&s, &Slice { start: Start { refs: [3, 0], ..slice(3, 6).start }, ..slice(3, 6) }, 6).of, [vec![3, 2, 1], vec![]]);
+
         // Marking: only pictures that are there, and no more kept than the stream may.
         let marking = |ops: &[(u32, u32, u32)], order| {
             d.check_marking(&s, &Slice { marking: Marking { long_idr: false, adaptive: Some(ops.to_vec()) }, ..slice(3, 6) }, order)
@@ -1400,7 +1434,7 @@ mod tests {
 
     /// 64x48, 8 pictures in CAVLC: P and B with up to 4 references, changed lists and marking, two
     /// slices each.
-    const CAVLC_INTER: &str = "\
+    pub(crate) const CAVLC_INTER: &str = "\
         000000016764000aacd9447b011000000300100000030100f12259600000000168c938212c8b000001658884017a2111500604712f0e\
         0003dfe004bd271e57da07482643229fc8fa097a5c7abecc41873ad23be9331647bd73d0ae8de9e5964e3ce29530e9d9ed7f3628767b\
         42023312070140c00ce69c263c6ecf992f671f9e05f920dc20f774057ad6e14a64414572135b7a71d4a115011fdd87f0595c322bfa3e\
