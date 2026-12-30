@@ -362,6 +362,10 @@ Usage:
                                             accessibility, NIC pcs_link_toggles, and host
                                             sysctl/THP summary; respects --no-comm-layer).
                                             Exit 0 clean, 2 warnings, 1 blocked
+  gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card
+                                            with the compiled kernels, checked bit for bit
+                                            against the host (docs/host-tuning.md). Needs no
+                                            model. Exit 1 also when it fails
   gaudium --nic-selftest <image>
                                             Check the engine's firmware on the card's NIC
                                             cores against the engine's own model of it, at
