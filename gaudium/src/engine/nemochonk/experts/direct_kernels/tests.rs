@@ -238,13 +238,13 @@ fn replay_v2_split_2row_workers(
             }
             let mut my_begin = 0u32;
             let mut my_end = None;
-            if h_shift >= 4
+            if h_shift >= 5
                 && off1 == 0
-                && sz1 >= n_blk
                 && n_slots_used > 0
                 && n_slots_used <= MAX_SPLIT_SLOTS
                 && (n_slots_used << h_shift) == m_out
                 && n_slots_used <= n_slots
+                && sz1 >= n_blk
             {
                 let mut total_active = 0u32;
                 let mut clamped = Vec::with_capacity(n_slots_used as usize);
@@ -387,17 +387,19 @@ fn v2_split_2row_contract_and_partition_cover_every_active_row_including_issue_1
     check_case("max-g-stride-worst-rem-single", 256, 6, 65_535, [65_535, 3, 1, 1, 1], &worst_rem);
     check_case("max-g-stride-worst-rem-24cores", 256, 6, 65_535, [2_731, 3, 1, 1, 1], &worst_rem);
 
-    // 3. Ordinary served interleaved-24 paths across T=1..4096 (including H=16 boundary at T=9,
-    //    4K wide tiles with n_slots=1,266, all-zero active rows, and >2,048 slots direct fallback).
+    // 3. Ordinary served interleaved-24 paths across T=1..4096 (including wider verify/inline
+    //    MTP T=9..16 direct path at H=16, H=32 balancing boundary at T=17, 4K wide tiles with
+    //    n_slots=1,266, all-zero active rows, and >2,048 slots direct fallback).
     for &(label, h_shift, n_slots) in &[
         ("served-t1-h1", 0u32, 6u32),
         ("served-t4-h4", 2, 24),
         ("served-t8-h8", 3, 48),
-        ("served-t9-h16-boundary", 4, 96),
+        ("served-t9-t16-h16-direct", 4, 96),
+        ("served-t17-h32-boundary", 5, 102),
         ("served-t1024-h32", 5, 704),
         ("served-t4096-h32", 5, 1_266),
         ("served-max-2048-h64", 6, 2_048),
-        ("fallback-2049-slots-h16", 4, 2_049),
+        ("fallback-2049-slots-h32", 5, 2_049),
     ] {
         let h = 1u32 << h_shift;
         let used: Vec<u32> = (0..n_slots).map(|s| (s * 7 + 3) % (h + 1)).collect();
@@ -405,6 +407,6 @@ fn v2_split_2row_contract_and_partition_cover_every_active_row_including_issue_1
         check_case(label, 1024, h_shift, g, sp.box_size, &used);
     }
     let zeros_96 = vec![0u32; 96];
-    let (g0, sp0) = space_interleaved_24(96 * 16).unwrap();
-    check_case("served-empty-active", 1024, 4, g0, sp0.box_size, &zeros_96);
+    let (g0, sp0) = space_interleaved_24(96 * 32).unwrap();
+    check_case("served-empty-active", 1024, 5, g0, sp0.box_size, &zeros_96);
 }

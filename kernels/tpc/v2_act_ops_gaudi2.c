@@ -290,49 +290,52 @@ void main(tensor z_bf16, tensor row_map, tensor slot_meta, tensor a_fp8, tensor 
     if (h_shift < 0 || h_shift > 6 || g_stride <= 0) return;
     const int H = 1 << h_shift;
     const int h_mask = H - 1;
-    const int n_blk = (M_out - 1) / g_stride + 1;
     const int n_slots_used = M_out >> h_shift;
 
-    // Exact active-row load balancing across all g_stride cores for H >= 16 (h_shift >= 4, starting
-    // at T = 9, covering prefill and wider verify/inline MTP T = 9..=16), eliminating gcd(24, H)
-    // core skew while keeping T = 1..=8 (h_shift <= 3) on the zero-scan direct path.
+    // Exact active-row load balancing across all g_stride cores for prefill tiles (H >= 32,
+    // h_shift >= 5, starting at T = 17), eliminating gcd(24, H) core skew while keeping all
+    // decode, MTP verify, and wider inline MTP widths (T = 1..=16, h_shift <= 4) on the
+    // zero-scan, zero-division direct path.
     int my_begin = 0, my_end = -1;
-    if (h_shift >= 4 && off[1] == 0 && sz[1] >= n_blk && n_slots_used > 0 && n_slots_used <= MAX_SPLIT_SLOTS
+    if (h_shift >= 5 && off[1] == 0 && n_slots_used > 0 && n_slots_used <= MAX_SPLIT_SLOTS
         && (n_slots_used << h_shift) == M_out && n_slots_used <= n_slots)
     {
-        int total_active = 0;
-        int sc = 0;
+        const int n_blk = (M_out - 1) / g_stride + 1;
+        if (sz[1] >= n_blk) {
+            int total_active = 0;
+            int sc = 0;
 #pragma nounroll
-        for (; sc + 3 < n_slots_used; sc += 4) {
-            const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-            const int u1 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 1, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-            const int u2 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 2, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-            const int u3 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 3, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-            SPLIT_SLOT_USED[sc] = u0; SPLIT_SLOT_USED[sc + 1] = u1;
-            SPLIT_SLOT_USED[sc + 2] = u2; SPLIT_SLOT_USED[sc + 3] = u3;
-            total_active += (u0 + u1) + (u2 + u3);
+            for (; sc + 3 < n_slots_used; sc += 4) {
+                const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+                const int u1 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 1, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+                const int u2 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 2, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+                const int u3 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc + 3, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+                SPLIT_SLOT_USED[sc] = u0; SPLIT_SLOT_USED[sc + 1] = u1;
+                SPLIT_SLOT_USED[sc + 2] = u2; SPLIT_SLOT_USED[sc + 3] = u3;
+                total_active += (u0 + u1) + (u2 + u3);
+            }
+            for (; sc < n_slots_used; ++sc) {
+                const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
+                SPLIT_SLOT_USED[sc] = u0;
+                total_active += u0;
+            }
+            if (total_active == 0) return;
+            const int lane_lo = s_i32_max(off[0], 0);
+            const int lane_hi = s_i32_min(off[0] + sz[0], g_stride);
+            if (lane_lo >= lane_hi) return;
+            // Overflow-free exact floor(A * c / G) = q * c + (r * c) / G where A = q * G + r:
+            // for 1 <= G <= 65535 and 0 <= c <= G, r * c <= 65534 * 65535 < UINT32_MAX, and q * c <= A <= 131072.
+            // TODO(proof #1217): q*c + (r*c)/G equals floor(A*c/G) without u32 overflow and partitions [0, A) exactly once.
+            const unsigned u_act = (unsigned)total_active;
+            const unsigned u_g = (unsigned)g_stride;
+            const unsigned u_q = u_act / u_g;
+            const unsigned u_r = u_act - u_q * u_g;
+            const unsigned u_lo = (unsigned)lane_lo;
+            const unsigned u_hi = (unsigned)lane_hi;
+            my_begin = (int)(u_q * u_lo + (u_r * u_lo) / u_g);
+            my_end = (int)(u_q * u_hi + (u_r * u_hi) / u_g);
+            if (my_begin >= my_end) return;
         }
-        for (; sc < n_slots_used; ++sc) {
-            const int u0 = s_i32_min((int)(((unsigned)s_i32_ld_g(gen_addr(((int5){3, sc, 0, 0, 0}), slot_meta))) & 0x7Fu), H);
-            SPLIT_SLOT_USED[sc] = u0;
-            total_active += u0;
-        }
-        if (total_active == 0) return;
-        const int lane_lo = s_i32_max(off[0], 0);
-        const int lane_hi = s_i32_min(off[0] + sz[0], g_stride);
-        if (lane_lo >= lane_hi) return;
-        // Overflow-free exact floor(A * c / G) = q * c + (r * c) / G where A = q * G + r:
-        // for 1 <= G <= 65535 and 0 <= c <= G, r * c <= 65534 * 65535 < UINT32_MAX, and q * c <= A <= 131072.
-        // TODO(proof #1217): q*c + (r*c)/G equals floor(A*c/G) without u32 overflow and partitions [0, A) exactly once.
-        const unsigned u_act = (unsigned)total_active;
-        const unsigned u_g = (unsigned)g_stride;
-        const unsigned u_q = u_act / u_g;
-        const unsigned u_r = u_act - u_q * u_g;
-        const unsigned u_lo = (unsigned)lane_lo;
-        const unsigned u_hi = (unsigned)lane_hi;
-        my_begin = (int)(u_q * u_lo + (u_r * u_lo) / u_g);
-        my_end = (int)(u_q * u_hi + (u_r * u_hi) / u_g);
-        if (my_begin >= my_end) return;
     }
 
     int cur_s = 0, cur_r_base = 0, cur_prefix = 0, cur_j = 0, cur_to = 0;
