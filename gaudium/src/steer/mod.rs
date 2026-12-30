@@ -709,12 +709,12 @@ pub fn apply_status_for(family: ModelFamily) -> ApplyStatus {
 pub fn apply_status_for_direct(engine: crate::engine::option_support::DirectEngine) -> ApplyStatus {
     use crate::engine::option_support::DirectEngine::*;
     match engine {
-        Qwen3 => apply_status_for(ModelFamily::Qwen3, true),
-        Gemma4 => apply_status_for(ModelFamily::Gemma4, true),
-        MuseGlimmer => apply_status_for(ModelFamily::MuseGlimmer, true),
-        Qwen4 => apply_status_for(ModelFamily::Qwen4Moe, true),
-        Inkling2 => apply_status_for(ModelFamily::Inkling2, true),
-        NemoChonk => apply_status_for(ModelFamily::NemoChonk, true),
+        Qwen3 => apply_status_for(ModelFamily::Qwen3),
+        Gemma4 => apply_status_for(ModelFamily::Gemma4),
+        MuseGlimmer => apply_status_for(ModelFamily::MuseGlimmer),
+        Qwen4 => apply_status_for(ModelFamily::Qwen4Moe),
+        Inkling2 => apply_status_for(ModelFamily::Inkling2),
+        NemoChonk => apply_status_for(ModelFamily::NemoChonk),
         Qwen3Embed => ApplyStatus {
             wired: false,
             why: "embeddings do not run steering",

@@ -193,7 +193,7 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
-/// `apply_status_for_direct` must match `apply_status_for(family, true)` for every Direct generation
+/// `apply_status_for_direct` must match `apply_status_for(family)` for every Direct generation
 /// family so CLI admission, multi-model servers, and `/props` cannot disagree.
 #[test]
 fn direct_engine_steer_status_matches_apply_status_for() {
@@ -208,7 +208,7 @@ fn direct_engine_steer_status_matches_apply_status_for() {
         (DirectEngine::NemoChonk, ModelFamily::NemoChonk),
     ] {
         let a = apply_status_for_direct(engine);
-        let b = apply_status_for(family, true);
+        let b = apply_status_for(family);
         assert_eq!(a.wired, b.wired, "{engine:?} vs {family:?}");
         assert_eq!(a.why, b.why, "{engine:?} vs {family:?}");
     }
