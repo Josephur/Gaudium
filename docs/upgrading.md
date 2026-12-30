@@ -60,7 +60,7 @@ server with two or more models is less strict: see [below the table](#good-to-kn
 | `--busy-wait N` | Leave it out. |
 | `--build-cache`, `--build-cache-chunks`, `--build-cache-only`, `--prepare-recipes` | Leave them out. Nothing is compiled at a start. |
 | `--trim-cache`, `--cache-max-gb`, `--cache-keep-days`, `--cache-trim-every` | Leave them out and [delete the old recipes](#files-that-stay-and-files-that-do-not) by hand. |
-| `--circuit-breaker` and its settings | A server watches for repeated text by itself: [`--loop-guard`](server.md#79-the-repetition-guard---loop-guard). For `--generate`, limit the reply with `--max-new`. |
+| `--circuit-breaker` and its settings | Leave them out. A server watches for repeated text by itself: [`--loop-guard`](server.md#79-the-repetition-guard---loop-guard). For `--generate`, limit the reply with `--max-new`. |
 | `--check-placement`, `--mme-buckets-v2`, `--q4-step-prefill`, `--prefill-warm`, `--request-reset` | Leave them out. |
 | `--prefill` with its tuning words, `--draft-vocab`, `--draft-ring`, `--vision-gelu-bf16` | Leave them out. |
 | `--profile-steps` | Qwen4 with `--generate` still takes it. Elsewhere leave it out: [Rapid](rapid.md) measures the steps of a Direct engine. |

@@ -165,7 +165,6 @@ fn assert_models(label: &str, family: ModelFamily, spec: &ModelSpec, models: &[i
         assert!(m.units > 0 && !m.attention_units.is_empty(), "{label}: no units");
         let radar = m.default_radar_unit.unwrap_or_else(|| panic!("{label}: no radar unit"));
         assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
-        assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
         assert_eq!(m.unit, Unit::Layer, "{label}: a trunk step is a layer");
         assert_names_parse(label, &m);
     }
@@ -209,7 +208,6 @@ fn assert_described_inkling2(label: &str, spec: &ModelSpec) {
         assert_eq!(m.unit, Unit::Application, "{label}: a looped trunk's step is an application");
         let radar = m.default_radar_unit.unwrap_or_else(|| panic!("{label}: no radar unit"));
         assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
-        assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
         assert_eq!(m.kv_dtype, if kv_fp8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 });
         assert_names_parse(label, &m);
     }

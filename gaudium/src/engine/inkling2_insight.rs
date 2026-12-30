@@ -69,7 +69,7 @@ mod tests {
         // the global applications: layers 5, 11, 17, 23 of the stack, the looped span's three passes
         assert_eq!(m.attention_units, vec![5, 11, 17, 23, 29, 35, 41, 47]);
         assert_eq!(m.default_radar_unit, Some(35));
-        assert_eq!((m.nkv, m.gq, m.dh, m.hidden_stride, m.watchdog_unit), (8, 3, 128, 2 * 2304, 47));
+        assert_eq!((m.nkv, m.gq, m.dh, m.hidden_stride), (8, 3, 128, 2 * 2304));
         assert_eq!(m.kv_dtype, KvDtype::KvBf16);
         assert_eq!(m.tensor_name(35, crate::nic::options::TapKind::Query), "A35_qb");
     }

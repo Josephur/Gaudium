@@ -84,7 +84,6 @@ mod tests {
         assert_eq!((m.hidden, m.hidden_stride), (8192, 2 * 8192));
         assert_eq!(tapl::hidden_width(&spec), m.hidden);
         assert!(m.hidden <= crate::nic::layout::MAX_HIDDEN);
-        assert_eq!(m.watchdog_unit, 39);
         assert_eq!((m.hidden_name)(39), "L39_R_out");
         assert_eq!((m.query_name)(31), "L31_qb");
         assert_eq!((m.kcache_name)(31), "L31_kcache");

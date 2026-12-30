@@ -67,7 +67,7 @@ pub struct TapModel {
     /// Elements of one hidden row, and bytes from one row of a unit's output to the next.
     pub hidden: u64,
     pub hidden_stride: u64,
-    /// Whether the output rows are BF16 (what the probes and the watchdog read).
+    /// Whether the output rows are BF16 (what the probes read).
     pub hidden_bf16: bool,
     /// Units whose query block and key cache the radar may read.
     pub attention_units: Vec<u64>,
@@ -81,8 +81,6 @@ pub struct TapModel {
     pub kv_chunk: u64,
     /// The unit the radar reads when none is named.
     pub default_radar_unit: Option<u64>,
-    /// The unit whose output rows the watchdog scans (the hidden state the head reads).
-    pub watchdog_unit: u64,
     /// Names of a unit's output rows, query block and key cache in the engine's buffer maps.
     pub hidden_name: fn(u64) -> String,
     pub query_name: fn(u64) -> String,
@@ -115,9 +113,6 @@ impl TapModel {
     pub fn check(&self) -> Result<(), String> {
         if let Some(u) = self.attention_units.iter().find(|&&u| u >= self.units) {
             return Err(format!("{}: attention {} {u} past the trunk", self.family, self.unit.word()));
-        }
-        if self.watchdog_unit >= self.units {
-            return Err(format!("{}: the watchdog's {} past the trunk", self.family, self.unit.word()));
         }
         Ok(())
     }

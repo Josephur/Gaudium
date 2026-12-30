@@ -34,6 +34,7 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_IK_AMAX_BF16", GRAPH),
     ("GAUDIUM_G4_NORM", GRAPH),
     ("GAUDIUM_REQUEST_RESET", "a Direct engine clears the state a request starts from by itself"),
+    ("GAUDIUM_CIRCUIT_BREAKER_TEST_NAN", "it tested --circuit-breaker, which is retired; the logits of every request are checked for NaN and infinity"),
     ("GAUDIUM_SPEC_DEFER", "a Direct engine orders its steps by itself; there is no setting"),
 ];
 

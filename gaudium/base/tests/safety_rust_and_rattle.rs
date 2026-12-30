@@ -1,11 +1,10 @@
 //! Every safety decision that exists in Rattle (`gaudium/rattle/rt/src/safety/`) against the Rust it stands for: the
-//! functions of `gaudium_base::verified`, of `prefix_park::plan` and of `circuit_breaker`. Numbers at the limits of
+//! functions of `gaudium_base::verified` and of `prefix_park::plan`. Numbers at the limits of
 //! 64 bits and around each other, and whole runs of each state machine, compared step by step in every mode of
 //! `GAUDIUM_RATTLE`. Where Rust ends the process over a number that does not fit, Rattle says that there is none.
 // the twins `_in_rust` are functions of the snapshot: a build that generates `verified` has none
 #![cfg(all(feature = "rattle", not(feature = "rusty-bends")))]
 use gaudium_base::both::{self, Dice, Part, Same};
-use gaudium_base::circuit_breaker::{self, replay};
 use gaudium_base::prefix_park::plan::{self, SlotAsk};
 use gaudium_base::verified as v;
 use gaudium_rattle::safety::{circuit_breaker as cb, prefix_park as park, snapshot_mem as mem, snapshot_slots as slots};
@@ -262,7 +261,7 @@ fn guard_numbers(g: v::CbGuardState) -> cb::Guard {
     cb::Guard { kind, value }
 }
 
-/// The guard of a request through a run of events, the loop detector through a run of tokens, and a whole reply.
+/// The guard of a request through a run of events, and the loop detector through a run of tokens.
 fn breaker(d: &mut Dice) {
     let max = if d.below(4) == 0 { num(d) } else { d.below(5) as u64 };
     let (mut guard, mut number) = (v::CbGuardState::CbWatching(0), cb::Guard { kind: 0, value: 0 });
@@ -312,11 +311,6 @@ fn breaker(d: &mut Dice) {
         (state, number) = (next, numbers(next));
     }
 
-    let periods: Vec<u64> = (0..d.below(60)).map(|_| if d.below(9) == 0 { num(d) } else { 2 }).collect();
-    alike(|| replay::replay_in_rust(&periods, cycles, span, max), || replay::replay_in_rattle(&periods, cycles, span, max));
-
-    let row: Vec<u16> = (0..d.below(70)).map(|_| if d.below(40) == 0 { 0x7f80 | d.next() as u16 } else { d.next() as u16 & 0x7f7f }).collect();
-    alike(|| circuit_breaker::first_bad(&row).map(|(at, ..)| at), || cb::first_bad(&row));
     let (seq, cap) = (num(d), num(d));
     alike(|| v::cb_ring_slot(seq, cap), || cb::ring_slot(seq, cap));
 }
@@ -343,9 +337,6 @@ fn every_safety_decision_is_the_same_in_rust_and_in_rattle() {
         alike(|| (in_rust, v::cb_logit_ok(u64::from(bits))), || (cb::kind_of(u64::from(bits)), cb::kind_of(u64::from(bits)) == 0));
     }
     alike(plan::life_table_in_rust, park::life_table);
-    for nudges in 0..=circuit_breaker::MAX_NUDGES {
-        alike(|| replay::guard_table_in_rust(nudges), || cb::guard_table(nudges));
-    }
     for (what, seen) in REACHED.iter().zip(&SEEN) {
         let seen = seen.load(Relaxed);
         println!("{what}: {seen} times");
