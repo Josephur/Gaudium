@@ -2,7 +2,6 @@
 //! command pages are kept for, and which programs the users share.
 use crate::engine::nemochonk::cards::direct_stage::PREFILL_MIXER_CHUNK_ROWS;
 use crate::engine::nemochonk::cards::stage_loader::StageFormats;
-use crate::engine::nemochonk::experts::weights::DensePrecision;
 use crate::engine::nemochonk::experts::wide::{
     parse_prefill_slot_h, DEFAULT_PREFILL_SLOT_H, MAX_WIDE_MOE_ROWS, PREFILL_SLOT_H_ENV, V2_MAX_WIDE_MOE_ROWS,
 };
@@ -22,8 +21,6 @@ pub(crate) const LANE_TILES: [(&str, &str); 4] = [
 ];
 
 const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
-const HOIST_ENV: &str = "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS";
-const ZERO_EDMA_ENV: &str = "GAUDIUM_NEMO_PREFILL_ZERO_EDMA";
 const ADAPTIVE_ENV: &str = "GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE";
 const SHORT_TILE_ENV: &str = "GAUDIUM_NEMO_PREFILL_SHORT_TILE";
 const SHARE_LANES_ENV: &str = "GAUDIUM_NEMO_CROSS_LANE_CACHE";
@@ -36,21 +33,6 @@ pub(crate) const SHORT_TILE_ROWS: u32 = 512;
 /// The most pieces of 1,024 rows a tile has.
 pub(crate) const MAX_PIECES: usize = 8;
 
-/// Which hoisted mixers address the pieces of a tile in place, where the others copy each piece
-/// into a staging buffer and back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum ZeroEdma {
-    #[default]
-    Off,
-    /// Every kind of mixer whose pages fit.
-    All,
-    /// The recurrent mixers alone.
-    Gdp,
-    /// As `All` up to 8K, where the programs are prepared at the start; above it only what adds at
-    /// most [`super::page_budget::AUTO_LONG_CTX_PAGES`].
-    Auto,
-}
-
 /// How a tile wider than 1,024 rows runs its mixers and dense layers. The wide experts always take
 /// the whole tile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -60,8 +42,6 @@ pub(crate) enum MixerSplit {
     Off,
     /// One program of 1,024 rows that runs once for each piece.
     Loop,
-    /// The products that no row depends on another in run over the whole tile, outside the loop.
-    Hoisted(ZeroEdma),
 }
 
 impl MixerSplit {
@@ -124,13 +104,6 @@ impl TileOptions {
             Some("1") => Ok(true),
             Some(other) => Err(format!("{name} is 0 or 1, not {other:?}")),
         };
-        let direct = match word(ZERO_EDMA_ENV).map(|v| v.to_ascii_lowercase()).as_deref() {
-            None | Some("0") => ZeroEdma::Off,
-            Some("1") => ZeroEdma::All,
-            Some("gdp") => ZeroEdma::Gdp,
-            Some("auto") => ZeroEdma::Auto,
-            Some(other) => return Err(format!("{ZERO_EDMA_ENV} is 0, 1, gdp or auto, not {other:?}")),
-        };
         let pool_pages = {
             let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(|name| get(name).map(PathBuf::from));
             pool_pages(area.unwrap_or_else(|| crate::engine::direct_owner::wide_commands_of(config.as_deref(), images.as_deref())))
@@ -139,17 +112,8 @@ impl TileOptions {
         // unset: mixers in pieces, expert slots of 64 rows and the pin. A name that is set, to 0 as
         // well, keeps its meaning, and so does a load in the common area.
         let chosen = |names: &[&str]| pool_pages > POOL_PAGES && names.iter().all(|name| word(name).is_none());
-        let hoist = on(HOIST_ENV)?;
-        let pieces = on(SPLIT_ENV)? || (chosen(&[SPLIT_ENV]) && !hoist && direct == ZeroEdma::Off);
-        let split = match (pieces, hoist, direct) {
-            (true, true, direct) => MixerSplit::Hoisted(direct),
-            (_, _, direct) if direct != ZeroEdma::Off => {
-                return Err(format!("{ZERO_EDMA_ENV} needs {SPLIT_ENV}=1 and {HOIST_ENV}=1"));
-            }
-            (false, true, _) => return Err(format!("{HOIST_ENV}=1 needs {SPLIT_ENV}=1")),
-            (true, false, _) => MixerSplit::Loop,
-            (false, false, _) => MixerSplit::Off,
-        };
+        let pieces = on(SPLIT_ENV)? || chosen(&[SPLIT_ENV]);
+        let split = if pieces { MixerSplit::Loop } else { MixerSplit::Off };
         let short = match word(SHORT_TILE_ENV).as_deref() {
             None | Some("1024") => NEMOCHONK_TILE_ROWS,
             Some("512") => SHORT_TILE_ROWS,
@@ -247,10 +211,6 @@ impl TileOptions {
         if formats.checked_tiles(rows) {
             return Err(format!("{SPLIT_ENV}=1 needs FP8 experts (GAUDIUM_NEMO_MOE_V2=1), not a load all in BF16"));
         }
-        let bf16 = [formats.recurrent_mixers, formats.attention_mixers] == [DensePrecision::Bf16; 2];
-        if !bf16 && matches!(self.split, MixerSplit::Hoisted(_)) {
-            return Err(format!("{HOIST_ENV}=1 runs BF16 mixers only, not GAUDIUM_NEMO_MIXERS=fp8 or GAUDIUM_NEMO_FULL_FP8=1"));
-        }
         Ok(())
     }
 
@@ -323,11 +283,6 @@ mod tests {
             let o = with(&[(name, value)]).unwrap();
             assert_eq!((o.split, o.slot_h, o.pool_pin), want, "{name}={value}");
         }
-        assert_eq!(with(&[(SPLIT_ENV, "1"), (HOIST_ENV, "1")]).unwrap().split, MixerSplit::Hoisted(ZeroEdma::Off));
-        // A setting that needs another one is refused as in the common area, never completed.
-        assert!(with(&[(HOIST_ENV, "1")]).unwrap_err().contains(SPLIT_ENV));
-        assert!(with(&[(ZERO_EDMA_ENV, "1")]).unwrap_err().contains(SPLIT_ENV));
-        assert_eq!(with(&[(HOIST_ENV, "0"), (ZERO_EDMA_ENV, "0")]).unwrap().split, MixerSplit::Loop);
         // Without the pin one width is resident, and the chain keeps its range.
         let loose = with(&[(PREFILL_POOL_PIN_ENV, "0")]).unwrap();
         assert!(!loose.two_resident() && loose.auto_chain_rows(1) == 1_024);
@@ -400,21 +355,12 @@ mod tests {
     #[test]
     fn a_setting_without_the_one_it_needs_is_refused() {
         assert_eq!(set(&[]), Ok(TileOptions::default()));
-        let (split, hoist) = ((SPLIT_ENV, "1"), (HOIST_ENV, "1"));
-        assert_eq!(set(&[split]).unwrap().split, MixerSplit::Loop);
-        for (word, direct) in [("0", ZeroEdma::Off), ("1", ZeroEdma::All), ("GDP", ZeroEdma::Gdp), ("auto", ZeroEdma::Auto)] {
-            assert_eq!(set(&[split, hoist, (ZERO_EDMA_ENV, word)]).unwrap().split, MixerSplit::Hoisted(direct));
-            for less in [vec![], vec![split], vec![hoist]] {
-                let vars: Vec<_> = less.into_iter().chain([(ZERO_EDMA_ENV, word)]).collect();
-                let refused = direct != ZeroEdma::Off || vars.contains(&hoist);
-                assert_eq!(set(&vars).is_err(), refused, "{vars:?}");
-            }
-        }
+        assert_eq!(set(&[(SPLIT_ENV, "1")]).unwrap().split, MixerSplit::Loop);
         assert!(set(&[(SHORT_TILE_ENV, "512")]).unwrap_err().contains(ADAPTIVE_ENV));
         assert_eq!(set(&[(ADAPTIVE_ENV, "1"), (SHORT_TILE_ENV, "512")]).unwrap().short_tile, Some(512));
         assert_eq!(set(&[(ADAPTIVE_ENV, "1")]).unwrap().short_tile, Some(1_024));
         assert!(set(&[(SHARE_LANES_ENV, "1")]).unwrap().share_lanes);
-        for name in [SPLIT_ENV, HOIST_ENV, ZERO_EDMA_ENV, ADAPTIVE_ENV, SHORT_TILE_ENV, SHARE_LANES_ENV, PREFILL_SLOT_H_ENV, PREFILL_POOL_PIN_ENV] {
+        for name in [SPLIT_ENV, ADAPTIVE_ENV, SHORT_TILE_ENV, SHARE_LANES_ENV, PREFILL_SLOT_H_ENV, PREFILL_POOL_PIN_ENV] {
             assert!(set(&[(name, "2")]).unwrap_err().contains(name), "{name}");
         }
     }
@@ -481,7 +427,6 @@ mod tests {
         for (split, ok) in [
             (MixerSplit::Off, [true, true, true]),
             (MixerSplit::Loop, [false, true, true]),
-            (MixerSplit::Hoisted(ZeroEdma::Auto), [false, true, false]),
         ] {
             let o = TileOptions { split, ..Default::default() };
             assert_eq!([&bf16, &hybrid, &full].map(|f| o.check_formats(4_096, f).is_ok()), ok, "{split:?}");

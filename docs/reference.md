@@ -2423,20 +2423,6 @@ Generate options:
                         sub-tiles reusing one compiled 1024-row program via eDMA slice staging,
                         cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096
                         fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),
-                        GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=0|1 for opt-in full-T hoisting of
-                        row-independent BF16 GEMMs out of the 1024-row split-mixer loop (default
-                        0; requires GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1; executes Dense FFN directly
-                        at full T with zero SplitLoop eDMA copies, hoists GDP in_proj/gdp_gate and
-                        wo/wres_write around the 1024-row recurrence loop, and hoists Sparse MQA
-                        qkv/indexer projs/idx_prep and wo/wres_write around the 1024-row DSA/KV
-                        loop, reusing idle block_work with 0 extra stage HBM and bit-exact outputs),
-                        GAUDIUM_NEMO_PREFILL_ZERO_EDMA=0|1|gdp|auto for opt-in budget-gated
-                        direct-offset 1024-row hoisted mixer chunks (default 0; requires both
-                        GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1 and GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=1;
-                        1 = full budget-gated GDP+Sparse across 8K..1M, gdp = GDP-only keeping
-                        Sparse in compact SplitLoop, auto = full GDP+Sparse at <=8K and page-delta
-                        capped <=3,500 pages at >8K so Nano 32K..1M has zero page bloat while
-                        preserving the 8K win and Flash GDP_PP=1 keeps GDP zero-eDMA across 8K..1M),
                         GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last
                         card drafts for one user while another user's step is still on its
                         way, drafted steps of different users enter one last-card cycle
