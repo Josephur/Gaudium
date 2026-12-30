@@ -40,8 +40,6 @@ pub struct ChatTemplate {
     pub effort_form: EffortForm,
     /// The template reads the reasoning flag and leaves reasoning off when it is not given.
     pub off_by_default: bool,
-    /// The template reads the reasoning flag and leaves reasoning off when it says so.
-    reads_off: bool,
 }
 
 impl ChatTemplate {
@@ -82,13 +80,10 @@ impl ChatTemplate {
             effort: EffortLevels::NONE,
             effort_form: EffortForm::default(),
             off_by_default: false,
-            reads_off: false,
         };
         if source.contains("enable_thinking") {
             let off = t.probe(None, Some(false)).ok();
-            let differs = off != t.probe(None, Some(true)).ok();
-            t.off_by_default = differs && off == t.probe(None, None).ok();
-            t.reads_off = differs && off.is_some();
+            t.off_by_default = off != t.probe(None, Some(true)).ok() && off == t.probe(None, None).ok();
         }
         if source.contains("reasoning_effort") {
             t.effort = t.detect_effort();
@@ -140,11 +135,6 @@ impl ChatTemplate {
             }
         }
         OFF
-    }
-
-    /// Whether a request can switch the reasoning off, with the flag or an off level.
-    pub(crate) fn can_answer_directly(&self) -> bool {
-        self.reads_off || self.effort_form.off_level
     }
 
     /// The off level, numbers and the flag, found like the levels: a value is accepted when the

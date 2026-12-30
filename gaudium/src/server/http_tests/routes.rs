@@ -105,6 +105,16 @@ pub(super) mod cases {
         let (status, reply) = h.chat(",\"reasoning_effort\":\"turbo\"");
         assert_eq!(status, 400, "{reply:?}");
 
+        // levels only and no switch: a request without reasoning is taken all the same, so the page may offer it
+        const LEVELS_ONLY: &str = "{%- if (reasoning_effort | default('high', true)) not in ['low', 'high'] %}{{ raise_exception('no') }}{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        let h = model_harness("levels", LEVELS_ONLY, None, None);
+        let p = props(&h);
+        assert_eq!(levels(&p), ["low", "high"]);
+        assert_eq!(at(&p, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(true));
+        h.script("Fine.");
+        let (status, reply) = h.chat(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        assert_eq!(status, 200, "{reply:?}");
+
         // a Gemma 4 model: its template has no effort setting
         let h = model_harness(
             "gemma",

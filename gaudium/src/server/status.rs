@@ -838,11 +838,10 @@ impl AppState {
             let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
             (effort.supported(), effort.advertised())
         };
-        // whether a request may switch the reasoning off: the same answer as `enable_thinking: false` gets
-        let direct = m.tekken_meta.as_ref().map_or_else(
-            || m.qwen4_protocol || m.chat.as_ref().is_none_or(|t| t.can_answer_directly()),
-            |_| effort_levels.contains(&crate::core::effort::OFF),
-        );
+        // whether `enable_thinking: false` is taken: every chat template is (one without a switch for it goes to its
+        // lowest level and has the answer opened), a segment protocol only with a level for it
+        let direct = m.tekken_meta.is_none()
+            || crate::model_text::mistral_chat::MistralChatOptions::from_meta(m.tekken_meta.as_ref()).takes_none();
         let effort_levels = format!(
             "[{}]",
             effort_levels.into_iter().map(jq).collect::<Vec<_>>().join(",")
