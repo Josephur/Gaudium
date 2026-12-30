@@ -2049,7 +2049,7 @@ static std::string case_ik_softmax(Glue& g) {
     float* bp = reinterpret_cast<float*>(bias.bytes.data());
     for (size_t i = 0; i < bias.count(); ++i) bp[i] = small(rng);
     auto biased = [&](uint32_t h, uint32_t t, uint32_t d) { return bp[(size_t(h % 8 / 4) * GQ * T + h / 8 * T + t) * 4 * EXT + h % 4 * EXT + BOFF - d]; };
-    for (auto [ring, cur] : {std::pair<int, int>{1, 5}, {1, 1500}, {1, 5000}, {0, 100}, {0, 4090}, {0, 6997}}) {
+    for (auto [ring, cur] : {std::pair<int, int>{1, 5}, {1, 1500}, {1, 5000}, {0, 100}, {0, 4090}, {0, 6997}, {0, 9000}, {0, 9300}}) {
         const uint32_t C = ring ? 2048 : 4096, nch = ring ? 1 : 2, B = G * nch, R = GQ * T;
         Buf sc(DATA_F32, {C, R, B}), cursor(DATA_I32, {1}), P(DATA_BF16, {C, R, B}), stats(DATA_F32, {64, 2, R, B});
         float* sp = reinterpret_cast<float*>(sc.bytes.data());
@@ -2059,6 +2059,16 @@ static std::string case_ik_softmax(Glue& g) {
         std::string e = simulate(g, "ik_softmaxh", {&sc, &bias, &cursor}, {&P, &stats}, {T, 0, ring ? W : 0, uint32_t(ring), nch, GQ, BOFF, bits}, nullptr, false, R * B);
         if (!e.empty()) return e;
         g_note += (g_note.empty() ? "" : ", ") + std::to_string(g_cycles / (R * B)) + " cycles a row";
+        // Where every chunk lies whole beyond the bias, the sweeps over two rows keep the bytes of one row at a time, also for an odd number of rows.
+        for (uint32_t left = 0; left < 2 && !ring && cur >= int(BOFF + nch * C); ++left) {
+            Buf P1(DATA_BF16, {C, R, B}), stats1(DATA_F32, {64, 2, R, B});
+            e = simulate(g, left ? "ik_softmaxh" : "ik_softmax", {&sc, &bias, &cursor}, {&P1, &stats1}, {T, 0, 0, 0, nch, GQ, BOFF, bits}, nullptr, false, R * B - left);
+            if (!e.empty()) return e;
+            const size_t n = R * B - left;
+            if (std::memcmp(P1.bytes.data(), P.bytes.data(), n * C * 2) || std::memcmp(stats1.bytes.data(), stats.bytes.data(), n * 128 * 4))
+                return std::string(left ? "an odd number of rows" : "two rows at a time") + " differ from one at cursor " + std::to_string(cur);
+            if (!left) g_note += " (one at a time " + std::to_string(g_cycles / (R * B)) + ")";
+        }
         const float* st = reinterpret_cast<const float*>(stats.bytes.data());
         for (uint32_t b = 0; b < B; ++b)
             for (uint32_t r = 0; r < R; ++r) {

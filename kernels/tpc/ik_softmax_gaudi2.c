@@ -37,19 +37,39 @@
 #define NEG (-1.0e30f)
 #define UNITS 738.65986f         // 512 / ln 2
 #define UNIT 0.0013538030870f
-__local__ float64 XV[128];   // one row's masked logits
-// 2^(d / 512) of two vectors of keys, 0 from -32768 on
-static inline bfloat128 weights(const float128 d)
+__local__ float64 XV[128];   // one row's masked logits; two rows' scores in the sweeps over whole chunks
+#ifdef HEADS
+// The sweeps over chunks that a row sees whole and that lie beyond the reach of the bias: two points at a time, and the scores and the
+// maxima of the next two are taken in the sweep that weighs the present two, so that the reductions of four rows share one place and
+// no chain of operations is waited for. The bits are those of the row-at-a-time path: a positive scale and its rounding keep the order,
+// so the scaled maximum is the maximum of the scaled scores; the sums run over the same quarters in the same order.
+#define WHOLE_KEYS 4096   // the longest chunk these sweeps take: two rows of scores fill XV
+#define TAKE(c_, i_, m_) { const float64 _x = v_f32_ld_tnsr_b(c_, scores); c_[0] += 64; XV[i_] = _x; m_ = v_f32_max_b(m_, _x); }
+#define TAKE_BLOCKS(ca_, cb_, k_) \
+    TAKE(ca_, (k_), na0) TAKE(ca_, (k_) + 1, na1) TAKE(ca_, (k_) + 2, na0) TAKE(ca_, (k_) + 3, na1) \
+    TAKE(cb_, (k_) + 4, nb0) TAKE(cb_, (k_) + 5, nb1) TAKE(cb_, (k_) + 6, nb0) TAKE(cb_, (k_) + 7, nb1)
+#define HELD(t_, i_, mm_) { float128 _x; _x.v1 = XV[i_]; _x.v2 = XV[(i_) + 1]; \
+    t_ = rounded(v_f32_add_x2_b(v_f32_mul_x2_b(_x, scale, scale), mm_, mm_)); }
+#define HELD_BLOCKS(k_) HELD(t0, (k_), mma) HELD(t1, (k_) + 2, mma) HELD(t2, (k_) + 4, mmb) HELD(t3, (k_) + 6, mmb)
+#define GIVE(t_, c_, s_) { const bfloat128 _e = power(t_); s_ = v_bf16_mac_acc32_b(_e, one, s_); v_bf16_st_tnsr(c_, P, _e); c_[0] += 128; }
+#define GIVE_BLOCKS GIVE(t0, oa, sa0) GIVE(t1, oa, sa1) GIVE(t2, ob, sb0) GIVE(t3, ob, sb1)
+#define TOP(m_, a0_, a1_) const float64 m_ = REDUCE_MAX64(v_f32_max_b(a0_, a1_), P8, P4, P2, P1) * scale;
+#endif
+// The distances d <= 0 of two vectors of keys as 16-bit numbers, and 2^(t / 512) of such: 0 from -32768 on.
+static inline short128 rounded(const float128 d)
 {
-    short128 t = 0;
-    t = v_convert_f32_to_i16_b(d.v1, 0, SW_RHNE, t);
-    t = v_convert_f32_to_i16_b(d.v2, 1, SW_RHNE, t);
+    const short128 t = v_convert_f32_to_i16_b(d.v1, 0, SW_RHNE, *(const short128*)&d.v1);   // the odd lanes come with the next one
+    return v_convert_f32_to_i16_b(d.v2, 1, SW_RHNE, t);
+}
+static inline bfloat128 power(const short128 t)
+{
     const bfloat128 f = v_convert_i16_to_bf16_b(v_i16_and_b(t, (short128)511), SW_RHNE);
     bfloat128 q = v_bf16_madd_b(f, (bfloat128)S16_Q2, (bfloat128)S16_Q1);
     q = v_bf16_madd_b(q, f, (bfloat128)1.0f);
     q = v_bf16_form_fp_num_ie_b((char256)v_i16_ash_b(t, (char256)-9), q, q, SW_ADD_BIAS);
     return v_bf16_sel_eq_i16_b(t, (short128)(short)-32768, (bfloat128)0.0f, q);
 }
+#define weights(d_) power(rounded(d_))
 
 #ifdef KV8
 void main(tensor scores, tensor bias, tensor cursor, tensor P, tensor stats,
@@ -82,8 +102,77 @@ void main(tensor scores, tensor bias, tensor cursor, tensor P, tensor stats,
     int row = idx[0] % RR, g = idx[0] / RR % G, ch = idx[0] / RR / G;
 #endif
     int hl = row / T, t = row - hl * T;
+#ifdef HEADS
+    // TODO(rusty-bends-overhaul): the chunks before `whole` end more than BOFF positions before every row of the tile.
+    const int whole = ring || C > WHOLE_KEYS ? 0 : s_i32_max(s_i32_min((cur - BOFF) / C, nch), 0);
+    const bfloat128 one = 1.0f;
+#define NEXT_POINT { if (++ch == nch) { ch = 0; if (++g == G) { g = 0; ++row; if (++t == T) { t = 0; ++hl; } } } }
+    // The whole chunks of the box first, two points at a time. PICK: the point at hand, and on to the next whole one.
+#define PICK(r_, b_) { r_ = row; b_ = ch * G + g; --todo; ++ch; const bool _g = ch >= whole; ch = _g ? 0 : ch; g += _g; \
+    const bool _r = g >= G; g = _r ? 0 : g; row += _r; }
+    if (whole > 0) {
+        // TODO(rusty-bends-overhaul): `todo` points of the box have ch < whole, and PICK gives each of them once.
+        const int end = idx[0] + isz[0], runs = end / nch;
+        int todo = (runs - idx[0] / nch) * whole + s_i32_min(end - runs * nch, whole) - s_i32_min(ch, whole);
+        if (ch >= whole) { ch = 0; if (++g == G) { g = 0; ++row; } }
+        if (todo > 0) {
+            // An odd one at the end is taken twice.
+            int ra, ba;
+            PICK(ra, ba)
+            int rb = ra, bb = ba;
+            if (todo > 0) PICK(rb, bb)
+            float64 na0 = NEG, na1 = NEG, nb0 = NEG, nb1 = NEG;
+            {
+                int5 ca = {0, ra, ba, 0, 0}, cb = {0, rb, bb, 0, 0};
+#pragma unroll 2
+                for (int k = 0; k < NB; ++k) { TAKE_BLOCKS(ca, cb, 8 * k) }
+            }
+            TOP(ma, na0, na1) TOP(mb, nb0, nb1)
+            float64 mra = ma, mrb = mb;
+#pragma nounroll
+            for (;;) {
+                const bool last = todo <= 0;
+                int qa = ra, ga = ba, qb = rb, gb = bb;
+                if (!last) {
+                    PICK(qa, ga)
+                    qb = qa; gb = ga;
+                    if (todo > 0) PICK(qb, gb)
+                }
+                const float64 mma = mra * -1.0f, mmb = mrb * -1.0f;
+                float128 sa0, sa1, sb0, sb1;
+                sa0.v1 = 0.f; sa0.v2 = 0.f; sa1 = sa0; sb0 = sa0; sb1 = sa0;
+                na0 = NEG; na1 = NEG; nb0 = NEG; nb1 = NEG;
+                int5 oa = {0, ra, ba, 0, 0}, ob = {0, rb, bb, 0, 0}, ca = {0, qa, ga, 0, 0}, cb = {0, qb, gb, 0, 0};
+                // A block's distances are taken one round ahead of its weights, and its place then gets the scores of the next two rows.
+                short128 t0, t1, t2, t3;
+                HELD_BLOCKS(0)
+#pragma nounroll
+                for (int k = 8; k < 8 * NB; k += 8) {
+                    TAKE_BLOCKS(ca, cb, k - 8)
+                    GIVE_BLOCKS
+                    HELD_BLOCKS(k)
+                }
+                TAKE_BLOCKS(ca, cb, 8 * NB - 8)
+                GIVE_BLOCKS
+                const float64 ta = REDUCE64((sa0.v1 + sa0.v2) + (sa1.v1 + sa1.v2), P8, P4, P2, P1);
+                const float64 tb = REDUCE64((sb0.v1 + sb0.v2) + (sb1.v1 + sb1.v2), P8, P4, P2, P1);
+                const float64 ua = mra * UNIT, ub = mrb * UNIT;
+                TOP(va, na0, na1) TOP(vb, nb0, nb1)
+                int5 a0 = {0, 0, ra, ba, 0}, a1 = {0, 1, ra, ba, 0}, b0 = {0, 0, rb, bb, 0}, b1 = {0, 1, rb, bb, 0};
+                v_f32_st_tnsr(a0, stats, ua); v_f32_st_tnsr(a1, stats, ta); v_f32_st_tnsr(b0, stats, ub); v_f32_st_tnsr(b1, stats, tb);
+                mra = va; mrb = vb; ra = qa; ba = ga; rb = qb; bb = gb;
+                if (last) break;
+            }
+        }
+        if (whole == nch) return;
+        ch = idx[0] % nch; g = idx[0] / nch % G; row = idx[0] / nch / G; hl = row / T; t = row - hl * T;
+    }
+#endif
 #pragma nounroll
     for (int left = isz[0]; left > 0; --left) {
+#ifdef HEADS
+        if (ch < whole) { NEXT_POINT continue; }
+#endif
         const int b = ch * G + g, h = GQ * g + hl, brow = (h >> 3) * T + t, bbase = BW * (h & HMASK);
         const int p = cur + t;
         // first, seen: the first block that holds a key in view and the number of such blocks; dd: the distance of its first key from
@@ -180,7 +269,7 @@ void main(tensor scores, tensor bias, tensor cursor, tensor P, tensor stats,
         int5 sc = {0, 0, row, b, 0};
         v_f32_st_tnsr(sc, stats, m); sc[1] = 1; v_f32_st_tnsr(sc, stats, s);
 #ifdef HEADS
-        if (++ch == nch) { ch = 0; if (++g == G) { g = 0; ++row; if (++t == T) { t = 0; ++hl; } } }
+        NEXT_POINT
 #else
         if (++t == T) { t = 0; ++hl; }
         if (++row == RR) { row = 0; hl = 0; if (++g == G) { g = 0; ++ch; } }
