@@ -543,6 +543,7 @@ fn connection(s: Arc<Service>, tcp: TcpStream) {
         },
         ("GET" | "HEAD", p) if !routes::api_path(p) => serve_asset(
             &s.cfg,
+            None,
             if matches!(p, "/" | "/ui" | "/ui/") {
                 "/images.html"
             } else {

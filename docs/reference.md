@@ -1174,7 +1174,8 @@ Serve options:
                         without raising): levels of minimal, low, medium, high,
                         xhigh, max, or none for no effort setting. /props advertises
                         them; a request's reasoning_effort goes to the nearest one
-  --precision <id=p>    Weight precision of model <id>: auto (default), bf16, fp8 (a
+  --precision <id=p>    Weight precision of model <id>: auto (default: the format the
+                        checkpoint is stored in), bf16, fp8 (a
                         BF16 checkpoint is quantised at load per output channel; give
                         its activation-scale table with --fp8-act). fp8 covers every
                         matrix of the layers; of Qwen4 it covers the routed experts
@@ -1294,34 +1295,33 @@ Serve options:
                         partly easy to guess. Against always having the better of the
                         two, 14 other texts took 3% more time on average, at worst 11%
                         (12B in FP8)
-  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): the Inkling
-                        2 MTP head, DFlash2 of Muse Glimmer (default: its target's
-                        format) or of a Qwen3 model, and the assistant of a Gemma 4 one
-                        (default BF16). The output is unchanged. A
-                        DSpine drafter takes its format from the model: the option is
-                        refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the
-                        server but the Direct Qwen3 ones, which ignore the variable
+  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0, the default,
+                        whatever the model's weights are): DFlash2 of Muse Glimmer
+                        or of a Qwen3 model, DSpine, and the assistant of a Gemma 4
+                        one. The output is unchanged. DSpine in FP8 needs FP8 weights,
+                        and beside those Qwen3.8-27B has it in FP8 only: name it with
+                        1. GAUDIUM_DRAFT_FP8 sets it for every model of the
+                        server with a drafter that does not name it itself
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
   --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
-  --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per
-                        position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not
+  --kv-cache <id=d>     K/V cache of model <id>: bf16 (default, whatever the weights
+                        are), fp8 (half the bytes per position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not
                         supported on Direct engines yet (#447).
                         Direct engines compute FP8 K/V scales analytically and
                         read no K/V scale table. A Direct
                         Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,
-                        on one lane or several, and no table. With FP8 weights its
-                        default is bf16-fp8: BF16 keys and FP8 values, which take a
-                        quarter less memory and read long prompts faster than
-                        bf16, which is closer to the BF16 model. With
-                        --embeddings the default stays bf16, and on Qwen3.6 with
-                        experts: it takes bf16-fp8 (long prompts and chats are
-                        faster, the steps of short chats slower), but no fp8
+                        on one lane or several, and no table. With FP8 weights it
+                        also takes bf16-fp8, which needs a quarter less memory and
+                        reads long prompts faster than bf16, which is closer to the
+                        BF16 model. Qwen3.6 with experts takes bf16-fp8 (long
+                        prompts and chats are faster, the steps of short chats
+                        slower), but no fp8
                         Qwen4 Direct takes bf16-fp8 on one lane or several with
                         every weight format (default bf16), but no fp8
                         Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
-                        FP8 weights, bf16-fp8, its default there
+                        FP8 weights, bf16-fp8
                         Gemma 4 Direct takes fp8 for its global layers, and no table
   --indexer-cache <id=d>
                         Sparse-attention indexer key cache of model <id> (NemoChonk Direct):
@@ -1787,10 +1787,6 @@ Qwen prefill environment variables:
   GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup
                         in Direct speculative decoding. Default 5 (minimum suffix
                         match length; 4..=32 = custom minimum; token-identical).
-  GAUDIUM_DIRECT_FP8_VALUES  0 = Muse Glimmer with FP8 weights keeps BF16 attention
-                        probabilities and V caches. Default on: both are FP8 for prompt
-                        tiles, single tokens, drafted blocks and long-context lanes.
-                        --kv-cache bf16 or bf16-fp8 wins over it.
   GAUDIUM_DIRECT_CSTAT  0 = store one maximum and one sum vector per row in the
                         softmax statistics of 512-row prompt attention. Default on:
                         three vectors per 64-row block, which the folds read instead
@@ -2727,13 +2723,11 @@ Generate options:
                         share of the tokens outside English text and code); the subset
                         reads fewer bytes per block. Drafts are guesses: the output is
                         unchanged, only acceptance and the step time can move
-  --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8). DSpine /
-                        Inkling 2 MTP: on by default when the drafter's activation-scale
-                        table exists. --mg-direct DFlash2: the target's format by default.
-                        --q3-direct DSpine: BF16 beside a BF16 model. Beside an FP8 one
-                        Qwen3.8-27B takes FP8 only, the other sizes take either.
-                        --q3-direct DFlash2 and the --g4-direct assistant: BF16 by
-                        default, FP8 beside either format.
+  --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8): 0, the
+                        default whatever the model's weights are, keeps them in BF16.
+                        DSpine in FP8 needs FP8 weights, and beside those Qwen3.8-27B
+                        has it in FP8 only: name it with 1. DFlash2 and the assistant
+                        of Gemma 4 take FP8 beside either format.
                         The verify stays as it is: the output is unchanged
   --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:
                         bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or
@@ -2884,7 +2878,6 @@ Generate options:
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16
                         tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw
                         BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).
-                        A Gemma 4 model given --fp8-act runs FP8 under auto
   --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated
                         split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct
                         Qwen4, auto/ram/nvme load in the background after ready with
@@ -2905,18 +2898,18 @@ Generate options:
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
-  --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V
+  --kv-cache <d>        K/V cache: bf16 (default, whatever the weights are), fp8 (FP8 q / K / V / P, half the K/V
                         bytes), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not
                         supported on Direct engines yet (#447).
                         A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,
-                        without a table, and keeps its 512-row prompt tiles. With
-                        FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.
+                        without a table, and keeps its 512-row prompt tiles, or
+                        bf16-fp8 with FP8 weights.
                         Qwen3.6 with experts and Qwen4 Direct take bf16-fp8 where it
                         is given, and no fp8
                         Gemma 4 Direct takes fp8 for its global layers, without a table;
                         its sliding rings stay BF16
                         Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
-                        FP8 weights, bf16-fp8, its default there
+                        FP8 weights, bf16-fp8
   --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8
                         (default, group-128) or bf16
   --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for

@@ -496,7 +496,7 @@ pub(crate) fn start_with_grant(
         let ask = read.as_ref().map(|plan| taps::Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
         let vision = super::engine::image_spec(cfg, &spec);
         let (mode, _) = super::engine::mode_of(cfg)?;
-        let drafter = mode.info(super::engine::drafter_of(cfg, mode, spec.fp8_weights));
+        let drafter = mode.info(super::engine::drafter_of(cfg, mode));
         let features = Features { staged: nic, taps: ask, vision, drafter, lanes_media: true, lanes_taps: true, lanes_draft: true, ..Default::default() };
         return direct_batch_worker::start_featured(BATCH, cfg, h6, features, grant, |cfg, _| {
             let (report, total) = super::batch::LaneLoad::of(cfg, nic.is_some())?.report()?;
@@ -509,7 +509,7 @@ pub(crate) fn start_with_grant(
     }
     let cfg = &cfg;
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
-    let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
+    let drafter = super::engine::drafter_of(cfg, mode);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .and_then(taps::Ask::with_decode_capture)
@@ -1139,6 +1139,23 @@ pub fn serve_worker() -> Reply<()> {
     let socket = UnixStream::from(fd);
     let mut link = Link::new(socket).map_err(|e| e.to_string())?;
     serve(&mut link)
+}
+
+/// The load that a worker reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Reply<EngineConfig> {
+    let spec = super::descriptor(cfg)?;
+    if cfg.lanes > 1 {
+        return direct_batch_worker::told(BATCH, cfg, &spec);
+    }
+    let (mode, dir) = super::engine::mode_of(cfg)?;
+    let drafter = super::engine::drafter_of(cfg, mode);
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut parent, mut child) = (Link::new(a).map_err(|e| e.to_string())?, Link::new(b).map_err(|e| e.to_string())?);
+    send_one_lane_open(&mut parent, direct_owner::OPEN, cfg, (0, 0), mode, drafter, dir.as_deref(), None, &taps::Ask::default(), &spec)
+        .map_err(|e| e.to_string())?;
+    let version = child.code().and_then(|_| child.recv_u64()).map_err(|e| e.to_string())?;
+    recv_one_lane_open(&mut child, version).map_err(|e| e.to_string())?.map(|(cfg, ..)| cfg)
 }
 
 #[allow(clippy::too_many_arguments)]

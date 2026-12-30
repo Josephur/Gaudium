@@ -33,7 +33,12 @@ steps skip those copy programs so ordinary requests pay no copy or D2H
 cost, and the server removes its own watch marker once the 10-second window
 expires and on shutdown so a restart never starts with copies switched on;
 the first poll recreates the marker and enables collection for the very next
-step. On multi-lane servers unwatched steps skip both row copies and NIC
+step. The viewer goes on polling from a hidden tab, about every five seconds and for
+up to 15 minutes, so that a reply written in another tab is recorded with
+its `cells`. The tab's title begins with "● Recording" for as long. **Keep
+recording in the background** in the source menu switches this off for the
+browser: a hidden tab then sends no request, also one that was open before.
+A tab hidden while the demo is paused sends none either. On multi-lane servers unwatched steps skip both row copies and NIC
 line reads (`sample: "idle"`); on single-lane dense models the NIC core
 still reads activation peaks asynchronously (`sample: "ok"`, without
 `cells`) while skipping cell gathers. Command pages for the copy programs
@@ -42,8 +47,9 @@ short views on tight Qwen3 loads), and tap binding runs after the vision
 tower and prefix cache so tight loads plan smaller or fall back to
 activation peaks rather than failing mid-load.
 
-The viewer opens the bundled card captures and checks for a live stream
-on that server. The source menu lets you switch back to the replays.
+The viewer opens at the live steps of its server. Without any it shows the
+bundled card captures, says **Demo** at the top and goes over to the first
+live step. The source menu brings the demo captures back.
 Pick a run from the model menu. With several lanes a live view stays with
 the run it shows until that run ends, while the others go on beside it.
 `moe-replay` shows steady routed decode, `dense-replay` shows speculative
@@ -60,6 +66,11 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
   channel groups for the selected layer (each cell is the strongest `|BF16|`
   value in its channel range, with the top 8 strongest groups highlighted and
   listed below) alongside **All layers** and the **Activation peaks** heat map.
+  The strongest groups and the selected experts also light up as squares on
+  every layer of the scene, in a wave that runs from the first layer to the
+  last. A dense step without `cells` has no squares: the sheet of each layer
+  glows as a whole instead, by its strongest sampled value in `bf16_peaks`.
+  Pace and direction of the wave are illustrative.
   When a capture has no cell data (older server or replay), the viewer shows
   **Activation peaks** and a per-layer peak overview and states that cell data
   is unavailable. When some steps skipped cell capture, the panel reports the
@@ -436,6 +447,12 @@ made at its load.
   Qwen models, 6.5 % (BF16) and 7.8 % (FP8) on Glimmer's block verifier,
   whose one step hands over 16 query row groups: about 3 ms a step at
   either precision ([Context Radar on Direct-SCAL](context-radar.md#on-direct-scal)).
+* On one lane of a dense model `cells` are the only part that depends on
+  somebody watching. Muse Glimmer 1.5 30B, FP8 weights, DFlash2, 1,048,576
+  positions, 240 greedy tokens: 1.852 ms a token with nobody watching, 1.866
+  watched (+0.76 %) and 1.850 again 11.5 s after the last poll, with the
+  same tokens. Four requests at once took 1.0 % longer a step watched,
+  2.5 % with sampling and 4.7 % with two of them without drafts.
 * Qwen4's `K=0` loop loses 3.4 % with the observatory on: its steps are
   the shortest (6.8 ms), and the Qwen owners still deliver a step's
   readouts between two steps (`stage`), not beside the next one
@@ -579,5 +596,7 @@ reflections, and animates particles with shaders. Camera changes rebuild
 the cache. If the driver falls behind, the playhead and animation keep
 moving while the inspector and its highlighted sample update together
 at a lower rate. Pause or scrub to read an individual step. The scene
-stops animating while hidden and freezes on the last live observation
-when no new samples arrive. Dragging and zooming remain available.
+stops animating while hidden, on **Pause** and with reduced motion. When no
+new samples arrive it goes on at a slower pace on the last live observation,
+at 15 frames a second at most where the processor draws it. Canvas 2D draws
+the same squares and sheets without motion between two steps.

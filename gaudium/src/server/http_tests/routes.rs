@@ -82,6 +82,7 @@ pub(super) mod cases {
         assert_eq!(s(&p, &["chat_template"]), "qwen3.5");
         assert_eq!(supported(&p), Some(true));
         assert_eq!(levels(&p), ["low", "medium", "xhigh"]);
+        assert_eq!(at(&p, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(true));
         // each advertised level reaches the prompt as the template defines it
         for (level, system) in [("low", true), ("medium", false), ("xhigh", true)] {
             let (status, text) = h.post(
@@ -103,6 +104,16 @@ pub(super) mod cases {
         assert!(h.last_prompt().starts_with("<|im_start|>system\nThink at xhigh."));
         let (status, reply) = h.chat(",\"reasoning_effort\":\"turbo\"");
         assert_eq!(status, 400, "{reply:?}");
+
+        // levels only and no switch: a request without reasoning is taken all the same, so the page may offer it
+        const LEVELS_ONLY: &str = "{%- if (reasoning_effort | default('high', true)) not in ['low', 'high'] %}{{ raise_exception('no') }}{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        let h = model_harness("levels", LEVELS_ONLY, None, None);
+        let p = props(&h);
+        assert_eq!(levels(&p), ["low", "high"]);
+        assert_eq!(at(&p, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(true));
+        h.script("Fine.");
+        let (status, reply) = h.chat(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        assert_eq!(status, 200, "{reply:?}");
 
         // a Gemma 4 model: its template has no effort setting
         let h = model_harness(
@@ -396,7 +407,8 @@ pub(super) mod cases {
             (None, Some("M-assistant"), 1, false),
             (Some(Qwen3), Some("M-DFlash2"), 1, true),
             (Some(Qwen35Moe), Some("M-DFlash2"), 1, true),
-            (Some(Qwen35Dense), Some("M-DSpine"), 1, false),
+            (Some(Qwen35Dense), Some("M-DSpine"), 1, true),
+            (Some(Qwen3), Some("M-DSpine"), 2, true),
             (None, Some("M-DSpine"), 1, false),
             (None, Some("M-DFlash2"), 1, false),
             (None, None, 1, false),
@@ -411,14 +423,6 @@ pub(super) mod cases {
             cfg.per_model = vec![("m".into(), own)];
             let checked = check_draft_format(&cfg);
             assert_eq!(checked.is_ok(), ok, "{family:?} {draft:?}");
-            // (it is refused at the start, before any card is asked for, and never dropped)
-            if (family, draft) == (Some(Qwen35Dense), Some("M-DSpine")) {
-                for asked in [false, true] {
-                    cfg.per_model[0].1.draft_fp8 = Some(asked);
-                    let why = check_draft_format(&cfg).unwrap_err();
-                    assert!(why.contains("--draft-fp8 m") && why.contains("takes its format from the model"), "{why}");
-                }
-            }
             cfg.per_model[0].1.draft_fp8 = None;
             assert!(check_draft_format(&cfg).is_ok());
         }

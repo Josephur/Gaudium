@@ -113,6 +113,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `turn_prefill.rs`: Turn prefill (`--turn-prefill`): after a reply, the server reads the opening of the conversation's next turn ahead while the card is idle
 - `turn_queue.rs`: Fair card-turn queue, switch-hold scheduling, wait tickets, and parallel lane driver
 - `typed_markers.rs`: Control markers inside message data stay text
+- `ui_page.rs`: The identity of the chat page: a digest of the files it consists of
 - `wait_stages.rs`: Where a request's time went before the engine took it, and where it went after that beside reading and writing: one log line each when that was long
 - `weight_control.rs`: Turns the edited weights of a model on and off (`POST /gaudium/patch`)
 
@@ -1859,6 +1860,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `migrate.js`: Stored-conversation schema and its migrations (IndexedDB "gaudium-ui" and the export files)
 - `model.js`: What the model is, and the optional sections of one request (docs/server.md 7.8)
 - `net.js`: Every request of the page to its own server goes through `request`: one place says what a failure means, in plain words (no DOM; tested in ui/test/net.test.mjs)
+- `oldpage.js`: A page left open over an update of the server keeps running its old code
 - `pcm-capture.worklet.js`: The microphone's samples, as they arrive (an AudioWorklet: runs on the audio thread)
 - `profile.js`: What the readout says about the card's memory traffic and the time of a step, from the `profile` block of a live record (docs/profiling.md)
 - `settings.js`: UI settings, kept in localStorage (per browser)
@@ -1899,6 +1901,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `icons.js`: Inline icons (24-unit stroke paths), so the bundle needs no icon font
 - `insight.js`: The panels of the NIC-core features, beside the chat (docs/context-radar.md)
 - `message.js`: One message: the user's bubble, or the assistant's turn (reasoning, answer, tool calls, the readout, actions, branches)
+- `oldpage.js`: The notice of a page that is older than the one the server has now (lib/oldpage.js)
 - `readout.js`: The engine readout: what only Gaudium can show, live while a reply streams and kept with the message afterwards
 - `setup.js`: The model screen: pick a model, its formats and features, and load it
 - `sidebar.js`: The conversations rail: new chat, search, the list (grouped by age), rename / delete, import / export, links

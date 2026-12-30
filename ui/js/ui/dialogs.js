@@ -5,7 +5,7 @@ import { Icon } from './icons.js';
 import { methodInfo, greedyOnly, fmtInt, fmt1 } from '../lib/stats.js';
 import { profileLines } from '../lib/profile.js';
 import { methodPickLabel } from '../lib/methods.js';
-import { placementOf, drafterNames } from '../lib/model.js';
+import { placementOf, drafterNames, thinkingFixed } from '../lib/model.js';
 import { busyInfo, telemetryLine } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
 import { ModelSetup } from './setup.js';
@@ -39,8 +39,8 @@ function Dialog({ title, onClose, children, foot, narrow, tabs }) {
 
 const Field = ({ label, help, children, id }) => html`<div class="field">${label ? html`<label for=${id}>${label}</label>` : null}${children}${help ? html`<div class="help">${help}</div>` : null}</div>`;
 
-function Seg({ value, options, onChange, label }) {
-  return html`<div class="seg-ctl" role="radiogroup" aria-label=${label}>${options.map(([v, t]) => html`<button type="button" role="radio" aria-checked=${value === v} class=${value === v ? 'on' : ''} onClick=${() => onChange(v)}>${t}</button>`)}</div>`;
+function Seg({ value, options, onChange, label, disabled = false }) {
+  return html`<div class="seg-ctl" role="radiogroup" aria-label=${label}>${options.map(([v, t]) => html`<button type="button" role="radio" disabled=${disabled} aria-checked=${value === v} class=${value === v ? 'on' : ''} onClick=${() => onChange(v)}>${t}</button>`)}</div>`;
 }
 
 export function SettingsDialog({ settings, vision = true, video = false, set, onClose, props, methods, efforts, mcp, mcpAct, proxyEnabled, tab0, greedyOnlyList, greedyMethod, sampledMethod }) {
@@ -95,7 +95,7 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
       <${Field} id="s-method" label="Speculative method" help="Which of the engine's loaded runs serves the request (gaudium_method). The default picks the greedy or the sampled default. Off runs the request without speculation (plain decoding, the reference every speculative run is exact to). Greedy-only runs (external drafters, trees, auto) run greedy (temperature 0) when picked, shown by a “greedy” chip next to the method.">
         ${methods.length > 1 ? html`<select id="s-method" value=${s.method} onChange=${(e) => set('method', e.target.value)}><option value="default">engine default</option>${methods.map((m) => html`<option value=${m}>${methodPickLabel(m)} (${m})${greedyOnly(m, greedyOnlyList) ? ' · greedy only' : ''}</option>`)}</select>` : html`<div class="notice">This model's engine runs one method: ${methodInfo(methods[0] || greedyMethod || sampledMethod || '').label}.</div>`}</${Field}>` : null}
     ${tab === 'reasoning' ? html`
-      <div class="field"><span class="lbl">Thinking</span><${Seg} label="Thinking" value=${s.thinking} onChange=${(v) => set('thinking', v)} options=${[['on', 'On'], ['off', 'Off']]} /><div class="help">Off renders the template with enable_thinking: false.</div></div>
+      <div class="field"><span class="lbl">Thinking</span><${Seg} label="Thinking" value=${s.thinking} onChange=${(v) => set('thinking', v)} options=${[['on', 'On'], ['off', 'Off']]} disabled=${!!thinkingFixed(props)} /><div class="help">${thinkingFixed(props) || 'Off renders the template with enable_thinking: false.'}</div></div>
       ${efforts.length ? html`<div class="field"><span class="lbl">Effort</span><${Seg} label="Effort" value=${s.effort} onChange=${(v) => set('effort', v)} options=${[['default', 'Default'], ...efforts.map((l) => [l, l[0].toUpperCase() + l.slice(1)])]} /></div>` : null}
       <div class="field"><span class="lbl">Reasoning block</span><${Seg} label="Reasoning block" value=${s.showReasoning} onChange=${(v) => set('showReasoning', v)} options=${[['stream', 'Open while thinking'], ['always', 'Always open'], ['never', 'Folded']]} /></div>
       <label class="check"><input type="checkbox" checked=${s.sendReasoning} onChange=${(e) => set('sendReasoning', e.target.checked)} /><span>Send earlier reasoning back with the conversation (the chat template renders it; the engine's prefix cache then reuses the whole conversation)</span></label>` : null}
