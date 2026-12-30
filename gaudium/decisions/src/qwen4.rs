@@ -1,7 +1,5 @@
 //! Qwen4: dimension checks, expert groups, the lookup table, sparse attention and drafter geometry.
 
-use crate::mw_fp8_expert_scale_bytes;
-
 #[inline]
 pub fn q4_hc_dims_valid(hc_count: u64, hc_lowrank: u64, hidden: u64) -> bool {
     ((((hc_count) >= (2_u64))) && (((((hc_lowrank) > (0_u64))) && ((((({ let __a = hc_lowrank; let __b = 64_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && (((((hidden) > (0_u64))) && ((({ let __a = hidden; let __b = 256_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))))))
@@ -162,7 +160,7 @@ pub fn q4_attn_group(nh: u64, nkv: u64) -> u64 {
 /// One less than the ladder tile for `n` rows: the widest of 64, 32, 16, 8 and 4 rows that is not
 /// above `n`, else 1 row. The ladder keeps the set of compiled tile widths small; any width runs.
 #[inline]
-pub fn q4_ladder_pred(n: u64) -> u64 {
+pub(crate) fn q4_ladder_pred(n: u64) -> u64 {
     if ((n) >= (2048_u64)) { 2047_u64 } else { if ((n) >= (1024_u64)) { 1023_u64 } else { if ((n) >= (512_u64)) { 511_u64 } else { if ((n) >= (256_u64)) { 255_u64 } else { if ((n) >= (128_u64)) { 127_u64 } else { if ((n) >= (64_u64)) { 63_u64 } else { if ((n) >= (32_u64)) { 31_u64 } else { if ((n) >= (16_u64)) { 15_u64 } else { if ((n) >= (8_u64)) { 7_u64 } else { if ((n) >= (4_u64)) { 3_u64 } else { 0_u64 } } } } } } } } } }
 }
 
@@ -173,24 +171,11 @@ pub fn q4_tile_take(left: u64, cap: u64) -> u64 {
     ((left).min(cap)).min((1_u64).checked_add(q4_ladder_pred((left).min(cap))).expect("a number past 64 bits"))
 }
 
-/// Byte offset of the last row of a tile of `rows` rows of `row_bytes` bytes each (the activation
-/// buffers are row-major `{width, rows}`).
-#[inline]
-pub fn q4_last_row_off(rows: u64, row_bytes: u64) -> u64 {
-    ((rows).saturating_sub(1_u64)).checked_mul(row_bytes).expect("a number past 64 bits")
-}
-
 /// The buffer of a recurrent-state pair a pass binds: side `out` (False: the pass's input, True:
 /// its output) at state parity `p` (False: buffer 0 is the input).
 #[inline]
 pub fn q4_pair_slot(out: bool, p: bool) -> bool {
     ((out) ^ (p))
-}
-
-/// The state parity of the pass after a pass at parity `p`.
-#[inline]
-pub fn q4_next_parity(p: bool) -> bool {
-    (!(p))
 }
 
 /// Context positions the caches, the RoPE tables and the graphs are planned for: the served
@@ -224,15 +209,6 @@ pub fn q4_spec_path(on: bool, greedy: bool, logprobs: bool, forced: bool) -> boo
 #[inline]
 pub fn q4_qsa_blocks_fit(positions: u64, ratio: u64, max_blocks: u64) -> bool {
     ((positions) <= ((max_blocks).checked_mul(ratio).expect("a number past 64 bits")))
-}
-
-/// Whether a speculative step may verify `k` drafts after its anchor when the drafter drafts blocks
-/// of `block` rows: at least one draft, and the anchor and its drafts fit in one block. The step's
-/// buffers, its checkpoint slots and the drafter's next block are planned at `block` rows, and the
-/// plan's positions leave `block` rows past the context, so a wider step would run past all four.
-#[inline]
-pub fn q4_spec_width_ok(k: u64, block: u64) -> bool {
-    ((((0_u64) < (k))) && (((k) < (block))))
 }
 
 /// Whether `gaudium_hc_comb_norm` can fuse a hyper-connection write-back with the next
@@ -364,15 +340,6 @@ pub fn q4_moe_is_hf8(m: Q4MoeMode) -> bool {
     }
 }
 
-#[inline]
-pub fn q4_moe_is_amax(m: Q4MoeMode) -> bool {
-    match m {
-        Q4MoeMode::Q4MoeBf16 => false,
-        Q4MoeMode::Q4MoeBf16Amax => true,
-        Q4MoeMode::Q4MoeHf8Static => false,
-    }
-}
-
 /// Selects the routed MoE kernel mode for a Qwen4 sublayer. Only routed trunk layers (`L<l>_` / `L_`)
 /// run `moe_hf8` (under FP8 weights, outside calibration) or `MOE_FLAGS_CALC_AMAX` (under calibration,
 /// on BF16 weights); non-trunk layers such as the native MTP head (`M_`) and non-routed sublayers
@@ -397,18 +364,6 @@ pub fn q4_routed_moe_mode(routed: bool, fp8_weights: bool, cal_amax: bool, is_tr
         (false, true, true, false) => Q4MoeMode::Q4MoeBf16,
         (false, false, false, false) => Q4MoeMode::Q4MoeBf16,
     }
-}
-
-/// Total FP8 (`fp8_143`, 1 byte/element) weight bytes of one layer's stacked routed experts:
-/// `EW12 {H, 2*EF, NE}` + `EW3 {EF, H, NE}` = `3 * H * EF * NE` bytes.
-#[inline]
-pub fn q4_fp8_expert_bytes(h: u64, ef: u64, ne: u64) -> Option<u64> {
-    Some((3_u64).checked_mul(((h).checked_mul(ef)?).checked_mul(ne)?)?)
-}
-
-#[inline]
-pub fn q4_fp8_expert_scale_bytes(h: u64, ef: u64, ne: u64) -> Option<u64> {
-    Some(mw_fp8_expert_scale_bytes(h, ef, ne, true)?)
 }
 
 /// Effective row-group cap for an FP8 routed-expert pass of `t` rows: `group_rows == 0` disables
@@ -477,64 +432,6 @@ pub fn q4_uses_expert_scale(s: Q4ScaleSource) -> bool {
     }
 }
 
-/// Chunked MME GDN prefill eligibility: requires no per-row checkpoints, a positive tile width,
-/// a positive chunk width, and exact divisibility so every row is covered without padding.
-#[inline]
-pub fn q4_gdn_chunked_ok(t: u64, chunk: u64, write_ckpt: bool) -> bool {
-    match write_ckpt {
-        true => false,
-        false => ((((t) > (0_u64))) && (((((chunk) > (0_u64))) && ((({ let __a = t; let __b = chunk; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64)))))),
-    }
-}
-
-/// Number of GDN MME chunks covering `t` rows at chunk size `chunk`.
-#[inline]
-pub fn q4_gdn_chunk_count(t: u64, chunk: u64) -> u64 {
-    { let __a = t; let __b = chunk; if __b == 0_u64 { 0_u64 } else { __a / __b } }
-}
-
-/// Active QSA cache chunk bucket covering `need` chunks inside an engine of `nch_max` chunks.
-#[inline]
-pub fn q4_qsa_bucket(need: u64, nch_max: u64) -> u64 {
-    if ((need) <= (1_u64)) { 1_u64 } else { if ((need) <= (2_u64)) { 2_u64 } else { if ((need) <= (4_u64)) { 4_u64 } else { if ((need) <= (8_u64)) { 8_u64 } else { nch_max } } } }
-}
-
-/// Number of leading KV chunks bound for a QSA prefill tile ending at `end_pos` (exclusive)
-/// inside an engine with `nch_max` chunks of `chunk_len` tokens each.
-#[inline]
-pub fn q4_qsa_active_chunks(end_pos: u64, chunk_len: u64, nch_max: u64) -> u64 {
-    match chunk_len {
-        0_u64 => 0_u64,
-        __rb_n0 @ 1_u64..=u64::MAX => { let cp = __rb_n0 - 1_u64; {
-        let need = (1_u64).max({ let __a = (end_pos).checked_add(cp).expect("a number past 64 bits"); let __b = (1_u64).checked_add(cp).expect("a number past 64 bits"); if __b == 0_u64 { 0_u64 } else { __a / __b } });
-        (nch_max).min((need).max(q4_qsa_bucket(need, nch_max)))
-    } },
-    }
-}
-
-/// Whether a QSA prefill tile over `nch_run` active chunks uses chunked masked attention
-/// (`gaudium_attn_softmax_chunk -DQSA`) instead of the gathered sparse core.
-#[inline]
-pub fn q4_qsa_use_chunked(nch_run: u64, chunked_cap: u64) -> bool {
-    ((((nch_run) > (0_u64))) && (((nch_run) <= (chunked_cap))))
-}
-
-#[inline]
-pub fn q4_prefill_step_pick(below: bool, pos: u64, left: u64, planned_tile: u64, chunked_limit: u64, gather_tile: u64) -> u64 {
-    match below {
-        true => q4_tile_take(left, (planned_tile).min((chunked_limit).saturating_sub(pos))),
-        false => q4_tile_take(left, (planned_tile).min(gather_tile)),
-    }
-}
-
-/// Next prefill tile width at cursor `pos` with `left` prompt rows remaining:
-/// below `chunked_limit`, stays inside `chunked_limit` at up to `planned_tile` rows;
-/// at or past `chunked_limit`, caps to `gather_tile` so gathered-QSA workspace stays bounded.
-#[inline]
-pub fn q4_prefill_step(pos: u64, left: u64, planned_tile: u64, chunked_limit: u64, gather_tile: u64) -> u64 {
-    q4_prefill_step_pick(((pos) < (chunked_limit)), pos, left, planned_tile, chunked_limit, gather_tile)
-}
-
 /// Whether a routed MoE pass of `t` rows uses the direct TPC indexed matvec kernels
 /// (`gaudium_moe_idx_gu[_fp8]` / `_dn[_fp8]` / `_sum`) instead of the vendor `moe` node:
 /// requires routed experts, all experts resident in stacked EW12/EW3 (not spilled or packed),
@@ -551,15 +448,6 @@ pub fn q4_moe_chunk_size(t: u64, ne: u64, chunk: u64, max_ratio: u64) -> u64 {
     if ((((ne) > (0_u64))) && (((((chunk) > (0_u64))) && (((((chunk) <= (t))) && ((((({ let __a = chunk; let __b = 64_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((({ let __a = (t).saturating_sub(1_u64); let __b = chunk; if __b == 0_u64 { 0_u64 } else { __a / __b } }) < (max_ratio)))))))))) { chunk } else { 0_u64 }
 }
 
-/// Bytes of the pinned host buffer that stages one step's inputs for a single batched H2D copy:
-/// `small_pieces` pieces of up to `rows` 4-byte IDs and `ple_layers` PLE pieces of `rows` rows of
-/// `ple_row_bytes` each. Every piece starts on an `align` boundary, so each may take its payload
-/// plus `align` bytes. `floor` covers the buffer's other uses (logits and ID read-backs).
-#[inline]
-pub fn q4_stage_io_bytes(rows: u64, ple_layers: u64, ple_row_bytes: u64, small_pieces: u64, align: u64, floor: u64) -> u64 {
-    (floor).checked_add(((small_pieces).checked_mul(((rows).checked_mul(4_u64).expect("a number past 64 bits")).checked_add(align).expect("a number past 64 bits")).expect("a number past 64 bits")).checked_add((ple_layers).checked_mul(((rows).checked_mul(ple_row_bytes).expect("a number past 64 bits")).checked_add(align).expect("a number past 64 bits")).expect("a number past 64 bits")).expect("a number past 64 bits")).expect("a number past 64 bits")
-}
-
 /// Conservative per-row byte footprint of one gathered-QSA sub-tile: the twelve kernel
 /// intermediates reused per sub-tile (shapes and dtypes fixed by the TPC kernel ABI in
 /// `gdn_glue.cpp`). It does not count the per-span split / reshape parts of `qb`, `qi`, `qg` or the
@@ -574,7 +462,7 @@ pub fn q4_qsa_gather_row_bytes(dh: u64, g_slots: u64, gq: u64, nkv: u64, nb: u64
 }
 
 #[inline]
-pub fn q4_qsa_gather_subtile_fit(t: u64, fit: u64) -> u64 {
+pub(crate) fn q4_qsa_gather_subtile_fit(t: u64, fit: u64) -> u64 {
     if ((t) <= (fit)) { t } else { if ((fit) == (0_u64)) { 1_u64 } else { q4_tile_take(fit, t) } }
 }
 
@@ -593,19 +481,6 @@ pub fn q4_qsa_gather_subtile(t: u64, row_bytes: u64, ws_budget: u64) -> u64 {
     }
 }
 
-#[inline]
-pub fn q4_qsa_gather_plan_row_bytes(rb: u64, plan_rb: u64) -> u64 {
-    (rb).max(plan_rb)
-}
-
-/// Rows of the serialized gathered-QSA sub-tile that starts at row `off` of a tile of `t` rows cut
-/// into sub-tiles of at most `sub` rows: `sub`, or the rows left when fewer remain. The sub-tiles
-/// start at row 0 and each next one starts where the last ended, until row `t`.
-#[inline]
-pub fn q4_qsa_gather_span(t: u64, sub: u64, off: u64) -> u64 {
-    (sub).min((t).saturating_sub(off))
-}
-
 /// Dim-1 row of query head `h`, tile row `off + r`, in a head-outer query block of `t` rows per head.
 #[inline]
 pub fn q4_qsa_qb_row(t: u64, off: u64, h: u64, r: u64) -> u64 {
@@ -618,43 +493,9 @@ pub fn q4_qsa_qb_rows(gq: u64, t: u64) -> u64 {
     (gq).checked_mul(t).expect("a number past 64 bits")
 }
 
-/// Rows of the 4-D view `{dh, inner, outer, nkv}` the caller gives a head-outer query block of `gq`
-/// heads by `t` rows per head, so a sub-tile span is a split of the `inner` axis (axis 1): the
-/// `inner` extent (tile rows) and the `outer` extent (query heads).
-#[inline]
-pub fn q4_qsa_qb_view_inner(gq: u64, t: u64) -> u64 {
-    t
-}
-
-#[inline]
-pub fn q4_qsa_qb_view_outer(gq: u64, t: u64) -> u64 {
-    gq
-}
-
-/// Reference: Synapse's dense layout (dim 0 fastest) puts index `a` of an axis of extent
-/// `d_inner` and index `b` of the next axis at merged index `a + d_inner*b`, which is the row a
-/// reshape of `{.., d_inner, d_outer, ..}` to `{.., d_inner*d_outer, ..}` reads.
-#[inline]
-pub fn q4_dense_row(d_inner: u64, a: u64, b: u64) -> u64 {
-    (a).checked_add((d_inner).checked_mul(b).expect("a number past 64 bits")).expect("a number past 64 bits")
-}
-
 /// Dim-1 columns of `w` rows of a row-outer tensor holding `n` columns per row; the span starting
 /// at row `off` starts at column `q4_qsa_span_cols(n, off)`.
 #[inline]
 pub fn q4_qsa_span_cols(n: u64, w: u64) -> u64 {
     (w).checked_mul(n).expect("a number past 64 bits")
-}
-
-/// Encoded cursor offset of the sub-tile span starting `off` rows into its pass.
-#[inline]
-pub fn q4_qsa_sub_coff(enc: u64, off: u64) -> u64 {
-    (enc).checked_add(off).expect("a number past 64 bits")
-}
-
-/// Whether the span's encoded cursor offset stays at or below `lim` (the encoded `i32::MAX`),
-/// written so that it cannot overflow.
-#[inline]
-pub fn q4_qsa_coff_fits(enc: u64, off: u64, lim: u64) -> bool {
-    ((((enc) <= (lim))) && (((off) <= ((lim).saturating_sub(enc)))))
 }

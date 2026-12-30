@@ -336,8 +336,8 @@ per set.
 `gaudium/decisions/src/radar.rs`: which chunk size is taken (`rd_chunk_ok`: it divides the cache chunk, one summary holds
 its positions, the context needs no more summaries than the core keeps), how many chunks cover a run of
 positions and how many are whole inside it (`rd_chunks_for`, `rd_ready`), where a chunk's rows lie in the key
-cache (`rd_per`, `rd_kv_chunk`, `rd_row0`, with `kv_batch_off` and `kv_range_inside`), and which summaries are
-kept for the next request (`rd_keep`). With `gaudium/decisions/src/nic_core.rs`: the cutting at address-window ends, the
+cache (`rd_per`, `rd_kv_chunk`, `rd_row0`, with `kv_batch_off` and `kv_range_inside`). With
+`gaudium/decisions/src/nic_core.rs`: the cutting at address-window ends, the
 summary rows, the query rows, where a buffer is placed in the room planned for it so that it lies in one
 window (`nc_window_room`, `nc_window_place`: never outside the room; `nc_in_window`, checked at load), which
 of a tapped tensor's buffers a launch writes (`nc_tap_slot`,

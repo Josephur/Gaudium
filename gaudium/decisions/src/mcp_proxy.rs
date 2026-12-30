@@ -103,14 +103,6 @@ pub fn px_gate(key_ok: bool, enabled: bool, site_ok: bool, method_ok: bool) -> P
     }
 }
 
-#[inline]
-pub fn px_gate_runs(g: PxGate) -> bool {
-    match g {
-        PxGate::PxGateRun => true,
-        _ => false,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PxScheme {
     PxHttp,
@@ -135,7 +127,7 @@ pub fn px_port_ok(port: u64) -> bool {
 }
 
 #[inline]
-pub fn px_url_rest(user: bool, host_ok: bool, port_ok: bool) -> PxUrl {
+pub(crate) fn px_url_rest(user: bool, host_ok: bool, port_ok: bool) -> PxUrl {
     match user {
         true => PxUrl::PxUrlUser,
         false => match host_ok {
@@ -183,25 +175,17 @@ pub enum PxAddrClass {
 }
 
 #[inline]
-pub fn px_ac_public(c: PxAddrClass) -> bool {
-    match c {
-        PxAddrClass::PxAcPublic => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn px_in(x: u64, lo: u64, hi: u64) -> bool {
+pub(crate) fn px_in(x: u64, lo: u64, hi: u64) -> bool {
     ((((x) >= (lo))) && (((x) <= (hi))))
 }
 
 #[inline]
-pub fn px_eq2(a: u64, x: u64, b: u64, y: u64) -> bool {
+pub(crate) fn px_eq2(a: u64, x: u64, b: u64, y: u64) -> bool {
     ((((a) == (x))) && (((b) == (y))))
 }
 
 #[inline]
-pub fn px_eq3(a: u64, x: u64, b: u64, y: u64, c: u64, z: u64) -> bool {
+pub(crate) fn px_eq3(a: u64, x: u64, b: u64, y: u64, c: u64, z: u64) -> bool {
     ((((a) == (x))) && (((((b) == (y))) && (((c) == (z))))))
 }
 
@@ -213,20 +197,20 @@ pub fn px_v4_class(a: u64, b: u64, c: u64, d: u64) -> PxAddrClass {
 
 /// The first eight of ten bytes are zero.
 #[inline]
-pub fn px_zero4(a: u64, b: u64, c: u64, d: u64) -> bool {
+pub(crate) fn px_zero4(a: u64, b: u64, c: u64, d: u64) -> bool {
     ((((a) == (0_u64))) && (((((b) == (0_u64))) && (((((c) == (0_u64))) && (((d) == (0_u64))))))))
 }
 
 /// Addresses 00xx:… : the IPv4-mapped form, the two translation prefixes, the loopback address.
 /// mid_zero: bytes 4 to 7 are zero; tail_zero: bytes 8 and 9 are zero.
 #[inline]
-pub fn px_v6_low(b1: u64, b2: u64, b3: u64, mid_zero: bool, b5: u64, tail_zero: bool, b10: u64, b11: u64, b12: u64, b13: u64, b14: u64, b15: u64) -> PxAddrClass {
+pub(crate) fn px_v6_low(b1: u64, b2: u64, b3: u64, mid_zero: bool, b5: u64, tail_zero: bool, b10: u64, b11: u64, b12: u64, b13: u64, b14: u64, b15: u64) -> PxAddrClass {
     if ((px_eq3(b1, 0_u64, b2, 0_u64, b3, 0_u64)) && (((mid_zero) && (tail_zero)))) { if px_eq2(b10, 255_u64, b11, 255_u64) { px_v4_class(b12, b13, b14, b15) } else { if ((px_eq2(b10, 0_u64, b11, 0_u64)) && (((px_eq3(b12, 0_u64, b13, 0_u64, b14, 0_u64)) && (((b15) == (1_u64)))))) { PxAddrClass::PxAcLoopback } else { PxAddrClass::PxAcNever } } } else { if px_eq3(b1, 100_u64, b2, 255_u64, b3, 155_u64) { if ((mid_zero) && (((tail_zero) && (px_eq2(b10, 0_u64, b11, 0_u64))))) { px_v4_class(b12, b13, b14, b15) } else { PxAddrClass::PxAcPrivate } } else { PxAddrClass::PxAcNever } }
 }
 
 /// Addresses whose first byte is not zero.
 #[inline]
-pub fn px_v6_high(b0: u64, b1: u64, b2: u64, b3: u64, b4: u64, b5: u64) -> PxAddrClass {
+pub(crate) fn px_v6_high(b0: u64, b1: u64, b2: u64, b3: u64, b4: u64, b5: u64) -> PxAddrClass {
     if px_eq2(b0, 32_u64, b1, 2_u64) { px_v4_class(b2, b3, b4, b5) } else { if ((px_eq2(b0, 32_u64, b1, 1_u64)) && (((b2) <= (1_u64)))) { PxAddrClass::PxAcNever } else { if px_eq2(b0, 32_u64, b1, 1_u64) { if px_eq2(b2, 13_u64, b3, 184_u64) { PxAddrClass::PxAcPrivate } else { PxAddrClass::PxAcPublic } } else { if px_in(b0, 32_u64, 63_u64) { PxAddrClass::PxAcPublic } else { if px_in(b0, 252_u64, 253_u64) { PxAddrClass::PxAcPrivate } else { if ((((b0) == (254_u64))) && (px_in(b1, 128_u64, 191_u64))) { PxAddrClass::PxAcLinkLocal } else { if ((((b0) == (254_u64))) && (((b1) >= (192_u64)))) { PxAddrClass::PxAcPrivate } else { PxAddrClass::PxAcNever } } } } } } }
 }
 
@@ -234,20 +218,6 @@ pub fn px_v6_high(b0: u64, b1: u64, b2: u64, b3: u64, b4: u64, b5: u64) -> PxAdd
 #[inline]
 pub fn px_v6_class(b0: u64, b1: u64, b2: u64, b3: u64, b4: u64, b5: u64, b6: u64, b7: u64, b8: u64, b9: u64, b10: u64, b11: u64, b12: u64, b13: u64, b14: u64, b15: u64) -> PxAddrClass {
     if ((b0) == (0_u64)) { px_v6_low(b1, b2, b3, px_zero4(b4, b5, b6, b7), b5, px_eq2(b8, 0_u64, b9, 0_u64), b10, b11, b12, b13, b14, b15) } else { px_v6_high(b0, b1, b2, b3, b4, b5) }
-}
-
-/// class:  the address's class
-/// listed: the operator listed this target (or a range holding this address) as one that may be
-///         non-public
-#[inline]
-pub fn px_addr_ok(class: PxAddrClass, listed: bool) -> bool {
-    match class {
-        PxAddrClass::PxAcPublic => true,
-        PxAddrClass::PxAcNever => false,
-        PxAddrClass::PxAcLoopback => listed,
-        PxAddrClass::PxAcPrivate => listed,
-        PxAddrClass::PxAcLinkLocal => listed,
-    }
 }
 
 /// How the allow-list matched the target.
@@ -277,7 +247,7 @@ pub enum PxAddr {
 }
 
 #[inline]
-pub fn px_addr_listed_check(listed: bool) -> PxAddr {
+pub(crate) fn px_addr_listed_check(listed: bool) -> PxAddr {
     match listed {
         true => PxAddr::PxAddrOk,
         false => PxAddr::PxAddrPrivate,
@@ -285,7 +255,7 @@ pub fn px_addr_listed_check(listed: bool) -> PxAddr {
 }
 
 #[inline]
-pub fn px_addr_class_check(class: PxAddrClass, listed: bool) -> PxAddr {
+pub(crate) fn px_addr_class_check(class: PxAddrClass, listed: bool) -> PxAddr {
     match class {
         PxAddrClass::PxAcPublic => PxAddr::PxAddrOk,
         PxAddrClass::PxAcNever => PxAddr::PxAddrNever,
@@ -300,7 +270,7 @@ pub fn px_addr_class_check(class: PxAddrClass, listed: bool) -> PxAddr {
 ///           is a name and only ranges could admit it, so each address it resolves to must lie in one
 /// in_range: this address lies in a range entry
 /// class:    the address's class
-/// listed:   as in px_addr_ok
+/// listed:   the operator listed this target, or a range holding this address, as one that may be non-public
 #[inline]
 pub fn px_addr_check(m: PxMatch, in_range: bool, class: PxAddrClass, listed: bool) -> PxAddr {
     match m {
@@ -347,7 +317,7 @@ pub fn px_net_bits_at(bits: u64, index: u64) -> u64 {
 
 /// The weight of the lowest compared bit of a byte: 0 when no bit is compared, 1 for all eight.
 #[inline]
-pub fn px_net_span(bits: u64) -> u64 {
+pub(crate) fn px_net_span(bits: u64) -> u64 {
     match bits {
         0_u64 => 0_u64,
         1_u64 => 128_u64,
@@ -362,12 +332,12 @@ pub fn px_net_span(bits: u64) -> u64 {
 }
 
 #[inline]
-pub fn px_net_div_eq(a: u64, b: u64, d: u64) -> bool {
+pub(crate) fn px_net_div_eq(a: u64, b: u64, d: u64) -> bool {
     (({ let __a = a; let __b = d; if __b == 0_u64 { 0_u64 } else { __a / __b } }) == ({ let __a = b; let __b = d; if __b == 0_u64 { 0_u64 } else { __a / __b } }))
 }
 
 #[inline]
-pub fn px_net_span_wide(a: u64, b: u64, below: u64) -> bool {
+pub(crate) fn px_net_span_wide(a: u64, b: u64, below: u64) -> bool {
     match below {
         0_u64 => ((a) == (b)),
         __rb_n0 @ 1_u64..=u64::MAX => { let q = __rb_n0 - 1_u64; px_net_div_eq(a, b, ((1_u64).checked_add(1_u64).expect("a number past 64 bits")).checked_add(q).expect("a number past 64 bits")) },
@@ -375,7 +345,7 @@ pub fn px_net_span_wide(a: u64, b: u64, below: u64) -> bool {
 }
 
 #[inline]
-pub fn px_net_span_match(a: u64, b: u64, span: u64) -> bool {
+pub(crate) fn px_net_span_match(a: u64, b: u64, span: u64) -> bool {
     match span {
         0_u64 => true,
         __rb_n0 @ 1_u64..=u64::MAX => { let below = __rb_n0 - 1_u64; px_net_span_wide(a, b, below) },
@@ -421,7 +391,7 @@ pub enum PxMethod {
 }
 
 #[inline]
-pub fn px_method_eq(a: PxMethod, b: PxMethod) -> bool {
+pub(crate) fn px_method_eq(a: PxMethod, b: PxMethod) -> bool {
     match (a, b) {
         (PxMethod::PxGet, PxMethod::PxGet) => true,
         (PxMethod::PxPost, PxMethod::PxPost) => true,
