@@ -1422,7 +1422,7 @@ fn flash_4hpu_decode_index_fastpath_t1_to_t16_64k_to_1m_bf16_and_fp8_kv() {
                 .unwrap();
                 let bp = plan_cached_mtp_batch_program(
                     &mtp_launcher, &spec, &arena, backing, Some(mtp_sram), &[[true, true]],
-                    &bound_lanes, mtp_geom, &mtp_moe, &[], batch_key, true, |_| Ok(()),
+                    &bound_lanes, mtp_geom, &mtp_moe, &[], &batch_key, true, |_| Ok(()),
                 )
                 .unwrap();
                 assert_eq!(bp.units.len(), 1);

@@ -40,7 +40,7 @@ fn draft(ctx_bucket: u32) -> MtpProgramKey {
     MtpProgramKey { lane: 0, ctx_bucket, kind }
 }
 
-fn sum<K: Ord + Copy>(cache: &PreparedProgramCache<K, usize>) -> usize {
+fn sum<K: Ord + Clone>(cache: &PreparedProgramCache<K, usize>) -> usize {
     cache.iter().map(|(_, n)| n).sum()
 }
 
@@ -61,7 +61,7 @@ impl Pool {
     }
 
     fn hot(&self) -> (Vec<DecodeProgramKey>, Vec<MtpProgramKey>) {
-        (self.decode.iter().map(|(k, _)| *k).filter(hot).collect(), self.mtp.iter().map(|(k, _)| *k).collect())
+        (self.decode.iter().map(|(k, _)| *k).filter(hot).collect(), self.mtp.iter().map(|(k, _)| k.clone()).collect())
     }
 
     fn reclaim(&mut self, mode: ReclaimMode, step: bool) {
@@ -321,7 +321,7 @@ fn a_hot_program_goes_only_when_nothing_else_can() {
                     let key = $key;
                     if !pool.$cache.contains(&key) {
                         pool.used += pages;
-                        pool.$cache.try_insert_miss(key, pages, &[], |_| panic!("count")).unwrap();
+                        pool.$cache.try_insert_miss(key.clone(), pages, &[], |_| panic!("count")).unwrap();
                         if pin {
                             pool.$cache.pin(key);
                         }

@@ -991,7 +991,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `compile.rs`: Live `DagSession` compilation for packed multi-lane trunk writing programs
 - `layout.rs`: Keys, safety validation, and fixed HBM control slab for packed multi-lane writing steps
 - `mixer.rs`: Packed multi-lane mixer lowering: shared stateless projections run ONCE across all `total_rows`, while stateful GDP recurrence and Sparse MQA indexer+attention …
-- `mod.rs`: Packed multi-lane trunk decode writing step (`M in 2..=4`, `sum(row_count) <= 16`) for `B = 2..8` multi-user NemoChonk Flash-422B and Nano-95B
+- `mod.rs`: Packed multi-lane trunk decode writing step (`M >= 2`, `sum(row_count) <= PACKED_MAX_ROWS`) for arbitrary multi-user NemoChonk Flash-422B and Nano-95B
 - `plan.rs`: Whole-stage packed multi-lane WRITING planner (`M in 2..=4`, `sum(row_count) <= 16`)
 
 ### `gaudium/src/engine/nemochonk/cards/direct_stage/`

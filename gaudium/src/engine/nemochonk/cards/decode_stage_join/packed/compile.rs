@@ -48,7 +48,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
     moe_cfgs: &BTreeMap<usize, MoeBlockConfig>,
     gdp_index_of_block: &BTreeMap<usize, usize>,
     sparse_index_of_block: &BTreeMap<usize, usize>,
-    key: PackedProgramKey,
+    key: &PackedProgramKey,
     max_step_rows: u32,
     order: StageOrder,
 ) -> Result<CachedPackedWritingProgram, PrepareError> {
@@ -176,7 +176,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
                         write_stage_stderr_line(&format!(
                             "[nemochonk] packed stage {} lanes={} rows={} program {ui}: order={} steps={} moved={} digest={} listed={} pages={}\n",
                             arena.rank,
-                            key.slice_count,
+                            key.slices().len(),
                             total_rows,
                             if order == StageOrder::Time { "time" } else { "listed" },
                             issued.len(),

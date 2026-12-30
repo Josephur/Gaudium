@@ -1,6 +1,6 @@
 //! Keys, safety validation, and fixed HBM control slab for packed multi-lane writing steps.
 
-use super::super::layout::{HeadLogitsLayout, HeadPick};
+use super::super::layout::{HeadLogitsLayout, HeadPick, UNIFIED_WRITING_MAX_ROWS};
 use crate::engine::direct_prefix::release;
 use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, StageDecodeUnit};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
@@ -14,10 +14,13 @@ use g2cf_exec::{
 
 /// Minimum concurrent lanes in one packed multi-lane trunk writing step.
 pub(crate) const PACKED_MIN_LANES: usize = 2;
-/// Maximum concurrent lanes in one packed multi-lane trunk writing step.
-pub(crate) const PACKED_MAX_LANES: usize = 4;
-/// Maximum total packed rows (`sum(row_count)`) across all slices in one packed writing step.
-pub(crate) const PACKED_MAX_ROWS: u32 = 16;
+/// Maximum total packed rows (`sum(row_count)`) across all slices in one packed writing step,
+/// matching the hardware writing-kernel ceiling [`UNIFIED_WRITING_MAX_ROWS`] (further bounded at
+/// runtime by each stage's `max_step_rows` / `border_rows`).
+pub(crate) const PACKED_MAX_ROWS: u32 = UNIFIED_WRITING_MAX_ROWS;
+/// Default packed verify-row floor reserved at placement when `lanes > 1` and packed steps are
+/// enabled (matches 4 lanes x 4 rows for MTP-3 without enlarging HBM scratch).
+pub(crate) const PACKED_STEP_DEFAULT_ROWS: u32 = 16;
 /// Opt-in environment variable enabling packed multi-lane trunk writing steps (default OFF).
 pub(crate) const PACKED_STEP_ENV: &str = "GAUDIUM_NEMO_PACKED_STEP";
 
@@ -56,36 +59,34 @@ impl From<PackedLaneSlice> for PackedSliceKey {
     }
 }
 
-/// `Copy + Ord` cache key for one compiled packed multi-lane writing step (`M in 2..=4`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// `Clone + Ord` cache key for one compiled packed multi-lane writing step (`M >= 2`, bounded by
+/// hardware row limits [`PACKED_MAX_ROWS`] and stage `max_step_rows`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PackedProgramKey {
-    pub slice_count: u8,
-    pub entries: [PackedSliceKey; PACKED_MAX_LANES],
+    pub entries: Vec<PackedSliceKey>,
     pub border_row_offset: u32,
     pub want_all_logits: bool,
     pub expert_class: ExpertClass,
 }
 
 impl PackedProgramKey {
-    /// Builds a validated `PackedProgramKey` from `2..=4` runtime [`PackedLaneSlice`]s.
+    /// Builds a `PackedProgramKey` from `>= 2` runtime [`PackedLaneSlice`]s (up to
+    /// [`PACKED_MAX_ROWS`] slices, since each slice consumes at least one row).
     pub(crate) fn from_slices(
         slices: &[PackedLaneSlice],
         border_row_offset: u32,
         want_all_logits: bool,
         expert_class: ExpertClass,
     ) -> Result<Self, String> {
-        if !(PACKED_MIN_LANES..=PACKED_MAX_LANES).contains(&slices.len()) {
+        let max_slices = PACKED_MAX_ROWS as usize;
+        if !(PACKED_MIN_LANES..=max_slices).contains(&slices.len()) {
             return Err(format!(
-                "packed writing step requires {PACKED_MIN_LANES}..={PACKED_MAX_LANES} slices, got {}",
+                "packed writing step requires {PACKED_MIN_LANES}..={max_slices} slices, got {}",
                 slices.len()
             ));
         }
-        let mut entries = [PackedSliceKey::default(); PACKED_MAX_LANES];
-        for (i, &s) in slices.iter().enumerate() {
-            entries[i] = PackedSliceKey::from(s);
-        }
+        let entries = slices.iter().copied().map(PackedSliceKey::from).collect();
         Ok(Self {
-            slice_count: slices.len() as u8,
             entries,
             border_row_offset,
             want_all_logits,
@@ -94,26 +95,22 @@ impl PackedProgramKey {
     }
 
     pub(crate) fn slices(&self) -> &[PackedSliceKey] {
-        let n = usize::from(self.slice_count).min(PACKED_MAX_LANES);
-        &self.entries[..n]
+        &self.entries
     }
 
     /// Validates all structural, disjoint-lane, row-budget, border-capacity, and context-bucket
     /// invariants before planning, compiling, or launching hardware.
-    // TODO(proof #1217): every slice satisfies `lane < arena.lanes`, all lanes are
-    // strictly pairwise disjoint (no duplicate lanes), `row_offset` tiles `0..total_rows`
-    // contiguously with `row_count >= 1`, `total_rows <= PACKED_MAX_ROWS.min(max_step_rows)`,
-    // `border_row_offset + total_rows <= arena.border_rows` on multi-card stages, and every
-    // `0 < ctx_bucket <= arena.lane_state.capacity_len`.
+    /// Row and border bounds match the OpenRattle-proved `bounds::checked_packed_rows` contract.
     pub(crate) fn validate(
         &self,
         arena: &StageArenaPlan,
         max_step_rows: u32,
     ) -> Result<u32, String> {
-        let n = usize::from(self.slice_count);
-        if !(PACKED_MIN_LANES..=PACKED_MAX_LANES).contains(&n) {
+        let n = self.entries.len();
+        let max_slices = PACKED_MAX_ROWS as usize;
+        if !(PACKED_MIN_LANES..=max_slices).contains(&n) {
             return Err(format!(
-                "packed writing key requires {PACKED_MIN_LANES}..={PACKED_MAX_LANES} slices, got {n}"
+                "packed writing key requires {PACKED_MIN_LANES}..={max_slices} slices, got {n}"
             ));
         }
         if self.expert_class != ExpertClass::Writing {
@@ -122,7 +119,7 @@ impl PackedProgramKey {
                 self.expert_class
             ));
         }
-        let sls = &self.entries[..n];
+        let sls = self.entries.as_slice();
         let cap_len = arena.lane_state.capacity_len as u32;
         let mut total_rows = 0u32;
 
@@ -160,35 +157,37 @@ impl PackedProgramKey {
                 ));
             }
         }
-        if total_rows > PACKED_MAX_ROWS {
-            return Err(format!(
-                "packed total_rows {total_rows} exceeds PACKED_MAX_ROWS ({PACKED_MAX_ROWS})"
-            ));
-        }
-        if total_rows > max_step_rows {
-            return Err(format!(
-                "packed total_rows {total_rows} exceeds max_step_rows ({max_step_rows})"
-            ));
-        }
         let is_first = arena.rank == 0;
         let is_last = arena.rank + 1 == arena.world_size;
-        if !is_first || !is_last {
-            let end = self
-                .border_row_offset
-                .checked_add(total_rows)
-                .ok_or("packed border_row_offset + total_rows overflow")?;
-            if end > arena.border_rows {
+        let check_border = !is_first || !is_last;
+        let row_cap = PACKED_MAX_ROWS.min(max_step_rows);
+        if !gaudium_base::rattle_bounds::checked_packed_rows(
+            u64::from(total_rows),
+            u64::from(row_cap),
+            u64::from(self.border_row_offset),
+            u64::from(arena.border_rows),
+            check_border,
+        ) {
+            if total_rows > PACKED_MAX_ROWS {
                 return Err(format!(
-                    "packed border rows {}+{} exceed arena.border_rows {}",
-                    self.border_row_offset, total_rows, arena.border_rows
+                    "packed total_rows {total_rows} exceeds PACKED_MAX_ROWS ({PACKED_MAX_ROWS})"
                 ));
             }
+            if total_rows > max_step_rows {
+                return Err(format!(
+                    "packed total_rows {total_rows} exceeds max_step_rows ({max_step_rows})"
+                ));
+            }
+            return Err(format!(
+                "packed border rows {}+{} exceed arena.border_rows {}",
+                self.border_row_offset, total_rows, arena.border_rows
+            ));
         }
         Ok(total_rows)
     }
 }
 
-/// Fixed HBM control slab for a packed multi-lane writing step (`M in 2..=4`).
+/// Fixed HBM control slab for a packed multi-lane writing step (`M >= 2`).
 ///
 /// Packs flat rank-0 `input_tokens [total_rows]`, one shared zero `valid` word, and independent
 /// per-slice cursors and per-GDP conv ring slots so ONE PDMA upload updates all `M` lanes atomically.
@@ -225,9 +224,10 @@ impl PackedCtrlLayout {
         conv_sides: &[u32],
     ) -> Result<Self, String> {
         let m_count = slices.len();
-        if !(PACKED_MIN_LANES..=PACKED_MAX_LANES).contains(&m_count) {
+        let max_slices = PACKED_MAX_ROWS as usize;
+        if !(PACKED_MIN_LANES..=max_slices).contains(&m_count) {
             return Err(format!(
-                "PackedCtrlLayout requires {PACKED_MIN_LANES}..={PACKED_MAX_LANES} slices, got {m_count}"
+                "PackedCtrlLayout requires {PACKED_MIN_LANES}..={max_slices} slices, got {m_count}"
             ));
         }
         if total_rows == 0 || total_rows > PACKED_MAX_ROWS {

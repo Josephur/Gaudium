@@ -927,7 +927,7 @@ pub(super) fn print_tail() {
          \x20                       apart, and a prompt that waits on a card busy with steps gets its\n\
          \x20                       turn after four of them (same tokens; default 0, anything but 0\n\
          \x20                       and 1 is refused),\n\
-         \x20                       --parallel accepts 1..=16 lanes subject to per-card memory.\n\
+         \x20                       --parallel accepts any positive lane count subject to per-card memory.\n\
          \x20                       GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary\n\
          \x20                       halfway to the last reusable tile (default 0). Other values\n\
          \x20                       are refused. Requires --cache-ram or --prompt-store with saves.\n\

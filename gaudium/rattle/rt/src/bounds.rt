@@ -112,6 +112,52 @@ pub fn checked_step_bounds(cur_pos: u64, rows: u64, ctx_bucket: u64, max_ctx: u6
     true
 }
 
+/// Validates packed multi-lane writing step row bounds: `0 < total_rows <= max_step_rows`, and
+/// when `check_border` holds, `[border_offset, border_offset + total_rows) ⊆ [0, border_rows]`
+/// without `u64` overflow.
+pub fn checked_packed_rows(
+    total_rows: u64,
+    max_step_rows: u64,
+    border_offset: u64,
+    border_rows: u64,
+    check_border: bool,
+) -> bool
+    ensures {
+        result ≡ true → (0 < total_rows) × (total_rows ≤ max_step_rows) ×
+        (check_border ≡ true →
+            (border_offset + total_rows ≤ border_rows) × (border_offset + total_rows < 2 ^ 64))
+    }
+{
+    if total_rows == 0 || total_rows > max_step_rows {
+        return false;
+    }
+    if check_border {
+        if border_offset > border_rows || total_rows > border_rows - border_offset {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the balanced wave count for `live` active lanes on a `stages`-stage pipeline where
+/// each wave packs at most `max_width` lanes: returns `Some(waves)` with `0 < waves <= live`,
+/// `waves >= min(live, stages)`, and `live <= waves * max_width`.
+pub fn checked_wave_partition(live: u64, max_width: u64, stages: u64) -> Option<u64>
+    ensures {
+        (w : ℕ) → result ≡ Some w → (0 < live) × (0 < max_width) × (0 < stages) ×
+        (0 < w) × (w ≤ live) × (stages ≤ live → stages ≤ w) × (live < stages → w ≡ live) ×
+        (live ≤ w * max_width)
+    }
+{
+    if live == 0 || max_width == 0 || stages == 0 {
+        return None;
+    }
+    let ceil_w = (live - 1) / max_width + 1;
+    let floor_s = if live < stages { live } else { stages };
+    let waves = if ceil_w < floor_s { floor_s } else { ceil_w };
+    Some(waves)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_checked_hbm(addr: u64, offset: u64, bytes: u64) -> bool {
     checked_hbm(addr, offset, bytes)
@@ -161,4 +207,31 @@ pub extern "C" fn gr_checked_step_bounds(
     max_ctx: u64,
 ) -> bool {
     checked_step_bounds(cur_pos, rows, ctx_bucket, max_ctx)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_checked_packed_rows(
+    total_rows: u64,
+    max_step_rows: u64,
+    border_offset: u64,
+    border_rows: u64,
+    check_border: bool,
+) -> bool {
+    checked_packed_rows(total_rows, max_step_rows, border_offset, border_rows, check_border)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_checked_wave_partition(
+    live: u64,
+    max_width: u64,
+    stages: u64,
+    out: &mut u64,
+) -> bool {
+    match checked_wave_partition(live, max_width, stages) {
+        Some(w) => {
+            *out = w;
+            true
+        }
+        None => false,
+    }
 }

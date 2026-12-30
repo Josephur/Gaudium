@@ -144,7 +144,7 @@ fn serving_command_pages_at_sixteen_slots() {
                     &fx.v2_weights,
                     &fx.gdp_map,
                     &fx.sp_map,
-                    key,
+                    &key,
                     16,
                     true,
                     |_| Ok(()),
@@ -298,7 +298,7 @@ fn serving_command_pages_at_sixteen_slots() {
                             geom,
                             &moe,
                             &[],
-                            key,
+                            &key,
                             true,
                             |_| Ok(()),
                         )

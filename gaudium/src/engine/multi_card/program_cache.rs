@@ -90,7 +90,7 @@ static USES: AtomicU64 = AtomicU64::new(0);
 // no key with `pins[k] > 0` or in `spare` is evicted by LRU/room/unpinned release or replaced by
 // `try_insert_miss`, and every inserted `V` is released exactly once via `release_one` on
 // eviction, replacement, or close.
-pub struct PreparedProgramCache<K: Ord + Copy, V> {
+pub struct PreparedProgramCache<K: Ord + Clone, V> {
     capacity: usize,
     entries: BTreeMap<K, V>,
     order: VecDeque<(K, u64)>,
@@ -100,7 +100,7 @@ pub struct PreparedProgramCache<K: Ord + Copy, V> {
     evictions: u64,
 }
 
-impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
+impl<K: Ord + Clone, V> PreparedProgramCache<K, V> {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
@@ -256,7 +256,7 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
     /// every expert block without ever reusing one if only the expert cache makes room.
     // TODO(proof #1217): only idle, unpinned, unspared entries leave, exactly once each.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn make_room_by_age_if_idle<S, L: Ord + Copy, W>(
+    pub(crate) fn make_room_by_age_if_idle<S, L: Ord + Clone, W>(
         &mut self,
         other: &mut PreparedProgramCache<L, W>,
         flight: &SramFlightGuard,
@@ -315,7 +315,7 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
     pub fn keep(&mut self, key: &K) -> bool {
         let resident = self.contains(key);
         if resident {
-            self.touch(*key);
+            self.touch(key.clone());
         }
         resident
     }
@@ -324,7 +324,7 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
     pub fn get_hit(&mut self, key: &K) -> Option<&V> {
         if self.entries.contains_key(key) {
             self.hits += 1;
-            self.touch(*key);
+            self.touch(key.clone());
             self.entries.get(key)
         } else {
             None
@@ -395,8 +395,8 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
             }
         }
         self.misses += 1;
-        self.record_use(key);
-        self.entries.insert(key, value);
+        self.record_use(key.clone());
+        self.entries.insert(key.clone(), value);
         Ok(self.entries.get(&key).expect("just inserted"))
     }
 
@@ -424,8 +424,8 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
                 break;
             }
         }
-        self.record_use(key);
-        self.entries.insert(key, value);
+        self.record_use(key.clone());
+        self.entries.insert(key.clone(), value);
         self.entries.get(&key).expect("just inserted")
     }
 

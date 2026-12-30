@@ -54,7 +54,7 @@ use super::decode_cache::{
     step_ctx_bucket, CachedMtpProgram, DecodeProgramKey, ExpertClass, MtpBatchCtrlLayout,
     MtpBatchDraftInput, MtpBatchKey, MtpBatchLaneKey, MtpCtrlLayout, MtpDraftHeadMode,
     MtpPrimeCtrlLayout, MtpProgramKey, MtpProgramKind, PreparedProgramCache, WideMoeCacheKey,
-    DEFAULT_CACHE_CAPACITY, FINE_SCAN_ENV, MIN_FREE_CMD_PAGES_FOR_COMPILE, MTP_BATCH_MAX_LANES,
+    DEFAULT_CACHE_CAPACITY, FINE_SCAN_ENV, MIN_FREE_CMD_PAGES_FOR_COMPILE, MTP_BATCH_MAX_ROWS,
     MTP_BATCH_MIN_LANES, MTP_CACHE_MAX_DEPTH, MTP_PRIME_BATCH_WIDTHS,
 };
 use super::decode_stage_join::{
@@ -62,7 +62,7 @@ use super::decode_stage_join::{
     packed::{
         compile_packed_stage_writing, trunk_page_shares, DecodePackedCache, PackedLaneSlice,
         PackedProgramKey, DEFAULT_PACKED_CACHE_CAPACITY, DEFAULT_PACKED_MAX_COMMAND_PAGES,
-        PACKED_MAX_LANES, PACKED_MAX_ROWS, PACKED_MIN_LANES,
+        PACKED_MAX_ROWS, PACKED_MIN_LANES,
     },
     require_bf16_join,
     CachedUnifiedWritingProgram, HeadLogitsLayout, HeadPick, HeadPickKind, StageOrder, BF16_JOIN_ENV, STAGE_ORDER_ENV,

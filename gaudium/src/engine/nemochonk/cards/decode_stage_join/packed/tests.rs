@@ -1,4 +1,4 @@
-//! Deterministic offline host tests for packed multi-lane trunk writing steps (`M in 2..=4`).
+//! Deterministic offline host tests for packed multi-lane trunk writing steps (`M >= 2`).
 
 mod residency;
 use super::layout::parse_packed_step_env;
@@ -245,7 +245,7 @@ fn packed_key_validation_ctrl_slab_and_env_gate_enforce_all_invariants() {
     let pl = plan_placement(&req).unwrap();
     let fx = build_stage_fixture("Flash", &spec, &pl, &pl.stages[0], state_opts, 16, false, &StageFormats::BF16);
 
-    // 2. Rejects M < 2 and M > 4.
+    // 2. Rejects M < 2 and M > PACKED_MAX_ROWS, while admitting M > 4 (e.g. 5 lanes) cleanly.
     assert!(PackedProgramKey::from_slices(
         &[PackedLaneSlice { lane: 0, row_offset: 0, row_count: 4, start_pos: 0, ctx_bucket: 8192 }],
         0,
@@ -253,19 +253,26 @@ fn packed_key_validation_ctrl_slab_and_env_gate_enforce_all_invariants() {
         ExpertClass::Writing,
     )
     .is_err());
-    assert!(PackedProgramKey::from_slices(
-        &[
-            PackedLaneSlice { lane: 0, row_offset: 0, row_count: 1, start_pos: 0, ctx_bucket: 512 },
-            PackedLaneSlice { lane: 1, row_offset: 1, row_count: 1, start_pos: 0, ctx_bucket: 512 },
-            PackedLaneSlice { lane: 2, row_offset: 2, row_count: 1, start_pos: 0, ctx_bucket: 512 },
-            PackedLaneSlice { lane: 3, row_offset: 3, row_count: 1, start_pos: 0, ctx_bucket: 512 },
-            PackedLaneSlice { lane: 0, row_offset: 4, row_count: 1, start_pos: 0, ctx_bucket: 512 },
-        ],
-        0,
-        false,
-        ExpertClass::Writing,
-    )
-    .is_err());
+    let five_slices: Vec<_> = (0..5)
+        .map(|lane| PackedLaneSlice {
+            lane,
+            row_offset: lane as u32,
+            row_count: 1,
+            start_pos: 0,
+            ctx_bucket: 512,
+        })
+        .collect();
+    assert!(PackedProgramKey::from_slices(&five_slices, 0, false, ExpertClass::Writing).is_ok());
+    let too_many: Vec<_> = (0..=(PACKED_MAX_ROWS as usize))
+        .map(|lane| PackedLaneSlice {
+            lane,
+            row_offset: lane as u32,
+            row_count: 1,
+            start_pos: 0,
+            ctx_bucket: 512,
+        })
+        .collect();
+    assert!(PackedProgramKey::from_slices(&too_many, 0, false, ExpertClass::Writing).is_err());
 
     // 3. Rejects duplicate lanes before planning/launch!
     let dup = PackedProgramKey::from_slices(
@@ -301,10 +308,10 @@ fn packed_key_validation_ctrl_slab_and_env_gate_enforce_all_invariants() {
         ),
         (
             vec![
-                PackedLaneSlice { lane: 0, row_offset: 0, row_count: 9, start_pos: 0, ctx_bucket: 512 },
-                PackedLaneSlice { lane: 1, row_offset: 9, row_count: 8, start_pos: 0, ctx_bucket: 512 },
+                PackedLaneSlice { lane: 0, row_offset: 0, row_count: 33, start_pos: 0, ctx_bucket: 512 },
+                PackedLaneSlice { lane: 1, row_offset: 33, row_count: 32, start_pos: 0, ctx_bucket: 512 },
             ],
-            32,
+            64,
             ExpertClass::Writing,
         ),
         (
@@ -628,7 +635,7 @@ fn check_packed_flash(fmt: &str, formats: &StageFormats, only: &[&str]) {
                     &fx.v2_weights,
                     &fx.gdp_map,
                     &fx.sp_map,
-                    key,
+                    &key,
                     16,
                     true,
                     |_| Ok(()),
@@ -688,9 +695,9 @@ fn check_packed_flash(fmt: &str, formats: &StageFormats, only: &[&str]) {
                         });
                     total_pages += pages;
                 }
-                if lanes >= 8 && total_rows == PACKED_MAX_ROWS {
+                if lanes >= 8 && total_rows == PACKED_STEP_DEFAULT_ROWS {
                     // One steady verify key per four-lane group on this stage.
-                    assert!(total_pages * (lanes as usize / PACKED_MAX_LANES) <= DEFAULT_PACKED_MAX_COMMAND_PAGES);
+                    assert!(total_pages * (lanes as usize / 4) <= DEFAULT_PACKED_MAX_COMMAND_PAGES);
                 }
                 assert!(
                     total_pages <= DEFAULT_PACKED_MAX_COMMAND_PAGES && total_pages < STOCK_SHARED_PAGES / 2,
@@ -767,7 +774,7 @@ fn check_packed_flash(fmt: &str, formats: &StageFormats, only: &[&str]) {
                     &fx.v2_weights,
                     &fx.gdp_map,
                     &fx.sp_map,
-                    k256,
+                    &k256,
                     16,
                     true,
                     |_| Ok(()),
@@ -926,12 +933,12 @@ fn check_packed_nano(fmt: &str, formats: &StageFormats, lanes: usize) {
 
     for &(name, sls) in nano_shapes {
         let what = format!("{name} {fmt}");
-        if lanes > 4 && sls.len() != PACKED_MAX_LANES {
+        if lanes > 4 && sls.len() != 4 {
             continue;
         }
         let mut group = sls.to_vec();
         for sl in &mut group {
-            sl.lane += lanes - PACKED_MAX_LANES;
+            sl.lane += lanes - 4;
         }
         let sls = &group;
         let active_lanes: Vec<usize> = sls.iter().map(|s| s.lane).collect();
@@ -952,7 +959,7 @@ fn check_packed_nano(fmt: &str, formats: &StageFormats, lanes: usize) {
             &fx.v2_weights,
             &fx.gdp_map,
             &fx.sp_map,
-            key,
+            &key,
             16,
             true,
             |_| Ok(()),
@@ -979,7 +986,7 @@ fn check_packed_nano(fmt: &str, formats: &StageFormats, lanes: usize) {
             total_pages += Dag::tiled_window_pages(&wired, &grp.reuse, STOCK_COMPLETION_DEPTH)
                 .unwrap_or_else(|e| panic!("{what} unit {ui} pages failed: {e:?}"));
         }
-        assert!(total_pages * (lanes / PACKED_MAX_LANES) <= DEFAULT_PACKED_MAX_COMMAND_PAGES);
+        assert!(total_pages * (lanes / 4) <= DEFAULT_PACKED_MAX_COMMAND_PAGES);
         eprintln!(
             "[packed Nano B={lanes}] {what:34} T={total_rows:2}: dags={} nodes={total_nodes:5} pages={total_pages:4}",
             planned.units.len()
@@ -1079,7 +1086,7 @@ fn packed_bf16_flash_and_aliased_bound_lane_refusal_pass() {
             &fx.v2_weights,
             &fx.gdp_map,
             &fx.sp_map,
-            key,
+            &key,
             16,
             true,
             |_| Ok(()),
@@ -1104,7 +1111,7 @@ fn packed_bf16_flash_and_aliased_bound_lane_refusal_pass() {
             &fx.v2_weights,
             &fx.gdp_map,
             &fx.sp_map,
-            key,
+            &key,
             16,
             true,
             |_| Ok(()),

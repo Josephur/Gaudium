@@ -530,8 +530,8 @@ mod cases {
         cfg.models.push(ModelSpecEntry { id: "nc".into(), dir: PathBuf::from("missing") });
         let aliases = direct::DirectAliases { ids: &["nc".to_string()], h6: PathBuf::from("h6"), profile: None };
 
-        // 1..=16 lanes admitted by prepare
-        for lanes in [1u64, 4, 8, 9, 16] {
+        // Arbitrary positive lane counts admitted by prepare (bounded later by per-card HBM)
+        for lanes in [1u64, 4, 8, 9, 16, 20, 32] {
             let mut c = cfg.clone();
             c.parallel = lanes;
             direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]).unwrap();
@@ -539,12 +539,12 @@ mod cases {
             assert_eq!(own.direct_family, Some(ModelFamily::NemoChonk));
         }
 
-        // 0 and 17 lanes refused with a clear message before opening any card
-        for bad_lanes in [0u64, 17] {
+        // 0 lanes refused with a clear message before opening any card
+        {
             let mut c = cfg.clone();
-            c.parallel = bad_lanes;
+            c.parallel = 0;
             let err = direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]).unwrap_err();
-            assert!(err.contains("1 to 16 lanes"), "unexpected err: {err}");
+            assert!(err.contains("at least 1 lane"), "unexpected err: {err}");
         }
 
         // Host vision and embedding/PLE options refused cleanly

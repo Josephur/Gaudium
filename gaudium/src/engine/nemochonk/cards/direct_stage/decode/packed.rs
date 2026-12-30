@@ -26,7 +26,7 @@ impl DirectStageBackend {
             || self.tap_writer.is_some()
             || self.observations.as_ref().is_some_and(|o| slices.iter().any(|sl| o.active(sl.lane)))
             || slices.len() < PACKED_MIN_LANES
-            || slices.len() > PACKED_MAX_LANES
+            || slices.len() > PACKED_MAX_ROWS as usize
         {
             return Ok(None);
         }
@@ -227,7 +227,7 @@ impl DirectStageBackend {
                             &self.moe_cfgs,
                             &self.gdp_index_of_block,
                             &self.sparse_index_of_block,
-                            key,
+                            &key,
                             max_step_rows,
                             self.stage_order,
                         )
@@ -246,7 +246,7 @@ impl DirectStageBackend {
             let kept = self.decode_packed_cache.try_insert_miss_if_idle(
                 &live.sram_guard,
                 &mut live.session,
-                key,
+                key.clone(),
                 compiled,
                 &gone,
             );
@@ -282,8 +282,8 @@ impl DirectStageBackend {
     ) -> Result<StepOutput, String> {
         let key = self.ensure_packed_program(packed_slices, bound_lanes, total_rows, is_last)?;
         let base = self.arena_base()?;
-        let _ = self.decode_packed_cache.pin(key);
-        *pinned = Some(key);
+        let _ = self.decode_packed_cache.pin(key.clone());
+        *pinned = Some(key.clone());
 
         if snapshot_for_rollback {
             for sl in packed_slices {

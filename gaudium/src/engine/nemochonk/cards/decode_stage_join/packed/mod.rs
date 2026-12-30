@@ -1,5 +1,5 @@
-//! Packed multi-lane trunk decode writing step (`M in 2..=4`, `sum(row_count) <= 16`)
-//! for `B = 2..8` multi-user NemoChonk Flash-422B and Nano-95B.
+//! Packed multi-lane trunk decode writing step (`M >= 2`, `sum(row_count) <= PACKED_MAX_ROWS`)
+//! for arbitrary multi-user NemoChonk Flash-422B and Nano-95B.
 //!
 //! Runs every stateless weight operation **ONCE** across all `sum(row_count)` packed rows
 //! (`Embed`, `WresReadNorm`, `wqkv`/`wo_gate`/`wo`, `wq`/`wk`/`wv`, indexer `wq_b`/`wk`/`weights_proj`,
@@ -21,8 +21,8 @@ pub(crate) use cache::{
 };
 pub(in crate::engine::nemochonk::cards) use compile::compile_packed_stage_writing;
 pub(crate) use layout::{
-    parse_packed_step_env, PackedLaneSlice, PackedProgramKey, PACKED_MAX_LANES, PACKED_MAX_ROWS,
-    PACKED_MIN_LANES,
+    parse_packed_step_env, PackedLaneSlice, PackedProgramKey, PACKED_MAX_ROWS, PACKED_MIN_LANES,
+    PACKED_STEP_DEFAULT_ROWS,
 };
 #[allow(unused_imports)]
 pub(crate) use layout::{

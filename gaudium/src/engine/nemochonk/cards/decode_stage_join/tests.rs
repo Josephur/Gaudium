@@ -727,7 +727,7 @@ fn check_flash_steps(max_step_rows: u32, check: FlashCheck, formats: &StageForma
                     (1..=3).flat_map(move |depth| [false, true].map(|searched| (512, MtpProgramKind::DraftChain { depth, head_mode, searched })))
                 }));
             for (ctx_bucket, kind) in kinds {
-                let key = MtpProgramKey { lane, ctx_bucket, kind };
+                let key = MtpProgramKey { lane, ctx_bucket, kind: kind.clone() };
                 let plan = plan_cached_mtp_program(
                     &launcher, &spec, &steps, backing, None, &[], &bound, geom(&mtp.dsa), &moe, key, false, true, |_| Ok(()),
                 )
@@ -2491,7 +2491,7 @@ fn lbf16_shared_head_and_mtp_bind_all_rows() {
                 } else {
                     8192
                 },
-                kind,
+                kind: kind.clone(),
             };
             let p = plan_cached_mtp_program(
                 &launcher,

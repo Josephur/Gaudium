@@ -55,7 +55,7 @@ pub(crate) use mtp_prime::{
 };
 pub(crate) use mtp_batch::{
     batch_chunk_sizes, MtpBatchCtrlLayout, MtpBatchDraftInput, MtpBatchKey, MtpBatchLaneKey,
-    MTP_BATCH_MAX_LANES, MTP_BATCH_MIN_LANES,
+    MTP_BATCH_MAX_ROWS, MTP_BATCH_MIN_LANES,
 };
 pub(super) use mtp_batch::compile_cached_mtp_batch_program;
 pub(crate) use stage_plan::{JoinedNodeGroup, PinnedLauncher, StageDecodeUnit};
