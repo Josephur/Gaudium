@@ -7,7 +7,53 @@ use g2cf_exec::{
     },
     runtime::custom::NicBinding,
 };
+use g2cf_proto::crypto::sha256;
 use std::cell::Cell;
+use std::path::Path;
+
+thread_local! {
+    /// Scoped radar capabilities resolved from the explicit NIC profile during parent/standalone
+    /// planning (`None`: fall back to this worker's `direct_owner::staged_profile()`).
+    static SCOPED_RADAR_CAPS: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+struct ResetRadarCaps(Option<u32>);
+impl Drop for ResetRadarCaps {
+    fn drop(&mut self) {
+        SCOPED_RADAR_CAPS.with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with radar capabilities `caps` visible to Direct tap planning on this thread.
+pub(crate) fn with_radar_caps<R>(caps: u32, f: impl FnOnce() -> R) -> R {
+    let prev = SCOPED_RADAR_CAPS.with(|c| c.replace(Some(caps)));
+    let _reset = ResetRadarCaps(prev);
+    f()
+}
+
+/// Runs `f` with the radar capabilities of the staged NIC profile at `root` (`None` or
+/// unrecognized profile fails closed to `0`). Performs zero filesystem I/O when `--context-radar`
+/// is off.
+pub(crate) fn with_profile<R>(root: Option<&Path>, f: impl FnOnce() -> R) -> R {
+    if !crate::nic::options::get().radar {
+        return f();
+    }
+    let caps = root
+        .and_then(|p| Release::of_profile(p).ok())
+        .map_or(0, Release::radar_caps);
+    with_radar_caps(caps, f)
+}
+
+/// Radar capabilities (`fw::CAP_RADAR_*`) of the NIC profile in scope for the current Direct
+/// planning call, failing closed to `0` when no recognized profile is staged.
+pub(crate) fn current_radar_caps() -> u32 {
+    if let Some(caps) = SCOPED_RADAR_CAPS.with(Cell::get) {
+        return caps;
+    }
+    crate::engine::direct_owner::staged_profile()
+        .and_then(|root| Release::of_profile(&root).ok())
+        .map_or(0, Release::radar_caps)
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -53,6 +99,30 @@ impl Release {
 
     pub(crate) fn has_observer(self) -> bool {
         matches!(self, Self::Observer | Self::LongRadar)
+    }
+
+    /// Radar capabilities (`fw::CAP_RADAR_*`) advertised by this pinned NIC image release.
+    pub(crate) fn radar_caps(self) -> u32 {
+        match self {
+            Self::LongRadar => fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED,
+            Self::RadarProbes | Self::FiveRoles | Self::Observer => 0,
+        }
+    }
+
+    /// Identifies the pinned NIC image inside a staged profile directory (`<root>/images/eng_gaudium_nic.bin`).
+    pub(crate) fn of_profile(root: &Path) -> Result<Self> {
+        use std::io::Read;
+        let path = root.join("images").join(NAME);
+        let mut data = Vec::new();
+        std::fs::File::open(&path)?
+            .take(fw::IMAGE_BYTES + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 != fw::IMAGE_BYTES {
+            return Err(format!("wrong NIC image size for {}", path.display()).into());
+        }
+        crate::nic::start::check_image(&data)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        Self::identify(sha256(&data))
     }
 
     pub(crate) fn role(self, arc: u32) -> Result<u32> {
@@ -171,8 +241,15 @@ impl VerifiedArcs {
     }
 
     // TODO(rusty-bends-overhaul): The owner may send work only to an
-    // independently authenticated physical ARC with the requested role.
-    pub(super) fn take(&self, radar: bool, probes: bool, observer: bool) -> std::result::Result<(), String> {
+    // independently authenticated physical ARC with the requested role and
+    // pinned radar capabilities.
+    pub(super) fn take(
+        &self,
+        radar: bool,
+        radar_caps: u32,
+        probes: bool,
+        observer: bool,
+    ) -> std::result::Result<(), String> {
         let mask = self.observed.take();
         let release = self.release.take().ok_or("missing Direct NIC discovery")?;
         for (needed, arc, role) in [
@@ -188,6 +265,12 @@ impl VerifiedArcs {
                     "Direct NIC ARC {arc} was not authenticated for role {role}"
                 ));
             }
+        }
+        if radar && release.radar_caps() & radar_caps != radar_caps {
+            return Err(format!(
+                "Direct NIC release {release:?} lacks required radar capabilities (need {radar_caps:#x}, has {:#x}). Restage the Direct NIC profile with the LongRadar image",
+                release.radar_caps()
+            ));
         }
         Ok(())
     }
@@ -237,17 +320,17 @@ mod tests {
     fn a_bind_consumes_its_own_discovery_even_when_a_requested_core_is_absent() {
         for release in Release::ALL {
             let v = VerifiedArcs::default();
-            assert!(v.take(true, true, false).is_err());
+            assert!(v.take(true, 0, true, false).is_err());
             discover(&v, release, fw::ARC_RADAR).unwrap();
-            assert!(v.take(true, true, false).is_err());
-            assert!(v.take(true, false, false).is_err());
+            assert!(v.take(true, 0, true, false).is_err());
+            assert!(v.take(true, 0, false, false).is_err());
             discover(&v, release, fw::ARC_PROBES).unwrap();
-            v.take(false, true, false).unwrap();
+            v.take(false, 0, true, false).unwrap();
             for arc in 45..=68 {
                 discover(&v, release, arc).unwrap();
             }
-            v.take(true, true, false).unwrap();
-            assert!(v.take(true, true, false).is_err());
+            v.take(true, 0, true, false).unwrap();
+            assert!(v.take(true, 0, true, false).is_err());
         }
     }
 
@@ -256,10 +339,31 @@ mod tests {
         let v = VerifiedArcs::default();
         for image in Release::ALL {
             discover(&v, image, fw::ARC_RADAR).unwrap();
-            assert!(v.take(false, false, true).is_err());
+            assert!(v.take(false, 0, false, true).is_err());
             discover(&v, image, fw::ARC_OBSERVER).unwrap();
-            assert_eq!(v.take(false, false, true).is_ok(), image.has_observer());
-            assert!(v.take(false, false, true).is_err());
+            assert_eq!(v.take(false, 0, false, true).is_ok(), image.has_observer());
+            assert!(v.take(false, 0, false, true).is_err());
+        }
+    }
+
+    #[test]
+    fn wide_and_packed_radar_require_long_radar_pin() {
+        let v = VerifiedArcs::default();
+        for release in Release::ALL {
+            for need in [
+                fw::CAP_RADAR_WIDE,
+                fw::CAP_RADAR_PACKED,
+                fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED,
+            ] {
+                discover(&v, release, fw::ARC_RADAR).unwrap();
+                let res = v.take(true, need, false, false);
+                assert_eq!(
+                    res.is_ok(),
+                    release == Release::LongRadar,
+                    "release={release:?} need={need:#x} res={res:?}"
+                );
+                assert!(v.take(true, 0, false, false).is_err(), "discovery must be consumed on both pass and fail");
+            }
         }
     }
 
@@ -269,6 +373,27 @@ mod tests {
         discover(&v, Release::FiveRoles, fw::ARC_RADAR).unwrap();
         assert!(discover(&v, Release::FiveRoles, fw::ARC_RADAR).is_err());
         assert!(discover(&v, Release::RadarProbes, fw::ARC_PROBES).is_err());
-        assert!(v.take(true, true, false).is_err());
+        assert!(v.take(true, 0, true, false).is_err());
+    }
+
+    #[test]
+    fn scoped_radar_caps_restores_previous_value_and_fails_closed() {
+        assert_eq!(current_radar_caps(), 0);
+        assert!(Release::of_profile(Path::new("/nonexistent/direct/nic/profile")).is_err());
+        assert_eq!(Release::RadarProbes.radar_caps(), 0);
+        assert_eq!(Release::FiveRoles.radar_caps(), 0);
+        assert_eq!(Release::Observer.radar_caps(), 0);
+        assert_eq!(
+            Release::LongRadar.radar_caps(),
+            fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED
+        );
+        with_radar_caps(fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED, || {
+            assert_eq!(current_radar_caps(), fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED);
+            with_radar_caps(fw::CAP_RADAR_WIDE, || {
+                assert_eq!(current_radar_caps(), fw::CAP_RADAR_WIDE);
+            });
+            assert_eq!(current_radar_caps(), fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED);
+        });
+        assert_eq!(current_radar_caps(), 0);
     }
 }

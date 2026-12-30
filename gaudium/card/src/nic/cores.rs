@@ -474,6 +474,11 @@ impl SharedLink {
         Arc::clone(&self.0)
     }
 
+    /// Capabilities reported by the verified NIC firmware (`fw::CAP_*`).
+    pub fn caps(&self) -> u32 {
+        self.locked().caps()
+    }
+
     /// What took the core out of use (`None`: nothing did, or the thread is at work with it).
     pub fn trouble(&self) -> Option<String> {
         self.0.try_lock().ok()?.trouble.clone()

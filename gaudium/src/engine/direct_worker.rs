@@ -287,18 +287,22 @@ pub(crate) fn start(
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
     // Decide in the parent so per-alias declines appear in /props. Only
     // the features selected for this model may be configured in the child.
-    let plan = DirectPlan::select(
-        crate::engine::qwen4::insight::tap_model(&spec),
-        cfg.max_ctx,
-        crate::engine::insight::direct::Lanes::ONE,
-        cfg.probes_file.as_deref(),
-        true,
-    )?;
-    if plan.is_some() && profile.is_none() {
-        return Err("Direct NIC observations require --q4-direct-nic".into());
-    }
-    // (the kept positions are decided here, once, and the worker plans them as told)
-    let (mut cfg, (draft, mem_report)): (_, (_, MemReport)) = Options::TOKEN.kept_plan(&spec, cfg, profile.is_some())?;
+    let (plan, (mut cfg, (draft, mem_report))): (_, (_, (_, MemReport))) =
+        crate::engine::insight::direct::profile::with_profile(profile, || {
+            let plan = DirectPlan::select(
+                crate::engine::qwen4::insight::tap_model(&spec),
+                cfg.max_ctx,
+                crate::engine::insight::direct::Lanes::ONE,
+                cfg.probes_file.as_deref(),
+                true,
+            )?;
+            if plan.is_some() && profile.is_none() {
+                return Err("Direct NIC observations require --q4-direct-nic".into());
+            }
+            // (the kept positions are decided here, once, and the worker plans them as told)
+            let kept = Options::TOKEN.kept_plan(&spec, cfg, profile.is_some())?;
+            Ok::<_, String>((plan, kept))
+        })?;
     if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
         cfg.hbm_limit_bytes = Some(crate::engine::direct_hbm::limit_for(&cfg)?);
     }

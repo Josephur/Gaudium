@@ -1847,11 +1847,15 @@ pub(in crate::server) fn routes_of(
                 crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
             }
             if plan.lanes > 1 {
-                let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
+                let plan = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
+                    crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some())
+                });
                 routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
                 continue;
             }
-            let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some());
+            let bytes = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
+                crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some())
+            });
             let images = plan.vision_max_patches > 0;
             routes.insert(
                 id.clone(),
@@ -1883,9 +1887,12 @@ pub(in crate::server) fn routes_of(
             direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
             let profile = profile.clone();
             if plan.lanes > 1 {
+                let planned = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
+                    direct::batch_worker::serving_lanes(&plan, &spec, profile.is_some())
+                });
                 routes.insert(
                     id.clone(),
-                    Route::planned(id, direct::batch_worker::serving_lanes(&plan, &spec, profile.is_some()), |(bytes, beside)| Route::Q4Batch {
+                    Route::planned(id, planned, |(bytes, beside)| Route::Q4Batch {
                         h6: h6.clone(),
                         profile,
                         bytes,
@@ -1898,7 +1905,9 @@ pub(in crate::server) fn routes_of(
                 .get(id)
                 .and_then(|o| *o)
                 .ok_or_else(|| format!("Direct alias {id}: missing resolved Qwen4 Direct options"))?;
-            let bytes = options.verifier_bytes(&spec, &plan, profile.is_some());
+            let bytes = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
+                options.verifier_bytes(&spec, &plan, profile.is_some())
+            });
             routes.insert(
                 id.clone(),
                 Route::planned(id, bytes, |bytes| Route::Qwen4 { h6: h6.clone(), profile, bytes })?,
@@ -1923,7 +1932,9 @@ pub(in crate::server) fn routes_of(
                 .ok_or("missing Direct alias")?;
             let qcfg = mg_config(cfg, id, &entry.dir)?;
             use crate::engine::muse_glimmer::direct::{serving_bytes_for, serving_lanes};
-            let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) };
+            let plan = crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
+                if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) }
+            });
             routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
@@ -1939,7 +1950,9 @@ pub(in crate::server) fn routes_of(
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
             use crate::engine::gemma4::direct::{serving_bytes, serving_lanes};
-            let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes(&qcfg, nic.is_some()).map(|n| (n, None)) };
+            let plan = crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
+                if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes(&qcfg, nic.is_some()).map(|n| (n, None)) }
+            });
             routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
@@ -1956,7 +1969,9 @@ pub(in crate::server) fn routes_of(
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
             crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
             let nic = nic_profile_of(cfg, id, profile.clone());
-            let bytes = crate::engine::inkling2::direct::worker::serving_bytes(&qcfg, nic.is_some());
+            let bytes = crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
+                crate::engine::inkling2::direct::worker::serving_bytes(&qcfg, nic.is_some())
+            });
             routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Inkling2 { h6: h6.clone(), profile: nic, bytes })?);
         }
     }
