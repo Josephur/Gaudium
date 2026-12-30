@@ -3378,7 +3378,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     }
     crate::nic::options::untapped_reason("Muse Glimmer Direct batch", "this command serves no request that could show them")?;
     let spec = super::descriptor(&cfg)?;
-    let formats = super::engine::batch_formats_of(&cfg)?;
+    let formats = super::engine::formats_of(&cfg)?;
     let files = load_fp8_files(&cfg, &spec)?;
     let teacher = BatchTeacher::open(df_args, &cfg, Some(tok.clone()))?;
     let (mode, draft_dir) = super::engine::mode_of(&cfg)?;
