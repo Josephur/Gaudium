@@ -26,6 +26,16 @@ gaudium --steer patch.json --serve --model <dir> ...
 gaudium --steer patch.json --generate --model <dir> ...   # prints a summary per request
 ```
 
+These two commands work for Qwen 3 / 3.5 / 3.6 / 3.8, Gemma 4 and Muse Glimmer. **Qwen 4 MoE and Inkling 2** take a
+patch only on a server with two or more models, for example beside a small second model:
+
+```
+gaudium --steer moe=patch.json --serve --model moe=<dir> --model small=<other dir> ...
+```
+
+With Qwen 4 MoE or Inkling 2 as the only model, `--serve` and `--generate` stop at the start (exit code 2) and name the
+models that take `--steer` ([#1152](https://github.com/Josephur/Gaudium/issues/1152)).
+
 | Option | Meaning |
 |---|---|
 | `--steer <patch file>` | read this patch for every model; taken before the mode |
@@ -37,7 +47,7 @@ shape.
 
 ## What works today, and what does not
 
-**Applied on Gemma 4, Muse Glimmer, Qwen 3 / 3.5 / 3.6, Qwen 4 MoE and Inkling 2** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
+**Applied on Gemma 4, Muse Glimmer, Qwen 3 / 3.5 / 3.6 / 3.8, Qwen 4 MoE and Inkling 2** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
 of the patch's trigger layer (on Inkling 2, the trigger application `0..n_apps` of the looped trunk; on Qwen 4 MoE, the 4-stream `8,192`-wide hyper-connection residual `L<l>_R_out`), in the prefill and in every decode step, with a fixed dose (mode `manual`) or the
 dose the rule sets from the prompt's end (mode `auto`: its last token, or the one a prompt reading names). Every lane (`--parallel N`, where supported) has a dose of its
 own, so concurrent requests with different controls each get the tokens they get alone, and a drafter

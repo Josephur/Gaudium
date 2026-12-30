@@ -1,5 +1,12 @@
 # Flight recorder (`--flight-recorder`)
 
+> **Not available now.** The recorder read the counters of the graph engines' launches, which are removed. A
+> start with `--flight-recorder` or `--flight-recorder-nic` and one model is refused
+> ([#1133](https://github.com/Josephur/Gaudium/issues/1133), [#1127](https://github.com/Josephur/Gaudium/issues/1127)).
+> A server with several models takes the option but records nothing
+> ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). `tools/flight_recorder.py` still reads old
+> files. [Rapid](rapid.md) measures the steps of a Direct engine. The text below describes the recorder as it was built.
+
 An opt-in diagnostic that records the card's progress **inside** each launch: which engine
 classes are signalling, how far a launch has got, and the gaps between launches. It is off by
 default and is meant for diagnosis, not for serving: where a decode step's time goes per layer
