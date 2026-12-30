@@ -19,10 +19,11 @@ use g2cf_exec::{
     runtime::dag::{DagSession, ResidentBuffer},
 };
 use std::{
+    cell::RefCell,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{sync_channel, Receiver, TryRecvError},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -410,12 +411,16 @@ impl Parts {
     }
 }
 
-/// Buffers of the transfers that are done, for the next ones: a new one is touched page by page for
-/// the first time.
+/// Buffers of one size of the transfers that are done, for the next ones: a new one is touched page by
+/// page for the first time.
 struct Buffers {
     free: Mutex<Vec<Vec<u8>>>,
     bytes: u64,
 }
+
+/// The buffers one way that are in use at once: each mover fills one and has one waiting, and the
+/// session's thread has one.
+const AT_ONCE: usize = 2 * MOVERS + 1;
 
 impl Buffers {
     /// Buffers of `bytes` each.
@@ -423,15 +428,49 @@ impl Buffers {
         Self { free: Mutex::default(), bytes }
     }
 
-    /// An empty buffer.
+    /// An empty buffer. The lock is held to take one from a list, never during a copy.
     // TODO(rusty-bends-overhaul): a buffer is in one place at a time, and holds nothing when taken.
     fn take(&self) -> Vec<u8> {
         self.free.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| Vec::with_capacity(self.bytes as usize))
     }
 
+    // TODO(rusty-bends-overhaul): at most AT_ONCE buffers of at most `bytes` bytes each are kept.
     fn give(&self, mut buffer: Vec<u8>) {
         buffer.clear();
-        self.free.lock().unwrap_or_else(|e| e.into_inner()).push(buffer);
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < AT_ONCE && buffer.capacity() as u64 <= self.bytes {
+            free.push(buffer);
+        }
+    }
+}
+
+/// The transfers' buffers between two copies. [`HostSide`] owns them, so they go when its model does.
+/// An allocator may give a buffer of this size back to the system each time and fetch new pages for the
+/// next copy: 14,000 page faults for a prompt of 32,768 tokens in a native build (#1107).
+struct Kept {
+    to_host: Buffers,
+    to_device: Buffers,
+}
+
+/// Host bytes a load keeps for its copies at most, on each of its cards.
+pub(crate) const KEPT_BYTES: u64 = AT_ONCE as u64 * (BUFFER + TRANSFER);
+
+thread_local! {
+    /// The ones of the load whose session this thread has.
+    static KEPT: RefCell<Weak<Kept>> = const { RefCell::new(Weak::new()) };
+}
+
+impl Kept {
+    /// Those of this thread's load. Without an owner they last as long as the caller has them.
+    fn here() -> Arc<Self> {
+        KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            kept.upgrade().unwrap_or_else(|| {
+                let new = Arc::new(Self { to_host: Buffers::of(BUFFER), to_device: Buffers::of(TRANSFER) });
+                *kept = Arc::downgrade(&new);
+                new
+            })
+        })
     }
 }
 
@@ -443,7 +482,8 @@ impl<P: Port> Copier for PortCopier<P> {
     fn to_host(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> std::result::Result<(usize, XferStats, Sums), String> {
         let (t0, mut st, mut done) = (Instant::now(), XferStats::default(), 0);
         let summing = Summing::new(pieces.len());
-        let (sums, buffers) = (&summing, &Buffers::of(BUFFER));
+        let kept = Kept::here();
+        let (sums, buffers) = (&summing, &kept.to_host);
         crate::threads::scope_result(|scope| {
             let movers: Vec<_> = (0..MOVERS)
                 .map(|_| {
@@ -500,7 +540,8 @@ impl<P: Port> Copier for PortCopier<P> {
     fn to_device(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> std::result::Result<(bool, XferStats, Sums), String> {
         let (t0, mut st, mut whole) = (Instant::now(), XferStats::default(), true);
         let summing = Summing::new(pieces.len());
-        let (sums, buffers) = (&summing, &Buffers::of(TRANSFER));
+        let kept = Kept::here();
+        let (sums, buffers) = (&summing, &kept.to_device);
         crate::threads::scope_result(|scope| {
             let mut places = Vec::new();
             let mut shares: Vec<Vec<Parts>> = (0..MOVERS).map(|_| Vec::new()).collect();
@@ -523,7 +564,9 @@ impl<P: Port> Copier for PortCopier<P> {
                     break;
                 }
                 let data = crate::threads::recv(&movers[i % MOVERS]).map_err(|_| "a copy thread ended")?;
+                let sent = Instant::now();
                 self.0.write(dev, &data)?;
+                st.wait_s += sent.elapsed().as_secs_f64();
                 buffers.give(data);
                 st.bytes += bytes;
                 st.commands += 1;
@@ -555,6 +598,8 @@ pub(super) struct HostSide {
     /// Rows the caches hold: generation may write any of them behind its prompt.
     rows: u64,
     run: Option<Running>,
+    /// Its share in the buffers of the load's copies.
+    _kept: Arc<Kept>,
 }
 
 impl HostSide {
@@ -620,6 +665,7 @@ impl HostSide {
         let id = host_tier::identity_of("Direct", &layout);
         let store = Arc::new(SharedCache::new(budget, 0, true, true).budget_named(true));
         let layouts_len = layouts.len();
+        let kept = Kept::here();
         let mut sides: Vec<Self> = Vec::with_capacity(layouts_len);
         for lane in layouts {
             let rows = lane.rows.tiles() * tile;
@@ -637,6 +683,7 @@ impl HostSide {
                 areas: areas.to_vec(),
                 rows,
                 run: None,
+                _kept: Arc::clone(&kept),
             });
         }
         let tier = &sides[0].tier;
@@ -944,6 +991,52 @@ mod tests {
             let why = covered(&areas, named(dev, bytes)).unwrap_err();
             assert!(why.starts_with(&format!("state 1, {bytes} bytes at {dev:#x}: ")), "{why}");
         }
+    }
+
+    /// Where the buffers of one way that wait for the next copy lie.
+    fn places(b: &Buffers) -> Vec<usize> {
+        b.free.lock().unwrap().iter().map(|v| v.as_ptr() as usize).collect()
+    }
+
+    #[test]
+    fn a_load_keeps_the_buffers_of_its_copies_and_nothing_of_their_bytes() {
+        assert_eq!(KEPT_BYTES, 90 << 20);
+        let kept = Kept::here();
+        let mut host = vec![0xAAu8; 48 << 20];
+        let mut card = Memory { base: BASE, bytes: vec![0; 48 << 20], largest: 0, moves: 0 };
+        let mut piece = |len: usize| vec![Piece { dev: BASE, host: host.as_mut_ptr(), len }];
+        let (long, short) = (piece(48 << 20), piece(5));
+        PortCopier(&mut card).to_device(&long, &mut || false).unwrap();
+        PortCopier(&mut card).to_host(&long, &mut || false).unwrap();
+        for _ in 0..3 {
+            let before = [places(&kept.to_host), places(&kept.to_device)];
+            assert!(before.iter().all(|b| (1..=AT_ONCE).contains(&b.len())), "{before:?}");
+            // SAFETY: no copy runs, and the piece lies in `host`, which lives to the end.
+            unsafe { std::ptr::write_bytes(short[0].host, 0x55, 5) };
+            card.largest = 0;
+            card.bytes[..8].fill(0);
+            PortCopier(&mut card).to_device(&short, &mut || false).unwrap();
+            // (the buffer held 8 MiB before, and only the bytes of this copy leave it)
+            assert_eq!((card.largest, &card.bytes[..8]), (5, &[0x55, 0x55, 0x55, 0x55, 0x55, 0, 0, 0][..]));
+            PortCopier(&mut card).to_host(&short, &mut || false).unwrap();
+            let after = [places(&kept.to_host), places(&kept.to_device)];
+            assert!(before.iter().zip(&after).all(|(b, a)| b.iter().all(|x| a.contains(x))), "{before:?} {after:?}");
+        }
+        assert!(kept.to_host.free.lock().unwrap().iter().chain(&*kept.to_device.free.lock().unwrap()).all(Vec::is_empty));
+        // the load ends
+        assert!(KEPT.with(|k| k.borrow().upgrade().is_some()));
+        drop(kept);
+        assert!(KEPT.with(|k| k.borrow().upgrade().is_none()));
+    }
+
+    #[test]
+    fn no_more_buffers_are_kept_than_a_copy_uses() {
+        let b = Buffers::of(64);
+        (0..3 * AT_ONCE).for_each(|_| b.give(Vec::with_capacity(64)));
+        assert_eq!(places(&b).len(), AT_ONCE);
+        let large = Buffers::of(64);
+        large.give(Vec::with_capacity(65));
+        assert!(places(&large).is_empty());
     }
 
     #[test]

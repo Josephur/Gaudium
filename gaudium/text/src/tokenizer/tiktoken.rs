@@ -202,6 +202,7 @@ impl Tokenizer {
 
         Ok(Self {
             byte_fallback: false,
+            cuts: None,
             nfc: false,
             pretok: Pretok::Qwen {
                 include_marks: true,
