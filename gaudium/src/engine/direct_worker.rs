@@ -23,6 +23,11 @@ pub(crate) fn qwen4_spec_info_for_test(
 ) -> Result<Option<crate::engine::shared::spec::SpecInfo>, String> {
     dspine::Client::qwen4(cfg, model, draft, false).map(|c| c.spec_info())
 }
+/// The load that the worker of one lane of the Qwen3 family reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+    dspine::tests::told(cfg)
+}
 mod owner;
 use crate::engine::qwen4::direct::{decode, Options};
 use crate::engine::{direct_left, insight::direct::link::Ask};

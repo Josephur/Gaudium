@@ -270,6 +270,7 @@ fn kind_of(name: &str) -> String {
 /// of its operations in node order, where the engine gives them:
 /// - `engines`: `units` has the spells of work of each vector core, 1 to 24.
 /// - `queues`: `steps` has engine class, start, end and operations of each dispatch.
+///   A copy program without a TPC signal uses this record even on an odd call.
 pub(crate) const ENGINES: &str = crate::live_report::DIRECT_ENGINE_TRACE_ENV;
 
 /// The units whose work is noted, numbered from 1: the vector cores of a kernel, quarter by quarter.
@@ -373,9 +374,11 @@ impl Marked {
         Self { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new() }
     }
 
-    /// Whether this step is one of those whose engines are watched.
-    fn watches(&self) -> bool {
-        self.call % 2 == 1 && traced()
+    /// Copy-only programs give no events from the sources in `noted`. A zero TPC
+    /// signal alone is inconclusive (a final kernel need not signal a consumer).
+    /// For copies without a TPC signal, use queue timing even on a mixed list.
+    fn watches(&self, copies: u32, [_, tpc]: [u32; 2]) -> bool {
+        self.call % 2 == 1 && (copies == 0 || tpc != 0)
     }
 
     /// One drained submission with the ordinary completion checks, timed by queue markers.
@@ -392,7 +395,8 @@ impl Marked {
     /// [`Self::run`] of a program whose operations are `ops`: [`Self::finish`] prints their times too.
     /// The report is the caller's to check, as that of an ordinary run.
     pub(crate) fn run_ops(&mut self, s: &mut DagSession, name: &str, ops: &[String], dag: &PreparedDag) -> Result<RunReport, Error> {
-        if self.watches() {
+        // Select the trace before submitting. A failed capture may already have executed the program.
+        if traced() && self.watches(dag.edma_workers(), dag.counters()) {
             let (split, report) = watched(s, self.call, name, ops, dag).map_err(|e| located(format!("watched {name}"), e))?;
             self.add(name, &split);
             return Ok(report);
@@ -957,6 +961,16 @@ mod tests {
         let events = [(1, true, 110), (2, false, 111), (2, true, 112), (1, false, 130), (1, true, 140), (2, false, 150), (1, true, 145), (1, false, 160), (2, true, 170)];
         let spells = spells(events.into_iter(), 100);
         assert_eq!(spells, BTreeMap::from([(1, vec![[10, 30], [40, 60]]), (2, vec![[12, 50]])]));
+    }
+
+    #[test]
+    fn copy_programs_without_a_vector_signal_keep_queue_timing() {
+        let odd = Marked::new(1);
+        assert!(!odd.watches(5, [0, 0]));
+        assert!(!odd.watches(5, [2, 0]));
+        assert!(odd.watches(5, [2, 24]));
+        assert!(odd.watches(0, [0, 0]));
+        assert!(!Marked::new(2).watches(0, [2, 24]));
     }
 
     #[test]

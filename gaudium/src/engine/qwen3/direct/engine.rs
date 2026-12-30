@@ -463,7 +463,7 @@ pub(crate) fn with_values(model: ModelSpec, asked: Option<bool>) -> Reply<ModelS
     let bf16 = model.fp8_weights && model.kv_dtype == KvDtype::KvBf16 && asked != Some(true);
     let model = ModelSpec { bf16_values: bf16, ..model };
     if asked == Some(true) && !super::fp8_values(&model) {
-        return Err("--kv-cache bf16-fp8 needs FP8 weights, and a model whose heads have kernels for FP8 values".into());
+        return Err("--kv-cache bf16-fp8 needs FP8 weights, and a model whose heads have kernels for FP8 values. Add --precision fp8, or take --kv-cache bf16".into());
     }
     Ok(model)
 }
