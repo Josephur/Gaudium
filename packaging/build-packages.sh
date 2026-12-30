@@ -43,7 +43,8 @@ base=$(basename "$archive" .tar.gz)
 [[ $base =~ ^gaudium-(.+)-linux-x86_64(-cargo)?$ ]] || die "'$base.tar.gz' is not named gaudium-<version>-linux-x86_64[-cargo].tar.gz"
 version=${BASH_REMATCH[1]}
 # The package of the Cargo build has the same name, so one replaces the other, and a higher release number: it is an
-# upgrade for apt and dnf, which keeps the settings and the enabled service.
+# upgrade for apt and dnf, which keeps the settings and the enabled service. An Arch release is a plain number, so
+# there only the file name says it.
 release=1; [[ -z ${BASH_REMATCH[2]} ]] || release=1.cargo
 out=${out:-$(dirname "$archive")}
 mkdir -p "$out"
@@ -129,8 +130,9 @@ for fmt in "${fmts[@]}"; do
   else
     echo "build-packages: note: no rpm tool here, the rpm package's file list was not checked" >&2
   fi
-  mv "$pkg" "$out/"
   name=$(basename "$pkg")
+  [[ $fmt != archlinux ]] || name=${name/-1-x86_64/-$release-x86_64}
+  mv "$pkg" "$out/$name"
   (cd "$out" && sha256sum "$name" > "$name.sha256")
   echo "build-packages: wrote $out/$name ($(du -h "$out/$name" | cut -f1))"
 done

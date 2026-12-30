@@ -54,7 +54,9 @@ A release has two sets of packages. `gaudium --version` says which one is instal
 | `1`: the release | `gaudium <version> (<commit>, OpenRattle, unproved link)` | x86-64-v3 processors |
 | `1.cargo`: the same version built with Cargo | `gaudium <version> (<commit>)` | any x86-64 processor |
 
-"Unproved link" means that no proof covers the finished executable. On an older processor the first one
+In an Arch package only the file name has `1.cargo`, and `pacman -Q` shows `1` for both. The two builds can need
+different glibc versions: the package manager checks it. "Unproved link" means that no proof covers the
+finished executable. On an older processor the first one
 refuses to start and names what is missing. If it misbehaves, install the other one in its place. Models,
 settings, built kernels and caches stay as they are:
 

@@ -93,7 +93,8 @@ On an older machine neither build crashes:
 - **Processor:** the native engine checks for x86-64-v3 before any of its OpenRattle code runs. It names
   what is missing and ends with status 2.
 - **glibc:** the system's loader refuses either executable and names the version it needs.
-  `BUILD-INFO.txt` has it too, and the packages depend on it.
+  `BUILD-INFO.txt` has it too, and the packages depend on it. The two builds can need different versions:
+  the one that a CI runner links with Cargo needs that runner's glibc.
 - **Packages:** installing one prints a warning when the engine does not start on that machine.
 
 ## The choice of the release executable

@@ -88,7 +88,8 @@ Every version comes in two builds. This archive is: @BUILT_WITH@
 | `gaudium-@VERSION@-linux-x86_64.tar.gz`: the release | `gaudium @VERSION@ (<commit>, OpenRattle, unproved link)` | x86-64-v3 processors |
 | `gaudium-@VERSION@-linux-x86_64-cargo.tar.gz` | `gaudium @VERSION@ (<commit>)` | any x86-64 processor |
 
-"Unproved link" means that no proof covers the finished executable. On an older processor the first one
+The two builds can need different glibc versions, and the requirements in each archive name its own. "Unproved
+link" means that no proof covers the finished executable. On an older processor the first one
 refuses to start and names what is missing.
 
 If the release misbehaves, stop the server, unpack the `-cargo` archive beside this one and start its

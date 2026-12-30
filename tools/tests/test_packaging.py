@@ -159,6 +159,37 @@ class CargoArchive(Packaging):
             self.assertGreater(len(files), 100)
             self.assertEqual({float(line.split()[0]) for line in files}, {float(commit)})
 
+    def test_the_packages_of_the_two_builds_have_names_of_their_own(self):
+        """A stand-in for nfpm names its file as nfpm does: an Arch release is a plain number there."""
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name, body in (("objdump", "echo ' GLIBC_2.34 '"), ("nfpm", """
+            while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
+            release=$(sed -n 's/^release: "\\(.*\\)"$/\\1/p' "$config"); [ "$release" = 1.cargo ] || exit 3
+            cd "${config%/*}/stage" && tar --zstd -cf "$target/gaudium-0-1-x86_64.pkg.tar.zst" etc usr """)):
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
+        env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}
+        done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"), PATH=env["PATH"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+        def build(path):
+            return subprocess.run([self.checkout / "packaging/build-packages.sh", "--archive", path, "--formats", "archlinux"],
+                                  env=env, capture_output=True, text=True, timeout=120)
+
+        done = build(archive)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((archive.parent / "gaudium-0-1.cargo-x86_64.pkg.tar.zst").is_file())
+        # The archive of one build under the name of the other.
+        with tarfile.open(archive) as tar:
+            tar.extractall(self.root / "renamed", filter="data")
+        (self.root / "renamed" / f"{NAME}-cargo").rename(self.root / "renamed" / NAME)
+        with tarfile.open(self.root / f"{NAME}.tar.gz", "w:gz") as tar:
+            tar.add(self.root / "renamed" / NAME, NAME)
+        done = build(self.root / f"{NAME}.tar.gz")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("name does not fit its builder, cargo", done.stderr)
+
     def test_a_native_binary_is_not_packed_as_an_ordinary_one(self):
         done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"), builder=None)
         self.assertEqual(done.returncode, 1)
