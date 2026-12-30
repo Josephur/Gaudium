@@ -347,7 +347,8 @@ pub(super) fn print_tail() {
          \x20                       with --precision fp8 and such a table, with FP8 weights over\n\
          \x20                       BF16 KV: any context that is a multiple of 4096 up to 262144.\n\
          \x20                       For Qwen3.8-27B:\n\
-         \x20                       Use BF16 or FP8 weights with a BF16 head. A single lane\n\
+         \x20                       Use BF16 or FP8 weights. With FP8 weights the output\n\
+         \x20                       layer can be FP8 too (--lm-head fp8). A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
          \x20                       262144; above 4096 it runs the 262144-position programs,\n\
          \x20                       with K/V caches sized to the context in 16384-row groups.\n\
@@ -545,7 +546,7 @@ pub(super) fn print_tail() {
          \x20                       Use --lanes <n> for concurrency, --prompts <file> for JSONL\n\
          \x20                       requests and --out <file> for JSONL results. Qwen3 needs at\n\
          \x20                       least 2 lanes (one runs with --q3-direct), and takes\n\
-         \x20                       --precision, --fp8-act and --fp8-cache.\n\
+         \x20                       --precision, --fp8-act, --fp8-cache and --lm-head.\n\
          \x20                       It takes --kv-cache bf16, bf16-fp8 or fp8. Qwen4 also\n\
          \x20                       accepts --input and --output as aliases. With --lanes 1, Qwen4\n\
          \x20                       processes up to 64 prompt tokens per step, then one token\n\
@@ -1350,17 +1351,16 @@ pub(super) fn print_tail() {
          \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
          \x20                       Qwen4, auto/ram/nvme load in the background after ready with\n\
          \x20                       parallel disk reads for uncached rows; HBM tiers are refused.\n\
-         \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:\n\
+         \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default) or fp8 (opt-in:\n\
          \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
-         \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step) or\n\
-         \x20                       fp8-amax (the same, each row scaled by its own amax / 240). For an\n\
-         \x20                       untied dense or mixture-of-experts Qwen3-family or Qwen4-MoE model\n\
-         \x20                       running FP8 weights or hybrid-moe-fp8; any other load is refused\n\
+         \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step).\n\
+         \x20                       For NemoChonk, or Qwen3, Qwen3.6 and Qwen3.8 with FP8 weights\n\
+         \x20                       and untied embeddings, on one or several lanes. Other loads fail\n\
          \x20                       with the reason. The cast scale of the final-norm rows is derived\n\
          \x20                       from the norm's weight (no calibration). A precision of its own:\n\
          \x20                       its K=0 stream is not the BF16 head's, and it is the reference of\n\
          \x20                       its speculation. A DSpine drafter keeps a BF16 copy of the matrix\n\
-         \x20                       for its base scores\n\
+         \x20                       for its base scores (docs/lm-head-fp8.md)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\

@@ -35,7 +35,7 @@ pub(super) fn name(parts: &mut [Section], v: &Views<'_>, reach: Reach) -> Result
     if v.t != 1 && drafts == 0 || v.t >= 64 || !applies(v.layout) || v.attention != super::super::commands::Attention::Full || v.pair || v.packed {
         return Err("only a one-row or verify step of a long load runs in whole programs".into());
     }
-    if !parts.last().is_some_and(|p| if v.t == 1 { p.name == "logits_gemm" } else { p.is_readout() }) {
+    if !parts.last().is_some_and(|p| if v.t == 1 { matches!(p.name.as_str(), "logits_gemm" | "h_final_lmcast") } else { p.is_readout() }) {
         return Err("a step without its readout".into());
     }
     let own = parts.len().checked_sub(drafts + 1).filter(|&n| n > 0).ok_or("a step without its drafter")?;

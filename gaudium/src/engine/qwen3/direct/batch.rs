@@ -110,7 +110,8 @@ const SHARED: usize = 21;
 /// The recurrent layer of a lane's one row in one launch, with a BF16 and with an FP8 output.
 const GDN_ROW: usize = 22;
 const GDN_ROW8: usize = 23;
-const SLOTS: usize = 24;
+const HEAD_SCALE: usize = 24;
+const SLOTS: usize = 25;
 /// The most calls the SDK takes in one program.
 const MAX_CALLS: usize = 4096;
 /// Command pages a load of several lanes keeps free beside the steps that take what is left ([`Lanes::fill`]).
@@ -183,6 +184,8 @@ struct Dims {
     eps: u32,
     /// The weights are FP8 but those the activation table keeps in BF16 ([`Quant`]).
     fp8: bool,
+    /// The output layer is FP8 too (`--lm-head fp8`).
+    fp8_head: bool,
     recurrence: Recurrence,
     /// Every layer routes experts beside its feed-forward block, which is then the shared one.
     experts: bool,
@@ -220,6 +223,7 @@ impl Dims {
             plus1: m.norm_plus1,
             eps: (m.rms_eps as f32).to_bits(),
             fp8: m.fp8_weights,
+            fp8_head: m.lm_head.is_fp8(),
             recurrence: Recurrence::of(m)?,
             experts: m.is_moe(),
             whole: m.is_moe(),
@@ -274,7 +278,11 @@ fn bf16_gemm(m: u32, k: u32, n: u32, a: Span, b: Span, c: Span) -> Result<Operat
 /// The product that makes the logits of `m` rows. That of more than 16 has more tiles than one
 /// publication of a program tells apart, so its program is one of windows.
 fn readout(d: &Dims, m: u32, [rows, weight, logits]: [Span; 3]) -> Result<Operation> {
-    bf16_gemm(m, d.hidden, d.vocab, rows, weight, logits)
+    if d.fp8_head {
+        fp8_gemm(m, d.hidden, d.vocab, rows, weight, logits)
+    } else {
+        bf16_gemm(m, d.hidden, d.vocab, rows, weight, logits)
+    }
 }
 
 /// The FP8 product of `m` rows, before its scales: the walk one lane's row takes, at every width.
@@ -458,11 +466,29 @@ fn embedding(layout: &Q3BatchLayout, kernels: &dyn Kernels, slots: &Slots) -> Re
     Ok(Section::new(format!("lanes embed {pages}", pages = layout.rows()), calls, vec![], vec![]))
 }
 
+/// The same static cast for layer projections and the optional output layer.
+fn cast_rows(rows: u32, k: u32, x: Span, table: Span, y: Span) -> Result<Call> {
+    let shape = CastShape::of(rows, k)?;
+    let dims = shape.dims();
+    Ok(Call::Cast(shape.lanes, shape.space(), [
+        Tensor::dense(x, &dims)?, Tensor::dense(table, &dims[..1])?, Tensor::dense(y, &dims)?,
+    ]))
+}
+
 /// The scores of a step's rows and the best token of each.
+// TODO(proof #1217): every output row is scaled once before either argmax or host sampling.
 fn ending(layout: &Q3BatchLayout, kernels: &dyn Kernels, slots: &Slots) -> Result<Section> {
-    let head = readout(&layout.dims, layout.rows(), [layout.last(), layout.w_lm, layout.logits_out])?;
+    let head = Call::Project(layout.head_product()?);
     let pick = Call::Kernel(slots[5], kernels.at(slots[5]).args(&[layout.logits_out, layout.argmax_out])?);
-    Ok(Section::new("lanes readout".into(), vec![Call::Project(head), pick], vec![], vec![]))
+    let calls = if let Some([cast, scale]) = layout.head_tables {
+        let input = cast_rows(layout.rows(), layout.dims.hidden, layout.last(), cast, layout.head_codes)?;
+        let slot = slots[HEAD_SCALE];
+        let scale = Call::Kernel(slot, kernels.at(slot).args(&[layout.head_raw, scale, layout.logits_out])?);
+        vec![input, head, scale, pick]
+    } else {
+        vec![head, pick]
+    };
+    Ok(Section::new("lanes readout".into(), calls, vec![], vec![]))
 }
 
 /// [`layer_calls`] with the places of its passes of routed experts yet to fill.
@@ -492,9 +518,7 @@ fn layer_parts(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, l: usize, pari
         Ok(())
     };
     let cast = |k: u32, x: Span, site: Site, y: Span| -> Result<Call> {
-        let shape = CastShape::of(b_u, k)?;
-        let dims = shape.dims();
-        Ok(Call::Cast(shape.lanes, shape.space(), [Tensor::dense(x, &dims)?, Tensor::dense(site.table.ok_or("a cast without its table")?, &dims[..1])?, Tensor::dense(y, &dims)?]))
+        cast_rows(b_u, k, x, site.table.ok_or("a cast without its table")?, y)
     };
     // The sum and its norm, which gives FP8 too where the next products read it; as on one lane, in
     // the kernel itself or by a cast of its own.
@@ -723,6 +747,9 @@ fn load_kernels(texts: &mut Texts, d: &Dims, lanes: u32, form: (u32, bool), stee
         )?;
         slots[STEER] = texts.load(p, dir)?;
     }
+    if d.fp8_head {
+        slots[HEAD_SCALE] = texts.load(scale_program(d.vocab, rows)?, dir)?;
+    }
     if form.0 == 1 && d.full.contains(&false) {
         slots[GDN_ROW] = texts.load(row_program(d, form.1, false)?, dir)?;
         if d.fp8 {
@@ -750,6 +777,10 @@ fn row_program(d: &Dims, drafts: bool, fp8: bool) -> Result<Program> {
     contract(if fp8 { GDN_ONE_FP8 } else { GDN_ONE }, &[], &ops)
 }
 
+fn scale_program(n: u32, t: u32) -> Result<Program> {
+    contract("scale", &[], &[(Input(Bf16), &[n, t]), (Input(Bf16), &[n]), (Output(Bf16), &[n, t])])
+}
+
 /// The kernels an FP8 load has beside those of [`q3_batch_programs`], in the order of their slots:
 /// the ones its one-lane programs launch, at the rows of a step of `each` rows a lane.
 fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>> {
@@ -759,7 +790,7 @@ fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>>
     let t = lanes * each;
     let mut out = Vec::with_capacity(STEER - SCALES.start);
     for width in d.scaled() {
-        let of = |n: u32| contract("scale", &[], &[(Input(Bf16), &[n, t]), (Input(Bf16), &[n]), (Output(Bf16), &[n, t])]);
+        let of = |n: u32| scale_program(n, t);
         out.push(width.map(of).transpose()?);
     }
     let (n, table) = (d.inter, CastShape::of(t, d.inter)?.lanes);
@@ -1034,6 +1065,7 @@ struct Q3BatchLayout {
     embed_table: Span,
     w_final: Span,
     w_lm: Span,
+    head_tables: Option<[Span; 2]>,
     /// The cosine and sine tables each lane reads: the load's own, or, where requests of a load take
     /// either of two forms of positions, one of the lane's.
     ropes: Vec<[Span; 2]>,
@@ -1096,6 +1128,8 @@ struct Work {
     m8: Span,
     raw: [Span; 5],
     experts: Option<experts::Rows>,
+    head_codes: Span,
+    head_raw: Span,
     logits_out: Span,
     argmax_out: Span,
     /// The lists of the rows' best scores, where a request asks for them ([`Lister`]).
@@ -1179,6 +1213,11 @@ impl Q3BatchLayout {
         self.at(layers).h_buf[layers & 1]
     }
 
+    fn head_product(&self) -> Result<Operation> {
+        let (input, raw) = if self.dims.fp8_head { (self.head_codes, self.head_raw) } else { (self.last(), self.logits_out) };
+        readout(&self.dims, self.rows(), [input, self.w_lm, raw])
+    }
+
     /// The layout of a step of `lane` alone: over the lane's own caches, states and rows for readers, with
     /// its tokens and its picks in the first rows of theirs, and what its calls keep for each other in the
     /// memory of the shared steps, which never run beside it. It is one whole step, of a lane that drafts too.
@@ -1202,6 +1241,10 @@ impl Q3BatchLayout {
         own.work.tok_ids = self.tok_ids.subspan(0, 4 * u64::from(self.each))?;
         own.work.argmax_out = self.argmax_out.subspan(0, 4 * u64::from(self.each))?;
         own.work.logits_out = row(self.logits_out)?;
+        if d.fp8_head {
+            own.work.head_codes = row(self.head_codes)?;
+            own.work.head_raw = row(self.head_raw)?;
+        }
         own.work.tap_q = self.tap_q.as_ref().map(|(l, blocks)| (*l, vec![blocks[lane]]));
         own.work.tap_x = self.tap_x.iter().map(|(l, rows)| Ok((*l, row(*rows)?))).collect::<Result<_>>()?;
         own.work.tap_r = vec![];
@@ -1322,7 +1365,17 @@ impl Q3BatchLayout {
 
         let embed_table = field("embed_table", v * h * 2)?;
         let w_final = field("w_final", h * 2)?;
-        let w_lm = field("W_lm", v * h * 2)?;
+        use crate::engine::lm_head;
+        // TODO(proof #1217): the lanes use the single owner's exact head, cast and channel table.
+        let (w_lm, head_tables) = if d.fp8_head {
+            let width = CastShape::of(1, d.hidden)?.lanes;
+            (field(lm_head::FP8_NAME, v * h)?, Some([
+                field(&direct_fp8::cast_name(lm_head::CAST_CS), 2 * u64::from(width))?,
+                field(&direct_fp8::table_name(lm_head::FP8_NAME), v * 2)?,
+            ]))
+        } else {
+            (field(lm_head::BF16_NAME, v * h * 2)?, None)
+        };
         let zero_slot = al.take(CACHE_LINE)?.subspan(0, 4)?;
         let empty = zero_slot;
 
@@ -1574,6 +1627,7 @@ impl Q3BatchLayout {
             embed_table,
             w_final,
             w_lm,
+            head_tables,
             ropes,
             zero_slot,
             layers,
@@ -1626,6 +1680,13 @@ impl Work {
         let (o_in8, m8) = (eight(d.core().into())?, eight(inter)?);
         let raw = [eight(2 * u64::from(d.qg().max(if d.full.contains(&false) { d.recurrence.qkvz } else { 0 })))?, eight(2 * u64::from(d.kv()))?, eight(2 * u64::from(d.kv()))?, eight(2 * h)?, eight(2 * h)?];
         let experts = d.experts.then(|| experts::Rows::take(d, lanes * each, lines.ok_or("routed lanes without their lines")?, |bytes| al.take(bytes))).transpose()?;
+        // (one FP8 code an element of each row, and one raw BF16 score a token)
+        let mut scratch = |width: u64, element: u64| match crate::decisions::row_scratch(b, width, element, holds.ends && d.fp8_head) {
+            Some(0) => Ok(empty),
+            Some(bytes) => al.take(bytes),
+            None => Err(format!("no scratch for {b} rows of {width} elements of the output layer").into()),
+        };
+        let [head_codes, head_raw] = [scratch(h, 1)?, scratch(v, 2)?];
         let [logits_out, argmax_out] = if holds.ends { [al.take(b * v * 2)?, al.take(b * 4)?] } else { [empty; 2] };
 
         let mut rows = |channels: u32| if holds.recurs { al.take(b * u64::from(channels) * 4) } else { Ok(empty) };
@@ -1716,6 +1777,8 @@ impl Work {
             m8,
             raw,
             experts,
+            head_codes,
+            head_raw,
             logits_out,
             argmax_out,
             lists_out,
@@ -2188,7 +2251,7 @@ impl Plan {
             let kernels = &mut Loads(&mut lib, Path::new(""), &mut taken);
             // the embedding, the readout and the lists of its rows
             let apart = |op: Operation| if scores_inside(layout) { 0 } else { 4 + tiles(&op) };
-            let ends = 2 * 4 + apart(readout(&dims, layout.rows(), [layout.last(), layout.w_lm, layout.logits_out])?);
+            let ends = 2 * 4 + apart(layout.head_product()?) + 2 * usize::from(dims.fp8_head && !scores_inside(layout));
             if layout.dims.whole {
                 let mut of = |parity: usize, pages: u32| Ok::<_, Error>(step_calls(layout, kernels, parity, &slots, pages)?.iter().map(command_pages).sum::<usize>());
                 return Ok((ends, counts.iter().map(|&pages| Ok(of(0, pages)? + of(1, pages)?)).collect::<Result<_>>()?));
@@ -3871,7 +3934,12 @@ impl Drop for Engine<'_, '_> {
 
 fn batch_config(args: &[String]) -> std::result::Result<(Batch, EngineConfig), String> {
     let mut kv = None;
+    let mut head = None;
     let batch = Batch::new("q3", 16, 128).parse(args, |b, flag, value| {
+        if flag == "--lm-head" {
+            head = Some(crate::engine::lm_head::LmHeadPrecision::parse(&value()?).ok_or("--lm-head takes bf16 or fp8")?);
+            return Ok(());
+        }
         if flag != "--kv-cache" {
             return Err(b.unknown(flag));
         }
@@ -3879,6 +3947,7 @@ fn batch_config(args: &[String]) -> std::result::Result<(Batch, EngineConfig), S
         Ok(())
     })?;
     let (mut cfg, _) = batch.config()?;
+    if let Some(head) = head { cfg.lm_head = head; }
     if let Some((dtype, values)) = kv {
         (cfg.kv_dtype, cfg.kv_fp8_values) = (dtype, values);
     }
@@ -5446,6 +5515,40 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// The lanes read the output layer, its cast and its scales where the owner of the load keeps them,
+    /// and every row of a step has codes and unscaled scores of its own.
+    #[test]
+    fn an_fp8_output_layer_binds_on_several_lanes() -> Result<()> {
+        for spec in [model(true).0, model_35b(true)] {
+            let spec = ModelSpec { lm_head: crate::engine::lm_head::LmHeadPrecision::Fp8, ..spec };
+            let (lanes, ctx) = (3, 8192);
+            let (one, slab) = shared(&spec, ctx);
+            let plan = &Plan::of(&config(lanes, ctx), &spec, &one, &[], Tapped::default())?[0];
+            let layout = &plan.drawn;
+            let own = Arena::hbm(layout.base, layout.total_bytes.next_multiple_of(4096))?.backing();
+            let mut lib = Library::unread();
+            let Loaded { plain, words, .. } = plan.kernels(&mut lib, Path::new(""), None, &one)?;
+            let check = |l: &Q3BatchLayout, slots: &Slots, lib: &Library| -> Result<()> {
+                assert_eq!(l.w_lm.bytes(), spec.hidden * spec.vocab);
+                assert_eq!(l.head_codes.bytes(), u64::from(l.rows()) * spec.hidden);
+                assert_eq!(l.head_raw.bytes(), l.logits_out.bytes());
+                let part = ending(l, &Staged(&lib.texts.programs, &words), slots)?;
+                let [nodes, pages] = super::super::step::host::exact(lib, &[part], &[slab, own, layout.places])?;
+                eprintln!("{} rows of {} channels: {pages} pages", l.rows(), spec.hidden);
+                assert_eq!(nodes, 4);
+                Ok(())
+            };
+            check(layout, &plain, &lib)?;
+            if spec.is_moe() {
+                let slots = load_kernels(&mut lib.texts, &layout.dims, 1, (1, false), false, Path::new(""))?;
+                for lane in 0..lanes {
+                    check(&layout.alone(lane as usize)?, &slots, &lib)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The SDK takes every program of a few loads of lanes, lowered without kernel objects: it finds a

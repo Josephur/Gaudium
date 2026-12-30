@@ -4761,6 +4761,7 @@ mod direct_binding {
         let fmt_b_line = {
             let _scope = crate::server::direct::scope_selection(&sel_a);
             let choice_b = Choice {
+                head_fp8: false,
                 weights: Weights::Bf16,
                 cache: Cache::Bf16,
                 drafter: Drafter::File(drafter_b.clone()),
@@ -4769,6 +4770,7 @@ mod direct_binding {
             formats::record(&with_a, "q3-b", &choice_b).unwrap().0.unwrap()
         };
         let bf16_none = Choice {
+            head_fp8: false,
             weights: Weights::Bf16,
             cache: Cache::Bf16,
             drafter: Drafter::None,
@@ -4919,6 +4921,12 @@ mod direct_binding {
             let _scope = crate::server::direct::scope_selection(&default_sel);
             let (cur, _) = formats::current(&default_cfg, "nano").unwrap();
             assert_eq!(cur.drafter, Drafter::Own, "default Nano must auto-enable built-in MTP");
+            // The target head from the admitted stage is independent of both the experts and the draft head.
+            assert!(!cur.head_fp8);
+            let target = Choice { head_fp8: true, ..cur.clone() };
+            let (_, changed) = formats::record(&default_cfg, "nano", &target).unwrap();
+            assert_eq!(formats::current(&changed, "nano").unwrap().0, target);
+            assert_eq!(formats::record(&changed, "nano", &cur).unwrap().0, None);
         }
 
         // 1. Live registration with explicit `drafter: "none", draft: null` persists both lines
@@ -4959,6 +4967,7 @@ mod direct_binding {
                     assert!(matches!(parsed.get("set").unwrap().get("draft"), Some(json::JsonValue::Null)));
                     if expected_weights == Weights::Bf16 {
                         let back_own = Choice {
+                            head_fp8: false,
                             weights: Weights::Bf16,
                             cache: Cache::Bf16,
                             drafter: Drafter::Own,
@@ -5099,7 +5108,7 @@ mod direct_binding {
         {
             let _scope = crate::server::direct::scope_selection(&sel_q3);
             let (cur, _) = formats::current(&reset_q3, "q3-reset").unwrap();
-            assert_eq!(cur, Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
+            assert_eq!(cur, Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
         }
 
         let nano_base = add_line("nano-reset", &nano_dir, 8192);

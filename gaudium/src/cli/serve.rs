@@ -284,7 +284,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     p.to_str()
                         .and_then(gaudium::engine::lm_head::LmHeadPrecision::parse)
                         .ok_or_else(|| {
-                            format!("--lm-head expects <model id>=bf16|fp8|fp8-amax, got '{raw}'")
+                            format!("--lm-head expects <model id>=bf16|fp8, got '{raw}'")
                         })?,
                 );
             }

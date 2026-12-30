@@ -2447,6 +2447,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn several_lanes_take_an_fp8_output_layer_on_the_qwen3_family_only() {
+        use crate::engine::lm_head::LmHeadPrecision;
+        let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
+        cfg.lanes = 3;
+        cfg.max_ctx = 8192;
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.lm_head = LmHeadPrecision::Fp8;
+        validate_q3_batch(&cfg).unwrap();
+        assert_eq!(cfg.lm_head, LmHeadPrecision::Fp8);
+        assert!(validate_q4_batch(&cfg).is_err());
+        cfg.lm_head = LmHeadPrecision::Fp8Amax;
+        assert!(validate_q3_batch(&cfg).is_err());
+    }
+
     /// Lanes take the scales of an FP8 checkpoint without `--precision`, and refuse them beside a
     /// BF16 one, which would not use them.
     #[test]
