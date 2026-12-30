@@ -629,6 +629,8 @@ pub(super) struct AppState {
     /// The next turns that are read ahead (`--turn-prefill`, `turn_prefill.rs`).
     pub(super) turn: turn_prefill::TurnPrefill,
     pub(super) fault_exit: fault_exit::FaultExit,
+    /// Which build of the chat page this server serves.
+    pub(super) ui_page: ui_page::Page,
     pub(super) refused_prompts: refused_prompts::RefusedPrompts,
     /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
     pub(super) media: Mutex<crate::media::MediaRuntime>,

@@ -2,8 +2,8 @@
 import { banks } from './geometry.js';
 import { chipActivity } from './chip.js';
 import {
-  bf16, cellBytes, cellCoverage, cellValue, clamp, expertCount, layerCounts, ms, routed,
-  routeSlots, sampledRows, topCells,
+  bf16, cellBytes, cellCoverage, cellValue, clamp, expertCount, layerCounts, layerPeaks, logRange, ms,
+  routed, routeSlots, sampledRows, topCells,
 } from './trace.js';
 
 const $ = id => document.getElementById(id);
@@ -172,18 +172,7 @@ function allLayersView(canvas, labelEl, pick) {
       // Compact tile grid of all layers from committed bf16_peaks (no invented cells).
       const cols = Math.ceil(Math.sqrt(f.layers));
       const rows = Math.ceil(f.layers / cols);
-      const peaks = f.bf16_peaks.map(row => {
-        let best = 0;
-        const limit = Math.min(row.length, f.committed);
-        for (let j = 0; j < limit; j++) {
-          const v = bf16(row[j]);
-          if (v == null) return null;
-          if (v > best) best = v;
-        }
-        return best;
-      });
-      const finite = peaks.filter(v => v != null);
-      const range = Math.log1p(finite.length ? Math.max(...finite) : 1) || 1;
+      const peaks = layerPeaks(f), range = logRange(peaks);
       const gap = 2;
       const tw = (r.width - gap * (cols + 1)) / cols;
       const th = (r.height - gap * (rows + 1)) / rows;
@@ -526,7 +515,7 @@ function dense(root, pick) {
         <div class="experts cell-top"></div>
       </div>
     </div>
-    <p class="note cell-missing" hidden>Per-channel cell grid unavailable in this capture (recorded without cell sampling).</p>
+    <p class="note cell-missing" hidden>No squares here: these steps were recorded without channel data. A server that can record it does so only while this page is open. In the scene each layer glows as a whole, by its strongest sampled value.</p>
     ${peaksMarkup()}${stats}`;
 
   const allLayers = allLayersView(

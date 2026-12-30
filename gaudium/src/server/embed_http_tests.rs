@@ -228,6 +228,7 @@ pub(in crate::server) fn build_embed_harness(
 
     let n = reg.len();
     let state = Arc::new(AppState {
+        ui_page: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         images: None,
         refused: Refusals::new(),
