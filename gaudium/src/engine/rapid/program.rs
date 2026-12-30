@@ -506,8 +506,8 @@ mod non_movable_tests {
             code: BTreeMap::new(),
             trace: Trace::default(),
         });
-        let a = Arena::hbm(0x1000, 4096).unwrap().backing().subspan(0, 128).unwrap();
-        let b = Arena::hbm(0x2000, 4096).unwrap().backing().subspan(0, 128).unwrap();
+        let a = Arena::hbm(0x1001_6000_8000_0000, 4096).unwrap().backing().subspan(0, 128).unwrap();
+        let b = Arena::hbm(0x1001_6000_8000_1000, 4096).unwrap().backing().subspan(0, 128).unwrap();
         let nodes = vec![
             Node {
                 op: Operation::Edma(EdmaTransfer::linear(a, b, 128, Element::Bf16).unwrap()),
