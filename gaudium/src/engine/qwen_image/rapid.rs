@@ -33,6 +33,13 @@ pub(super) struct Counts {
     pub qkv: usize,
     pub mlp: usize,
     pub patch_rows: usize,
+    /// VAE decode stage split in microseconds (profile only, never verified).
+    pub vae_pack_us: u128,
+    pub vae_upload_us: u128,
+    pub vae_prepare_us: u128,
+    pub vae_run_us: u128,
+    pub vae_download_us: u128,
+    pub vae_png_us: u128,
 }
 
 impl Counts {
@@ -131,9 +138,19 @@ pub(super) fn capture(
         let wall_us = sample.start.elapsed().as_micros();
         let vae_us = sample.split();
         let latent = checked_latent(&mut sample, request.tokens())?;
+        let c = sample.counts;
+        let vae_host_us = vae_us.saturating_sub(
+            c.vae_pack_us
+                + c.vae_upload_us
+                + c.vae_prepare_us
+                + c.vae_run_us
+                + c.vae_download_us
+                + c.vae_png_us,
+        );
         eprintln!(
-            "image timing precision={} native_fp8={} load_us={load_us} condition_us={} step_us={:?} capture_us={} vae_png_us={vae_us} wall_us={wall_us}",
-            model.precision(), model.native_fp8(), sample.condition_us, sample.steps, sample.hash_us
+            "image timing precision={} native_fp8={} load_us={load_us} condition_us={} step_us={:?} capture_us={} vae_png_us={vae_us} vae_pack_us={} vae_upload_us={} vae_prepare_us={} vae_run_us={} vae_download_us={} vae_host_us={vae_host_us} png_us={} wall_us={wall_us}",
+            model.precision(), model.native_fp8(), sample.condition_us, sample.steps, sample.hash_us,
+            c.vae_pack_us, c.vae_upload_us, c.vae_prepare_us, c.vae_run_us, c.vae_download_us, c.vae_png_us
         );
         Ok((png, latent))
     };
@@ -239,9 +256,19 @@ pub(super) fn screen(
             if s.steps.len() != steps {
                 return Err("incomplete image replay".into());
             }
+            let c = s.counts;
+            let vae_host_us = vae_us.saturating_sub(
+                c.vae_pack_us
+                    + c.vae_upload_us
+                    + c.vae_prepare_us
+                    + c.vae_run_us
+                    + c.vae_download_us
+                    + c.vae_png_us,
+            );
             eprintln!(
-                "image Rapid variant={variant:?} qkv={} mlp={} patch_rows={} condition_us={} step_us={:?} latent_hash_us={} vae_png_us={vae_us} wall_us={wall_us}",
-                s.counts.qkv, s.counts.mlp, s.counts.patch_rows, s.condition_us, s.steps, s.hash_us
+                "image Rapid variant={variant:?} qkv={} mlp={} patch_rows={} condition_us={} step_us={:?} latent_hash_us={} vae_png_us={vae_us} vae_pack_us={} vae_upload_us={} vae_prepare_us={} vae_run_us={} vae_download_us={} vae_host_us={vae_host_us} png_us={} wall_us={wall_us}",
+                s.counts.qkv, s.counts.mlp, s.counts.patch_rows, s.condition_us, s.steps, s.hash_us,
+                c.vae_pack_us, c.vae_upload_us, c.vae_prepare_us, c.vae_run_us, c.vae_download_us, c.vae_png_us
             );
             Ok(Render {
                 png,
@@ -306,6 +333,7 @@ fn screen_rejects_missing_or_unexpected_work() {
             qkv: variant.flow() as usize,
             mlp: variant.flow() as usize,
             patch_rows: variant.vae() as usize,
+            ..Default::default()
         };
         for arm in [Control, Flow, Vae, Both] {
             assert_eq!(counts.verify(arm).is_ok(), arm == variant);
