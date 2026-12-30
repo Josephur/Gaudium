@@ -142,8 +142,9 @@ When a ticket counts:
 never taken for them. The format has no escapes: a whole copy of these lines, with the same time where the file's name
 has one, can't be told from the ticket's own. Such a ticket counts as a waiter. What the copies say differently is not
 known: without a process number it is no ticket of this server, without a time it counts as just queued. It then gets
-the card after `--idle-yield` like any other, but not earlier for having waited. This server's own ticket has a fixed
-note of one short line, so it is never in doubt.
+the card after `--idle-yield` like any other, but not earlier for having waited. The server writes a fixed one-line
+note. If its inherited group contains a complete copy with a different process number, the server cannot tell which
+ticket is its own and reports its queue position as unknown.
 
 A whole file is also the beginning of a longer one whose note goes on with the same lines. From version 2 on this is
 excluded because the note and the group are given before the waiter has its process number. A caller that puts that
