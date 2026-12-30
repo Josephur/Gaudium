@@ -317,11 +317,7 @@ mod tests {
         }
         let mut slot = VecDeque::from([capture]);
         let mut next = 0;
-        let mut link = Link {
-            stages: &[],
-            lane: 0,
-            next: &mut next,
-        };
+        let mut link = Link::new(&[], &mut next, 0);
         assert!(!Capture::advance(&mut slot, &mut link).unwrap());
         let mut block = Vec::new();
         blocks.append(&mut block, 4, false).unwrap();
