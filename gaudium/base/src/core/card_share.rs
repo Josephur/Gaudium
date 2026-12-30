@@ -146,9 +146,10 @@ pub fn granted(exit_ok: bool, listed: bool) -> bool {
     cs_granted(exit_ok, listed)
 }
 
-/// A ticket file stands for a waiter: it names an owner and has a process number (`None`: none that can be read).
-pub fn ticket_known(owner: &str, pid: Option<u32>) -> bool {
-    cs_ticket_known(owner.len() as u64, pid.is_some())
+/// A ticket file stands for a waiter: it is written up to its closing line (`closed`), names an owner and has a
+/// process number (`None`: none that can be read).
+pub fn ticket_known(closed: bool, owner: &str, pid: Option<u32>) -> bool {
+    cs_ticket_known(closed, owner.len() as u64, pid.is_some())
 }
 
 /// A release is complete: the queue no longer lists this server as holder.

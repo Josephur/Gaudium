@@ -9,6 +9,21 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+/// A ticket as the queue tool writes it, from its owner to its heartbeat mark.
+fn ticket_text(owner: &str, note: &str, pid: u32, lane: &str, lease: u64, enqueued: u64, waiter: u32) -> String {
+    format!(
+        "owner={owner}\nnote={note}\nwhere=host\npidns=pid:[1]\npid={pid}\nlease={lease}\nlane={lane}\n\
+         enqueued={enqueued}\ngroup=\nwpid={waiter}\nwpid_start=77\nhb=1\n"
+    )
+}
+
+/// Another job's ticket, in the normal lane since `enqueued`.
+pub(crate) fn queue_a_job(d: &Path, owner: &str, pid: u32, enqueued: u64) -> PathBuf {
+    let file = d.join(format!("queue/{enqueued}.5.5"));
+    fs::write(&file, ticket_text(owner, "a job", pid, "normal", 30, enqueued, 5)).unwrap();
+    file
+}
+
 #[test]
 fn the_view_follows_the_queues_run_order_and_finds_this_server() {
     let d = dir("view");
@@ -20,12 +35,12 @@ fn the_view_follows_the_queues_run_order_and_finds_this_server() {
     .unwrap();
     fs::write(
         d.join("queue/1100.5.1"),
-        "owner=dev/b\nlease=20\nlane=normal\nenqueued=1100\npid=5\n",
+        ticket_text("dev/b", "n", 5, "normal", 20, 1100, 5),
     )
     .unwrap();
     fs::write(
         d.join(format!("queue/0.0.1200.{me}.7")),
-        format!("owner=server/g\nlease=10\nlane=priority\nenqueued=1200\npid={me}\n"),
+        ticket_text("server/g", "n", me, "priority", 10, 1200, me),
     )
     .unwrap();
     let v = QueueView::read(&d);
@@ -45,43 +60,79 @@ fn the_view_follows_the_queues_run_order_and_finds_this_server() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// What a note may hold: lines that look like the end of a ticket, from another one.
+const LIKE_A_TICKET: &str = "namespace diagnostics\nowner=dev/x\npid=0\nlease=1\nlane=express\nenqueued=1600000000\ngroup=\nwpid=9\nhb=1\nmore";
+
 #[test]
-fn a_ticket_counts_once_it_names_its_waiter() {
-    let d = dir("incomplete");
-    let text = "owner=dev/a\nnote=n\npid=512\nlease=20\nlane=normal\nenqueued=1700000000\nhb=1\n";
-    let pid_written = text.find("lease=").unwrap();
-    let time_written = text.find("hb=").unwrap();
-    // every state a reader can meet, from the empty file on
-    for end in 0..=text.len() {
-        fs::write(d.join("queue/5.5.5"), &text[..end]).unwrap();
-        let v = QueueView::read(&d);
-        if end < pid_written {
-            assert_eq!(v.tickets, [], "{:?}", &text[..end]);
-            continue;
-        }
-        let t = &v.tickets[0];
-        assert_eq!((t.owner.as_str(), t.pid), ("dev/a", 512));
-        // a time that is cut short would be a wait of many years
-        assert!(t.enqueued >= 1_700_000_000, "{:?}", &text[..end]);
-        assert!(end < time_written || t.enqueued == 1_700_000_000);
-    }
-    for (bad, why) in [
-        ("owner=\npid=5\n", "no owner"),
-        ("pid=5\n", "no owner line"),
-        ("owner=dev/a\npid=\n", "no process"),
-        ("owner=dev/a\npid=x\n", "not a number"),
-        ("owner=dev/a\npid=4294967296\n", "no process number"),
+fn a_ticket_counts_once_its_own_time_is_written() {
+    let text = ticket_text("dev/a", LIKE_A_TICKET, 512, "normal", 20, 1_700_000_000, 88);
+    let whole = Ticket {
+        name: "1700000000.88.7".into(),
+        owner: "dev/a".into(),
+        note: "namespace diagnostics".into(),
+        lane: "normal".into(),
+        enqueued: 1_700_000_000,
+        lease_min: 20,
+        pid: 512,
+    };
+    let v1 = text.replace("pidns=pid:[1]\n", "");
+    let v1 = &v1[..v1.find("group=\nwpid=88").unwrap()];
+    // normal, express, express back in its line, the user's lane, and a ticket of the tool before version 2
+    for (name, text) in [
+        ("1700000000.88.7", text.as_str()),
+        ("0.1700000000.88.0", &text),
+        ("0.1700000000.88.r7", &text),
+        ("0.0.1700000000.88.7", &text),
+        ("1700000000.88.7", v1),
     ] {
-        fs::write(d.join("queue/5.5.5"), bad).unwrap();
-        assert_eq!(QueueView::read(&d).tickets, [], "{why}");
+        // every state a reader can meet, from the empty file on
+        let written = text.find("enqueued=1700000000\n").unwrap() + "enqueued=1700000000\n".len();
+        for end in 0..=text.len() {
+            let want = (end >= written).then(|| Ticket { name: name.into(), ..whole.clone() });
+            assert_eq!(Ticket::read(name.into(), &text[..end]), want, "{name} {:?}", &text[..end]);
+        }
+    }
+    // parked behind another job, under that one's name and time: its waiter's number ends it
+    let parked = "1650000000.44.3.x88";
+    let written = text.find("wpid=88\n").unwrap() + "wpid=88\n".len();
+    for end in 0..=text.len() {
+        let want = (end >= written).then(|| Ticket { name: parked.into(), ..whole.clone() });
+        assert_eq!(Ticket::read(parked.into(), &text[..end]), want, "{:?}", &text[..end]);
+    }
+}
+
+#[test]
+fn what_names_no_waiter_is_no_ticket_and_process_0_is_one() {
+    let d = dir("nobody");
+    let file = d.join("queue/1000.5.1");
+    let whole = ticket_text("dev/a", "n", 5, "normal", 20, 1000, 5);
+    for (from, to) in [
+        ("owner=dev/a", "owner="),
+        ("owner=dev/a\n", ""),
+        ("\npid=5\n", "\npid=\n"),
+        ("\npid=5\n", "\npid=x\n"),
+        ("\npid=5\n", "\npid=4294967296\n"),
+        ("\npid=5\n", "\n"),
+        ("enqueued=1000\n", "enqueued=100\n"),
+    ] {
+        assert!(whole.contains(from));
+        fs::write(&file, whole.replace(from, to)).unwrap();
+        assert_eq!(QueueView::read(&d).tickets, [], "{to:?}");
     }
     // a caller outside the waiter's PID namespace has the number 0: it waits like any other
-    fs::write(d.join("queue/5.5.5"), "owner=dev/a\npid=0\nenqueued=1000\n").unwrap();
-    assert_eq!(QueueView::read(&d).others("server/g", 7, 1300), (1, 300));
+    fs::write(&file, ticket_text("dev/a", "n", 0, "normal", 20, 1000, 5)).unwrap();
+    let v = QueueView::read(&d);
+    assert_eq!((v.tickets[0].pid, v.others("server/g", 7, 1300)), (0, (1, 300)));
+    // names that the queue tool does not make
+    fs::remove_file(&file).unwrap();
+    for name in ["external", "1000.5.1.y5", "0", ".1000.5.1"] {
+        fs::write(d.join("queue").join(name), &whole).unwrap();
+    }
+    assert_eq!(QueueView::read(&d).tickets, []);
     let _ = fs::remove_dir_all(&d);
 }
 
-/// #1226: the waiter makes its ticket file and writes it a moment later.
+/// #1226: the waiter makes its ticket file and writes it a moment later, a long ticket in more than one piece.
 #[test]
 fn an_unwritten_ticket_takes_the_card_from_nobody_and_a_written_one_does() {
     use std::io::Write;
@@ -91,29 +142,42 @@ fn an_unwritten_ticket_takes_the_card_from_nobody_and_a_written_one_does() {
     // the view stays the one last read until the test says so, however slow the host is
     let look_again = || q.lock().view_at = None;
     let keep = || q.lock().view_at = Some(Instant::now() + Duration::from_secs(3600));
+    let long_note = format!("{LIKE_A_TICKET}{}", " and so on".repeat(1000));
+    let (now, me) = (now_unix(), std::process::id());
 
-    // this server's own ticket, seen before it is written; the grant then removes it, and the view is still used
-    let own = d.join("queue/0.0.1.5.1");
-    fs::File::create(&own).unwrap();
-    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nobody waits");
-    keep();
-    fs::remove_file(&own).unwrap();
-    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nor in the view that is kept");
-    assert_eq!(q.status(None).waiters, 0);
+    // this server's own ticket, seen before it is written or cut inside its note; the grant then removes it, and the
+    // view is still used
+    let own = d.join(format!("queue/0.0.{now}.6.1"));
+    let own_text = ticket_text("server/test", &long_note, me, "priority", 10, now, 6);
+    for seen in [0, 4096] {
+        fs::write(&own, &own_text[..seen]).unwrap();
+        look_again();
+        assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nobody waits");
+        assert_eq!(q.fusion_facts(), (true, false));
+        keep();
+        fs::remove_file(&own).unwrap();
+        assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nor in the view that is kept");
+        assert_eq!(q.status(None).waiters, 0);
+    }
     // written while it is there, it is this server's and no other's
-    fs::write(&own, format!("owner=server/test\npid={}\nenqueued=1\n", std::process::id())).unwrap();
+    fs::write(&own, &own_text).unwrap();
     look_again();
     assert_eq!(q.idle_verdict(0, 0, false, 99_999), None);
     assert_eq!(q.status(None).position, Some(1));
     fs::remove_file(&own).unwrap();
 
-    // another's ticket: nobody before it is written, a waiter from the next look on
-    let mut file = fs::File::create(d.join("queue/5.5.5")).unwrap();
-    look_again();
-    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None);
-    assert_eq!(q.fusion_facts(), (true, false));
+    // another's ticket, its caller outside the waiter's PID namespace: nobody before it is written, a waiter from the
+    // next look on
+    let text = ticket_text("dev/a", &long_note, 0, "normal", 30, now, 5);
+    let mut file = fs::File::create(d.join(format!("queue/{now}.5.1"))).unwrap();
+    for piece in [&text[..0], &text[..4096]] {
+        file.write_all(piece.as_bytes()).unwrap();
+        look_again();
+        assert_eq!(q.idle_verdict(0, 0, false, 99_999), None);
+        assert_eq!(q.fusion_facts(), (true, false));
+    }
     keep();
-    write!(file, "owner=dev/a\npid=5\nlane=normal\nlease=30\nenqueued={}\n", now_unix()).unwrap();
+    file.write_all(&text.as_bytes()[4096..]).unwrap();
     assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "the view that is kept");
     assert_eq!(q.fusion_facts(), (true, true));
     look_again();
@@ -167,12 +231,12 @@ fn the_estimate_uses_past_jobs_else_leases() {
     .unwrap();
     fs::write(
         d.join("queue/1100.5.1"),
-        "owner=joe/b\nlease=20\nlane=normal\nenqueued=1100\npid=5\n",
+        ticket_text("joe/b", "n", 5, "normal", 20, 1100, 5),
     )
     .unwrap();
     fs::write(
         d.join("queue/1200.6.1"),
-        "owner=server/g\nlease=10\nlane=normal\nenqueued=1200\npid=6\n",
+        ticket_text("server/g", "n", 6, "normal", 10, 1200, 6),
     )
     .unwrap();
     let v = QueueView::read(&d);
@@ -279,7 +343,7 @@ echo "lock $* [$GAUDI_CARDLOCK_DIR]" >> "$D/calls"
 T="$D/queue/0.0.1.$$.1"
 # (before the ticket: a caller that sees it may send TERM at once)
 if [ -e "$D/deaf" ]; then trap '' TERM; else trap 'rm -f "$T"; exit 143' TERM; fi
-printf 'owner=%s\npid=%s\nlane=priority\nlease=10\nenqueued=1\n' "$3" "$PPID" > "$T"
+printf 'owner=%s\nnote=%s\nwhere=host\npidns=\npid=%s\nlease=10\nlane=priority\nenqueued=1\ngroup=\nwpid=%s\nwpid_start=1\nhb=1\n' "$3" "$7" "$PPID" "$$" > "$T"
 while [ ! -e "$D/grant" ]; do [ -e "$D/refuse" ] && {{ rm -f "$T"; exit 9; }}; sleep 0.05; done
 rm -f "$D/grant" "$T"
 printf 'owner=%s\npid=%s\nsince=1\nlease_until=9999999999\nlane=priority\nyields=1\n' "$3" "$PPID" > "$D/holder" ;;
@@ -796,11 +860,9 @@ fn past_the_max_wait_the_card_goes_back_between_two_requests() {
     q.end_load(true);
     drop(w);
     let job = |waited: u64| {
-        fs::write(
-            d.join("queue/5.5.5"),
-            format!("owner=dev/a\npid=5\nlane=normal\nlease=30\nenqueued={}\n", now_unix() - waited),
-        )
-        .unwrap();
+        let _ = fs::remove_dir_all(d.join("queue"));
+        fs::create_dir(d.join("queue")).unwrap();
+        queue_a_job(&d, "dev/a", 5, now_unix() - waited);
         q.lock().view_at = None;
     };
     // a chat runs or waits for its turn at every look: no pause ever comes
@@ -827,12 +889,7 @@ fn a_waiting_job_gets_the_card_after_the_yield_time_and_hold_keeps_it() {
     q.end_load(true);
     drop(w);
     assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nobody waits");
-    let now = now_unix();
-    fs::write(
-        d.join("queue/5.5.5"),
-        format!("owner=dev/a\npid=5\nlane=normal\nlease=30\nenqueued={now}\n"),
-    )
-    .unwrap();
+    queue_a_job(&d, "dev/a", 5, now_unix());
     q.lock().view_at = None;
     assert_eq!(q.idle_verdict(0, 0, false, 59), None);
     let why = q.idle_verdict(0, 0, false, 60).unwrap();

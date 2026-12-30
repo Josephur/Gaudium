@@ -66,11 +66,12 @@ fn every_step_and_what_it_asks_for_are_the_same() {
 }
 
 #[test]
-fn a_ticket_stands_for_a_waiter_with_a_name_and_a_process() {
+fn a_ticket_stands_for_a_waiter_once_it_is_closed_with_a_name_and_a_process() {
     for owner in [0, 1, 2, 255, 256, u64::from(u32::MAX) + 1, u64::MAX] {
-        for has_pid in [false, true] {
-            assert_eq!(v::cs_ticket_known(owner, has_pid), owner != 0 && has_pid);
-            assert_eq!(queue::ticket_known(owner, has_pid), owner != 0 && has_pid);
+        for (closed, has_pid) in [(false, false), (false, true), (true, false), (true, true)] {
+            let known = closed && owner != 0 && has_pid;
+            assert_eq!(v::cs_ticket_known(closed, owner, has_pid), known);
+            assert_eq!(queue::ticket_known(closed, owner, has_pid), known);
         }
     }
 }

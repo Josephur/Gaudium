@@ -53,25 +53,58 @@ pub struct Ticket {
 impl Ticket {
     /// The ticket in the file `name`, or `None` while its waiter has not written who it is. The queue tool makes the
     /// file first and writes it after, so a reader can find it empty or cut anywhere.
-    // TODO(proof #1217): a line without its newline is never read. A number cut short would be a wrong one.
-    fn read(name: String, text: &str) -> Option<Self> {
-        let m = kv(&text[..text.rfind('\n')?]);
-        let owner = m.get("owner").cloned().unwrap_or_default();
+    pub(super) fn read(name: String, text: &str) -> Option<Self> {
+        let closed = through_its_time(&name, text);
+        let lines = closed.unwrap_or_default();
+        // the owner and the note come first. The rest stands behind the note, whose lines can look like any field: the
+        // last one of a kind is the ticket's
+        let first = |key: &str| lines.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default().to_string();
+        let owner = first("owner=");
+        let m = kv(lines);
         let pid = m.get("pid").and_then(|v| v.trim().parse().ok());
-        if !ticket_known(&owner, pid) {
+        if !ticket_known(closed.is_some(), &owner, pid) {
             return None;
         }
         Some(Self {
             name,
             owner,
-            note: m.get("note").cloned().unwrap_or_default(),
+            note: first("note="),
             lane: m.get("lane").cloned().unwrap_or_else(|| "normal".into()),
-            // (a ticket without its time has just been queued: it shortens no pause)
-            enqueued: num(&m, "enqueued").unwrap_or_else(now_unix),
+            enqueued: num(&m, "enqueued")?,
             lease_min: num(&m, "lease").unwrap_or(30),
             pid: pid?,
         })
     }
+}
+
+/// The lines of a ticket up to its time, once that line is written; the owner, the note and the process stand above it.
+///
+/// A line of the note can look like the ticket's own, so the time counts only where the file's name confirms it. The
+/// name is `[0.[0.]]<enqueued>.<waiter>.<number>`, made before the file. An express ticket parked behind another has
+/// that one's name and `.x<waiter>`: there the line `wpid=<waiter>` confirms the time above it.
+// TODO(proof #1217): the process number is read only from above a time that the file's name confirms.
+fn through_its_time<'a>(name: &str, text: &'a str) -> Option<&'a str> {
+    let mut parts = name.split('.').skip_while(|p| *p == "0");
+    let enqueued = format!("enqueued={}\n", parts.next()?);
+    match parts.nth(2) {
+        None => through_last(text, |line| line == enqueued),
+        Some(parked) => {
+            let waiter = format!("wpid={}\n", parked.strip_prefix('x')?);
+            through_last(through_last(text, |line| line == waiter)?, |line| line.starts_with("enqueued="))
+        }
+    }
+}
+
+/// `text` through its last line that is `wanted`. The lines have their newline, so one that is cut is none.
+fn through_last(text: &str, wanted: impl Fn(&str) -> bool) -> Option<&str> {
+    let (mut at, mut end) = (0, None);
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        if wanted(line) {
+            end = Some(at);
+        }
+    }
+    Some(&text[..end?])
 }
 
 /// The queue as its files say, the tickets in the order they get the card.
