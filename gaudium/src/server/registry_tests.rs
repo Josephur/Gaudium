@@ -2403,7 +2403,7 @@ mod direct_binding {
             let state = Arc::get_mut(&mut e.h.state).unwrap();
             (state.cfg.mock_engine, state.cfg.vision, state.cfg.max_ctx) = (None, false, 65_536);
             state.cfg.models = vec![ModelSpecEntry { id: "glim".into(), dir: mg_dir.clone() }];
-            let own = ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8All), ..Default::default() };
+            let own = ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16), ..Default::default() };
             state.cfg.per_model = vec![("glim".into(), own)];
             state.models[0].dir = mg_dir;
         }
