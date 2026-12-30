@@ -802,7 +802,7 @@ IK_KERNELS := ik_mix:ik_mix_gaudi2.c: ik_mixf:ik_mix_gaudi2.c:-DPF32 ik_gin:ik_g
   ik_kvpreps:ik_kvprep_gaudi2.c:-DSAVE+-DHEADS ik_mgatefn:ik_mgate_gaudi2.c:-DFG_F32+-DNORM
 # $(1) object stem, $(2) source, $(3) variant flags joined by +
 define IK_RULE
-$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/ik_parts.h $$(TPC_SRC)/mg_sigmoid.h $$(TPC_SRC)/attn_softmax16_coeffs.h $$(TPC_SRC)/ik_comb.h | $$(KDIR)
+$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/ik_parts.h $$(TPC_SRC)/mg_sigmoid.h $$(TPC_SRC)/attn_softmax16_coeffs.h $$(TPC_SRC)/ik_comb.h $$(TPC_SRC)/ik_whole.h | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 $(subst +, ,$(3)) -x c++ -c $(2) -o $$@
 KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 endef

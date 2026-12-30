@@ -402,12 +402,9 @@ fn a_format_that_is_named_is_planned_and_told_to_the_worker() {
             if planned != want {
                 return Err(format!("{what}: planned as {planned:?}"));
             }
-            // (one lane of this family without a drafter tells its worker a drafter's format, #1247)
-            if (name, slots, draft) != ("glimmer", 1, None) {
-                let told = table::told(&plan.engine).and_then(|c| table::loaded(&c)).map(of).map_err(|e| format!("{what}: the worker, {e}"))?;
-                if told != want {
-                    return Err(format!("{what}: the worker is told {told:?}"));
-                }
+            let told = table::told(&plan.engine).and_then(|c| table::loaded(&c)).map(of).map_err(|e| format!("{what}: the worker, {e}"))?;
+            if told != want {
+                return Err(format!("{what}: the worker is told {told:?}"));
             }
             Ok(plan.bytes)
         })

@@ -16,7 +16,8 @@ $(KDIR)/sim/libgaudium_tpc.so: $(FIXTURES)/gdn_glue.cpp $(wildcard $(FIXTURES)/*
 $(KDIR)/sim/libgaudium_%.so: $(FIXTURES)/%_glue.cpp $(FIXTURES)/elf_cache.inc $(FIXTURES)/elf_record.inc | $(KDIR)/sim
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 
-$(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
+# (sim_check.cpp includes the walk of ik_softmax from the kernels' own header)
+$(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp $(TPC_SRC)/ik_whole.h | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
 # the objects of vit_clip, ga_audio, direct_shortlist, direct_row_list, draft_fp8 and ga_kv8, read by name (sim_check says which one is missing)
