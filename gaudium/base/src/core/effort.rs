@@ -1,13 +1,13 @@
-//! Rust Shell wrapper for the reasoning-effort decisions of `verified/effort.bend`.
+//! Wrapper for the reasoning-effort decisions of `gaudium/decisions/src/effort.rs`.
 //!
-//! A level name is text, which the verified core cannot hold: here a name becomes its rank on
+//! A level name is text, which the decision crate cannot hold: here a name becomes its rank on
 //! the effort scale and a rank becomes its name again. What a request's effort turns into, and
-//! which levels a model advertises, are decided by the verified core; nothing here decides.
+//! which levels a model advertises, are decided by the decision crate; nothing here decides.
 
-use crate::verified::{
+use crate::decisions::{
     effort_advertised, effort_any, effort_number_plan, effort_off_by_level, effort_plan,
 };
-use crate::verified::{EffortAsk, EffortNumber, EffortPlan, EffortSet};
+use crate::decisions::{EffortAsk, EffortNumber, EffortPlan, EffortSet};
 
 /// The effort scale, low to high: a level's rank is its index.
 pub const SCALE: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];

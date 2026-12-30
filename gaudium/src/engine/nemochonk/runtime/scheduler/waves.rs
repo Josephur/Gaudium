@@ -1,3 +1,5 @@
+//! Which lanes step together, and the turns between prompt tiles and steps.
+//!
 //! Physical decode commands and logical per-lane completions have different
 //! lifetimes. A score read can keep a lane busy after its wave has left.
 use super::*;
@@ -12,13 +14,13 @@ pub(super) struct Waves {
 
 const _: () = assert!(super::super::engine::NEMOCHONK_MAX_LANES <= u16::BITS as usize);
 
-// TODO(rusty-bends-overhaul): free slots divide only eligible lanes, with each nonempty group bounded by the packed ABI.
+// TODO(proof #1217): free slots divide only eligible lanes, with each nonempty group bounded by the packed ABI.
 pub(super) fn wave_cap(ready: usize, slots: usize) -> usize {
     debug_assert!(slots > 0);
     ready.div_ceil(slots).clamp(1, PACKED_MAX_LANES)
 }
 
-// TODO(rusty-bends-overhaul): every nonempty ready set yields a step or a finite wait from the same clock sample.
+// TODO(proof #1217): every nonempty ready set yields a step or a finite wait from the same clock sample.
 pub(super) fn next_step(
     ready: impl Iterator<Item = (usize, bool)>,
     pace: Option<&EntryPace>,
@@ -52,7 +54,7 @@ impl Interleave {
         }
     }
 
-    // TODO(rusty-bends-overhaul): only restrict the existing ring limits, and never hold both classes without an outstanding reply.
+    // TODO(proof #1217): only restrict the existing ring limits, and never hold both classes without an outstanding reply.
     pub fn tile_allowed(&self) -> bool {
         self.since_tile != Some(0)
     }
@@ -117,7 +119,7 @@ impl Cohorts {
         Self::partition(live, ready, draft)
     }
 
-    // TODO(rusty-bends-overhaul): each full slot range survives churn elsewhere unless it would strand one lane.
+    // TODO(proof #1217): each full slot range survives churn elsewhere unless it would strand one lane.
     fn by_slot(mut live: u16, ready: u16, draft: u16) -> Option<Self> {
         if live.count_ones() < 2 {
             return None;
@@ -155,7 +157,7 @@ impl Cohorts {
         }
     }
 
-    // TODO(rusty-bends-overhaul): balanced disjoint groups cover exactly the live lanes, with no singleton remainder.
+    // TODO(proof #1217): balanced disjoint groups cover exactly the live lanes, with no singleton remainder.
     fn partition(live: u16, ready: u16, draft: u16) -> Option<Self> {
         if live.count_ones() < 2 {
             return None;
@@ -210,7 +212,7 @@ impl Waves {
         self.pending.iter().map(|m| m.count_ones() as usize).sum()
     }
 
-    // TODO(rusty-bends-overhaul): each physical broadcast owns one disjoint nonempty set of admitted lanes.
+    // TODO(proof #1217): each physical broadcast owns one disjoint nonempty set of admitted lanes.
     pub fn enter(&mut self, step: &Microbatch, stats: &mut ScheduleStats) {
         let steps = match step {
             Microbatch::Packed(steps) => steps.as_slice(),
@@ -241,7 +243,7 @@ impl Waves {
         self.timed & (1 << lane) != 0
     }
 
-    // TODO(rusty-bends-overhaul): the last lane to finish all stages releases exactly one wave, even on cancellation.
+    // TODO(proof #1217): the last lane to finish all stages releases exactly one wave, even on cancellation.
     pub fn complete(&mut self, lane: usize) {
         let bit = 1u16 << lane;
         let i = self

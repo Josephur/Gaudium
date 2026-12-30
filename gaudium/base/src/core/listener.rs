@@ -1,12 +1,12 @@
-//! Rust Shell wrappers for the HTTPS listener decisions of `verified/tls_listener.bend`.
+//! Wrappers for the HTTPS listener decisions of `gaudium/decisions/src/tls_listener.rs`.
 //!
 //! Whether the server serves TLS, which protocol an accepted connection speaks, whether a
 //! plain-HTTP request is answered or sent to HTTPS, and which responses carry
-//! Strict-Transport-Security all delegate to the verified core; nothing here decides.
+//! Strict-Transport-Security all delegate to the decision crate; nothing here decides.
 
-pub use crate::verified::LsHttpMode as PlainHttpMode;
-pub use crate::verified::LsStart as TlsStart;
-use crate::verified::{
+pub use crate::decisions::LsHttpMode as PlainHttpMode;
+pub use crate::decisions::LsStart as TlsStart;
+use crate::decisions::{
     ls_is_hello, ls_plain_act, ls_plain_served, ls_proto, ls_sends_hsts, ls_start,
     ls_start_refuses, ls_start_serves_tls, ls_start_warns, LsProto,
 };

@@ -18,7 +18,7 @@ pub(super) const SLICE: g2cf_exec::tpc::U32Slice = g2cf_exec::tpc::U32Slice {
     words: 16,
 };
 
-// TODO(rusty-bends-overhaul): A single point stores exactly two eight-word
+// TODO(proof #1217): A single point stores exactly two eight-word
 // intervals. The prefix in the aligned firmware view remains read-only.
 fn validate_plan(
     args: &[g2cf_exec::tpc::Tensor],

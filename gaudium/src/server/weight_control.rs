@@ -1,3 +1,5 @@
+//! Turns the edited weights of a model on and off (`POST /gaudium/patch`).
+//!
 //! Model-wide weight changes load the model again. They never enter the per-token activation
 //! control path.
 use super::*;
@@ -63,7 +65,7 @@ fn apply(state: &AppState, idx: usize, selection: Selection) -> Result<String, (
 /// A Direct model takes other weights by a load from its checkpoint: whatever the card and the host
 /// made of the former ones goes with the engine that made it. When that load fails, the model is
 /// loaded with its former weights again.
-// TODO(rusty-bends-overhaul): behind an error the model asks for the weights it had before, and an
+// TODO(proof #1217): behind an error the model asks for the weights it had before, and an
 // edit the checkpoint does not take never stops the resident engine.
 fn reload(state: &AppState, idx: usize, selection: Selection) -> Result<String, (u16, String)> {
     let id = &state.models[idx].id;

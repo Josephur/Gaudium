@@ -217,7 +217,7 @@ impl DecodeCtrlLayout {
 
     /// Validates EVERY dynamic per-step control value against static/bucket bounds and packs the
     /// entire control slab into one contiguous host buffer for a single PDMA upload.
-    // TODO(rusty-bends-overhaul): every uploaded control word satisfies `cur_pos + sub_rows <= ctx_bucket <= max_ctx`,
+    // TODO(proof #1217): every uploaded control word satisfies `cur_pos + sub_rows <= ctx_bucket <= max_ctx`,
     // `tok in 0..vocab` on rank 0, and `conv_slot < 2 * conv_side` for every GDP block.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_and_pack(

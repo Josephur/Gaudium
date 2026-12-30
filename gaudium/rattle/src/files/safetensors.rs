@@ -60,7 +60,7 @@ pub struct Tensor<'a> {
 
 impl<'a> Header<'a> {
     /// `avail`: the bytes of the file behind the header.
-    // TODO(rusty-bends-overhaul): no more of the four buffers is read than the library counted and had room for.
+    // TODO(proof #1217): no more of the four buffers is read than the library counted and had room for.
     pub fn of(json: &'a [u8], avail: u64) -> Result<Self, Wrong> {
         let input = Text::of(json);
         // enough for the headers of ordinary files: where it is not, the library reads the text again

@@ -1,5 +1,23 @@
+//! Tests of the worker link of several lanes, with scripted lanes on both ends.
+
 use super::*;
 use std::sync::Mutex;
+
+/// The load that a worker of `profile` reads from what its parent sends for `cfg`, which loads as `spec`.
+pub(in crate::engine) fn told(profile: WorkerProfile, cfg: &EngineConfig, spec: &ModelSpec) -> Reply<EngineConfig> {
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut parent, mut child) = (Link::new(a).map_err(|e| e.to_string())?, Link::new(b).map_err(|e| e.to_string())?);
+    let drafter = cfg.spec.as_ref().and_then(|s| Some((s.draft_model()?, s.draft_k.clone())));
+    client::send_open_frame(&mut parent, profile, direct_owner::OPEN, cfg, cfg.lanes, false, false, None, drafter.as_ref(), spec)
+        .map_err(|e| e.to_string())?;
+    let version = child.code().and_then(|_| child.recv_u64()).map_err(|e| e.to_string())?;
+    let mut read = None;
+    let ended = serve_open_in(profile, &mut child, None, version, |o, _| {
+        read = Some(o.cfg.clone());
+        Err("read".into())
+    });
+    read.ok_or_else(|| format!("the worker read no load: {ended:?}"))
+}
 
 #[test]
 fn a_stop_during_the_last_look_at_the_programs_ends_a_worker_without_an_error() {
@@ -1729,7 +1747,7 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
 
 #[test]
 fn batch_worker_process_receives_each_alias_load() {
-    use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+    use crate::{engine::fp8_graph::WeightPrecision, decisions::KvDtype};
 
     const CASE: &str = "GAUDIUM_TEST_WORKER_ALIAS";
     const TEST: &str = "engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load";

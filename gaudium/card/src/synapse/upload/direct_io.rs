@@ -1,3 +1,5 @@
+//! Reads a mapped checkpoint past the page cache: finds the file behind a slice and reads it in parallel.
+
 use std::path::{Path, PathBuf};
 use gaudium_base::threads::{self, Parked};
 
@@ -87,7 +89,7 @@ impl Backing {
         Some(Self { device, inode })
     }
 
-    // TODO(rusty-bends-overhaul): only a descriptor for the mapped file
+    // TODO(proof #1217): only a descriptor for the mapped file
     // covering the whole requested range may supply a direct read.
     pub(super) fn covers(self, file: &std::fs::File, offset: u64, len: usize) -> bool {
         use std::os::unix::fs::MetadataExt;
@@ -141,7 +143,7 @@ pub(super) fn mapped_backing(bytes: &[u8]) -> Option<(PathBuf, u64, Backing)> {
 /// Fills `dst` from `file` at `offset` with `threads` positional readers (`dst.len()`, `offset`
 /// and the buffer are block-aligned for a file opened with `O_DIRECT`). `Ok(false)`: a read failed
 /// or came up short, and `dst` must be filled another way.
-// TODO(rusty-bends-overhaul): a source read that parked cannot provide bytes to a DMA transfer.
+// TODO(proof #1217): a source read that parked cannot provide bytes to a DMA transfer.
 pub fn read_file_parallel(
     file: &std::fs::File,
     offset: u64,

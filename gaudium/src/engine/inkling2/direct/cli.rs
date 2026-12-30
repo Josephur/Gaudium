@@ -123,7 +123,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut forced: Vec<Vec<i32>> = Vec::new();
     for (id, ids, n) in &mut reqs {
         // Scoring moves the end of the prompt into the reply, token for token.
-        // TODO(rusty-bends-overhaul): prompt + forced == the request's ids, and the prompt keeps
+        // TODO(proof #1217): prompt + forced == the request's ids, and the prompt keeps
         // at least one token.
         if score_last >= ids.len() as u64 {
             return Err(format!("{id}: --score-last {score_last} leaves nothing of {} prompt tokens", ids.len()));
@@ -356,7 +356,7 @@ fn run_and_close<E>(
 /// refuse PCI placement (`cfg.cards`) before planning and require a physical card probe
 /// (tightened by `--hbm-gib` if provided). Offline `--plan-only` runs preserve `--hbm-gib <n>`
 /// without a card and continue to resolve `cfg.cards` when named.
-// TODO(rusty-bends-overhaul): a live diagnostic Inkling 2 run never plans against `cfg.cards`
+// TODO(proof #1217): a live diagnostic Inkling 2 run never plans against `cfg.cards`
 // while opening the process's default card, and `--plan-only --hbm-gib <n>` works without a card.
 fn resolve_diagnostic_hbm(
     cfg: &crate::engine::EngineConfig,

@@ -43,7 +43,7 @@ pub(super) enum Key {
     },
 }
 
-// TODO(rusty-bends-overhaul): equal keys in a render have identical staged code, launch geometry, scalar bits, ordered reads and writes.
+// TODO(proof #1217): equal keys in a render have identical staged code, launch geometry, scalar bits, ordered reads and writes.
 impl Key {
     pub(super) fn launch(
         kernel: usize,
@@ -106,7 +106,7 @@ pub(in crate::engine::qwen_image) struct Programs {
 }
 
 impl Programs {
-    // TODO(rusty-bends-overhaul): retaining a program leaves room for the largest command bound seen in this render. Larger future binds are checked again.
+    // TODO(proof #1217): retaining a program leaves room for the largest command bound seen in this render. Larger future binds are checked again.
     fn retain(&mut self, bound: usize, free_after: usize) -> bool {
         self.reserve = self.reserve.max(bound);
         free_after >= self.reserve
@@ -133,7 +133,7 @@ impl Pages {
         self.free.is_some_and(|free| self.bound.get() > free)
     }
 
-    // TODO(rusty-bends-overhaul): the binder checks the command bound before reservation, a shortage retires all cached handles before retry.
+    // TODO(proof #1217): the binder checks the command bound before reservation, a shortage retires all cached handles before retry.
     pub(in crate::engine::qwen_image) fn check(
         &self,
         nodes: &[Node],
@@ -149,7 +149,7 @@ impl Pages {
     }
 }
 
-// TODO(rusty-bends-overhaul): release every drained handle once even if a previous release failed.
+// TODO(proof #1217): release every drained handle once even if a previous release failed.
 fn release_all<P>(
     programs: impl Iterator<Item = P>,
     mut release: impl FnMut(P) -> Result<()>,

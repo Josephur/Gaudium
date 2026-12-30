@@ -1,10 +1,12 @@
+//! Compresses the matrices of a load on the host's threads.
+//!
 //! CPU-only matrix work before any worker can acquire its device.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One shared host allowance across every worker. The largest job is admitted
 /// before any source is materialized. A failure discards the entire manifest.
-// TODO(rusty-bends-overhaul): each job has one owner and holds its complete host permit until the transient buffers drop.
+// TODO(proof #1217): each job has one owner and holds its complete host permit until the transient buffers drop.
 pub(super) fn matrices<T: Sync, V: Send>(
     entries: &[T],
     stages: usize,

@@ -1,3 +1,5 @@
+//! Sends the readouts of a step to the readers of its request, up to the accepted token.
+//!
 //! The scheduler owns the commit decision. A worker may retain a proposed step,
 //! but only this request's verified input prefix may reach its readers.
 use super::*;
@@ -50,7 +52,7 @@ fn readout(mut bytes: &[u8], tap: Option<&InsightTap>, emitted: usize) -> io::Re
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): every rank drains the matching lane and request before reuse.
+// TODO(proof #1217): every rank drains the matching lane and request before reuse.
 pub(super) fn send(
     stages: &[mpsc::Sender<Microbatch>],
     reader: Option<usize>,

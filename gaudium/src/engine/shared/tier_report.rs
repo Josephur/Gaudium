@@ -16,10 +16,10 @@ impl Tier {
     /// The tier of a request that reused `reused` rows, `restored`: after a restore from host
     /// memory (the verified `hc_tier`).
     pub fn of(restored: bool, reused: u64) -> Self {
-        match crate::verified::hc_tier(restored, reused) {
-            crate::verified::HcTier::HcPrefilled => Self::Prefilled,
-            crate::verified::HcTier::HcFromDevice => Self::Device,
-            crate::verified::HcTier::HcFromHost => Self::Host,
+        match crate::decisions::hc_tier(restored, reused) {
+            crate::decisions::HcTier::HcPrefilled => Self::Prefilled,
+            crate::decisions::HcTier::HcFromDevice => Self::Device,
+            crate::decisions::HcTier::HcFromHost => Self::Host,
         }
     }
 

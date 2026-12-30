@@ -1,3 +1,5 @@
+//! The options of DFusion: its modes and its sources of examples.
+//!
 //! Per-checkpoint options. Mode switches never implicitly grant access to a data source.
 use super::adapter::{Adapter, MAX_RANK};
 use std::{
@@ -523,7 +525,7 @@ impl Options {
     /// The effective rank ceiling respects all configured caps at once.
     /// Only a default starting rank can be reduced. A checkpoint that does
     /// not fit is rejected by its own admission check, never truncated.
-    // TODO(rusty-bends-overhaul): admission bounds every shape through the
+    // TODO(proof #1217): admission bounds every shape through the
     // effective ceiling, including the portable suffix table and live copies.
     pub(crate) fn capacity(&mut self, kind: super::Backend) -> Result<usize, String> {
         let min_rank = if self.explicit_rank { self.rank } else { 1 };
@@ -551,7 +553,7 @@ impl Options {
         }
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): reserve space for every concurrently live model and bounded codec before budgeting examples.
+    // TODO(proof #1217): reserve space for every concurrently live model and bounded codec before budgeting examples.
     pub(crate) fn available(&self, rank: usize, extra: usize) -> Result<usize, String> {
         let model = Adapter::bytes_for(rank)?
             .checked_add(extra)

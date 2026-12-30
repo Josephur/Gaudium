@@ -1,3 +1,5 @@
+//! Starts one process for each row of the suite and collects the results.
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use gaudium_base::process::{Command, Stdio};
@@ -6,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::engine::direct_target::{DirectTarget, FAMILIES};
 use crate::engine::option_support::DirectEngine;
 use crate::json::quote_json;
-use crate::verified::{vs_row_verdict, vs_suite_ok};
+use crate::decisions::{vs_row_verdict, vs_suite_ok};
 
 use super::judge::{judge_with_plan, RowPlan, RowResult};
 use super::manifest::{Method, ModelRow, Suite};

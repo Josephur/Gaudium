@@ -3,7 +3,7 @@
 use super::*;
 
 /// The HTTPS listener's certificate, as the flags and this machine allow
-/// (`verified/tls_listener.bend`, `ls_start`): `None` serves plain HTTP only; an error refuses
+/// (`gaudium/decisions/src/tls_listener.rs`, `ls_start`): `None` serves plain HTTP only; an error refuses
 /// the start. The key file is read by the TLS library; neither its contents nor the library's
 /// view of it appear in a message.
 pub(super) fn start_tls(cfg: &ServerConfig) -> Result<Option<crate::tls::TlsServer>, String> {
@@ -189,7 +189,7 @@ pub(super) fn run_server_with_selection(
     let mut vdec = cfg.vdec;
     if cfg.mock_engine.is_some() {
         // (the mock engine opens no card whose decoder cores a request could borrow)
-        (vdec.mode, vdec.hbm_bps) = (crate::verified::VdecMode::VdecModeCpu, 0);
+        (vdec.mode, vdec.hbm_bps) = (crate::decisions::VdecMode::VdecModeCpu, 0);
     }
     let media_rt = match crate::media::MediaRuntime::init(&vdec, Some(0), 32) {
         Ok(rt) => {
@@ -198,7 +198,7 @@ pub(super) fn run_server_with_selection(
         }
         Err(e) => {
             eprintln!("[server] vdec init warning ({e}); using CPU media fallback");
-            (vdec.mode, vdec.hbm_bps) = (crate::verified::VdecMode::VdecModeCpu, 0);
+            (vdec.mode, vdec.hbm_bps) = (crate::decisions::VdecMode::VdecModeCpu, 0);
             crate::media::MediaRuntime::init(&vdec, Some(0), 32)
                 .expect("CPU fallback MediaRuntime must initialize")
         }
@@ -209,7 +209,7 @@ pub(super) fn run_server_with_selection(
     for entry in &cfg.models {
         // a checkpoint directory or a GGUF file: its text resources from one place
         let text = ModelText::open(&entry.dir).map_err(|e| format!("model '{}': {e}", entry.id))?;
-        let mut spec = text
+        let spec = text
             .spec()
             .map_err(|e| format!("model description of '{}': {e}", entry.id))?;
         spec.validate()
@@ -319,7 +319,6 @@ pub(super) fn run_server_with_selection(
         }
         let vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
-        crate::engine::settle_values(&mut spec, || engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx).0);
         if crate::nic::options::get().steer_for(Some(&entry.id)).is_some() {
             let apply = crate::steer::apply_status_for(spec.family);
             if !apply.wired {
@@ -513,13 +512,14 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let dfusion = fusion::open(&cfg, &models, comparison.as_ref(), &refused)?;
     registry::commit()?;
-    // TODO(rusty-bends-overhaul): only publish the routed owner and formats after the listener
+    // TODO(proof #1217): only publish the routed owner and formats after the listener
     // has been reserved and the configuration has passed startup checks.
     if let Some(selection) = selection {
         formats::note_served(&cfg);
         direct::install_selection(selection);
     }
     let state = Arc::new(AppState {
+        ui_page: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         images,
         dfusion,

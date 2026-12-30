@@ -1,3 +1,5 @@
+//! The options that choose and set a Direct engine (`--<family>-direct`, coefficients).
+//!
 //! Parse coefficient overrides in one place. Only parsed option names reach
 //! this module. A prompt, system message or file name cannot select a backend.
 use gaudium::engine::direct_target::{default_h6, h6_file, missing_h6_message as missing, DirectTarget, FAMILIES};
@@ -137,7 +139,7 @@ impl DirectArgs {
     /// most one model, `--q4-direct` with a diagnostic plan on one model, or bare `--q4-direct`
     /// without `--model`) run the standalone front guard; selectors that produce routed aliases
     /// also take weight edits here, which `run_routed_server` validates per alias.
-    // TODO(rusty-bends-overhaul): pre-open server front checks match the actual standalone vs
+    // TODO(proof #1217): pre-open server front checks match the actual standalone vs
     // routed target of `DirectArgs::serve` for both `serve` and `--serve`.
     pub fn check_serve_front(
         &self,
@@ -175,7 +177,7 @@ impl DirectArgs {
     /// Refuse global options that no Direct family takes where the checkpoint is going to name
     /// the one owner. Its name is not needed for that, so none of them has taken effect. Only
     /// `--generate` asks here: `run` and a server know the owner before their options take effect.
-    // TODO(rusty-bends-overhaul): an inferred standalone owner never starts behind a global
+    // TODO(proof #1217): an inferred standalone owner never starts behind a global
     // option it does not take, and such an option creates or changes nothing first.
     pub fn check_inferred_front(&self, front: &DirectFront) {
         if !self.has_override() && self.ids.iter().all(Vec::is_empty) && !front.standalone() {
@@ -277,7 +279,7 @@ impl DirectArgs {
     /// engine loads neither, so there any H6 file does. A standalone server has no alias here: it
     /// checks its files behind its own options. Loaders join file names onto `kernels`, so an empty
     /// path is the working directory. It is not rewritten: to the images of a start it means the host.
-    // TODO(rusty-bends-overhaul): no routed start with an H6 file its owner would refuse, or
+    // TODO(proof #1217): no routed start with an H6 file its owner would refuse, or
     // without a kernel directory, reaches global setup, registry state or a calibration.
     pub fn check_files(&self, kernels: &Path, mock: bool) -> Result<(), String> {
         let mut routed = FAMILIES
@@ -343,7 +345,7 @@ pub fn check_routed_controls(
 /// The same for an alias that the registry is still to bring. How many models that makes is not known
 /// here, so steering and weight edits wait for the restored aliases. `alone`: the command line names no
 /// other model that could be the one with the tap profile.
-// TODO(rusty-bends-overhaul): no managed start is refused for a global option that a routed server
+// TODO(proof #1217): no managed start is refused for a global option that a routed server
 // takes, and one that no Direct owner takes is refused before it has an effect.
 pub fn check_restored_controls(
     engine: DirectEngine,
@@ -383,7 +385,7 @@ pub(super) fn check_steering(engine: DirectEngine, front: &DirectFront) {
 /// one-model and multi-model starts as well as early mode checks. `serve`: whether the command is
 /// `--serve` or `serve` (which accepts prefix parking). Retired global options (including
 /// mode-specific `--circuit-breaker` retirement) are checked before this by [`refuse_front_for`].
-// TODO(rusty-bends-overhaul): one-model and multi-model Direct starts refuse the same front
+// TODO(proof #1217): one-model and multi-model Direct starts refuse the same front
 // options with the same message before reading checkpoints or opening a card.
 pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static str> {
     if front.has_nic_firmware() {

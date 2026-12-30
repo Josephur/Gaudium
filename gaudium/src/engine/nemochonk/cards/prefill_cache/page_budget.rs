@@ -16,7 +16,7 @@ pub(super) const AUTO_LONG_CTX_PAGES: u64 = 3_500;
 
 /// What a stage keeps besides the prompt programs, the experts and [`POOL_PIN_DECODE_RESERVE_PAGES`]:
 /// the session, the drafter and the first decode programs, about 1,009 pages, with room to spare.
-// TODO(rusty-bends-overhaul): with the decode reserve this exceeds the pages those hold on both models.
+// TODO(proof #1217): with the decode reserve this exceeds the pages those hold on both models.
 const DIRECT_OFFSET_MARGIN_PAGES: u64 = 3_584;
 
 /// All the command pages of a card's session.
@@ -24,7 +24,7 @@ pub(crate) const POOL_PAGES: u64 = (g2cf_exec::runtime::dag::MAX_STOCK_SHARED_BY
 
 /// The command pages of a session that has `wide` more bytes of commands than the common ones
 /// ([`crate::engine::direct_owner::own_wide_commands`]).
-// TODO(rusty-bends-overhaul): never more pages than the session of the stage was opened with.
+// TODO(proof #1217): never more pages than the session of the stage was opened with.
 pub(crate) const fn pool_pages(wide: u64) -> u64 {
     POOL_PAGES + wide / 4096
 }
@@ -103,7 +103,7 @@ const fn gdp_pages(heads: usize, halves: bool) -> u64 {
 }
 
 /// The pages of a stage that runs tiles of `rows` up to a context of `ctx`.
-// TODO(rusty-bends-overhaul): at least the pages the planned programs take, on both models from 8K to 1M.
+// TODO(proof #1217): at least the pages the planned programs take, on both models from 8K to 1M.
 pub(crate) fn stage_pages(
     spec: &NemoChonkSpec,
     blocks: Range<usize>,
@@ -180,7 +180,7 @@ fn split_pages(
     Ok(StagePages { prefill, one_moe, all_moe: one_moe * n.moe })
 }
 
-// TODO(rusty-bends-overhaul): with what is admitted, the prompt programs, all experts and the decode
+// TODO(proof #1217): with what is admitted, the prompt programs, all experts and the decode
 // reserve stay within the pages of the stage's session; `auto` above 8K adds at most AUTO_LONG_CTX_PAGES.
 fn plan_direct(
     spec: &NemoChonkSpec,

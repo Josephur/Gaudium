@@ -1,3 +1,5 @@
+//! Tests of the verify steps' graphs.
+
 use super::*;
 
 fn qwen38_27b_spec() -> ModelSpec {
@@ -260,7 +262,7 @@ fn a_width_timed_at_another_context_is_timed_again() {
 
 #[test]
 fn the_padded_rows_of_a_tap_buffer() {
-    use crate::verified::{dt_pad_bytes, dt_pad_from};
+    use crate::decisions::{dt_pad_bytes, dt_pad_from};
     // 46 rows that the routed-experts recipe ran as 64, 2048 features of two bytes
     assert_eq!(dt_pad_from(46, 64, 4096), 46 * 4096);
     assert_eq!(dt_pad_bytes(46, 64, 4096), 18 * 4096);
@@ -270,7 +272,7 @@ fn the_padded_rows_of_a_tap_buffer() {
 
 #[test]
 fn wide_steps_run_while_their_rows_times_chunks_stay_in_the_area() {
-    use crate::verified::{ds_area_chunks, ds_step_in_area, ds_verify_area};
+    use crate::decisions::{ds_area_chunks, ds_step_in_area, ds_verify_area};
     // 12 rows at the full context of 64 chunks (262144 tokens)
     let area = ds_verify_area(12, 64);
     assert_eq!(ds_area_chunks(32, area, 64), 24);
@@ -291,7 +293,7 @@ fn wide_steps_run_while_their_rows_times_chunks_stay_in_the_area() {
 
 #[test]
 fn a_step_with_a_history_leaves_one_position_of_the_context_free() {
-    use crate::verified::ds_step_room;
+    use crate::decisions::ds_step_room;
     // without lookup rows a step may end at the context's last position
     assert_eq!((ds_step_room(32, false), ds_step_room(1, false), ds_step_room(0, false)), (32, 1, 0));
     // with them the history takes one more element than the step has rows
@@ -300,7 +302,7 @@ fn a_step_with_a_history_leaves_one_position_of_the_context_free() {
 
 #[test]
 fn a_listed_step_has_an_id_for_every_row() {
-    use crate::verified::ds_width_in_step;
+    use crate::decisions::ds_width_in_step;
     // a block of 16 rows alone, and with 16 lookup rows after it
     assert!(ds_width_in_step(16, 16, 0) && !ds_width_in_step(17, 16, 0));
     assert!(ds_width_in_step(32, 16, 16) && !ds_width_in_step(33, 16, 16));
@@ -377,7 +379,7 @@ fn stats_report_conditional_acceptance_per_position() {
 
 #[test]
 fn step_chunk_eager_defers_intermediate_chunks_on_large_contexts() {
-    use crate::verified::step_chunk_eager;
+    use crate::decisions::step_chunk_eager;
     // Large context (64 chunks): only endpoints 1 and 64 are eager unless compile_all is set.
     let large: Vec<u64> = (1..=64)
         .filter(|&n| step_chunk_eager(n, 64, false, true))

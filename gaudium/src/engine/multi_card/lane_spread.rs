@@ -56,7 +56,7 @@ impl LaneSpread {
     /// `front_ready`: what the first one takes from the card before is here. `free`: the command
     /// takes nothing from the card before. `numbered`: its answer carries its number; the other
     /// answers are told apart by their order alone. `shares_lane`: both are on one lane.
-    // TODO(rusty-bends-overhaul): a waiting command runs before an earlier one only if it takes
+    // TODO(proof #1217): a waiting command runs before an earlier one only if it takes
     // nothing from the card before, no earlier waiting command is on its lane, and its answer
     // carries its number or every earlier waiting command's does.
     pub fn runs_next<C>(
@@ -90,7 +90,7 @@ pub const STEPS_PER_TILE_PIECE: u32 = 4;
 impl LaneSpread {
     /// Whether a waiting prompt tile goes before the steps now. `steps_in_a_row`: steps the card
     /// ran since a tile last ran a piece, or since no tile waited.
-    // TODO(rusty-bends-overhaul): with the switch a prompt tile whose input is here waits for at
+    // TODO(proof #1217): with the switch a prompt tile whose input is here waits for at
     // most `STEPS_PER_TILE_PIECE` steps of other lanes on its card; without it steps always go first.
     pub fn tile_goes_first(self, steps_in_a_row: u32) -> bool {
         self.is_on() && steps_in_a_row >= STEPS_PER_TILE_PIECE
@@ -145,7 +145,7 @@ impl EntryPace {
     }
 
     /// How long a drafted step of `lane` still waits at `now_us`. `None`: it enters now.
-    // TODO(rusty-bends-overhaul): a drafted step waits at most `MAX_GAP_US` after the last one
+    // TODO(proof #1217): a drafted step waits at most `MAX_GAP_US` after the last one
     // that entered, and never behind a step of its own lane.
     pub fn wait_us(&self, lane: usize, now_us: u64) -> Option<u64> {
         let (last_lane, at) = self.last?;
@@ -178,7 +178,7 @@ pub enum NextStep<L> {
 /// `wait_us` is asked once for a lane. Asked again, a wait may have run out in between: a scheduler
 /// that held the step before and sees no wait now would sleep until a card answers, which never
 /// happens when the cards have nothing to do.
-// TODO(rusty-bends-overhaul): with a ready lane the answer is never `Nothing`.
+// TODO(proof #1217): with a ready lane the answer is never `Nothing`.
 pub fn next_step<L>(ready: impl IntoIterator<Item = L>, mut wait_us: impl FnMut(&L) -> Option<u64>) -> NextStep<L> {
     let mut first: Option<u64> = None;
     for lane in ready {

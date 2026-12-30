@@ -1,4 +1,4 @@
-//! Prompt tiles on Direct: the graph-compiler path's tile graphs (embedding, one graph per
+//! Prompt tiles on Direct: the family's tile graphs (embedding, one graph per
 //! application kind, final mix, one-row head), each bound per use.
 //!
 //! An application graph names its tensors generically (`x_in`, `S0..S3`, `L_*`, `A_*`, ...).
@@ -47,7 +47,7 @@ pub(crate) fn kind(d: &IkDims, a: usize) -> IkKind {
 }
 
 /// Where tensor `name` of application `a`'s graph lives.
-// TODO(rusty-bends-overhaul): A_out (source a + 1) never shares a row buffer with a source the
+// TODO(proof #1217): A_out (source a + 1) never shares a row buffer with a source the
 // application reads, and every state input past the wiring's states gets its own stand-in row.
 pub(crate) fn slot(d: &IkDims, a: usize, name: &str) -> Result<Slot, String> {
     let w = &d.wires[a];
@@ -108,7 +108,7 @@ pub(crate) fn head_slot(name: &str, row: u64) -> Slot {
 /// prompt has the widths of the last one again), else the
 /// latest one that ran (every tile runs the same order, so it is needed last), else, with nothing
 /// waiting, the last one of the tile. None: what waits has to run first.
-// TODO(rusty-bends-overhaul): the victim is cached and is not in keys[ran..=next].
+// TODO(proof #1217): the victim is cached and is not in keys[ran..=next].
 pub(super) fn victim(cached: &[(PromptKey, u64)], keys: &[PromptKey], ran: usize, next: usize) -> Option<PromptKey> {
     let held = |k: &&PromptKey| cached.iter().any(|c| c.0 == **k);
     let later = keys.get(next + 1..).filter(|_| ran == next).unwrap_or_default();
@@ -119,7 +119,7 @@ pub(super) fn victim(cached: &[(PromptKey, u64)], keys: &[PromptKey], ran: usize
 /// Which of the programs `held` (each with when it ran last and the command bytes it takes) to release
 /// for one free run of `need` bytes: neighbours with none of `fixed` between them, those that ran
 /// longest ago, and the fewest of them. None: no run is that long.
-// TODO(rusty-bends-overhaul): the bytes from the first program of the result to the last hold no
+// TODO(proof #1217): the bytes from the first program of the result to the last hold no
 // other program of held or fixed, and are at least need.
 pub(super) fn neighbours<K: Copy>(held: &[(K, u64, Range<u64>)], fixed: &[Range<u64>], need: u64) -> Option<Vec<K>> {
     let mut at: Vec<(&Range<u64>, Option<(K, u64)>)> = held.iter().map(|(k, used, r)| (r, Some((*k, *used)))).chain(fixed.iter().map(|r| (r, None))).collect();
@@ -147,7 +147,7 @@ pub(super) struct Programs {
 }
 
 impl Programs {
-    // TODO(rusty-bends-overhaul): again <= made, and the counts of the parts of a load sum up to its own.
+    // TODO(proof #1217): again <= made, and the counts of the parts of a load sum up to its own.
     pub fn add(&mut self, more: Self) {
         self.made += more.made;
         self.again += more.again;
@@ -208,7 +208,7 @@ mod tests {
 
     /// Short prompts of two tile widths behind a long chat: they take the room of the chat's programs, not
     /// each other's.
-    // TODO(rusty-bends-overhaul): uses that fit together with nothing else are prepared once while only
+    // TODO(proof #1217): uses that fit together with nothing else are prepared once while only
     // they run.
     #[test]
     fn a_prompt_of_two_widths_is_prepared_once() {

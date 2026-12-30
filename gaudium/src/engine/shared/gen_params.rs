@@ -102,7 +102,7 @@ impl Qwen3GenParams {
 
     /// The request's tokens are picked on the host, where its penalties and its grammar apply.
     pub fn host_picked(&self) -> bool {
-        crate::verified::gram_host_pick(self.penalties.active(), self.grammar.is_some())
+        crate::decisions::gram_host_pick(self.penalties.active(), self.grammar.is_some())
     }
 
     /// The request's penalty ledger before its first token from `prompt_len` prompt tokens, of

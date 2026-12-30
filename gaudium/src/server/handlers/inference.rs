@@ -1,3 +1,5 @@
+//! Handlers of the generating routes: chat, Messages, Responses and their stored results.
+
 use super::super::*;
 
 pub(in crate::server) fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {

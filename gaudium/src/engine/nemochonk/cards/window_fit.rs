@@ -1,3 +1,5 @@
+//! Finds room for the command pages of a new program, and says what must go first.
+//!
 //! A single tiled window can ask the owner for a contiguous run before evicting anything.
 //! A split sequence must release partial programs before retrying. Code reservations
 //! are checked before transfer and installed kernels stay in the session bank.
@@ -50,7 +52,7 @@ pub(super) enum PrepareError {
 impl From<String> for PrepareError {
     fn from(message: String) -> Self {
         // KernelBank adds the file only at stage_kernel, after ELF authentication.
-        // TODO(rusty-bends-overhaul): only an exact pre-upload code reservation refusal permits reclaim. Never retry an upload or readback failure.
+        // TODO(proof #1217): only an exact pre-upload code reservation refusal permits reclaim. Never retry an upload or readback failure.
         if message.strip_prefix("stage kernel ").and_then(|m| m.split_once(": "))
             .is_some_and(|(file, why)| file.ends_with(".o") && CODE_WINDOW_REFUSALS.contains(&why))
         {
@@ -70,7 +72,7 @@ impl From<&str> for PrepareError {
 impl PrepareError {
     /// Older multi-program compilers return a contextual string after releasing
     /// partial DAGs. This conversion is never used for single-window binders.
-    // TODO(rusty-bends-overhaul): a released sequence can retry only the final SDK space error, never an arbitrary validation failure.
+    // TODO(proof #1217): a released sequence can retry only the final SDK space error, never an arbitrary validation failure.
     pub(super) fn released(message: String) -> Self {
         let cause = message.rsplit_once(": ").map_or(message.as_str(), |(_, cause)| cause);
         if !left_something(&message) && !message.starts_with("stage kernel ") && cause == PacketError::CommandSpace.to_string() {
@@ -81,7 +83,7 @@ impl PrepareError {
     }
 
     // The SDK checks top-page ownership before transferring any kernel bytes.
-    // TODO(rusty-bends-overhaul): only the exact pre-upload collision permits idle reclaim.
+    // TODO(proof #1217): only the exact pre-upload collision permits idle reclaim.
     pub(super) fn kernel(file: &str, reason: &str) -> Self {
         let message = format!("stage kernel {file}: {reason}");
         if reason == "shared HBM top pages occupied by active prepared DAGs" {
@@ -93,7 +95,7 @@ impl PrepareError {
 
     /// This refusal behind the release of all that was prepared before it. Behind one that failed nothing is
     /// reclaimed or tried again, and both errors are told.
-    // TODO(rusty-bends-overhaul): only a whole release keeps a refusal that permits a retry.
+    // TODO(proof #1217): only a whole release keeps a refusal that permits a retry.
     pub(super) fn rolled_back(self, undo: Result<(), Box<dyn Error>>) -> Self {
         match undo {
             Ok(()) => self,
@@ -115,7 +117,7 @@ pub(super) fn undone(why: String, undo: Result<(), Box<dyn Error>>) -> String {
 }
 
 /// A `built` step behind the return of what it borrowed from. Behind a return that failed it is given back too.
-// TODO(rusty-bends-overhaul): Ok only if both are, a step that is Ok and not returned is given back once, and every
+// TODO(proof #1217): Ok only if both are, a step that is Ok and not returned is given back once, and every
 // error of a release is one that `left_something` knows.
 pub(super) fn settled<T>(
     built: Result<T, String>, returned: Result<(), Box<dyn Error>>, give_back: impl FnOnce(T) -> Result<(), Box<dyn Error>>,
@@ -152,14 +154,14 @@ impl Released {
     }
 
     /// How a step ended that made room by those releases.
-    // TODO(rusty-bends-overhaul): Ok only if the step is and every release that was noted.
+    // TODO(proof #1217): Ok only if the step is and every release that was noted.
     pub(super) fn behind<T>(&self, step: Result<T, String>) -> Result<T, String> {
         settled(step, self.ended(), |_| Ok(()))
     }
 }
 
 /// Ends an insert into the cache `what`, whose evicted programs `gone` tells of: one it refused is given back too.
-// TODO(rusty-bends-overhaul): a refused program is released once, and no release that failed is lost.
+// TODO(proof #1217): a refused program is released once, and no release that failed is lost.
 pub(super) fn inserted<V>(
     what: &str, kept: Result<(), (V, String)>, gone: &Released, give_back: impl FnOnce(V) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), String> {
@@ -170,7 +172,7 @@ pub(super) fn inserted<V>(
 }
 
 impl Admission {
-    // TODO(rusty-bends-overhaul): discovery declines a split plan before the first owned allocation.
+    // TODO(proof #1217): discovery declines a split plan before the first owned allocation.
     pub(super) fn check(self, single_plain: bool) -> Result<(), PrepareError> {
         if self == Self::Single && !single_plain {
             return Err(PrepareError::Multi);
@@ -179,7 +181,7 @@ impl Admission {
     }
 
     /// Only a refusal from the owner after a successful bind authorizes reclamation.
-    // TODO(rusty-bends-overhaul): a binder error, even one of the same type, never permits a retry.
+    // TODO(proof #1217): a binder error, even one of the same type, never permits a retry.
     pub(super) fn refused(self, bound: bool, error: Box<dyn Error>, context: &str) -> PrepareError {
         let message = format!("{context}: {error}");
         if bound && error.downcast_ref() == Some(&PacketError::CommandSpace) {
@@ -191,7 +193,7 @@ impl Admission {
 }
 
 /// A fragmented pool can refuse a program even above the usual watermark.
-// TODO(rusty-bends-overhaul): a retry requires an idle guard and a strict increase in free pages.
+// TODO(proof #1217): a retry requires an idle guard and a strict increase in free pages.
 fn target(free: usize) -> Result<usize, String> {
     Ok(free
         .checked_add(1)
@@ -201,7 +203,7 @@ fn target(free: usize) -> Result<usize, String> {
 
 /// The only repeatable operation here is a fresh bind and prepare. Launch, publication and
 /// state changes are outside this function. A second refusal is final.
-// TODO(rusty-bends-overhaul): only one bound command-space refusal can lead to one further prepare.
+// TODO(proof #1217): only one bound command-space refusal can lead to one further prepare.
 #[cfg(test)]
 pub(super) fn try_single<S, T>(
     session: &mut S,
@@ -230,7 +232,7 @@ pub(super) fn try_single<S, T>(
 ///
 /// Any binder/validation error (`PrepareError::Failed`) or split-plan discovery refusal
 /// (`PrepareError::Multi`) returns immediately without touching any cache.
-// TODO(rusty-bends-overhaul): only a pre-upload code refusal or recoverable command-space or pre-upload code collision escalates from
+// TODO(proof #1217): only a pre-upload code refusal or recoverable command-space or pre-upload code collision escalates from
 // tier to tier, with at most nine binds, an idle guard and a strict free-page increase before every
 // retry. No tier before the last two frees a common writing program or a draft program.
 pub(super) fn try_single_or_flush<S, T>(

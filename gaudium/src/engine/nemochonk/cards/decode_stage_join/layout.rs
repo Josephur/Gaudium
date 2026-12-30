@@ -1,3 +1,5 @@
+//! The control memory of a writing program, and how its scores are laid out and picked from.
+
 use crate::engine::direct_experts::routes::Routes;
 use crate::engine::direct_f32_rows::Readout;
 use crate::engine::direct_row_list;
@@ -45,7 +47,7 @@ pub(crate) const MAX_JOINED_STAGE_NODES: usize = 3_950;
 
 /// Maximum logical nodes in a single `PreparedDag` after joining the Final LM Head
 /// (strictly below `g2cf_exec::MAX_WINDOWED_NODES = 4,096`).
-// TODO(rusty-bends-overhaul): MAX_JOINED_STAGE_NODES < MAX_JOINED_WITH_HEAD_NODES <= 4_096.
+// TODO(proof #1217): MAX_JOINED_STAGE_NODES < MAX_JOINED_WITH_HEAD_NODES <= 4_096.
 pub(crate) const MAX_JOINED_WITH_HEAD_NODES: usize = 4_080;
 
 /// Column block width for FP32 LM head (`output_w` tiles per `Fp32Gemm`, matching `dense.rs`).
@@ -169,7 +171,7 @@ impl UnifiedCtrlLayout {
     }
 
     /// Validates EVERY dynamic per-step control word and packs the entire slab for one PDMA upload.
-    // TODO(rusty-bends-overhaul): every uploaded cursor satisfies `cur_pos + sub_rows <= ctx_bucket <= max_ctx`,
+    // TODO(proof #1217): every uploaded cursor satisfies `cur_pos + sub_rows <= ctx_bucket <= max_ctx`,
     // every rank-0 token lies in `0..vocab_size`, and every per-subchunk `conv_slot < 2 * conv_side`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_and_pack(
@@ -307,7 +309,7 @@ pub(crate) enum HeadLogitsLayout {
 
 /// Scan each row in vocabulary order, even when the last column block is short.
 /// Greedy requests need only the token IDs. Sampling also needs the row-major scores.
-// TODO(rusty-bends-overhaul): every (row, token) maps to one in-bounds FP32 value and the first maximum wins.
+// TODO(proof #1217): every (row, token) maps to one in-bounds FP32 value and the first maximum wins.
 pub(crate) fn decode_blocked_fp32_logits(
     raw: &[u8],
     rows: u32,
@@ -406,7 +408,7 @@ pub(crate) fn listable(vocab: u32) -> bool {
 }
 
 /// Where the BF16 scores of `rows` rows of `lane` stay, if they do.
-// TODO(rusty-bends-overhaul): two lanes never share a byte, and all of it lies in the arena's kept scores.
+// TODO(proof #1217): two lanes never share a byte, and all of it lies in the arena's kept scores.
 pub(crate) fn kept_scores(
     arena: &StageArenaPlan,
     arena_base: Span,

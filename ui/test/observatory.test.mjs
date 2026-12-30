@@ -3,9 +3,13 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   bf16, cellBytes, cellCoverage, CELL_ENCODING, cellValue, expertCount, followed, frame, kept,
-  layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, routeSlots, SCHEMA,
-  split, routed, sampledRows, timing, topCells, windowFor,
+  HIDDEN_LIMIT_MS, HIDDEN_PAGE_MS, layerCounts, layerPeaks, livePlayback, LIVE_PAGE_MS, MAX_FRAMES,
+  ordered, parseTrace, routeSlots, SCHEMA, sheetLevels, split, routed, sampledRows, timing, topCells,
+  windowFor,
 } from '../js/observatory/trace.js';
+import { source } from '../js/observatory/source.js';
+import { gpu } from '../js/observatory/gpu.js';
+import { BACKGROUND_KEY } from '../js/lib/settings.js';
 import { banks, board, buses, camera, hit, stack } from '../js/observatory/geometry.js';
 import { chipActivity } from '../js/observatory/chip.js';
 import { scale } from '../js/observatory/timeline.js';
@@ -353,4 +357,249 @@ test('routed frames support dynamic expert counts, dynamic top-k and optional bf
   delete idle.sampled_rows;
   idle.sample = 'idle';
   assert.equal(frame(idle).sample, 'idle');
+});
+
+test('a dense step without cells lights whole sheets by its recorded peaks, and nothing else does', () => {
+  const f = {...dense.frames[0], layers:4, rows:3, committed:2,
+    bf16_peaks:[[0,0,0x4700], [0x3f80,0x4040,0x4700], [0x40e0,0,0], [0x7f80,0,0]]};
+  assert.deepEqual(layerPeaks(f), [0, 3, 7, null], 'the rejected third row does not count');
+  const levels = sheetLevels(f);
+  assert.deepEqual([levels[0], levels[2], levels[3]], [0, 1, null]);
+  assert.ok(Math.abs(levels[1] - 2/3) < 1e-12, 'log scale of the step');
+  assert.equal(sheetLevels(dense.frames[0]).length, 64);
+  assert.ok(sheetLevels({...f, bf16_peaks:Array(4).fill([0,0,0])}).every(v => v === 0));
+  // experts and cells have squares, and a step without a sample has no light
+  assert.equal(sheetLevels(moe.frames[0]), null);
+  assert.equal(sheetLevels({...moe.frames[0], bf16_peaks:f.bf16_peaks}), null);
+  assert.equal(sheetLevels({...f, cells:{}}), null);
+  assert.equal(sheetLevels({...f, sample:'late'}), null);
+  assert.equal(sheetLevels(undefined), null);
+});
+
+// The page's connection with a clock, a tab and a server of the test's own.
+async function connection(frames, run, stored = new Map()) {
+  const saved = ['document', 'location', 'window', 'fetch', 'setTimeout', 'clearTimeout', 'localStorage']
+    .map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  const real = setTimeout, clock = performance.now;
+  const seen = {asked:0, shown:[], states:[]}, on = {}, timers = new Map();
+  let now = 0, id = 0;
+  const settle = () => new Promise(r => real(r, 0));
+  const page = {title:'Observatory', hidden:false, addEventListener:(n, f) => { on[n] = f; },
+    getElementById:n => n === 'embedded-trace' ? null : {}};
+  const set = (k, value) => Object.defineProperty(globalThis, k, {value, configurable:true, writable:true});
+  try {
+    set('document', page);
+    set('location', {protocol:'http:'});
+    set('window', {addEventListener:(n, f) => { on[n] = f; }});
+    set('localStorage', {getItem:k => stored.get(k) ?? null, setItem:(k, v) => stored.set(k, v)});
+    performance.now = () => now;
+    set('setTimeout', (f, ms) => { timers.set(++id, [now+ms, f]); return id; });
+    set('clearTimeout', n => timers.delete(n));
+    set('fetch', async url => {
+      if (url.endsWith('replay.json')) return {text:async () => replay};
+      seen.asked++;
+      const q = new URLSearchParams(url.split('?')[1]), since = +(q.get('since') ?? 0);
+      return {ok:true, status:200, json:async () => ({schema:SCHEMA, enabled:true, stream:'s', reset:false,
+        lost:0, latest:frames.length, next:frames.length, frames:frames.slice(since)})};
+    });
+    const input = source({show:(f, mode) => seen.shown.push([mode, f[0].run]), notify() {},
+      state:text => seen.states.push(text)});
+    // run the timers that are due, one after the other, as a browser does
+    const pass = async ms => {
+      const end = now+ms;
+      for (;;) {
+        await settle();
+        const [n, [at, f]] = [...timers].sort((a, b) => a[1][0]-b[1][0])[0] ?? [0, [Infinity]];
+        if (at > end) break;
+        timers.delete(n);
+        now = at;
+        f();
+      }
+      now = end;
+    };
+    const hide = hidden => { page.hidden = hidden; on.visibilitychange(); };
+    await run({input, seen, page, pass, hide, on});
+  } finally {
+    performance.now = clock;
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  }
+}
+
+test('live steps come first, and a page without any names the bundled capture a demo', async () => {
+  const live = dense.frames.slice(0, 3).map(f => ({...f, run:'mine'}));
+  await connection(live, async ({input, seen}) => {
+    await input.start();
+    assert.deepEqual(seen.shown, [['live', 'mine']]);
+    assert.deepEqual(seen.states, ['Connecting', 'Live']);
+    input.pause(true);
+  });
+  const none = [];
+  await connection(none, async ({input, seen, pass}) => {
+    await input.start();
+    assert.deepEqual(seen.shown, [['replay', 'moe-replay']]);
+    assert.equal(seen.states.at(-1), 'Demo');
+    none.push(...live);
+    await pass(LIVE_PAGE_MS);
+    assert.deepEqual(seen.shown.at(-1), ['live', 'mine'], 'the first live step replaces the demo');
+  });
+});
+
+test('a hidden page keeps the server recording for a limited time and says so in its title', async () => {
+  assert.ok(HIDDEN_PAGE_MS + 4000 < 10000, 'a slow answer and the next wait stay within the server\'s 10 s');
+  await connection(dense.frames.slice(0, 3), async ({input, seen, page, pass, hide}) => {
+    await input.start();
+    hide(true);
+    await pass(60000);
+    assert.match(page.title, /Recording/);
+    const minute = seen.asked;
+    assert.ok(minute >= 60000/HIDDEN_PAGE_MS-1 && minute <= 60000/HIDDEN_PAGE_MS+2, `${minute} requests`);
+    await pass(HIDDEN_LIMIT_MS);
+    assert.match(page.title, /Paused/);
+    const all = seen.asked;
+    await pass(HIDDEN_LIMIT_MS);
+    assert.equal(seen.asked, all, 'a forgotten tab asks no more');
+    hide(false);
+    assert.equal(page.title, 'Observatory');
+    await pass(1000);
+    assert.ok(seen.asked > all+1, 'it goes on when the reader is back');
+    input.pause(true);
+    hide(true);
+    assert.equal(page.title, 'Observatory', 'a paused page records nothing');
+    const paused = seen.asked;
+    await pass(60000);
+    assert.equal(seen.asked, paused);
+  });
+});
+
+test('with background recording switched off a hidden page sends no request, also after a reload', async () => {
+  const stored = new Map(), live = dense.frames.slice(0, 3);
+  await connection(live, async ({input, seen, page, pass, hide}) => {
+    assert.equal(input.info().background, true, 'on until the reader says otherwise');
+    await input.start();
+    input.background(false);
+    hide(true);
+    const before = seen.asked;
+    await pass(HIDDEN_LIMIT_MS);
+    assert.equal(seen.asked, before);
+    assert.doesNotMatch(page.title, /Recording/);
+    hide(false);
+    await pass(1000);
+    assert.ok(seen.asked > before, 'it follows again when the reader is back');
+  }, stored);
+  await connection(live, async ({input, seen, page, pass, hide}) => {
+    assert.equal(input.info().background, false);
+    page.hidden = true;
+    await input.start();
+    await pass(60000);
+    assert.equal(seen.asked, 0, 'a page opened in a hidden tab waits too');
+    hide(false);
+    await pass(1000);
+    assert.deepEqual(seen.shown.at(-1), ['live', live[0].run]);
+  }, stored);
+});
+
+test('a hidden page with a paused demo sends no request', async () => {
+  const none = [];
+  await connection(none, async ({input, seen, page, pass, hide}) => {
+    await input.start();
+    assert.equal(seen.states.at(-1), 'Demo');
+    input.pause(true);
+    hide(true);
+    const before = seen.asked;
+    await pass(60000);
+    assert.equal(seen.asked, before);
+    assert.doesNotMatch(page.title, /Recording/);
+    // back in view it looks for the first live step again, which plays
+    none.push(...dense.frames.slice(0, 3));
+    hide(false);
+    await pass(1000);
+    assert.equal(seen.shown.at(-1)[0], 'live');
+    hide(true);
+    assert.match(page.title, /Recording/, 'the pause was the demo\'s');
+    const live = seen.asked;
+    await pass(60000);
+    assert.ok(seen.asked > live);
+  });
+});
+
+test('turning background recording off in one tab stops the hidden others', async () => {
+  const stored = new Map();
+  await connection(dense.frames.slice(0, 3), async ({input, seen, page, pass, hide, on}) => {
+    await input.start();
+    hide(true);
+    await pass(20000);
+    assert.match(page.title, /Recording/);
+    let before = seen.asked;
+    on.storage({key:'another setting'});
+    await pass(0);
+    assert.equal(seen.asked, before, 'other settings of the page are no reason to ask');
+    stored.set(BACKGROUND_KEY, '0');
+    on.storage({key:BACKGROUND_KEY});
+    assert.match(page.title, /Paused/, 'at once');
+    await pass(60000);
+    assert.equal(seen.asked, before);
+    stored.set(BACKGROUND_KEY, '1');
+    on.storage({key:BACKGROUND_KEY});
+    await pass(20000);
+    assert.ok(seen.asked > before, 'and on again');
+    before = seen.asked;
+    stored.set(BACKGROUND_KEY, '0');
+    await pass(60000);
+    assert.equal(seen.asked, before, 'also when the event does not come');
+  }, stored);
+  const blocked = {get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); }};
+  await connection([], async ({input}) => {
+    input.background(false);
+    assert.equal(input.info().background, false, 'without storage the choice is this tab\'s');
+  }, blocked);
+  await connection([], async ({input}) => input.background(true), stored);
+});
+
+// WebGL that draws nothing and notes what the layer sheets and the marks were given.
+function recorder() {
+  const seen = {sheets:[], marks:[]};
+  let kind, marks;
+  const names = ['kind', 'marks'];
+  const gl = new Proxy({
+    getExtension:() => null, getParameter:() => 4096, getProgramInfoLog:() => '', isContextLost:() => false,
+    getProgramParameter:(_, what) => what === 'ACTIVE_UNIFORMS' ? names.length : true,
+    getActiveUniform:(_, i) => ({name:names[i]}), getUniformLocation:(_, name) => name,
+    checkFramebufferStatus:() => 'FRAMEBUFFER_COMPLETE',
+    uniform1i(at, v) { if (at === 'kind') kind = v; },
+    uniform3fv(at, v) { if (at === 'marks') marks = [...v]; },
+    // the glow is the 15th number of an instance, and 7 in the 13th says sheet
+    bufferData(_, data, _use, _from, length) {
+      if (data[12] === 7) seen.sheets.push(Array.from({length:length/16}, (_, i) => data[i*16+14]));
+    },
+    drawArrays(what, _, count) { if (what === 'POINTS' && kind === 3) seen.marks.push(marks.slice(0, count*3)); },
+  }, {get:(own, k) => own[k] ?? (/^[A-Z]/.test(k) ? k : () => ({}))});
+  const backend = gpu({getContext:() => gl});
+  const faces = stack(4, 1, 1.5);
+  const scene = {chip:false, index:1, lanes:3, committed:2, faces, selected:faces[1], blocks:faces};
+  const cam = camera(900, 600, .18, .22, 1);
+  return {seen, draw:(f, dirty) => backend.render(scene, cam, f, 1, 1, dirty)};
+}
+const peaked = peaks => ({...dense.frames[0], layers:4, rows:3, committed:2, bf16_peaks:peaks});
+
+test('a second capture with the run, step and shape of the first lights the sheets by its own peaks', () => {
+  const {seen, draw} = recorder();
+  const first = peaked([[0x3f80,0,0], [0x4040,0,0], [0x40e0,0,0], [0,0,0]]);
+  const second = peaked([[0x40e0,0,0], [0x4040,0,0], [0,0,0], [0x3f80,0,0]]);
+  draw(first, true);
+  draw(first, false);
+  assert.equal(seen.sheets.length, 1, 'one step is filled once');
+  draw(second, false);
+  assert.equal(seen.sheets.length, 2);
+  assert.notDeepEqual(seen.sheets[1], seen.sheets[0]);
+  const fresh = recorder();
+  fresh.draw(second, true);
+  assert.deepEqual(seen.sheets[1], fresh.seen.sheets[0]);
+});
+
+test('a rejected row has no mark on the selected sheet', () => {
+  const {seen, draw} = recorder();
+  draw(peaked([[0,0,0], [0x3f80,0x4040,0x4700], [0,0,0], [0,0,0]]), true);
+  assert.equal(seen.marks[0].length, 2*3, 'two committed rows, two marks');
+  draw(peaked([[0,0,0], [0x3f80,0x4040,0], [0,0,0], [0,0,0]]), false);
+  assert.deepEqual(seen.marks[1], seen.marks[0], 'the third row changes nothing');
 });

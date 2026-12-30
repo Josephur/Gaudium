@@ -39,7 +39,7 @@ use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::synapse::recipe_cache::Sha256;
 use crate::synapse::upload::ChunkHeads;
-use crate::verified::{
+use crate::decisions::{
     ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, lane256, LookupMode,
 };
 
@@ -214,7 +214,7 @@ pub struct DSpineCfg {
 impl DSpineCfg {
     /// Ids a step hands to the next one: the block's, then the lookup rows.
     pub fn step_ids(&self) -> u64 {
-        crate::verified::ds_step_ids(self.block, self.lookup)
+        crate::decisions::ds_step_ids(self.block, self.lookup)
     }
 
     /// The lookup rows come from the `x` kernels (a longer match, a branch, or a gated step,
@@ -561,7 +561,7 @@ impl DSpineCfg {
     /// `act_scales_ds.txt` exists (in which case weight-derived scales are used).
     /// When `require_head` is true (Direct Qwen3 FP8 DSpine), the readout site `D{nl}_xin` must
     /// also be present.
-    // TODO(rusty-bends-overhaul): every FP8 DSpine activation table validated at admission
+    // TODO(proof #1217): every FP8 DSpine activation table validated at admission
     // satisfies the exact layer-site and readout-head contract required by `DSpine::configure`.
     pub(crate) fn load_fp8_act_table(
         &self,
@@ -669,7 +669,7 @@ const _: () = assert!(
 /// A repacked matrix needs its own key. An inconsistency on the original
 /// mapping means the trunk may already hold different weights. Stop the load
 /// before creating a cache entry or running even the first request.
-// TODO(rusty-bends-overhaul): only a complete sample of this slice can replace its key input.
+// TODO(proof #1217): only a complete sample of this slice can replace its key input.
 pub(in crate::engine) fn checked_readout_heads<'a>(
     heads: &'a ChunkHeads,
     matrix: &Cow<'_, [u8]>,
@@ -798,7 +798,7 @@ pub(in crate::engine) fn fp8_through_cache(
 
 /// The rows `ids` of the matrix `full` (rows of `row` bytes), in that order: `full` itself, not
 /// a copy, when `ids` names every row of it in its own order (a full-vocabulary readout).
-// TODO(rusty-bends-overhaul): result == concat(full[id * row..][..row] for id in ids), always.
+// TODO(proof #1217): result == concat(full[id * row..][..row] for id in ids), always.
 pub(in crate::engine) fn draft_rows_of<'a>(
     full: Cow<'a, [u8]>,
     ids: &[i32],
@@ -1124,7 +1124,7 @@ fn split_cols_by(
 pub fn packed_rows(widths: &[u64]) -> u64 {
     widths
         .iter()
-        .fold(0, |end, &rows| crate::verified::ln_pack_end(end, rows))
+        .fold(0, |end, &rows| crate::decisions::ln_pack_end(end, rows))
 }
 
 /// The slots' tensors `{d, w_j}` side by side as one `{d, sum w_j}` (an intermediate `name`);
@@ -2060,7 +2060,7 @@ impl DSpine {
         let want = match opts.draft_fp8 {
             _ if opts.draft_fp8_calibrate.is_some() => false,
             Some(v) => v,
-            None => table.is_file(),
+            None => false,
         };
         if want {
             // (without a measured table the weights give the scales)
@@ -2224,7 +2224,7 @@ impl DSpine {
 
     /// Validates a DSpine drafter directory's `config.json`, target geometry, and every required
     /// BF16 Safetensors tensor header + mapped byte count without reading any payload bytes.
-    // TODO(rusty-bends-overhaul): every tensor `DSpine::pack` reads from the checkpoint store is
+    // TODO(proof #1217): every tensor `DSpine::pack` reads from the checkpoint store is
     // validated against its header and mapped byte count before calibration or card acquisition.
     pub(crate) fn admit_headers(dir: &Path, spec: &ModelSpec) -> Result<DSpineCfg, String> {
         let text = std::fs::read_to_string(dir.join("config.json"))
@@ -2583,7 +2583,7 @@ impl DSpine {
 
     /// The input scales of the FP8 layers and the readout from the weights
     /// ([`crate::engine::draft_scales`]).
-    // TODO(rusty-bends-overhaul): one scale for each site of `FP8_SITES` of every layer and one for
+    // TODO(proof #1217): one scale for each site of `FP8_SITES` of every layer and one for
     // the readout.
     fn scales_of_weights(&self) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
         use crate::engine::draft_scales::{behind_norm, Layer};

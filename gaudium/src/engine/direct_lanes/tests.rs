@@ -1,3 +1,5 @@
+//! Tests of the shared lane driver on a scripted card.
+
 use super::*;
 use crate::engine::direct_host::{LaneRows, Port, PortCopier, SavedRows};
 use crate::{engine::{direct_owner::{LaneReportEvent, LaneViews}, direct_steer::LaneSteerState}, live_report::LiveReporter};
@@ -555,7 +557,7 @@ impl LaneEngine for MockCard {
         self.unread = true;
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): every row a reader is told of is one of the lane's request, in order
+    // TODO(proof #1217): every row a reader is told of is one of the lane's request, in order
     // and once, and nothing writes over it while the reader may still use it.
     fn tell(&mut self, event: LaneEvent<'_>) {
         for lane in 0..self.lanes {
@@ -643,7 +645,7 @@ impl LaneEngine for MockCard {
         self.unread = true;
         self.verifies = true;
         let group = &asks[..asks.len().min(self.together.max(1))];
-        // TODO(rusty-bends-overhaul): in a turn each lane with output steps once, and the last call of it
+        // TODO(proof #1217): in a turn each lane with output steps once, and the last call of it
         // asks for no lane behind that step.
         let asked: Vec<usize> = asks.iter().map(|ask| ask.lane).collect();
         assert!(self.owed.is_empty() || self.owed == asked, "{:?} are owed a step, {asked:?} ask", self.owed);
@@ -660,7 +662,7 @@ impl LaneEngine for MockCard {
         self.behind += 1;
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): the drafters of a step run once, before the next one or a tile
+    // TODO(proof #1217): the drafters of a step run once, before the next one or a tile
     // writes over what they read.
     fn round_done(&mut self) -> Result<()> {
         self.behind = 0;

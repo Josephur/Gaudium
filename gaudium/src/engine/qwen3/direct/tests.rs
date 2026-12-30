@@ -1,3 +1,5 @@
+//! Tests of the layouts, programs and bindings of the Qwen3 family.
+
 use super::*;
 use crate::engine::{EngineConfig, GenParams, GenReport};
 use g2cf_exec::arena::{Arena, CACHE_LINE};
@@ -1142,7 +1144,7 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     assert_eq!(asked(&|c| c.max_ctx = 32 * KV_CHUNK), Ok(false));
     assert_eq!(asked(&|c| (c.max_ctx, c.precision) = (32 * KV_CHUNK, WeightPrecision::Fp8)), Ok(true));
     // (its heads have the prompt kernels of FP8 values, which FP8 K/V takes in both weight formats)
-    let kv8 = crate::verified::KvDtype::KvFp8;
+    let kv8 = crate::decisions::KvDtype::KvFp8;
     for (precision, fp8) in [(WeightPrecision::Bf16, false), (WeightPrecision::Fp8, true)] {
         assert_eq!(asked(&|c| (c.max_ctx, c.precision, c.kv_dtype) = (32 * KV_CHUNK, precision, kv8)), Ok(fp8));
     }
@@ -1196,8 +1198,7 @@ fn every_kv_option_plans_every_context() -> Result<()> {
     use crate::{core::kv_cache, engine::direct_pages::joint::Numbers, engine::fp8_graph::WeightPrecision};
     let plans = |target: fn() -> ModelSpec, drafts: fn(bool) -> (ModelSpec, DSpineCfg), longest: u64, fp8: bool| -> std::result::Result<usize, String> {
         let mut planned = 0;
-        let unasked = if fp8 && kv_cache::fp8_values_unasked(false, false) { Numbers::Values8 } else { Numbers::Bf16 };
-        for (word, want) in [(None, unasked), (Some("bf16"), Numbers::Bf16), (Some("bf16-fp8"), Numbers::Values8), (Some("fp8"), Numbers::Fp8)] {
+        for (word, want) in [(None, Numbers::Bf16), (Some("bf16"), Numbers::Bf16), (Some("bf16-fp8"), Numbers::Values8), (Some("fp8"), Numbers::Fp8)] {
             for ctx in [KV_CHUNK, 32_768, longest] {
                 let mut cfg = seed_config(ctx, &[7]);
                 cfg.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
@@ -1340,7 +1341,7 @@ fn packed_texts_leave_the_caches_alone() -> Result<()> {
 #[test]
 fn the_35b_is_admitted_for_text_without_a_drafter() {
     use crate::engine::{fp8_graph::WeightPrecision, EngineConfig};
-    use crate::verified::IkMoeForm::{IkMoeDense, IkMoeRouted};
+    use crate::decisions::IkMoeForm::{IkMoeDense, IkMoeRouted};
     let asked = |change: &dyn Fn(&mut EngineConfig)| {
         let mut cfg = seed_config(262_144, &[]);
         (cfg.spec, cfg.precision) = (None, WeightPrecision::Bf16);
@@ -1372,7 +1373,7 @@ fn the_35b_is_admitted_for_text_without_a_drafter() {
         (&|c| drafts(c, 9), "runs 1 to 8 lanes, not 9"),
         (&|c| (c.lanes, c.spec) = (2, seed_config(KV_CHUNK, &[7]).spec), "a drafter but DFlash2"),
         (&|c| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8 weights"),
-        (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
+        (&|c| c.kv_dtype = crate::decisions::KvDtype::KvFp8, "FP8 K/V"),
         (&|c| c.lanes = 9, "runs 1 to 8 lanes, not 9"),
         (&|c| c.vision_max_patches = 4096, "--no-vision"),
         (&|c| c.embed_mode = true, "embeddings"),
@@ -1774,7 +1775,7 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positi
 }
 /// The value products of the 512-row tiles of `plan` read the columns of every head in every page of
 /// every layer's V cache, and nothing else.
-// TODO(rusty-bends-overhaul): a head's products read its own columns of the caches alone.
+// TODO(proof #1217): a head's products read its own columns of the caches alone.
 fn reads_every_page_of_every_head(l: &layout::Layout, slab: g2cf_exec::arena::Span, plan: &step::pages::Plan) -> Result<()> {
     let ([_, row], heads) = (l.kv_row(), l.geom.heads());
     let (page, head) = (KV_CHUNK * row, row / heads.kv);
@@ -1882,7 +1883,7 @@ fn the_8b_keeps_and_parks_prompts_at_its_largest_context() -> Result<()> {
 #[test]
 fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
     let (mut s, mut dc) = model(false);
-    s.kv_dtype = crate::verified::KvDtype::KvFp8;
+    s.kv_dtype = crate::decisions::KvDtype::KvFp8;
     plan_context(&mut dc, 4 * LONG)?;
     let source = engine::Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(dc) };
     let mut cfg = EngineConfig::new("model".into(), "kernels".into());
@@ -1908,7 +1909,7 @@ fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
 fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
     let (mut s, mut dc) = model(fp8);
     if kv8 {
-        s.kv_dtype = crate::verified::KvDtype::KvFp8;
+        s.kv_dtype = crate::decisions::KvDtype::KvFp8;
     }
     plan_context(&mut dc, ctx)?;
     let source = engine::Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(dc) };

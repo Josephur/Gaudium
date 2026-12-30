@@ -1,3 +1,5 @@
+//! The values of a template, and how Python compares and prints them.
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;

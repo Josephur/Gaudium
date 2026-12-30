@@ -1,3 +1,5 @@
+//! Parses the tokens of a chat template into its tree.
+
 use std::sync::Arc;
 
 use super::lex::{describe, Piece, Tok};
@@ -87,7 +89,7 @@ impl<'a> ExprParser<'a> {
     }
 
     /// Runs `part` a level deeper.
-    // TODO(rusty-bends-overhaul): every way in which the parser calls itself leads through here, at most MAX_NEST deep.
+    // TODO(proof #1217): every way in which the parser calls itself leads through here, at most MAX_NEST deep.
     fn deeper(&mut self, part: fn(&mut Self) -> R<Expr>) -> R<Expr> {
         self.deep += 1;
         if self.deep > MAX_NEST {

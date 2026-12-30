@@ -1,3 +1,5 @@
+//! Checks a launch's tensors against what its compiled recipe expects.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 // ============================================================================
@@ -15,7 +17,7 @@ pub struct RetrievedTensorDesc {
     pub dims: Vec<u64>,
 }
 
-use crate::verified::{lb_addr_valid, lb_pair_ok, lb_section_base, lb_ws_ok};
+use crate::decisions::{lb_addr_valid, lb_pair_ok, lb_section_base, lb_ws_ok};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindingViolation {

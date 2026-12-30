@@ -1,4 +1,6 @@
-use crate::verified::pc_reads_resume_slot;
+//! Tests of prefix reuse across requests.
+
+use crate::decisions::pc_reads_resume_slot;
 use super::*;
 
 const T: u64 = 512;
@@ -650,11 +652,11 @@ fn a_table_keeps_the_slots_that_could_be_prepared() {
 #[test]
 fn today_s_tuning_values() {
     // pinned here, not in a law: the guard and the ladder may change with measurements
-    assert_eq!(crate::verified::pc_tail_guard(), 8);
+    assert_eq!(crate::decisions::pc_tail_guard(), 8);
     assert_eq!(pc_anchor_tiles(8 * 512 + 100, 512), 8);
     assert_eq!(pc_anchor_tiles(8 * 512 + 9, 512), 8);
     assert_eq!(pc_anchor_tiles(8 * 512 + 8, 512), 7);
-    let back: Vec<u64> = (0..5).map(crate::verified::pc_ladder_back).collect();
+    let back: Vec<u64> = (0..5).map(crate::decisions::pc_ladder_back).collect();
     assert_eq!(back, vec![0, 1, 3, 7, 15]);
     assert_eq!(DEFAULT_SLOTS, 8);
     // which kept position: a readable slot at a position the rule allows, the furthest
@@ -668,9 +670,9 @@ fn today_s_tuning_values() {
     assert!(pc_reads_resume_slot(3, 3, 1536));
     assert!(!pc_reads_resume_slot(4, 3, 1536) && !pc_reads_resume_slot(0, 0, 0));
     // the ring's first valid position is tracked only on an engine that has a ring
-    assert_eq!(crate::verified::pc_ring_after(100, 512, 9000, 8960), 100);
-    assert_eq!(crate::verified::pc_ring_after(100, 512, 9500, 8960), 540);
-    assert_eq!(crate::verified::pc_ring_after(100, 512, 9500, 0), 100);
+    assert_eq!(crate::decisions::pc_ring_after(100, 512, 9000, 8960), 100);
+    assert_eq!(crate::decisions::pc_ring_after(100, 512, 9500, 8960), 540);
+    assert_eq!(crate::decisions::pc_ring_after(100, 512, 9500, 0), 100);
 }
 
 #[test]

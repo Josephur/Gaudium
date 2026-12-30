@@ -1,3 +1,5 @@
+//! A private folder of firmware images with the engine's own NIC image in it, checked before use.
+//!
 //! Stock-scheduler Direct-SCAL with Gaudium's scale-up image. Discovery
 //! is read-only. Explicit taps own their mailboxes after discovery finishes.
 use crate::engine::direct_owner::WIDE_PATCH;
@@ -60,7 +62,7 @@ fn mme_file() -> Result<g2cf_exec::firmware::Image> {
 
 /// The matrix engine image with these `bytes`, read from `path`. The images of a release belong to
 /// its program: another release's are refused here, before the card is opened.
-// TODO(rusty-bends-overhaul): only bytes with a digest the SDK names for an image are taken for it.
+// TODO(proof #1217): only bytes with a digest the SDK names for an image are taken for it.
 fn identify(path: &Path, bytes: &[u8]) -> Result<MmeImage> {
     let hash = sha256(bytes);
     let named = |kind| Overrides::new(Base::G2cfDag(kind)).image(Role::Mme).map(|image| image.sha256());
@@ -113,7 +115,7 @@ impl Profile {
 
     /// The profile staged at `root`: the wide one if its patch is that one's, else the common one,
     /// which every later check compares with the whole directory.
-    // TODO(rusty-bends-overhaul): a profile is wide exactly if the patch the session opens on is.
+    // TODO(proof #1217): a profile is wide exactly if the patch the session opens on is.
     pub(in crate::engine) fn from_dir(root: &Path) -> Result<Self> {
         let common = Self::of_images(root, false)?;
         let patch = std::fs::read(root.join("config.json")).unwrap_or_default();
@@ -200,7 +202,7 @@ fn check_reader(reader: Reader, mme: MmeImage) -> Result<()> {
 /// Whether the profile at `root` holds the Reports MME image and a pinned NIC image, for an owner
 /// that routes experts. Its commands have the common room: only [`Wide`] makes the other kind, and
 /// the plans count it for no other folder.
-// TODO(rusty-bends-overhaul): a folder the operator names never opens with more commands than planned.
+// TODO(proof #1217): a folder the operator names never opens with more commands than planned.
 pub(crate) fn check_reports(root: &Path) -> Result<()> {
     Profile::of_images(root, false)?.check_reports(root)
 }
@@ -212,7 +214,7 @@ pub(crate) fn check_worker_reports(root: &Path) -> Result<()> {
 
 /// Everything [`open`] asks of the profile at `root` before it takes the card, for a worker that reads
 /// the reports and inherits this process's environment. No card is opened.
-// TODO(rusty-bends-overhaul): a profile that passes here passes every check of [`open`] ahead of the card.
+// TODO(proof #1217): a profile that passes here passes every check of [`open`] ahead of the card.
 pub(crate) fn preflight_worker(root: &Path) -> Result<()> {
     let profile = Profile::from_dir(root)?;
     check_reader(Reader::G2r1Reports, profile.mme)?;
@@ -230,7 +232,7 @@ const WIDE_PROFILE_SUBDIR: &str = "profile";
 /// A private copy of a staged profile whose sessions have 224 MiB for commands instead of 128, for one
 /// worker. It lies in the directory for temporary files (`<dir>/profile` beside an exclusively
 /// locked `<dir>/.lock`) and goes when this value does, which must be after the worker's session.
-// TODO(rusty-bends-overhaul): the copy holds an exclusive flock on `.lock` before staging
+// TODO(proof #1217): the copy holds an exclusive flock on `.lock` before staging
 // `profile/` until after `Drop` removes the directory, outlives the session that opened on it, and
 // its removal takes links, never the stock images they name.
 pub(crate) struct Wide {
@@ -258,7 +260,7 @@ impl Wide {
     /// images are those of `root`, its patch ([`WIDE_PATCH`]) is the one the SDK itself compares,
     /// byte for byte, before the card opens. Start the process on it with
     /// [`crate::engine::direct_owner::wide_environment`].
-    // TODO(rusty-bends-overhaul): the copy holds the Reports image of this program's release and
+    // TODO(proof #1217): the copy holds the Reports image of this program's release and
     // the SDK's own wide patch for it, or it is not made.
     pub(crate) fn of_reports(root: &Path) -> Result<Self> {
         let from = root.join("images");
@@ -312,7 +314,7 @@ pub(crate) fn holds_nic(root: &Path) -> bool {
 
 /// Whether the profile at `root` holds the images an owner that routes experts runs: the Reports
 /// MME image, alone or beside a pinned NIC image.
-// TODO(rusty-bends-overhaul): an owner that routes experts is never started on another MME image.
+// TODO(proof #1217): an owner that routes experts is never started on another MME image.
 pub(crate) fn check_routed(root: &Path) -> Result<()> {
     if holds_nic(root) {
         return check_reports(root);
@@ -340,7 +342,7 @@ pub(in crate::engine) fn open(
 }
 
 /// [`open`] on the Reports image with the first of `sizes` the card has room for.
-// TODO(rusty-bends-overhaul): the images are verified before the first size is tried, and every
+// TODO(proof #1217): the images are verified before the first size is tried, and every
 // size is one the image takes.
 pub(crate) fn open_choosing(root: &Path, sizes: &[DagCandidate], lease: &Lease, verified: &VerifiedArcs) -> Result<DagSession> {
     let profile = Profile::from_dir(root)?;
@@ -353,7 +355,7 @@ pub(crate) fn open_choosing(root: &Path, sizes: &[DagCandidate], lease: &Lease, 
 
 const SEGMENT: u64 = 8 << 20;
 
-// TODO(rusty-bends-overhaul): The eight distinct sentinels fit inside their segments.
+// TODO(proof #1217): The eight distinct sentinels fit inside their segments.
 fn sentinels(index: u8) -> [(u64, [u8; 128]); 2] {
     let first = 0x41 + 2 * index;
     [(0, [first; 128]), (SEGMENT - 128, [first + 1; 128])]

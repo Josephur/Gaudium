@@ -1,3 +1,5 @@
+//! The progress of the images that one group of requests makes.
+//!
 //! One turn per fixed group. HTTP writers never run on the device owner.
 use super::*;
 use crate::engine::qwen_image::ImageJob;
@@ -65,7 +67,7 @@ enum Event {
     End(Result<Vec<u8>, String>),
 }
 
-// TODO(rusty-bends-overhaul): the validated schedule bounds one Start, one event per streamed step and one End.
+// TODO(proof #1217): the validated schedule bounds one Start, one event per streamed step and one End.
 // Even a complete Turbo run may finish before the writer is scheduled.
 fn response_channel(
     stream: bool,
@@ -100,7 +102,7 @@ impl Pending {
             .map_or(0, |g| g.tickets.len())
     }
 
-    // TODO(rusty-bends-overhaul): at most one waiting group per alias, with one driver and at most the configured slot count.
+    // TODO(proof #1217): at most one waiting group per alias, with one driver and at most the configured slot count.
     fn join(&self, id: &str, limit: usize, ticket: Ticket) -> Option<bool> {
         let mut map = self.by_alias.lock().unwrap();
         let group = map.entry(id.into()).or_default();

@@ -74,7 +74,7 @@ Coming from an older version? `docs/upgrading.md` lists the options that changed
 ```bash
 bin/gaudium --version
 bin/gaudium --help-all                   # every flag and environment variable
-bin/gaudium                              # verified-core self-check (no card needed)
+bin/gaudium                              # self-check of the decision functions (no card needed)
 bin/gaudium --doctor                     # host readiness preflight (no card opened)
 bin/gaudium --hpu-smoke                  # small live test on the card
 

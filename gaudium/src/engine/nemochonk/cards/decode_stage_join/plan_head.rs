@@ -1,3 +1,5 @@
+//! The output head inside a writing program, and what the card picks from its scores.
+
 use super::layout::{
     kept_scores, listable, HeadLogitsLayout, HeadPick, HeadPickKind, HEAD_F32_COL_BLOCK,
     MAX_JOINED_WITH_HEAD_NODES,
@@ -85,7 +87,7 @@ pub(super) fn reserve_head_outputs(
     } else {
         let elem_bytes = hp.logit_elem_bytes();
         let sl = sc.take(hp.vocab_size, rows_n, elem_bytes)?;
-        // TODO(rusty-bends-overhaul): the packed projection and readout agree on one whole score block per SRAM tile.
+        // TODO(proof #1217): the packed projection and readout agree on one whole score block per SRAM tile.
         let col_block = if arena.formats.lbf16_head && hp.logits_in_fp32() {
             super::super::lossless::tile_width(hp.vocab_size, hp.dim, true)?
         } else {

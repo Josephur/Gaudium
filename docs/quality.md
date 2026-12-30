@@ -94,6 +94,10 @@ FP8 on tasks and in speed, every family against BF16 and against the published F
 [measurements](measurements/fp8-tasks/README.md), with what they do not decide.
 `tools/quality/bar.py` asks 1,910 published questions and sets of its own, grades the replies and compares
 two loads question by question.
+A comparison that these leave open can ask 1,910 further ones (`--sets gsm8kmore`), a long set can be
+split over short card jobs (`--seconds`), and one load with a drafter can be asked for undrafted replies too
+(`--fields '{"gaudium_method":"0"}'`). `bar.py same` compares two reply files, by token ids where both have
+them (`--fields '{"gaudium_return_tokens":true}'`), and shows the first place that differs.
 
 Its `"framed"` texts run in the same process. Each is teacher-forced as the model's reply to a request
 in its chat template, thinking off. They are scored on the pooled perplexity ratio (bar 1.03) and on
@@ -108,8 +112,8 @@ written down before any variant was scored on them:
 - Code, 700 tokens each: the first script of `tools/` and the first file of `gaudium/src/`, in byte
   order.
 - Maths-like text, 700 tokens each: the page of `docs/` with the most mathematical signs per character outside
-  tables and code (the repository has no page of mathematics as such), and the first file of formal
-  proofs, `gaudium/verified/a2ui.bend`.
+  tables and code (the repository has no page of mathematics as such), and one file of formal
+  proofs from an earlier state of the repository, `framed/maths-a2ui.bend`.
 
 The files of this repository are frozen in `tools/quality/data/framed/` as they were at `11f6c731`
 (their first 6,000 characters). The list with every text's SHA-256 is `tools/quality/framed.json`; a

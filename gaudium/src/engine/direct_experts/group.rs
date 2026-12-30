@@ -1,3 +1,5 @@
+//! The grouping of a prompt tile's expert rows into slots, on the card.
+//!
 //! Pack the full prompt pass into expert slots before splitting the physical
 //! descriptor lists. Slot counts and assignment order are shared by both products.
 use super::{rows, Layer, Part, Pass, SlotShape, Step, ROW_LINE, WIDE_BUILDS};
@@ -28,7 +30,7 @@ const COMB_PAD_TEXT_SHA384: [u8; 48] = pin("15bc912dd3935ea4ba1dac6e67ed05f50e1a
 
 /// Single-user T=64 padded-row route trimming: on whenever the T=64 GDN prefill
 /// commit is active on a non-batched single-user replay plan.
-// TODO(rusty-bends-overhaul): T=64 route trimming never enables on batched, wide-prompt,
+// TODO(proof #1217): T=64 route trimming never enables on batched, wide-prompt,
 // non-commit, or non-64-row steps.
 pub(crate) const fn t64_route_trim(
     rows: u64,
@@ -48,7 +50,7 @@ pub(super) const SLICE: U32Slice = U32Slice {
     words: 64,
 };
 /// The widths of a grouped pass above 64 rows.
-// TODO(rusty-bends-overhaul): a pass of any of these has at most the 1,024 slots of the wide
+// TODO(proof #1217): a pass of any of these has at most the 1,024 slots of the wide
 // grouping program, with slots of 32 or 64 rows.
 pub(crate) const WIDE_ROWS: [u32; 5] = [128, 256, 512, 1024, 2048];
 
@@ -57,7 +59,7 @@ const fn between(t: u32) -> bool {
     matches!(t, 24 | 40 | 48 | 56)
 }
 
-// TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher, those [`between`] them to its
+// TODO(proof #1217): bind 16, 32 and 64 to the base publisher, those [`between`] them to its
 // other build and every wide width to the three programs of [`share`].
 fn width(t: u32) -> std::result::Result<(), PacketError> {
     if !matches!(t, 16 | 32 | 64) && !between(t) && !WIDE_ROWS.contains(&t) {
@@ -71,7 +73,7 @@ const fn step_experts(t: u64, slots: SlotShape) -> Pass {
     Pass { rows: t, routes: 8, experts: 256, slots }
 }
 
-// TODO(rusty-bends-overhaul): each build of the grouping kernel is launched only at the widths it takes.
+// TODO(proof #1217): each build of the grouping kernel is launched only at the widths it takes.
 fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     if !a.first().is_some_and(|id| matches!(id.size[1], 16 | 32 | 64)) {
         return Err(PacketError::Job);
@@ -120,7 +122,7 @@ fn pass_of(t: u32, height: u32) -> Option<Pass> {
     ((t > 64) == (shape != SlotShape::SMALL)).then_some(step_experts(t.into(), shape))
 }
 /// Whether `pooled` slot rows are the lists of a pass of `t` rows, whatever the height of its slots.
-// TODO(rusty-bends-overhaul): no two shapes of one width have the same number of slot rows.
+// TODO(proof #1217): no two shapes of one width have the same number of slot rows.
 fn is_pool(t: u32, pooled: u32) -> bool {
     [8, 32, 64].into_iter().filter_map(|height| pass_of(t, height)).any(|p| p.pooled_rows() == u64::from(pooled))
 }
@@ -161,7 +163,7 @@ fn validate_copy(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result
     dense(words, &[64], 4)?;
     dense(dst, &[64 + offset], 4)
 }
-// TODO(rusty-bends-overhaul): complete gate, up and activation planes of one 64-slot list, and
+// TODO(proof #1217): complete gate, up and activation planes of one 64-slot list, and
 // one bounded count per slot. The kernel reads the slot height from its tensors.
 fn validate_swiglu(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([gu, count, act], []) = (a, s) else {
@@ -308,7 +310,7 @@ pub(crate) mod share {
     const SPACE: IndexSpace = split([BLOCKS, 1], [1, 1]);
 
     /// Expert ids the tables hold for a model of `count` experts.
-    // TODO(rusty-bends-overhaul): a power of two from 64 to 256, at least `count` for up to 256.
+    // TODO(proof #1217): a power of two from 64 to 256, at least `count` for up to 256.
     pub(crate) const fn ids(count: u32) -> u32 {
         if count <= 64 { 64 } else if count <= 128 { 128 } else { 256 }
     }
@@ -397,7 +399,7 @@ fn comb_space(t: u32) -> IndexSpace {
     split([16, t], if t > 64 { [16, row_box(t)] } else { [4, t / 4] })
 }
 
-// TODO(rusty-bends-overhaul): every grouped FP8 position owns one code row
+// TODO(proof #1217): every grouped FP8 position owns one code row
 // and one FP32 row scale inside the pooled batches.
 fn validate_gather_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let t = g.grid[0];
@@ -441,7 +443,7 @@ fn validate_comb_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Re
     dense(out, &[2048, t], 2)
 }
 
-// TODO(rusty-bends-overhaul): one list of 64 slots, each as high as its pass makes them; the
+// TODO(proof #1217): one list of 64 slots, each as high as its pass makes them; the
 // kernel reads the height from its tensors. The words start at coordinate 0.
 fn validate_swiglu_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let height = a.first().ok_or(PacketError::Job)?.size[1];
@@ -466,7 +468,7 @@ fn fp8_programs(pass: Pass) -> super::Result<[Program; 3]> {
 }
 
 /// The steps of a grouped pass. Both precisions share the route plan and its words.
-// TODO(rusty-bends-overhaul): each assignment owns one row of the group. W12, the FP8 activation
+// TODO(proof #1217): each assignment owns one row of the group. W12, the FP8 activation
 // and W3 of a list see the same 64 words and use exactly the same slot rows.
 pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super::Result<Vec<Step>> {
     let t = u32::try_from(pass.rows)?;

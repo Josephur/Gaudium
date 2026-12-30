@@ -1,3 +1,5 @@
+//! The sum of the routed experts of a one-row step.
+//!
 //! Consume all eight down-projection rows in SRAM using the Wave reduction.
 //! The shared expert and router weights come from the parallel branches.
 use super::{
@@ -40,7 +42,7 @@ pub(super) const SIZE: usize = {
     len
 };
 
-// TODO(rusty-bends-overhaul): The slot map is the exact K=0 permutation and every FP32 weight is finite.
+// TODO(proof #1217): The slot map is the exact K=0 permutation and every FP32 weight is finite.
 pub(super) fn validate(data: &[u8]) -> Result<()> {
     if data.len() != SIZE {
         return Err("incorrect expert reduction size".into());
@@ -95,7 +97,7 @@ pub(super) struct Reduction {
     pub(super) fields: Vec<Tensor>,
 }
 impl Reduction {
-    // TODO(rusty-bends-overhaul): Inputs are immutable, guards separate every tensor, and reference outputs are never uploaded.
+    // TODO(proof #1217): Inputs are immutable, guards separate every tensor, and reference outputs are never uploaded.
     pub fn new(span: Span, data: &[u8]) -> Result<Self> {
         let base = Arena::sram(SRAM_BYTES)
             .map_err(|e| e.to_string())?

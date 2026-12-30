@@ -175,7 +175,7 @@ impl DirectStageBackend {
         Ok(Some(out))
     }
 
-    // TODO(rusty-bends-overhaul): preparation and execution share the same validated key in step memory.
+    // TODO(proof #1217): preparation and execution share the same validated key in step memory.
     fn ensure_packed_program(
         &mut self,
         packed_slices: &[PackedLaneSlice],

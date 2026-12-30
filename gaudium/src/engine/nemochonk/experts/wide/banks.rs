@@ -1,9 +1,11 @@
+//! SRAM banks that experts of different sizes share.
+//!
 //! The graph checker requires each new write to cover all previous views.
 //! Reserve a fixed capacity per bank. Each expert occupies a pitched slot.
 //! The launch grid writes only its K live rows and the GEMM sees only those rows.
 use g2cf_exec::arena::Span;
 
-// TODO(rusty-bends-overhaul): both pitches divide the same capacity and neither bank extends outside its original slot.
+// TODO(proof #1217): both pitches divide the same capacity and neither bank extends outside its original slot.
 pub(super) fn shared_banks(
     arena: Span,
     mut banks: [Span; 2],
@@ -43,7 +45,7 @@ pub(super) fn shared_banks(
     Ok(banks)
 }
 
-// TODO(rusty-bends-overhaul): every matrix has K contiguous rows before the next slot starts.
+// TODO(proof #1217): every matrix has K contiguous rows before the next slot starts.
 pub(super) fn pitch(bank: Span, n: u32, k: u32, count: u32) -> Result<u32, String> {
     let stride = (2 * u64::from(n))
         .checked_mul(u64::from(count))

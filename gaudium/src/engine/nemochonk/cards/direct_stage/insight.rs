@@ -1,3 +1,5 @@
+//! What a card stage reads for the radar, the mind reader and the observatory.
+//!
 //! Stage-local observations. Decode retains proposed rows, and only the scheduler
 //! may publish their committed prefix. The radar owner joins hidden rows from host-memory peers.
 use super::*;
@@ -42,7 +44,7 @@ pub(super) fn workspace(plan: Option<&DirectPlan>) -> Result<Option<BlockWorkspa
     }))
 }
 
-// TODO(rusty-bends-overhaul): bind only the requested, authenticated NIC image alongside the verified routed MME.
+// TODO(proof #1217): bind only the requested, authenticated NIC image alongside the verified routed MME.
 fn verify_images(profile: Option<&Path>, routed: Option<&Path>) -> Result<(), String> {
     let profile = profile.ok_or("readers require --direct-nic")?;
     let routed = routed.ok_or("missing routed NIC images")?;
@@ -72,11 +74,11 @@ fn reader_model(spec: &NemoChonkSpec) -> Result<crate::engine::insight::TapModel
         &crate::model_spec::ModelSpec::from_nemochonk_spec(spec.clone()),
     )?;
     // The reader sees a committed BF16 mirror, including when the trunk uses FP8.
-    model.kv_dtype = crate::verified::KvDtype::KvBf16;
+    model.kv_dtype = crate::decisions::KvDtype::KvBf16;
     // A mirror is contiguous. Its chunks can cover the full summary width,
     // independently of the trunk's 128-position KV allocation granularity.
     model.kv_chunk = crate::nic::layout::DEF_CHUNK_POS;
-    // TODO(rusty-bends-overhaul): split MQA heads into equal groups over identical
+    // TODO(proof #1217): split MQA heads into equal groups over identical
     // mirrored keys. Every original query contributes exactly once to the score.
     let limit = crate::nic::layout::MAX_GQ;
     if model.nkv != 1 {
@@ -146,7 +148,7 @@ pub(crate) fn capture(
 
 const KEY: u64 = DSA_HEAD_DIM as u64 * 2;
 
-// TODO(rusty-bends-overhaul): every lane owns a disjoint padded key mirror, and only one
+// TODO(proof #1217): every lane owns a disjoint padded key mirror, and only one
 // drained row is presented at a time to the shared Direct copy ring.
 fn sizes(p: &DirectPlan) -> Result<(u64, u64), String> {
     let m = p.model();
@@ -229,7 +231,7 @@ struct Nic {
     readers: Readers,
 }
 
-// TODO(rusty-bends-overhaul): key replicas follow [chunk, group, position, channel],
+// TODO(proof #1217): key replicas follow [chunk, group, position, channel],
 // including a partial restore or accepted step straddling the next chunk.
 fn mirror_rows(
     mut pos: u64,
@@ -242,7 +244,7 @@ fn mirror_rows(
     while done < rows {
         let n = (rows - done).min((chunk - pos % chunk) as usize);
         for group in 0..groups {
-            let start = crate::verified::kv_batch_off(pos / chunk, group, groups, chunk * KEY);
+            let start = crate::decisions::kv_batch_off(pos / chunk, group, groups, chunk * KEY);
             upload(
                 start + pos % chunk * KEY,
                 done * KEY as usize..(done + n) * KEY as usize,
@@ -459,7 +461,7 @@ impl LayerShare {
         }
     }
 
-    // TODO(rusty-bends-overhaul): at the widest step the owner can receive exactly the sum of peer frames.
+    // TODO(proof #1217): at the widest step the owner can receive exactly the sum of peer frames.
     pub(super) fn validate_split(p: &DirectPlan, split: &PlacementPlan) -> Result<(), String> {
         let mut sent = 0usize;
         let mut received = None;
@@ -507,7 +509,7 @@ impl LayerShare {
 
     // Peers read existing trunk planes into host memory. The wire adds a u32
     // index to each selected layer, with no additional HBM on those stages.
-    // TODO(rusty-bends-overhaul): only remote planes enter the owner and every peer frame fits the wire.
+    // TODO(proof #1217): only remote planes enter the owner and every peer frame fits the wire.
     fn payload_bytes(&self, plane: usize) -> Result<usize, String> {
         let count = if self.observe {
             if self.owner {
@@ -528,7 +530,7 @@ impl LayerShare {
             .ok_or_else(|| "committed layer payload too large".into())
     }
 
-    // TODO(rusty-bends-overhaul): copy only committed rows, with exactly one plane per selected layer in global order.
+    // TODO(proof #1217): copy only committed rows, with exactly one plane per selected layer in global order.
     pub(in crate::engine::nemochonk) fn exchange(
         &self,
         rows: usize,
@@ -735,7 +737,7 @@ impl Observations {
         }
     }
 
-    // TODO(rusty-bends-overhaul): only the active request may advance the lane's cursor.
+    // TODO(proof #1217): only the active request may advance the lane's cursor.
     // Discard the entire proposal after each decision, including every rejected row.
     pub(super) fn process(
         &mut self,

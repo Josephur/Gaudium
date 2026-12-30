@@ -1,3 +1,5 @@
+//! Compiles the planned prompt programs, or builds them from ones the stage already holds.
+
 use super::mask::{commit, Control, Mask};
 use super::layout::{
     push_compute, release_fixed_if_unique, CachedPrefillFixed, CachedPrefillProgram, CachedPrefillStep,
@@ -310,7 +312,7 @@ impl PrefillDonor {
     }
 
     /// What may be shared, by [`fingerprint`].
-    // TODO(rusty-bends-overhaul): a program of another user is offered only if it touches no user's state.
+    // TODO(proof #1217): a program of another user is offered only if it touches no user's state.
     fn programs(&self) -> BTreeMap<u128, Arc<PreparedDag>> {
         let (own, others) = match self {
             Self::Exact(a) | Self::CrossTier(a) => (std::slice::from_ref(a), [].as_slice()),
@@ -404,7 +406,7 @@ impl Builder<'_> {
         self.dags.len() - 1
     }
 
-    // TODO(rusty-bends-overhaul): a program of another user is taken only if it holds the same steps
+    // TODO(proof #1217): a program of another user is taken only if it holds the same steps
     // and touches no user's state; each launch goes to the program that asked for it.
     fn place(&mut self, dag: PlannedPrefillDag) -> Result<Placed, String> {
         let PlannedPrefillDag { kind, nodes, reuse, reach, ctx_dependent, scan_site, .. } = dag;
@@ -520,10 +522,10 @@ impl PrefillProgramKey {
             && self.sub_rows <= PREFILL_MIXER_CHUNK_ROWS
     }
 
-    // TODO(rusty-bends-overhaul): only a failed plan or a fully released build before dispatch
+    // TODO(proof #1217): only a failed plan or a fully released build before dispatch
     // can fall back. The caller runs the real rows once, without any padded input.
     fn unbuilt<T>(self, options: PrefillOptions, checked: bool, error: String) -> Result<Option<T>, String> {
-        // TODO(rusty-bends-overhaul): a full pool reaches the caller's reclaim and retry
+        // TODO(proof #1217): a full pool reaches the caller's reclaim and retry
         // path, including the final idle flush, even for optional prompt programs.
         if checked || left_something(&error) || !self.mask_slab(options) || matches!(PrepareError::released(error.clone()), PrepareError::Full(_)) {
             return Err(error);
@@ -563,7 +565,7 @@ fn masked_prefill_build_failure_returns_to_plain_rows() {
 /// kernels, launches and reuse spans, then each program is prepared once or taken from `donor`.
 ///
 /// The caller still holds `donor` and drops it afterwards ([`PrefillDonor::release_if_unique`]).
-// TODO(rusty-bends-overhaul): a program built from a donor runs the same steps in the same order as
+// TODO(proof #1217): a program built from a donor runs the same steps in the same order as
 // one planned from nothing, and a failed build releases exactly what it prepared.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(

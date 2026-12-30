@@ -6,7 +6,7 @@ mod cases {
 
     #[test]
     fn slots_and_description_distinguish_kv_cache_with_identical_weights() {
-        use crate::verified::KvDtype::{KvBf16, KvFp8, KvK8v4};
+        use crate::decisions::KvDtype::{KvBf16, KvFp8, KvK8v4};
 
         let h = lane_harness(2);
         let mut facts = h.state.run_facts(0);
@@ -55,6 +55,7 @@ mod cases {
         for (bf16_values, flag, label) in [(false, "bf16-fp8", "BF16 keys, FP8 values"), (true, "bf16", "BF16")] {
             let state = Arc::get_mut(&mut h.state).unwrap();
             state.models[0].spec.bf16_values = bf16_values;
+            state.cfg.per_model[0].1.kv_fp8_values = (!bf16_values).then_some(true);
             assert!(!state.models[0].dir.exists());
             let slots = json::parse_json(&state.slots_json()).unwrap();
             assert_eq!((s(&slots, &["0", "precision"]), s(&slots, &["0", "kv_cache"])), ("fp8", flag));
@@ -989,7 +990,7 @@ mod cases {
         q.begin_load().unwrap();
         q.end_load(true);
         drop(w);
-        assert_eq!(q.state(), crate::verified::CsState::CsHeld);
+        assert_eq!(q.state(), crate::decisions::CsState::CsHeld);
 
         let h = harness();
         h.tier.lock().unwrap().drop_teardown_err = Some("injected drop synDeviceRelease failure".into());
@@ -1026,6 +1027,7 @@ mod cases {
             switch_hold: Duration::ZERO,
         };
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -1091,7 +1093,7 @@ mod cases {
 
         let err = state.finish_engine_drop(eng, "park").unwrap_err();
         assert!(err.contains("injected drop synDeviceRelease failure"), "{err}");
-        assert_eq!(q.state(), crate::verified::CsState::CsStuck);
+        assert_eq!(q.state(), crate::decisions::CsState::CsStuck);
         assert!(d.join("holder").exists(), "queue holder lock must stay held");
         let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
         assert!(!calls.contains("unlock"), "queue must not unlock: {calls}");
@@ -1233,7 +1235,7 @@ mod cases {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn images_by_default_give_way_and_images_asked_for_are_refused_with_the_numbers() {
         use crate::engine::direct_hbm::SCAL_OVERHEAD;
-        use crate::verified::VisDevice::VisCard;
+        use crate::decisions::VisDevice::VisCard;
         use direct::{DirectAliases, Route};
         let dir = std::env::temp_dir().join(format!("gaudium-left-out-{}", std::process::id()));
         let request = crate::engine::qwen4::direct::fp8_request(&dir);

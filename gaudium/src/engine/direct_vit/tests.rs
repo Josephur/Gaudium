@@ -1,3 +1,5 @@
+//! Tests of the vision encoder's layouts and programs.
+
 use super::*;
 use crate::engine::direct_graph::{tests::{told, Launches}, COPY_BYTES};
 use crate::fp8::f32_to_bf16_rne;
@@ -498,7 +500,7 @@ fn images_share_a_run_without_sharing_keys() {
 
 /// The rows in front of an image's patches take slots as its patches do, and an image without patches
 /// has none.
-// TODO(rusty-bends-overhaul): the rows of a run, those in front of the patches included, fit its slots.
+// TODO(proof #1217): the rows of a run, those in front of the patches included, fit its slots.
 #[test]
 fn rows_in_front_of_the_patches_take_slots() {
     let plain = towers()[0].clone();

@@ -1,3 +1,5 @@
+//! A copy into a pinned buffer that goes past the processor's caches.
+
 /// Copies below this use the plain copy.
 pub(crate) const STREAM_MIN_BYTES: usize = 16 * 1024;
 
@@ -13,7 +15,7 @@ pub(crate) const STREAM_MIN_BYTES: usize = 16 * 1024;
 pub unsafe fn stream_copy(src: *const u8, dst: *mut u8, len: usize) {
     #[cfg(target_arch = "x86_64")]
     if len >= STREAM_MIN_BYTES {
-        // TODO(rusty-bends-overhaul): head + 64 * lines + tail == len and dst + head is aligned.
+        // TODO(proof #1217): head + 64 * lines + tail == len and dst + head is aligned.
         let head = (64 - (dst as usize & 63)) & 63;
         let lines = (len - head) / 64;
         let end = head + lines * 64;

@@ -45,7 +45,7 @@ pub(super) struct Choice {
 
 /// Whether a request's rows go to its picker: penalties, bias, a grammar or log probabilities. The picker
 /// answers with the tokens the request forces too, and scores them as it scores its own.
-// TODO(rusty-bends-overhaul): a request reads rows on the host exactly when it is host-picked
+// TODO(proof #1217): a request reads rows on the host exactly when it is host-picked
 // or asks for log probabilities.
 pub(super) fn reads_rows(p: &GenParams) -> bool {
     p.host_picked() || p.logprobs.is_some()
@@ -104,7 +104,7 @@ impl Choice {
     /// A guess at the token after a row beside the chain, for a request whose picker keeps state: the one a
     /// request without that state takes from the row's list. A row whose list does not decide it is passed over
     /// ([`Self::passed_over`]).
-    // TODO(rusty-bends-overhaul): the picker never hears of such a row, and the guess is only ever a draft.
+    // TODO(proof #1217): the picker never hears of such a row, and the guess is only ever a draft.
     pub(super) fn hint(&self, list: &[u8], pos: u32) -> Result<u32> {
         let token = direct_row_list::pick(list, VOCAB, self.device.as_ref(), pos)?;
         self.unreadable.set(token.is_none());
@@ -124,7 +124,7 @@ impl Choice {
 
     /// The token after the row at input position `pos` from the list of the row's best scores: what
     /// [`Self::draw`] gives for the row, or None where the list does not decide it.
-    // TODO(rusty-bends-overhaul): a request whose picker keeps state takes a token from a list only through that picker.
+    // TODO(proof #1217): a request whose picker keeps state takes a token from a list only through that picker.
     pub(super) fn listed(&self, list: &[u8], pos: u32) -> Result<Option<u32>> {
         if !self.lists() {
             return Ok(None);
@@ -137,7 +137,7 @@ impl Choice {
 
     /// Whether the error of the request's serving is that a finished row had scores that are not finite:
     /// the card is well, and only the request ends.
-    // TODO(rusty-bends-overhaul): nothing runs for the request behind such a row.
+    // TODO(proof #1217): nothing runs for the request behind such a row.
     pub(super) fn unreadable(&self) -> bool {
         self.unreadable.get()
     }
@@ -149,13 +149,13 @@ impl Choice {
 
     /// The token `force` puts at output index `step` where the engine itself takes it, and scores it: a
     /// request with a picker gets it from there.
-    // TODO(rusty-bends-overhaul): each forced token is scored once, by the request's picker where it has
+    // TODO(proof #1217): each forced token is scored once, by the request's picker where it has
     // one and else by the engine.
     pub(super) fn forced(&self, force: Option<&[i32]>, step: usize) -> Option<i32> {
         force.filter(|_| self.host.is_none())?.get(step).copied()
     }
 
-    // TODO(rusty-bends-overhaul): draw only from unpadded vocabulary
+    // TODO(proof #1217): draw only from unpadded vocabulary
     // rows, at the actual input position irrespective of block boundaries.
     pub(super) fn draw(&self, raw: &[u8], pos: u32) -> Result<u32> {
         if raw.len() != 2 * VOCAB {

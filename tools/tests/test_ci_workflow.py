@@ -264,6 +264,9 @@ class WorkflowTests(unittest.TestCase):
         full = [s.get("run", "") for s in self.jobs["build"]["steps"]]
         folders = {m for run in full for m in re.findall(r"unittest discover -s tools/(\w+) ", run)}
         self.assertEqual(set(re.search(r"for folder in (.+); do", steps["Tool tests"]["run"])[1].split()), folders)
+        # tests in tools/tests ask cargo about the crates with --offline
+        for script in ("\n".join(full), steps["Tool tests"]["run"]):
+            self.assertLess(script.index("cargo fetch --locked"), script.index("-s tools/tests" if "-s tools/tests" in script else "for folder in"))
         self.assertEqual((steps["Page tests"]["run"], steps["Page tests"]["working-directory"]), ("node --test test/", "ui"))
         self.assertEqual(steps["actions/checkout@v7"]["with"], {"fetch-depth": 2})
         pinned = self.workflow["env"]["NODE_VERSION"]

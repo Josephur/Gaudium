@@ -362,6 +362,10 @@ mod cases {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(levels, ["low", "high", "max"]);
+        // no level "none": it always reasons, and a request to go without is refused
+        assert_eq!(at(&props, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(false));
+        let (st, why) = h.chat(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        assert_eq!(st, 400, "{why:?}");
         let (st, slots_raw) = h.get("/slots");
         assert_eq!(st, 200, "{slots_raw}");
         let slots = json::parse_json(&slots_raw).unwrap();
@@ -456,7 +460,7 @@ mod cases {
     fn nemochonk_two_aliases_share_checkpoint_but_keep_their_own_load_and_props() {
         use crate::engine::nemochonk::spec::tests::{FLASH_PARAMS, NANO_PARAMS};
         use crate::server::ctx_budget::CtxBudget;
-        use crate::verified::KvDtype::{KvBf16, KvFp8};
+        use crate::decisions::KvDtype::{KvBf16, KvFp8};
 
         for (params, cards) in [(NANO_PARAMS, "01:00.0"), (FLASH_PARAMS, "01:00.0,02:00.0,03:00.0,04:00.0")] {
             let dir = super::checkpoint(params);
@@ -555,7 +559,7 @@ mod cases {
             "nc".into(),
             ModelRunOptions {
                 vision_patches: Some(4096),
-                vision_device: Some(crate::verified::VisDevice::VisHost),
+                vision_device: Some(crate::decisions::VisDevice::VisHost),
                 ..Default::default()
             },
         ));
@@ -575,13 +579,13 @@ mod cases {
         let mut c_bf16 = cfg.clone();
         c_bf16.per_model.push((
             "nc".into(),
-            ModelRunOptions { kv_dtype: Some(crate::verified::KvDtype::KvBf16), ..Default::default() },
+            ModelRunOptions { kv_dtype: Some(crate::decisions::KvDtype::KvBf16), ..Default::default() },
         ));
         direct::prepare(&mut c_bf16, [None, None, None, None, None, Some(&aliases)]).unwrap();
         let mut c_fp8 = cfg.clone();
         c_fp8.per_model.push((
             "nc".into(),
-            ModelRunOptions { kv_dtype: Some(crate::verified::KvDtype::KvFp8), ..Default::default() },
+            ModelRunOptions { kv_dtype: Some(crate::decisions::KvDtype::KvFp8), ..Default::default() },
         ));
         direct::prepare(&mut c_fp8, [None, None, None, None, None, Some(&aliases)]).unwrap();
 
@@ -616,14 +620,14 @@ mod cases {
         let mut c_k8v4 = cfg.clone();
         c_k8v4.per_model.push((
             "nc".into(),
-            ModelRunOptions { kv_dtype: Some(crate::verified::KvDtype::KvK8v4), ..Default::default() },
+            ModelRunOptions { kv_dtype: Some(crate::decisions::KvDtype::KvK8v4), ..Default::default() },
         ));
         let err = direct::prepare(&mut c_k8v4, [None, None, None, None, None, Some(&aliases)]).unwrap_err();
         assert!(err.contains("--kv-cache bf16"), "unexpected err: {err}");
 
         // Selectable --indexer-cache fp8 (default) and bf16 admitted pre-open with exact HBM scaling;
         // invalid indexer formats and non-NemoChonk aliases refuse pre-open.
-        for idx in [crate::verified::KvDtype::KvFp8, crate::verified::KvDtype::KvBf16] {
+        for idx in [crate::decisions::KvDtype::KvFp8, crate::decisions::KvDtype::KvBf16] {
             let mut c_idx = cfg.clone();
             c_idx.per_model.push((
                 "nc".into(),
@@ -635,7 +639,7 @@ mod cases {
         c_idx_bad.per_model.push((
             "nc".into(),
             ModelRunOptions {
-                indexer_kv_dtype: Some(crate::verified::KvDtype::KvK8v4),
+                indexer_kv_dtype: Some(crate::decisions::KvDtype::KvK8v4),
                 ..Default::default()
             },
         ));
@@ -1406,8 +1410,8 @@ mod cases {
             ("default", None, None, "BF16", "FP8", "bf16", "fp8"),
             (
                 "fp8-kv-fp8-idx",
-                Some(crate::verified::KvDtype::KvFp8),
-                Some(crate::verified::KvDtype::KvFp8),
+                Some(crate::decisions::KvDtype::KvFp8),
+                Some(crate::decisions::KvDtype::KvFp8),
                 "FP8",
                 "FP8",
                 "fp8",
@@ -1415,8 +1419,8 @@ mod cases {
             ),
             (
                 "bf16-kv-bf16-idx",
-                Some(crate::verified::KvDtype::KvBf16),
-                Some(crate::verified::KvDtype::KvBf16),
+                Some(crate::decisions::KvDtype::KvBf16),
+                Some(crate::decisions::KvDtype::KvBf16),
                 "BF16",
                 "BF16",
                 "bf16",
@@ -1487,7 +1491,7 @@ mod cases {
         cfg.per_model.push((
             "q3".into(),
             ModelRunOptions {
-                indexer_kv_dtype: Some(crate::verified::KvDtype::KvBf16),
+                indexer_kv_dtype: Some(crate::decisions::KvDtype::KvBf16),
                 ..Default::default()
             },
         ));

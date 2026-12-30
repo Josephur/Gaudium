@@ -45,7 +45,7 @@ pub(crate) struct BlockDraft {
 
 impl BlockDraft {
     /// A drafter this backend has kernels for, behind the target `d`.
-    // TODO(rusty-bends-overhaul): an admitted drafter reads layers that every prompt row runs, in order, each
+    // TODO(proof #1217): an admitted drafter reads layers that every prompt row runs, in order, each
     // once, and every row it writes stays in its rings until no later row sees it.
     pub(super) fn new(spec: &G4DFlash, k: u64, d: &G4Dims) -> std::result::Result<Self, String> {
         let bad = |what: String| Err(format!("Gemma 4 Direct, block drafter {}: {what}", spec.dir.display()));
@@ -84,7 +84,7 @@ impl BlockDraft {
     }
 
     /// Its layers' keys and values from byte `at` of `rings` on.
-    // TODO(rusty-bends-overhaul): the drafter's rings tile the end of the allocation, once each.
+    // TODO(proof #1217): the drafter's rings tile the end of the allocation, once each.
     pub(super) fn kv(&self, rings: Span, mut at: u64) -> std::result::Result<Vec<LayerKv>, String> {
         let mut next = |bytes: u64| {
             let s = rings.subspan(at, bytes).map_err(|e| format!("Gemma 4 Direct drafter rings: {e}"));
@@ -323,7 +323,7 @@ impl Block {
     }
 
     /// What the host writes in front of a pass that drafts behind `token`.
-    // TODO(rusty-bends-overhaul): row t of a block of n sees the n - 1 - t rows behind it and no other.
+    // TODO(proof #1217): row t of a block of n sees the n - 1 - t rows behind it and no other.
     pub(super) fn words(&self, token: u32) -> Vec<u32> {
         let (n, line) = (self.of.spec.block as usize, MAX_BLOCK as usize);
         let mut words = vec![0; 3 * line];
@@ -377,7 +377,7 @@ impl Emit<'_> {
     /// Behind `layer` of a pass of `n` rows of the target, whose output is `x`: the drafter's product of them
     /// where it reads that layer, and behind the last such layer the keys and values of the rows. (The size's
     /// own drafter runs layers too: nobody reads those.)
-    // TODO(rusty-bends-overhaul): every row of the target, of a tile, a step or a verified draft, is in the
+    // TODO(proof #1217): every row of the target, of a tile, a step or a verified draft, is in the
     // drafter's rings at its own position before a block that follows it runs.
     pub(super) fn tapped(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, x: Span, n: u32) -> Result<()> {
         let Some(bl) = self.l.block.as_ref().filter(|_| std::ptr::eq(self.m, &self.l.dec)) else { return Ok(()) };
@@ -432,7 +432,7 @@ impl Emit<'_> {
 
     /// A pass of the drafter: from the host's words ([`Block::words`]) and the position in `cursor` to the
     /// tokens of a step.
-    // TODO(rusty-bends-overhaul): the pass writes the drafter's own buffers, its rings at the positions of the
+    // TODO(proof #1217): the pass writes the drafter's own buffers, its rings at the positions of the
     // block, and the step's tokens; no byte of the target's caches.
     pub(super) fn block(&self, p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
         let l = self.l;
@@ -550,7 +550,7 @@ fn head_norm(raw: &[u8], scale: f32) -> Vec<u8> {
 
 /// The rope tables of `n` positions for heads of 128 channels, whose two halves turn against each other
 /// inside one vector: the lanes of the first half hold the sine's negative.
-// TODO(rusty-bends-overhaul): lanes j and j ^ 16 of either vector hold channels c and c ^ 64.
+// TODO(proof #1217): lanes j and j ^ 16 of either vector hold channels c and c ^ 64.
 fn rope_128(theta: f64, n: usize) -> (Vec<u8>, Vec<u8>) {
     let lanes: Vec<(f64, f32)> = (0..2)
         .flat_map(|h| (0..64).map(move |j| natural_channel(h, j)))
@@ -629,7 +629,7 @@ pub(super) fn load<'env>(pool: &Pool<'_, 'env>, l: &Layout, store: &'env Safeten
 }
 
 /// What [`load`] makes in host memory, as `runtime::made_on_host` counts it.
-// TODO(rusty-bends-overhaul): every matrix and table the drafter's load copies in host memory is one of these.
+// TODO(proof #1217): every matrix and table the drafter's load copies in host memory is one of these.
 pub(super) fn made_on_host(bl: &Block) -> Vec<[u64; 2]> {
     let mats = bl.w.taps.iter().chain(bl.w.layers.iter().flat_map(|w| [&w.q, &w.k, &w.v]));
     let mut all: Vec<[u64; 2]> = mats.map(|m| [m.span.bytes(), 0]).collect();

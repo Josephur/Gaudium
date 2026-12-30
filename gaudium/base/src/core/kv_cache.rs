@@ -1,5 +1,5 @@
-//! K/V cache element type and the FP8 scale table of the trunk's attention: the Rust shell of
-//! `verified/kv_cache.bend`.
+//! K/V cache element type and the FP8 scale table of the trunk's attention: the wrapper of
+//! `gaudium/decisions/src/kv_cache.rs`.
 //!
 //! The FP8 attention kernels (`attn_prep` / `attn_softmax_chunk` / `attn_softmax_fresh` /
 //! `kv_commit`, `-DKV8` builds) store q, K, V and the softmax's P as Gaudi 2 `fp8_143` (E4M3, IEEE
@@ -39,8 +39,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub use crate::verified::KvDtype;
-use crate::verified::{
+pub use crate::decisions::KvDtype;
+use crate::decisions::{
     kv8_fit, kv8_min4, kv8_shape_ok, kv_elem_bytes,
     kv_engine_setting_taken, kv_is_fp8, kv_is_k8v4,
     kv_k_row_bytes, kv_row_bytes, kv_setting_taken, kv_v_scale_row_bytes,
@@ -85,18 +85,6 @@ pub fn parse_kv_dtype(s: &str) -> Option<KvDtype> {
     }
 }
 
-/// Whether Direct Qwen3 keeps FP8 values beside BF16 keys with FP8 weights where `--kv-cache` is not
-/// given.
-const FP8_VALUES_UNASKED: bool = true;
-
-/// [`FP8_VALUES_UNASKED`] of a load, `embeds`: one that serves embeddings. Such a load keeps BF16
-/// values: its vectors stay closer to those of BF16 weights, and most texts are short. `experts`: one of
-/// a model that routes experts. It keeps them too: over FP8 values its programs leave the fast one-row
-/// step of a short chat no room.
-pub const fn fp8_values_unasked(embeds: bool, experts: bool) -> bool {
-    FP8_VALUES_UNASKED && !embeds && !experts
-}
-
 /// Parses a `--kv-cache` value of a load that may keep its values in another format than its keys: the
 /// format, and whether BF16 keys go with FP8 values (`bf16-fp8`) or with BF16 ones (`bf16`).
 pub fn parse_kv_cache(s: &str) -> Option<(KvDtype, Option<bool>)> {
@@ -117,7 +105,7 @@ pub fn check_values(fp8_values: Option<bool>, engine: &str) -> Result<(), String
 
 /// The K/V format of a load as its worker is told it. `fp8_values`: what the values of a BF16 cache are,
 /// or what was asked of them ([`parse_kv_cache`]).
-// TODO(rusty-bends-overhaul): `of_word(word(d, asked)) == (d, asked)` for every load a worker takes.
+// TODO(proof #1217): `of_word(word(d, asked)) == (d, asked)` for every load a worker takes.
 pub fn word(d: KvDtype, fp8_values: Option<bool>) -> u8 {
     match (d, fp8_values) {
         (KvDtype::KvFp8, _) => 1,
@@ -438,7 +426,7 @@ impl Kv8Layer {
     /// the norms bound every value (module docs), so nothing is calibrated. `weights` are the
     /// largest magnitudes of the three norms' weights (1 for a norm without weights), `scale` is the
     /// attention scale (a power of two), and heads may be two FP8 vectors wide.
-    // TODO(rusty-bends-overhaul): every |x| <= sqrt(head_dim) max|w| times its multiplier is at most
+    // TODO(proof #1217): every |x| <= sqrt(head_dim) max|w| times its multiplier is at most
     // 240, the format's largest value, so no q, K or V of such a layer is clipped.
     pub fn normed(weights: [f32; 3], head_dim: u64, scale: f32) -> Result<Self, String> {
         if head_dim != KV8_ROW && head_dim != 2 * KV8_ROW {
@@ -453,7 +441,7 @@ impl Kv8Layer {
     /// The same layer for the softmax that counts its scores in octaves (`attn_softmax8 -DTABLE`): q
     /// takes the factor `log2 e / 2`, which keeps it inside the format, so an octave stays a power of
     /// two of a score, and the statistics carry twice the multiplier of V.
-    // TODO(rusty-bends-overhaul): the table's unit and statistic are powers of two, and no q grows.
+    // TODO(proof #1217): the table's unit and statistic are powers of two, and no q grows.
     pub fn octaves(self) -> Self {
         Self { q: self.q * (std::f32::consts::LOG2_E / 2.0), score: 2.0 * self.score, stats: 2.0 * self.v, ..self }
     }
@@ -482,7 +470,7 @@ impl Kv8Layer {
     /// the product of two codes counts [`ROWS_GAIN`] times itself. The scores come in the unit of
     /// the softmax ([`SCORE_UNIT`]), which fixes the product of the two multipliers. That of the
     /// keys is the power of two that leaves both about the same room below the largest code.
-    // TODO(rusty-bends-overhaul): no key and no query of the layer saturates.
+    // TODO(proof #1217): no key and no query of the layer saturates.
     pub fn new_rows(max_qn: f32, max_kn: f32, head_dim: u64) -> Result<Self, String> {
         // |q| <= root max_qn and |K| <= root max_kn, and a score is q K / root
         let root = (head_dim as f32).sqrt();
@@ -568,10 +556,10 @@ mod tests {
         assert_eq!(k_row_bytes(4, 256, KvDtype::KvK8v4), 1024);
         assert_eq!(v_scale_row_bytes(4, 256, KvDtype::KvK8v4), 32);
         // Today's k8v4 acceptance at kernel geometry (256 / 64 / 4096 / 128)
-        assert!(crate::verified::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4096, 128));
-        assert!(!crate::verified::kv_k8v4_pack_ok(255, K8V4_GROUP_SIZE, 4096, 128));
-        assert!(!crate::verified::kv_k8v4_pack_ok(256, 60, 4096, 128));
-        assert!(!crate::verified::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4000, 128));
+        assert!(crate::decisions::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4096, 128));
+        assert!(!crate::decisions::kv_k8v4_pack_ok(255, K8V4_GROUP_SIZE, 4096, 128));
+        assert!(!crate::decisions::kv_k8v4_pack_ok(256, 60, 4096, 128));
+        assert!(!crate::decisions::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4000, 128));
         assert!(check_setting_taken(false, KvDtype::KvK8v4, "Gemma 4").is_err());
         assert!(check_setting_taken(true, KvDtype::KvK8v4, "Qwen3.5").is_ok());
         assert!(check_engine_setting_taken(false, false, KvDtype::KvBf16, "Gemma 4").is_ok());

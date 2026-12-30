@@ -1,3 +1,4 @@
+// Which drafting methods the page offers, and what a request asks for.
 import { methodInfo } from './stats.js';
 
 // The method id of a request that runs without speculation: the plain K=0 decode, which every speculative run is exact to.

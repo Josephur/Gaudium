@@ -1,3 +1,5 @@
+//! Tests of the host-RAM store of kept prompts.
+
 use super::*;
 
 const MIB: u64 = 1 << 20;
@@ -589,7 +591,7 @@ fn room_arithmetic_matches_exact_sums_at_every_size() {
                     "spares_return({x}, {y}, {z})"
                 );
                 let fits = w(x) + w(y) <= w(z);
-                let fit = crate::verified::hc_budget_fits(x, y, z);
+                let fit = crate::decisions::hc_budget_fits(x, y, z);
                 assert_eq!(fit, fits, "budget_fits({x}, {y}, {z})");
             }
         }
@@ -702,7 +704,7 @@ fn the_budget_is_checked_against_what_the_host_can_give() {
     let d = resolve_budget(None, ring, &mem).unwrap().0;
     assert!(d <= 40 * gib);
     assert_eq!(d, (40 * gib - ring) / 4);
-    assert_eq!(crate::verified::hc_default_share(), 4);
+    assert_eq!(crate::decisions::hc_default_share(), 4);
 }
 
 #[test]
@@ -732,8 +734,8 @@ fn a_limit_that_cannot_be_read_takes_no_default_budget() {
         (40 * gib - beside) / 4
     );
     // today's rule in one line
-    assert!(crate::verified::hc_default_allowed(true));
-    assert!(!crate::verified::hc_default_allowed(false));
+    assert!(crate::decisions::hc_default_allowed(true));
+    assert!(!crate::decisions::hc_default_allowed(false));
 }
 
 #[test]
@@ -872,7 +874,7 @@ fn a_limit_that_stops_being_readable_stops_the_growth_of_an_unnamed_budget() {
     assert!(save(&mut c, &prompt(3 * 512 + 50, 3), 3, &[3]).is_some());
     assert_eq!(c.stats().entries, 2);
     // today's rule in one place
-    use crate::verified::hc_host_counted as counted;
+    use crate::decisions::hc_host_counted as counted;
     assert_eq!((counted(true, false, 7), counted(false, true, 7)), (7, 7));
     assert_eq!(counted(false, false, 7), 0);
 }
@@ -929,8 +931,8 @@ fn digests_tell_configurations_apart() {
 #[test]
 fn hc_room_does_not_overflow_when_host_avail_is_u64_max() {
     assert_eq!(
-        crate::verified::hc_room(1024, u64::MAX, 4096),
-        crate::verified::HcRoom::HcFits
+        crate::decisions::hc_room(1024, u64::MAX, 4096),
+        crate::decisions::HcRoom::HcFits
     );
 }
 

@@ -497,7 +497,7 @@ pub(crate) fn rows(s: Span, el: Element, c: u32, rows: u32, pitch: u32) -> Resul
 
 /// An index space over `grid` (one or two axes) in equal boxes, at most one per core, split so
 /// that the largest box is as small as it can be.
-// TODO(rusty-bends-overhaul): the boxes cover the grid and there are at most CORES of them.
+// TODO(proof #1217): the boxes cover the grid and there are at most CORES of them.
 pub(crate) fn space(grid: [u32; 2]) -> IndexSpace {
     let [a, b] = [grid[0].max(1), grid[1].max(1)];
     let (mut best, mut size) = ([a, b], u64::MAX);
@@ -553,7 +553,7 @@ fn grid(sp: &IndexSpace, g: [u32; 2]) -> bool {
     sp.base == [0; 5] && sp.grid == [g[0], g[1], 1, 1, 1]
 }
 
-// TODO(rusty-bends-overhaul): an FP8 producer reads slots below 64 of a table of 64 factors and
+// TODO(proof #1217): an FP8 producer reads slots below 64 of a table of 64 factors and
 // stores whole 256-channel vectors.
 /// The operands of an FP8 producer without its scale table (at `at`), when the table and the
 /// slots are in range and the rows are whole vectors.
@@ -601,7 +601,7 @@ fn resnorms8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<()
 
 /// The operands of a kernel with FP8 K/V without the layer's K/V scale table (at `at`), when the
 /// table is whole and no output touches it.
-// TODO(rusty-bends-overhaul): the FP8 kernels read entries below 18 of a table of 32 and write what
+// TODO(proof #1217): the FP8 kernels read entries below 18 of a table of 32 and write what
 // their bf16 builds write, at one byte an element.
 fn untabled(t: &[Tensor], at: usize) -> std::result::Result<Vec<Tensor>, PacketError> {
     let table = t.get(at).ok_or(PacketError::Job)?;
@@ -611,7 +611,7 @@ fn untabled(t: &[Tensor], at: usize) -> std::result::Result<Vec<Tensor>, PacketE
 
 /// `t` with operand `at`, whose rows lie in halves of 256 channels (each a batch), as the rows of
 /// `dh` channels it has the bytes of.
-// TODO(rusty-bends-overhaul): half j of batch b is batch dh / 256 b + j, so the halves take the bytes
+// TODO(proof #1217): half j of batch b is batch dh / 256 b + j, so the halves take the bytes
 // of the whole rows, each once.
 fn joined(mut t: Vec<Tensor>, at: usize, dh: u32) -> std::result::Result<Vec<Tensor>, PacketError> {
     let [half, rows, batches, ..] = t.get(at).ok_or(PacketError::Job)?.size;
@@ -635,7 +635,7 @@ fn qprep_kv8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<()
     qprep(&untabled(t, 5)?, s, sp)
 }
 
-// TODO(rusty-bends-overhaul): ga_halves writes every byte of y once, 64 rows a point.
+// TODO(proof #1217): ga_halves writes every byte of y once, 64 rows a point.
 /// Whole rows `{256 h, c, b}` and their halves `{256, c, h b}`.
 fn halves(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([x, _], [h]) = (t, s) else { return Err(PacketError::Job) };
@@ -656,7 +656,7 @@ fn core8_8_half(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result
 
 /// The shared FP8 softmax with whole heads in each launch, whole chunks of keys, and an offset that
 /// is 0, or -1 for the one row that does not see its own position.
-// TODO(rusty-bends-overhaul): row r sees the keys below cursor + coff + r % T + 1, and all of them
+// TODO(proof #1217): row r sees the keys below cursor + coff + r % T + 1, and all of them
 // lie in the chunks from pbase on or before it.
 fn soft_chunk_kv8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([c, r, ..], [st, _, coff, pbase]) = (t.first().ok_or(PacketError::Job)?.size, s) else { return Err(PacketError::Job) };
@@ -668,9 +668,9 @@ fn heads(dh: u32) -> bool {
     dh == 256 || dh == 512
 }
 
-// TODO(rusty-bends-overhaul): ga_rmsnorm reads row p < P of x {C, P} and w {C} and writes row p
+// TODO(proof #1217): ga_rmsnorm reads row p < P of x {C, P} and w {C} and writes row p
 // of y; C is a multiple of 128.
-// TODO(rusty-bends-overhaul): the norm reads and writes `p` dense rows of `c` padded channels and
+// TODO(proof #1217): the norm reads and writes `p` dense rows of `c` padded channels and
 // `n <= c` weights; the stores stay inside its output rows.
 /// Dense rows of `c` padded channels in and out, a weight of the `n` real ones.
 fn norm(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -702,7 +702,7 @@ fn front(q: &Tensor, k: &Tensor, qn: &Tensor, rc: &Tensor, raw: bool) -> Option<
 }
 
 /// The scalars and outputs of a front end with geometry `g` and `ins` inputs before `qb`.
-// TODO(rusty-bends-overhaul): ga_prep writes qb {dh, gq T, nkv nch} whole and one row per
+// TODO(proof #1217): ga_prep writes qb {dh, gq T, nkv nch} whole and one row per
 // position into the caches: slot pos & (C - 1) of a ring (C a power of two), or row pos % C of
 // batch (pos / C) nkv + g of a chunk-major cache; the host keeps cursor + coff + T within the
 // cache's chunks.
@@ -754,7 +754,7 @@ fn prepv(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
     ok(t.len() == 11 && s.last() == Some(&1) && prep_common(t, s, sp, t.get(2), true))
 }
 
-// TODO(rusty-bends-overhaul): ga_kv writes slot (cursor + coff + t) & (C - 1) of the rings {dh, C, nkv} for the
+// TODO(proof #1217): ga_kv writes slot (cursor + coff + t) & (C - 1) of the rings {dh, C, nkv} for the
 // rows t < T <= C of k and v {nkv dh, T}, and no other byte.
 fn context_kv(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([k, v, kn, rc, rs, cur, kc, vc], &[st, coff, s_c, s_nkv, s_nv, s_rv, ring]) = (t, s) else { return Err(PacketError::Job) };
@@ -779,7 +779,7 @@ fn context_kv(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(
         && grid(sp, [nkv, 1]))
 }
 
-// TODO(rusty-bends-overhaul): ga_qprep writes qb {dh, gq T, nkv nch} whole from q {nh dh, T}.
+// TODO(proof #1217): ga_qprep writes qb {dh, gq T, nkv nch} whole from q {nh dh, T}.
 fn qprep(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     if t.len() != 6 {
         return Err(PacketError::Job);
@@ -815,7 +815,7 @@ fn qprep(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
         && grid(sp, [nh, 1]))
 }
 
-// TODO(rusty-bends-overhaul): ga_softmax_ring writes every slot of P {RING, R, G} and every
+// TODO(proof #1217): ga_softmax_ring writes every slot of P {RING, R, G} and every
 // row's statistics; RING is a power of two, a multiple of 256, at most 4096. Every slot a row sees lies in
 // the pieces its box reads, in ascending order, and every other slot adds 0 to the row's sums.
 fn soft_ring(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -849,7 +849,7 @@ fn ring_softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> bool {
         && grid(sp, [r * g, 1])
 }
 
-// TODO(rusty-bends-overhaul): attn_softmax_chunk writes every column of P {C, R, B} and every
+// TODO(proof #1217): attn_softmax_chunk writes every column of P {C, R, B} and every
 // (row, batch) statistic, one point per (row, batch); C is a multiple of 512 up to 4096, B a
 // multiple of nch, and batch b holds the keys from pbase + (b / (B / nch)) C.
 fn soft_chunk(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -874,7 +874,7 @@ fn soft_chunk(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(
         && grid(sp, [r, b]))
 }
 
-// TODO(rusty-bends-overhaul): ga_core reads nch chunk-major partials and statistics of each
+// TODO(proof #1217): ga_core reads nch chunk-major partials and statistics of each
 // (row hl T + t, group g) and writes channels [dh h, dh (h + 1)) of row t of core {dh gq G, T},
 // h = gq g + hl: every head of every row once.
 fn core(t: &[Tensor], s: &[u32], sp: &IndexSpace, dh: u32) -> std::result::Result<(), PacketError> {
@@ -896,7 +896,7 @@ fn core2(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
     core(t, s, sp, 128)
 }
 
-// TODO(rusty-bends-overhaul): mg_swiglu maps every 256-element block of g, u {F, T} once into a row as wide.
+// TODO(proof #1217): mg_swiglu maps every 256-element block of g, u {F, T} once into a row as wide.
 fn swiglu(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     ok(s == [0])?;
     gelu(t, &[], sp)
@@ -960,7 +960,7 @@ fn core8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
     core(t, s, sp, 512)
 }
 
-// TODO(rusty-bends-overhaul): ga_resnorm reads row p < P of x, res {C, P} and the weights {N},
+// TODO(proof #1217): ga_resnorm reads row p < P of x, res {C, P} and the weights {N},
 // keeps the row's N <= 6144 sums in its 48 local vectors and writes row p of sum and y whole.
 /// `x, w1, res, (ls), w2 -> sum, y`: dense rows of `c` padded channels, weights of the `n` real.
 fn resnorm_common(t: &[Tensor], s: &[u32], sp: &IndexSpace, scaled: bool) -> bool {
@@ -987,7 +987,7 @@ fn resnorms(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(),
     ok(resnorm_common(t, s, sp, true))
 }
 
-// TODO(rusty-bends-overhaul): ga_gelu maps every 256-element block of g, u {F, T} once.
+// TODO(proof #1217): ga_gelu maps every 256-element block of g, u {F, T} once.
 fn gelu(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [f, n, ..] = t.first().ok_or(PacketError::Job)?.size;
     ok(t.len() == 3
@@ -998,7 +998,7 @@ fn gelu(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pac
         && grid(sp, [f / 256, n]))
 }
 
-// TODO(rusty-bends-overhaul): ga_softcap maps every 256-element block of x {V, T} once.
+// TODO(proof #1217): ga_softcap maps every 256-element block of x {V, T} once.
 fn softcap(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [v, n, ..] = t.first().ok_or(PacketError::Job)?.size;
     ok(t.len() == 2
@@ -1009,7 +1009,7 @@ fn softcap(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), 
         && grid(sp, [v / 256, n]))
 }
 
-// TODO(rusty-bends-overhaul): ga_softcap_ban writes what ga_softcap writes, and masks only ids of
+// TODO(proof #1217): ga_softcap_ban writes what ga_softcap writes, and masks only ids of
 // its runs, each at most BAN_MAX ids inside the row.
 fn softcap_ban(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let (Some((cap, runs)), Some(x)) = (s.split_first(), t.first()) else { return Err(PacketError::Job) };
@@ -1018,7 +1018,7 @@ fn softcap_ban(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<
     ok(runs.len() == BAN_RUNS && rest.is_empty() && runs.iter().all(|&[first, n]| n <= BAN_MAX && first.checked_add(n).is_some_and(|end| end <= x.size[0])))
 }
 
-// TODO(rusty-bends-overhaul): ga_argmax scans column t < T of x {V, T}, V < 2^24, and writes
+// TODO(proof #1217): ga_argmax scans column t < T of x {V, T}, V < 2^24, and writes
 // idx[t] (the lowest index achieving the finite maximum, or 0 if any element in 0..V is non-finite).
 fn argmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [v, n, ..] = t.first().ok_or(PacketError::Job)?.size;
@@ -1032,7 +1032,7 @@ fn argmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), P
         && grid(sp, [n, 1]))
 }
 
-// TODO(rusty-bends-overhaul): direct_chscale owns one 128-channel interval of x, y {C, T} per
+// TODO(proof #1217): direct_chscale owns one 128-channel interval of x, y {C, T} per
 // point and reads s {C}.
 fn chscale(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [c, n, ..] = t.first().ok_or(PacketError::Job)?.size;
@@ -1046,7 +1046,7 @@ fn chscale(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), 
         && grid(sp, [c / 128, 1]))
 }
 
-// TODO(rusty-bends-overhaul): direct_df_embed writes row r < T of rows {C, T} from row ids[r]
+// TODO(proof #1217): direct_df_embed writes row r < T of rows {C, T} from row ids[r]
 // of table {C, V}, or zeros for an id outside the table.
 fn embed(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [c, v, ..] = t.first().ok_or(PacketError::Job)?.size;
@@ -1061,7 +1061,7 @@ fn embed(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
         && grid(sp, [n, 1]))
 }
 
-// TODO(rusty-bends-overhaul): ga_ple writes row t < T of layer l < L of out {D, T, L} once, from
+// TODO(proof #1217): ga_ple writes row t < T of layer l < L of out {D, T, L} once, from
 // block l of row t of proj {D L, T} and of row ids[t] of the table, whose halves {D L, V0} and
 // {D L, V1} follow each other; an id outside the table loads nothing of it.
 fn ple(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {

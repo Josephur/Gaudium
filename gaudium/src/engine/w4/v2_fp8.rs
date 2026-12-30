@@ -1,3 +1,5 @@
+//! Converts 4-bit experts to the compacted FP8 form of the second expert path.
+
 use super::live::{v2_w2_chunks_shift, V2_MAX_RELU2_DIM};
 use super::{extract_mxfp4_nibble, mxfp4_value_f32, NibbleOrder};
 use super::live::{build_interleaved_blk_masks, interleaved_blk_has_nz, v2_row_base_exp, INTERLEAVED_FULL_NZ_MASK};
@@ -49,7 +51,7 @@ pub struct V2Fp8ExpertPacked {
 impl V2Fp8ExpertPacked {
     /// Materialize the exact BLayout::Kn bytes the two V2 unpack kernels would
     /// write. The separate R1, R2 and FP32 overflow tables are shared unchanged.
-    // TODO(rusty-bends-overhaul): both outputs have l_pad*d_lat bytes, including zero padding and zero residual positions.
+    // TODO(proof #1217): both outputs have l_pad*d_lat bytes, including zero padding and zero residual positions.
     pub(crate) fn expand_kn(&self) -> Result<(Vec<u8>, Vec<u8>), String> {
         let lat = self.w2_r2_scale.len();
         let pad = self.l_pad as usize;
@@ -100,7 +102,7 @@ impl V2Fp8ExpertPacked {
 /// Packs one MXFP4 expert's living channels into V2 Pass 4b's 3-VPU-op FP8-143 format using
 /// pre-scanned `live_j` (strictly ascending indices in `0..d_exp`). Refuses reserved NaN scale
 /// 255, `l_pad > 8192`, or any `w1` non-zero block with scale span `> 10` octaves.
-// TODO(rusty-bends-overhaul): every surviving (code, dist_shift) has dist_shift in 0..=80 so
+// TODO(proof #1217): every surviving (code, dist_shift) has dist_shift in 0..=80 so
 // v_u8_sub_b(lut[code], dist_shift, SW_SAT) stays strictly inside normal FP8-143 exponents [1..14]
 // and reconstructs exact `E2M1 * 2^(s - 127)` for all 16 codes; every >10-octave non-zero w2 block
 // is preserved losslessly in `w2_ovf_by_c128` (0 original weights altered).
@@ -194,7 +196,7 @@ pub fn pack_mxfp4_v2_fp8_expert(
     // 1. Pack 4-aligned living w1 rows [256, rb1, tiles_w1], dist_shift [256, rs1, tiles_w1], R1 [256, tiles_w1].
     //    Write directly into tiled `w1_codes_fp8` (zero transient `l_pad * d_lat` allocation);
     //    blocks with `!blk_nz[b]` are skipped so all-zero blocks (including `-0.0` nibbles) stay 0.
-    // TODO(rusty-bends-overhaul): direct w1 packing writes the exact bit layout of tiled pairs `(2*i, 2*i+1)`
+    // TODO(proof #1217): direct w1 packing writes the exact bit layout of tiled pairs `(2*i, 2*i+1)`
     // with zero-block nibbles cleared to 0, identical to two-pass packing via `row_codes`.
     let mut w1_codes_fp8 = vec![0u8; 256 * rb1 * tiles_w1];
     let mut w1_dshifts = vec![0xFFu8; 256 * rs1 * tiles_w1];
@@ -364,7 +366,7 @@ pub fn pack_mxfp4_v2_fp8_expert(
     // L1-tiled row-major transpose into `w2_codes_live`: keeps both source rows (`row_even`/`row_odd`)
     // and destination 64-pair tile (`64 * 256 = 16 KiB`) hot in L1 cache while preserving exact
     // byte-for-byte layout and overflow zeroing.
-    // TODO(rusty-bends-overhaul): tiled row-major w2 pack writes every (tq, kp, i) entry identically
+    // TODO(proof #1217): tiled row-major w2 pack writes every (tq, kp, i) entry identically
     // to column-major nibble extraction, zeroing any block marked in `is_ovf`.
     const KP_TILE: usize = 64;
     let n_kp = l_live4 / 2;

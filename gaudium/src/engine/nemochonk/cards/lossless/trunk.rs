@@ -1,3 +1,5 @@
+//! The list of the compressed matrices of a stage, and where each lies.
+//!
 //! One ordered manifest for admission, cache preparation, resident spans and logical B views.
 use super::super::stage_loader::*;
 use super::*;
@@ -16,7 +18,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    // TODO(rusty-bends-overhaul): source slices concatenate in checkpoint order, followed by exactly the admitted zero padding.
+    // TODO(proof #1217): source slices concatenate in checkpoint order, followed by exactly the admitted zero padding.
     pub(in crate::engine::nemochonk::cards) fn raw_parts(
         &self,
         mut emit: impl FnMut(&TensorSpec, SpanSlice) -> Result<(), String>,
@@ -55,7 +57,7 @@ impl Layout<'_> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a logical B span starts at its physical slab, with identical full K and exactly the admitted padded N.
+    // TODO(proof #1217): a logical B span starts at its physical slab, with identical full K and exactly the admitted padded N.
     fn matrix(&mut self, dst: &mut SpanSlice, sources: &[&LinearWeightSpec], part: usize) -> Result<(), String> {
         let mut tensor = sources[0].weight.clone();
         let (_, k) = dimensions(&tensor)?;
@@ -123,7 +125,7 @@ fn layout<'a>(spec: &'a NemoChonkSpec, base: u64, logical: bool, speed: bool, en
     }
 }
 
-// TODO(rusty-bends-overhaul): only physical sizes advance the arena cursor. Expanded views exist only while lowering a checked plan.
+// TODO(proof #1217): only physical sizes advance the arena cursor. Expanded views exist only while lowering a checked plan.
 pub(in crate::engine::nemochonk::cards) fn block(
     spec: &NemoChonkSpec,
     b: &BlockSpec,
@@ -313,7 +315,7 @@ pub(in crate::engine::nemochonk::cards) fn workspace(spec: &NemoChonkSpec) -> Re
         }
     }
     let mut bytes = max.checked_mul(2048).ok_or("trunk workspace overflow")?;
-    // TODO(rusty-bends-overhaul): disjoint row joins for every multi-tile matrix in a prompt block, through the maximum admitted tile.
+    // TODO(proof #1217): disjoint row joins for every multi-tile matrix in a prompt block, through the maximum admitted tile.
     for b in &spec.blocks {
         let mut entries = vec![];
         block(
@@ -352,7 +354,7 @@ pub(super) fn size(spec: &NemoChonkSpec, t: &TensorSpec) -> Result<Option<(u64, 
         .ok_or_else(|| format!("unindexed LBF16 matrix {}", t.name))
 }
 
-// TODO(rusty-bends-overhaul): each aligned table has one slot even when empty. Only real pairs contribute to traffic.
+// TODO(proof #1217): each aligned table has one slot even when empty. Only real pairs contribute to traffic.
 pub(super) fn measure(t: &TensorSpec, data: &[u8], head: bool) -> Result<(u64, u64), String> {
     let (n, k) = dimensions(t)?;
     let tile = tile_width(n, k, head)? as usize * k as usize * 2;
@@ -387,7 +389,7 @@ fn scan(spec: &NemoChonkSpec, dir: &Path) -> Result<BTreeMap<String, (u64, u64)>
     )
 }
 
-// TODO(rusty-bends-overhaul): retain expanding FFNs and charge the optional speed policy against the same audited bytes.
+// TODO(proof #1217): retain expanding FFNs and charge the optional speed policy against the same audited bytes.
 pub(in crate::engine::nemochonk::cards) fn raw_ffn(spec: &NemoChonkSpec, speed: bool) -> Result<policy::Selection, String> {
     let mut raw = [0u128; 2];
     if let Some(dir) = &spec.checkpoint_dir {
@@ -419,7 +421,7 @@ pub(in crate::engine::nemochonk::cards) fn raw_ffn(spec: &NemoChonkSpec, speed: 
     Ok(policy::Selection { ffn: raw, speed })
 }
 
-// TODO(rusty-bends-overhaul): replace each slab once by its active reads, retaining the uncompressed router and index scores.
+// TODO(proof #1217): replace each slab once by its active reads, retaining the uncompressed router and index scores.
 pub(in crate::engine::nemochonk::cards) fn reads(
     spec: &NemoChonkSpec,
     b: &BlockSpec,

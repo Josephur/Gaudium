@@ -1,3 +1,5 @@
+//! Orders a planned writing program and compiles it on a live session.
+
 use super::exact::BF16_JOIN_ENV;
 use super::super::stage_loader::StageFormats;
 use super::helpers::WritingPart;
@@ -76,7 +78,7 @@ impl StageOrder {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a pipe request requires joined exact experts and an actual packed trunk before any worker opens.
+    // TODO(proof #1217): a pipe request requires joined exact experts and an actual packed trunk before any worker opens.
     pub(in crate::engine::nemochonk::cards) fn require_packed(self, packed: bool) -> Result<Self, String> {
         if self == Self::Lbf16Pipe && !packed {
             return Err(format!("{STAGE_ORDER_ENV}=lbf16-pipe requires GAUDIUM_NEMO_LBF16_TRUNK=1 or speed"));
@@ -84,7 +86,7 @@ impl StageOrder {
         Ok(self)
     }
 
-    // TODO(rusty-bends-overhaul): the coordinator, admission and worker agree on joined BF16 before any burst issue.
+    // TODO(proof #1217): the coordinator, admission and worker agree on joined BF16 before any burst issue.
     pub(in crate::engine::nemochonk::cards) fn resolve(value: Option<&str>, joined: bool, formats: &StageFormats) -> Result<Self, String> {
         let order = Self::parse(value, joined || formats.v2_experts)?.require_packed(formats.lbf16_trunk)?;
         if order == Self::Bf16Burst && (!joined || !formats.exact_weights()) {
@@ -94,7 +96,7 @@ impl StageOrder {
     }
 
     /// The order of a load that names none: joined pure BF16 experts issue ready products together.
-    // TODO(rusty-bends-overhaul): only a load whose experts all join and whose weights are plain BF16 leaves its order here.
+    // TODO(proof #1217): only a load whose experts all join and whose weights are plain BF16 leaves its order here.
     pub(in crate::engine::nemochonk::cards) fn or_automatic(self, joined: bool, automatic: bool, formats: &StageFormats) -> Self {
         if self == Self::Listed && joined && automatic && formats.exact_weights() && !formats.lbf16_trunk {
             Self::Bf16Burst
@@ -137,13 +139,13 @@ impl StageOrder {
 
     /// The order of one program. Short prompt pieces are compiled by the same function as writing
     /// steps; they and steps with routed exact experts keep the order they were qualified in.
-    // TODO(rusty-bends-overhaul): only a writing program with V2 or joined exact experts is ever reordered.
+    // TODO(proof #1217): only a writing program with V2 or joined exact experts is ever reordered.
     pub(in crate::engine::nemochonk::cards) fn of_program(self, class: ExpertClass, experts_inside: bool) -> Self {
         if class == ExpertClass::Writing && experts_inside { self } else { Self::Listed }
     }
 
     /// The drafter's programs follow the burst orders. The older orders were qualified with listed drafts.
-    // TODO(rusty-bends-overhaul): a burst order changes only places in the wired prime and draft programs, no step or edge.
+    // TODO(proof #1217): a burst order changes only places in the wired prime and draft programs, no step or edge.
     pub(in crate::engine::nemochonk::cards) fn for_mtp(self) -> Self {
         match self {
             Self::PolishBurst | Self::PolishShortCover | Self::PolishV2Gentle

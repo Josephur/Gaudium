@@ -14,7 +14,7 @@ pub enum DensePrecision {
 }
 
 /// Aligns `n` up to a Gaudi 2 128-byte cache line with overflow checking.
-// TODO(rusty-bends-overhaul): aligned_cl(n) >= n, aligned_cl(n) % CACHE_LINE == 0, no overflow.
+// TODO(proof #1217): aligned_cl(n) >= n, aligned_cl(n) % CACHE_LINE == 0, no overflow.
 #[inline]
 pub(crate) fn aligned_cl(n: u64) -> Result<u64, String> {
     let rem = n % CACHE_LINE;
@@ -38,7 +38,7 @@ impl LayoutCursor {
     }
 
     /// Reserves `bytes` at the next 128-byte-aligned offset and returns `(offset, bytes)`.
-    // TODO(rusty-bends-overhaul): returned ranges [offset, offset + bytes) are pairwise disjoint,
+    // TODO(proof #1217): returned ranges [offset, offset + bytes) are pairwise disjoint,
     // 128-byte aligned, and strictly below `self.used`.
     pub(crate) fn alloc(&mut self, bytes: u64) -> Result<(u64, u64), String> {
         let start = aligned_cl(self.used)?;
@@ -76,7 +76,7 @@ impl SpanSlice {
 /// Gaudi 2 scale from the stored row ceiling bumped up at most 1 power-of-two step if `amax_row`
 /// falls in `(240, 448] * stored_max_q` (because Gaudi 2 `fp8_143` peaks at 240.0 vs E4M3FN 448.0).
 /// Guarantees zero clipping and exact BF16 representation of every scale.
-// TODO(rusty-bends-overhaul): every emitted scale is a finite power of two >= MIN_WEIGHT_SCALE
+// TODO(proof #1217): every emitted scale is a finite power of two >= MIN_WEIGHT_SCALE
 // (or 1.0 for near-zero rows), no fp8 code is NaN/Inf, and |W[r,c] / s_w[r]| <= 240.0.
 pub fn pack_bf16_to_fp8_with_qscale(
     w_bf16_bytes: &[u8],
@@ -176,7 +176,7 @@ pub fn pack_bf16_to_fp8_with_qscale(
 /// buffers (`out_w8`, `out_scales_le`), 100% bit-identical to [`pack_bf16_to_fp8_with_qscale`] with
 /// `qscale_f32_bytes = None`. Enables zero-copy streaming `direct_load::Pool::pack` uploads for
 /// multi-gigabyte matrices such as `output.weight`.
-// TODO(rusty-bends-overhaul): every row is checked finite, output lengths match out_rows * in_cols
+// TODO(proof #1217): every row is checked finite, output lengths match out_rows * in_cols
 // and out_rows * 2, every scale is a finite power of two >= MIN_WEIGHT_SCALE (or 1.0 for near-zero
 // rows), and |W[r, c] / s_w[r]| <= 240.0.
 pub fn pack_bf16_rows_fp8_into(

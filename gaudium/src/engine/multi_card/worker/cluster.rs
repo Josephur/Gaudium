@@ -1,3 +1,5 @@
+//! The coordinator of a model on several cards: it owns their workers and sends each its commands.
+
 use super::super::describe::{LaneStepSlice, TileArgs};
 use super::super::telemetry::cluster_reporter;
 use super::super::transport::{HopTiming, ShmRingMapping};
@@ -66,7 +68,7 @@ impl CardCluster {
     /// Starts a cluster from already-spawned `(spec, sock, handle)` triples, runs the `Open` ->
     /// `Ready` handshake across all `N` workers, and guarantees full clean teardown if ANY worker
     /// fails to start.
-    // TODO(rusty-bends-overhaul): if startup fails on any rank k, every already-started rank drains
+    // TODO(proof #1217): if startup fails on any rank k, every already-started rank drains
     // and exits cleanly before `start_with` returns Err.
     pub fn start_with(
         mut launched: Vec<(WorkerOpenSpec, UnixStream, WorkerHandle)>,
@@ -164,7 +166,7 @@ impl CardCluster {
     }
 
     /// Fails immediately if any subprocess worker has already announced a fault/panic or exited.
-    // TODO(rusty-bends-overhaul): a worker that faulted or exited while idle never receives a new
+    // TODO(proof #1217): a worker that faulted or exited while idle never receives a new
     // command; the cluster transitions to failed/closed before returning an error.
     pub(crate) fn check_peers(&self) -> Result<(), String> {
         for m in &self.members {
@@ -636,7 +638,7 @@ impl CardCluster {
 
     /// Aborts all inter-card rings, instructs ALL `N` workers to drain and close concurrently,
     /// and waits for every worker to exit cleanly. Idempotent.
-    // TODO(rusty-bends-overhaul): after close_all returns, every worker has exited or been handed
+    // TODO(proof #1217): after close_all returns, every worker has exited or been handed
     // to direct_left teardown tracking; no card is left open silently.
     pub fn close_all(&mut self) -> Result<(), String> {
         if self.closed.swap(true, Ordering::AcqRel) {

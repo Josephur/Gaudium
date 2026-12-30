@@ -13,7 +13,7 @@
 //! trust for any other site.
 //!
 //! Which files a run writes, and how long the server certificate is valid, are decided by the
-//! verified core (`verified/tls_cert.bend`, through [`crate::core::cert`]). Keys are EC P-256,
+//! decision crate (`gaudium/decisions/src/tls_cert.rs`, through [`crate::core::cert`]). Keys are EC P-256,
 //! signatures SHA-256. Everything is made by the system's OpenSSL 3 (`libcrypto.so.3`), loaded at
 //! run time like the TLS code of [`crate::tls`]; the binary links no TLS library. The library
 //! writes the key files itself, into files this code created with mode 0600: no key material

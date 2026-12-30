@@ -3,7 +3,7 @@
 use super::*;
 
 /// Expands packed little-endian BF16 bytes into exact little-endian F32 bytes (`bits << 16`).
-// TODO(rusty-bends-overhaul): output length is exactly 2 * raw.len() and preserves every finite/NaN value.
+// TODO(proof #1217): output length is exactly 2 * raw.len() and preserves every finite/NaN value.
 pub(crate) fn widen_bf16_to_f32_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
     if raw.len() % 2 != 0 {
         return Err(format!("BF16 payload byte length {} is odd", raw.len()));

@@ -1,18 +1,18 @@
-//! Rust Shell wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing,
+//! Wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing,
 //! and DPB/frame slot pool accounting.
 //!
 //! All split math, conservation, HBM-margin precedence, codec/bounds routing, and slot
-//! pool invariants delegate directly to the build-time verified Bend 2 core (`verified/vdec.bend`).
+//! pool invariants delegate directly to the decision crate (`gaudium/decisions/src/vdec.rs`).
 
 use std::fmt;
 
-use crate::verified::{
+use crate::decisions::{
     vdec_codec_hw_supported, vdec_dim_aligned, vdec_dims_ok, vdec_is_hw, vdec_mode_allows_hw,
     vdec_plan_hbm, vdec_plan_host, vdec_plan_pool, vdec_plan_total, vdec_route,
     vdec_slot_acquire, vdec_slot_allocated, vdec_slot_can_acquire, vdec_slot_can_release,
     vdec_slot_free, vdec_slot_init, vdec_slot_release, vdec_slot_total, VdecSlotPool,
 };
-pub use crate::verified::{VdecCodec, VdecMode, VdecPoolPlan, VdecRoute};
+pub use crate::decisions::{VdecCodec, VdecMode, VdecPoolPlan, VdecRoute};
 
 /// Default alignment for split VDEC HBM + host-mapped buffers: 4 KiB page size
 /// (also a multiple of the 128-byte linear alignment required by hardware VDEC).
@@ -55,7 +55,7 @@ pub fn plan_vdec_pool(
 }
 
 /// Codec-specific hardware dimension bounds (kept as tunable Rust parameters, not pinned
-/// in sealed Bend laws).
+/// in the decision crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VdecDimBounds {
     pub min_w: u64,
@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(tight.host_bytes % VDEC_POOL_ALIGN_BYTES, 0);
         assert_eq!(tight.total_bytes, GIB);
 
-        // Overflow near u64::MAX returns Err cleanly via `# rusty-bends: total`.
+        // Overflow near u64::MAX returns Err cleanly.
         assert!(plan_vdec_pool(u64::MAX, 5000, GIB, VDEC_POOL_ALIGN_BYTES).is_err());
     }
 

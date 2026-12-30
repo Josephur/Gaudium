@@ -1,6 +1,6 @@
 //! Offline Qwen4 prompt creation, token decoding and server parser replay.
 //! The JSON-lines interface has no generation, networking or tool dispatch.
-pub use gaudium::{core, json, verified};
+pub use gaudium::{core, decisions, json};
 
 // Use the current checkout's private parser without making an engine API public.
 #[allow(dead_code)]

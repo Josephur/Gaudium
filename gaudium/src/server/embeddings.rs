@@ -10,7 +10,7 @@ use crate::engine::embed::format_embeddings_json;
 use crate::engine::EmbedOpts;
 use crate::json::JsonValue;
 use crate::model_spec::PoolingType;
-use crate::verified::SessionMove;
+use crate::decisions::SessionMove;
 
 use super::conn::{Conn, CLIENT_CHECK};
 use super::readout::jq;
@@ -79,7 +79,7 @@ impl EmbedHub {
 
     /// Notes that `jobs` requests of model `idx` get their answers now. Several clients that send text after
     /// text would else never share a tile again: the first one back would take the card alone.
-    // TODO(rusty-bends-overhaul): a request waits for others only behind the answer to another client, and
+    // TODO(proof #1217): a request waits for others only behind the answer to another client, and
     // never past CLIENTS_RETURN from that answer.
     pub fn answered(&self, idx: usize, jobs: usize) {
         let mut g = self.mu.lock().unwrap();
@@ -170,7 +170,7 @@ impl EmbedHub {
     /// Dequeues the oldest active job and coalesces compatible non-cancelled jobs up to
     /// `max_tokens` rows of a tile when the front job fits within the packed bucket limit. A job with images is
     /// a batch of its own.
-    // TODO(rusty-bends-overhaul): a batch that holds an image holds one job.
+    // TODO(proof #1217): a batch that holds an image holds one job.
     pub fn take_batch(&self, idx: usize, max_tokens: usize) -> Vec<EmbedJob> {
         let mut cancelled = Vec::new();
         let mut batch = Vec::new();

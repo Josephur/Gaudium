@@ -1,9 +1,9 @@
-//! Rust Shell wrappers for HBM pre-allocation planning & 5-category byte-exact ledger accounting.
+//! Wrappers for HBM pre-allocation planning & 5-category byte-exact ledger accounting.
 //!
 //! All usable-capacity clamping, fit/shortfall partitioning, ledger conservation, and
-//! context-over-prefix-slot priority rules delegate to `verified/hbm_budget.bend`.
+//! context-over-prefix-slot priority rules delegate to `gaudium/decisions/src/hbm_budget.rs`.
 
-use crate::verified::{
+use crate::decisions::{
     hbm_check_fit, hbm_fit_ok, hbm_fit_reconstruct_lhs, hbm_fit_reconstruct_rhs,
     hbm_grant_prefix_slots, hbm_ledger_add, hbm_ledger_empty, hbm_ledger_matches, hbm_ledger_total,
     hbm_usable, HbmCat, HbmFit, HbmLedger,
@@ -96,7 +96,7 @@ pub fn fit_is_ok(fit: HbmFit) -> bool {
     hbm_fit_ok(fit)
 }
 
-/// Exposes raw verified fit/shortfall conservation sides (`lhs == rhs` proven in Bend 2).
+/// The two sides of the balance of a fit or a shortfall (`lhs == rhs`).
 pub fn fit_conservation_sides(fit: HbmFit, planned: u64, usable: u64) -> (u64, u64) {
     (
         hbm_fit_reconstruct_lhs(fit, planned, usable),

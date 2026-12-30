@@ -21,7 +21,7 @@
 //! `count` is the number written so far, so the ring holds the last `min(count, capacity)`.
 //!
 //! The bounds of every read and write (which objects of the mapped block may be read, the ring's
-//! capacity and slots, record offsets in the file) are verified in `verified/flight_recorder.bend`.
+//! capacity and slots, record offsets in the file) are verified in `gaudium/decisions/src/flight_recorder.rs`.
 //! Which objects are worth reading, how often, and how a change becomes a record are telemetry
 //! that decides nothing else, and stay here with tests.
 

@@ -30,7 +30,7 @@ use crate::{
     model_spec::{ModelFamily, ModelSpec},
     nic::insight::InsightTap,
     steer::Steering,
-    verified::{KvDtype, VisDevice},
+    decisions::{KvDtype, VisDevice},
     vision::{kept::KeptImages, preprocess::PreparedImage, VisionReport, VisionSpec},
 };
 use crate::engine::shared::sampling::dev_params;
@@ -69,7 +69,7 @@ use crate::engine::direct_refusal;
 pub(super) fn add_drafter(mem_report: &mut crate::engine::mem_report::MemReport, layout: &super::layout::ModelLayout) {
     if layout.draft_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatWeights,
+            crate::decisions::HbmCat::CatWeights,
             "draft-weights",
             match layout.draft.fp8 {
                 true => "DFlash2 drafter weights (fp8 o_proj / mlp / lm_head), KV and scratch",
@@ -91,7 +91,7 @@ fn layout_report(
 ) -> crate::engine::mem_report::MemReport {
     let mut mem_report = crate::engine::mem_report::MemReport::new();
     mem_report.add(
-        crate::verified::HbmCat::CatWeights,
+        crate::decisions::HbmCat::CatWeights,
         "target-weights",
         if layout.fp8.is_some() {
             "fp8 dense projections, bf16 embeddings / lm_head / norms"
@@ -103,13 +103,13 @@ fn layout_report(
         layout.weight_bytes,
     );
     mem_report.add(
-        crate::verified::HbmCat::CatKv,
+        crate::decisions::HbmCat::CatKv,
         "kv-target",
         if layout.values8 { "kv caches (bf16 keys, fp8 values)" } else { "kv caches (bf16)" },
         layout.kv_bytes,
     );
     mem_report.add(
-        crate::verified::HbmCat::CatScratch,
+        crate::decisions::HbmCat::CatScratch,
         "direct-scratch",
         "activations",
         layout.scratch_bytes + layout.block_bytes + layout.prefill_bytes,
@@ -117,7 +117,7 @@ fn layout_report(
     add_drafter(&mut mem_report, layout);
     if layout.steer_weight_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatWeights,
+            crate::decisions::HbmCat::CatWeights,
             "steer-direction",
             "activation steering direction vector (--steer)",
             layout.steer_weight_bytes,
@@ -125,7 +125,7 @@ fn layout_report(
     }
     if layout.steer_scratch_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatScratch,
+            crate::decisions::HbmCat::CatScratch,
             "steer-workspace",
             "activation steering dose cell and residual buffers (--steer)",
             layout.steer_scratch_bytes,
@@ -135,7 +135,7 @@ fn layout_report(
     let accounted = mem_report.total_bytes() - tap_bytes;
     if prefix_slots > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatKv,
+            crate::decisions::HbmCat::CatKv,
             PREFIX_PART,
             "sliding-window caches at kept prompt positions",
             prompt::slots_bytes(layout, prefix_slots),
@@ -143,7 +143,7 @@ fn layout_report(
     }
     if let Some(p) = park {
         mem_report.add(
-            crate::verified::HbmCat::CatKv,
+            crate::decisions::HbmCat::CatKv,
             PARK_PART,
             "prompts parked beside the held one (--prefix-park-gb)",
             p.bytes(),
@@ -151,7 +151,7 @@ fn layout_report(
     }
     if layout.total_bytes > accounted {
         mem_report.add(
-            crate::verified::HbmCat::CatOther,
+            crate::decisions::HbmCat::CatOther,
             "layout",
             "alignment pad",
             layout.total_bytes - accounted,
@@ -162,7 +162,7 @@ fn layout_report(
     }
     let padding = layout.total_bytes.next_multiple_of(4096) - layout.total_bytes;
     mem_report.add(
-        crate::verified::HbmCat::CatOther,
+        crate::decisions::HbmCat::CatOther,
         "session",
         "data reserve, commands, H6 and page padding",
         SESSION_BYTES + padding,
@@ -174,8 +174,8 @@ fn layout_report(
 pub(super) fn add_taps(report: &mut crate::engine::mem_report::MemReport, planes: u64, workspace: u64) {
     let (kept, own) = ("layer outputs and one query block kept for the taps", "reader workspace");
     for (cat, name, what, bytes) in [
-        (crate::verified::HbmCat::CatScratch, "tap-planes", kept, planes),
-        (crate::verified::HbmCat::CatOther, "nic-taps", own, workspace),
+        (crate::decisions::HbmCat::CatScratch, "tap-planes", kept, planes),
+        (crate::decisions::HbmCat::CatOther, "nic-taps", own, workspace),
     ] {
         if bytes > 0 {
             report.add(cat, name, what, bytes);
@@ -185,8 +185,8 @@ pub(super) fn add_taps(report: &mut crate::engine::mem_report::MemReport, planes
 
 /// Adds the encoder on the card to a plan: its weights and its scratch.
 pub(super) fn add_vision(report: &mut crate::engine::mem_report::MemReport, [weights, scratch]: [u64; 2]) {
-    report.add(crate::verified::HbmCat::CatWeights, "vision-weights", "bf16 vision tower and adapter", weights);
-    report.add(crate::verified::HbmCat::CatScratch, "vision-scratch", "vision encoder activations", scratch);
+    report.add(crate::decisions::HbmCat::CatWeights, "vision-weights", "bf16 vision tower and adapter", weights);
+    report.add(crate::decisions::HbmCat::CatScratch, "vision-scratch", "vision encoder activations", scratch);
 }
 
 /// Itemised HBM plan for the resident BF16 layout, built without a device so the
@@ -194,7 +194,7 @@ pub(super) fn add_vision(report: &mut crate::engine::mem_report::MemReport, [wei
 /// opens the card. The child publishes the identical report
 /// from its resident layout at load. `draft`: with the DFlash2 assistant drafter
 /// (a DFusion seed adds no HBM: the block verifier's scratch is in every layout).
-// TODO(rusty-bends-overhaul): prove plan totals equal the resident layout totals.
+// TODO(proof #1217): prove plan totals equal the resident layout totals.
 #[cfg(test)]
 pub(crate) fn plan_report_for(
     draft: Drafter,
@@ -280,7 +280,7 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
     }
     let (mode, _) = mode_of(cfg)?;
     let formats = formats_of(cfg)?;
-    let drafter = drafter_of(cfg, mode, formats.fp8());
+    let drafter = drafter_of(cfg, mode);
     let (taps, vit) = (tap_plan(cfg, profile)?, vision_tower(cfg)?);
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
@@ -320,7 +320,7 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
     }
     let (mode, _) = mode_of(cfg)?;
     let formats = formats_of(cfg)?;
-    let drafter = drafter_of(cfg, mode, formats.fp8());
+    let drafter = drafter_of(cfg, mode);
     let taps = tap_plan(cfg, profile)?;
     let vit = vision_tower(cfg)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
@@ -477,7 +477,7 @@ enum AutoProbeNext {
     ReplayLiveOverride(f32),
 }
 
-// TODO(rusty-bends-overhaul): whenever Phase-1 `Mode::Auto` armed and cut short (`armed &&
+// TODO(proof #1217): whenever Phase-1 `Mode::Auto` armed and cut short (`armed &&
 // mark.is_some()`), `resolve_auto_probe_next` returns a full-prompt replay (`ReplayArmed` or
 // `ReplayLiveOverride`) and NEVER `KeepRan*`, so a truncated probe pass can never enter decode.
 fn resolve_auto_probe_next(
@@ -517,7 +517,7 @@ fn resolve_auto_probe_next(
     AutoProbeNext::KeepRan
 }
 
-// TODO(rusty-bends-overhaul): neither `serve_k0` nor `serve_block` reads logits or starts decode
+// TODO(proof #1217): neither `serve_k0` nor `serve_block` reads logits or starts decode
 // from a prompt pass whose `rows < prompt_len`; a short pass is accepted only when cancelled.
 fn check_prefill_complete(rows: usize, prompt_len: usize, cancelled: bool) -> Reply<bool> {
     if rows < prompt_len {
@@ -720,7 +720,7 @@ pub(super) struct Engine {
 
 /// The block verifier `cfg.spec` asks for, and the assistant checkpoint
 /// directory when the device drafter is part of it.
-// TODO(rusty-bends-overhaul): a drafter or seed is admitted only with the single verified width, and
+// TODO(proof #1217): a drafter or seed is admitted only with the single verified width, and
 // a seed only on one lane.
 pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
     let Some(sc) = cfg.spec.as_ref() else {
@@ -749,7 +749,7 @@ pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
 
 /// The formats a load of `cfg` runs. Its admission, its memory plan and what it shows take them from
 /// here, and its worker is told them.
-// TODO(rusty-bends-overhaul): a load gets the values `--kv-cache` names or none at all; lanes without
+// TODO(proof #1217): a load gets the values `--kv-cache` names or none at all; lanes without
 // pages attend over BF16 values.
 pub(crate) fn formats_of(cfg: &EngineConfig) -> Reply<Formats> {
     formats_with(cfg, cfg.lanes > 1)
@@ -762,7 +762,7 @@ pub(super) fn batch_formats_of(cfg: &EngineConfig) -> Reply<Formats> {
 
 /// The weights a load of `cfg` runs: those asked for, else FP8 for an FP8 checkpoint, whose scales are
 /// measured in BF16. `None`: ones this engine does not have.
-// TODO(rusty-bends-overhaul): a format that was asked for is not replaced.
+// TODO(proof #1217): a format that was asked for is not replaced.
 fn weight_mode(cfg: &EngineConfig) -> Option<WeightMode> {
     let own = || crate::engine::model_spec(&cfg.model_dir).is_ok_and(|s| s.fp8_quantized) && !cfg.fp8_calibrate;
     match cfg.precision {
@@ -774,15 +774,15 @@ fn weight_mode(cfg: &EngineConfig) -> Option<WeightMode> {
 fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
     let unsettled = Formats::resolve(weight_mode(cfg).unwrap_or(WeightMode::Bf16), cfg.kv_fp8_values);
     let lanes = if batch && unsettled.values8 { Some(super::batch::LaneLoad::shape(cfg, unsettled)?.attn()?) } else { None };
-    settled(unsettled, cfg.kv_fp8_values, lanes)
+    settled(unsettled, lanes)
 }
 
 /// `lanes`: how the lanes of a batch owner attend (`None`: the owner of one lane, which has pages).
-fn settled(formats: Formats, asked: Option<bool>, lanes: Option<super::batch::LaneAttn>) -> Reply<Formats> {
+// TODO(proof #1217): the formats come back as they were named, or not at all.
+fn settled(formats: Formats, lanes: Option<super::batch::LaneAttn>) -> Reply<Formats> {
     let paged = !matches!(lanes, Some(super::batch::LaneAttn::Single));
-    let formats = Formats { values8: formats.values8 && paged, ..formats };
-    if asked == Some(true) && !formats.values8 {
-        return Err("--kv-cache bf16-fp8 of Direct Muse Glimmer needs --precision fp8, and with several lanes ones that attend in pages".into());
+    if formats.values8 && !(formats.fp8() && paged) {
+        return Err("--kv-cache bf16-fp8 of Direct Muse Glimmer needs --precision fp8, and with several lanes ones that attend in pages. Add --precision fp8, serve fewer or longer lanes, or take --kv-cache bf16".into());
     }
     Ok(formats)
 }
@@ -808,7 +808,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         );
     }
     steer_plan_of(cfg)?;
-    // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes; LBF16 runs on
+    // TODO(proof #1217): FP8 dense weights run on 1 lane or batched lanes; LBF16 runs on
     // 1 lane only, never with FP8 calibration or FP8 activation scales.
     let wmode = weight_mode(cfg).ok_or(
         "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16, fp8 or lbf16",
@@ -827,7 +827,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     let fp8 = wmode.is_fp8();
     Calibration::of(cfg, fp8)?;
     let (mode, draft_dir) = mode_of(cfg)?;
-    // TODO(rusty-bends-overhaul): a Muse Glimmer load without a DFlash2 drafter never silently
+    // TODO(proof #1217): a Muse Glimmer load without a DFlash2 drafter never silently
     // discards `--draft-fp8` or starts first-load calibration with an unused drafter precision.
     if !mode.has_drafter() && cfg.step.draft_fp8.is_some() {
         return Err("a drafter precision needs a drafter".into());
@@ -950,7 +950,7 @@ impl Vision {
 /// Encode a request's images and map their rows onto the prompt's pad-token runs
 /// (image/video placeholders in prompt order, one run per tower input). With them, what the
 /// encoder did (`None`: the request has no images).
-// TODO(rusty-bends-overhaul): prove run lengths equal each input's token count.
+// TODO(proof #1217): prove run lengths equal each input's token count.
 fn encode_request_images(
     vision: Option<&Vision>,
     session: &mut DagSession,
@@ -1377,7 +1377,7 @@ fn owner_loop(
     // (an encoder on the host is loaded by then and no longer in what the host has left)
     let coded = crate::engine::model_spec(&load.model_dir)?.fp8_quantized;
     crate::engine::direct_load::host::check(&super::runtime::host_steps(load.fp8.as_ref(), coded, load.drafter, load_threads()), [])?;
-    // TODO(rusty-bends-overhaul): every header and configuration this load reads is parsed ahead of the grant.
+    // TODO(proof #1217): every header and configuration this load reads is parsed ahead of the grant.
     let drafter = load.draft_dir.as_deref().filter(|_| load.mode.has_drafter());
     let files = WeightFiles::open(&load.model_dir, drafter)?;
     let draft_scale = drafter.map(super::spec::read_draft_logit_scale).transpose();
@@ -1702,20 +1702,20 @@ fn note_close(close: Result<(), impl std::fmt::Display>, teardown: &Teardown) {
 
 /// A request fits when it has a prompt and the prompt plus its reply budget stay within the
 /// configured context.
-// TODO(rusty-bends-overhaul): admit iff 0 < prompt and prompt + max_new <= context, with no
+// TODO(proof #1217): admit iff 0 < prompt and prompt + max_new <= context, with no
 // overflow; context is the configured --max-ctx, not the rounded-up K/V allocation.
 fn fits_context(prompt: usize, max_new: usize, context: u32) -> bool {
     prompt > 0 && prompt.checked_add(max_new).is_some_and(|n| n <= context as usize)
 }
 
-/// The drafter a load of `cfg` runs and its format: `--draft-fp8`, else the target's.
-pub(crate) fn drafter_of(cfg: &EngineConfig, mode: Mode, fp8: bool) -> Drafter {
-    Drafter::resolve(mode.has_drafter(), fp8, cfg.step.draft_fp8)
+/// The drafter a load of `cfg` runs, in the format `--draft-fp8` names.
+pub(crate) fn drafter_of(cfg: &EngineConfig, mode: Mode) -> Drafter {
+    Drafter::resolve(mode.has_drafter(), cfg.step.draft_fp8 == Some(true))
 }
 
-/// Whether a load of `cfg`, whose weights are FP8 or not (`fp8`), runs its drafter in FP8.
-pub(crate) fn drafter_fp8(cfg: &EngineConfig, fp8: bool) -> bool {
-    mode_of(cfg).is_ok_and(|(mode, _)| drafter_of(cfg, mode, fp8).fp8())
+/// Whether a load of `cfg` runs its drafter in FP8.
+pub(crate) fn drafter_fp8(cfg: &EngineConfig) -> bool {
+    mode_of(cfg).is_ok_and(|(mode, _)| drafter_of(cfg, mode).fp8())
 }
 
 fn serving_bytes_mode(draft: Drafter, formats: impl Into<Formats>, max_ctx: u32) -> u64 {
@@ -1750,7 +1750,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     let taps = tap_plan(cfg, profile)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     Ok(plan_report_for_steer(
-        drafter_of(cfg, mode, formats.fp8()),
+        drafter_of(cfg, mode),
         formats,
         taps.as_ref(),
         vision_tower(cfg)?.as_ref(),
@@ -1804,7 +1804,7 @@ pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn 
 
 /// Load with the DFlash2 drafter (assistant checkpoint directory) enabled.
 /// `cfg.spec` is unset or names the same directory with `SpecMethod::DFlash2`.
-// TODO(rusty-bends-overhaul): spec acceptance must stay token-identical to K=0.
+// TODO(proof #1217): spec acceptance must stay token-identical to K=0.
 pub fn load_spec(
     cfg: &EngineConfig,
     h6: &Path,
@@ -1816,7 +1816,7 @@ pub fn load_spec(
 
 /// `cfg` of a load with the DFlash2 drafter of the assistant checkpoint in `draft_dir`: its `spec` is
 /// unset, or names the same directory with `SpecMethod::DFlash2`.
-// TODO(rusty-bends-overhaul): a drafter directory named beside the configuration is the one the load runs, or it is refused.
+// TODO(proof #1217): a drafter directory named beside the configuration is the one the load runs, or it is refused.
 pub(crate) fn with_assistant(cfg: &EngineConfig, draft_dir: &Path) -> Reply<EngineConfig> {
     if !draft_dir.is_dir() {
         return Err(format!(
@@ -1867,7 +1867,7 @@ pub(super) fn load_owner(
     // Refuse a tap this load cannot run before a thread or the card is taken.
     let tapped = tap_plan(cfg, nic.is_some())?.is_some();
     let (mode, draft_dir) = mode_of(cfg)?;
-    let drafter = drafter_of(cfg, mode, spec.fp8_weights);
+    let drafter = drafter_of(cfg, mode);
     let kernels_dir = kernels_dir(&cfg.kernels_dir);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
@@ -1983,7 +1983,7 @@ enum Pumped {
 /// Serve one request's events on the thread that issued it, until the owner
 /// reports its end. Tokens and DFusion calls arrive in one ordered stream, so
 /// `generated` always holds exactly the tokens a call refers to.
-// TODO(rusty-bends-overhaul): every DFusion call sees all and only the tokens the
+// TODO(proof #1217): every DFusion call sees all and only the tokens the
 // verifier committed before it; a failed call cancels the request and fails it.
 fn pump(
     events: &Receiver<Reply<Event>>,
@@ -2165,7 +2165,7 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Reply<GenReport> {
         let images = std::mem::take(&mut self.pending_images);
-        // TODO(rusty-bends-overhaul): every prompt and forced token indexes inside the
+        // TODO(proof #1217): every prompt and forced token indexes inside the
         // embedding table before it reaches the card.
         if prompt.is_empty() || prompt.iter().any(|&t| !fusion::token_ok(t)) {
             return Err(
@@ -2645,7 +2645,7 @@ mod tests {
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
             for wmode in [WeightMode::Bf16, WeightMode::Fp8, WeightMode::Lbf16] {
-                let drafter = Drafter::resolve(draft, wmode.is_fp8(), None);
+                let drafter = Drafter::resolve(draft, wmode.is_fp8());
                 let (report, total) = plan_report_for(drafter, wmode, None, None, 0, None, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
                 assert_eq!(total, serving_bytes_mode(drafter, wmode, MAX_CTX));
@@ -2705,7 +2705,7 @@ mod tests {
     fn the_kept_positions_of_lanes_give_way_to_their_context() {
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
             let fp8 = matches!(precision, WeightPrecision::Fp8);
-            let c = EngineConfig { max_ctx: 131_072, prefix_slots: 8, precision, ..cfg(2, None) };
+            let c = EngineConfig { max_ctx: 131_072, prefix_slots: 8, precision, kv_fp8_values: Some(fp8), ..cfg(2, None) };
             let plan = |n| super::super::batch::serving_bytes_batch_mode(2, 131_072, fp8, crate::engine::direct_lanes::LaneKeep { slots: n, ..Default::default() }).unwrap();
             for (card, n) in [(plan(8), 8), (plan(8) - 1, 7), (plan(1), 1), (plan(1) - 1, 0), (plan(0), 0)] {
                 let kept = kept_beside(&c, false, || Some(card)).unwrap();
@@ -2737,7 +2737,7 @@ mod tests {
         // (32 lanes of 4,096 positions attend in one shot, over BF16 values with any weights)
         for ((lanes, ctx), fp8) in [(1, 65_536), (2, 65_536), (32, 4096)].into_iter().flat_map(|l| [(l, false), (l, true)]) {
             let paged = lanes < 32;
-            for (word, want) in [(None, Some(fp8 && paged)), (Some("bf16"), Some(false)), (Some("bf16-fp8"), (fp8 && paged).then_some(true)), (Some("fp8"), None), (Some("k8v4"), None)] {
+            for (word, want) in [(None, Some(false)), (Some("bf16"), Some(false)), (Some("bf16-fp8"), (fp8 && paged).then_some(true)), (Some("fp8"), None), (Some("k8v4"), None)] {
                 let what = format!("{lanes} x {ctx}, FP8 weights {fp8}, {word:?}");
                 let mut c = EngineConfig { model_dir: dir.clone(), max_ctx: ctx, prefix_slots: 0, ..cfg(lanes, None) };
                 c.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
@@ -2761,8 +2761,7 @@ mod tests {
                     (spec, serving_bytes_for(c, false).unwrap())
                 };
                 let (spec, bytes) = of(&c);
-                let mut registered = ModelSpec { bf16_values: want, ..spec.clone() };
-                crate::engine::settle_values(&mut registered, || c.clone());
+                let registered = ModelSpec { bf16_values: want, ..spec.clone() };
                 assert_eq!(crate::engine::planned_fp8_values(registered, c.kv_fp8_values), want, "{what}");
                 assert_eq!(batch_formats_of(&c).unwrap(), Formats::of(&spec), "{what}");
                 let mut worker = c.clone();
@@ -2773,7 +2772,7 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
         // one lane of a batch owner without pages (GAUDIUM_MG_LANE_PAGES=0)
-        let one_shot = |asked| settled(Formats::resolve(WeightMode::Fp8, asked), asked, Some(super::super::batch::lane_context_with(1, 4096, false).unwrap()));
+        let one_shot = |asked| settled(Formats::resolve(WeightMode::Fp8, asked), Some(super::super::batch::lane_context_with(1, 4096, false).unwrap()));
         assert_eq!([one_shot(None), one_shot(Some(false))].map(|f| f.unwrap().values8), [false; 2]);
         assert!(one_shot(Some(true)).unwrap_err().contains("bf16-fp8"));
         // BF16 values take their room in the plan
@@ -2857,8 +2856,7 @@ mod tests {
                 assert_eq!(Formats::of(&spec), Formats { weights: WeightMode::Lbf16, values8: false }, "{side}, {word:?}");
                 assert_eq!((formats_of(&c).unwrap(), spec.lbf16_weights, spec.fp8_weights), (Formats::of(&spec), true, false), "{side}, {word:?}");
                 assert!(serving_bytes_for(&c, false).unwrap() + (10 << 30) < plain, "{side}, {word:?}");
-                let mut registered = ModelSpec { bf16_values: false, ..spec.clone() };
-                crate::engine::settle_values(&mut registered, || c.clone());
+                let registered = ModelSpec { bf16_values: false, ..spec.clone() };
                 assert!(!crate::engine::planned_fp8_values(registered, c.kv_fp8_values));
                 (c.kv_dtype, c.kv_fp8_values) = of_word(crate::engine::kv_word(&spec).into()).unwrap();
             }
@@ -2869,17 +2867,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // The drafter follows the target's format unless one was asked for, and
-    // the plan is sized for the format that will be loaded.
+    // No format of the target decides the drafter's: it runs BF16 unless FP8 is named, and the plan is
+    // sized for the format that will be loaded.
     #[test]
     fn the_drafter_format_is_chosen_apart_from_the_targets() {
-        assert_eq!(Drafter::resolve(true, true, None), Drafter::Fp8);
-        assert_eq!(Drafter::resolve(true, false, None), Drafter::Bf16);
-        assert_eq!(Drafter::resolve(true, true, Some(false)), Drafter::Bf16);
-        assert_eq!(Drafter::resolve(true, false, Some(true)), Drafter::Fp8);
-        for asked in [None, Some(false), Some(true)] {
-            assert_eq!(Drafter::resolve(false, true, asked), Drafter::Absent);
-        }
+        assert_eq!([false, true].map(|fp8| Drafter::resolve(true, fp8)), [Drafter::Bf16, Drafter::Fp8]);
+        assert_eq!([false, true].map(|fp8| Drafter::resolve(false, fp8)), [Drafter::Absent; 2]);
         let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
         c.max_ctx = 131_072;
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
@@ -2891,8 +2884,7 @@ mod tests {
             };
             let (bf16, fp8) = (bytes(Some(false)), bytes(Some(true)));
             assert!(fp8 < bf16, "{fp8} vs {bf16}");
-            let default = if matches!(c.precision, WeightPrecision::Fp8) { fp8 } else { bf16 };
-            assert_eq!(bytes(None), default);
+            assert_eq!(bytes(None), bf16);
         }
     }
 
@@ -2943,7 +2935,7 @@ mod tests {
             (false, WeightMode::Lbf16),
             (true, WeightMode::Lbf16),
         ] {
-            let draft = Drafter::resolve(draft, wmode.is_fp8(), None);
+            let draft = Drafter::resolve(draft, wmode.is_fp8());
             let (plain, plain_total) = plan_report_for(draft, wmode, None, None, 0, None, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
@@ -3293,7 +3285,7 @@ mod tests {
             (false, WeightMode::Lbf16),
             (true, WeightMode::Lbf16),
         ] {
-            let drafter = Drafter::resolve(draft, mode.is_fp8(), None);
+            let drafter = Drafter::resolve(draft, mode.is_fp8());
             let (plain, plain_total) = plan_report_for_steer(drafter, mode, None, None, 0, None, 262_144, None).unwrap();
             let (steered, steered_total) = plan_report_for_steer(drafter, mode, None, None, 0, None, 262_144, Some(26)).unwrap();
             assert!(steered.matches_plan(steered_total));

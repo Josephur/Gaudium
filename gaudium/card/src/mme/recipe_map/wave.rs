@@ -465,7 +465,7 @@ pub fn extract_wave_map(
         // (and invalidates `last_rtr_line`) before reading `router[rtr_off]`. If Synapse inserts an
         // intermediate eDMA/SRAM prefetch before `W12[0]` (`bm = 0x04`, `tpc = 0`), ARC would race
         // `mw_plan` and read stale router entries.
-        // TODO(rusty-bends-overhaul): prove `w12_wave0_tpc_sob_wait_ok(bm, thr)` holds for every layer.
+        // TODO(proof #1217): prove `w12_wave0_tpc_sob_wait_ok(bm, thr)` holds for every layer.
         let (w12_bm, w12_tpc_thr) = acts
             .mme_wd_tpc_wait
             .get(start)

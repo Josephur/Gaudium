@@ -1,3 +1,5 @@
+//! Tests of constrained replies: JSON mode, schemas and tool calls.
+
 use std::sync::Arc;
 
 use super::build::{self, Answer, CallForm, CallTags, ToolDef};
@@ -771,7 +773,7 @@ fn reasoning_is_free_and_the_answer_follows_it() {
     assert!(c.commit(END as i32).is_err());
     let close = (0..200).find(|&i| toy_table().bytes(i) == b"</think>").unwrap();
     c.commit(close as i32).unwrap();
-    assert_eq!(c.phase(), crate::verified::GramPhase::GpAnswer);
+    assert_eq!(c.phase(), crate::decisions::GramPhase::GpAnswer);
     let m = c.mask().unwrap();
     asked(&c, &m);
     assert!(!m.has(b'x' as u32) && !m.has(CTL) && m.has(b'{' as u32) && m.has(b'\n' as u32));

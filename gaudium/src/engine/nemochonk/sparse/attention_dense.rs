@@ -66,7 +66,7 @@ pub struct DsaDenseShortWork {
 impl DsaDenseShortWork {
     /// Exact 128-byte-aligned HBM scratch bytes required for dense short-context attention over
     /// `active_keys <= geom.topk` and waves of up to `wave_rows` query rows.
-    // TODO(rusty-bends-overhaul): prove `bytes_needed(geom, active_keys, wave_rows) == used_bytes`
+    // TODO(proof #1217): prove `bytes_needed(geom, active_keys, wave_rows) == used_bytes`
     // returned by `bind()`, every carved span is 128B-aligned, pairwise disjoint, inside scratch,
     // and strictly smaller than `DsaAttnTiledWork::bytes_needed(geom, 32, wave_rows)` at 256 rows.
     pub const fn bytes_needed(geom: DsaGeometry, active_keys: u32, wave_rows: u32) -> u64 {
@@ -187,7 +187,7 @@ impl DsaDenseShortWork {
 /// Emits batched dense QK GEMMs `Q [M, 256] x K [k_len, 256]^T -> scores [M, k_len]` (F32),
 /// preferring single-activation `with_row_loop()` (up to `M = 8,192`) and chunking cleanly for
 /// arbitrary row counts or key widths.
-// TODO(rusty-bends-overhaul): prove emitted MME GEMMs partition `[0, m_total)` disjointly and
+// TODO(proof #1217): prove emitted MME GEMMs partition `[0, m_total)` disjointly and
 // completely with zero out-of-bounds reads/writes on `q`, `k_mat`, and `scores`.
 fn emit_dense_qk_gemms(
     m_total: u32,
@@ -279,7 +279,7 @@ fn emit_dense_qk_gemms(
 
 /// Emits batched dense PV GEMMs `P [M, k_len] x V [k_len, 256] -> ao_part [M, 256]` (F32),
 /// preferring single-activation `with_split_loop(true)` (holding `V` on-chip across the loop!).
-// TODO(rusty-bends-overhaul): prove emitted MME GEMMs partition `[0, m_total)` disjointly and
+// TODO(proof #1217): prove emitted MME GEMMs partition `[0, m_total)` disjointly and
 // completely with zero out-of-bounds reads/writes on `p`, `v_mat`, and `ao_part`.
 fn emit_dense_pv_gemms(
     m_total: u32,

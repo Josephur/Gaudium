@@ -193,6 +193,23 @@ async function main() {
       await page.until(`document.querySelectorAll('.msg').length === 0`, 'an empty chat');
     });
 
+    await check('a new chat stays open when the last chat has not loaded yet', async () => {
+      // the stored messages come 1.5 s late, and New chat is pressed as soon as it can be
+      const { identifier } = await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (...a) {
+          const until = Date.now() + 1500, r = get.apply(this, a);
+          if (this.name === 'trees') { window.lateLoads = (window.lateLoads || 0) + 1; const hold = () => { if (Date.now() < until) this.get('').onsuccess = hold; }; if (a[0]) hold(); }
+          return r;
+        };` });
+      await page.send('Page.reload');
+      await page.until('window.lateLoads > 0', 'the last chat to be asked for');
+      await page.eval(`[...document.querySelectorAll('.rail-actions button')].find((b) => b.textContent.includes('New chat')).click()`);
+      await sleep(2500);
+      eq(await page.eval(`document.querySelectorAll('.msg').length`), 0, 'messages in the new chat');
+      await page.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+    });
+
     await check('a message is answered and its Markdown rendered, with the reasoning block', async () => {
       await page.until(`document.querySelector('button.chip[aria-pressed]')?.getAttribute('aria-pressed') === 'true'`, 'thinking on (the default)');
       await page.send_message('Say hello.');
@@ -329,7 +346,7 @@ async function main() {
       eq(pageReport.runs.length, 0, 'no invented live observations');
       await page.send('Page.navigate', { url: base + '/ui/observatory.html' });
       await page.until("document.querySelectorAll('.cell.on').length === 8", 'eight MoE routes');
-      eq(await page.eval("document.querySelector('#source-label').textContent"), 'Replay', 'capture source');
+      eq(await page.eval("document.querySelector('#source-label').textContent"), 'Demo', 'capture source');
       await page.eval("document.querySelector('#breakdown').click()");
       eq(await page.eval("document.querySelectorAll('#outliers button').length"), 5, 'slow-step links');
       await page.eval("document.querySelector('#outliers button').click()");

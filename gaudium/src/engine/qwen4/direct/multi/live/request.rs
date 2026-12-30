@@ -1,3 +1,5 @@
+//! One request on the served load, from its prompt to its last token.
+//!
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
 use super::super::super::{
@@ -26,7 +28,7 @@ enum Proposal {
 
 use lookup::{StepOrigin, SuffixLookup};
 
-// TODO(rusty-bends-overhaul): every scheduled verify block begins at the
+// TODO(proof #1217): every scheduled verify block begins at the
 // last committed anchor, fits the loaded lane, honors pinned k, and never
 // invokes confidence::choose on a context-only lookup proposal.
 fn prepare_step(
@@ -92,7 +94,7 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
     p.stop_on_eos && (spec.eos_token_ids.contains(&id) || p.extra_eos_ids.contains(&id))
 }
 
-// TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
+// TODO(proof #1217): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
 /// The next prompt tile from `pos`: a full tile of a committed wide width, or a block of several, while more
 /// than that is left and the lane is `settled`, else the width the remaining length asks for, or
@@ -107,7 +109,7 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 ///
 /// `edge` is the position up to which the tiles above 8 rows read the cache in place (0: none do). It
 /// is a stop like `keep`: such a tile lies on one side of it.
-// TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
+// TODO(proof #1217): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
 // runs past `limit`. No tile of prompt rows crosses `edge`. A tile above 64 rows holds prompt rows only and never the prompt's last.
 // No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
 // and wherever on the grid the pass resumes, the same rows go to tiles above 8 rows.
@@ -115,18 +117,18 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
     prompt_tile(prompt, pos, limit, wide, settled, keep, edge, None)
 }
 
-// TODO(rusty-bends-overhaul): padding never advances the draft cursor. Only a restored
+// TODO(proof #1217): padding never advances the draft cursor. Only a restored
 // slice has a new starting position and contains exactly its width of real rows.
 fn draft_rows(committed: usize, width: usize, restored: bool) -> usize {
     if restored { width } else { committed }
 }
 
-// TODO(rusty-bends-overhaul): never cross a requested cache, read-ahead or saved position.
+// TODO(proof #1217): never cross a requested cache, read-ahead or saved position.
 fn uncached_end(reuse: crate::engine::shared::prefix_cache::Reuse, block: Option<usize>, left: usize) -> bool {
     reuse == crate::engine::shared::prefix_cache::Reuse::Not && block == Some(left)
 }
 
-// TODO(rusty-bends-overhaul): only the loaded block with a separate final readout can end
+// TODO(proof #1217): only the loaded block with a separate final readout can end
 // the prompt above 64 rows. All earlier stops (kept states, alignment and edge) still apply.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prompt_tile(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize, final_block: Option<usize>) -> Result<(Vec<i32>, usize)> {
@@ -189,7 +191,7 @@ enum CancelBlock {
     CaptureBlock,
 }
 
-// TODO(rusty-bends-overhaul): drafter catchup, settle and lane-record stamp run on a cancelled
+// TODO(proof #1217): drafter catchup, settle and lane-record stamp run on a cancelled
 // block only when `committed` will write a planned or stop snapshot; `RetainBlock` advances the
 // drained cursor only across unpadded blocks within `begin_prompt` without launching device work,
 // and drops any uncopied planned captures in the block via `drained(..., false)`.
@@ -221,7 +223,7 @@ fn width_for_ctx(k: usize, pos: usize, limit: usize) -> usize {
     }
 }
 
-// TODO(rusty-bends-overhaul): select the final real input row of a
+// TODO(proof #1217): select the final real input row of a
 // padded prompt, then only row zero of the plain replay continuation.
 pub(super) fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
     let bytes = 2 * VOCAB as u64;
@@ -244,7 +246,7 @@ impl Reply {
         self.tokens[row] = id;
     }
 
-    // TODO(rusty-bends-overhaul): request exactly one choice per commit.
+    // TODO(proof #1217): request exactly one choice per commit.
     // Row i+1 is valid only if the chosen token for row i matches its input.
     // Stop before reading another row on a mismatch, EOS, budget or cancel.
     fn verify(
@@ -306,7 +308,7 @@ impl<'a> Readout<'a> {
         self.remote.is_some() || self.local.is_some()
     }
 
-    // TODO(rusty-bends-overhaul): the sampler advances exactly once per
+    // TODO(proof #1217): the sampler advances exactly once per
     // emitted token, including a sampled mismatch that ends the draft block.
     fn choose(&mut self, predicted: i32, scores: &mut [u16]) -> Result<i32> {
         let token = if let Some(host) = self.remote {
@@ -370,7 +372,7 @@ impl Session<'_, '_> {
         row: usize,
         shortlist: Option<&ShortlistRow>,
     ) -> Result<i32> {
-        // TODO(rusty-bends-overhaul): no token is picked from scores that are not finite.
+        // TODO(proof #1217): no token is picked from scores that are not finite.
         if self.not_finite.contains(&row) {
             return Err(not_finite(&mut self.old_rows));
         }
@@ -662,7 +664,7 @@ impl Resident<'_, '_> {
             // `&prompt[..=vrow]` guarantees `plan.resume <= vrow`, so reuse never skips `vrow`.
             // (cards that read together all start at the first row)
             let begin_wanted = if together.is_some() { params.reuse().afresh() } else { params.reuse() }.only_if(!steer_tainted);
-            // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
+            // TODO(proof #1217): no prompt starts from its first row while the rows are `unsure`, and
             // none is cleared that is still to go to host memory.
             s.old_rows.begin();
             if s.old_rows.bad() {
@@ -892,7 +894,7 @@ impl Resident<'_, '_> {
                         }
                     }
                 }
-                // TODO(rusty-bends-overhaul): a position is kept only behind a full block that is not
+                // TODO(proof #1217): a position is kept only behind a full block that is not
                 // the prompt's last, lies within `begin_prompt`, and that the loaded drafter reads
                 // too, and never behind mixed doses.
                 let eligible = !steer_tainted
@@ -992,7 +994,7 @@ impl Resident<'_, '_> {
                     }
                 }
                 if last && !budget.is_exhausted() {
-                    // TODO(rusty-bends-overhaul): a successful host ROW needs one
+                    // TODO(proof #1217): a successful host ROW needs one
                     // matching BLOCK before DONE, even if shutdown intervenes.
                     // A local draw or a greedy worker has no pending host pick.
                     let stopping = cancelled();
@@ -1079,7 +1081,7 @@ impl Resident<'_, '_> {
                     tap.charge(start.elapsed());
                 }
             }
-            // TODO(rusty-bends-overhaul): no host-generated proposal may change the
+            // TODO(proof #1217): no host-generated proposal may change the
             // verified anchor, requested row count, vocabulary or cursor.
             if next.first() != Some(&anchor)
                 || next.len() != t

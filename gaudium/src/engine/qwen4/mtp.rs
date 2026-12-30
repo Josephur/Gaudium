@@ -103,7 +103,7 @@ pub struct Q4MtpCfg {
     pub kd: u64,
     /// Draft vocabulary rows (`0` = full `lm_head`).
     pub nvd: u64,
-    /// Position slack rows past `max_ctx` (`verified::q4_mtp_slack_rows(kd)`).
+    /// Position slack rows past `max_ctx` (`decisions::q4_mtp_slack_rows(kd)`).
     pub slack_rows: u64,
 }
 

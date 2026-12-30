@@ -37,7 +37,7 @@ impl<'a> Readout<'a> {
         p.temperature > 0.0 || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()
     }
     /// The token for output `position` from the card's list of the row's best scores, or None: read the row.
-    // TODO(rusty-bends-overhaul): the ledger and the grammar advance once a position, by the token given.
+    // TODO(proof #1217): the ledger and the grammar advance once a position, by the token given.
     pub fn pick_list(&mut self, position: u32, vocab: usize, list: &[u8]) -> Result<Option<i32>, String> {
         let gate = self.grammar.as_mut().map_or(Gate::Open, Gate::Grammar);
         let token = listed_pick::of_list(self.params, vocab, list, &self.history, gate, position, position)?;
@@ -47,7 +47,7 @@ impl<'a> Readout<'a> {
         self.history.commit(&self.params.penalties, token)?;
         self.grammar.as_mut().map_or(Ok(()), |g| g.commit(token))
     }
-    // TODO(rusty-bends-overhaul): the row at input cursor i predicts
+    // TODO(proof #1217): the row at input cursor i predicts
     // position i+1. Never advance penalties or grammar for rejected drafts.
     pub fn pick(
         &mut self,

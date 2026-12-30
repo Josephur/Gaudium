@@ -1,3 +1,5 @@
+//! The two mappings of the flight recorder: its record file and the card's sync-object block.
+
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::OpenOptions;
 use std::os::unix::io::AsRawFd;
@@ -5,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::verified as v;
+use crate::decisions as v;
 
 use super::format::{Header, Record};
 use super::*;

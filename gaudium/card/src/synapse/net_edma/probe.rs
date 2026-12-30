@@ -1,3 +1,5 @@
+//! `--probe-park-copy`: checks the network DMA copies on the card before any model uses them.
+
 use crate::synapse::comm_layer;
 
 /// `gaudium --probe-park-copy [GiB]`: validates this transport on the card before any model
@@ -12,7 +14,7 @@ use crate::synapse::comm_layer;
 pub fn probe(gib: u64) -> Result<(), String> {
     use crate::synapse::device::HpuDevice;
     use crate::synapse::ffi::SynapseApi;
-    use crate::verified::HbmCat;
+    use crate::decisions::HbmCat;
     use std::sync::Arc;
     const MIB: u64 = 1 << 20;
     const KIB: u64 = 1 << 10;

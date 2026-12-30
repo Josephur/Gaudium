@@ -1,3 +1,5 @@
+//! The activation map for the second bucket protocol of the MME firmware, read from a compiled recipe.
+//!
 //! Mode 3 replaces A, B, COUT0, two valid-element bounds and (FP8 only)
 //! the exponent bias. It cannot repair a tiled, strided or transposed A/C.
 //! Reconstruct the static register state independently for both engines.
@@ -46,7 +48,7 @@ pub fn parse_and_extract_wave_v2(
     Ok((map, buffers))
 }
 
-// TODO(rusty-bends-overhaul): Only section 0 offsets bind to the launch's HBM workspace.
+// TODO(proof #1217): Only section 0 offsets bind to the launch's HBM workspace.
 fn workspace(ops: &[Option<(OperandASpace, u64)>], i: u32) -> Result<u64, String> {
     match ops.get(i as usize) {
         Some(Some((OperandASpace::Section(0), off))) => Ok(*off),
@@ -84,7 +86,7 @@ impl<'a> Audit<'a> {
         let mut names = HashMap::new();
         let input = u64::from(m) * if fp8 { 1 } else { 2 };
         let output = u64::from(m) * 2;
-        // TODO(rusty-bends-overhaul): Each activation is a whole Qwen4 W12 or W3 template.
+        // TODO(proof #1217): Each activation is a whole Qwen4 W12 or W3 template.
         if expected.is_empty() || !(1..=16).contains(&m) {
             return Err(format!(
                 "MME V2 unsupported decode template height {m} or empty plan"
@@ -131,7 +133,7 @@ impl<'a> Audit<'a> {
 // K, N and strides below are elements. B is stored as N rows of K (GEMM
 // transpose-B). Both engines split N, each side of an engine producing
 // 256 columns per iteration. W3 repeats in N, never in M or K.
-// TODO(rusty-bends-overhaul): The two engines cover each valid output row once, with COUT1 off.
+// TODO(proof #1217): The two engines cover each valid output row once, with COUT1 off.
 fn wave_template(engine: u32, fp8: bool, m: u32, w3: bool) -> Template {
     let (k, n) = if w3 { (512, 2048) } else { (2048, 1024) };
     let padded = m.next_multiple_of(2);
@@ -230,7 +232,7 @@ pub(super) struct Shadow<'a> {
 }
 
 impl Shadow<'_> {
-    // TODO(rusty-bends-overhaul): No predicated, relocated or partial geometry update can pass.
+    // TODO(proof #1217): No predicated, relocated or partial geometry update can pass.
     pub(super) fn observe(
         &mut self,
         source: u32,

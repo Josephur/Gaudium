@@ -17,7 +17,7 @@ const GROUP_LINES: u32 = crate::engine::direct_abi::extent(PAGES / 4);
 /// The fold slots of a paired tile's workspace, pages × 4 heads of the served context.
 const SLOTS: u32 = KV;
 /// The fold slots a compact-statistics fold reads: no more pages than its VLM weights hold.
-// TODO(rusty-bends-overhaul): a compact fold never reads more pages than DIRECT_COMPACT_PAGES.
+// TODO(proof #1217): a compact fold never reads more pages than DIRECT_COMPACT_PAGES.
 const COMPACT_SLOTS: u32 =
     crate::engine::direct_abi::extent(crate::engine::qwen3::DIRECT_COMPACT_PAGES as u32 * 4);
 /// The rows of the RoPE tables the long programs are built with: their programs' positions (at
@@ -249,7 +249,7 @@ static ROWS: &[Entry] = &[
     },
 ];
 
-// TODO(rusty-bends-overhaul): process four pages at a time. The
+// TODO(proof #1217): process four pages at a time. The
 // reduction sees exactly the contiguous prefix of completed groups.
 macro_rules! combine {
     ($t:expr, $tile:expr, $n:expr) => {
@@ -489,7 +489,7 @@ pub(in super::super) const LISTED_FOLD: u64 = 64;
 /// The plain fold of `n` pages for a tile of `t` rows, build 1 (`combine!`) or 2 (`row_pairs!`),
 /// for a page count past the listed ones: the same text, grid and operands, with the inputs of `n`
 /// pages and `n` as its scalar. Each one is made once and kept.
-// TODO(rusty-bends-overhaul): a made fold has exactly the contract of the listed fold of its
+// TODO(proof #1217): a made fold has exactly the contract of the listed fold of its
 // width and build at `n` pages; the plain fold keeps no per-page state, so any `n` is in bounds.
 pub(in super::super) fn fold(t: u32, n: u32, build: u32) -> crate::engine::qwen3::direct::Result<&'static Entry> {
     use std::sync::{Mutex, OnceLock};

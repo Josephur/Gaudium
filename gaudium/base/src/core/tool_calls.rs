@@ -1,16 +1,16 @@
-//! Rust Shell wrappers for the tool-calling decisions of `verified/tool_calls.bend`.
+//! Wrappers for the tool-calling decisions of `gaudium/decisions/src/tool_calls.rs`.
 //!
 //! The chat server's tool-choice policy, the tool-call stream lifecycle, the end / finish / stop
 //! reason selection, the text parser's hold-back arithmetic, the content-block lifecycle and the
-//! template renderer's slice bounds all delegate to the verified core; nothing here decides.
+//! template renderer's slice bounds all delegate to the decision crate; nothing here decides.
 
-use crate::verified::{
+use crate::decisions::{
     block_close, block_close_events, block_must_open, call_accepts, call_after_finish,
     call_is_streaming, call_step, finish_reason, gen_end_guarded, hold_max, hold_release,
     slice_bound, stop_reason, tool_choice_forces, tool_choice_offers, tool_choice_valid,
     tool_force_applies, tool_force_place, tool_thinking_allowed,
 };
-pub use crate::verified::{
+pub use crate::decisions::{
     BlockKind, CallEvent, CallPhase, FinishReason, ForcePlace, GenEnd, StopReason, ToolChoice,
 };
 
@@ -139,7 +139,7 @@ pub fn finish_reason_name(end: GenEnd, has_calls: bool) -> &'static str {
 /// the server cut (`by_stop`) says "max_tokens", as every other that is not finished. One that was cancelled by
 /// hand says "end_turn", so that an agent stops there; with tool calls "max_tokens", since the last one may be
 /// half.
-// TODO(rusty-bends-overhaul): a cut reply never asks for its calls to be run, and one that the server cut
+// TODO(proof #1217): a cut reply never asks for its calls to be run, and one that the server cut
 // never says that the turn is over.
 pub fn stop_reason_name(end: GenEnd, has_calls: bool, by_stop: bool) -> &'static str {
     if end == GenEnd::GeCancelled && (by_stop || has_calls) {

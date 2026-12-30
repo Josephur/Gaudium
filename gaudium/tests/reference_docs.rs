@@ -1,6 +1,6 @@
 //! Keeps `gaudium --help-all` and `docs/reference.md` true to the code.
 //!
-//! The test reads the sources of the engine (`src/`, `build.rs` and the runtime kernels) and of its tests, takes every command-line flag and every environment variable
+//! The test reads the sources of the engine (`src/` and the runtime kernels) and of its tests, takes every command-line flag and every environment variable
 //! they name, and fails when one of them is not documented:
 //!
 //! - a flag the binary compares its arguments with (a string literal that is exactly `--name`,
@@ -34,7 +34,6 @@ const UPDATE_VAR: &str = "GAUDIUM_UPDATE_REFERENCE";
 const GENERAL_ENV: &[&str] = &[
     "HOME",
     "PATH",
-    "OUT_DIR",
     "USER",
     "TMPDIR",
     "HOSTNAME",
@@ -111,13 +110,11 @@ struct Found {
 fn scan_sources(manifest: &Path) -> Found {
     let mut files = Vec::new();
     source_files(&manifest.join("src"), &["rs"], &mut files);
-    for below in ["both/src", "snapshot/src", "files/src", "text/src", "base/src", "pictures/src", "video/src"] {
+    for below in ["both/src", "decisions/src", "files/src", "text/src", "base/src", "pictures/src", "video/src"] {
         source_files(&manifest.join(below), &["rs"], &mut files);
     }
     source_files(&manifest.join("card/src"), &["rs"], &mut files);
-    files.push(manifest.join("snapshot/build.rs"));
     source_files(&manifest.join("tests"), &["rs"], &mut files);
-    files.push(manifest.join("build.rs"));
     source_files(
         &manifest.join("../kernels/tpc"),
         &["c", "cpp", "h", "hpp", "inc"],
