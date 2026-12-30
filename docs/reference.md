@@ -1199,8 +1199,15 @@ Serve options:
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
-                        A request turns drafting off for itself with
-                        "gaudium_method":"0".
+  --draft-tokens <n>    Draft tokens a step may use when a request names no number:
+                        auto (default: the engine chooses), off, a number such as 3
+                        (that many in every step with room for them) or max:3 (the
+                        engine chooses, never above 3). <id>=<n> sets it for one
+                        model (repeatable). It holds for every drafter: DSpine,
+                        DFlash2, MTP and assistant. A number that a served drafter
+                        cannot do is refused at the start with the allowed range. A
+                        request sets its own with "gaudium_draft_tokens". The reply
+                        is the same at every number, only the speed changes.
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
@@ -2704,6 +2711,10 @@ Generate options:
                         acceptance (mtp: every step then drafts the widest listed block;
                         --parallel lanes: each lane at the narrowest or the widest
                         listed in the replay form, else at the narrowest)
+  --draft-tokens <n>    Draft tokens a step may use: auto (default), off, a number
+                        such as 3, or max:3 (the engine chooses, never above 3). A
+                        number runs in the narrowest loaded --draft-k step that
+                        covers it. The output is unchanged. Needs --spec
   --sweep-draft-k       Measurement: with several --draft-k widths, run every request once
                         per listed width as a fixed-width run, then once with the width
                         policy (one engine load for a whole width sweep)
