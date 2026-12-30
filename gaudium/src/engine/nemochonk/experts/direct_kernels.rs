@@ -289,7 +289,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "nc_wres_read_norm_gaudi2.o",
-        pin("cc6b767e1a62441c0a3a6725a896ed1d97e190046537ab4b918084488c4d8d580d56393733db7d3a23e00db6690a02af"),
+        pin("9eaf974ca8e53c8e94a239aae06040da8df28283efd3f4a6685cf421c5ea5a1b5bad79a32d08100c32fcf89c8e90a95a"),
         &[Input(Bf16), Input(F32), Input(Bf16), Output(Bf16)],
         1,
         validate_nc_wres_read_norm,
@@ -459,7 +459,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "v2_split_2row_gaudi2.o",
-        pin("71a08b3ebc69c7848f0f42132f025811a6940b64be22e782b2220127cd162599052f237f5dc1218a1eea2b3c3bd6dcd6"),
+        pin("282b218b41e0c7c4e9642a2fa7eadee221aa50a87f544f64969c09be4a054bee27165d3e7b8931c2eb1603fac68d1815"),
         &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
         1,
         validate_v2_split_2row,
@@ -473,7 +473,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "v2_comb_2row_gaudi2.o",
-        pin("4c054e15f2ffd3382b764afa4546e02562d9fe89db95dff490b99066d145040b93bf4e99ccc524ae51e824dc447c2905"),
+        pin("f2b7ebc009cdb0428cce0046ea62ec8170c0aaf192dde5a8172c25fcda02dceb7de65a8dd46d0cd58e5a985b0c8f47d4"),
         &[
             Input(F32),
             Input(Bf16),
