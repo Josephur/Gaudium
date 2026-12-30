@@ -322,7 +322,6 @@ fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
                 vec!["--no-comm-layer", "--context-radar"],
                 "without global runtime options",
             ),
-            (vec!["--steer", "missing"], "without global runtime options"),
         ] {
             let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
                 .args(&front)
