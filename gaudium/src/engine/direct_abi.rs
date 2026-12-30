@@ -74,8 +74,8 @@ pub(crate) fn admit<'a>(
              engine (.text SHA-384 {}, pinned {}). The SDK refused it with: {e}. The engine and its kernels must come from the same source: \
              run `make -C kernels` with the supported Gaudi SDK in the source tree of this engine and pass its \
              output as --kernels. For a changed kernel, first update its pin in that source, then build both \
-             the engine and the kernels again. If the SDK still refuses a kernel that matches its pin, the \
-             launch contract in the engine is wrong as well, and no rebuild of the kernels helps",
+             the engine and the kernels again. If the SDK still refuses a kernel that matches its pin, \
+             check the launch contract and whether the SDK excludes that instruction text",
             hex(found),
             hex(pinned),
         )
@@ -871,7 +871,7 @@ mod tests {
                 assert!(why.contains(part), "{part}: {why}");
             }
             assert!(why.contains(&format!("The SDK refused it with: {}.", PacketError::Job)), "{why}");
-            assert!(why.contains("launch contract in the engine is wrong as well"), "{why}");
+            assert!(why.contains("check the launch contract and whether the SDK excludes that instruction text"), "{why}");
         }
     }
 
