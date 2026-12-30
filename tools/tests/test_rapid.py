@@ -1783,6 +1783,116 @@ sys.stdin.readline()
         self.assertEqual([e["num"] for e in parsed], list(range(1, 27)))
         self.assertEqual(list(self.temp.glob("*.tmp")), [])
 
+    def test_live_kernel_provenance_recorded_in_reply_and_ledger(self):
+        import concurrent.futures
+        import socket
+        import threading
+
+        code = b"P" * 256
+        obj_bytes = elf(code=code)
+        obj_path = self.temp / "precompiled.o"
+        obj_path.write_bytes(obj_bytes)
+        expected_pin = hashlib.sha384(code).hexdigest()
+        expected_obj_sha = hashlib.sha256(obj_bytes).hexdigest()
+
+        # Precompiled .o descriptor carries object_sha256 and exact .text byte size (#1406).
+        pre = live.precompiled_kernel("nc_relu2_gaudi2.o", obj_path)
+        self.assertEqual(pre["pin"], expected_pin)
+        self.assertEqual(pre["object_sha256"], expected_obj_sha)
+        self.assertEqual(pre["text_bytes"], 256)
+
+        # Compiled .c descriptor records source, source_sha256, object_sha256, text_bytes, and defines.
+        fake_cc = self.temp / "fake-cc.py"
+        fake_cc.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"pathlib.Path(sys.argv[2]).write_bytes({obj_bytes!r})\n"
+        )
+        fake_cc.chmod(0o755)
+        edit_c = self.temp / "edit.c"
+        edit_bytes = b"void main(void) { /* edited */ }\n"
+        edit_c.write_bytes(edit_bytes)
+        cache_dir = self.temp / "kcache"
+        compiled = live.compile_kernel(
+            TOOLS.parent, "HEAD", "nc_relu2_gaudi2.o", edit_c, cache_dir,
+            compiler=fake_cc, defines=["-DUNROLL=2"],
+        )
+        self.assertEqual(compiled["source"], str(edit_c.resolve()))
+        self.assertEqual(compiled["source_sha256"], hashlib.sha256(edit_bytes).hexdigest())
+        self.assertEqual(compiled["pin"], expected_pin)
+        self.assertEqual(compiled["object_sha256"], expected_obj_sha)
+        self.assertEqual(compiled["text_bytes"], 256)
+        self.assertEqual(compiled["defines"], ["-DUNROLL=2"])
+
+        # Wire request strips client-only metadata without mutating the original request.
+        req = live.build_try_request("k-prov", kernel_specs=[compiled])
+        wire = live.wire_request(req)
+        self.assertEqual(wire["kernels"], [{"target": "nc_relu2_gaudi2.o", "path": compiled["path"], "pin": expected_pin}])
+        self.assertIn("source", req["kernels"][0])
+
+        # enrich_ledger_entry attaches structured kernels and order provenance (even on refused tries).
+        refused = live.enrich_ledger_entry({"ok": False, "cmd": "try", "id": "k-prov", "status": "refused"}, req)
+        self.assertEqual(refused["kernels"], [{
+            "target": "nc_relu2_gaudi2.o",
+            "object": compiled["path"],
+            "object_sha256": expected_obj_sha,
+            "text_sha384": expected_pin,
+            "text_bytes": 256,
+            "source": str(edit_c.resolve()),
+            "source_sha256": hashlib.sha256(edit_bytes).hexdigest(),
+            "defines": ["-DUNROLL=2"],
+        }])
+
+        # End-to-end live try over a local Unix socket keeps wire payload minimal and returns enriched kernels.
+        sock_path = self.temp / "prov.sock"
+        wire_seen = []
+        done = threading.Event()
+
+        def serve():
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(2)
+            srv.settimeout(5.0)
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    raw = conn.recv(65536).decode("utf-8").strip()
+                    wire_seen.append(json.loads(raw))
+                    rep = {"ok": True, "cmd": "try", "id": "k-pre", "status": "ok", "exact": True,
+                           "med_ms": 200.0, "control_ms": 210.0, "delta_pct": 4.76}
+                    conn.sendall((json.dumps(rep) + "\n").encode("utf-8"))
+            finally:
+                done.set()
+                srv.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        for _ in range(50):
+            if sock_path.exists():
+                break
+            time.sleep(0.02)
+        out = json.loads(run("live", "try", sock_path, "--id", "k-pre", "--kernel", f"nc_relu2_gaudi2.o:{obj_path}"))
+        t.join(timeout=3.0)
+        self.assertEqual(wire_seen[0]["kernels"], [{
+            "target": "nc_relu2_gaudi2.o",
+            "path": str(obj_path.resolve()),
+            "pin": expected_pin,
+        }])
+        self.assertEqual(out["kernels"], [{
+            "target": "nc_relu2_gaudi2.o",
+            "object": str(obj_path.resolve()),
+            "object_sha256": expected_obj_sha,
+            "text_sha384": expected_pin,
+            "text_bytes": 256,
+        }])
+
+        # Concurrent append_ledger writes stay valid JSON lines.
+        ledger = self.temp / "concurrent-ledger.jsonl"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda i: live.append_ledger(ledger, {"seq": i, "kernels": out["kernels"]}), range(24)))
+        rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+        self.assertEqual(sorted(r["seq"] for r in rows), list(range(24)))
+
 
 if __name__ == "__main__":
     unittest.main()

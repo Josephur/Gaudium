@@ -444,6 +444,7 @@ def main():
             )
         if is_sock:
             reply = live.send(target, req)
+            reply = live.enrich_ledger_entry(reply, req)
             print(json.dumps(reply, separators=(",", ":")))
             return 0 if reply.get("ok") else 1
         args.payload = req
