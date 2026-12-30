@@ -72,9 +72,8 @@ pub struct StepOpts {
     /// FP8 weight GEMMs in the DSpine / Inkling 2 MTP drafter's layers: `None` = on when the
     /// drafter's activation-scale table exists, `Some(false)` = BF16.
     pub draft_fp8: Option<bool>,
-    /// FP8 vs 16-bit BF16 readout head (`W_head`) when the Inkling 2 MTP drafter runs in FP8:
-    /// `None` = default (`bf16`), `Some(false)` = 16-bit BF16 `W_head`, `Some(true)` = FP8 `mtw_W_head`.
-    pub draft_head_fp8: Option<bool>,
+    /// The format of the head a built-in drafter scores with (`--draft-head`). `None` = BF16.
+    pub draft_head: Option<DraftHead>,
     /// The drafter's activation-scale table (default `<draft dir>-gaudium-pc/act_scales_ds.txt`).
     pub draft_fp8_act: Option<PathBuf>,
     /// Calibration run: the drafter stays BF16, its GEMM input sites are read back after every
@@ -166,7 +165,7 @@ impl Default for StepOpts {
             profile: Vec::new(),
             draft_vocab: None,
             draft_fp8: None,
-            draft_head_fp8: None,
+            draft_head: None,
             draft_fp8_act: None,
             draft_fp8_calibrate: None,
             draft_ring: None,
@@ -299,7 +298,7 @@ impl StepOpts {
     pub fn clear_drafter_env(&mut self) {
         self.draft_vocab = None;
         self.draft_fp8 = None;
-        self.draft_head_fp8 = None;
+        self.draft_head = None;
         self.draft_fp8_act = None;
         self.draft_fp8_calibrate = None;
         self.draft_ring = None;
@@ -320,7 +319,7 @@ impl StepOpts {
             mtp_gate: _,
             // Checked by each Direct family's precision / activation-table / calibration admission:
             draft_fp8: _,
-            draft_head_fp8: _,
+            draft_head: _,
             draft_fp8_act: _,
             draft_fp8_calibrate: _,
             // SynapseAI-only drafter steering & experiment fields:
@@ -406,7 +405,7 @@ impl StepOpts {
                 "1" => Some(true),
                 _ => None,
             }),
-            draft_head_fp8: var("GAUDIUM_DRAFT_HEAD_FP8").and_then(|v| parse_draft_head_fp8(&v)),
+            draft_head: var("GAUDIUM_DRAFT_HEAD_FP8").and_then(|v| DraftHead::parse(&v)),
             draft_fp8_act: var("GAUDIUM_DRAFT_FP8_ACT").map(PathBuf::from),
             draft_fp8_calibrate: None,
             draft_ring: switch("GAUDIUM_DRAFT_RING"),
@@ -458,11 +457,35 @@ impl StepOpts {
     }
 }
 
-fn parse_draft_head_fp8(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "off" | "bf16" => Some(false),
-        "1" | "true" | "on" | "fp8" => Some(true),
-        _ => None,
+/// The head a built-in drafter scores with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftHead {
+    Bf16,
+    Fp8,
+    /// FP8 rows in groups, of which each draft reads the likely ones only.
+    Fp8Groups,
+}
+
+impl DraftHead {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "bf16" => Some(Self::Bf16),
+            "1" | "true" | "on" | "fp8" => Some(Self::Fp8),
+            "fp8-groups" => Some(Self::Fp8Groups),
+            _ => None,
+        }
+    }
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+            Self::Fp8Groups => "fp8-groups",
+        }
+    }
+
+    pub const fn fp8(self) -> bool {
+        !matches!(self, Self::Bf16)
     }
 }
 
@@ -471,15 +494,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn draft_head_fp8_parses_modes() {
+    fn draft_head_parses_its_words() {
         for v in ["0", "false", "off", "bf16", " BF16 "] {
-            assert_eq!(parse_draft_head_fp8(v), Some(false), "{v}");
+            assert_eq!(DraftHead::parse(v), Some(DraftHead::Bf16), "{v}");
         }
         for v in ["1", "true", "on", "fp8", " FP8 "] {
-            assert_eq!(parse_draft_head_fp8(v), Some(true), "{v}");
+            assert_eq!(DraftHead::parse(v), Some(DraftHead::Fp8), "{v}");
         }
-        assert_eq!(parse_draft_head_fp8("int8"), None);
-        assert_eq!(parse_draft_head_fp8(""), None);
+        for head in [DraftHead::Bf16, DraftHead::Fp8, DraftHead::Fp8Groups] {
+            assert_eq!(DraftHead::parse(head.word()), Some(head));
+        }
+        assert_eq!(DraftHead::parse("int8"), None);
+        assert_eq!(DraftHead::parse(""), None);
     }
 
     #[test]

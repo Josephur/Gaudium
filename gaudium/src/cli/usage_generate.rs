@@ -602,12 +602,15 @@ pub(super) fn print_tail() {
          \x20                       --nemochonk-net-fw. --nemochonk-verify-transport enables\n\
          \x20                       per-transfer 64-bit checksums. --precision chooses the weight\n\
          \x20                       formats of the load: bf16 (default; routed experts as in the\n\
-         \x20                       file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts and FP8\n\
-         \x20                       draft head) or fp8 (also GAUDIUM_NEMO_DENSE=fp8 and\n\
-         \x20                       GAUDIUM_NEMO_MIXERS=fp8); attention and the experts' latent\n\
-         \x20                       projections are BF16 without GAUDIUM_NEMO_FULL_FP8=1, the target's\n\
-         \x20                       head without GAUDIUM_NEMO_TARGET_HEAD=fp8 and the drafter's layers\n\
-         \x20                       without GAUDIUM_NEMO_DRAFTER_LAYERS=fp8. A GAUDIUM_NEMO_* setting\n\
+         \x20                       file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts) or fp8\n\
+         \x20                       (also GAUDIUM_NEMO_DENSE=fp8 and GAUDIUM_NEMO_MIXERS=fp8);\n\
+         \x20                       attention and the experts' latent projections are BF16 without\n\
+         \x20                       GAUDIUM_NEMO_FULL_FP8=1, the target's head without\n\
+         \x20                       GAUDIUM_NEMO_TARGET_HEAD=fp8, the drafter's layers without\n\
+         \x20                       GAUDIUM_NEMO_DRAFTER_LAYERS=fp8 and the drafter's head without\n\
+         \x20                       --draft-head. Cards, slots, context and free memory never\n\
+         \x20                       change a format: what does not fit is refused.\n\
+         \x20                       A GAUDIUM_NEMO_* setting\n\
          \x20                       that contradicts the word refuses the load before a card is\n\
          \x20                       opened; auto leaves the formats to those settings. With --serve,\n\
          \x20                       pass --nemochonk-direct-model <id> (repeatable) and\n\
@@ -634,24 +637,14 @@ pub(super) fn print_tail() {
          \x20                       and per-stage step breakdowns (GAUDIUM_NEMO_PROFILE=1; set\n\
          \x20                       GAUDIUM_NEMO_NO_DECODE_CACHE=1 to bypass cached joined decode DAGs,\n\
          \x20                       GAUDIUM_NEMO_PREWARM=0 to skip load-time hot decode pre-warming,\n\
-         \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts and the\n\
-         \x20                       full FP8 draft head. Per-part settings take precedence.\n\
-         \x20                       With --precision auto and no weight settings, one lane on\n\
-         \x20                       one or four cards uses V2 routed experts when geometry and\n\
-         \x20                       reports firmware allow it. Dense and shared weights, mixers\n\
-         \x20                       and the target head stay BF16. With MTP, one-lane hybrid\n\
-         \x20                       loads try grouped FP8 on one card only. On four cards, or\n\
-         \x20                       if groups do not fit, they try full FP8. Both fall back\n\
-         \x20                       to shared BF16 to preserve the requested context.\n\
-         \x20                       With two to four lanes on one card, Nano with MTP tries\n\
-         \x20                       V2 experts and the full FP8 draft head together when the\n\
-         \x20                       wide command area fits. Explicit formats take precedence.\n\
-         \x20                       GAUDIUM_DRAFT_SHORTLIST=full-fp8 selects the full FP8 head,\n\
-         \x20                       and 0 keeps the shared head. Grouped tables are cached in\n\
+         \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts (default 0:\n\
+         \x20                       the experts as in the file). Per-part settings take precedence.\n\
+         \x20                       GAUDIUM_DRAFT_SHORTLIST names the drafter's head as --draft-head\n\
+         \x20                       does: full-fp8, groups or 0 (default, the shared BF16 head).\n\
+         \x20                       Grouped tables are cached in\n\
          \x20                       <checkpoint>-gaudium-pc/draft-groups. The loaded formats\n\
          \x20                       line reports experts=fp8-v2 or experts=file. V2 can change\n\
-         \x20                       target tokens. Use --precision bf16 or\n\
-         \x20                       GAUDIUM_NEMO_MOE_V2=0 for file experts.\n\
+         \x20                       target tokens.\n\
          \x20                       GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams\n\
          \x20                       lossless BF16 trunk weights. Mode 1 keeps expanding FFNs\n\
          \x20                       raw. Experimental speed also keeps matrices raw when\n\
@@ -1186,9 +1179,11 @@ pub(super) fn print_tail() {
          \x20                       has it in FP8 only: name it with 1. DFlash2 and the assistant\n\
          \x20                       of Gemma 4 take FP8 beside either format.\n\
          \x20                       The verify stays as it is: the output is unchanged\n\
-         \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
-         \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
-         \x20                       GAUDIUM_DRAFT_HEAD_FP8)\n\
+         \x20 --draft-head <m>      The output layer the drafter scores with: bf16 (default), fp8, or for\n\
+         \x20                       NemoChonk also fp8-groups (only the best groups of similar\n\
+         \x20                       output rows are scored). Inkling 2 takes fp8 beside --draft-fp8 1\n\
+         \x20                       (or GAUDIUM_DRAFT_HEAD_FP8), NemoChonk beside any weights on any\n\
+         \x20                       number of cards. The output is unchanged\n\
          \x20 --draft-fp8-act <f>   The drafter's activation-scale table (or GAUDIUM_DRAFT_FP8_ACT;\n\
          \x20                       default <draft dir>-gaudium-pc/act_scales_ds.txt)\n\
          \x20 --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one\n\

@@ -210,10 +210,10 @@ impl AppState {
         // A load that settles its formats part by part says them itself, as its start will
         // (a load its start refuses never runs: the words of its precision stand in).
         let own_formats = m.spec.nemochonk.as_deref().and_then(|nc| {
-            use crate::engine::nemochonk::runtime::engine::formats_for_cards;
-            let cards = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.cards.as_deref());
+            use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
+            let head = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.draft_head);
             let formats = self.comparison.as_ref().and_then(|c| c.nemo_formats(&m.id))
-                .or_else(|| formats_for_cards(nc, configured, cards, m.ctx_budget.slots as u64).ok().map(|v| v.0))?;
+                .or_else(|| StageFormats::of_load(nc, configured, FormatSettings::from_env().with_draft_head(head, nc.vocab_size).ok()?).ok().map(|v| v.0))?;
             Some((formats.spec_flags(), formats.parts(m.spec.vocab).to_vec()))
         });
         let (flags, parts) = own_formats.unzip();

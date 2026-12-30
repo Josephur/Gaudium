@@ -35,7 +35,7 @@ pub(super) struct Choice {
 pub(crate) struct Started {
     precision: Option<crate::engine::fp8_graph::WeightPrecision>,
     kv: (Option<crate::decisions::KvDtype>, Option<bool>, Option<PathBuf>),
-    drafter: (Option<PathBuf>, bool, Option<bool>, Option<PathBuf>),
+    drafter: (Option<PathBuf>, bool, Option<bool>, Option<crate::engine::step_opts::DraftHead>, Option<PathBuf>),
     fp8: (Option<PathBuf>, Option<PathBuf>),
 }
 
@@ -44,7 +44,7 @@ impl Started {
         Self {
             precision: o.precision,
             kv: (o.kv_dtype, o.kv_fp8_values, o.kv_scales.clone()),
-            drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8, o.draft_beside.clone()),
+            drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8, o.draft_head, o.draft_beside.clone()),
             fp8: (o.fp8_act.clone(), o.fp8_cache.clone()),
         }
     }
@@ -52,7 +52,7 @@ impl Started {
     fn restore(self, o: &mut ModelRunOptions) {
         o.precision = self.precision;
         (o.kv_dtype, o.kv_fp8_values, o.kv_scales) = self.kv;
-        (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_beside) = self.drafter;
+        (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_head, o.draft_beside) = self.drafter;
         (o.fp8_act, o.fp8_cache) = self.fp8;
     }
 }
@@ -153,18 +153,11 @@ fn same_files(cfg: &ServerConfig, a: &str, b: &str) -> bool {
     direct::family_of(a).is_some() && direct::family_of(b).is_some() && of(a).is_some_and(|x| Some(x) == of(b))
 }
 
-/// The formats of this alias. When placement can change the target weights, ask the load planner.
-/// Other choices use the family's format check alone and can still fail placement.
-// TODO(proof #1217): a plan can only change a format the engine settles by available memory.
+/// The formats of this alias, by the family's format check alone: the load can still fail its placement, which
+/// changes no format.
 pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kind>), String> {
     let mut cfg = cfg.clone();
     let engine = direct::settings(&mut cfg, id).ok_or("This server has no Direct engine for this model.")??;
-    // The target as well as the head can change when the larger command area fits.
-    if (2..=4).contains(&engine.lanes) && engine.precision == crate::engine::fp8_graph::WeightPrecision::Auto
-        && direct::family_of(id) == Some(crate::model_spec::ModelFamily::NemoChonk)
-    {
-        return loaded_as(&cfg, id, None).map(|a| (a.choice, a.kind)).map_err(Refusal::text);
-    }
     let l = loaded_at_start(&cfg, &engine)?;
     Ok((choice_of(&cfg, id, &l), l.drafter))
 }
@@ -307,7 +300,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
             Drafter::Own => (None, true),
             Drafter::File(path) => (Some(path.clone()), false),
         };
-        o.draft_fp8 = None;
+        (o.draft_fp8, o.draft_head) = (None, None);
         // (the second drafter was asked for beside the first one)
         o.draft_beside = None;
     } else if from.is_none() && choice.drafter == Drafter::None {
@@ -322,9 +315,16 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     let chosen = kind.and_then(|k| table::draft_format(&shape, k, true, choice.weights)).is_some_and(|s| s == Support::Built || choice.draft_fp8 == Some(true));
     let o = options_of(&mut cfg, id);
     if !chosen {
-        o.draft_fp8 = None;
+        (o.draft_fp8, o.draft_head) = (None, None);
     } else if from.as_ref().is_none_or(|f| (f.weights, f.draft_fp8) != (choice.weights, choice.draft_fp8) || !same_drafter(&f.drafter, &choice.drafter)) {
-        o.draft_fp8 = choice.draft_fp8;
+        // (the part of a NemoChonk drafter that has a choice here is its head)
+        if shape.family == ModelFamily::NemoChonk {
+            use crate::engine::step_opts::DraftHead;
+            let named = o.draft_head.filter(|h| h.fp8()).unwrap_or(DraftHead::Fp8);
+            o.draft_head = choice.draft_fp8.map(|fp8| if fp8 { named } else { DraftHead::Bf16 });
+        } else {
+            o.draft_fp8 = choice.draft_fp8;
+        }
     }
     Ok(cfg)
 }
@@ -372,11 +372,7 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This server has no Direct engine for this model.".into()))??;
-    let mut l = loaded_at_start(&cfg, &plan.engine).map_err(Refusal::Other)?;
-    if let Some((weights, fp8)) = plan.planned_nemo {
-        l.weights = weights;
-        l.draft_fp8 = l.drafter.map(|_| fp8);
-    }
+    let l = loaded_at_start(&cfg, &plan.engine).map_err(Refusal::Other)?;
     Ok(Admitted {
         choice: choice_of(&cfg, id, &l),
         kind: l.drafter,
@@ -736,7 +732,7 @@ impl Screen<'_> {
         let act = with(&cfg, self.id, &Choice { weights, ..self.choice.clone() }).ok()?;
         let files = own(&act, self.id).map(|o| (o.fp8_act.clone(), o.fp8_cache.clone()))?;
         let o = options_of(&mut cfg, self.id);
-        (o.precision, o.kv_dtype, o.kv_fp8_values, o.draft_fp8) = (weights.precision(), None, None, None);
+        (o.precision, o.kv_dtype, o.kv_fp8_values, o.draft_fp8, o.draft_head) = (weights.precision(), None, None, None, None);
         (o.fp8_act, o.fp8_cache) = files;
         (o.draft_model, o.own_mtp) = match drafter {
             Drafter::None if self.shape.family == ModelFamily::NemoChonk => (Some(PathBuf::from("off")), false),

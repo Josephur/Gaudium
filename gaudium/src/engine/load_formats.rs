@@ -108,7 +108,7 @@ impl Weights {
             Self::Bf16 if native => "every matrix but the experts, which keep the low-bit format of the file",
             Self::Bf16 => "every matrix in BF16",
             Self::Fp8 if nemochonk => "the experts, the dense blocks, the shared experts and the two wide products of each recurrent mixer in FP8; attention, the other projections, embedding, output layer and norms stay BF16",
-            Self::Fp8Experts if nemochonk => "the experts in FP8 and the drafter's output layer; everything else in BF16",
+            Self::Fp8Experts if nemochonk => "the experts in FP8, everything else in BF16",
             Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8Experts => "only the experts in FP8, everything else in BF16: the usual FP8 of this model",
@@ -281,8 +281,8 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
 pub fn draft_format(shape: &Shape, kind: Kind, fp8: bool, weights: Weights) -> Option<Support> {
     use ModelFamily::*;
     match (kind, shape.family) {
-        // (the drafter's head follows the weights: FP8 with FP8 experts, unless a setting says otherwise)
-        (Kind::Mtp, NemoChonk) => None,
+        // (the head it scores with: its layers have settings of their own)
+        (Kind::Mtp, NemoChonk) => Some(Built),
         (Kind::DSpine, Qwen3 | Qwen35Dense) if fp8 && weights != Weights::Fp8 => Some(NotYet(ALL_FORMATS, "This drafter runs in FP8 only beside FP8 weights so far.")),
         (Kind::DSpine, Qwen35Dense) if !fp8 && weights == Weights::Fp8 => Some(NotYet(ALL_FORMATS, "Beside FP8 weights this drafter runs in FP8 only so far.")),
         (Kind::DSpine, Qwen3 | Qwen35Dense) => Some(Built),
@@ -344,7 +344,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
             let (formats, _) = admitted_formats(cfg, &nc)?;
             (spec.fp8_weights, spec.fp8_moe_experts) = formats.spec_flags();
             own_weights = Some(nemochonk_weights(&formats));
-            draft_fp8 = drafter.map(|_| formats.draft_head.has_fp8_head());
+            draft_fp8 = drafter.map(|_| formats.draft_head.has_fp8_head() || formats.draft_head.groups.is_some());
             // Attention K/V is BF16 (default) or opt-in FP8, the indexer's keys FP8 (default) or BF16.
             let kv_fmt = crate::engine::nemochonk::runtime::engine::resolve_kv_format(
                 cfg.kv_dtype,
@@ -500,8 +500,9 @@ mod tests {
             let (formats, _) = StageFormats::of_load(&spec, word, FormatSettings::default()).unwrap();
             assert_eq!(nemochonk_weights(&formats), called, "{word:?}");
             assert_eq!(weights(&shape, called), Built, "{word:?}");
-            // the drafter of the model itself has one format per load, which the load decides
-            assert_eq!(draft_format(&shape, Kind::Mtp, formats.draft_head.has_fp8_head(), called), None);
+            // no word names the head the model's own drafter scores with: it is BF16 until its option does
+            assert!(!formats.draft_head.has_fp8_head());
+            assert_eq!([false, true].map(|fp8| draft_format(&shape, Kind::Mtp, fp8, called)), [Some(Built); 2]);
         }
         assert!(StageFormats::of_load(&spec, P::Lbf16, FormatSettings::default()).is_err());
         assert_ne!(weights(&shape, Weights::Lbf16), Built);

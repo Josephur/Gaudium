@@ -424,7 +424,7 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
         _ => return Err("a Direct Qwen3.8 DFusion seed verifies one width, 7 or 15".into()),
     };
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -651,7 +651,7 @@ pub(super) fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
 pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     admit_owner(cfg)?;
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -683,7 +683,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
                 .into(),
         );
     }
-    if cfg.step.draft_head_fp8.is_some() {
+    if cfg.step.draft_head.is_some() {
         return Err(
             "Direct Qwen3 ties the drafter readout precision to the drafter and does not support --draft-head"
                 .into(),

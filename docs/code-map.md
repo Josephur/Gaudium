@@ -1196,7 +1196,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/src/engine/nemochonk/runtime/engine/`
 
-- `commands.rs`: Resolve the command area and the formats that fit beside it in one placement
+- `commands.rs`: Resolve the command area of a load
 
 ### `gaudium/src/engine/nemochonk/runtime/scheduler/`
 

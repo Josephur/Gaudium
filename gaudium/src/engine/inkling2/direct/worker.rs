@@ -57,7 +57,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
 fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
     let Some(SpecConfig { method, draft_k }) = &cfg.spec else {
         if cfg.step.draft_fp8.is_some()
-            || cfg.step.draft_head_fp8.is_some()
+            || cfg.step.draft_head.is_some()
             || cfg.step.draft_fp8_act.is_some()
             || cfg.step.draft_fp8_calibrate.is_some()
         {
@@ -74,7 +74,7 @@ fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
     if !own || draft_k.contains(&0) {
         return Err("Inkling 2 Direct drafts with the checkpoint's own drafter alone: --spec mtp with --draft-k 1 to 7".into());
     }
-    if [cfg.step.draft_fp8, cfg.step.draft_head_fp8].contains(&Some(true))
+    if [cfg.step.draft_fp8, cfg.step.draft_head.map(|h| h.fp8())].contains(&Some(true))
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {

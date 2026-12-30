@@ -220,7 +220,7 @@ fn every_tail_width_binds_with_fp8_mixers_fp8_caches_and_the_split_scan() {
 fn prompt_tiles_and_steps_bind_with_every_projection_in_fp8() {
     let of = |mixers_bf16: Option<&'static str>| {
         move |spec: &NemoChonkSpec| {
-            StageFormats::resolve(spec, FormatVars { full_fp8: Some("1"), mixers_bf16, ..FormatVars::default() }).unwrap()
+            StageFormats::resolve(spec, FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), mixers_bf16, ..FormatVars::default() }).unwrap()
         }
     };
     let bf16 = tiles(|_| StageFormats::BF16);
@@ -255,9 +255,9 @@ fn a_prompt_tile_leaves_the_v2_experts_their_scratch_in_every_format() {
     let cases = [
         FormatVars::default(),
         FormatVars { moe_v2: Some("1"), ..FormatVars::default() },
-        FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() },
-        FormatVars { full_fp8: Some("1"), ..FormatVars::default() },
-        FormatVars { full_fp8: Some("1"), mixers_bf16: Some("0,3,20,39"), ..FormatVars::default() },
+        FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() },
+        FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() },
+        FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), mixers_bf16: Some("0,3,20,39"), ..FormatVars::default() },
     ];
     // (each height of the expert slots with the placement that was made for it, as a load does)
     for (spec, cards, max_ctx, slot_h) in [
@@ -380,7 +380,7 @@ fn v2_over(cfg: &MoeBlockConfig, any: Span) -> V2Fp8WeightSpans {
 #[test]
 fn prompt_tiles_and_steps_bind_with_the_target_head_in_fp8() {
     let formats = |spec: &NemoChonkSpec| {
-        StageFormats::resolve(spec, FormatVars { full_fp8: Some("1"), target_head: Some("fp8"), ..FormatVars::default() }).unwrap()
+        StageFormats::resolve(spec, FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), target_head: Some("fp8"), ..FormatVars::default() }).unwrap()
     };
     let short = tiles(formats);
     let long = tiles_with(formats, PrefillOptions::default(), None, 1_048_576, &[64, 1024]);
@@ -390,7 +390,7 @@ fn prompt_tiles_and_steps_bind_with_the_target_head_in_fp8() {
 fn masked_prefill_nano_flash_binds_both_precisions() {
     let opts = PrefillOptions { mask_tail: true, ..Default::default() };
     let fp8 = FormatVars { dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() };
-    let full = FormatVars { full_fp8: Some("1"), target_head: Some("fp8"), ..FormatVars::default() };
+    let full = FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), target_head: Some("fp8"), ..FormatVars::default() };
     // One padded program (the widest below a larger tile is never padded).
     let padded: Vec<u32> = CANONICAL_WIDE_PREFILL_BUCKETS.into_iter().filter(|&w| w <= 1024).collect();
     for vars in [FormatVars::default(), fp8, full] {
