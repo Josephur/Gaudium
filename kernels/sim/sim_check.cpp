@@ -2038,7 +2038,46 @@ static std::string case_ik_deq(Glue& /*tpc_glue*/) {
 
 // The attention softmax of the Direct Inkling 2 engine over a ring and over two chunks of a cache, against the formula in double
 // precision: the weights and the row's maximum and sum, zero at every key a row does not see.
+// The walk over a box's points in whole chunks, from the kernel's own header: every small box against counting them one by one.
+#define s_i32_min(a_, b_) std::min<int>(a_, b_)
+#include "../tpc/ik_whole.h"
+// The first bit that differs in the first n rows. Rows with a NaN (`nans`: 3 and 6 of 8) are counted alone: which lanes keep one depends on
+// the order of the maximum.
+static std::string ik_differ(Buf& p, Buf& q, Buf& s, Buf& t, size_t n, size_t C, bool nans) {
+    auto left_out = [&](size_t row) { return nans && (row % 8 == 3 || row % 8 == 6); };
+    for (size_t i = 0; i < n * 128; ++i)
+        if (!left_out(i / 128) && std::memcmp(s.f32() + i, t.f32() + i, 4)) return "row " + std::to_string(i / 128) + " number " + std::to_string(i % 128) + ": " + std::to_string(t.f32()[i]) + " for " + std::to_string(s.f32()[i]);
+    for (size_t i = 0; i < n * C; ++i)
+        if (!left_out(i / C) && p.bf16()[i] != q.bf16()[i]) return "row " + std::to_string(i / C) + " key " + std::to_string(i % C) + ": " + std::to_string(q.bf16()[i]) + " for " + std::to_string(p.bf16()[i]);
+    return "";
+}
+static std::string ik_whole_points() {
+    const int R = 3;
+    for (int nch = 1; nch <= 5; ++nch)
+        for (int G = 1; G <= 3; ++G)
+            for (int whole = 1; whole <= nch; ++whole)
+                for (int start = 0; start < R * G * nch; ++start)
+                    for (int size = 1; start + size <= R * G * nch; ++size) {
+                        std::vector<std::pair<int, int>> want, got;
+                        for (int pp = start; pp < start + size; ++pp)
+                            if (pp % nch < whole) want.push_back({pp / nch / G, pp % nch * G + pp / nch % G});
+                        int ch = start % nch, g = start / nch % G, row = start / nch / G, todo = WHOLE_POINTS(start, size);
+                        const size_t n = size_t(std::max(todo, 0));
+                        WHOLE_FIRST
+                        while (todo > 0 && got.size() < want.size()) {
+                            int r, b;
+                            PICK(r, b)
+                            got.push_back({r, b});
+                        }
+                        if (n != want.size() || got != want)
+                            return "the box " + std::to_string(start) + " + " + std::to_string(size) + " of " + std::to_string(nch) + " chunks, " + std::to_string(whole) + " whole";
+                    }
+    return "";
+}
+#undef s_i32_min
+
 static std::string case_ik_softmax(Glue& g) {
+    if (std::string e = ik_whole_points(); !e.empty()) return e;
     const uint32_t G = 8, GQ = 3, T = 16, EXT = 1024, BOFF = 1023, W = 1024;
     const float scale = 0.08838834764f;
     uint32_t bits;
@@ -2049,16 +2088,48 @@ static std::string case_ik_softmax(Glue& g) {
     float* bp = reinterpret_cast<float*>(bias.bytes.data());
     for (size_t i = 0; i < bias.count(); ++i) bp[i] = small(rng);
     auto biased = [&](uint32_t h, uint32_t t, uint32_t d) { return bp[(size_t(h % 8 / 4) * GQ * T + h / 8 * T + t) * 4 * EXT + h % 4 * EXT + BOFF - d]; };
-    for (auto [ring, cur] : {std::pair<int, int>{1, 5}, {1, 1500}, {1, 5000}, {0, 100}, {0, 4090}, {0, 6997}}) {
+    for (auto [ring, cur, odd] : {std::array<int, 3>{1, 5}, {1, 1500}, {1, 5000}, {0, 100}, {0, 4090}, {0, 6997}, {0, 9000}, {0, 9300}, {0, 9300, 1}}) {
         const uint32_t C = ring ? 2048 : 4096, nch = ring ? 1 : 2, B = G * nch, R = GQ * T;
         Buf sc(DATA_F32, {C, R, B}), cursor(DATA_I32, {1}), P(DATA_BF16, {C, R, B}), stats(DATA_F32, {64, 2, R, B});
         float* sp = reinterpret_cast<float*>(sc.bytes.data());
         for (size_t i = 0; i < sc.count(); ++i) sp[i] = dist(rng);
         reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = cur;
+        // Rows of values no score takes: the bytes of one row at a time hold for them too.
+        if (odd) {
+            const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN(), top = std::numeric_limits<float>::max();
+            for (size_t r = 0; r < R * B; ++r)
+                for (size_t j = 0; j < C; ++j) {
+                    float& x = sp[r * C + j];
+                    switch (r % 8) {
+                        case 0: x = -inf; break;
+                        case 1: x = -top; break;
+                        case 2: x = j % 3 ? -top : -2e28f; break;
+                        case 3: if (j % 97 == 5) x = nan; break;
+                        case 4: x = j % 2 ? 0.0f : -0.0f; break;
+                        case 5: x = j % 2 ? -inf : x * 1e-30f; break;
+                        case 6: x = nan; break;
+                        default: if (j == 7) x = top; break;
+                    }
+                }
+        }
         std::fill(P.bytes.begin(), P.bytes.end(), 0xa5);
         std::string e = simulate(g, "ik_softmaxh", {&sc, &bias, &cursor}, {&P, &stats}, {T, 0, ring ? W : 0, uint32_t(ring), nch, GQ, BOFF, bits}, nullptr, false, R * B);
         if (!e.empty()) return e;
         g_note += (g_note.empty() ? "" : ", ") + std::to_string(g_cycles / (R * B)) + " cycles a row";
+        // Where every chunk lies whole beyond the bias, the sweeps over two rows keep the bytes of one row at a time, also for an odd number of rows.
+        for (uint32_t left = 0; left < 2 && !ring && cur >= int(BOFF + nch * C); ++left) {
+            Buf P1(DATA_BF16, {C, R, B}), stats1(DATA_F32, {64, 2, R, B});
+            e = simulate(g, left ? "ik_softmaxh" : "ik_softmax", {&sc, &bias, &cursor}, {&P1, &stats1}, {T, 0, 0, 0, nch, GQ, BOFF, bits}, nullptr, false, R * B - left);
+            if (!e.empty()) return e;
+            const size_t n = R * B - left;
+            if (std::string d = ik_differ(P1, P, stats1, stats, n, C, odd); !d.empty())
+                return d + (left ? ", an odd number of rows" : ", two rows at a time") + " against one at cursor " + std::to_string(cur);
+            size_t nans = 0;
+            for (size_t i = 0; odd && i < n * 128; ++i) nans += std::isnan(stats1.f32()[i]) != std::isnan(stats.f32()[i]);
+            if (odd) g_note += " (" + std::to_string(nans) + " NaN lanes of the statistics differ)";
+            if (!left) g_note += " (one at a time " + std::to_string(g_cycles / (R * B)) + ")";
+        }
+        if (odd) continue;
         const float* st = reinterpret_cast<const float*>(stats.bytes.data());
         for (uint32_t b = 0; b < B; ++b)
             for (uint32_t r = 0; r < R; ++r) {
