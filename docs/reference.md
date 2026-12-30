@@ -1690,11 +1690,6 @@ Engine environment variables:
                         scale table while a Muse Glimmer --precision fp8 load uploads.
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
-  GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue
-                        libraries, as in the kernel simulator (docs/kernel-sim.md). No
-                        engine loads the glue, a Direct load reads the pinned objects
-  GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels
-                        prints the tensor shapes of a node it refuses
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
                         version (release builds set it; unset = the version alone).

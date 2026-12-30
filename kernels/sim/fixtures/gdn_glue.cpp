@@ -71,7 +71,7 @@
 // GC requires GetShapeInference and GetLibVersion entry points (KERNEL_DB log) or the library is skipped.
 //   gaudium_ple_sync    qwen4_exp, GAUDIUM_PLE_GATE=1: hold the n-gram rows of a decode step until the host's flag, then copy them   ELF: GAUDIUM_PLESYNC_ELF
 #include "tpc_kernel_lib_interface.h"
-#include "../tpc/attn_softmax16_coeffs.h"
+#include "../../tpc/attn_softmax16_coeffs.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
