@@ -58,6 +58,7 @@ export function loadInsightTab() { try { return localStorage.getItem(TAB_KEY); }
 export function saveInsightTab(id) { try { localStorage.setItem(TAB_KEY, id); } catch { /* storage blocked: lasts for this tab */ } }
 
 // whether an Observatory in a hidden tab goes on asking the server, and with that recording (js/observatory/source.js)
-const BACKGROUND_KEY = 'gaudium-ui.observatory.background';
-export function loadBackground() { try { return localStorage.getItem(BACKGROUND_KEY) !== '0'; } catch { return true; } }
-export function saveBackground(v) { try { localStorage.setItem(BACKGROUND_KEY, v ? '1' : '0'); } catch { /* storage blocked: lasts for this tab */ } }
+export const BACKGROUND_KEY = 'gaudium-ui.observatory.background';
+let ownBackground; // the choice of this tab where storage is blocked
+export function loadBackground() { try { return ownBackground ?? localStorage.getItem(BACKGROUND_KEY) !== '0'; } catch { return true; } }
+export function saveBackground(v) { try { localStorage.setItem(BACKGROUND_KEY, v ? '1' : '0'); ownBackground = undefined; } catch { ownBackground = v; } }

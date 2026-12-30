@@ -8,6 +8,8 @@ import {
   windowFor,
 } from '../js/observatory/trace.js';
 import { source } from '../js/observatory/source.js';
+import { gpu } from '../js/observatory/gpu.js';
+import { BACKGROUND_KEY } from '../js/lib/settings.js';
 import { banks, board, buses, camera, hit, stack } from '../js/observatory/geometry.js';
 import { chipActivity } from '../js/observatory/chip.js';
 import { scale } from '../js/observatory/timeline.js';
@@ -388,7 +390,7 @@ async function connection(frames, run, stored = new Map()) {
   try {
     set('document', page);
     set('location', {protocol:'http:'});
-    set('window', {addEventListener() {}});
+    set('window', {addEventListener:(n, f) => { on[n] = f; }});
     set('localStorage', {getItem:k => stored.get(k) ?? null, setItem:(k, v) => stored.set(k, v)});
     performance.now = () => now;
     set('setTimeout', (f, ms) => { timers.set(++id, [now+ms, f]); return id; });
@@ -416,7 +418,7 @@ async function connection(frames, run, stored = new Map()) {
       now = end;
     };
     const hide = hidden => { page.hidden = hidden; on.visibilitychange(); };
-    await run({input, seen, page, pass, hide, settle});
+    await run({input, seen, page, pass, hide, on});
   } finally {
     performance.now = clock;
     for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
@@ -494,4 +496,110 @@ test('with background recording switched off a hidden page sends no request, als
     await pass(1000);
     assert.deepEqual(seen.shown.at(-1), ['live', live[0].run]);
   }, stored);
+});
+
+test('a hidden page with a paused demo sends no request', async () => {
+  const none = [];
+  await connection(none, async ({input, seen, page, pass, hide}) => {
+    await input.start();
+    assert.equal(seen.states.at(-1), 'Demo');
+    input.pause(true);
+    hide(true);
+    const before = seen.asked;
+    await pass(60000);
+    assert.equal(seen.asked, before);
+    assert.doesNotMatch(page.title, /Recording/);
+    // back in view it looks for the first live step again, which plays
+    none.push(...dense.frames.slice(0, 3));
+    hide(false);
+    await pass(1000);
+    assert.equal(seen.shown.at(-1)[0], 'live');
+    hide(true);
+    assert.match(page.title, /Recording/, 'the pause was the demo\'s');
+    const live = seen.asked;
+    await pass(60000);
+    assert.ok(seen.asked > live);
+  });
+});
+
+test('turning background recording off in one tab stops the hidden others', async () => {
+  const stored = new Map();
+  await connection(dense.frames.slice(0, 3), async ({input, seen, page, pass, hide, on}) => {
+    await input.start();
+    hide(true);
+    await pass(20000);
+    assert.match(page.title, /Recording/);
+    let before = seen.asked;
+    on.storage({key:'another setting'});
+    await pass(0);
+    assert.equal(seen.asked, before, 'other settings of the page are no reason to ask');
+    stored.set(BACKGROUND_KEY, '0');
+    on.storage({key:BACKGROUND_KEY});
+    assert.match(page.title, /Paused/, 'at once');
+    await pass(60000);
+    assert.equal(seen.asked, before);
+    stored.set(BACKGROUND_KEY, '1');
+    on.storage({key:BACKGROUND_KEY});
+    await pass(20000);
+    assert.ok(seen.asked > before, 'and on again');
+    before = seen.asked;
+    stored.set(BACKGROUND_KEY, '0');
+    await pass(60000);
+    assert.equal(seen.asked, before, 'also when the event does not come');
+  }, stored);
+  const blocked = {get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); }};
+  await connection([], async ({input}) => {
+    input.background(false);
+    assert.equal(input.info().background, false, 'without storage the choice is this tab\'s');
+  }, blocked);
+  await connection([], async ({input}) => input.background(true), stored);
+});
+
+// WebGL that draws nothing and notes what the layer sheets and the marks were given.
+function recorder() {
+  const seen = {sheets:[], marks:[]};
+  let kind, marks;
+  const names = ['kind', 'marks'];
+  const gl = new Proxy({
+    getExtension:() => null, getParameter:() => 4096, getProgramInfoLog:() => '', isContextLost:() => false,
+    getProgramParameter:(_, what) => what === 'ACTIVE_UNIFORMS' ? names.length : true,
+    getActiveUniform:(_, i) => ({name:names[i]}), getUniformLocation:(_, name) => name,
+    checkFramebufferStatus:() => 'FRAMEBUFFER_COMPLETE',
+    uniform1i(at, v) { if (at === 'kind') kind = v; },
+    uniform3fv(at, v) { if (at === 'marks') marks = [...v]; },
+    // the glow is the 15th number of an instance, and 7 in the 13th says sheet
+    bufferData(_, data, _use, _from, length) {
+      if (data[12] === 7) seen.sheets.push(Array.from({length:length/16}, (_, i) => data[i*16+14]));
+    },
+    drawArrays(what, _, count) { if (what === 'POINTS' && kind === 3) seen.marks.push(marks.slice(0, count*3)); },
+  }, {get:(own, k) => own[k] ?? (/^[A-Z]/.test(k) ? k : () => ({}))});
+  const backend = gpu({getContext:() => gl});
+  const faces = stack(4, 1, 1.5);
+  const scene = {chip:false, index:1, lanes:3, committed:2, faces, selected:faces[1], blocks:faces};
+  const cam = camera(900, 600, .18, .22, 1);
+  return {seen, draw:(f, dirty) => backend.render(scene, cam, f, 1, 1, dirty)};
+}
+const peaked = peaks => ({...dense.frames[0], layers:4, rows:3, committed:2, bf16_peaks:peaks});
+
+test('a second capture with the run, step and shape of the first lights the sheets by its own peaks', () => {
+  const {seen, draw} = recorder();
+  const first = peaked([[0x3f80,0,0], [0x4040,0,0], [0x40e0,0,0], [0,0,0]]);
+  const second = peaked([[0x40e0,0,0], [0x4040,0,0], [0,0,0], [0x3f80,0,0]]);
+  draw(first, true);
+  draw(first, false);
+  assert.equal(seen.sheets.length, 1, 'one step is filled once');
+  draw(second, false);
+  assert.equal(seen.sheets.length, 2);
+  assert.notDeepEqual(seen.sheets[1], seen.sheets[0]);
+  const fresh = recorder();
+  fresh.draw(second, true);
+  assert.deepEqual(seen.sheets[1], fresh.seen.sheets[0]);
+});
+
+test('a rejected row has no mark on the selected sheet', () => {
+  const {seen, draw} = recorder();
+  draw(peaked([[0,0,0], [0x3f80,0x4040,0x4700], [0,0,0], [0,0,0]]), true);
+  assert.equal(seen.marks[0].length, 2*3, 'two committed rows, two marks');
+  draw(peaked([[0,0,0], [0x3f80,0x4040,0], [0,0,0], [0,0,0]]), false);
+  assert.deepEqual(seen.marks[1], seen.marks[0], 'the third row changes nothing');
 });

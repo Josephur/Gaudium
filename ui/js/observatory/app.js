@@ -150,7 +150,7 @@ function animate(now) {
 function pause(value) {
   paused = value;
   if (paused && deferred) display();
-  if (live) input.pause(value);
+  input.pause(value);
   start = carry = 0;
   cancelAnimationFrame(scheduled);
   if (!paused && !live) scheduled = requestAnimationFrame(animate);

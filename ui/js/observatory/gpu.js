@@ -160,13 +160,15 @@ function lights(f, layer, array) {
   }
   const row = f.bf16_peaks?.[layer] ?? [];
   const len = Math.min(row.length, 16);
-  for (let i = 0; i < len; i++) {
+  // Like the sheet, the marks leave out the rows that were not committed.
+  const count = Math.min(len, f.committed);
+  for (let i = 0; i < count; i++) {
     const y = bf16(row[i]);
     array[i*3] = -.45 + i%2*.36;
     array[i*3+1] = 1. - (2*i+1)/len;
     array[i*3+2] = y == null ? 0 : Math.min(1, .24 + Math.log2(1+y)/5);
   }
-  return len;
+  return count;
 }
 
 // The scene is one instanced draw, plus cached beams and two downsampled
@@ -211,7 +213,7 @@ export function gpu(canvas) {
   const cellInstances = new Float32Array(1024*16);
   const marks = new Float32Array(16*3);
   let cellCount = 0, squares = false;
-  let cellKey = '';
+  let cellFrame;
   const unitState = new Float32Array(5*4);
   const coreLevel = new Float32Array(24);
   const busA = new Float32Array(buses.length*4);
@@ -395,9 +397,9 @@ export function gpu(canvas) {
       gl.uniform1i(s.kind, 5);
       gl.drawArraysInstanced(gl.POINTS, 0, software ? 6 : 10, buses.length);
     } else {
-      const nextCellKey = `${f?.run}:${f?.step}:${f?.sample}:${scene.index}:${scene.faces.length}:${f?.cells?.data?.length ?? 0}:${f?.routes?.length ?? 0}`;
-      if (dirty || nextCellKey !== cellKey) {
-        cellKey = nextCellKey;
+      // By the record itself: another capture can have the same run and step.
+      if (dirty || f !== cellFrame) {
+        cellFrame = f;
         cellCount = fillLayerSquares(scene, f, cellInstances);
         squares = cellCount > 0;
         if (!squares) cellCount = fillLayerSheets(scene, f, cellInstances);

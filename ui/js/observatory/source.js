@@ -2,7 +2,7 @@
 import {
   frame, HIDDEN_LIMIT_MS, HIDDEN_PAGE_MS, kept, LIVE_PAGE_MS, ordered, parseTrace, SCHEMA,
 } from './trace.js';
-import { loadBackground, loadSettings, saveBackground } from '../lib/settings.js';
+import { BACKGROUND_KEY, loadBackground, loadSettings, saveBackground } from '../lib/settings.js';
 
 // Files and the example replays are local to this tab. No URL parameter
 // can redirect the authenticated request away from the serving origin.
@@ -12,7 +12,7 @@ export function source({ show, notify, state }) {
   const file = document.getElementById('file');
   const local = location.protocol === 'file:' || !!document.getElementById('embedded-trace');
   const title = document.title;
-  let hiddenAt = 0, background = loadBackground();
+  let hiddenAt = 0;
   const labels = {file:'File',replay:'Demo',snapshot:'Snapshot',live:'Paused'};
   function stop() {
     version++;
@@ -74,7 +74,9 @@ export function source({ show, notify, state }) {
     mark();
   }
   // A page that keeps the server recording from a hidden tab says so in the tab's title.
-  const expired = () => document.hidden && (!background || performance.now()-hiddenAt >= HIDDEN_LIMIT_MS);
+  // The switch is read each time: another tab may have turned it.
+  const expired = () => document.hidden &&
+    (frozen || !loadBackground() || performance.now()-hiddenAt >= HIDDEN_LIMIT_MS);
   function mark() {
     document.title = !document.hidden || !watching || frozen ? title :
       (expired() ? 'Paused · ' : '● Recording · ')+title;
@@ -147,6 +149,7 @@ export function source({ show, notify, state }) {
       cursor = page.next;
       retries = 0;
       if (records.length) {
+        if (mode !== 'live') frozen = false; // the pause was the demo's
         mode = 'live';
         state('Live','live');
         show(live,mode,true);
@@ -190,11 +193,17 @@ export function source({ show, notify, state }) {
     mark();
     if (watching && !document.hidden) poll();
   });
+  // The switch was turned in another tab. Its title changes now, not at the next request.
+  window.addEventListener('storage',e=>{
+    if (e.key === BACKGROUND_KEY && watching && document.hidden) poll();
+  });
   return {
     start, connect, replay() { disconnect(); demo(); },
     pause(value) {
-      if (!watching || mode !== 'live' || frozen === value) return;
+      if (!watching || frozen === value) return;
       frozen = value;
+      // Behind a paused demo a visible page still looks for the first live step.
+      if (mode !== 'live') return;
       if (value) { stop(); state('Paused','waiting'); }
       else {
         if (live.length) show(live,mode);
@@ -202,8 +211,8 @@ export function source({ show, notify, state }) {
       }
     },
     snapshot() { disconnect(); mode = 'snapshot'; state('Snapshot','replay'); },
-    background(value) { background = value; saveBackground(value); },
-    info:() => ({mode,stream,cursor,losses,local,watching,background}),
+    background:saveBackground,
+    info:() => ({mode,stream,cursor,losses,local,watching,background:loadBackground()}),
   };
 }
 
