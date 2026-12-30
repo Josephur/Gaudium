@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from rapid_lib import adapter, facts, kernels, live, orders, plans, results, scope
+from rapid_lib import adapter, facts, kernels, live, orders, plans, promote, results, scope
 
 
 def parser():
@@ -247,6 +247,20 @@ Use order, kernel or changes to generate lists for code experiments."""
             la.add_argument("--samples", type=int)
             la.add_argument("--force", action="store_true", help="re-measure even if program signature matches an earlier try")
             la.add_argument("--force-control", action="store_true", help="run a paired control check immediately after this try")
+        elif name == "stop":
+            la.add_argument("--ledger", help="optional path to client-ledger.jsonl for stop-time winner promotion guidance")
+    lexp = lcmds.add_parser("export-kernels", help="export verified winning kernel objects, sources, SHA256SUMS, and MANIFEST.md")
+    lexp.add_argument("session", help="live session ID, session directory, or client-ledger.jsonl path")
+    lexp.add_argument("selector", help="try sequence number (e.g. 12) or candidate id")
+    lexp.add_argument("out", help="output directory for exported .o files, sources, SHA256SUMS, and MANIFEST.md")
+    lexp.add_argument("--force", action="store_true", help="allow exporting a non-exact try or overwriting a non-empty directory")
+    lexp.add_argument("--json", action="store_true", help="print machine-readable export summary")
+    lpro = lcmds.add_parser("promote", help="copy winning .c kernel sources into a worktree and update Rust pins + direct_sources.txt")
+    lpro.add_argument("session", help="live session ID, session directory, or client-ledger.jsonl path")
+    lpro.add_argument("selector", help="try sequence number (e.g. 12) or candidate id")
+    lpro.add_argument("worktree", help="target Gaudium worktree directory")
+    lpro.add_argument("--force", action="store_true", help="allow promoting despite source hash drift or non-exact status (debugging only)")
+    lpro.add_argument("--json", action="store_true", help="print machine-readable promotion summary")
     return p
 
 
@@ -428,6 +442,29 @@ def main():
                 for rep in reports:
                     print(live.format_check_report(rep))
             return 0 if all(r["ok"] for r in reports) else 1
+        if args.live_cmd in ("export-kernels", "promote"):
+            src = Path(args.session)
+            sid = args.session if promote.SESSION_RE.fullmatch(args.session) else ""
+            if not src.exists() and sid:
+                src = Path(site(argparse.Namespace(cmd="locate", session=args.session), None)["folder"])
+            if args.live_cmd == "export-kernels":
+                rep = promote.export_kernels(src, args.selector, args.out, force=args.force, session_id=sid)
+                if args.json:
+                    print(json.dumps(rep, separators=(",", ":")))
+                else:
+                    print(f"Exported {len(rep['kernels'])} kernel(s) from try `{rep['id']}` (seq {rep['seq']}) to {rep['out_dir']}")
+                    print(f"  Manifest:   {rep['manifest']}")
+                    print(f"  SHA256SUMS: {rep['sha256sums']}")
+                    print(f"  Next: tools/rapid live promote {sid or src} {rep['seq'] if rep['seq'] is not None else rep['id']} <worktree>")
+                return 0
+            helper = local_tools() / "rapid-compile"
+            compiler = helper if helper.is_file() else None
+            rep = promote.promote_try(src, args.selector, args.worktree, compiler=compiler, force=args.force, session_id=sid)
+            if args.json:
+                print(json.dumps(rep, separators=(",", ":")))
+            else:
+                print(promote.format_promote_report(rep))
+            return 0
         target = args.target
         is_sock = "/" in target or target.endswith(".sock") or Path(target).is_socket()
         if args.live_cmd == "status":
@@ -482,10 +519,40 @@ def main():
         if is_sock:
             reply = live.send(target, req)
             reply = live.enrich_ledger_entry(reply, req)
+            if args.live_cmd == "stop":
+                ledger_cand = Path(args.ledger) if getattr(args, "ledger", None) else Path(target).parent / "client-ledger.jsonl"
+                if ledger_cand.is_file():
+                    leaders, guide = live.stop_promotion_summary(ledger_cand, session_id=reply.get("session", ""))
+                    if leaders:
+                        reply["leaders"] = leaders
+                        print(guide, file=sys.stderr)
             print(json.dumps(reply, separators=(",", ":")))
             return 0 if reply.get("ok") else 1
         args.payload = req
-        return site(args, "-")
+        rc = site(args, "-")
+        if args.live_cmd == "stop" and rc == 0:
+            ledger_cand = Path(args.ledger) if getattr(args, "ledger", None) else None
+            if ledger_cand is None:
+                if promote.SESSION_RE.fullmatch(target):
+                    try:
+                        located = site(argparse.Namespace(cmd="locate", session=target), None)
+                        if isinstance(located, dict):
+                            if located.get("ledger"):
+                                ledger_cand = Path(located["ledger"])
+                            elif located.get("folder"):
+                                ledger_cand = promote.find_ledger(located["folder"])
+                    except (SystemExit, ValueError, KeyError, OSError, subprocess.CalledProcessError):
+                        ledger_cand = None
+                elif Path(target).is_dir():
+                    try:
+                        ledger_cand = promote.find_ledger(Path(target))
+                    except ValueError:
+                        ledger_cand = None
+            if ledger_cand is not None and ledger_cand.is_file():
+                _, guide = live.stop_promotion_summary(ledger_cand, session_id=target)
+                if guide:
+                    print(guide, file=sys.stderr)
+        return rc
     if args.cmd in ("status","finish","attach","collect","cancel"):
         return site(args, "-")
     if args.cmd == "next":

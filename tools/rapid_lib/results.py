@@ -789,7 +789,25 @@ def next_step(result):
     prompt = result.get("settings",{}).get("prompt")
     retry = {"a":"with --prompt b","b":"with --prompt a"}.get(prompt,"on a different prompt")
     if any(v in ("SCREEN LEADER","SHORTLIST") for v in verdicts):
-        return f"Screen complete. Repeat the contenders in reverse order {retry}, then qualify end to end."
+        settings = result.get("settings", {})
+        model = settings.get("model") or "nano"
+        lead_rounds = [b for b in result["rounds"] if b["verdict"] in ("SCREEN LEADER", "SHORTLIST")]
+        lead_names = ", ".join(
+            f"round {b['index']} ({b['phase']}): {', '.join(b.get('shortlist') or ([b['winner']] if b.get('winner') else []))}"
+            for b in lead_rounds
+        )
+        phase = lead_rounds[0]["phase"] if lead_rounds else "prefill"
+        return (
+            f"Screen complete. Repeat the contenders in reverse order {retry}, then qualify end to end.\n"
+            f"Next steps to main for {lead_names}:\n"
+            f"  1. Confirm twice with a fresh control in reversed order (`--repeat 2 {retry if retry.startswith('with ') else ''}`).\n"
+            f"  2. Run a long-context screen (`tools/rapid run {phase} --model {model} --replay max`) where applicable.\n"
+            "  3. Put the winning kernel/schedule change in a clean worktree, update `.text` pins and `kernels/tpc/direct_sources.txt` "
+            "(never lay live `.o` objects over `--kernels` of a finished release), and build a staged binary (`g2r stage <worktree> --quick`).\n"
+            "  4. Verify full-model token equality in every format that loads it (FP8 and BF16, without and with drafts), then open an issue and draft PR.\n"
+            "  5. Run the full-model `AGENTS.md` §5 ladder (8K, 32K, 64K, 128K, 250K, and model max) in both orders.\n"
+            "  6. Run the host and native suite, obtain review, and merge."
+        )
     if any(b.get("compute_leads") for b in result["rounds"]):
         return ("Screen complete. No elapsed lead. Repeat the compute leads with more samples "
                 "(next ID PHASE --variants FILE --samples 9) before spending more on them.")

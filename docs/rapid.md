@@ -180,7 +180,7 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 | `next` / `status` / `finish` | Add batches to an open session, inspect progress (`--until-ready`), or drain after queued rounds. |
 | `attach` / `collect` / `cancel` | Reconnect to a detached run, fetch an unfollowed finished run, or withdraw/stop a session. |
 | `report` | Print ranked report from a session ID or directory (`--json` for machine output). |
-| `live` | Open-ended real-time Nano session: `start`, `check` (off-card `-S` audit), `workload`, `try`, `control`, `status`, `stop`. |
+| `live` | Open-ended real-time Nano session: `start`, `check` (off-card `-S` audit), `workload`, `try`, `control`, `status`, `stop`, `export-kernels`, `promote` (1 JSON line in/out). |
 | `build` | Compile a runner (`--target rapid-stage\|rapid-family`, `--build auto\|native\|cargo`, `--sdk`). |
 
 **Key options:** `--kv bf16|fp8` (NemoChonk), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
@@ -220,12 +220,18 @@ tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/e
 
 **5. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Kernel tries also record a structured `kernels` provenance array (`target`, `source`, `source_sha256`, `object`, `object_sha256`, `text_sha384`, `text_bytes`, and any `-D` `defines`) on the reply and in `client-ledger.jsonl`, and order tries record `order` (`path`, `sha384`). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
 
-**6. Explicit control check, status, and clean stop:**
+**6. Explicit control check, status, clean stop, and promoting winners to `main`:**
 ```bash
 tools/rapid live control <SID>
 tools/rapid live status <SID>
 tools/rapid live stop <SID>
+# Export winning .o + .c + SHA256SUMS + MANIFEST.md from a verified exact try:
+tools/rapid live export-kernels <SID> <seq-or-id> <out-dir>
+# Promote winning .c sources into a clean worktree, update Rust .text pins & direct_sources.txt, and list affected families:
+tools/rapid live promote <SID> <seq-or-id> <worktree>
 ```
+
+> **Pin authentication rule:** Compiled `.o` objects from a live session cannot be laid over `--kernels` of an already-built release — the server refuses any kernel whose `.text` SHA-384 pin differs from the binary's Rust pins. Always confirm twice with a fresh control (reversed order + held-out prompt), run `tools/rapid live promote <SID> <seq> <worktree>` to copy the `.c` sources and update all Rust pins and `kernels/tpc/direct_sources.txt`, build a staged release (`g2r stage <worktree> --quick`), verify full-model token equality in every format and model family that loads the kernel (FP8 and BF16, without and with drafts), open an issue and draft PR, run the `AGENTS.md §5` ladder (`8K..250K`, both orders), run the suite, get review, and merge. Both `live-top20.md`, `live stop`, and `tools/rapid report` print these steps whenever an exact candidate beats control beyond drift.
 
 ---
 
