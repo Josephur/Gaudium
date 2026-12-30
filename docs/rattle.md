@@ -1,6 +1,6 @@
 # OpenRattle Host Builds, Link Modes, and Proof Boundaries
 
-Gaudium builds and runs by default with ordinary Cargo and Rust. Optional host components written in OpenRattle (`gaudium/rattle/rt`) are enabled via `tools/rattle/cargo` and proved separately via `tools/rattle/prove`.
+Gaudium releases build by default with the native OpenRattle toolchain (`packaging/engine.py`, `tools/rattle/native`); developer builds and `--builder cargo` releases continue to use ordinary Cargo and Rust. Optional host components written in OpenRattle (`gaudium/rattle/rt`) are enabled in Cargo builds via `tools/rattle/cargo` and proved separately via `tools/rattle/prove`.
 
 This document specifies:
 

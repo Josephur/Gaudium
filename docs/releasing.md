@@ -109,6 +109,7 @@ the OpenRattle compiler or the SDK is refused and names that option.
 A release folder can hold both executables of one commit. `DIR/gaudium` is the one that runs:
 
 ```bash
+mkdir -p DIR
 packaging/engine.py stage DIR --cargo <gaudium> --native <gaudium>   # chooses native
 packaging/engine.py status DIR        # which one it is, checked against the files
 packaging/engine.py use DIR cargo     # the way back
@@ -130,14 +131,6 @@ packaging/engine.py use DIR cargo     # the way back
   restarted.
 - The server's log, before anything is loaded, and the engine dialog of the web page name the version, the
   commit and, for a native build, `OpenRattle, unproved link`.
-
-## Cargo features of a release
-
-The feature `release` in `gaudium/Cargo.toml` is the only list of the features a release is built
-with. CI builds with `--features release`, and `tools/rattle/native gaudium` reads the same list
-and records the result by package under `features` in its JSON build record. A feature that the
-native build cannot take, for example one that adds an optional package, stops that build with the
-feature's name. `tools/tests/test_native.py` compares the native set with the one Cargo resolves.
 
 ## Cargo features of a release
 

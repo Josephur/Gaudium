@@ -352,10 +352,17 @@ class ClientBuild(unittest.TestCase):
                 if name in {"gaudium", "gaudium_cli", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_base"}:
                     self.assertIn(name + "/openrattle-native", command)
                 self.assertFalse(Path(command[-1]).is_absolute())
+            guard = next(cmd for cmd in calls if "-c" in cmd and any(a.endswith(".c") for a in cmd))
+            self.assertIn("-march=x86-64", guard)
+            self.assertIn("-std=c11", guard)
+            self.assertIn("-fPIE", guard)
+            self.assertIn(f"gaudium/{native.PROCESSOR_CHECK}", guard)
+            guard_obj = guard[guard.index("-o") + 1]
             host = next(cmd for cmd in calls if "-pie" in cmd)
-            leaves = [arg for arg in host if arg.endswith((".S", ".s", ".c")) and arg.startswith("gaudium/")]
-            self.assertEqual(len(leaves), 10)
-            self.assertEqual(sorted(leaves), sorted({
+            asm_leaves = [arg for arg in host if arg.endswith((".S", ".s")) and arg.startswith("gaudium/")]
+            self.assertEqual(len(asm_leaves), 9)
+            self.assertIn(guard_obj, host)
+            self.assertEqual(sorted([*asm_leaves, f"gaudium/{native.PROCESSOR_CHECK}"]), sorted({
                 "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)
             # Every compiler step names the processor instead of relying on a default.
@@ -449,31 +456,111 @@ class ClientBuild(unittest.TestCase):
         self.assertEqual(len(linked), len(set(linked)))
 
     def test_an_older_processor_gets_a_message_before_main(self):
-        """The check as the driver compiles it, with other answers in place of the processor's."""
+        """The check as the driver compiles it, with real and faked CPUID/XGETBV answers across compilers."""
         source = native.ENGINE / native.PROCESSOR_CHECK
-        needs = re.findall(r'NEED\("([^"]+)"\)', source.read_text())
-        names = {"cx16": "cmpxchg16b", "sse4_1": "sse4.1", "sse4_2": "sse4.2", "bmi1": "bmi", "abm": "lzcnt", "xsave": "osxsave"}
+        needs = re.findall(r'NEED\([^,]+,\s*"([^"]+)"\)', source.read_text())
+        names = {"cx16": "cmpxchg16b", "pni": "sse3", "sse4_1": "sse4.1", "sse4_2": "sse4.2",
+                 "bmi1": "bmi", "abm": "lzcnt", "xsave": "osxsave"}
         self.assertEqual(sorted(needs), sorted(names.get(flag, flag) for flag in identity.PROCESSOR_FLAGS["x86-64-v3"]))
+        compilers = ["cc"]
+        for extra in ("clang-19", "clang"):
+            if shutil.which(extra) and extra not in compilers:
+                compilers.append(extra)
+                break
+        ready = identity.PROCESSOR_FLAGS["x86-64-v3"] <= set(
+            Path("/proc/cpuinfo").read_text().partition("flags")[2].split("\n")[0].split())
+        full_l1 = ((1 << 0) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 19) | (1 << 20)
+                   | (1 << 22) | (1 << 23) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29))
+        full_l7 = (1 << 3) | (1 << 5) | (1 << 8)
+        full_ext1 = (1 << 0) | (1 << 5)
+        feature_bits = {
+            "cmpxchg16b": ("l1", 1 << 13), "lahf_lm": ("ext1", 1 << 0), "popcnt": ("l1", 1 << 23),
+            "sse3": ("l1", 1 << 0), "sse4.1": ("l1", 1 << 19), "sse4.2": ("l1", 1 << 20),
+            "ssse3": ("l1", 1 << 9), "avx": ("l1", 1 << 28), "avx2": ("l7", 1 << 5),
+            "bmi": ("l7", 1 << 3), "bmi2": ("l7", 1 << 8), "f16c": ("l1", 1 << 29),
+            "fma": ("l1", 1 << 12), "lzcnt": ("ext1", 1 << 5), "movbe": ("l1", 1 << 22),
+            "osxsave": ("l1", 1 << 27),
+        }
+        self.assertEqual(set(feature_bits), set(needs))
         with tempfile.TemporaryDirectory() as folder:
-            main, program = Path(folder) / "main.c", Path(folder) / "program"
+            root = Path(folder)
+            main = root / "main.c"
             main.write_text('#include <stdio.h>\nint main(void) { puts("started"); }\n')
+            stub = root / "stub.h"
+            stub.write_text("""\
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+static uint32_t env_u32(const char *name, uint32_t fallback) {
+    const char *v = getenv(name);
+    return v ? (uint32_t)strtoul(v, NULL, 0) : fallback;
+}
+static void fake_cpuid(uint32_t leaf, uint32_t subleaf,
+                       uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx) {
+    (void)subleaf;
+    *eax = *ebx = *ecx = *edx = 0;
+    if (leaf == 0u) { *eax = env_u32("FAKE_MAX_LEAF", 7u); }
+    else if (leaf == 1u) { *ecx = env_u32("FAKE_L1_ECX", 0u); }
+    else if (leaf == 7u) { *ebx = env_u32("FAKE_L7_EBX", 0u); }
+    else if (leaf == 0x80000000u) { *eax = env_u32("FAKE_MAX_EXT", 0x80000001u); }
+    else if (leaf == 0x80000001u) { *ecx = env_u32("FAKE_EXT1_ECX", 0u); }
+}
+static uint64_t fake_xgetbv(uint32_t xcr) {
+    (void)xcr;
+    if (getenv("FAKE_FORBID_XGETBV")) _exit(99);
+    return env_u32("FAKE_XCR0", 0u);
+}
+""")
+            for cc in compilers:
+                with self.subTest(cc=cc):
+                    real_obj = root / f"{cc}-real.o"
+                    real_prog = root / f"{cc}-real"
+                    subprocess.run([cc, "-std=c11", "-march=x86-64", "-O2", "-Wall", "-Wextra", "-Werror",
+                                    "-fPIE", "-c", source, "-o", real_obj], check=True)
+                    subprocess.run([cc, "-fPIE", "-pie", main, real_obj, "-o", real_prog], check=True)
+                    done = subprocess.run([real_prog], capture_output=True, text=True, timeout=60)
+                    self.assertEqual(done.returncode, 0 if ready else 2, done.stderr)
+                    if ready:
+                        self.assertEqual(done.stdout, "started\n")
 
-            def start(answer):
-                subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIE", "-pie", "-include", "string.h",
-                                *([f"-DSUPPORTS(feature)=({answer})"] if answer else []), main, source, "-o", program], check=True)
-                return subprocess.run([program], capture_output=True, text=True, timeout=60)
+                    fake_obj = root / f"{cc}-fake.o"
+                    fake_prog = root / f"{cc}-fake"
+                    subprocess.run([cc, "-std=c11", "-march=x86-64", "-O2", "-Wall", "-Wextra", "-Werror",
+                                    "-fPIE", "-include", stub, "-DCPUID_QUERY=fake_cpuid",
+                                    "-DXGETBV_QUERY=fake_xgetbv", "-c", source, "-o", fake_obj], check=True)
+                    subprocess.run([cc, "-fPIE", "-pie", main, fake_obj, "-o", fake_prog], check=True)
 
-            self.assertEqual((start("1").returncode, start("1").stdout), (0, "started\n"))
-            for lacks, answer in [(needs, "0"), *(([need], f'strcmp(feature, "{need}")') for need in needs)]:
-                with self.subTest(lacks=lacks):
-                    done = start(answer)
-                    self.assertEqual((done.returncode, done.stdout), (2, ""))
-                    self.assertIn(f"missing here: {' '.join(lacks)}. Nothing was started.\n", done.stderr)
-                    self.assertIn("x86-64-v3", done.stderr)
-                    self.assertIn("Cargo build", done.stderr)
-            # The processor's own answer is that of the system's list of flags.
-            ready = identity.PROCESSOR_FLAGS["x86-64-v3"] <= set(Path("/proc/cpuinfo").read_text().partition("flags")[2].split("\n")[0].split())
-            self.assertEqual(start(None).returncode, 0 if ready else 2)
+                    def run_fake(l1=full_l1, l7=full_l7, ext1=full_ext1, xcr0=0x6,
+                                 max_leaf=7, max_ext=0x80000001, forbid_xgetbv=False):
+                        env = {**os.environ, "FAKE_L1_ECX": hex(l1), "FAKE_L7_EBX": hex(l7),
+                               "FAKE_EXT1_ECX": hex(ext1), "FAKE_XCR0": hex(xcr0),
+                               "FAKE_MAX_LEAF": hex(max_leaf), "FAKE_MAX_EXT": hex(max_ext)}
+                        if forbid_xgetbv:
+                            env["FAKE_FORBID_XGETBV"] = "1"
+                        return subprocess.run([fake_prog], env=env, capture_output=True, text=True, timeout=60)
+
+                    ok = run_fake()
+                    self.assertEqual((ok.returncode, ok.stdout), (0, "started\n"), ok.stderr)
+                    # Low max leaves report all 16 features and must never execute xgetbv.
+                    old = run_fake(max_leaf=0, max_ext=0, forbid_xgetbv=True)
+                    self.assertEqual((old.returncode, old.stdout), (2, ""))
+                    self.assertIn(f"missing here: {' '.join(needs)}. Nothing was started.\n", old.stderr)
+                    self.assertIn("x86-64-v3", old.stderr)
+                    self.assertIn("Cargo build", old.stderr)
+                    # Each individual feature missing alone is reported by name.
+                    for need in needs:
+                        reg, bit = feature_bits[need]
+                        kwargs = {"l1": full_l1, "l7": full_l7, "ext1": full_ext1,
+                                  "forbid_xgetbv": need == "osxsave"}
+                        kwargs[reg] &= ~bit
+                        done = run_fake(**kwargs)
+                        self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                        self.assertIn(f"missing here: {need}. Nothing was started.\n", done.stderr)
+                    # OSXSAVE set without OS saving both XMM (bit 1) and YMM (bit 2) state fails closed.
+                    for xcr0 in (0x0, 0x2, 0x4):
+                        done = run_fake(xcr0=xcr0)
+                        self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                        self.assertIn("missing here: avx-state. Nothing was started.\n", done.stderr)
 
     def test_unreadable_or_linked_sources_are_never_silently_omitted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -578,7 +665,7 @@ class OneDefinition(unittest.TestCase):
         # The x86-64-v3 level of the x86-64 psABI beyond the baseline, in the names of /proc/cpuinfo.
         # OSXSAVE has no name there: `xsave` and the AVX flags stand for it.
         self.assertEqual(identity.PROCESSOR_FLAGS, {"x86-64-v3": {
-            "cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3", "avx", "avx2",
+            "cx16", "lahf_lm", "popcnt", "pni", "sse4_1", "sse4_2", "ssse3", "avx", "avx2",
             "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"}})
 
     def test_the_link_name_is_written_once(self):

@@ -38,10 +38,10 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 FORBIDDEN_LEGACY_COMMIT_PREFIXES = ("3237c1496",)
 # How a native executable is linked. Its record, its package and the choice of the release executable name it.
 NATIVE_LINK = "openrattle-native-unproved"
-# What a processor level needs of /proc/cpuinfo. `abm` is LZCNT. Linux lists the AVX flags only when it
-# saves the YMM state.
+# What a processor level needs of /proc/cpuinfo. `pni` is SSE3 and `abm` is LZCNT. Linux lists the AVX flags only
+# when it saves the YMM state.
 PROCESSOR_FLAGS = {"x86-64-v3": frozenset((
-    "cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3",
+    "cx16", "lahf_lm", "popcnt", "pni", "sse4_1", "sse4_2", "ssse3",
     "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"))}
 STD_EXTENSIONS = ("rti", "rtc", "rtg", "rtb", "rto")
 WRAPPER_FILES = (

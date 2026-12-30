@@ -140,7 +140,12 @@ class CargoArchive(Packaging):
         """A stand-in for nfpm writes down every date that it is given."""
         tools = self.root / "tools"
         tools.mkdir()
-        for name, body in (("objdump", "echo ' GLIBC_2.34 '"), ("nfpm", """
+        readelf_body = """cat <<'EOF'
+Version needs section '.gnu.version_r' contains 1 entry:
+  000000: Version: 1  File: libc.so.6  Cnt: 1
+  0x0010:   Name: GLIBC_2.34  Flags: none  Version: 2
+EOF"""
+        for name, body in (("readelf", readelf_body), ("nfpm", """
             while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
             { echo "$SOURCE_DATE_EPOCH"; find "${config%/*}/stage" -printf '%T@ /%P\\n' | sort; } > "$target/package.rpm" """)):
             (tools / name).write_text(f"#!/bin/sh\n{body}\n")
@@ -163,7 +168,13 @@ class CargoArchive(Packaging):
         """A stand-in for nfpm names its file as nfpm does: an Arch release is a plain number there."""
         tools = self.root / "tools"
         tools.mkdir()
-        for name, body in (("objdump", "echo '0000  w   DF *UND* 0000 (GLIBC_2.39) pidfd_getpid'; echo '0000  DF *UND* 0000 (GLIBC_2.35) hypot'"), ("nfpm", """
+        readelf_body = """cat <<'EOF'
+Version needs section '.gnu.version_r' contains 1 entry:
+  000000: Version: 1  File: libc.so.6  Cnt: 2
+  0x0010:   Name: GLIBC_2.39  Flags: WEAK  Version: 3
+  0x0020:   Name: GLIBC_2.35  Flags: none  Version: 2
+EOF"""
+        for name, body in (("readelf", readelf_body), ("nfpm", """
             while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
             release=$(sed -n 's/^release: "\\(.*\\)"$/\\1/p' "$config"); [ "$release" = 1.cargo ] || exit 3
             cd "${config%/*}/stage" && tar --zstd -cf "$target/gaudium-0-1-x86_64.pkg.tar.zst" etc usr """)):
@@ -177,7 +188,7 @@ class CargoArchive(Packaging):
             return subprocess.run([self.checkout / "packaging/build-packages.sh", "--archive", path, "--formats", "archlinux"],
                                   env=env, capture_output=True, text=True, timeout=120)
 
-        # The program runs without a weak symbol.
+        # A WEAK VERNEED entry only warns at load and does not raise the required glibc floor.
         self.assertIn("needs glibc 2.35 or later", self.contents(archive)["BUILD-INFO.txt"].decode())
         done = build(archive)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -191,6 +202,57 @@ class CargoArchive(Packaging):
         done = build(self.root / f"{NAME}.tar.gz")
         self.assertEqual(done.returncode, 1)
         self.assertIn("name does not fit its builder, cargo", done.stderr)
+
+    def test_glibc_floor_follows_non_weak_verneed_entries(self):
+        """Flags: none in VERNEED is a hard load requirement even when a symbol is weak; Flags: WEAK is not."""
+        cases = [
+            ("weak_verneed_ignored", """\
+Version symbols section '.gnu.version' contains 2 entries:
+  000:   0 (*local*)       3 (GLIBC_2.99)
+
+Version needs section '.gnu.version_r' contains 2 entries:
+  000000: Version: 1  File: libm.so.6  Cnt: 1
+  0x0010:   Name: GLIBC_2.35  Flags: none  Version: 4
+  0x0020: Version: 1  File: libc.so.6  Cnt: 3
+  0x0030:   Name: GLIBC_2.39  Flags: WEAK  Version: 3
+  0x0040:   Name: GLIBC_2.34  Flags: none  Version: 2
+  0x0050:   Name: GLIBC_PRIVATE  Flags: none  Version: 5
+""", "2.35"),
+            ("non_weak_verneed_kept", """\
+Version definition section '.gnu.version_d' contains 1 entry:
+  0x0010:   Name: GLIBC_2.99  Flags: none  Version: 9
+
+Version needs section '.gnu.version_r' contains 1 entry:
+  000000: Version: 1  File: libc.so.6  Cnt: 2
+  0x0010:   Name: GLIBC_2.39  Flags: none  Version: 3
+  0x0020:   Name: GLIBC_2.34  Flags: none  Version: 2
+""", "2.39"),
+        ]
+        for label, verinfo, expected in cases:
+            with self.subTest(label=label):
+                tools = self.root / f"tools-{label}"
+                tools.mkdir()
+                (tools / "readelf").write_text(f"#!/bin/sh\ncat <<'EOF'\n{verinfo}EOF\n")
+                (tools / "readelf").chmod(0o755)
+                done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})", f"bin-{label}"),
+                                             PATH=f"{tools}:{os.environ['PATH']}")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"needs glibc {expected} or later", self.contents(archive)["BUILD-INFO.txt"].decode())
+        # Real ELF linked with GNU ld for a weak symbol: if ld emits Flags: none for GLIBC_2.39, it must be kept.
+        if shutil.which("cc") and shutil.which("readelf"):
+            src = self.root / "weak.c"
+            prog = self.root / "weak-bin"
+            src.write_text(f'#include <stdio.h>\nextern int pidfd_getpid(int) __attribute__((weak));\n'
+                           f'int main(void) {{ puts("gaudium {VERSION} ({self.head[:12]})");'
+                           f' return pidfd_getpid ? (pidfd_getpid(0) < 0 ? 0 : 0) : 0; }}\n')
+            built = subprocess.run(["cc", src, "-o", prog], capture_output=True, text=True)
+            if built.returncode == 0:
+                info = subprocess.run(["readelf", "-W", "--version-info", prog],
+                                      env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True, check=True).stdout
+                if re.search(r"Name:\s+GLIBC_2\.39\s+Flags:\s+none\b", info):
+                    done, archive = self.package("--bin", prog)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("needs glibc 2.39 or later", self.contents(archive)["BUILD-INFO.txt"].decode())
 
     def test_a_native_binary_is_not_packed_as_an_ordinary_one(self):
         done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"), builder=None)

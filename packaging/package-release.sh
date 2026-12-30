@@ -116,10 +116,20 @@ committed=$(git -C "$root" log -1 --format=%ct "$commit")
 epoch=${SOURCE_DATE_EPOCH:-$committed} # the date of the packed files
 first_line() { { "$@" 2>/dev/null || true; } | head -n 1; }
 or_unknown() { local v; v=$(cat); echo "${v:-unknown}"; }
-# the newest glibc symbol version the binary asks for: it runs on that glibc or a later one. It runs without a weak
-# symbol (` w `), for which the loader only prints a warning.
-glibc_min=$({ objdump -T "$stage/bin/gaudium" 2>/dev/null || true; } | { grep -vE '^[0-9a-f]+ +w ' || true; } | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
-  | sort -Vu | tail -n 1 | sed 's/^GLIBC_//' | or_unknown)
+# The newest non-weak glibc version in the executable's VERNEED section (.gnu.version_r):
+# a Flags: WEAK entry only warns on an older glibc, while a non-weak entry fails load.
+glibc_min=$({ LC_ALL=C readelf -W --version-info "$stage/bin/gaudium" 2>/dev/null || true; } | awk '
+  /^[[:space:]]*Version needs section / { in_needs = 1; next }
+  in_needs && (/^$/ || /^[[:space:]]*Version /) { in_needs = 0; next }
+  in_needs && /Name:[[:space:]]+GLIBC_[0-9]+(\.[0-9]+)+/ && /Flags:/ {
+    flags = $0
+    sub(/^.*Flags:[[:space:]]*/, "", flags)
+    sub(/[[:space:]]+Version:.*$/, "", flags)
+    if (flags !~ /(^|[^A-Za-z0-9_])WEAK([^A-Za-z0-9_]|$)/) {
+      if (match($0, /GLIBC_[0-9]+(\.[0-9]+)+/)) print substr($0, RSTART + 6, RLENGTH - 6)
+    }
+  }
+' | sort -Vu | tail -n 1 | or_unknown)
 os_name=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") | or_unknown)
 if [[ $builder == native ]]; then
   tools=$(python3 -B "$root/packaging/native-record.py" "$bin" "$stage") || die "the native build is not packed (see above)"
