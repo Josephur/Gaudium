@@ -97,12 +97,18 @@ void main(tensor streams, tensor read_logit, tensor norm_w, tensor out, int eps_
     const float eps = *(const float*)&eps_bits;
     const float inv_h = 1.0f / (float)H;
 
-    // Load & convert norm_w ONCE per core into VLM (eliminates ~43x redundant HBM loads & converts!).
-    int5 wc = {0, 0, 0, 0, 0};
+    // Load & convert norm_w ONCE per core into VLM only when reusing across multiple tokens (prefill).
+    // For single-token decode/MTP steps (sz[0] == 1), skip NW_VLM preload and stream norm_w directly.
+    const bool cache_nw = sz[0] > 1;
+    if (cache_nw) {
+        int5 wc = {0, 0, 0, 0, 0};
 #pragma unroll 4
-    for (int b = 0; b < NB; ++b) {
-        const float128 _nw = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, norm_w, SW_L0CS)); NW_VLM[2 * b] = _nw.v1; NW_VLM[2 * b + 1] = _nw.v2;
-        wc[0] += 128;
+        for (int b = 0; b < NB; ++b) {
+            const float128 _nw = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, norm_w));
+            NW_VLM[2 * b] = _nw.v1;
+            NW_VLM[2 * b + 1] = _nw.v2;
+            wc[0] += 128;
+        }
     }
 
     const float64 factors = stream_gates(v_f32_ld_tnsr_partial_b((int5){0}, read_logit, S - 1, 0));
@@ -143,13 +149,26 @@ void main(tensor streams, tensor read_logit, tensor norm_w, tensor out, int eps_
         const float64 mean_sq = REDUCE64(sum.v1 + sum.v2, P8, P4, P2, P1) * (float64)inv_h;
         const float64 inv_rms = ik_rsqrt(mean_sq + (float64)eps);
         int5 oc = {0, t, 0, 0, 0};
+        if (cache_nw) {
 #pragma unroll 4
-        for (int b = 0; b < NB; ++b) {
-            float128 xf; xf.v1 = MIX_F32[2 * b]; xf.v2 = MIX_F32[2 * b + 1];
-            float128 wf; wf.v1 = NW_VLM[2 * b]; wf.v2 = NW_VLM[2 * b + 1];
-            const float128 y = v_f32_mul_x2_b(v_f32_mul_x2_b(xf, inv_rms, inv_rms), wf.v1, wf.v2);
-            v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(y, SW_RHNE));
-            oc[0] += 128;
+            for (int b = 0; b < NB; ++b) {
+                float128 xf; xf.v1 = MIX_F32[2 * b]; xf.v2 = MIX_F32[2 * b + 1];
+                float128 wf; wf.v1 = NW_VLM[2 * b]; wf.v2 = NW_VLM[2 * b + 1];
+                const float128 y = v_f32_mul_x2_b(v_f32_mul_x2_b(xf, inv_rms, inv_rms), wf.v1, wf.v2);
+                v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(y, SW_RHNE));
+                oc[0] += 128;
+            }
+        } else {
+            int5 wc = {0, 0, 0, 0, 0};
+#pragma unroll 4
+            for (int b = 0; b < NB; ++b) {
+                float128 xf; xf.v1 = MIX_F32[2 * b]; xf.v2 = MIX_F32[2 * b + 1];
+                const float128 wf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, norm_w));
+                const float128 y = v_f32_mul_x2_b(v_f32_mul_x2_b(xf, inv_rms, inv_rms), wf.v1, wf.v2);
+                v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(y, SW_RHNE));
+                oc[0] += 128;
+                wc[0] += 128;
+            }
         }
     }
 }

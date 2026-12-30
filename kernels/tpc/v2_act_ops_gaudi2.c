@@ -96,7 +96,7 @@ static inline void v2_store_split(tensor out, int5 high, int5 low, float256 x)
 #if defined(OP_SPLIT)
 
 #define MAX_K_BF128 32 // up to K = 4096 (16 KiB F32 VLM)
-#define MAX_SPLIT_SLOTS 1024
+#define MAX_SPLIT_SLOTS 2048 // matches V2_MAX_SLOTS (8 KiB <= 16 KiB SLM; covers T=4096 wide tiles!)
 __local__ float64 Z_F32[2 * MAX_K_BF128];
 __local__ int SPLIT_SLOT_USED[MAX_SPLIT_SLOTS];
 
@@ -293,9 +293,10 @@ void main(tensor z_bf16, tensor row_map, tensor slot_meta, tensor a_fp8, tensor 
     const int n_blk = (M_out + g_stride - 1) / g_stride;
     const int n_slots_used = M_out >> h_shift;
 
-    // Exact active-row load balancing across all g_stride cores (eliminates gcd(24, H) core skew).
+    // Exact active-row load balancing across all g_stride cores for prefill tiles (h_shift >= 4, T >= 16),
+    // eliminating gcd(24, H) core skew while keeping T = 1..8 decode/MTP steps on the zero-scan fast path.
     int my_begin = 0, my_end = -1;
-    if (h_shift > 0 && off[1] == 0 && sz[1] >= n_blk && n_slots_used > 0 && n_slots_used <= MAX_SPLIT_SLOTS
+    if (h_shift >= 4 && off[1] == 0 && sz[1] >= n_blk && n_slots_used > 0 && n_slots_used <= MAX_SPLIT_SLOTS
         && (n_slots_used << h_shift) == M_out && n_slots_used <= n_slots)
     {
         int total_active = 0;
@@ -1064,7 +1065,7 @@ void main(
     const int64 lid64 = *(const int64*)&lid_u;
 
     for (int t = off[1]; t < t_end; ++t) {
-#pragma nounroll
+#pragma unroll 5
         for (int k = 0; k < top_k; ++k) {
             __global__ int* sm = (__global__ int*)gen_addr(((int5){0, k, t, 0, 0}), slot_map);
             S_YHI[k] = s_i32_ld_g_inc(&sm, 0, 0, 1, 0);
@@ -1079,17 +1080,8 @@ void main(
         for (int c128 = off[0]; c128 < c_end; ++c128) {
             float128 acc; acc.v1 = 0.0f; acc.v2 = 0.0f;
             if (!has_ovf) {
-                int k = 0;
-#pragma nounroll
-                for (; k + 1 < top_k; k += 2) {
-                    const float128 y0 = v2_load_y(y_f32, r2_scale, k, c128);
-                    const float128 y1 = v2_load_y(y_f32, r2_scale, k + 1, c128);
-                    const float w0 = S_W[k];
-                    const float w1 = S_W[k + 1];
-                    acc = v_f32_mac_x2_b(y0, w0, w0, acc, 0, 1, 0);
-                    acc = v_f32_mac_x2_b(y1, w1, w1, acc, 0, 1, 0);
-                }
-                for (; k < top_k; ++k) {
+#pragma unroll 5
+                for (int k = 0; k < top_k; ++k) {
                     const float128 y0 = v2_load_y(y_f32, r2_scale, k, c128);
                     const float w0 = S_W[k];
                     acc = v_f32_mac_x2_b(y0, w0, w0, acc, 0, 1, 0);
@@ -1099,7 +1091,7 @@ void main(
                 // groups have no corrections, even in an overflow layer.
                 // TODO(rusty-bends-overhaul): correct Y0/Y1 before ordered MACs for exactly k < top_k <= 16.
                 int any = 0;
-#pragma nounroll
+#pragma unroll 5
                 for (int k = 0; k < top_k; ++k) {
                     const float128 y = v2_load_y(y_f32, r2_scale, k, c128);
                     const int e = S_E[k];
@@ -1144,7 +1136,7 @@ void main(
                         Y1[k] = y1;
                     }
                 }
-#pragma nounroll
+#pragma unroll 5
                 for (int k = 0; k < top_k; ++k) {
                     const float w_s = S_W[k];
                     float128 yk; yk.v1 = Y0[k]; yk.v2 = Y1[k];
