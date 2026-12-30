@@ -1863,6 +1863,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `model.js`: What the model is, and the optional sections of one request (docs/server.md 7.8)
 - `net.js`: Every request of the page to its own server goes through `request`: one place says what a failure means, in plain words (no DOM; tested in ui/test/net.test.mjs)
 - `oldpage.js`: A page left open over an update of the server keeps running its old code
+- `options.js`: The settings of a reply, as the panel shows them (Settings, Replies): one entry per setting with its group, plain words and the range the server takes
 - `pcm-capture.worklet.js`: The microphone's samples, as they arrive (an AudioWorklet: runs on the audio thread)
 - `profile.js`: What the readout says about the card's memory traffic and the time of a step, from the `profile` block of a live record (docs/profiling.md)
 - `settings.js`: UI settings, kept in localStorage (per browser)
@@ -1898,6 +1899,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `dfusion.js`: The DFusion panel of the model screen
 - `dialogs.js`: Dialogs: settings (incl. MCP servers), the engine and model, keyboard shortcuts, confirmation, the API key
 - `drafts.js`: The "draft tokens" control of the message box and of the settings (lib/drafts.js)
+- `fields.js`: The form parts that the dialogs share: a labelled field and a row of exclusive buttons
 - `follow.js`: Follow the bottom of a scrolling box while it grows (a streaming reply, the live reasoning): stay pinned while the reader is at the bottom, let go as soon as …
 - `formats.js`: The rows of the model screen for what is loaded: weights, cache, drafter and their formats
 - `h.js`: Preact + htm: components are plain functions returning html`...` (no build step, no JSX)
@@ -1905,6 +1907,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `insight.js`: The panels of the NIC-core features, beside the chat (docs/context-radar.md)
 - `message.js`: One message: the user's bubble, or the assistant's turn (reasoning, answer, tool calls, the readout, actions, branches)
 - `oldpage.js`: The notice of a page that is older than the one the server has now (lib/oldpage.js)
+- `options.js`: The settings of a reply (Settings, Replies): the groups of lib/options.js, a mark at each value that differs from the default, and one button that puts them …
 - `readout.js`: The engine readout: what only Gaudium can show, live while a reply streams and kept with the message afterwards
 - `setup.js`: The model screen: pick a model, its formats and features, and load it
 - `sidebar.js`: The conversations rail: new chat, search, the list (grouped by age), rename / delete, import / export, links
@@ -2028,6 +2031,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `adapter.py`: Build a Rapid runner of a committed engine, in a private export of that commit
 - `captures.py`: Identify which control, placement and workload produced a saved graph or kernel list
 - `example_order.py`: Example local planner for tools/rapid order
+- `facts.py`: Living Gaudi 2 hardware facts reader and concurrent-safe appender (#1378)
 - `kernels.py`: Build a single edited kernel with the engine's own make recipe
 - `live.py`: Client helpers for open-ended Rapid live card sessions (#1312)
 - `orders.py`: Compile a locally authored scheduling function into data, with no executable on the card host
@@ -2366,6 +2370,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `flight-recorder.md`: Flight recorder (`--flight-recorder`)
 - `g2cfirm.md`: Running Gaudium with G2CFirm
 - `gate.md`: Regression gate
+- `gaudi2-facts.md`: Gaudi 2 (HL-225) Living Hardware Facts
 - `gemma4-audio.md`: Gemma 4 audio input
 - `ghost-drafts.md`: Ghost drafts (`--ghost-drafts`)
 - `host-tuning.md`: Host OS Setup & Production Tuning for Intel Gaudi 2
