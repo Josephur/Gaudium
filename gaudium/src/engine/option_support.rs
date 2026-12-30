@@ -1,16 +1,15 @@
-//! Which load options and request pins each engine family honours, in one place.
+//! Which load options and request pins each Direct engine honours, in one place.
 //!
 //! An option an engine cannot honour is never dropped silently: a process that serves one model
 //! refuses it at the start with the reason, and a server of several models serves the model
 //! without it and says so (`/props` and the start log, through the load notes of
-//! `nic::options`). Every family answers for every option in [`honours`], an exhaustive match,
-//! so a new family cannot be added without an answer; `tests` checks every answer is given.
+//! `nic::options`). Every engine answers for every option in [`direct_honours`], an exhaustive match,
+//! so a new engine cannot be added without an answer; `tests` checks every answer is given.
 
 use crate::engine::qwen3::Qwen3GenParams as GenParams;
 use crate::engine::EngineConfig;
-use crate::model_spec::ModelFamily;
 
-/// A load option (command-line flag or its environment form) some engine families honour.
+/// A load option (command-line flag or its environment form) some engines honour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadOption {
     /// `--prefix-cache N` asked for on the command line (a server's default is not asked).
@@ -21,11 +20,6 @@ pub enum LoadOption {
     PrefixPark,
     /// `--prompt-store`: prompts kept on disk.
     PromptStore,
-    /// `--prefill tile=N` (or `GAUDIUM_PREFILL`).
-    PrefillTile,
-    /// `--prefill` levers other than `tile` (`mme`, `rows`, `fastexp`, `groups`, `s16`, `wave`,
-    /// `plain`, `profile`, `stats`, `halfprobe`).
-    PrefillLevers,
     /// `--profile-steps`: device traces of decode launches.
     ProfileSteps,
     /// `--kv-scales`: the calibration of FP8 K/V.
@@ -51,13 +45,11 @@ pub enum LoadOption {
 }
 
 impl LoadOption {
-    pub const ALL: [LoadOption; 17] = [
+    pub const ALL: [LoadOption; 15] = [
         LoadOption::PrefixCache,
         LoadOption::CacheRam,
         LoadOption::PrefixPark,
         LoadOption::PromptStore,
-        LoadOption::PrefillTile,
-        LoadOption::PrefillLevers,
         LoadOption::ProfileSteps,
         LoadOption::KvScales,
         LoadOption::DraftVocab,
@@ -78,8 +70,6 @@ impl LoadOption {
             LoadOption::CacheRam => "--cache-ram",
             LoadOption::PrefixPark => "--prefix-park-gb",
             LoadOption::PromptStore => crate::prompt_store::FLAG_DIR,
-            LoadOption::PrefillTile => "--prefill tile=",
-            LoadOption::PrefillLevers => "--prefill",
             LoadOption::ProfileSteps => "--profile-steps",
             LoadOption::KvScales => "--kv-scales",
             LoadOption::DraftVocab => "--draft-vocab",
@@ -95,29 +85,13 @@ impl LoadOption {
     }
 }
 
-/// Every model family, for the contract test and for callers that list answers.
-pub const FAMILIES: [ModelFamily; 10] = [
-    ModelFamily::Qwen3,
-    ModelFamily::Qwen3Moe,
-    ModelFamily::Qwen35Dense,
-    ModelFamily::Qwen35Moe,
-    ModelFamily::Qwen4Moe,
-    ModelFamily::Gemma4,
-    ModelFamily::Gemma4Assistant,
-    ModelFamily::Inkling2,
-    ModelFamily::MuseGlimmer,
-    ModelFamily::NemoChonk,
-];
-
 const NO_STORE: &str = "only Direct generation engines (Qwen3/3.6/3.8, Gemma 4, Inkling 2, Muse Glimmer, NemoChonk, and block-verifier Qwen4, without GAUDIUM_LANE_STORES=0) keep prompts on disk";
 const NO_REUSE: &str = "this engine keeps no prompt prefix between requests";
-const NO_PREFILL_LEVERS: &str = "this engine's prefill has none of the --prefill levers";
-const NO_DIRECT_PREFILL: &str = "Direct engines use fixed prompt-tile programs and take no --prefill options";
 const NO_TRACE: &str = "this engine records no device traces of its decode launches";
 const NO_KV8: &str = "this engine has no FP8 K/V, so it reads no K/V scales";
 const NO_KV_CAL: &str = "this engine's FP8 K/V needs no calibration";
 const NO_DRAFT_OPTS: &str = "this engine's drafters take neither the vocabulary cut nor the ring option";
-const NO_GATE: &str = "the MTP gate is a Wave Qwen4 DFlash2 drafter's option";
+const NO_GATE: &str = "no Direct engine has the MTP gate";
 const NO_MOE_CACHE: &str = "this engine has no routed-expert cache";
 const NO_HOST_EXPERTS: &str = "this engine keeps no experts in host memory";
 const NO_GHOSTS: &str = "this engine's speculative steps report no drafts";
@@ -177,86 +151,6 @@ pub const DIRECT_ENGINES: [DirectEngine; 8] = [
     DirectEngine::NemoChonk,
 ];
 
-/// Whether the graph-path engine of `family` honours `opt`: `Ok(())`, or `Err(why)` naming
-/// what is missing. Exhaustive over families and options: a new family or option must answer.
-pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str> {
-    use LoadOption as O;
-    match family {
-        // the Qwen3 / Qwen3.5 / Qwen3.8 engine (and Qwen3 MoE, which loads it)
-        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            match opt {
-                O::MtpGate => Err(NO_GATE),
-                O::PromptStore => Err(NO_STORE),
-                O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
-                O::PrefixCache
-                | O::CacheRam
-                | O::PrefixPark
-                | O::PrefillTile
-                | O::PrefillLevers
-                | O::ProfileSteps
-                | O::KvScales
-                | O::DraftVocab
-                | O::DraftRing
-                | O::VisionGeluBf16
-                | O::MoeCache
-                | O::MoeCacheHost
-                | O::GhostDrafts => Ok(()),
-            }
-        }
-        ModelFamily::Qwen4Moe => match opt {
-            O::PrefixCache | O::CacheRam | O::PrefixPark => Err(NO_REUSE),
-            O::PromptStore => Err(NO_STORE),
-            O::PrefillLevers => Err("this engine's prefill takes only the tile= lever"),
-            O::KvScales => Err(NO_KV8),
-            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
-            O::PrefillTile
-            | O::ProfileSteps
-            | O::DraftVocab
-            | O::DraftRing
-            | O::VisionGeluBf16
-            | O::MtpGate
-            | O::MoeCache
-            | O::GhostDrafts
-            | O::Q4SavePrefill
-            | O::Q4ResumePrefill => Ok(()),
-        },
-        ModelFamily::Gemma4 => match opt {
-            O::PrefixCache | O::CacheRam | O::PrefixPark => Err(NO_REUSE),
-            O::PromptStore => Err(NO_STORE),
-            O::PrefillTile | O::PrefillLevers => Err(NO_PREFILL_LEVERS),
-            O::ProfileSteps => Err(NO_TRACE),
-            O::KvScales => Err(NO_KV8),
-            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
-            O::VisionGeluBf16 => Err(NO_GELU),
-            O::MtpGate => Err(NO_GATE),
-            O::MoeCache => Err(NO_MOE_CACHE),
-            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
-            O::GhostDrafts => Err(NO_GHOSTS),
-            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
-        },
-        ModelFamily::Inkling2 => match opt {
-            // `--profile-steps`: prefill windows only (the load refuses decode windows)
-            O::PrefixCache | O::ProfileSteps => Ok(()),
-            O::PromptStore => Err(NO_STORE),
-            O::CacheRam | O::PrefixPark => Err("this engine keeps its prompt prefixes on the card only"),
-            O::PrefillTile | O::PrefillLevers => Err(NO_PREFILL_LEVERS),
-            O::KvScales => Err(NO_KV_CAL),
-            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
-            O::VisionGeluBf16 => Err(NO_GELU),
-            O::MtpGate => Err(NO_GATE),
-            O::MoeCache => Err(NO_MOE_CACHE),
-            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
-            O::GhostDrafts => Err(NO_GHOSTS),
-            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
-        },
-        // a drafter checkpoint and a model served only by its Direct engine have no graph-path
-        // engine of their own: `load_engine` refuses them before any option matters
-        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => {
-            Err("no graph-path engine loads this model family")
-        }
-    }
-}
-
 /// Whether Direct engine `engine` honours `opt`: `Ok(())`, or `Err(why)` naming what is missing.
 /// Exhaustive over Direct engines and options: a new Direct engine or option must answer.
 pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'static str> {
@@ -267,7 +161,6 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
     match engine {
         D::Qwen3 => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
-            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err(NO_Q3_KV_SCALES),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
@@ -282,7 +175,6 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::PrefixCache | O::CacheRam | O::PromptStore => Ok(()),
             O::PrefixPark => Err(NO_NEMO_PARK),
             O::GhostDrafts => Err(NO_LANE_DRAFTS),
-            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err(NO_KV_CAL),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
@@ -294,7 +186,6 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
         },
         D::Gemma4 | D::Inkling2 => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
-            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err(NO_KV_CAL),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
@@ -306,7 +197,6 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
         },
         D::MuseGlimmer => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
-            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err(NO_KV_CAL),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
@@ -325,7 +215,6 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             | O::GhostDrafts
             | O::Q4SavePrefill
             | O::Q4ResumePrefill => Ok(()),
-            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::KvScales => Err(NO_KV8),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
             O::VisionGeluBf16 => Err(NO_GELU),
@@ -336,7 +225,6 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
         D::Qwen3Embed | D::Gemma4Check => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark => Err(NO_REUSE),
             O::PromptStore => Err(NO_STORE),
-            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err(if matches!(engine, D::Gemma4Check) { NO_KV_CAL } else { NO_KV8 }),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
@@ -382,24 +270,11 @@ pub fn check_direct_nic(engine: DirectEngine, has_nic: bool) -> Result<(), Strin
 
 /// The load options `cfg` asks for (options at their default are not asked).
 pub fn asked(cfg: &EngineConfig) -> Result<Vec<LoadOption>, String> {
-    use crate::engine::qwen3::prefill::PrefillOpts;
-    let prefill = match &cfg.prefill {
-        Some(s) => Some(PrefillOpts::parse(s)?),
-        None => match std::env::var("GAUDIUM_PREFILL") {
-            Ok(s) if !s.trim().is_empty() => {
-                Some(PrefillOpts::parse(&s).map_err(|e| format!("GAUDIUM_PREFILL: {e}"))?)
-            }
-            _ => None,
-        },
-    };
-    let levers = prefill.is_some_and(|o| PrefillOpts { tile: 0, ..o } != PrefillOpts::default());
     let on = [
         (LoadOption::PrefixCache, cfg.prefix_cache_asked && cfg.prefix_slots > 0),
         (LoadOption::CacheRam, cfg.cache_ram_asked && cfg.host_cache.is_some()),
         (LoadOption::PrefixPark, cfg.park.is_some()),
         (LoadOption::PromptStore, cfg.prompt_store.is_some()),
-        (LoadOption::PrefillTile, prefill.is_some_and(|o| o.tile != 0)),
-        (LoadOption::PrefillLevers, levers),
         (LoadOption::ProfileSteps, !cfg.step.profile.is_empty()),
         (LoadOption::KvScales, cfg.kv_scales.is_some()),
         (LoadOption::DraftVocab, cfg.step.draft_vocab.is_some()),
@@ -415,34 +290,6 @@ pub fn asked(cfg: &EngineConfig) -> Result<Vec<LoadOption>, String> {
         (LoadOption::Q4ResumePrefill, cfg.q4_resume_prefill.is_some()),
     ];
     Ok(on.into_iter().filter(|&(_, a)| a).map(|(o, _)| o).collect())
-}
-
-/// What a load of `family` does with the options asked of it: `Ok(off)` lists the options the
-/// model is served without (beside other models, `several`), `Err` refuses the load (a process
-/// that serves this model alone).
-fn decide(family: ModelFamily, asked: &[LoadOption], several: bool) -> Result<Vec<(LoadOption, &'static str)>, String> {
-    let off: Vec<(LoadOption, &'static str)> = asked
-        .iter()
-        .filter_map(|&o| honours(family, o).err().map(|why| (o, why)))
-        .collect();
-    if !several {
-        if let Some(&(o, why)) = off.first() {
-            return Err(format!("{} is not honoured for this model ({family:?}): {why}", o.flag()));
-        }
-    }
-    Ok(off)
-}
-
-/// The load check of `load_engine`: refuses an option this model's engine cannot honour in a
-/// process that serves it alone, and otherwise records it off for this model (the load notes
-/// `/props` shows).
-pub fn check_load(cfg: &EngineConfig, family: ModelFamily) -> Result<(), String> {
-    crate::core::kv_cache::check_values(cfg.kv_fp8_values, "the SynapseAI engine")?;
-    let asked = asked(cfg)?;
-    for (o, why) in decide(family, &asked, crate::nic::options::several_models())? {
-        crate::nic::options::note_off(o.flag(), why.to_string());
-    }
-    Ok(())
 }
 
 /// The same for a Direct mode that keeps no prompts on disk (such as one-row diagnostic Direct
@@ -602,40 +449,6 @@ pub fn lane_refusal(params: &GenParams) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// The contract: every family answers for every option, with a reason when it does not
-    /// honour it. (A family missing from `FAMILIES` is caught by `families_are_complete`.)
-    #[test]
-    fn every_family_answers_every_option() {
-        for f in FAMILIES {
-            for o in LoadOption::ALL {
-                if let Err(why) = honours(f, o) {
-                    assert!(!why.is_empty(), "{f:?} {o:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn families_are_complete() {
-        // an exhaustive match: adding a family fails to compile here until it is listed
-        for f in FAMILIES {
-            match f {
-                ModelFamily::Qwen3
-                | ModelFamily::Qwen3Moe
-                | ModelFamily::Qwen35Dense
-                | ModelFamily::Qwen35Moe
-                | ModelFamily::Qwen4Moe
-                | ModelFamily::Gemma4
-                | ModelFamily::Gemma4Assistant
-                | ModelFamily::Inkling2
-                | ModelFamily::MuseGlimmer
-                | ModelFamily::NemoChonk => {}
-            }
-        }
-        let distinct: std::collections::HashSet<String> = FAMILIES.iter().map(|f| format!("{f:?}")).collect();
-        assert_eq!(distinct.len(), FAMILIES.len());
-    }
-
     #[test]
     fn options_are_complete_and_flags_distinct() {
         for o in LoadOption::ALL {
@@ -644,8 +457,6 @@ mod tests {
                 | LoadOption::CacheRam
                 | LoadOption::PrefixPark
                 | LoadOption::PromptStore
-                | LoadOption::PrefillTile
-                | LoadOption::PrefillLevers
                 | LoadOption::ProfileSteps
                 | LoadOption::KvScales
                 | LoadOption::DraftVocab
@@ -664,24 +475,9 @@ mod tests {
     }
 
     #[test]
-    fn an_option_not_honoured_is_refused_alone_and_off_beside_others() {
-        let asked = [LoadOption::MoeCache, LoadOption::PrefixCache];
-        // Inkling 2 keeps prefixes but has no expert cache
-        let e = decide(ModelFamily::Inkling2, &asked, false).unwrap_err();
-        assert!(e.contains("--moe-cache-mb"), "{e}");
-        let off = decide(ModelFamily::Inkling2, &asked, true).unwrap();
-        assert_eq!(off.iter().map(|&(o, _)| o).collect::<Vec<_>>(), vec![LoadOption::MoeCache]);
-        // the Qwen engine honours both
-        assert!(decide(ModelFamily::Qwen35Dense, &asked, false).unwrap().is_empty());
-        assert!(decide(ModelFamily::Qwen3Moe, &asked, false).unwrap().is_empty());
-        // nothing asked: nothing refused
-        assert!(decide(ModelFamily::Gemma4, &[], false).unwrap().is_empty());
-    }
-
-    #[test]
     fn a_default_config_asks_for_nothing() {
         let cfg = EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
-        if std::env::var_os("GAUDIUM_PREFILL").is_none() && cfg.park.is_none() {
+        if cfg.park.is_none() {
             let a = asked(&cfg).unwrap();
             // (the environment may set the drafter options of `StepOpts::from_env`)
             assert!(
@@ -690,18 +486,15 @@ mod tests {
             );
         }
         let mut cfg = cfg;
-        cfg.prefill = Some("tile=512".into());
         cfg.moe_cache_mb = 1;
         cfg.prefix_slots = 4;
         let a = asked(&cfg).unwrap();
-        assert!(a.contains(&LoadOption::PrefillTile) && !a.contains(&LoadOption::PrefillLevers));
         assert!(a.contains(&LoadOption::MoeCache));
         // a prefix cache the command line did not ask for (a server's default) is not asked
         assert!(!a.contains(&LoadOption::PrefixCache));
         cfg.prefix_cache_asked = true;
-        cfg.prefill = Some("tile=512,mme=0".into());
         let a = asked(&cfg).unwrap();
-        assert!(a.contains(&LoadOption::PrefixCache) && a.contains(&LoadOption::PrefillLevers));
+        assert!(a.contains(&LoadOption::PrefixCache));
     }
 
     #[test]
@@ -854,8 +647,6 @@ mod tests {
     fn direct_cli_refuses_wave_only_options_and_handles_engine_specific_ones() {
         let base = EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
         let wave_only = [
-            LoadOption::PrefillTile,
-            LoadOption::PrefillLevers,
             LoadOption::DraftVocab,
             LoadOption::DraftRing,
             LoadOption::VisionGeluBf16,
@@ -913,29 +704,21 @@ mod tests {
         cfg.step.mtp_gate = false;
         cfg.park = None;
         cfg.prompt_store = None;
-        cfg.prefill = Some(String::new());
 
-        // Clean config passes (when GAUDIUM_PREFILL is not forced; we set cfg.prefill = Some("") -> default)
-        cfg.prefill = None;
-        if std::env::var_os("GAUDIUM_PREFILL").is_none() {
-            for e in DIRECT_ENGINES {
-                assert!(check_direct_load(&cfg, e).is_ok(), "{e:?}");
-            }
+        // Clean config passes
+        for e in DIRECT_ENGINES {
+            assert!(check_direct_load(&cfg, e).is_ok(), "{e:?}");
         }
 
         // --prompt-store passes on Direct Gemma 4, fails on --g4-direct-check and Direct Qwen3 embeddings
         let mut ps = cfg.clone();
         ps.prompt_store = crate::prompt_store::from_frame(("/tmp/ps".into(), u64::MAX, 1 << 30, 2));
-        if std::env::var_os("GAUDIUM_PREFILL").is_none() {
-            assert!(check_direct_load(&ps, DirectEngine::Gemma4).is_ok());
-            assert!(check_direct_load(&ps, DirectEngine::Gemma4Check).unwrap_err().contains("--prompt-store"));
-            assert!(check_direct_load(&ps, DirectEngine::Qwen3Embed).unwrap_err().contains("--prompt-store"));
-        }
+        assert!(check_direct_load(&ps, DirectEngine::Gemma4).is_ok());
+        assert!(check_direct_load(&ps, DirectEngine::Gemma4Check).unwrap_err().contains("--prompt-store"));
+        assert!(check_direct_load(&ps, DirectEngine::Qwen3Embed).unwrap_err().contains("--prompt-store"));
 
         // Individual unsupported options set directly on EngineConfig are rejected before the card
         let cases: Vec<(&str, fn(&mut EngineConfig))> = vec![
-            ("--prefill tile=", |c| c.prefill = Some("tile=512".into())),
-            ("--prefill", |c| c.prefill = Some("mme=0".into())),
             ("--moe-cache-mb", |c| c.moe_cache_mb = 1024),
             ("--moe-cache-host-mb", |c| c.moe_cache_host_mb = 2048),
             ("--moe-cache-host-mb", |c| c.moe_cache_tier = crate::engine::qwen3::MoeCacheTier::Slots),
@@ -969,10 +752,6 @@ mod tests {
         base.step.mtp_gate = false;
         base.park = None;
         base.prompt_store = None;
-        base.prefill = None;
-        if std::env::var_os("GAUDIUM_PREFILL").is_some() {
-            return;
-        }
         for (flag, mutate) in [
             ("--q4-save-prefill", (|c: &mut EngineConfig| c.q4_save_prefill = Some("/tmp/save".into())) as fn(&mut EngineConfig)),
             ("--q4-resume-prefill", (|c: &mut EngineConfig| c.q4_resume_prefill = Some("/tmp/resume".into())) as fn(&mut EngineConfig)),

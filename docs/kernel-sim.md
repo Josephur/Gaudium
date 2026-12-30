@@ -95,5 +95,5 @@ compile check. Nothing of the SDK is cached or uploaded, and `sim_check` stays i
 A case is a function in `sim_check.cpp` that fills host buffers, calls `simulate()` with the
 kernel's GUID, its inputs, outputs and node parameters, and compares the outputs with a
 reference written plainly in C++ (never copied from another stack). Set the kernel's
-`GAUDIUM_<KERNEL>_ELF` variable in `main` from the table in `gaudium/src/kernels.rs`, and add the
+`GAUDIUM_<KERNEL>_ELF` variable in `main` to its object, and add the
 kernel's object to the prerequisites of `sim-run` in `kernels/Makefile`.

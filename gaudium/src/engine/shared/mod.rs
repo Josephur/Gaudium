@@ -15,7 +15,6 @@ pub mod moe_cache_tier;
 pub mod nic_profile;
 pub mod park;
 pub mod ple_tier;
-pub mod prefill_opts;
 pub mod prefix_cache;
 pub mod sampling;
 pub(crate) mod session_size;

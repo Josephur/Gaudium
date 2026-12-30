@@ -321,7 +321,7 @@ pub struct NicCores {
     /// The flight recorder's core (`--flight-recorder-nic`), and its thread once started.
     pub recorder: Option<Arc<Mutex<CoreLink>>>,
     pub recorder_thread: Option<Arc<super::recorder::RecorderThread>>,
-    /// The steering patcher (`--steer`).
+    /// The steering patcher. Steering (`--steer`) runs in a kernel of the step and asks it nothing.
     pub patcher: Option<Arc<Mutex<CoreLink>>>,
 }
 

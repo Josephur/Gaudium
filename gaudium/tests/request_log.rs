@@ -22,7 +22,6 @@ const ROOTS: &[&str] = &["src/cache_ram", "src/engine", "src/server"];
 const WAVE: &[&str] = &[
     "src/engine/draft_shortlist/",
     "src/engine/fp8_",
-    "src/engine/insight/mod.rs",
     "src/engine/lm_head.rs",
     "src/engine/shared/drafts/",
 ];
@@ -106,7 +105,7 @@ const NO_REQUEST_WAITS: &[(&str, &[(&str, usize)])] = &[
     ("src/engine/restore_or_read.rs", &[("within", 1)]),
     ("src/engine/shared/nic_profile.rs", &[("probe", 1)]),
     ("src/engine/step_opts.rs", &[("apply_lookup_options", 1)]),
-    ("src/server/admission.rs", &[("check_bucket_targets", 1), ("host_cache_of", 3), ("lanes_of", 1), ("launch_checks_with", 3)]),
+    ("src/server/admission.rs", &[("host_cache_of", 3), ("lanes_of", 1), ("launch_checks_with", 3)]),
     ("src/server/direct/aliases.rs", &[("check_memory", 2), ("check_restored_targets", 2), ("choose_probes", 1), ("log_prefill_commit", 1), ("routes_of", 2)]),
     ("src/server/first_load.rs", &[("remember", 1)]),
     ("src/server/fusion.rs", &[("idle_fusion_tick", 1), ("settle", 1)]),

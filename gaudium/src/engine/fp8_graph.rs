@@ -33,7 +33,6 @@ use crate::graph::{
     ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params},
     DataType as SynDataType, GraphBuilder, TensorId,
 };
-use crate::synapse::device::HpuDevice;
 
 /// `CAST_ROUND_HALF_NE` of `ns_ConvertToFp8::Params::round_mode`.
 const CAST_ROUND_HALF_NE: u32 = 0;
@@ -560,16 +559,14 @@ impl MeasuresScales for Box<dyn GenEngine> {
     }
 }
 
-/// Running maxima of the GEMM input sites of a calibration pass (BF16 graphs, prefill only).
+/// Running maxima of the GEMM input sites of a calibration pass (BF16 steps, prefill only).
 ///
-/// After each prefill layer launch the engine hands the layer's site buffers to
-/// [`ActCalibrator::observe`]; a site's scale is `k = floor(log2(240 / (amax * ACT_MARGIN)))`.
+/// After each pass the engine hands the bytes of each site to [`ActCalibrator::observe_bytes`]; a
+/// site's scale is `k = floor(log2(240 / (amax * ACT_MARGIN)))`.
 #[derive(Clone, Debug, Default)]
 pub struct ActCalibrator {
     sites: BTreeMap<String, ActScale>,
     sizes: BTreeMap<String, Sizes>,
-    rows_seen: u64,
-    host: Vec<u8>,
     non_finite: Option<String>,
     keeps_mlp: bool,
 }
@@ -606,38 +603,6 @@ impl ActCalibrator {
         e.amax = e.amax.max(amax);
         e.rms = e.rms.max(rms);
         e.k = ActScale::compute_k(e.amax, ACT_MARGIN);
-    }
-
-    /// Reads the bf16 buffer `{features, rows}` at `hbm_addr` back from the card and folds it into
-    /// `site`. The caller has synchronised the compute stream.
-    pub fn observe(
-        &mut self,
-        dev: &HpuDevice,
-        site: &str,
-        hbm_addr: u64,
-        features: u64,
-        rows: u64,
-    ) -> Result<(), String> {
-        let bytes = (features * rows * 2) as usize;
-        let mut host = std::mem::take(&mut self.host);
-        host.resize(bytes, 0);
-        let res = dev
-            .copy_d2h_sync(hbm_addr, &mut host[..bytes])
-            .map_err(|e| format!("calibration read of site {site}: {e}"));
-        if res.is_ok() {
-            self.observe_bytes(site, &host[..bytes]);
-        }
-        self.host = host;
-        res
-    }
-
-    /// Counts the prompt rows a pass contributed (reported with the table).
-    pub fn add_rows(&mut self, rows: u64) {
-        self.rows_seen += rows;
-    }
-
-    pub fn rows_seen(&self) -> u64 {
-        self.rows_seen
     }
 
     /// The first site that held a NaN or infinite activation: its scale means nothing.

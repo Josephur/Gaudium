@@ -187,25 +187,22 @@ pub(super) fn print_tail() {
          \x20                       scale table while a Muse Glimmer --precision fp8 load uploads.\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
-         \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When\n\
-         \x20                       unset, the engine sets it to that kernel's file in the kernels\n\
-         \x20                       directory\n\
+         \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue\n\
+         \x20                       libraries, as in the kernel simulator (docs/kernel-sim.md). No\n\
+         \x20                       engine loads the glue, a Direct load reads the pinned objects\n\
          \x20 GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels\n\
          \x20                       prints the tensor shapes of a node it refuses\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
          \x20                       version (release builds set it; unset = the version alone).\n\
          \x20                       A native OpenRattle build also names OpenRattle there\n\
-         SDK environment variables the engine reads and completes:\n\
-         \x20 GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries\n\
-         \x20                       already there and adds the SDK's TPC kernel library\n\
-         \x20 HABANA_SCAL_BIN_PATH / HABANA_PLUGINS_LIB_PATH\n\
-         \x20                       Left as set; when unset, set to the SDK's usual directories if\n\
-         \x20                       those exist\n\
+         SDK environment variables:\n\
+         \x20 GC_KERNEL_PATH        Kernel libraries of the SDK's graph compiler, which only\n\
+         \x20                       --hpu-smoke uses. Set it to the SDK's libtpc_kernels.so\n\
+         \x20 HABANA_SCAL_BIN_PATH  --nic-firmware and --mme-firmware put their image directory\n\
+         \x20                       before what is there\n\
          \x20 HABANA_SCAL_DEBUG_BIN_PATH\n\
          \x20                       Must be unset for --mme-firmware and Direct-SCAL image checks\n\
-         \x20 HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when\n\
-         \x20                       this is unset\n\
          SDK environment variables the engine sets only with --no-comm-layer (left as they are\n\
          without it):\n\
          \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
@@ -226,10 +223,8 @@ pub(super) fn print_tail() {
          \x20                       one says so and goes on. tools/rapid times the parts of a\n\
          \x20                       Direct prompt tile\n\
          Qwen prefill environment variables:\n\
-         \x20 GAUDIUM_PREFILL       Prefill levers `k=v,..` when --prefill is not given (see --prefill\n\
-         \x20                       under Generate options). Changes the compiled tile recipes; with\n\
-         \x20                       BF16 weights streams may differ between settings at exact BF16\n\
-         \x20                       logit ties, s16 > 0 is not token-identical to s16=0.\n\
+         \x20 GAUDIUM_PREFILL       Retired with --prefill: a start that has it says so and goes on.\n\
+         \x20                       A Direct engine chooses its prompt tiles by itself\n\
          \x20 GAUDIUM_VERIFY_S16    Opt-in half-width (BF16 scores, 128-lane EXP16) decode/verify\n\
          \x20                       attention core (1 = enable on BF16 KV layers; default off).\n\
          \x20 GAUDIUM_DIRECT_ROW_SPLIT  0 = issue every row-wise step of a 512-row Qwen3.8 Direct\n\
@@ -322,13 +317,12 @@ pub(super) fn print_tail() {
          \n\
          Inkling 2 environment variables (debugging; none changes a served stream unless noted):\n\
          \x20 GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)\n\
-         \x20 GAUDIUM_IK_STEP_PREFILL  1: prefill the prompt one row at a time with the decode step\n\
-         \x20 GAUDIUM_IK_DUMP       Directory: after the prompt, every tensor of the one-row decode step and\n\
-         \x20                       the head of every K / V state is written there as <name>.bin\n\
-         \x20 GAUDIUM_IK_VERIFY_CHECK  N (2..64): after a greedy request its tokens are run again in passes\n\
-         \x20                       of N rows and every row's logits are compared with the one-row step's\n\
-         \x20 GAUDIUM_IK_MTP_DUMP   Directory: after the first block of the drafter (--spec mtp), every\n\
-         \x20                       drafter activation and the head of its context state as <name>.bin\n\
+         \x20 GAUDIUM_IK_DUMP       Directory: what --dump writes there with --ik2-direct-batch\n\
+         Retired Inkling 2 and Gemma 4 variables (a start that has one says so and goes on):\n\
+         \x20 GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch\n\
+         \x20 GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with\n\
+         \x20                       --ik2-direct-batch\n\
+         \x20 GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM  Nothing replaces them\n\
          \n\
          Generate options:\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,\n\
@@ -1065,16 +1059,13 @@ pub(super) fn print_tail() {
          \x20                       without), and report identity or the first divergence (greedy:\n\
          \x20                       with both tokens' logits at every position of the run's stream\n\
          \x20                       where K=0 would have chosen otherwise, from a teacher-forced replay)\n\
-         \x20 --profile-steps <[p]A-B[@R][:file]>  Device trace of decode launches A..B (0-based; with\n\
-         \x20                       a leading p: of prefill launches A..B, counted over the tile\n\
-         \x20                       loop's embed and layer launches) of\n\
-         \x20                       request R (default 0; with --compare-k0 the K=0 reference of a\n\
-         \x20                       prompt is the request before its speculative run): prints the\n\
-         \x20                       launch split by node family and engine, and the idle time by\n\
-         \x20                       node transition; :file also writes the raw events (tab-separated).\n\
-         \x20                       Repeatable. Recipes compile fresh (recipe cache off); a profiled\n\
-         \x20                       run is not a timing result. Inkling 2 traces its single-lane\n\
-         \x20                       prefill launches only (pA-B; one launch per application)\n\
+         \x20 --profile-steps <[p]A-B[@R][:file]>  Direct Qwen4 with one lane: trace decode rows A..B\n\
+         \x20                       (0-based; with a leading p: the prefill launches A..B) of request R\n\
+         \x20                       (default 0; with --compare-k0 the K=0 reference of a prompt is the\n\
+         \x20                       request before its speculative run). Prints device spans, gaps and\n\
+         \x20                       host times; :file also writes one line per program (tab-separated).\n\
+         \x20                       Repeatable, at most 64 launches each. A traced run is not a timing\n\
+         \x20                       result\n\
          \x20 --prefill-warm <N>    Retired. A Direct engine compiles no prefill recipes\n\
          \x20 --no-eos              Do not stop early on EOS token\n\
          \x20 --image <file>        Image input: JPEG, PNG, GIF (first frame), WebP, BMP or binary\n\
@@ -1183,19 +1174,15 @@ pub(super) fn print_tail() {
          \x20                       it from a drafter GGUF beside the model file or in a dspark/\n\
          \x20                       directory there (BF16 before Q8_0 when several match).\n\
          \x20                       Chain modes are token-identical to K=0 (sampled: same seed).\n\
-         \x20                       layerskip: training-free layer-skip self-drafting (Qwen3 /\n\
-         \x20                       Qwen3.5 / Qwen3.8 dense and MoE; zero extra weight HBM)\n\
-         \x20 --layer-skip <sched>  Active-layer schedule for --spec layerskip (default: MoE\n\
-         \x20                       keep=0.40,first=2,last=2,nomlp; deep dense >=48L\n\
-         \x20                       keep=0.62,first=4,last=4; dense <48L keep=0.67,first=4,last=4;\n\
-         \x20                       also supports stride=<n>, fullattn, nomlp, noattn,\n\
-         \x20                       layers=<list>, or attn=<list>;mlp=<list>)\n\
+         \x20                       layerskip and oracle: no Direct engine runs them, the load\n\
+         \x20                       refuses\n\
+         \x20 --layer-skip <sched>  For --spec layerskip, which no Direct engine runs\n\
          \x20 --draft-model <dir>   Drafter checkpoint directory (with --spec dspine / dflash2;\n\
          \x20                       assistant: default <model_dir>-assistant); dflash2 also takes\n\
          \x20                       the drafter's GGUF file (architecture dflash, any type)\n\
          \x20 --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,\n\
          \x20                       default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,\n\
-         \x20                       default 4; assistant: default 4; layerskip: 2 on MoE, 1 dense);\n\
+         \x20                       default 4; assistant: default 4);\n\
          \x20                       several values let the engine pick a width per step from\n\
          \x20                       acceptance (mtp: every step then drafts the widest listed block;\n\
          \x20                       --parallel lanes: each lane at the narrowest or the widest\n\
@@ -1449,20 +1436,7 @@ pub(super) fn print_tail() {
          \x20                       every request prefills its whole prompt): keep the recurrent\n\
          \x20                       state at N positions of the previous prompt (see --prefix-cache\n\
          \x20                       under Server options)\n\
-         \x20 --prefill <k=v,..>    Prefill levers of the Qwen engines (default: all on): tile=N rows\n\
-         \x20                       per tile (multiple of 64 up to 512; 0 = the widest that fits),\n\
-         \x20                       mme=0|1 DeltaNet recurrence as chunked MME GEMMs, rows=0|1|2 its\n\
-         \x20                       prep / norm kernels, fastexp=0|1 fast-exp tile softmax, groups=N\n\
-         \x20                       attention chunk groups, s16=0|1|2 half-width attention core (BF16\n\
-         \x20                       scores; 2: + FP8 P; default 2 with dense FP8 weights, else 0: it\n\
-         \x20                       changes the prefill numerics), wave=0|1 full tiles two in flight\n\
-         \x20                       (the halves of two tiles' layers share a launch so the MME and\n\
-         \x20                       the TPCs overlap; same nodes, same output; needs the mme and\n\
-         \x20                       fastexp forms), plain = every lever off, stats /\n\
-         \x20                       profile = print the tile loop's host split / per-recipe times,\n\
-         \x20                       halfprobe=N = measurement: after the last request, time whole\n\
-         \x20                       tile layers, their halves and two halves in one recipe over N\n\
-         \x20                       launches each\n\
+         \x20 --prefill <k=v,..>    Retired. A Direct engine chooses its prompt tiles by itself\n\
          \x20 --dump-tokens         Print generated token IDs to stderr\n\
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\

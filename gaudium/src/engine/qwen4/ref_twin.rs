@@ -1952,11 +1952,11 @@ mod tests {
         let mut ctx1_batched = PleContext::new(ple.config());
         ctx1_batched.advance(&prompt1);
 
-        let batch_bytes = crate::core::qwen4::ple_batch_bytes(w0 + w1, ple_dim).unwrap() as usize;
+        let batch_bytes = crate::verified::q4_ple_batch_bytes(w0 + w1, ple_dim).unwrap() as usize;
         let off0 = crate::core::qwen4::ple_slot_off(0, ple_dim).unwrap() as usize;
         let off1 = crate::core::qwen4::ple_slot_off(w0, ple_dim).unwrap() as usize;
-        let bytes0 = crate::core::qwen4::ple_batch_bytes(w0, ple_dim).unwrap() as usize;
-        let bytes1 = crate::core::qwen4::ple_batch_bytes(w1, ple_dim).unwrap() as usize;
+        let bytes0 = crate::verified::q4_ple_batch_bytes(w0, ple_dim).unwrap() as usize;
+        let bytes1 = crate::verified::q4_ple_batch_bytes(w1, ple_dim).unwrap() as usize;
         let mut packed = vec![0u8; batch_bytes];
         ple.lookup_bf16_bytes(&ctx0_batched, &drafts0, &mut packed[off0..off0 + bytes0]).unwrap();
         ple.lookup_bf16_bytes(&ctx1_batched, &drafts1, &mut packed[off1..off1 + bytes1]).unwrap();
@@ -1968,8 +1968,8 @@ mod tests {
         assert_eq!(&packed[off0..off0 + bytes0], &solo0[..]);
         assert_eq!(&packed[off1..off1 + bytes1], &solo1[..]);
 
-        let adv0 = crate::core::qwen4::ple_advance(a0, w0).unwrap() as usize;
-        let adv1 = crate::core::qwen4::ple_advance(a1, w1).unwrap() as usize;
+        let adv0 = crate::verified::q4_ple_advance(a0, w0).unwrap() as usize;
+        let adv1 = crate::verified::q4_ple_advance(a1, w1).unwrap() as usize;
         ctx0_batched.advance(&drafts0[..adv0]);
         ctx1_batched.advance(&drafts1[..adv1]);
 
