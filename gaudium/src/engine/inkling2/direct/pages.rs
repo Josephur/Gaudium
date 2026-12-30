@@ -28,6 +28,10 @@ const RUN: u64 = 512;
 pub(super) const GROUP: u64 = 4;
 /// How many units after its own a unit's value product is issued.
 const LAG: u64 = 1;
+/// The longest context, in pages, whose tiles attend this way. The programs of a group take about 107 command
+/// pages in each of eight applications: 13,700 of 31,549 over 64 pages. Over 256 they would not stay prepared
+/// from one tile to the next.
+const MOST: u64 = 64;
 /// Places the units take in turn. A third one gained nothing (2.04 for 2.02 ms a group of 4 pages).
 const TURNS: u64 = 2;
 /// Channels of a head.
@@ -133,7 +137,7 @@ impl Paged {
     /// (0: none).
     pub(super) fn tiles(d: &IkDims, tile: u64, max_ctx: u64) -> u64 {
         let of = Self { rows: tile, kv: d.nkv, queries: d.gq, far: d.boff, pages: super::plan::chunks(d, max_ctx) };
-        if d.pieced && !d.kv_fp8 && d.chunk == PAGE && of.pages >= PAGES_FROM && of.whole() { tile } else { 0 }
+        if d.pieced && !d.kv_fp8 && d.chunk == PAGE && (PAGES_FROM..=MOST).contains(&of.pages) && of.whole() { tile } else { 0 }
     }
 
     /// Whether its rows are whole units, and its bias rows lie as [`Self::unit`] reads them.
