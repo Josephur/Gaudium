@@ -12,7 +12,11 @@ use crate::engine::direct_trace::take_reports;
 use crate::engine::insight::TapModel;
 use crate::nic::insight::InsightTap;
 use g2cf_exec::runtime::dag::DagSession;
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 /// How the rows of a key cache or of a query block lie: `count` blocks of rows one after the other,
 /// with `row` bytes from one row to the next. Each head has a block, or a single one has rows with
@@ -276,6 +280,7 @@ impl Taps {
     pub(crate) fn step(&mut self, session: &mut DagSession, step: Step) -> Result<(), String> {
         self.observe(session, step);
         let (valid, rows) = committed(self.max_ctx, step)?;
+        self.active.keys_read(session, valid, false)?;
         let &(query, hidden) = self
             .planes
             .get(&(step.lane, step.width, self.parity(step)))
@@ -299,16 +304,31 @@ impl Taps {
     // TODO(rusty-bends-overhaul): the reader thread touches no DAG state:
     // it works on the copies `step` made and on the readers' links.
     pub(crate) fn beside<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
-        if !self.active.holds() {
+        let since = Instant::now();
+        let ran = self.during(Some(since), program)?;
+        self.active.step_took(since.elapsed());
+        Ok(ran)
+    }
+
+    /// The same around a prompt tile. The key chunks of the rows before it are summed up meanwhile, where the
+    /// owner leaves them to its programs ([`DirectTaps::beside_programs`]).
+    pub(crate) fn beside_tile<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
+        self.during(None, program)
+    }
+
+    fn during<R>(&mut self, since: Option<Instant>, program: impl FnOnce() -> R) -> Result<R, String> {
+        if !self.active.holds() && !self.active.keys_wait(since.is_none()) {
             return Ok(program());
         }
-        let active = &mut self.active;
+        let (active, over) = (&mut self.active, &AtomicBool::new(false));
         crate::threads::scope_result(|scope| {
+            let read = move || active.settle_held().and_then(|()| active.keys_beside(since, over));
             let reader = crate::threads::spawn_scoped_on(
-                std::thread::Builder::new().name("direct-readouts".into()), scope, move || active.settle_held(),
+                std::thread::Builder::new().name("direct-readouts".into()), scope, read,
             )
                 .map_err(|e| format!("start the Direct readout thread: {e}"))?;
             let ran = program();
+            over.store(true, Ordering::Release);
             crate::threads::wait(reader)
                 .map_err(|_| "Direct readout thread panicked".to_string())??;
             Ok(ran)
@@ -401,7 +421,7 @@ impl Taps {
 
 /// The readers of an owner of one lane (none: nothing reads its steps), with the calls of its whole step
 /// protocol: [`OneLane::begin`] when a request starts, [`OneLane::run`] around every program that writes a
-/// tapped plane, [`OneLane::prefilled`] with the first reply token, [`OneLane::step`] behind a step whose
+/// tapped plane, [`OneLane::before_tile`] and [`OneLane::tile`] around a prompt tile, [`OneLane::prefilled`] with the first reply token, [`OneLane::step`] behind a step whose
 /// tokens are part of the reply, and [`OneLane::end`].
 #[derive(Default)]
 pub(crate) struct OneLane(Option<Taps>);
@@ -411,18 +431,42 @@ impl OneLane {
         Self(Some(taps))
     }
 
-    /// A request starts on a prompt of `prompt` rows. `tap` receives its readouts, if it asked.
-    // TODO(rusty-bends-overhaul): the key summaries are made anew for every request: kept rows may have
-    // come back from another place.
-    pub(crate) fn begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<(), String> {
+    /// The same for an owner that tells what it reads ([`OneLane::tile`]) and what it kept: the radar's keys are
+    /// summed up beside its programs, and no step waits for them.
+    pub(crate) fn beside_programs(mut taps: Taps) -> Self {
+        taps.active.beside_programs();
+        Self(Some(taps))
+    }
+
+    /// A request starts on a prompt of `prompt` rows, of which `kept` lay in the caches before it. `tap`
+    /// receives its readouts, if it asked.
+    pub(crate) fn begin(&mut self, tap: Option<InsightTap>, prompt: usize, kept: InPlace) -> Result<(), String> {
         let Some(taps) = &mut self.0 else { return Ok(()) };
         let job = tap.as_ref().and_then(InsightTap::job);
-        taps.begin(0, tap, InPlace::default())?;
+        taps.begin(0, tap, kept)?;
         taps.run(prompt);
         if let Some(reader) = taps.active.observer.as_mut() {
             reader.set_job(job);
         }
         Ok(())
+    }
+
+    /// The request reads its prompt again, behind the rows `kept` in place.
+    pub(crate) fn again(&mut self, kept: InPlace) -> Result<(), String> {
+        self.0.as_mut().map_or(Ok(()), |taps| taps.active.keep_keys(0, kept))
+    }
+
+    /// The prompt's first `rows` rows are in the caches, and the next tile of it is about to run.
+    pub(crate) fn before_tile(&mut self, session: &mut DagSession, rows: u64) -> Result<(), String> {
+        self.0.as_mut().map_or(Ok(()), |taps| taps.active.keys_read(session, rows, true))
+    }
+
+    /// Runs `program`, a part of the prompt tile behind [`OneLane::before_tile`]'s rows.
+    pub(crate) fn tile<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
+        match &mut self.0 {
+            Some(taps) => taps.beside_tile(program),
+            None => Ok(program()),
+        }
     }
 
     /// The prompt is in the caches, `reused` rows of it from an earlier one, and its first reply token is

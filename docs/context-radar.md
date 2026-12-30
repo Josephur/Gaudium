@@ -223,7 +223,10 @@ What the scores are on this architecture, and what the radar reads:
   the radar on write that row for its layer with one short launch; the attention is unchanged. FP8 rows are the
   mean over the query heads, so that they stay in range; the heat compares chunks and does not depend on it.
 - **A prompt's keys are summarised beside its prefill** where the engine reports finished tiles (Glimmer:
-  after each 512-row tile, and every model below with several lanes), otherwise at the first decode step.
+  after each 512-row tile, Inkling 2, and every model below with several lanes), otherwise at the first decode step.
+  Inkling 2 with one lane never waits for a summary: what the prompt tiles leave (the last one, or a prompt that came
+  back from host memory or disk) is summed up beside the steps, one chunk at a time where it ends with the step and
+  else every eighth step. A step is scored against the chunks summed up so far.
 - **Lanes.** Gemma 4, Inkling 2, Muse Glimmer 1.5, Qwen3.8, Qwen3-8B and Qwen4 run the radar for every lane of `--parallel` too.
   The lanes share the core: each keeps summaries of its own keys and has its share of the core's chunk table. A step copies the
   rows the core reads and goes on, so no lane waits for the core. A readout that comes so late that its copy was

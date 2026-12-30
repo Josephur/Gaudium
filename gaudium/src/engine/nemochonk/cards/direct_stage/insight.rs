@@ -6,7 +6,7 @@ use crate::engine::{
     insight::direct::{
         self,
         lanes::{LaneEvent, LaneTaps, StepPlanes, Stepped},
-        link, observer, Blocks, DirectPlan, OneLane, TapSource, Taps, VerifiedArcs, View,
+        link, observer, Blocks, DirectPlan, InPlace, OneLane, TapSource, Taps, VerifiedArcs, View,
     },
     multi_card::worker::Observation,
 };
@@ -783,7 +783,7 @@ impl Observations {
                 nic.mirror(b, lane, 0, len)?;
                 match &mut nic.readers {
                     Readers::Single(t) => {
-                        t.begin(tap.clone(), len)?;
+                        t.begin(tap.clone(), len, InPlace::default())?;
                         t.prefilled(len, cached);
                     }
                     Readers::Many(t) => {

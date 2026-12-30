@@ -273,3 +273,16 @@ fn query_and_hidden_copies_fit_without_reusing_pending_bytes() {
     assert_eq!(hidden_offset(u64::MAX, u64::MAX, 1), None);
     assert_eq!(hidden_offset(u64::MAX, CACHE_LINE, u64::MAX), None);
 }
+
+/// Beside a step a key chunk is summed up where it ends before the step does, by what the last ones took. One
+/// that never fits waits for a few steps at most, so the radar comes to see every row.
+#[test]
+fn a_waiting_key_chunk_fits_beside_a_step_or_waits_a_few() {
+    let ms = Duration::from_millis;
+    let b = Beside { rows: 0, chunk: ms(8), step: ms(10), waited: 0 };
+    assert!(fits_beside(ms(0), &b) && fits_beside(ms(2), &b) && !fits_beside(ms(3), &b));
+    // (nothing is known of the steps yet)
+    assert!(!fits_beside(ms(0), &Beside::default()));
+    assert!((0..PATIENCE).all(|waited| !fits_beside(ms(3), &Beside { waited, ..b })));
+    assert!(fits_beside(ms(3), &Beside { waited: PATIENCE, ..b }));
+}

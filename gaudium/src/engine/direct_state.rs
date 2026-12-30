@@ -441,6 +441,11 @@ impl Prompts {
         self.kept.idle(session, may_save, stop, guard).map_err(|e| format!("{}: copy a prompt to host memory or disk: {e}", self.what))
     }
 
+    /// How many of the `rows` rows the request goes on from lay in the caches before it.
+    pub(super) fn in_place(&self, rows: u64) -> super::insight::direct::InPlace {
+        self.kept.in_place(rows)
+    }
+
     pub(super) fn stats(&self) -> Option<PrefixStats> {
         self.kept.stats()
     }
