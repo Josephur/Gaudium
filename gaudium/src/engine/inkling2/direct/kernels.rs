@@ -137,7 +137,7 @@ pub(crate) const DEFS: [TableKernel; 59] = [
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 9, structural::<7>),
     def("ik_softmaxh_gaudi2.o", pin("e37c950eb5fa99aecc007834c4ec7c85912ff67cb4bb660538f152f6c4f2a81b13752671495bb1656d1056eb852232cf"),
         &[Input(F32), Input(F32), Input(I32), Output(Bf16), Output(F32)], 8, structural::<3>),
-    def("ik_combineh_gaudi2.o", pin("75545abd8caaf2f8eb9d9c258f6e601f5eb1fb4bb5bbfb7be5ea14908a2fa46382f563f034681d526dbd105d142ace21"),
+    def("ik_combineh_gaudi2.o", pin("9cd54c29c1be588c8607237ab68fe9930955d25572e21d0fe0a3a5f08d7f4f384023a1d87c0f7080410cc7b98bafd903"),
         &[Input(F32), Input(F32), Input(Bf16), Input(Bf16), Output(Bf16)], 5, structural::<4>),
     def("ik_route_gaudi2.o", pin("c34c274cd2a8b47e8a745446d6e5bfa3adf6aa6c981e6589acfbcedb04065cb075cfc610215879a15b30cf53b05f5f9a"),
         &[Input(Bf16), Input(F32), Output(F32)], 2, structural::<2>),
