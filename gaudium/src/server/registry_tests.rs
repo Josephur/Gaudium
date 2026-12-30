@@ -2388,6 +2388,47 @@ mod direct_binding {
     /// Non-`GAUDIUM_*` marker for isolated child re-execution in host tests.
     const ALONE_KEY: &str = "TEST_REGISTRY_ALONE";
 
+    /// Whatever number of slots and place for the images is chosen, the model stays in the formats it was started with,
+    /// also those that nobody named (#1203).
+    #[test]
+    fn no_choice_of_slots_or_images_moves_a_format() {
+        use crate::server::{direct, formats, room};
+        if alone_with(&[(ALONE_KEY, "room-formats")]).is_some() {
+            return;
+        }
+        let (root, _, q3_dir, mg_dir, h6, common_h6, mut cfg) = direct_site("room-formats");
+        let nano_dir = root.0.join("models/nano");
+        write_nano_checkpoint(&nano_dir);
+        let at = |id: &str, dir: &Path| ModelSpecEntry { id: id.into(), dir: dir.into() };
+        cfg.models = vec![at("q3", &q3_dir), at("glim", &mg_dir), at("nano", &nano_dir), at("nano-drafts", &nano_dir), at("nano-4", &nano_dir)];
+        let own = |cards: Option<&str>| ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), cards: cards.map(Into::into), ..Default::default() };
+        cfg.per_model = vec![
+            ("q3".into(), own(None)), ("glim".into(), own(None)), ("nano".into(), own(Some("01:00.0"))),
+            ("nano-drafts".into(), ModelRunOptions { own_mtp: true, ..own(Some("01:00.0")) }),
+            ("nano-4".into(), own(Some("01:00.0,02:00.0,03:00.0,04:00.0"))),
+        ];
+        let ids: [Vec<String>; 3] = [&["q3"][..], &["glim"], &["nano", "nano-drafts", "nano-4"]].map(|l| l.iter().map(|s| s.to_string()).collect());
+        let of = |i: usize, h6: &PathBuf| Some(DirectAliases { ids: &ids[i], h6: h6.clone(), profile: None });
+        let sel = Selection::from_owners(&[of(0, &h6), None, of(1, &common_h6), None, None, of(2, &common_h6)], DirectDefaults::default(), None, None);
+        let _scoped = direct::scope_selection(&sel);
+        for (id, _) in &cfg.per_model {
+            let loads = |more: String| {
+                let next = room::on_screen(&cfg, id, &json::parse_json(&more).unwrap()).unwrap();
+                formats::current(&next, id).map(|(choice, _)| formats::json_of(&choice))
+            };
+            let start = loads("{}".into()).unwrap();
+            for slots in 1..=8 {
+                for images in ["null", r#""on""#, r#""host""#, r#""off""#] {
+                    match loads(format!(r#"{{"slots":{slots},"images":{images}}}"#)) {
+                        Some(now) => assert_eq!(now, start, "{id}, {slots} slots, images {images}"),
+                        // (a load that is refused moves nothing, but the slots alone are refused by the memory only)
+                        None => assert_ne!(images, "null", "{id}, {slots} slots"),
+                    }
+                }
+            }
+        }
+    }
+
     /// Slots and images are chosen beside the context, in the same record. What is asked for is loaded or refused, no
     /// format changes with it, and `null` gives back what the server was started with.
     #[test]
