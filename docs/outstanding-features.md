@@ -82,6 +82,7 @@ Nothing is missing: both ran on the Direct engines only.
 
 ## Running a release on a machine of your own
 
-A public archive or package of this version cannot open the card yet without files and settings that it neither
-holds nor makes ([#1132](https://github.com/Josephur/Gaudium/issues/1132)). See
+A public archive or package of this version can open the card only where the driver library is one of the two builds
+it knows, and the models with routed experts need a firmware image that is in no package
+([#1132](https://github.com/Josephur/Gaudium/issues/1132)). See
 [what a machine needs](upgrading.md#what-a-machine-needs).

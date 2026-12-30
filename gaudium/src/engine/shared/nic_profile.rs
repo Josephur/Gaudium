@@ -1,7 +1,7 @@
 //! Stock-scheduler Direct-SCAL with Gaudium's scale-up image. Discovery
 //! is read-only. Explicit taps own their mailboxes after discovery finishes.
 use crate::engine::direct_owner::WIDE_PATCH;
-use crate::engine::shared::lease::Lease;
+use crate::engine::shared::{lease::Lease, private_dir::PrivateDir};
 use crate::{
     engine::insight::direct::{
         profile::{Release, NAME},
@@ -24,7 +24,6 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
 };
 
 pub(in crate::engine) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -226,161 +225,7 @@ pub(crate) fn is_wide(root: &Path) -> Result<bool> {
 }
 
 const WIDE_PREFIX: &str = "gaudium-wide-";
-const WIDE_LOCK: &str = ".lock";
 const WIDE_PROFILE_SUBDIR: &str = "profile";
-const LEGACY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0o100000;
-
-/// Extracts the canonical positive decimal PID from a direct temp-dir entry named
-/// `gaudium-wide-<pid>-<rest>`. Rejects zero, non-digit, leading-zero, and suffixless names.
-// TODO(rusty-bends-overhaul): only direct children matching `gaudium-wide-<pid>-<rest>` with a
-// canonical positive numeric PID are eligible for stale-directory cleanup.
-fn parse_wide_pid(name: &std::ffi::OsStr) -> Option<u32> {
-    let rest = name.to_str()?.strip_prefix(WIDE_PREFIX)?;
-    let (pid_str, suffix) = rest.split_once('-')?;
-    if suffix.is_empty()
-        || pid_str.is_empty()
-        || pid_str.starts_with('0')
-        || !pid_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
-}
-
-/// Conservatively checks whether `pid` may still be alive using `proc_root`.
-/// Treats `self_pid`, any present `proc_root/<pid>` entry (including zombies), any unreadable or
-/// missing `proc_root/<self_pid>`, and any non-`NotFound` error as alive so a live worker's active
-/// profile is never deleted.
-// TODO(rusty-bends-overhaul): a PID is treated as dead only when `/proc/<self>` is confirmed
-// readable as a directory and `/proc/<pid>` is definitively absent (`NotFound`).
-fn pid_alive_in(proc_root: &Path, self_pid: u32, pid: u32) -> bool {
-    if pid == self_pid {
-        return true;
-    }
-    if !std::fs::metadata(proc_root.join(self_pid.to_string())).is_ok_and(|m| m.is_dir()) {
-        return true;
-    }
-    match std::fs::symlink_metadata(proc_root.join(pid.to_string())) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    pid_alive_in(Path::new("/proc"), std::process::id(), pid)
-}
-
-/// Opens an existing regular lock file without following symlinks on Linux.
-fn open_lock_nofollow(lock_path: &Path) -> std::io::Result<File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true);
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "arm"
-        )
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    let file = opts.open(lock_path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "lock path is not a regular file",
-        ));
-    }
-    Ok(file)
-}
-
-/// Best-effort sweep of stale `gaudium-wide-<pid>-<rest>` directories left in `root` by dead
-/// processes, safe even when multiple PID namespaces share the same temporary directory.
-/// - Inspects only direct children via `symlink_metadata`, never following symlinks, and ignores
-///   regular files and live PIDs.
-/// - When `.lock` exists as a regular file, removes the directory only after acquiring a
-///   non-blocking exclusive `flock` on `.lock` (held across `remove_dir_all`).
-/// - When `.lock` is absent (`NotFound`, legacy pre-lock layout), removes the directory only if
-///   its modification time is at least `legacy_max_age` (7 days) older than `now`.
-/// - Conservatively preserves entries with unexpected `.lock` file types, future/missing mtimes,
-///   held locks, or metadata/open errors, and ignores per-entry removal errors.
-// TODO(rusty-bends-overhaul): stale-directory cleanup never follows symlinks, never deletes
-// regular files or live-PID directories, removes a locked-layout directory only when its PID is
-// dead and an exclusive flock on its regular `.lock` file is acquired across removal, removes a
-// lockless legacy directory only when its PID is dead and its mtime is at least 7 days old, and
-// never fails staging on individual entry errors.
-fn sweep_stale_wide_dirs_at(
-    root: &Path,
-    now: SystemTime,
-    legacy_max_age: Duration,
-    mut is_alive: impl FnMut(u32) -> bool,
-) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    let self_pid = std::process::id();
-    for entry in entries.flatten() {
-        let Some(pid) = parse_wide_pid(&entry.file_name()) else {
-            continue;
-        };
-        if pid == self_pid || is_alive(pid) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() || !ft.is_dir() {
-            continue;
-        }
-        let lock_path = path.join(WIDE_LOCK);
-        match std::fs::symlink_metadata(&lock_path) {
-            Ok(lock_meta) => {
-                let lft = lock_meta.file_type();
-                if lft.is_symlink() || !lft.is_file() {
-                    continue;
-                }
-                let Ok(lock_file) = open_lock_nofollow(&lock_path) else {
-                    continue;
-                };
-                if lock_file.try_lock().is_err() {
-                    continue;
-                }
-                // Hold `lock_file` across removal so concurrent sweepers cannot race.
-                let _ = std::fs::remove_dir_all(&path);
-                drop(lock_file);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Ok(modified) = meta.modified() else {
-                    continue;
-                };
-                let Ok(age) = now.duration_since(modified) else {
-                    continue;
-                };
-                if age < legacy_max_age {
-                    continue;
-                }
-                let _ = std::fs::remove_dir_all(&path);
-            }
-            Err(_) => continue,
-        }
-    }
-}
-
-fn sweep_stale_wide_dirs(root: &Path, is_alive: impl FnMut(u32) -> bool) {
-    sweep_stale_wide_dirs_at(root, SystemTime::now(), LEGACY_MAX_AGE, is_alive);
-}
 
 /// A private copy of a staged profile whose sessions have 224 MiB for commands instead of 128, for one
 /// worker. It lies in the directory for temporary files (`<dir>/profile` beside an exclusively
@@ -389,56 +234,11 @@ fn sweep_stale_wide_dirs(root: &Path, is_alive: impl FnMut(u32) -> bool) {
 // `profile/` until after `Drop` removes the directory, outlives the session that opened on it, and
 // its removal takes links, never the stock images they name.
 pub(crate) struct Wide {
-    dir: PathBuf,
     profile: PathBuf,
-    _lock: File,
+    _dir: PrivateDir,
 }
 
 impl Wide {
-    /// Creates `dir` (`0o700`) and acquires an exclusive `flock` on `dir/.lock` before staging any
-    /// profile files inside `dir/profile`. Cleans up `dir` if creating or locking `.lock` fails.
-    fn create_locked(dir: PathBuf) -> std::io::Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        // (the copy is new, so nothing of another process is removed if this fails)
-        if dir.symlink_metadata().is_ok() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("{} is there already", dir.display()),
-            ));
-        }
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let lock_path = dir.join(WIDE_LOCK);
-        let locked = (|| -> std::io::Result<File> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.create_new(true).read(true).write(true).mode(0o600);
-            #[cfg(all(
-                target_os = "linux",
-                any(
-                    target_arch = "x86_64",
-                    target_arch = "x86",
-                    target_arch = "riscv64",
-                    target_arch = "aarch64",
-                    target_arch = "arm"
-                )
-            ))]
-            opts.custom_flags(O_NOFOLLOW);
-            let file = opts.open(&lock_path)?;
-            file.try_lock().map_err(|e| {
-                std::io::Error::other(format!("lock {}: {e}", lock_path.display()))
-            })?;
-            Ok(file)
-        })();
-        let lock = match locked {
-            Ok(file) => file,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-        };
-        let profile = dir.join(WIDE_PROFILE_SUBDIR);
-        Ok(Self { dir, profile, _lock: lock })
-    }
-
     /// The copy of the profile at `root`, whose images are checked first. The worker checks the copy
     /// again before it opens the card.
     pub(crate) fn of(root: &Path) -> Result<Self> {
@@ -493,24 +293,15 @@ impl Wide {
 
     /// A new, empty and locked copy in the directory for temporary files.
     fn fresh() -> Result<Self> {
-        let dir = std::fs::canonicalize(std::env::temp_dir())?;
-        sweep_stale_wide_dirs(&dir, pid_is_alive);
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let to = dir.join(format!("{WIDE_PREFIX}{}-{n}-{:x}", std::process::id(), std::time::UNIX_EPOCH.elapsed()?.as_nanos()));
-        Ok(Self::create_locked(to)?)
+        Ok(Self::within(PrivateDir::new(WIDE_PREFIX)?))
+    }
+
+    fn within(dir: PrivateDir) -> Self {
+        Self { profile: dir.path().join(WIDE_PROFILE_SUBDIR), _dir: dir }
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.profile
-    }
-}
-
-impl Drop for Wide {
-    fn drop(&mut self) {
-        // `_lock` is dropped after `Drop::drop` returns, keeping the exclusive flock held across
-        // directory removal.
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

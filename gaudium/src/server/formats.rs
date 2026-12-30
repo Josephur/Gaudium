@@ -109,7 +109,7 @@ pub(super) fn note_served(cfg: &ServerConfig) {
     let _ = SERVED.set(collect_served(cfg));
 }
 
-/// The formats model `id` loads on this server; `None` for a model of the old engine.
+/// The formats model `id` loads on this server; `None` for a model that no Direct selection names.
 pub(super) fn served(id: &str) -> Option<&'static (Choice, Option<Kind>)> {
     SERVED.get()?.get(id)
 }
@@ -158,7 +158,7 @@ fn same_files(cfg: &ServerConfig, a: &str, b: &str) -> bool {
 // TODO(rusty-bends-overhaul): a plan can only change a format the engine settles by available memory.
 pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kind>), String> {
     let mut cfg = cfg.clone();
-    let engine = direct::settings(&mut cfg, id).ok_or("This model is not on Direct yet (#568).")??;
+    let engine = direct::settings(&mut cfg, id).ok_or("This server has no Direct engine for this model.")??;
     // The target as well as the head can change when the larger command area fits.
     if (2..=4).contains(&engine.lanes) && engine.precision == crate::engine::fp8_graph::WeightPrecision::Auto
         && direct::family_of(id) == Some(crate::model_spec::ModelFamily::NemoChonk)
@@ -240,7 +240,7 @@ fn choices_match(a: &Choice, b: &Choice) -> bool {
 // applying a supported explicit choice.
 pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<ServerConfig, String> {
     if direct::family_of(id).is_none() {
-        return Err("This model is not on Direct yet (#568).".into());
+        return Err("This server has no Direct engine for this model.".into());
     }
     let mut cfg = started(cfg, id);
     // (a start that its family's check alone does not take may still be one its plan takes; if
@@ -371,7 +371,7 @@ fn plans_at_once() -> usize {
 fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admitted, Refusal> {
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
-    let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This model is not on Direct yet (#568).".into()))??;
+    let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This server has no Direct engine for this model.".into()))??;
     let mut l = loaded_at_start(&cfg, &plan.engine).map_err(Refusal::Other)?;
     if let Some((weights, fp8)) = plan.planned_nemo {
         l.weights = weights;
@@ -907,7 +907,7 @@ pub(super) fn describe_with_capacity(
 ) -> Result<String, String> {
     let id = &base.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.id;
     if direct::family_of(id).is_none() {
-        return Err("This entry is not on Direct yet (#568). Its formats cannot be changed here.".into());
+        return Err("The formats of this entry are fixed when the server starts.".into());
     }
     let (spec, shape) = shape_of(base, id)?;
     let set = crate::engine::quietly(|| loaded_as(base, id, None)).map_err(Refusal::text)?;

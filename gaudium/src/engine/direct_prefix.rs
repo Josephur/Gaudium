@@ -24,7 +24,7 @@
 //!   reading the prompt again.
 //!
 //! What to keep, where to resume, which parked prompt to evict and when to copy one back are the
-//! shared planner's and the parking tier's decisions, the same as on the graph path; this file
+//! shared planner's and the parking tier's decisions; this file
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
 use super::direct_close::all;
 use super::direct_files::{self, Disk};

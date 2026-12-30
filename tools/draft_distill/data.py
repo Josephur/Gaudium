@@ -10,7 +10,10 @@ surviving rows into contiguous token-aligned segments where:
   - `tin[i + 1] == tout[i]`
 
 Outputs a compact `.npz` dataset (keeping tapped hidden states as raw little-endian BF16
-`uint16` bit patterns to preserve exact Gaudi 2 activations) plus a JSON manifest.
+`uint16` bit patterns to preserve exact Gaudi 2 activations) plus a JSON manifest. The per-row
+`logprob` column carries the GDMTAPS1 unmasked selected-token log-probability `ln p(tout)`
+(greedy `T = 1` whole-row softmax or sampled `1 / T` support-truncated softmax, before any
+request bias, penalties, or grammar; `NaN` when unrecorded or picked after a request mask).
 """
 from __future__ import annotations
 
@@ -119,7 +122,8 @@ class Segment:
     tin: np.ndarray  # [L] int32
     tout: np.ndarray  # [L] int32
     pos: np.ndarray  # [L] int64
-    logprob: np.ndarray  # [L] float32
+    # [L] float32: GDMTAPS1 unmasked ln p(tout) (NaN if unrecorded or request-masked)
+    logprob: np.ndarray
 
 
 @dataclass

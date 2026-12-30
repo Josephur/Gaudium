@@ -288,9 +288,19 @@ fn values(each: impl FnOnce(&mut Counts)) -> Vec<(u16, u32)> {
     })
 }
 
-/// The log-probability readout of one row of BF16 logits (`words`: the bit patterns, one a token
-/// of the vocabulary) for the emitted `token`, under the request's device sampler parameters `dev`
-/// (`shared::sampling::dev_params`), with `top` alternatives asked for.
+/// The log-probability readout of one row of BF16 logits (`row`: the row's raw little-endian
+/// bytes, `2 * vocab` of them) for the emitted `token`, under the request's device sampler
+/// parameters `dev` (`shared::sampling::dev_params`), with `top` alternatives asked for.
+pub fn row_logprobs(row: &[u8], dev: &DevSampleParams, token: i32, top: u64) -> TokenLogprob {
+    let n = row.len() / 2;
+    let mut words = Vec::with_capacity(n);
+    for c in row.as_chunks::<2>().0 {
+        words.push(u16::from_le_bytes(*c));
+    }
+    row_logprobs_u16(&words, dev, token, top)
+}
+
+/// [`row_logprobs`] on the row's BF16 bit patterns.
 pub fn row_logprobs_u16(
     words: &[u16],
     dev: &DevSampleParams,
@@ -826,5 +836,34 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["scores.bin".to_string()]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn row_logprobs_bytes_matches_row_logprobs_u16() {
+        let words: Vec<u16> = [-3.0f32, 1.5, 4.25, 0.0, f32::NEG_INFINITY, 2.75]
+            .into_iter()
+            .map(f32_to_bf16_rne)
+            .collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let greedy = SampleParams::default().to_dev(words.len() as u64);
+        assert_eq!(
+            row_logprobs(&bytes, &greedy, 2, 4),
+            row_logprobs_u16(&words, &greedy, 2, 4),
+        );
+
+        let sampled = SampleParams {
+            temperature: 0.7,
+            top_k: 4,
+            top_p: 0.95,
+            min_p: 0.05,
+            seed: 42,
+            ..SampleParams::default()
+        }
+        .to_dev(words.len() as u64);
+        assert_eq!(
+            row_logprobs(&bytes, &sampled, 5, 3),
+            row_logprobs_u16(&words, &sampled, 5, 3),
+        );
     }
 }

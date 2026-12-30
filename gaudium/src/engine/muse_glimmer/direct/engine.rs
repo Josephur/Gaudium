@@ -2556,7 +2556,7 @@ mod tests {
             let one = load_owner(&cfg, Path::new("h6"), None, None).err().unwrap();
             // (several lanes ask for their tables in between, and this host has none)
             let two = super::super::batch::BatchLaneServer::load(&EngineConfig { lanes: 2, ..cfg }, Path::new("h6"), 2).err().unwrap();
-            assert!(two == one || one.contains("environment variable") && two.contains("read H6"), "{one} / {two}");
+            assert!(two == one || one.contains("no grant for the card") && two.contains("read H6"), "{one} / {two}");
             one
         });
     }

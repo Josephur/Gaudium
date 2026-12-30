@@ -6,7 +6,7 @@
 //! A node gets a program only when two readings of it agree:
 //! - [`glue`] derives the object, the scalar words and the index space from
 //!   the node's operands and attribute bytes by the rules of the graph
-//!   compiler's glue (`kernels/glue/gdn_glue.cpp`, `st_glue.cpp`);
+//!   compiler's original launch rules;
 //! - [`select`] names the pinned launch: the release object's instruction
 //!   digest, every operand as an exact dense view, the scalar words and the
 //!   partition over the TPCs.

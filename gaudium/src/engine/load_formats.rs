@@ -211,7 +211,7 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
     match (format, shape.family) {
         (_, Qwen3Moe | Gemma4Assistant) => no_direct(),
         (Weights::LowBit, Inkling2 | NemoChonk) => Never("This model's file is read as it is: its experts are low-bit already."),
-        (Weights::LowBit, _) => NotYet(783, "Files in 2 to 8 bits (GGUF, AutoRound) are not on Direct yet (#783, #1036)."),
+        (Weights::LowBit, _) => NotYet(0, "Files in 2 to 8 bits (GGUF, AutoRound) are not supported yet."),
         (Weights::Bf16 | Weights::Fp8, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model runs on 1 to 8 slots only so far."),
         (Weights::Bf16, _) => Built,
         (Weights::Fp8, Inkling2) => NotYet(INKLING, "Only the experts can be FP8 so far, not the other matrices."),
@@ -232,7 +232,7 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
     match (format, shape.family) {
         (_, Qwen3Moe | Gemma4Assistant) => no_direct(),
         (Cache::Bf16, _) | (Cache::Bf16Fp8, Qwen4Moe) => Built,
-        (Cache::Fp8Int4, _) => NotYet(ALL_FORMATS, "INT4 values beside FP8 keys are not on Direct yet (#447)."),
+        (Cache::Fp8Int4, _) => NotYet(ALL_FORMATS, "INT4 values beside FP8 keys are not supported yet."),
         (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) if weights == Weights::Fp8 => Built,
         (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) => NotYet(ALL_FORMATS, "FP8 values beside BF16 keys need FP8 weights so far."),
         (Cache::Bf16Fp8, Gemma4) => NotYet(GEMMA, "Here the values are FP8 only together with the keys."),
@@ -248,7 +248,7 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
 /// The output layer in FP8 (`--lm-head fp8`).
 // TODO(rusty-bends-overhaul): as above.
 pub fn fp8_head(_: &Shape) -> Support {
-    NotYet(721, "An FP8 output layer is not on Direct yet (#721).")
+    NotYet(ALL_FORMATS, "The output layer does not run in FP8 yet.")
 }
 
 /// Whether the family drafts with a `kind` of drafter. `own`: the checkpoint has an MTP head.
@@ -267,7 +267,7 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
         (Kind::DSpine, Qwen3 | Qwen35Dense) => Built,
         (Kind::Mtp, NemoChonk) if !own => Never("This checkpoint has no MTP head."),
         (Kind::Mtp, Gemma4 | Inkling2 | NemoChonk) => Built,
-        (Kind::Mtp, Qwen35Dense | Qwen35Moe | Qwen4Moe) if own => NotYet(784, "Checkpoint MTP for Qwen is not on Direct yet (#784)."),
+        (Kind::Mtp, Qwen35Dense | Qwen35Moe | Qwen4Moe) if own => NotYet(ALL_FORMATS, "The file has an MTP head; drafting with it is not supported yet."),
         (Kind::Mtp, _) => Never("This model's file has no MTP head."),
         (Kind::DFlash2, Inkling2) => NotYet(INKLING, "This model drafts with its own MTP head only so far."),
         (Kind::DSpine, Qwen35Moe | Qwen4Moe | MuseGlimmer | Gemma4 | Inkling2) => NotYet(ALL_FORMATS, "DSpine drafters run with Qwen3 and Qwen3.8 only so far."),
@@ -292,7 +292,7 @@ pub fn draft_format(shape: &Shape, kind: Kind, fp8: bool) -> Option<Support> {
 
 /// A family without a Direct engine.
 const fn no_direct() -> Support {
-    NotYet(568, "This model is not on Direct yet (#568).")
+    NotYet(568, "This model is not supported yet.")
 }
 
 /// The formats a Direct load of one configuration runs, read from the description its own admission makes.

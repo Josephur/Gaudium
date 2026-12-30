@@ -34,10 +34,13 @@ pub use gaudium_both::{before_a_card, environment, process, threads};
 pub use gaudium_both::{c_error, presence};
 #[cfg(feature = "rattle")]
 pub use gaudium_both::both;
-#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use gaudium_both::panic_guard;
-#[cfg(feature = "rattle-trial")]
-pub use gaudium_both::trial_panic;
+#[cfg(any(
+    feature = "rattle-trial",
+    all(feature = "test-support", not(any(feature = "rattle-trial", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64")
+))]
+pub use gaudium_both::{trial_panic, TRIAL_PANICS};
 pub use gaudium_files::{base64, json, safetensors};
 #[cfg(not(feature = "rusty-bends"))]
 pub use gaudium_snapshot::snapshot_hooks;

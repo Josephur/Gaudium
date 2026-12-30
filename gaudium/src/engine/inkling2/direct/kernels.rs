@@ -1,6 +1,5 @@
 //! The TPC kernels of the Inkling 2 graphs, launched directly: pinned texts, and for every graph
-//! node the launch the graph-compiler glue (`kernels/glue/ik_glue.cpp`, `ga_glue.cpp`) would make
-//! of it: which text, its scalar words and its index space.
+//! node the corresponding launch. This includes the kernel text, scalar words and index space.
 //!
 //! The texts are the ones the graph-compiler path runs, built from the same sources, except the
 //! routed gate-up kernels: their full build has bodies for one to four rows of an expert and is

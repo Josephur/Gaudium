@@ -776,7 +776,7 @@ pub(super) fn run_chat(
     // borrow the resident context, so only probe sizes in that case. Never
     // supply an unbound decoder to a pixel-producing pass.
     let device_media = !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
-        crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media, state.is_direct(idx))
+        crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media)
     });
     let peer = (!prompt.media.is_empty()).then(|| stream.try_clone().ok()).flatten();
     let gone = || peer.as_ref().is_some_and(Conn::peer_closed);

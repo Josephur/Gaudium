@@ -43,7 +43,7 @@ mod loop_guard_http_tests;
 #[path = "../http_files_tests.rs"]
 mod files_api;
 
-#[cfg(all(feature = "rattle-trial", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
 #[path = "../panic_tests.rs"]
 pub(crate) mod panics;
 

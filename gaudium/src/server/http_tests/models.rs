@@ -685,17 +685,16 @@ mod cases {
         }
     }
 
-    /// A graph engine with several lanes does not look for the lane that holds a chat, so nothing is read ahead
-    /// there; with one lane it is.
+    /// The next turn is read ahead with one lane and with several.
     #[test]
-    fn a_graph_engine_with_several_lanes_reads_nothing_ahead() {
+    fn a_turn_is_read_ahead_on_one_lane_and_on_several() {
         for lanes in [2, 1] {
             let mut h = lane_harness(lanes);
             let state = Arc::get_mut(&mut h.state).unwrap();
             (state.cfg.turn_prefill, state.turn.pause) = (true, Duration::from_secs(60));
             h.script("Hello there.");
             let (status, body) = h.post("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0}"#);
-            assert_eq!((status, h.state.turn.pending()), (200, lanes == 1), "{lanes} lanes: {body}");
+            assert_eq!((status, h.state.turn.pending()), (200, true), "{lanes} lanes: {body}");
         }
     }
 

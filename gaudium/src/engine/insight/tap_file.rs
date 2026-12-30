@@ -1,5 +1,29 @@
 //! GDMTAPS1 framing shared by the capture paths. Callers choose which rows to
 //! read and how to lay out each tensor before passing the bytes here.
+//!
+//! Per-row selected-token log-probability (`Step::top1`, written as `<f4` `lp`
+//! after `(tin, tout)`):
+//! - Natural log-probability `ln p(tok_out)` (`<= 0.0`) of the emitted token
+//!   from the model's unmasked logits (after model soft-cap and suppressed-token
+//!   masks, before any request-level bias, penalties, or grammar):
+//!   - Unmasked greedy (`temperature <= 0`): whole-row softmax at temperature 1
+//!     with no truncation (`F_GREEDY`, the model's own distribution).
+//!   - Unmasked sampled (`temperature > 0`): softmax at `1 / T` over the
+//!     sampler's support (`top_k`, `top_p`, `min_p`, and `20.5 * T` window).
+//! - `f32::NAN` marks a row whose log-probability was not recorded or whose
+//!   token was picked after a request mask (penalties, `logit_bias`, or
+//!   grammar). Because GDMTAPS1 has no per-row mask bit, masked rows must never
+//!   be mixed with unmasked rows without a mark.
+//! - Contrast with API `logprobs` (`crate::logprobs`): the HTTP/CLI API always
+//!   reports the post-mask distribution the sampler drew from (after penalties,
+//!   `logit_bias`, and grammar). Unmasked greedy and unmasked seeded requests
+//!   agree bit-for-bit (`logprob as f32`) between GDMTAPS1 and API `logprobs`;
+//!   masked requests keep their post-mask API `logprobs` and record `NaN` here.
+//! - NemoChonk Synapse captures (`cli/options.rs::tapped_params`) record this
+//!   same unmasked `row_logprobs` definition; NemoChonk Direct's capture writer
+//!   currently passes `&[]` (`NaN`). `tools/draft_distill/data.py` preserves
+//!   the `float32` column (including `NaN`) verbatim, and
+//!   `tools/nic_insight/train_probes.py` skips `NaN` rows.
 
 use crate::nic::options::{capture_file_name, TapKind};
 use std::fs::{File, OpenOptions};
@@ -46,6 +70,10 @@ pub struct Step<'a> {
     pub cursor: u64,
     pub toks_in: &'a [i32],
     pub toks_out: &'a [i32],
+    /// Unmasked selected-token log-probability `ln p(tok_out)` per committed row
+    /// (`T = 1` whole-row softmax for unmasked greedy; tempered, support-truncated
+    /// sampler softmax for unmasked `T > 0`; `f32::NAN` when unavailable or when
+    /// penalties, `logit_bias`, or a grammar mask modified the logits).
     pub top1: &'a [f32],
 }
 

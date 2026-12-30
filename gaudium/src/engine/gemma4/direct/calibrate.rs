@@ -1,6 +1,5 @@
 //! `--fp8-calibrate --g4-direct`: the activation scales of an FP8 load, measured over prompts read
-//! with the BF16 matrices ([`crate::engine::direct_calibrate`]). The sites and the table are those
-//! of the graph path, so a table made by either serves both.
+//! with the BF16 matrices ([`crate::engine::direct_calibrate`]).
 use super::engine::{admit, Admitted};
 use super::plan::TILE;
 use super::runtime::{Beside, Resident, Result, Tapping};

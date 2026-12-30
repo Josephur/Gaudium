@@ -1,5 +1,5 @@
 //! The TPC kernels of Gemma 4 on Direct-SCAL: the family's attention, norm and readout kernels
-//! (the ones its graph path launches) and the shared Direct gather, scale and add kernels.
+//! and the shared Direct gather, scale and add kernels.
 //!
 //! Each kernel takes its geometry from the views and scalars of a launch, so one text serves
 //! every layer kind and every size. Each contract below states what the reviewed text touches
