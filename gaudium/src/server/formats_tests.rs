@@ -462,8 +462,10 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     let fp8 = option(&screen(&site.cfg, id, "{}"), "weights", "fp8").clone();
     let ask = |formats: &JsonValue| screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&formats::parse(formats).unwrap())));
     let s = ask(at(&fp8, &["formats"]));
-    // (FP8 values come with FP8 weights unasked, as at a start)
-    assert_eq!(["keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["bf16", "fp8", "none"]);
+    // (the weights take no other part along)
+    assert_eq!(["keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["bf16", "bf16", "none"]);
+    let s = ask(at(option(&s, "values", "fp8"), &["formats"]));
+    assert_eq!(["weights", "keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["fp8", "bf16", "fp8", "none"]);
     let state = |s: &JsonValue, part: &str, value: &str| text(option(s, part, value), &["state"]).to_string();
     assert_eq!(["bf16", "fp8"].map(|v| state(&s, "keys", v)), ["ok", "later"]);
     assert_eq!(["bf16", "fp8", "int4"].map(|v| state(&s, "values", v)), ["ok", "ok", "later"]);
@@ -474,10 +476,11 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     assert!(text(flash, &["value"]).ends_with("glimmer-dflash2") && text(flash, &["state"]) == "ok");
     let s = ask(at(flash, &["formats"]));
     assert_eq!(["bf16", "fp8"].map(|v| state(&s, "draft", v)), ["ok", "ok"]);
-    assert_eq!(text(&s, &["formats", "draft"]), "fp8", "it follows the model until it is chosen");
-    let s = ask(at(option(&s, "draft", "bf16"), &["formats"]));
-    assert_eq!((text(&s, &["formats", "draft"]), text(&s, &["formats", "weights"])), ("bf16", "fp8"));
+    assert_eq!(text(&s, &["formats", "draft"]), "bf16", "it does not follow the model");
     assert_eq!(text(&s, &["label"]), "FP8 weights, BF16 keys and FP8 values, DFlash2 in BF16");
+    let s = ask(at(option(&s, "draft", "fp8"), &["formats"]));
+    assert_eq!(["weights", "keys", "values", "draft"].map(|k| text(&s, &["formats", k])), ["fp8", "bf16", "fp8", "fp8"]);
+    assert_eq!(text(&s, &["label"]), "FP8 weights, BF16 keys and FP8 values, DFlash2 in FP8");
     // a drafter from elsewhere is refused, also one that exists
     let other = site.dir.join("q38-dflash2");
     let v = json::parse_json(&format!(r#"{{"formats":{{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"{}","draft":"bf16"}}}}"#, other.display())).unwrap();
