@@ -257,6 +257,8 @@ pub fn write_cmd(w: &mut impl Write, cmd: &WorkerCmd) -> io::Result<()> {
                 LaneNote::End(Outcome::Done) => (1, 0, 0),
                 LaneNote::End(Outcome::Cancelled) => (2, 0, 0),
                 LaneNote::End(Outcome::Error) => (3, 0, 0),
+                LaneNote::ExportStart => (4, 0, 0),
+                LaneNote::ExportEnd => (5, 0, 0),
             };
             put_u8(w, kind)?;
             put_u64(w, a)?;
@@ -520,6 +522,8 @@ pub fn read_cmd(r: &mut impl Read) -> io::Result<WorkerCmd> {
                 1 => LaneNote::End(Outcome::Done),
                 2 => LaneNote::End(Outcome::Cancelled),
                 3 => LaneNote::End(Outcome::Error),
+                4 => LaneNote::ExportStart,
+                5 => LaneNote::ExportEnd,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid lane note")),
             };
             Ok(WorkerCmd::LaneNote { lane, note })
