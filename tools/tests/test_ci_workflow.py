@@ -4,10 +4,12 @@ packed archive accepts. The conditions and the scripts are the workflow's own, r
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 try:
@@ -326,18 +328,21 @@ class WorkflowTests(unittest.TestCase):
 
     def test_the_archive_goes_through_the_artifact_store(self):
         steps = self.jobs["build"]["steps"]
-        upload, empty, download, verify, libraries = steps[-5:]
+        upload, download, verify, libraries = steps[-4:]
         self.assertRegex(upload["uses"], r"^actions/upload-artifact@")
-        self.assertRegex(download["uses"], r"^actions/download-artifact@")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
-        self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "${{ runner.temp }}/verify"})
-        self.assertEqual(empty["run"], 'mkdir "$RUNNER_TEMP/verify"')  # fails when it exists
+        given = "${{ steps.%s.outputs.%s }}"
+        self.assertEqual(download["env"], {"GH_TOKEN": "${{ github.token }}",
+                                           "PACKAGE_ID": given % (upload["id"], "artifact-id"),
+                                           "PACKAGE_SHA256": given % (upload["id"], "artifact-digest")})
         for step in (verify, libraries):
-            self.assertEqual(step["working-directory"], download["with"]["path"])
+            self.assertEqual(step["working-directory"], "${{ runner.temp }}/verify")
             self.assertEqual(step["env"], {"ARTIFACT": upload["with"]["name"]})
-        self.assertFalse([s for s in steps[-5:] if "if" in s or "continue-on-error" in s])
-        for step in steps[:-5]:
+        self.assertFalse([s for s in steps[-4:] if "if" in s or "continue-on-error" in s])
+        for step in steps[:-4]:
             self.assertNotIn("$RUNNER_TEMP/verify", step.get("run", ""))
+        # nothing asks for the package by name, which fails when the store does not list it yet (#1456)
+        self.assertFalse([s for job in self.jobs.values() for s in job["steps"] if "download-artifact" in s.get("uses", "")])
 
     def test_a_tag_repeats_the_same_check_on_a_fresh_runner(self):
         job = self.jobs["verify"]
@@ -345,8 +350,18 @@ class WorkflowTests(unittest.TestCase):
         download, verify = job["steps"]  # and no checkout
         artifact = "${{ needs.build.outputs.artifact }}"
         self.assertEqual(self.jobs["build"]["outputs"]["artifact"], "${{ steps.version.outputs.artifact }}")
-        self.assertEqual(download["with"], {"name": artifact, "path": "dist"})
-        self.assertEqual((verify["working-directory"], verify["env"]), ("dist", {"ARTIFACT": artifact}))
+        outputs = self.jobs["build"]["outputs"]
+        self.assertEqual({k: outputs[k] for k in ("package-id", "package-sha256")},
+                         {"package-id": "${{ steps.upload.outputs.artifact-id }}",
+                          "package-sha256": "${{ steps.upload.outputs.artifact-digest }}"})
+        for step in (download, self.jobs["release"]["steps"][0]):
+            self.assertEqual(step["run"], self.step("build", "Download the package into an empty directory")["run"])
+            self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}",
+                                           "PACKAGE_ID": "${{ needs.build.outputs.package-id }}",
+                                           "PACKAGE_SHA256": "${{ needs.build.outputs.package-sha256 }}"})
+        directory = "${{ runner.temp }}/verify"
+        self.assertEqual((verify["working-directory"], verify["env"]), (directory, {"ARTIFACT": artifact}))
+        self.assertEqual(self.jobs["release"]["steps"][1]["working-directory"], directory)
         script = self.step("build", "Checksum, contents, and the binary runs")["run"]
         self.assertEqual(verify["run"], script)
         for word in ("${{", "sudo", "GITHUB_", "RUNNER_", "../"):
@@ -368,13 +383,119 @@ class WorkflowTests(unittest.TestCase):
         for workflow in (self.workflow, self.quick):
             self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertFalse(self.jobs.keys() & self.quick["jobs"].keys())
+        permissions = {"build": {"contents": "read", "actions": "read"}, "verify": {"actions": "read"},
+                       "release": {"contents": "write", "actions": "read"}}
         for name, job in {**self.jobs, **self.quick["jobs"]}.items():
             self.assertEqual(job["runs-on"], "ubuntu-24.04", name)
-            self.assertEqual(job.get("permissions"), {"contents": "write"} if name == "release" else None, name)
+            self.assertEqual(job.get("permissions"), permissions.get(name), name)
             self.assertNotIn("continue-on-error", job)
             for step in job["steps"]:
                 if "secrets." in str(step):
                     self.assertEqual(step.get("if"), TRUSTED_ONLY, label(step))
+
+
+@unittest.skipIf(yaml is None, "needs PyYAML")
+class PackageDownloadTests(unittest.TestCase):
+    """The script that takes the package out of the artifact store, run as the runner does, with a stand-in for curl."""
+
+    ID = "18230344080"
+    CURL = """#!/bin/bash
+printf '%s\\n' "$*" >> "$STORE/calls"
+answer=$(sed -n "$(wc -l < "$STORE/calls")p" "$STORE/answers")
+while [[ $1 != -o ]]; do shift; done
+case $answer in
+  200) cp "$STORE/package.zip" "$2" ;;
+  cut) head -c 40 "$STORE/package.zip" > "$2"; printf 200; exit 18 ;;
+  none) printf 000; exit 6 ;;
+  *) echo '{"message": "no package"}' > "$2" ;;
+esac
+printf '%s' "$answer"
+"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.script = {label(s): s for s in load()["jobs"]["build"]["steps"]}["Download the package into an empty directory"]["run"]
+        for name, text in (("curl", self.CURL), ("sleep", '#!/bin/sh\necho "$1" >> "$STORE/pauses"\n')):
+            (self.root / name).write_text(text)
+            (self.root / name).chmod(0o755)
+        with zipfile.ZipFile(self.root / "package.zip", "w") as package:
+            package.writestr("g.tar.gz", "the archive")
+        self.digest = hashlib.sha256((self.root / "package.zip").read_bytes()).hexdigest()
+
+    def download(self, answers, **env):
+        """The exit code, the output, how often the store was asked and the pauses. Each call starts on a new runner."""
+        shutil.rmtree(self.root / "temp", ignore_errors=True)
+        (self.root / "temp").mkdir()
+        (self.root / "answers").write_text("".join(f"{a}\n" for a in answers))
+        for name in ("calls", "pauses"):
+            (self.root / name).write_text("")
+        env = {"PATH": f"{self.root}:{os.defpath}", "STORE": str(self.root), "RUNNER_TEMP": str(self.root / "temp"),
+               "GITHUB_API_URL": "https://api.example", "GITHUB_REPOSITORY": REPO, "GH_TOKEN": "secret",
+               "PACKAGE_ID": self.ID, "PACKAGE_SHA256": self.digest, **env}
+        done = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", self.script], cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        self.assertNotIn("secret", done.stdout)
+        calls = (self.root / "calls").read_text().splitlines()
+        return done.returncode, done.stdout, len(calls), [int(p) for p in (self.root / "pauses").read_text().split()]
+
+    def files(self):
+        folder = self.root / "temp/verify"
+        return {p.name: p.read_text() for p in folder.iterdir()} if folder.exists() else {}
+
+    def test_the_exact_upload_is_asked_for_once_when_it_is_there(self):
+        code, output, calls, pauses = self.download(["200"])
+        self.assertEqual((code, calls, pauses), (0, 1, []), output)
+        self.assertEqual(self.files(), {"g.tar.gz": "the archive"})  # and nothing of the download itself
+        self.assertTrue((self.root / "calls").read_text().endswith(f" https://api.example/repos/{REPO}/actions/artifacts/{self.ID}/zip\n"))
+
+    def test_an_answer_that_can_change_is_asked_for_again(self):
+        for answers in (["404", "200"], ["404"] * 5 + ["200"], ["429", "503", "200"], ["none", "200"], ["cut", "200"]):
+            with self.subTest(answers=answers):
+                code, output, calls, _ = self.download(answers)
+                self.assertEqual((code, calls), (0, len(answers)), output)
+                self.assertEqual(self.files(), {"g.tar.gz": "the archive"})
+
+    def test_a_package_that_stays_away_fails_after_a_minute(self):
+        for answer in ("404", "500", "none", "cut"):
+            with self.subTest(answer=answer):
+                code, output, calls, pauses = self.download([answer] * 20)
+                self.assertEqual((code, calls, pauses), (1, 6, [2, 4, 8, 16, 30]), output)
+                self.assertIn(f"::error::artifact {self.ID} cannot be downloaded", output)
+                self.assertEqual(self.files(), {})
+
+    def test_a_refusal_and_an_expired_package_fail_at_once(self):
+        for answer in ("401", "403", "410", "204"):
+            with self.subTest(answer=answer):
+                code, output, calls, _ = self.download([answer, "200"])
+                self.assertEqual((code, calls), (1, 1), output)
+                self.assertEqual(self.files(), {})
+
+    def test_another_or_a_damaged_package_fails_at_once_and_is_not_unpacked(self):
+        with zipfile.ZipFile(self.root / "package.zip", "a") as package:  # a sound package, but not the uploaded one
+            package.writestr("other", "x")
+        for damage in (b"", b"!"):
+            with self.subTest(damage=damage):
+                with open(self.root / "package.zip", "ab") as file:
+                    file.write(damage)
+                code, output, calls, _ = self.download(["200", "200"])
+                self.assertEqual((code, calls), (1, 1), output)
+                self.assertIn("is not the package that was uploaded", output)
+                self.assertEqual(self.files(), {})
+
+    def test_an_upload_without_id_or_digest_is_not_asked_for(self):
+        for env in ({"PACKAGE_ID": ""}, {"PACKAGE_ID": "1/../2"}, {"PACKAGE_SHA256": ""}, {"PACKAGE_SHA256": "0" * 63}):
+            with self.subTest(env=env):
+                code, output, calls, _ = self.download(["200"], **env)
+                self.assertEqual((code, calls), (1, 0), output)
+                self.assertIn("::error::the upload gave no artifact ID and SHA-256", output)
+
+    def test_a_used_directory_fails(self):
+        self.script = 'mkdir "$RUNNER_TEMP/verify"\n' + self.script
+        code, output, calls, _ = self.download(["200"])
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(calls, 0)
 
 
 @unittest.skipIf(yaml is None, "needs PyYAML")
