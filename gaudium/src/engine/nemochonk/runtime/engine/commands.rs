@@ -55,7 +55,7 @@ fn lanes_measured(
         return false;
     }
     let settings = FormatSettings { moe_v2: Some("1".into()), ..FormatSettings::default() };
-    settings.with_draft_head(Some(DraftHead::Fp8))
+    settings.with_draft_head(Some(DraftHead::Fp8), spec.vocab_size)
         .and_then(|s| StageFormats::resolve(spec, s.vars()))
         // (`fp8_mode` says which word asked for the experts, not what runs)
         .is_ok_and(|measured| StageFormats { fp8_mode: false, ..*formats } == measured)
@@ -109,8 +109,9 @@ mod tests {
 
     /// The formats that were measured on several lanes, as the options name them.
     fn pair(precision: WeightPrecision, head: DraftHead) -> StageFormats {
-        let settings = FormatSettings::default().with_draft_head(Some(head)).unwrap();
-        StageFormats::of_load(&nano_spec_for_tests(), precision, settings).unwrap().0
+        let spec = nano_spec_for_tests();
+        let settings = FormatSettings::default().with_draft_head(Some(head), spec.vocab_size).unwrap();
+        StageFormats::of_load(&spec, precision, settings).unwrap().0
     }
 
     #[test]

@@ -666,7 +666,7 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     if cfg.step.draft_fp8_calibrate.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8-calibrate; it does not calibrate external drafter activation scales".into());
     }
-    StageFormats::of_load(spec, cfg.precision, FormatSettings::from_env().with_draft_head(cfg.step.draft_head)?)
+    StageFormats::of_load(spec, cfg.precision, FormatSettings::from_env().with_draft_head(cfg.step.draft_head, spec.vocab_size)?)
 }
 
 /// What [`admitted_formats`] refuses without the checkpoint's description, for the server to

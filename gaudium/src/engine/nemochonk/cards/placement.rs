@@ -1612,7 +1612,7 @@ mod tests {
             include_mtp: true, kernel_code_bytes_per_card: 16 * MIB, border_buffers: 2,
         };
         let named = |head| StageFormats::of_load(
-            &spec, WeightPrecision::HybridMoeFp8, FormatSettings::default().with_draft_head(Some(head)).unwrap(),
+            &spec, WeightPrecision::HybridMoeFp8, FormatSettings::default().with_draft_head(Some(head), spec.vocab_size).unwrap(),
         ).unwrap().0;
         let fit = |cards: &[CardBudget], formats: &StageFormats| {
             plan_direct(&spec, opts, cards.to_vec(), None, 0, formats, TileOptions::default())

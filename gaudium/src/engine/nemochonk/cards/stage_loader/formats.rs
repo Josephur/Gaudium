@@ -6,7 +6,7 @@
 //! every part that was not: no count of cards or slots, context, firmware or free memory changes a format.
 
 use crate::engine::draft_shortlist::{
-    draft_shortlist_config, DraftShortlistConfig, DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV,
+    draft_shortlist_config, named_head, DraftShortlistConfig, DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV,
 };
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::step_opts::DraftHead;
@@ -231,24 +231,23 @@ impl FormatSettings {
 
 impl FormatSettings {
     /// These settings with the drafter's head in the format that `--draft-head` names. A variable that
-    /// names another one is refused.
-    // TODO(proof #1217): the head that was named is the one the workers are told.
-    pub fn with_draft_head(mut self, head: Option<DraftHead>) -> Result<Self, String> {
+    /// names another one of the `vocab` rows is refused, however it is spelled.
+    // TODO(proof #1217): the head that was named is the one the workers are told, and two settings are
+    // refused exactly when they mean different heads.
+    pub fn with_draft_head(mut self, head: Option<DraftHead>, vocab: u64) -> Result<Self, String> {
         let Some(head) = head else { return Ok(self) };
         let word = match head {
             DraftHead::Bf16 => "0",
             DraftHead::Fp8 => "full-fp8",
             DraftHead::Fp8Groups => "groups",
         };
-        match self.draft_head.as_deref() {
-            Some(other) if other != word => {
-                Err(format!("--draft-head {} and {DRAFT_SHORTLIST_ENV}={other} name two formats of the drafter's head: leave one out", head.word()))
-            }
-            _ => {
-                self.draft_head = Some(word.into());
-                Ok(self)
+        if let Some(other) = self.draft_head.as_deref() {
+            if named_head(other, vocab as usize)? != Some(head) {
+                return Err(format!("--draft-head {} and {DRAFT_SHORTLIST_ENV}={other} name two formats of the drafter's head: leave one out", head.word()));
             }
         }
+        self.draft_head = Some(word.into());
+        Ok(self)
     }
 }
 
@@ -749,7 +748,7 @@ mod tests {
             // The drafter's head is the one that was named, beside any experts.
             for (head, word) in [(DraftHead::Bf16, "bf16"), (DraftHead::Fp8, "fp8"), (DraftHead::Fp8Groups, "fp8-groups")] {
                 for precision in [WeightPrecision::Auto, WeightPrecision::Bf16, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8] {
-                    let settings = FormatSettings::default().with_draft_head(Some(head)).unwrap();
+                    let settings = FormatSettings::default().with_draft_head(Some(head), spec.vocab_size).unwrap();
                     let (f, sent) = StageFormats::of_load(&spec, precision, settings).unwrap();
                     assert!(f.parts(spec.vocab_size).contains(&("draft-head", word.into())), "{precision:?} {word}");
                     assert_eq!(f.draft_head.has_full_fp8(vocab), head == DraftHead::Fp8);
@@ -757,9 +756,33 @@ mod tests {
                 }
             }
             let named = FormatSettings { draft_head: Some("groups".into()), ..FormatSettings::default() };
-            assert_eq!(named.clone().with_draft_head(None), Ok(named.clone()));
-            assert_eq!(named.clone().with_draft_head(Some(DraftHead::Fp8Groups)), Ok(named.clone()));
-            assert!(named.with_draft_head(Some(DraftHead::Bf16)).unwrap_err().contains("two formats"));
+            assert_eq!(named.clone().with_draft_head(None, spec.vocab_size), Ok(named.clone()));
+            // Every spelling of the variable agrees with the option that means the same head, and with no other.
+            let (all, half) = (vocab.to_string(), (vocab / 2).to_string());
+            let spellings: [(&str, Option<DraftHead>); 15] = [
+                ("0", Some(DraftHead::Bf16)), ("off", Some(DraftHead::Bf16)), ("OFF", Some(DraftHead::Bf16)), ("none", Some(DraftHead::Bf16)),
+                ("full", Some(DraftHead::Bf16)), ("false", Some(DraftHead::Bf16)), (" 0 ", Some(DraftHead::Bf16)),
+                ("fp8", Some(DraftHead::Fp8)), ("full-fp8", Some(DraftHead::Fp8)), ("Full_FP8", Some(DraftHead::Fp8)), (&all, Some(DraftHead::Fp8)),
+                ("groups", Some(DraftHead::Fp8Groups)), ("GROUPS", Some(DraftHead::Fp8Groups)), (" groups ", Some(DraftHead::Fp8Groups)),
+                // (a short list of some rows is none of the three)
+                (&half, None),
+            ];
+            for (raw, means) in spellings {
+                let set = FormatSettings { draft_head: Some(raw.into()), ..FormatSettings::default() };
+                for head in [DraftHead::Bf16, DraftHead::Fp8, DraftHead::Fp8Groups] {
+                    let both = set.clone().with_draft_head(Some(head), spec.vocab_size);
+                    if means == Some(head) {
+                        let alone = FormatSettings::default().with_draft_head(Some(head), spec.vocab_size);
+                        assert_eq!(both, alone, "{raw:?} {head:?}");
+                        let resolved = |s: &FormatSettings| StageFormats::resolve(&spec, s.vars());
+                        assert_eq!(resolved(&set), resolved(&both.unwrap()), "{raw:?} {head:?}");
+                    } else {
+                        assert!(both.unwrap_err().contains("two formats"), "{raw:?} {head:?}");
+                    }
+                }
+            }
+            let unknown = FormatSettings { draft_head: Some("fp9".into()), ..FormatSettings::default() };
+            assert!(unknown.with_draft_head(Some(DraftHead::Bf16), spec.vocab_size).unwrap_err().contains("fp9"));
             // Empty values count as not set, also in the mode's own setting.
             let empty = FormatVars {
                 fp8: Some(""), full_fp8: Some(" "), moe_v2: Some(" "), mtp_moe_v2: Some(" "), dense: Some(""), mixers: Some(""), mixers_bf16: Some(" "), drafter_layers: Some(" "), target_head: Some(""), draft_head: Some(""), draft_full_fp8: Some(""),

@@ -213,7 +213,7 @@ impl AppState {
             use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
             let head = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.draft_head);
             let formats = self.comparison.as_ref().and_then(|c| c.nemo_formats(&m.id))
-                .or_else(|| StageFormats::of_load(nc, configured, FormatSettings::from_env().with_draft_head(head).ok()?).ok().map(|v| v.0))?;
+                .or_else(|| StageFormats::of_load(nc, configured, FormatSettings::from_env().with_draft_head(head, nc.vocab_size).ok()?).ok().map(|v| v.0))?;
             Some((formats.spec_flags(), formats.parts(m.spec.vocab).to_vec()))
         });
         let (flags, parts) = own_formats.unzip();

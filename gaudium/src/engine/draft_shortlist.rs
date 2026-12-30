@@ -30,6 +30,7 @@ use g2cf_exec::{
 };
 
 use crate::engine::direct_abi::{pin, Pinned};
+use crate::engine::step_opts::DraftHead;
 use crate::fp8::{
     bf16_to_f32, f32_to_bf16_rne, f32_to_e4m3, pow2_ceil, weight_scale_quotient, MIN_WEIGHT_SCALE,
 };
@@ -196,6 +197,20 @@ pub fn parse_draft_shortlist_vocab(
         ));
     }
     Ok(parsed)
+}
+
+/// The head that a value of [`DRAFT_SHORTLIST_ENV`] means, in the words of `--draft-head`; `None` for a short list
+/// of some rows, which that option has no word for.
+// TODO(proof #1217): the head told here is the one [`draft_shortlist_config`] makes of the value.
+pub fn named_head(raw: &str, full_vocab_size: usize) -> Result<Option<DraftHead>, String> {
+    if raw.trim().eq_ignore_ascii_case("groups") {
+        return Ok(Some(DraftHead::Fp8Groups));
+    }
+    Ok(match parse_draft_shortlist_vocab(Some(raw), full_vocab_size)? {
+        0 => Some(DraftHead::Bf16),
+        rows if rows == full_vocab_size => Some(DraftHead::Fp8),
+        _ => None,
+    })
 }
 
 /// The configuration for the values of [`DRAFT_SHORTLIST_ENV`] and [`DRAFT_SHORTLIST_FULL_FP8_ENV`].
