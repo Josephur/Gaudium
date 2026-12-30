@@ -622,9 +622,13 @@ impl Profile {
                     + paged
                     + tall
                     + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
+                    + if self.steer { STEER_PAGES } else { 0 }
                     + self.encoder_pages().command_pages
                     + self.observatory,
-                kernel_windows: KV8_WINDOWS[load] + self.drafter + self.encoder_pages().kernel_windows,
+                kernel_windows: KV8_WINDOWS[load]
+                    + self.drafter
+                    + if self.steer { STEER_WINDOWS } else { 0 }
+                    + self.encoder_pages().kernel_windows,
             };
         }
         // In the order they are worth their pages. A short tail saves most of the attention of a
@@ -1247,6 +1251,33 @@ mod tests {
                 Attention::select(0, 16, |v| sparse.includes(16, v))?,
                 Attention::Full
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kv8_long_choices_bill_steering_pages_and_window() -> Result<()> {
+        for p in long_profiles() {
+            for kv8 in [false, true] {
+                let plain = Profile { kv8, steer: false, ..p }.for_context(16)?;
+                let steered = Profile { kv8, steer: true, ..p }.for_context(16)?;
+                let a = plain.first().unwrap().plan.footprint();
+                let b = steered.first().unwrap().plan.footprint();
+                assert_eq!(
+                    b.command_pages,
+                    a.command_pages + STEER_PAGES,
+                    "kv8={kv8} fp8={} tall={}",
+                    p.fp8,
+                    p.tall
+                );
+                assert_eq!(
+                    b.kernel_windows,
+                    a.kernel_windows + STEER_WINDOWS,
+                    "kv8={kv8} fp8={} tall={}",
+                    p.fp8,
+                    p.tall
+                );
+            }
         }
         Ok(())
     }
