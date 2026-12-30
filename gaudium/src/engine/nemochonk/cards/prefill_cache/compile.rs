@@ -428,7 +428,13 @@ impl Builder<'_> {
             let free = !touches(&nodes, &reuse, launches, &self.held);
             let (key, n) = (fingerprint(&nodes, &reuse, launches), nodes.len());
             let dag = match self.shared.get(&key).filter(|_| free || !self.other_users) {
-                Some(dag) => Arc::clone(dag),
+                Some(dag) => {
+                    #[cfg(feature = "rapid-stage")]
+                    crate::engine::nemochonk::cards::direct_stage::rapid::note_reused_kernels(
+                        launches.iter().map(Recorded::file),
+                    );
+                    Arc::clone(dag)
+                }
                 None => Arc::new(self.build(&kind, nodes, &reuse, launches)?),
             };
             Placed::Fixed(self.keep(dag, key, free, n))

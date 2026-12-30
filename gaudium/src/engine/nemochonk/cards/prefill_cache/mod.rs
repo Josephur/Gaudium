@@ -45,6 +45,8 @@ pub(crate) use layout::{
     CachedPrefillProgram, CachedPrefillStep, PrefillDagKind, PrefillFixedKey, PrefillProgramKey,
     DEFAULT_PREFILL_CACHE_CAPACITY,
 };
+#[cfg(feature = "rapid-stage")]
+pub(crate) use layout::{release_fixed_if_unique, CachedPrefillFixed};
 #[cfg(test)]
 pub(crate) use layout::{PrefillCtrlLayout, WideMoeStepSpec};
 #[allow(unused_imports)]

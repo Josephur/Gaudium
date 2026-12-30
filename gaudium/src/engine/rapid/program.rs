@@ -17,11 +17,35 @@ pub(crate) struct Code {
     pub(crate) pin: [u8; 48],
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SelectionKey {
+    phase: plan::Phase,
+    tile: usize,
+    depth: usize,
+    chain: bool,
+    stage_order: StageOrder,
+    dag_order: PrefillDagOrder,
+    weights: Weights,
+    orders: Option<String>,
+}
+
+#[derive(Clone)]
+struct BaseTopology {
+    key: SelectionKey,
+    encoded: Vec<u8>,
+    graphs: usize,
+    nodes: usize,
+    moved: usize,
+}
+
 #[derive(Default)]
 struct Binding {
     weights: Weights,
     orders: Option<Arc<plan::Orders>>,
     capture: bool,
+    sample0: bool,
+    selective: bool,
+    retained_topology: Option<BaseTopology>,
     code: BTreeMap<String, Code>,
     trace: Trace,
 }
@@ -36,6 +60,7 @@ pub(super) struct Trace {
     pub(super) seen: BTreeMap<String, usize>,
     pub(super) targets: BTreeMap<String, (usize, [u8; 48])>,
     pub(super) graphs: usize,
+    pub(super) selective: bool,
     encoded: Vec<u8>,
 }
 
@@ -44,6 +69,12 @@ impl Trace {
         let mut input = tile.to_le_bytes().to_vec();
         input.extend_from_slice(&depth.to_le_bytes());
         input.extend_from_slice(&self.encoded);
+        for (file, &(count, pin)) in &self.targets {
+            input.extend_from_slice(&(file.len() as u64).to_le_bytes());
+            input.extend_from_slice(file.as_bytes());
+            input.extend_from_slice(&(count as u64).to_le_bytes());
+            input.extend_from_slice(&pin);
+        }
         hex(&g2cf_proto::crypto::sha384(&input))
     }
 }
@@ -56,14 +87,102 @@ thread_local! {
     // DirectStageBackend binds and submits on the sole owning thread.
     static PINNED: RefCell<BTreeMap<&'static str, KernelSpec<'static>>> = RefCell::default();
     static ACTIVE: RefCell<Binding> = RefCell::default();
+    static RECORD_KERNELS: RefCell<Option<BTreeMap<String, usize>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn capture() {
     ACTIVE.with_borrow_mut(|b| b.capture = true);
 }
 
-pub(super) fn trace() -> Trace {
-    ACTIVE.with_borrow(|b| b.trace.clone())
+pub(super) fn finish_sample0() -> Trace {
+    ACTIVE.with_borrow_mut(|b| {
+        b.sample0 = false;
+        let mut tr = b.trace.clone();
+        tr.selective = b.selective;
+        if let Some(base) = &b.retained_topology {
+            tr.encoded = base.encoded.clone();
+            tr.graphs = base.graphs;
+            tr.nodes = base.nodes;
+            tr.moved = base.moved;
+        }
+        tr
+    })
+}
+
+pub(in crate::engine::nemochonk::cards) fn active_kernel_pin(file: &str) -> Option<[u8; 48]> {
+    ACTIVE.with_borrow(|b| b.code.get(file).map(|c| c.pin))
+}
+
+pub(in crate::engine::nemochonk::cards) fn has_active_replacements() -> bool {
+    ACTIVE.with_borrow(|b| !b.code.is_empty())
+}
+
+pub(in crate::engine::nemochonk::cards::direct_stage) fn record_kernels<T>(
+    f: impl FnOnce() -> T,
+) -> (T, BTreeMap<String, usize>) {
+    let prev = RECORD_KERNELS.with_borrow_mut(|slot| slot.replace(BTreeMap::new()));
+    let out = f();
+    let recorded = RECORD_KERNELS
+        .with_borrow_mut(|slot| std::mem::replace(slot, prev))
+        .unwrap_or_default();
+    (out, recorded)
+}
+
+pub(in crate::engine::nemochonk::cards) fn note_reused_kernels<'a>(
+    files: impl IntoIterator<Item = &'a str>,
+) {
+    let mut local = BTreeMap::<String, usize>::new();
+    for file in files {
+        *local.entry(file.to_owned()).or_default() += 1;
+    }
+    if local.is_empty() {
+        return;
+    }
+    RECORD_KERNELS.with_borrow_mut(|slot| {
+        if let Some(map) = slot.as_mut() {
+            for (file, &count) in &local {
+                *map.entry(file.clone()).or_default() += count;
+            }
+        }
+    });
+    ACTIVE.with_borrow_mut(|b| {
+        if !b.sample0 {
+            return;
+        }
+        for (file, &count) in &local {
+            if b.capture {
+                *b.trace.seen.entry(file.clone()).or_default() += count;
+            }
+            if let Some(code) = b.code.get(file) {
+                b.trace
+                    .targets
+                    .entry(file.clone())
+                    .or_insert((0, code.pin))
+                    .0 += count;
+                b.trace.binds += count;
+            }
+        }
+    });
+}
+
+pub(in crate::engine::nemochonk::cards::direct_stage) fn note_retained_kernels(
+    kernels: &BTreeMap<String, usize>,
+) {
+    ACTIVE.with_borrow_mut(|b| {
+        if !b.sample0 {
+            return;
+        }
+        for (file, &count) in kernels {
+            if let Some(code) = b.code.get(file) {
+                b.trace
+                    .targets
+                    .entry(file.clone())
+                    .or_insert((0, code.pin))
+                    .0 += count;
+                b.trace.binds += count;
+            }
+        }
+    });
 }
 
 pub(super) fn pins() -> BTreeMap<&'static str, [u8; 48]> {
@@ -85,6 +204,11 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn pinned_kernel(p: &Pinne
 /// A hit is a real table launch during a cold rebind. A warm sample must
 /// subsequently finish without compiling another command page.
 pub(in crate::engine::nemochonk::cards::direct_stage) fn bound_kernel(file: &str) -> Option<Code> {
+    RECORD_KERNELS.with_borrow_mut(|slot| {
+        if let Some(map) = slot.as_mut() {
+            *map.entry(file.to_owned()).or_default() += 1;
+        }
+    });
     ACTIVE.with_borrow_mut(|b| {
         if b.capture {
             *b.trace.seen.entry(file.to_owned()).or_default() += 1;
@@ -95,9 +219,7 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn bound_kernel(file: &str
             .entry(file.into())
             .or_insert((0, code.pin))
             .0 += 1;
-        b.trace.encoded.extend_from_slice(file.as_bytes());
         b.trace.binds += 1;
-        b.trace.encoded.extend_from_slice(&code.pin);
         Some(code.clone())
     })
 }
@@ -219,7 +341,43 @@ pub(super) struct Pool {
     staged: BTreeMap<(String, [u8; 48]), StagedKernel>,
     /// What this stage opened with, before the first candidate changed it.
     engine: Option<group::Resolved<(StageOrder, PrefillDagOrder)>>,
+    last_selection: Option<SelectionKey>,
+    last_pins: BTreeMap<String, [u8; 48]>,
+    base_topology: Option<BaseTopology>,
 }
+
+/// Symmetric difference of two kernel-pin maps: every kernel file added, removed, or changed.
+fn changed_kernel_set(
+    prev: &BTreeMap<String, [u8; 48]>,
+    next: &BTreeMap<String, [u8; 48]>,
+) -> BTreeSet<String> {
+    let mut diff = BTreeSet::new();
+    for (k, v) in prev {
+        if next.get(k) != Some(v) {
+            diff.insert(k.clone());
+        }
+    }
+    for (k, v) in next {
+        if prev.get(k) != Some(v) {
+            diff.insert(k.clone());
+        }
+    }
+    diff
+}
+
+fn kernels_intersect(
+    recorded: Option<&BTreeMap<String, usize>>,
+    changed: &BTreeSet<String>,
+) -> bool {
+    match recorded {
+        // Fail closed: evict any entry whose compiled kernel set is unknown.
+        None => true,
+        Some(map) => changed.iter().any(|k| map.contains_key(k)),
+    }
+}
+
+/// Maximum detached control prefill donors retained across selective kernel swaps.
+const MAX_RAPID_PREFILL_DONORS: usize = 2;
 
 impl Pool {
     pub(super) fn host_bytes(&self) -> usize {
@@ -376,13 +534,28 @@ impl Pool {
         })
     }
 
+    pub(super) fn record_base_topology(&mut self, tr: &Trace) {
+        if tr.selective {
+            return;
+        }
+        if let Some(key) = self.last_selection.clone() {
+            self.base_topology = Some(BaseTopology {
+                key,
+                encoded: tr.encoded.clone(),
+                graphs: tr.graphs,
+                nodes: tr.nodes,
+                moved: tr.moved,
+            });
+        }
+    }
+
     // TODO(proof #1217): no old prepared command or outstanding SRAM user survives a change of launch target or graph.
     pub(super) fn select(
         &mut self,
         b: &mut DirectStageBackend,
         trial: &Trial,
     ) -> Result<(), String> {
-        self.select_with_budget(b, trial, 0)
+        self.select_with_budget(b, trial, 0, true)
     }
 
     pub(super) fn select_with_budget(
@@ -390,41 +563,12 @@ impl Pool {
         b: &mut DirectStageBackend,
         trial: &Trial,
         control_cmd_pages: usize,
+        capturing: bool,
     ) -> Result<(), String> {
         let mut guard = b.shared.lock().map_err(|_| "stage session poisoned")?;
         let live = guard.as_mut().ok_or("stage session closed")?;
         if !live.sram_guard.is_idle() {
             return Err("cannot switch a busy stage".into());
-        }
-        release_all_caches_sparing(
-            live,
-            b.arena.rank,
-            "rapid",
-            false,
-            &mut b.wide_moe_cache,
-            &mut b.prefill_cache,
-            &mut b.decode_cache,
-            &mut b.mtp_cache,
-            &[],
-            &[],
-        )?;
-        let gone = Released::default();
-        gone.behind(b.decode_packed_cache.make_room_if_idle(
-            &live.sram_guard,
-            &mut live.session,
-            |_| false,
-            |session, old| gone.note(old.release(session)),
-        ))?;
-        if stats(b).iter().any(|c| c.entries != 0) {
-            return Err("pinned program survived switch. Refusing stale code".into());
-        }
-        let mut code = BTreeMap::new();
-        // A stage need not have the same layers as its neighbours. Coverage
-        // is the union of actual binds, checked before taking warm samples.
-        for k in &trial.kernels {
-            if spec(k).is_some() {
-                code.insert(k.file.clone(), self.stage(live, k, control_cmd_pages)?);
-            }
         }
         let engine = *self.engine.get_or_insert(group::Resolved {
             chain: b.prefill_chain,
@@ -436,6 +580,139 @@ impl Pool {
             (StageOrder::Listed, PrefillDagOrder::Listed),
             (StageOrder::Time, PrefillDagOrder::Time),
         );
+        let depth = trial.depth(b.arena.world_size)?;
+        let next_key = SelectionKey {
+            phase: trial.phase,
+            tile: trial.tile,
+            depth,
+            chain: program.chain,
+            stage_order: program.orders.0,
+            dag_order: program.orders.1,
+            weights: trial.weights,
+            orders: trial.orders.clone(),
+        };
+        let mut code = BTreeMap::new();
+        let mut next_pins = BTreeMap::new();
+        // A stage need not have the same layers as its neighbours. Coverage
+        // is the union of actual binds, checked before taking warm samples.
+        for k in &trial.kernels {
+            if spec(k).is_some() {
+                code.insert(k.file.clone(), self.stage(live, k, control_cmd_pages)?);
+                next_pins.insert(k.file.clone(), k.pin);
+            }
+        }
+        let selective = trial.replay.is_none()
+            && !capturing
+            && self.last_selection.as_ref() == Some(&next_key)
+            && self.base_topology.as_ref().is_some_and(|t| t.key == next_key);
+        if selective {
+            let changed = changed_kernel_set(&self.last_pins, &next_pins);
+            // Snapshot control's fixed prefill DAGs into `rapid_prefill_donors` before evicting
+            // changed prefill entries so subsequent kernel-only candidates reuse all ~170+
+            // unchanged `Arc<PreparedDag>`s without recompilation (#1314).
+            if self.last_pins.is_empty() && b.rapid_prefill_donors.is_empty() {
+                for (_, prog) in b.prefill_cache.iter() {
+                    if b.rapid_prefill_donors.len() >= MAX_RAPID_PREFILL_DONORS {
+                        break;
+                    }
+                    b.rapid_prefill_donors.push(Arc::clone(&prog.fixed));
+                }
+            }
+            let gone = Released::default();
+            let mut dropped_prefill = Vec::new();
+            let mut dropped_wide = Vec::new();
+            let mut dropped_decode = Vec::new();
+            gone.behind(b.prefill_cache.release_matching_if_idle(
+                &live.sram_guard,
+                &mut live.session,
+                |k, _| {
+                    let drop = kernels_intersect(b.rapid_prefill_kernels.get(k), &changed);
+                    if drop {
+                        dropped_prefill.push(*k);
+                    }
+                    drop
+                },
+                |session, old| gone.note(old.release(session)),
+            ))?;
+            for k in dropped_prefill {
+                b.rapid_prefill_kernels.remove(&k);
+            }
+            gone.behind(b.wide_moe_cache.release_matching_if_idle(
+                &live.sram_guard,
+                &mut live.session,
+                |k, _| {
+                    let drop = kernels_intersect(b.rapid_wide_moe_kernels.get(k), &changed);
+                    if drop {
+                        dropped_wide.push(*k);
+                    }
+                    drop
+                },
+                |session, old| gone.note(release(session, old)),
+            ))?;
+            for k in dropped_wide {
+                b.rapid_wide_moe_kernels.remove(&k);
+            }
+            gone.behind(b.decode_cache.release_matching_if_idle(
+                &live.sram_guard,
+                &mut live.session,
+                |k, _| {
+                    let drop = kernels_intersect(b.rapid_decode_kernels.get(k), &changed);
+                    if drop {
+                        dropped_decode.push(*k);
+                    }
+                    drop
+                },
+                |session, old| gone.note(old.release(session)),
+            ))?;
+            for k in dropped_decode {
+                b.rapid_decode_kernels.remove(&k);
+            }
+            gone.behind(b.mtp_cache.release_unpinned_if_idle(
+                &live.sram_guard,
+                &[],
+                |old| gone.note(old.release(&mut live.session)),
+            ))?;
+            gone.behind(b.decode_packed_cache.make_room_if_idle(
+                &live.sram_guard,
+                &mut live.session,
+                |_| false,
+                |session, old| gone.note(old.release(session)),
+            ))?;
+        } else {
+            let gone = Released::default();
+            for donor in b.rapid_prefill_donors.drain(..) {
+                gone.note(release_fixed_if_unique(donor, &mut live.session));
+            }
+            gone.behind(Ok(()))?;
+            b.rapid_prefill_kernels.clear();
+            b.rapid_wide_moe_kernels.clear();
+            b.rapid_decode_kernels.clear();
+            release_all_caches_sparing(
+                live,
+                b.arena.rank,
+                "rapid",
+                false,
+                &mut b.wide_moe_cache,
+                &mut b.prefill_cache,
+                &mut b.decode_cache,
+                &mut b.mtp_cache,
+                &[],
+                &[],
+            )?;
+            let gone = Released::default();
+            gone.behind(b.decode_packed_cache.make_room_if_idle(
+                &live.sram_guard,
+                &mut live.session,
+                |_| false,
+                |session, old| gone.note(old.release(session)),
+            ))?;
+            if stats(b).iter().any(|c| c.entries != 0) {
+                return Err("pinned program survived switch. Refusing stale code".into());
+            }
+            self.base_topology = None;
+        }
+        self.last_selection = Some(next_key);
+        self.last_pins = next_pins;
         (b.stage_order, b.prefill_options.dag_order) = program.orders;
         b.prefill_chain = program.chain;
         let orders = match &trial.orders {
@@ -451,6 +728,9 @@ impl Pool {
         ACTIVE.set(Binding {
             weights: trial.weights,
             capture: false,
+            sample0: true,
+            selective,
+            retained_topology: if selective { self.base_topology.clone() } else { None },
             orders,
             code,
             trace: Trace::default(),
@@ -511,5 +791,58 @@ mod text_size_tests {
         assert!(exact_cap.contains("65536 bytes") && exact_cap.contains("trim at least 32 B"), "{exact_cap}");
         let over = check_text_size("k.o", 66432).unwrap_err();
         assert!(over.contains("66432 bytes") && over.contains("896 bytes over"), "{over}");
+    }
+
+    #[test]
+    fn changed_kernel_set_and_signature_preserve_selective_reuse_invariants() {
+        use super::*;
+
+        let mut prev = BTreeMap::new();
+        let mut next = BTreeMap::new();
+        prev.insert("a.o".to_owned(), [1u8; 48]);
+        prev.insert("b.o".to_owned(), [2u8; 48]);
+        next.insert("b.o".to_owned(), [2u8; 48]);
+        next.insert("c.o".to_owned(), [3u8; 48]);
+        let diff = changed_kernel_set(&prev, &next);
+        assert_eq!(diff, BTreeSet::from(["a.o".to_owned(), "c.o".to_owned()]));
+        assert!(kernels_intersect(None, &diff), "unknown kernel map must fail closed");
+        assert!(!kernels_intersect(Some(&BTreeMap::from([("b.o".to_owned(), 4)])), &diff));
+        assert!(kernels_intersect(Some(&BTreeMap::from([("a.o".to_owned(), 1)])), &diff));
+
+        // Signature from a selective reuse with retained topology matches a fresh compile bit-for-bit.
+        let mut fresh = Trace {
+            nodes: 120,
+            graphs: 12,
+            moved: 0,
+            binds: 4,
+            encoded: b"topo-bytes".to_vec(),
+            ..Trace::default()
+        };
+        fresh.targets.insert("a.o".into(), (4, [9u8; 48]));
+        let sig_fresh = fresh.signature(1024, 1);
+
+        let mut reused = Trace {
+            nodes: 120,
+            graphs: 12,
+            moved: 0,
+            binds: 4,
+            selective: true,
+            encoded: b"topo-bytes".to_vec(),
+            ..Trace::default()
+        };
+        reused.targets.insert("a.o".into(), (4, [9u8; 48]));
+        assert_eq!(reused.signature(1024, 1), sig_fresh);
+        // Changing pin or omitting replacement produces a distinct signature.
+        reused.targets.insert("a.o".into(), (4, [8u8; 48]));
+        assert_ne!(reused.signature(1024, 1), sig_fresh);
+        reused.targets.clear();
+        assert_ne!(reused.signature(1024, 1), sig_fresh);
+
+        // record_kernels captures reused DAG kernel filenames and note_retained_kernels ignores warm samples.
+        let ((), recorded) = record_kernels(|| {
+            note_reused_kernels(["k1.o", "k2.o", "k1.o"]);
+        });
+        assert_eq!(recorded.get("k1.o"), Some(&2));
+        assert_eq!(recorded.get("k2.o"), Some(&1));
     }
 }

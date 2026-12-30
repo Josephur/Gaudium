@@ -73,6 +73,8 @@ use super::prefill_cache::{
     CachedPrefillStep, PrefillOptions, PrefillProgramKey, TileOptions, DEFAULT_PREFILL_CACHE_CAPACITY,
     SHORT_TILE_ROWS,
 };
+#[cfg(feature = "rapid-stage")]
+use super::prefill_cache::{release_fixed_if_unique, CachedPrefillFixed};
 use super::live_bench::spawn_scoped_card_process;
 use super::window_fit::{inserted, settled, try_single_or_flush, undone, Admission, PrepareError, ReclaimMode, Released};
 use crate::engine::multi_card::telemetry::cluster_reporter;
@@ -636,6 +638,16 @@ pub struct DirectStageBackend {
     take_head_lists: bool,
     /// Rows of the steps that ran inside the running tile, for its profile line.
     steps_in_tile: Vec<u32>,
+    /// Detached control prefill donors kept for Rapid selective DAG reuse on kernel-only edits (#1314).
+    #[cfg(feature = "rapid-stage")]
+    rapid_prefill_donors: Vec<Arc<CachedPrefillFixed>>,
+    /// Per-entry kernel usage maps for Rapid selective invalidation (#1314).
+    #[cfg(feature = "rapid-stage")]
+    rapid_prefill_kernels: BTreeMap<PrefillProgramKey, BTreeMap<String, usize>>,
+    #[cfg(feature = "rapid-stage")]
+    rapid_wide_moe_kernels: BTreeMap<WideMoeCacheKey, BTreeMap<String, usize>>,
+    #[cfg(feature = "rapid-stage")]
+    rapid_decode_kernels: BTreeMap<DecodeProgramKey, BTreeMap<String, usize>>,
 }
 
 /// The served tile and its load-time program must request the same final-stage outputs.

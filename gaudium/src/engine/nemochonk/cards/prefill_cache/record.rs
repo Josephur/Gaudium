@@ -40,6 +40,14 @@ pub(super) struct Recorded {
 }
 
 impl Recorded {
+    #[cfg(feature = "rapid-stage")]
+    pub(super) fn file(&self) -> &'static str {
+        match &self.kernel {
+            Kernel::Named { k, .. } => k.file(),
+            Kernel::Pinned { p, .. } => p.file,
+        }
+    }
+
     pub(super) fn launch(&self, launcher: &dyn PinnedLauncher) -> Result<Launch, String> {
         match &self.kernel {
             Kernel::Named { k, views, space } => {
@@ -74,6 +82,15 @@ impl Recorded {
             }
         }
         d.words(&self.scalars);
+        #[cfg(feature = "rapid-stage")]
+        if let Some(pin) = crate::engine::nemochonk::cards::direct_stage::rapid::active_kernel_pin(self.file()) {
+            d.word(1);
+            for chunk in pin.chunks_exact(8) {
+                d.word(u64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+        } else {
+            d.word(0);
+        }
     }
 }
 

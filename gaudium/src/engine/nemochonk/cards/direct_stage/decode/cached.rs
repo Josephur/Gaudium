@@ -223,11 +223,17 @@ impl DirectStageBackend {
         key: DecodeProgramKey,
     ) -> Result<(), String> {
         if self.decode_cache.keep(&key) {
+            #[cfg(feature = "rapid-stage")]
+            if let Some(km) = self.rapid_decode_kernels.get(&key) {
+                rapid::note_retained_kernels(km);
+            }
             return Ok(());
         }
         let base = self.arena_base()?;
         let bound_lane = self.bound_lane(key.lane)?;
         let t0 = Instant::now();
+        #[cfg(feature = "rapid-stage")]
+        let mut rapid_recorded = BTreeMap::new();
         let compiled = {
             let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
             let live = guard
@@ -240,27 +246,58 @@ impl DirectStageBackend {
                 &mut self.decode_cache, &mut self.mtp_cache,
                 &mut self.decode_packed_cache, &[],
                 PrepareMode::Step { demand: key.expert_class == ExpertClass::Writing },
-                |session, admission| compile_unified_stage_writing(
-                    session, admission,
-                    &mut self.bank,
-                    self.routes.as_mut(),
-                    Some(sram),
-                    &self.moe_scales_normal,
-                    &self.moe_v2_plans,
-                    &self.spec,
-                    &self.arena,
-                    base,
-                    &bound_lane,
-                    self.gdp_geom,
-                    self.dsa_geom,
-                    &self.dense_cfgs,
-                    &self.moe_cfgs,
-                    &self.gdp_index_of_block,
-                    &self.sparse_index_of_block,
-                    key,
-                    self.stage_order,
-                    self.bf16_join,
-                ),
+                |session, admission| {
+                    #[cfg(feature = "rapid-stage")]
+                    {
+                        let (res, kmap) = rapid::record_kernels(|| compile_unified_stage_writing(
+                            session, admission,
+                            &mut self.bank,
+                            self.routes.as_mut(),
+                            Some(sram),
+                            &self.moe_scales_normal,
+                            &self.moe_v2_plans,
+                            &self.spec,
+                            &self.arena,
+                            base,
+                            &bound_lane,
+                            self.gdp_geom,
+                            self.dsa_geom,
+                            &self.dense_cfgs,
+                            &self.moe_cfgs,
+                            &self.gdp_index_of_block,
+                            &self.sparse_index_of_block,
+                            key,
+                            self.stage_order,
+                            self.bf16_join,
+                        ));
+                        if res.is_ok() {
+                            rapid_recorded = kmap;
+                        }
+                        return res;
+                    }
+                    #[cfg(not(feature = "rapid-stage"))]
+                    compile_unified_stage_writing(
+                        session, admission,
+                        &mut self.bank,
+                        self.routes.as_mut(),
+                        Some(sram),
+                        &self.moe_scales_normal,
+                        &self.moe_v2_plans,
+                        &self.spec,
+                        &self.arena,
+                        base,
+                        &bound_lane,
+                        self.gdp_geom,
+                        self.dsa_geom,
+                        &self.dense_cfgs,
+                        &self.moe_cfgs,
+                        &self.gdp_index_of_block,
+                        &self.sparse_index_of_block,
+                        key,
+                        self.stage_order,
+                        self.bf16_join,
+                    )
+                },
             )?
         };
         self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
@@ -281,6 +318,8 @@ impl DirectStageBackend {
             |old| gone.note(old.release(&mut live.session)),
         );
         inserted("decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
+        #[cfg(feature = "rapid-stage")]
+        self.rapid_decode_kernels.insert(key, rapid_recorded);
         if self.profile_enabled {
             let ak = key.ctx_bucket.min(self.arena.lane_state.capacity_len as u32);
             let raw_bf16 = self.dsa_geom.decode_raw_bf16(ak);

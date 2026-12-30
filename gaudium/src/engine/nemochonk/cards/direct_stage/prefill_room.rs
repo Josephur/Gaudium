@@ -287,6 +287,24 @@ impl DirectStageBackend {
             _ => Default::default(),
         };
         let wanted = PrefillFixedKey::from_program_key(key, direct);
+        #[cfg(feature = "rapid-stage")]
+        if !self.rapid_prefill_donors.is_empty() || super::rapid::has_active_replacements() {
+            // Selective DAG reuse (#1314): offer matching same-user donors as `SameUser` (never
+            // `Exact` splice) so every DAG checks its per-DAG fingerprint (including active
+            // replacement kernel pins) before reusing any `Arc<PreparedDag>`.
+            let own: Vec<_> = self
+                .prefill_cache
+                .iter()
+                .map(|(_, program)| &program.fixed)
+                .chain(self.rapid_prefill_donors.iter())
+                .filter(|f| f.key.base() == wanted.base())
+                .map(Arc::clone)
+                .collect();
+            return Ok((!own.is_empty()).then_some((
+                PrefillDonor::SameUser { own, others: Vec::new() },
+                None,
+            )));
+        }
         let resident = || self.prefill_cache.iter().map(|(_, program)| &program.fixed);
         if hoisted.is_some() {
             if let Some(same) = resident().find(|f| f.can_splice && f.key == wanted) {

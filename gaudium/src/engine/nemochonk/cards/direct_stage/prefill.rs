@@ -923,12 +923,25 @@ impl DirectStageBackend {
             if !self.wide_moe_cache.contains(&key) {
                 from = 0;
                 let t_p0 = Instant::now();
+                #[cfg(feature = "rapid-stage")]
+                let mut rapid_recorded = BTreeMap::new();
                 let dags = prepare_stage_program(
                     live, self.arena.rank, "wide_moe", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
                     PrepareMode::of_prompt(self.prefill_options.tiles, false),
-                    |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
+                    |session, _| {
+                        #[cfg(feature = "rapid-stage")]
+                        {
+                            let (res, kmap) = rapid::record_kernels(|| compile_dags(session, self.routes.as_mut()));
+                            if res.is_ok() {
+                                rapid_recorded = kmap;
+                            }
+                            return res.map_err(PrepareError::released);
+                        }
+                        #[cfg(not(feature = "rapid-stage"))]
+                        compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released)
+                    },
                 )?;
                 self.step_profile.prepare_us += t_p0.elapsed().as_secs_f64() * 1e6;
                 let gone = Released::default();
@@ -937,6 +950,13 @@ impl DirectStageBackend {
                     |old| gone.note(release(&mut live.session, old)),
                 );
                 inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
+                #[cfg(feature = "rapid-stage")]
+                self.rapid_wide_moe_kernels.insert(key, rapid_recorded);
+            } else if from == 0 {
+                #[cfg(feature = "rapid-stage")]
+                if let Some(km) = self.rapid_wide_moe_kernels.get(&key) {
+                    rapid::note_retained_kernels(km);
+                }
             }
             if pinned_wide.is_none() {
                 let _ = self.wide_moe_cache.pin(key);
@@ -1083,6 +1103,8 @@ impl DirectStageBackend {
                     }
                 }
                 shared = donor.is_some();
+                #[cfg(feature = "rapid-stage")]
+                let mut rapid_recorded = BTreeMap::new();
                 let compiled = prepare_stage_program(
                     live, self.arena.rank, "prefill", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
@@ -1092,31 +1114,80 @@ impl DirectStageBackend {
                         let mut returned = Ok(());
                         // A donor is held for one attempt. Making room comes next, and a program
                         // that a donor still holds would keep its pages when its entry goes.
-                        let built = one_attempt(&mut donor, session, |session, donor| compile_cached_prefill_program(
-                        session,
-                        &mut self.bank,
-                        &self.spec,
-                        &self.arena,
-                        base,
-                        sram_arena,
-                        &bound_lane,
-                        self.gdp_geom,
-                        self.dsa_geom,
-                        &self.dense_cfgs,
-                        &self.moe_cfgs,
-                        &self.gdp_index_of_block,
-                        &self.sparse_index_of_block,
-                        key,
-                        use_wide_moe,
-                        self.prefill_options,
-                        self.stage_order,
-                        donor,
-                        ), |gone, session| returned = gone.release_if_unique(session));
+                        let built = one_attempt(&mut donor, session, |session, donor| {
+                            #[cfg(feature = "rapid-stage")]
+                            {
+                                let (res, kmap) = rapid::record_kernels(|| compile_cached_prefill_program(
+                                    session,
+                                    &mut self.bank,
+                                    &self.spec,
+                                    &self.arena,
+                                    base,
+                                    sram_arena,
+                                    &bound_lane,
+                                    self.gdp_geom,
+                                    self.dsa_geom,
+                                    &self.dense_cfgs,
+                                    &self.moe_cfgs,
+                                    &self.gdp_index_of_block,
+                                    &self.sparse_index_of_block,
+                                    key,
+                                    use_wide_moe,
+                                    self.prefill_options,
+                                    self.stage_order,
+                                    donor,
+                                ));
+                                if res.is_ok() {
+                                    rapid_recorded = kmap;
+                                }
+                                return res;
+                            }
+                            #[cfg(not(feature = "rapid-stage"))]
+                            compile_cached_prefill_program(
+                                session,
+                                &mut self.bank,
+                                &self.spec,
+                                &self.arena,
+                                base,
+                                sram_arena,
+                                &bound_lane,
+                                self.gdp_geom,
+                                self.dsa_geom,
+                                &self.dense_cfgs,
+                                &self.moe_cfgs,
+                                &self.gdp_index_of_block,
+                                &self.sparse_index_of_block,
+                                key,
+                                use_wide_moe,
+                                self.prefill_options,
+                                self.stage_order,
+                                donor,
+                            )
+                        }, |gone, session| {
+                            #[cfg(feature = "rapid-stage")]
+                            {
+                                let mut r = gone.release_if_unique(session);
+                                for d in self.rapid_prefill_donors.drain(..) {
+                                    r = both(r, release_fixed_if_unique(d, session));
+                                }
+                                returned = r;
+                                return;
+                            }
+                            #[cfg(not(feature = "rapid-stage"))]
+                            {
+                                returned = gone.release_if_unique(session);
+                            }
+                        });
                         built.map_err(|e| PrepareError::released(e).rolled_back(returned))
                     },
                 );
                 let returned = donor.map_or(Ok(()), |donor| donor.release_if_unique(&mut live.session));
-                settled(compiled, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)))?
+                let built = settled(compiled, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)))?;
+                #[cfg(feature = "rapid-stage")]
+                if built.is_some() {
+                    self.rapid_prefill_kernels.insert(key, rapid_recorded);
+                }
+                built
             };
             self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
             let Some(compiled) = compiled else { return Ok(false) };
@@ -1153,6 +1224,11 @@ impl DirectStageBackend {
                     free_after,
                     self.prefill_cache.stats().entries,
                 ));
+            }
+        } else {
+            #[cfg(feature = "rapid-stage")]
+            if let Some(km) = self.rapid_prefill_kernels.get(&key) {
+                rapid::note_retained_kernels(km);
             }
         }
         Ok(true)
