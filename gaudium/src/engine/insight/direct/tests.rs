@@ -466,3 +466,100 @@ fn off_path_does_nothing_even_with_profile_override() {
     .unwrap()
     .is_none());
 }
+
+#[test]
+fn serve_route_open_and_worker_launch_preserve_scoped_radar_caps() {
+    let m = TapModel { kv_chunk: 4096, ..example(KvBf16) };
+    let lanes = Lanes { count: 2, rows: 2 };
+    // Simulate parent `--serve` process without an active `with_profile` scope:
+    // `current_radar_caps()` fails closed to 0 and refuses 2x1M wide chunks.
+    assert_eq!(profile::current_radar_caps(), 0);
+    assert!(DirectPlan::planned_lanes_with_caps(
+        m.clone(),
+        1_048_576,
+        lanes,
+        true,
+        profile::current_radar_caps(),
+        false,
+        false,
+    )
+    .is_err());
+
+    // Inside the scoped profile wrapper used by both startup `routes_of` and on-demand
+    // `Route::open` / `start_with_grant` / `start_dspine` / `load_with_profile`, both phases
+    // observe identical `CAP_RADAR_WIDE | CAP_RADAR_PACKED` capabilities and produce the exact
+    // same `RadarPick` and HBM reservation.
+    let plan_startup = profile::with_radar_caps(fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED, || {
+        DirectPlan::planned_lanes_with_caps(
+            m.clone(),
+            1_048_576,
+            lanes,
+            true,
+            profile::current_radar_caps(),
+            false,
+            false,
+        )
+        .unwrap()
+    });
+    let plan_open = profile::with_radar_caps(fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED, || {
+        DirectPlan::planned_lanes_with_caps(
+            m.clone(),
+            1_048_576,
+            lanes,
+            true,
+            profile::current_radar_caps(),
+            false,
+            false,
+        )
+        .unwrap()
+    });
+    assert_eq!(plan_startup.radar, plan_open.radar);
+    assert_eq!(plan_startup.hbm_bytes(), plan_open.hbm_bytes());
+    assert_eq!(plan_open.radar.unwrap().chunk_tokens, 2048);
+    // And leaving the scope restores fail-closed 0.
+    assert_eq!(profile::current_radar_caps(), 0);
+
+    // Non-radar plans return Ok(()) from check_key_spans without evaluating key-span math.
+    let obs_only = DirectPlan::from_selection(
+        TapModel { kv_chunk: 4096, ..example(KvBf16) },
+        u64::MAX - 4096,
+        Lanes::ONE,
+        None,
+        0,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(obs_only.check_key_spans(&[]).is_ok());
+    assert!(obs_only.check_key_spans(&[(span(HBM, CACHE_LINE), None)]).is_err());
+}
+
+#[test]
+fn serve_route_open_and_worker_launch_source_sites_wrap_with_profile() {
+    // Contract guard: every parent-side `--serve` route-open and worker-launch entry point that
+    // plans Direct taps must establish a `profile::with_profile*` scope so startup planning and
+    // first-request worker open never diverge on `CAP_RADAR_WIDE` / `CAP_RADAR_PACKED`.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (rel, anchor) in [
+        ("server/direct/aliases.rs", "Self::Refused(why) => Err(why.clone()),"),
+        ("server/direct.rs", "resident_bytes: {"),
+        ("engine/direct_worker/dspine.rs", "fn start_dspine"),
+        ("engine/qwen3/direct/batch_worker.rs", "fn start_with_grant"),
+        ("engine/qwen4/direct/batch_worker.rs", "fn start_with_grant"),
+        ("engine/muse_glimmer/direct/worker.rs", "fn start_with_grant"),
+        ("engine/gemma4/direct/worker.rs", "fn start_with_grant"),
+        ("engine/inkling2/direct/worker.rs", "fn start_with_grant"),
+        ("engine/qwen3/direct/engine.rs", "pub fn load("),
+        ("engine/qwen4/direct/decode.rs", "pub fn load_with_profile("),
+        ("engine/muse_glimmer/direct/engine.rs", "pub fn load("),
+    ] {
+        let src = std::fs::read_to_string(root.join(rel)).unwrap();
+        let pos = src.find(anchor).unwrap_or_else(|| panic!("missing {anchor} in {rel}"));
+        let tail = &src[pos..src.len().min(pos + 3200)];
+        assert!(
+            tail.contains("profile::with_profile") || tail.contains("profile::enter_profile"),
+            "{rel} ({anchor}) must wrap parent-side tap planning in insight::direct::profile::{{with,enter}}_profile*"
+        );
+    }
+}

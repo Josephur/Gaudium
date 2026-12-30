@@ -130,6 +130,7 @@ pub(crate) fn start_with_grant(
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
+    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile);
     let taps = admitted(cfg, profile.is_some())?;
     let mut cfg = cfg.clone();
     let drafter = cfg.spec.as_mut().map(drafter_spec_info);

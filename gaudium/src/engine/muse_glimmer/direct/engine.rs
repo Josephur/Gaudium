@@ -1799,6 +1799,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
 /// assistant drafter (`SpecMethod::DFlash2`).
 /// `nic`: the staged NIC profile of the shared taps, when any are asked for.
 pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
+    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(nic);
     Ok(Box::new(load_owner(cfg, h6, nic, None)?))
 }
 

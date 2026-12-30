@@ -594,10 +594,9 @@ impl DirectPlan {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let nic = self.nic.is_some();
-            let effective = self.effective_nic();
             // (the owner of a load of edited weights reads them from a folder and knows of no patch)
             let cfg = &self.owner_config();
-            super::insight::direct::profile::with_profile(effective.as_deref(), || match self.engine {
+            super::insight::direct::profile::with_profile_lazy(|| self.effective_nic(), || match self.engine {
                 DirectEngine::Qwen3 if cfg.lanes > 1 => {
                     super::qwen3::direct::serving_lanes(cfg, nic).map(|(b, _)| b)
                 }
@@ -753,9 +752,8 @@ impl DirectPlan {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn admit_owner(&self) -> Result<(), String> {
         let nic = self.nic.is_some();
-        let effective = self.effective_nic();
         let cfg = &self.owner_config();
-        super::insight::direct::profile::with_profile(effective.as_deref(), || match self.engine {
+        super::insight::direct::profile::with_profile_lazy(|| self.effective_nic(), || match self.engine {
             DirectEngine::Qwen3 if cfg.lanes > 1 => {
                 super::qwen3::direct::batch_worker::admit_load(cfg, nic)
             }
@@ -979,8 +977,8 @@ fn open_live_engine(plan: &DirectPlan, cfg: &EngineConfig) -> Result<Box<dyn Gen
     {
         let h6 = plan.h6.as_path();
         let nic = plan.nic.as_deref();
-        let effective = plan.effective_nic();
-        super::insight::direct::profile::with_profile(effective.as_deref(), || match plan.engine {
+        let _radar_caps = super::insight::direct::profile::enter_profile_lazy(|| plan.effective_nic());
+        match plan.engine {
             DirectEngine::Gemma4Check => Err(
                 "--g4-direct-check runs a diagnostic self-check instead of returning a live engine"
                     .into(),
@@ -1024,7 +1022,7 @@ fn open_live_engine(plan: &DirectPlan, cfg: &EngineConfig) -> Result<Box<dyn Gen
                     )
                 }
             }
-        })
+        }
     }
 }
 

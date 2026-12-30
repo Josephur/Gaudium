@@ -502,6 +502,7 @@ pub fn load_with_profile(
     readout: Option<&Path>,
     nic: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
+    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(nic);
     load_with_transport(cfg, h6, resume, options, readout, nic, Client::Local)
 }
 

@@ -1108,6 +1108,7 @@ pub fn load(
     nic: Option<&Path>,
     images: bool,
 ) -> Reply<Box<dyn GenEngine>> {
+    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(nic);
     load_with_transport(cfg, h6, nic, images, None)
 }
 pub(crate) fn load_with_transport(

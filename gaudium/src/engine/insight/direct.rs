@@ -524,6 +524,9 @@ impl DirectPlan {
         if !(count..=count + staging).contains(&(keys.len() as u64)) {
             return Err("wrong Direct NIC key-cache count".into());
         }
+        if count == 0 {
+            return Ok(());
+        }
         let m = &self.model;
         let packed = m.kstep_name.is_some();
         let positions = self.max_ctx.next_multiple_of(m.kv_chunk);

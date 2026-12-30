@@ -60,6 +60,14 @@ pub(crate) fn start_with_grant(
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     options(cfg)?;
+    let moe = crate::engine::model_spec(&cfg.model_dir)?.is_moe();
+    let _radar_caps = crate::engine::insight::direct::profile::enter_profile_lazy(|| {
+        if moe {
+            nic.and_then(|_| direct_owner::routed_nic_root())
+        } else {
+            nic.map(Path::to_path_buf)
+        }
+    });
     let vision = engine::vision(cfg)?;
     let images = vision.is_some();
     // (the worker keeps the positions and has the shelves it is told, and the resolved HBM cap when placed by PCI)
@@ -70,7 +78,6 @@ pub(crate) fn start_with_grant(
     let cfg = &cfg;
     let taps = engine::taps_of(cfg, nic.is_some())?;
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
-    let moe = crate::engine::model_spec(&cfg.model_dir)?.is_moe();
     // (the worker plans what is settled here: the one width that several lanes verify together)
     let drafter = engine::drafting(cfg)?;
     let mut cfg = cfg.clone();

@@ -304,6 +304,7 @@ impl Route {
                         return Err("Direct vision settings changed after preflight".into());
                     }
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen4::direct::worker::start_dspine(
                         cfg, h6, profile.as_deref(), lease, *images,
                     )
@@ -323,6 +324,7 @@ impl Route {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen4::direct::worker::start(cfg, h6, profile.as_deref(), lease)
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -335,6 +337,7 @@ impl Route {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen3::direct::batch_worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -349,6 +352,7 @@ impl Route {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen4::direct::batch_worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -364,6 +368,7 @@ impl Route {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::muse_glimmer::direct::descriptor(cfg)?;
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::muse_glimmer::direct::worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -377,6 +382,7 @@ impl Route {
             Self::Gemma4 { h6, profile, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::gemma4::direct::worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -390,6 +396,7 @@ impl Route {
             Self::Inkling2 { h6, profile, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::inkling2::direct::worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )

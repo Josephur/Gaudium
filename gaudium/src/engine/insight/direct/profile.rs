@@ -9,7 +9,7 @@ use g2cf_exec::{
 };
 use g2cf_proto::crypto::sha256;
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 thread_local! {
     /// Scoped radar capabilities resolved from the explicit NIC profile during parent/standalone
@@ -17,31 +17,62 @@ thread_local! {
     static SCOPED_RADAR_CAPS: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
-struct ResetRadarCaps(Option<u32>);
-impl Drop for ResetRadarCaps {
+#[must_use]
+pub(crate) struct RadarCapsGuard(Option<Option<u32>>);
+
+impl Drop for RadarCapsGuard {
     fn drop(&mut self) {
-        SCOPED_RADAR_CAPS.with(|c| c.set(self.0));
+        if let Some(prev) = self.0 {
+            SCOPED_RADAR_CAPS.with(|c| c.set(prev));
+        }
     }
 }
 
 /// Runs `f` with radar capabilities `caps` visible to Direct tap planning on this thread.
+#[cfg(test)]
 pub(crate) fn with_radar_caps<R>(caps: u32, f: impl FnOnce() -> R) -> R {
     let prev = SCOPED_RADAR_CAPS.with(|c| c.replace(Some(caps)));
-    let _reset = ResetRadarCaps(prev);
+    let _reset = RadarCapsGuard(Some(prev));
     f()
 }
 
-/// Runs `f` with the radar capabilities of the staged NIC profile at `root` (`None` or
-/// unrecognized profile fails closed to `0`). Performs zero filesystem I/O when `--context-radar`
-/// is off.
-pub(crate) fn with_profile<R>(root: Option<&Path>, f: impl FnOnce() -> R) -> R {
+/// Enters a panic-safe scope with the radar capabilities of the staged NIC profile at `root`
+/// (`None` or unrecognized profile fails closed to `0`). Performs zero filesystem I/O when
+/// `--context-radar` is off.
+pub(crate) fn enter_profile(root: Option<&Path>) -> RadarCapsGuard {
     if !crate::nic::options::get().radar {
-        return f();
+        return RadarCapsGuard(None);
     }
     let caps = root
         .and_then(|p| Release::of_profile(p).ok())
         .map_or(0, Release::radar_caps);
-    with_radar_caps(caps, f)
+    let prev = SCOPED_RADAR_CAPS.with(|c| c.replace(Some(caps)));
+    RadarCapsGuard(Some(prev))
+}
+
+/// Like [`enter_profile`], resolving the profile directory lazily only when `--context-radar` is
+/// enabled so the radar-off path performs strictly zero filesystem or environment lookups.
+pub(crate) fn enter_profile_lazy(resolve: impl FnOnce() -> Option<PathBuf>) -> RadarCapsGuard {
+    if !crate::nic::options::get().radar {
+        return RadarCapsGuard(None);
+    }
+    let root = resolve();
+    enter_profile(root.as_deref())
+}
+
+/// Runs `f` with the radar capabilities of the staged NIC profile at `root`.
+pub(crate) fn with_profile<R>(root: Option<&Path>, f: impl FnOnce() -> R) -> R {
+    let _guard = enter_profile(root);
+    f()
+}
+
+/// Like [`with_profile`], resolving `root` lazily only when `--context-radar` is enabled.
+pub(crate) fn with_profile_lazy<R>(
+    resolve: impl FnOnce() -> Option<PathBuf>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _guard = enter_profile_lazy(resolve);
+    f()
 }
 
 /// Radar capabilities (`fw::CAP_RADAR_*`) of the NIC profile in scope for the current Direct
@@ -395,5 +426,14 @@ mod tests {
             assert_eq!(current_radar_caps(), fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED);
         });
         assert_eq!(current_radar_caps(), 0);
+        let called = Cell::new(false);
+        with_profile_lazy(
+            || {
+                called.set(true);
+                Some(PathBuf::from("/nonexistent/direct/nic/profile"))
+            },
+            || assert_eq!(current_radar_caps(), 0),
+        );
+        assert!(!called.get(), "with_profile_lazy must not resolve profile when --context-radar is off");
     }
 }

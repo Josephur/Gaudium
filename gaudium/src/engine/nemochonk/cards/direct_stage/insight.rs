@@ -108,21 +108,23 @@ pub(super) fn plan(
         return Ok(None);
     }
     let model = reader_model(spec)?;
-    let routed_root = if nic { direct_owner::routed_nic_root() } else { None };
-    let plan = direct::profile::with_profile(routed_root.as_deref(), || {
-        direct::DirectPlan::select(
-            model,
-            ctx,
-            direct::Lanes {
-                count: lanes as u64,
-                rows: 1,
-            },
-            probes,
-            true,
-        )
-    })?;
+    let plan = direct::profile::with_profile_lazy(
+        || if nic { direct_owner::routed_nic_root() } else { None },
+        || {
+            direct::DirectPlan::select(
+                model,
+                ctx,
+                direct::Lanes {
+                    count: lanes as u64,
+                    rows: 1,
+                },
+                probes,
+                true,
+            )
+        },
+    )?;
     direct::stock::require_profile(plan.as_ref(), nic, "--direct-nic")?;
-    if plan.is_some() && routed_root.is_none() {
+    if plan.is_some() && direct_owner::routed_nic_root().is_none() {
         return Err("missing routed NIC images".into());
     }
     Ok(plan)
