@@ -94,7 +94,7 @@ impl Followers {
                 }
                 if a.saved_pre_end_pos == Some(row) {
                     if let (Some(host), Some(mut report)) = (&mut prefix.host, a.host_report) {
-                        let mut link = Link { stages, next, lane };
+                        let mut link = Link::new(stages, next, lane);
                         let disk = host.save_row(a.prompt_len());
                         host.save_at(&mut link, a, &mut VecDeque::new(), &mut report, row, disk)?;
                         a.host_report = Some(report);
