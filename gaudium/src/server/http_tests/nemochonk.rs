@@ -27,6 +27,52 @@ mod cases {
     use super::super::*;
 
     #[test]
+    fn flash_thinking_budget_keeps_both_generations_under_one_card_turn() {
+        use crate::engine::nemochonk::cards::{pci::PciAddr, stage_loader::StageFormats, transport::TransportKind};
+
+        let mut h = harness();
+        let state = Arc::get_mut(&mut h.state).unwrap();
+        let id = state.models[0].id.clone();
+        state.host_cache = Some(Arc::new(crate::cache_ram::SharedCache::new(64 << 20, 8 << 20, false, false)));
+        state.comparison = Some(direct::Comparison::Aliases([(id.clone(), direct::Route::NemoChonk {
+            alias: id,
+            h6: "unused".into(),
+            profile: None,
+            bytes: 2 << 30,
+            per_card_bytes: vec![1 << 30; 2],
+            per_card_usable: vec![90 << 30; 2],
+            formats: StageFormats { v2_experts: true, ..StageFormats::BF16 },
+            cards: vec![PciAddr::parse("01:00.0").unwrap(), PciAddr::parse("02:00.0").unwrap()],
+            transport: TransportKind::NicWtd,
+            defer_reply_export: true,
+            options_off: Vec::new(),
+        })].into()));
+
+        for (budget, sessions) in [("", 1), (r#","thinking_budget_tokens":4"#, 0)] {
+            h.script("one two three four five six seven eight\n</think>\n\nFinished.");
+            if !budget.is_empty() {
+                h.script("\n\nThe answer.");
+            }
+            thread::scope(|scope| {
+                let held = h.hold_until_dropped(0);
+                let body = format!(r#","max_tokens":64{budget}"#);
+                let request = &h;
+                let reply = scope.spawn(move || request.chat(&body));
+                wait_until("the generation holds the card", || h.tier.lock().unwrap().paused);
+                assert!(h.state.card_op.try_lock().is_err());
+                assert_eq!(h.state.lanes.sessions(), sessions);
+                drop(held);
+                let (status, response) = reply.join().unwrap();
+                assert_eq!(status, 200, "{}", response.dump());
+                if !budget.is_empty() {
+                    assert_eq!(s(&response, &["choices", "0", "message", "content"]), "The answer.");
+                }
+            });
+            wait_until("the lane session has released the card", || h.state.lanes.sessions() == 0);
+        }
+    }
+
+    #[test]
     fn nemochonk_engine_serves_http_chat_streaming_sampling_tools_reasoning_json_and_slots() {
         use crate::engine::direct_close::Teardown;
         use crate::engine::nemochonk::block::{LaneStepSlice, TileArgs};

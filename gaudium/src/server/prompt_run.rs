@@ -621,8 +621,10 @@ pub(super) fn run_prompt(
     let cache_prompt = val.get("cache_prompt").and_then(|v| v.as_bool()).unwrap_or(true);
     // The lane session owns the engine until all reads finish. For a single text generation
     // with a host checkpoint, that ownership lets the request writer close the reply first.
+    // A thinking budget can resume with a second generation under the same card turn.
     let deferred_export = m.lanes == 1
         && runs == 1
+        && think_budget.is_none()
         && !has_media
         && cache_prompt
         && state.host_cache.is_some()

@@ -592,7 +592,8 @@ selected model's replies with target-only generation.
   copied) and `park` (what prefix parking copied, `prefix-park.md`).
 
 On the multi-card NemoChonk V2 FP8 pipeline, an eligible single-lane text reply can finish before
-its host checkpoint export. The lane stays reserved through the export. The terminal reply counts
+its host checkpoint export. The lane stays reserved through the export. A request with a thinking
+budget holds its card turn through both reasoning and the answer. The terminal reply counts
 saves completed before it finished. `/props` reports completed export time and bytes in
 `cache_ram.save_ms` and `cache_ram.save_bytes`.
 
