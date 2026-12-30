@@ -876,7 +876,7 @@ impl Formats {
     }
 }
 
-/// A plan of a test with these weights and the values they have unasked.
+/// A plan of a test with these weights, which names FP8 values beside FP8 weights.
 #[cfg(test)]
 impl From<bool> for Formats {
     fn from(fp8: bool) -> Self {
@@ -887,7 +887,7 @@ impl From<bool> for Formats {
 #[cfg(test)]
 impl From<WeightMode> for Formats {
     fn from(weights: WeightMode) -> Self {
-        Self::resolve(weights, None)
+        Self::resolve(weights, Some(weights.is_fp8()))
     }
 }
 

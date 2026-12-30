@@ -700,7 +700,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
         if !fp8 {
             if cfg.step.draft_fp8_act.is_some() {
                 return Err(
-                    "--draft-fp8-act holds the scales of an FP8 drafter: add --draft-fp8 1, or leave the table out"
+                    "--draft-fp8-act holds the scales of an FP8 drafter, and this one runs BF16: add --draft-fp8 1, or leave the table out"
                         .into(),
                 );
             }
