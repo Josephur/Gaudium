@@ -190,5 +190,4 @@ tools/rattle/verify --inspect-binary /path/to/binary --provenance /path/to/binar
 ## 5. Preserved Boundaries
 
 - **Panic guards and `rattle-trial`**: Unchanged; `gaudium/both/src/panic_guard.rs` and `rattle-trial` remain intact.
-- **RustyBends**: Paused and untouched; OpenRattle host checks do not alter `.bend` files, Lean proofs, or `gaudium/rusty-bends.lock`.
 - **No device or serving semantic changes**: These wrappers and fixtures operate offline on CPU and do not alter model math, kernel execution, or default serving builds.

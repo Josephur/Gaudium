@@ -10,11 +10,7 @@
 
 use super::{MAX_GB, MAX_ROWS};
 use crate::verified as v;
-// The grant in Rust alone. A build that generates `verified` (`rusty-bends`) has no twins: there the functions are
-// in Rust alone themselves.
-#[cfg(feature = "rusty-bends")]
-use v::{hbm_grant_prefix_slots as grant_in_rust, pc_grant_checked as grant_checked_in_rust};
-#[cfg(not(feature = "rusty-bends"))]
+// The grant in Rust alone.
 use v::{hbm_grant_prefix_slots_in_rust as grant_in_rust, pc_grant_checked_in_rust as grant_checked_in_rust};
 
 /// The bytes of `gb` GiB, for more than 0 and at most [`MAX_GB`]: none for any other size.
