@@ -68,7 +68,7 @@ REPLAYED = {"nano": 1 << 20, "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b
             "muse": 262144, "inkling2": 262144, "qwen3": 40960, "qwen3.8": 262144, "qwen4": 262144}
 STOPPED = {"qwen4": (1 << 20, "the engine refused the load on the card for want of command pages (issue 748)")}
 # Prefill replays are long and steady. Decode replays are short and noisy, and cost little to repeat.
-SAMPLES = {"prefill": 3, "decode": 7}
+SAMPLES = {"prefill": 5, "decode": 7}
 # Recorded single-card screens: these separated from the control most often, per phase.
 # `late` nearly always makes a distinct program, so a two-candidate smoke test measures something.
 FIRST = {"prefill": ("vector-first", "late", "alternate", "group", "unlock", "large"),

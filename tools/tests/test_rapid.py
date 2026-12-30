@@ -1089,7 +1089,7 @@ sys.stdin.readline()
         pin = hashlib.sha384((bundle/"round-001/plan").read_bytes()).hexdigest()
         rows = int((bundle/"round-001/plan").read_text().split("\t")[3])
         blocks = rows//4096
-        lines = [f"RAPID\tinput\t{rows}\t{a}\t3\t1\t{rows}","RAPID\tscope\tdirect-logits","RAPID\tgroup\t1\t3","RAPID\tformats\tweights=bf16\tkv=bf16",
+        lines = [f"RAPID\tinput\t{rows}\t{a}\t{plans.SAMPLES['prefill']}\t1\t{rows}","RAPID\tscope\tdirect-logits","RAPID\tgroup\t1\t3","RAPID\tformats\tweights=bf16\tkv=bf16",
                  "RAPID\tbudget\t0\t100\t80\t5\t15\t60\t1\t10\t4\t81","RAPID\tstage\t0\t500\t0000:00:00.0\t0\t3\t60\t81",
                  "RAPID\tloaded\t123\t60\t1000","RAPID\tnote\tcontrol\tserving","RAPID\tnote\ttimer\tserving-step",
                  f"RAPID\tround\t1\tReplayPrefill\t0\t{rows}\t{len((bundle/'round-001/plan').read_text().splitlines())}\t{pin}\t1",
@@ -1303,8 +1303,8 @@ sys.stdin.readline()
     def test_each_round_carries_its_sample_count(self):
         bundle = self.temp/"mixed"
         run("plan","both","--count",1,"--out",bundle)
-        self.assertEqual([(bundle/f"round-00{n}/samples").read_text() for n in (1,2)],["3\n","7\n"])
-        self.assertEqual((bundle/"session").read_text().split()[2],"3")
+        self.assertEqual([(bundle/f"round-00{n}/samples").read_text() for n in (1,2)],["5\n","7\n"])
+        self.assertEqual((bundle/"session").read_text().split()[2],"5")
         fixed = self.temp/"fixed"
         run("plan","decode","--count",1,"--samples",5,"--out",fixed)
         self.assertEqual((fixed/"round-001/samples").read_text(),"5\n")
