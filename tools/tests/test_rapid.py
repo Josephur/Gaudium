@@ -1893,6 +1893,132 @@ sys.stdin.readline()
         rows = [json.loads(line) for line in ledger.read_text().splitlines()]
         self.assertEqual(sorted(r["seq"] for r in rows), list(range(24)))
 
+    def test_live_check_audits_assembly_spills_loop_depth_text_size_and_small_vlm(self):
+        # 1) Pure assembly audit: VLM imm vs reg ops (#1447), auto_inc modifier ignored, set_indx, nop, 4-deep loop (#1321), Small-VLM.
+        sample_asm = """
+        .text
+        main:
+            set_indx I0, b11111, 0x0
+            st_l_v 0x200, V1
+            ld_l_v V2, 0x400
+            st_l_v auto_inc=1 %S14, %V0
+            ld_l_v %V0, %S0
+            nop
+            loop S0, S1, 1, .L1
+                loop S2, S3, 1, .L2
+                    loop S4, S5, 1, .L3
+                        loop S6, S7, 1, .L4
+                            jmpr .L3, SP15
+                            set_indx I1, b00001, 0x40
+                        .L4:
+                    .L3:
+                .L2:
+            .L1:
+            halt
+        """
+        stats = live.analyze_assembly(sample_asm, "error: Detect Small VLM size usage: only 16384 is available")
+        self.assertEqual((stats["st_l_v"], stats["ld_l_v"], stats["vlm_ops"]), (2, 2, 4))
+        self.assertEqual((stats["vlm_imm_ops"], stats["vlm_reg_ops"]), (2, 2))
+        self.assertEqual((stats["set_indx"], stats["nops"]), (2, 1))
+        self.assertEqual(stats["max_loop_depth"], 4)
+        self.assertTrue(stats["loop_latch_jump"])
+        self.assertEqual(stats["max_vlm_imm_offset"], 0x400)
+        self.assertTrue(stats["small_vlm_error"])
+
+        # Register-addressed st_l_v auto_inc=1 %S14, %V0 alone reports NO bogus offset 1 and NO false spill label (#1447).
+        reg_only = live.analyze_assembly("main:\n st_l_v auto_inc=1 %S14, %V0\n ld_l_v %V0, %S0\n halt\n")
+        self.assertEqual((reg_only["st_l_v"], reg_only["ld_l_v"], reg_only["vlm_imm_ops"], reg_only["vlm_reg_ops"]), (1, 1, 0, 2))
+        self.assertIsNone(reg_only["max_vlm_imm_offset"])
+
+        # 2) --save-asm refuses single-file path for multiple kernels and disambiguates repeated targets (#1446).
+        with self.assertRaisesRegex(ValueError, "single file"):
+            live.resolve_asm_save_paths(["a_gaudi2.o", "b_gaudi2.o"], self.temp / "out.s")
+        dir_paths = live.resolve_asm_save_paths(["a_gaudi2.o", "a_gaudi2.o", "b_gaudi2.o"], self.temp / "asmdir")
+        self.assertEqual([p.name for p in dir_paths], ["a_gaudi2-1.s", "a_gaudi2-2.s", "b_gaudi2.s"])
+
+        # 3) Shared ELF .text discovery handles SHT_NOBITS (.bss) whose extent exceeds file size (#1448).
+        code = b"Q" * 128
+        names = b"\0.text\0.bss\0.shstrtab\0"
+        table = (112 + len(code) + 15) & ~15
+        head = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + bytes(9), 1, 0, 1, 0, 0, table, 0, 64, 0, 0, 64, 4, 3)
+        sh = [
+            struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, 112, len(code), 0, 0, 32, 0),
+            struct.pack("<IIQQQQIIQQ", 7, 8, 3, 0, 112 + len(code), 8192, 0, 0, 64, 0),  # SHT_NOBITS .bss
+            struct.pack("<IIQQQQIIQQ", 12, 3, 0, 0, 64, len(names), 0, 0, 1, 0),
+        ]
+        nobits_elf = head + names.ljust(48, b"\0") + code + b"\0" * (table - 112 - len(code)) + b"".join(sh)
+        self.assertEqual(len(plans.elf_text_section(nobits_elf)), 128)
+        self.assertEqual(len(plans.machine_text(nobits_elf)), 128)
+
+        # 4) End-to-end check_kernel with a mock compiler helper: clean pass, over-64KiB failure, Small-VLM failure, SHT_NOBITS.
+        mock_cc = self.temp / "mock-compile.py"
+        mock_cc.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, struct, sys\n"
+            "from pathlib import Path\n"
+            "src_dir, out_path = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "cmd = sys.argv[3:]\n"
+            "mode = os.environ.get('MOCK_MODE', 'ok')\n"
+            "if '-S' in cmd:\n"
+            "    if mode == 'small_vlm':\n"
+            "        print('fatal error: Detect Small VLM size usage: only 16384 is available')\n"
+            "        sys.exit(1)\n"
+            "    if mode == 'loop4':\n"
+            "        Path(out_path).write_text('main:\\n loop S0,S1,1,.L1\\n loop S2,S3,1,.L2\\n loop S4,S5,1,.L3\\n loop S6,S7,1,.L4\\n st_l_v 0x80, %V0\\n .L4:\\n .L3:\\n .L2:\\n .L1:\\n')\n"
+            "    else:\n"
+            "        Path(out_path).write_text('main:\\n set_indx I0, b11111, 0\\n nop\\n halt\\n')\n"
+            "    sys.exit(0)\n"
+            "code_len = 66432 if mode == 'big' else 128\n"
+            "code = b'Z' * code_len\n"
+            "names = b'\\0.text\\0.bss\\0.shstrtab\\0'\n"
+            "table = (112 + len(code) + 15) & ~15\n"
+            "head = struct.pack('<16sHHIQQQIHHHHHH', b'\\x7fELF\\x02\\x01\\x01'+bytes(9), 1, 0, 1, 0, 0, table, 0, 64, 0, 0, 64, 4, 3)\n"
+            "sh = [struct.pack('<IIQQQQIIQQ', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),\n"
+            "      struct.pack('<IIQQQQIIQQ', 1, 1, 6, 0, 112, len(code), 0, 0, 32, 0),\n"
+            "      struct.pack('<IIQQQQIIQQ', 7, 8, 3, 0, 112 + len(code), 8192, 0, 0, 64, 0),\n"
+            "      struct.pack('<IIQQQQIIQQ', 12, 3, 0, 0, 64, len(names), 0, 0, 1, 0)]\n"
+            "blob = head + names.ljust(48, b'\\0') + code + b'\\0'*(table - 112 - len(code)) + b''.join(sh)\n"
+            "Path(out_path).write_bytes(blob)\n",
+            encoding="utf-8",
+        )
+        mock_cc.chmod(0o755)
+        src = self.temp / "edit.c"
+        src.write_text("void main(void) {}\n")
+        asm_save = self.temp / "saved-asm"
+        with patch.dict(os.environ, {"MOCK_MODE": "ok"}):
+            rep = live.check_kernel(TOOLS.parent, "HEAD", "nc_relu2_gaudi2.o", src, compiler=mock_cc, save_asm=asm_save)
+        self.assertTrue(rep["ok"])
+        self.assertEqual((rep["text_bytes"], rep["text_headroom_bytes"], rep["text_over_bytes"]), (128, 65408, 0))
+        self.assertEqual((rep["set_indx"], rep["nops"], rep["vlm_ops"]), (1, 1, 0))
+        self.assertTrue((asm_save / "nc_relu2_gaudi2.s").is_file())
+        self.assertIn("[OK] nc_relu2_gaudi2.o", live.format_check_report(rep))
+
+        with patch.dict(os.environ, {"MOCK_MODE": "loop4"}):
+            rep4 = live.check_kernel(TOOLS.parent, "HEAD", "nc_relu2_gaudi2.o", src, compiler=mock_cc)
+        self.assertTrue(rep4["ok"])
+        self.assertEqual(rep4["max_loop_depth"], 4)
+        self.assertEqual(rep4["max_vlm_imm_offset"], 0x80)
+        self.assertTrue(any("#1321" in w for w in rep4["warnings"]))
+        self.assertFalse(any("VRF spills" in w for w in rep4["warnings"]))
+
+        with patch.dict(os.environ, {"MOCK_MODE": "big"}):
+            rep_big = live.check_kernel(TOOLS.parent, "HEAD", "nc_relu2_gaudi2.o", src, compiler=mock_cc)
+        self.assertFalse(rep_big["ok"])
+        self.assertEqual((rep_big["text_bytes"], rep_big["text_over_bytes"]), (66432, 896))
+        self.assertIn("66,432 bytes (896 bytes over", " ".join(rep_big["errors"]))
+
+        with patch.dict(os.environ, {"MOCK_MODE": "small_vlm"}):
+            rep_vlm = live.check_kernel(TOOLS.parent, "HEAD", "nc_relu2_gaudi2.o", src, compiler=mock_cc)
+        self.assertFalse(rep_vlm["ok"])
+        self.assertTrue(rep_vlm["small_vlm_error"])
+        self.assertTrue(any("16,384 B" in e for e in rep_vlm["errors"]))
+
+        # CLI refuses --save-asm file.s with two kernels before running any compiler (#1446).
+        cli_err = run("live", "check", f"nc_relu2_gaudi2.o:{src}", f"dsa_idx_stream_score_gaudi2.o:{src}",
+                      "--save-asm", self.temp / "single.s", "--engine", "HEAD", success=False)
+        self.assertIn("single file", cli_err)
+
 
 if __name__ == "__main__":
     unittest.main()

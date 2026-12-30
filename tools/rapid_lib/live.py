@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -312,6 +314,291 @@ def append_ledger(ledger_path, record):
         with ledger.open("a", encoding="utf-8") as f:
             f.write(line)
             f.flush()
+
+
+_ASM_LABEL_RE = re.compile(r"^\s*([.\w$]+):\s*(?://.*)?$")
+_ASM_LOOP_RE = re.compile(r"\bloop\b[^;\n]*,\s*([.\w$]+)")
+_ASM_JMPR_RE = re.compile(r"\bjmpr\s+([.\w$]+)")
+_ASM_VLM_OP_RE = re.compile(r"\b(ld_l_v|st_l_v)\b(.*)$")
+_ASM_KV_MOD_RE = re.compile(r"\b[A-Za-z_]\w*=\S+")
+_ASM_IMM_TOKEN_RE = re.compile(r"^(?:0x([0-9a-fA-F]+)|(\d+))$")
+_ASM_SCALAR_REG_RE = re.compile(r"^%?S\d+$")
+
+
+def _parse_vlm_slot(slot):
+    """Classify one ld_l_v/st_l_v VLIW slot: immediate byte offset vs register-addressed (#1447)."""
+    m = _ASM_VLM_OP_RE.search(slot)
+    if not m:
+        return None
+    op = m.group(1)
+    # Strip key=value instruction modifiers such as auto_inc=1 or mmio=1 before reading operands.
+    rest = _ASM_KV_MOD_RE.sub("", m.group(2))
+    imm = None
+    reg = False
+    for part in rest.split(","):
+        for tok in part.strip().split():
+            tok = tok.strip("()")
+            if not tok or tok.startswith(("SP", "%SP", "V", "%V", "VP", "%VP", "A", "%A")):
+                continue
+            im = _ASM_IMM_TOKEN_RE.match(tok)
+            if im:
+                imm = int(im.group(1), 16) if im.group(1) else int(im.group(2))
+            elif _ASM_SCALAR_REG_RE.match(tok):
+                reg = True
+    return op, imm, reg
+
+
+def analyze_assembly(asm_text, diagnostics=""):
+    """Audit tpc-clang -S assembly for VLM traffic, NOPs, set_indx, loop depth, and Small-VLM errors."""
+    lines = asm_text.splitlines()
+    code_lines = []
+    open_loops = []
+    max_loop_depth = 0
+    loop_latch_jump = False
+    st_l_v = 0
+    ld_l_v = 0
+    vlm_imm_ops = 0
+    vlm_reg_ops = 0
+    max_vlm_imm_offset = None
+    for raw in lines:
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        lm = _ASM_LABEL_RE.match(line)
+        if lm:
+            lbl = lm.group(1)
+            while open_loops and open_loops[-1] == lbl:
+                open_loops.pop()
+            if lbl in open_loops:
+                idx = len(open_loops) - 1 - open_loops[::-1].index(lbl)
+                open_loops = open_loops[:idx]
+            continue
+        if line.startswith("."):
+            continue
+        code_lines.append(line)
+        for m in _ASM_LOOP_RE.finditer(line):
+            open_loops.append(m.group(1))
+            if len(open_loops) > max_loop_depth:
+                max_loop_depth = len(open_loops)
+        if len(open_loops) >= 2:
+            for m in _ASM_JMPR_RE.finditer(line):
+                if m.group(1) in open_loops:
+                    loop_latch_jump = True
+        for slot in line.split(";"):
+            parsed = _parse_vlm_slot(slot.strip())
+            if parsed is None:
+                continue
+            op, imm, reg = parsed
+            if op == "st_l_v":
+                st_l_v += 1
+            else:
+                ld_l_v += 1
+            if imm is not None:
+                vlm_imm_ops += 1
+                if max_vlm_imm_offset is None or imm > max_vlm_imm_offset:
+                    max_vlm_imm_offset = imm
+            elif reg:
+                vlm_reg_ops += 1
+    body = "\n".join(code_lines)
+    set_indx = len(re.findall(r"\bset_indx\b", body))
+    nops = len(re.findall(r"\bnop\b", body))
+    lut_ops = len(re.findall(r"\b(?:lookup|calc_fp_special)\b", body))
+    small_vlm_error = bool(re.search(
+        r"Detect Small VLM size usage|only 16384 is available|exceeds.*vlm|small[\s_-]*vlm",
+        diagnostics,
+        re.IGNORECASE,
+    ))
+    lut_cache_warning = bool(re.search(r"LUT cache|TPCLutCacheCounter", diagnostics, re.IGNORECASE))
+    return dict(
+        asm_lines=len(lines),
+        bundle_lines=len(code_lines),
+        st_l_v=st_l_v,
+        ld_l_v=ld_l_v,
+        vlm_ops=st_l_v + ld_l_v,
+        vlm_imm_ops=vlm_imm_ops,
+        vlm_reg_ops=vlm_reg_ops,
+        set_indx=set_indx,
+        nops=nops,
+        lut_ops=lut_ops,
+        max_loop_depth=max_loop_depth,
+        loop_latch_jump=loop_latch_jump,
+        max_vlm_imm_offset=max_vlm_imm_offset,
+        small_vlm_error=small_vlm_error,
+        lut_cache_warning=lut_cache_warning,
+    )
+
+
+def resolve_asm_save_paths(targets, save_asm):
+    """Resolve distinct --save-asm output paths for one or more checked targets without overwriting (#1446)."""
+    if not save_asm:
+        return [None] * len(targets)
+    dest = Path(save_asm)
+    single_file = (
+        not dest.is_dir()
+        and not str(save_asm).endswith(os.sep)
+        and dest.suffix == ".s"
+    )
+    if len(targets) > 1 and (single_file or dest.is_file()):
+        raise ValueError(
+            f"--save-asm {save_asm!r} points to a single file, but {len(targets)} kernels were requested; "
+            "pass a directory path so each kernel assembly is saved separately"
+        )
+    if len(targets) == 1 and single_file:
+        return [dest]
+    if dest.is_file():
+        raise ValueError(f"--save-asm directory path is an existing file: {dest}")
+    totals = {}
+    for t in targets:
+        totals[t] = totals.get(t, 0) + 1
+    seen = {}
+    out = []
+    for t in targets:
+        stem = t.removesuffix(".o")
+        if totals[t] > 1:
+            idx = seen.get(t, 0) + 1
+            seen[t] = idx
+            out.append(dest / f"{stem}-{idx}.s")
+        else:
+            out.append(dest / f"{stem}.s")
+    return out
+
+
+def _run_tpc_step(compiler, root, cmd, output):
+    args = ([str(compiler), str(root / "kernels/tpc"), str(output), *cmd]
+            if compiler else [*cmd, "-o", str(output)])
+    proc = subprocess.run(
+        args,
+        cwd=None if compiler else root / "kernels/tpc",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    return proc.returncode, proc.stdout or ""
+
+
+def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=None):
+    """Compile a candidate .c TPC kernel off card with exact kernels.mk flags (-S and -c) and audit it (#1405)."""
+    if not plans.NAME.fullmatch(target) or not target.endswith(".o"):
+        raise ValueError("choose a target ending in .o from tools/rapid kernels")
+    src_path = Path(source).resolve()
+    if not src_path.is_file() or src_path.stat().st_size > 2 << 20 or src_path.suffix != ".c":
+        raise ValueError(f"{src_path} must be a .c file below 2 MiB")
+    content = src_path.read_bytes()
+    source_sha256 = hashlib.sha256(content).hexdigest()
+    warnings, errors = [], []
+    saved_asm_path = None
+    with tempfile.TemporaryDirectory(prefix="rapid-live-check-") as tmp:
+        root = Path(tmp)
+        with subprocess.Popen(["git", "-C", str(tree), "archive", rev, "kernels"], stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "-xf", "-", "-C", str(root)], stdin=archive.stdout, check=True)
+            if archive.wait():
+                raise ValueError("could not export kernel sources")
+        src_name, cmd = kernels.command(root, target)
+        (root / "kernels/tpc" / src_name).write_bytes(content)
+        full_cmd = [*cmd, *defines]
+        asm_cmd = ["-S" if a == "-c" else a for a in full_cmd]
+        asm_out = root / (target + ".s")
+        rc_s, diag_s = _run_tpc_step(compiler, root, asm_cmd, asm_out)
+        asm_text = asm_out.read_text(errors="replace") if asm_out.is_file() else ""
+        if save_asm and asm_text:
+            dest = resolve_asm_save_paths([target], save_asm)[0]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(asm_text, encoding="utf-8")
+            saved_asm_path = str(dest)
+        stats = analyze_assembly(asm_text, diag_s)
+        text_bytes = None
+        pin = None
+        obj_sha256 = None
+        diag_c = ""
+        if rc_s != 0 or not asm_out.is_file():
+            errors.append(f"tpc-clang -S failed (exit {rc_s})")
+        else:
+            obj_out = root / target
+            rc_c, diag_c = _run_tpc_step(compiler, root, full_cmd, obj_out)
+            if diag_c:
+                stats = analyze_assembly(asm_text, diag_s + "\n" + diag_c)
+            if rc_c != 0 or not obj_out.is_file():
+                errors.append(f"tpc-clang -c failed (exit {rc_c})")
+            else:
+                blob = obj_out.read_bytes()
+                obj_sha256 = hashlib.sha256(blob).hexdigest()
+                try:
+                    text_bytes = len(plans.elf_text_section(blob))
+                except ValueError:
+                    text_bytes = None
+                try:
+                    pin = hashlib.sha384(plans.machine_text(blob)).hexdigest()
+                except ValueError as exc:
+                    errors.append(str(exc))
+    combined_diag = "\n".join(x for x in (diag_s.strip(), diag_c.strip()) if x)
+    if stats["small_vlm_error"]:
+        errors.append(
+            "Small VLM (16 KiB) limit triggered: any SFU LUT intrinsic (e.g. v_rsqrt_f32 / v_reciprocal_f32) "
+            "caps VLM at 16,384 B (not 80 KiB); keep __local__ buffers + spills <= 16 KiB or use a table-free approximation"
+        )
+    if stats["max_loop_depth"] >= 4:
+        warnings.append(
+            f"hardware loop nesting depth is {stats['max_loop_depth']} (>= 4): Gaudi 2 4-deep loop nests "
+            "(especially with conditional jmpr to loop latch) can trigger silicon TPC0_ECC_DERR (#1321); flatten to <= 3 (prefer <= 2)"
+        )
+    elif stats["loop_latch_jump"]:
+        warnings.append("conditional jmpr targets an enclosing hardware loop latch; audit control flow carefully (#1321)")
+    if stats["lut_cache_warning"]:
+        warnings.append("compiler reported SFU LUT cache contention; batch LUT uses rather than alternating tables")
+    text_limit = 65536
+    text_headroom = (text_limit - text_bytes) if text_bytes is not None else None
+    text_over = max(0, text_bytes - text_limit) if text_bytes is not None else None
+    return {
+        "ok": not errors,
+        "target": target,
+        "source": str(src_path),
+        "source_sha256": source_sha256,
+        "recipe": shlex.join(full_cmd),
+        "saved_asm": saved_asm_path,
+        "text_bytes": text_bytes,
+        "text_limit": text_limit,
+        "text_headroom_bytes": text_headroom,
+        "text_over_bytes": text_over,
+        "pin": pin,
+        "object_sha256": obj_sha256,
+        **stats,
+        "warnings": warnings,
+        "errors": errors,
+        "diagnostics_tail": combined_diag.splitlines()[-15:] if combined_diag else [],
+    }
+
+
+def format_check_report(report):
+    """Render one kernel check_kernel() result concisely for terminal inspection."""
+    status = "OK" if report["ok"] else "FAIL"
+    tb = report.get("text_bytes")
+    if tb is None:
+        size_s = ".text=n/a"
+    elif tb < report["text_limit"]:
+        size_s = f".text={tb:,} B ({report['text_limit'] - tb:,} B headroom)"
+    elif tb == report["text_limit"]:
+        size_s = f".text={tb:,} B (AT 64 KiB cap; trim >= 32 B)"
+    else:
+        size_s = f".text={tb:,} B (+{tb - report['text_limit']:,} B OVER 64 KiB)"
+    vlm_imm = f" vlm_imm_off={report['max_vlm_imm_offset']}" if report.get("max_vlm_imm_offset") is not None else ""
+    vlm_kind = f" (imm={report['vlm_imm_ops']} reg={report['vlm_reg_ops']})" if report.get("vlm_ops", 0) else ""
+    lines = [
+        f"[{status}] {report['target']} ({Path(report['source']).name})  {size_s}  "
+        f"st_l_v={report['st_l_v']} ld_l_v={report['ld_l_v']}{vlm_kind} set_indx={report['set_indx']} "
+        f"nop={report['nops']} lines={report['asm_lines']} loop_depth={report['max_loop_depth']}{vlm_imm}"
+    ]
+    if report.get("saved_asm"):
+        lines.append(f"  ASM:  {report['saved_asm']}")
+    for w in report.get("warnings", ()):
+        lines.append(f"  WARN: {w}")
+    for e in report.get("errors", ()):
+        lines.append(f"  ERR:  {e}")
+    if not report["ok"] and report.get("diagnostics_tail"):
+        lines.append("  Compiler diagnostics (tail):")
+        for dl in report["diagnostics_tail"][-8:]:
+            lines.append(f"    {dl}")
+    return "\n".join(lines)
 
 
 class ReloadPolicy:
