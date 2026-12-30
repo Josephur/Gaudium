@@ -1250,7 +1250,6 @@ fn run_with<R: Send>(
     drop(run_guard);
     drop(slots);
     times.all = start.elapsed();
-    sent?;
     if any_parked {
         return Err(check_stop()
             .err()
@@ -1260,6 +1259,7 @@ fn run_with<R: Send>(
     let made = res_rx
         .try_recv()
         .map_err(|_| "the thread that reads the weights panicked")?;
+    sent?;
     Ok((made?, times))
 }
 
@@ -2263,8 +2263,8 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn parked_packing_worker_lets_owner_drain_mock_card_in_plain_cargo() {
-        const CHILD: &str = "GAUDIUM_PACKING_PARK_CHILD";
-        const DIR: &str = "GAUDIUM_PACKING_PARK_DIR";
+        const CHILD: &str = "PACKING_PARK_CHILD";
+        const DIR: &str = "PACKING_PARK_DIR";
         if let Ok(dir) = std::env::var(DIR) {
             if std::env::var_os(CHILD).is_some() {
                 let dir = std::path::PathBuf::from(dir);

@@ -404,8 +404,8 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn parked_sampling_worker_lets_owner_drain_mock_card_in_plain_cargo() {
-        const CHILD: &str = "GAUDIUM_SAMPLE_PARK_CHILD";
-        const DIR: &str = "GAUDIUM_SAMPLE_PARK_DIR";
+        const CHILD: &str = "SAMPLE_PARK_CHILD";
+        const DIR: &str = "SAMPLE_PARK_DIR";
         if let Ok(dir) = std::env::var(DIR) {
             if std::env::var_os(CHILD).is_some() {
                 let dir = std::path::PathBuf::from(dir);

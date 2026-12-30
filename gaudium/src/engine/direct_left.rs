@@ -927,13 +927,15 @@ mod tests {
 
         // 2. Worker enters PANIC / FAULT process comm and stays alive holding the socket open:
         // both PeerSocket and PeerStream fail promptly without killing the worker.
+        // (`read -r _` is a bash builtin so bash stays in-process without `exec` overwriting
+        // `/proc/self/comm`, and exits cleanly as soon as stdin closes or the child is killed.)
         for (name, expected) in [(PANIC, "stopped behind a fault signal"), (FAULT, "ended with an error")] {
             let (parent, child_sock) = UnixStream::pair().unwrap();
             let mut child = Launched::for_test(
                 Command::new("bash")
                     .args([
                         "-c",
-                        &format!("printf '%s' '{name}' > /proc/self/comm; sleep 30"),
+                        &format!("printf '%s' '{name}' > /proc/self/comm; read -r _"),
                     ])
                     .stdin(Stdio::from(OwnedFd::from(child_sock)))
                     .stdout(Stdio::null())
@@ -959,11 +961,12 @@ mod tests {
             let _ = child.wait();
         }
 
-        // 3. Worker exits while a grandchild keeps the socket fd open: pidfd wakes read immediately.
+        // 3. Worker exits while another descriptor keeps the socket open: pidfd wakes read immediately.
         let (parent, child_sock) = UnixStream::pair().unwrap();
+        let _keep_socket_open = child_sock.try_clone().unwrap();
         let mut child = Launched::for_test(
             Command::new("bash")
-                .args(["-c", "(sleep 30) & exit 0"])
+                .args(["-c", "exit 0"])
                 .stdin(Stdio::from(OwnedFd::from(child_sock)))
                 .stdout(Stdio::null())
                 .spawn()
@@ -979,6 +982,7 @@ mod tests {
             "exited peer: err={err:?} elapsed={:?}",
             t0.elapsed()
         );
+        drop(_keep_socket_open);
         let _ = child.wait();
     }
 

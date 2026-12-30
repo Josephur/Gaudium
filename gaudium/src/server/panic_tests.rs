@@ -192,6 +192,9 @@ fn card_worker() -> Result<(), String> {
         panic_guard::set_limit(Duration::from_secs(1));
     }
     let mut sock = UnixStream::connect(case.dir.join("sock")).unwrap();
+    // Match the real `live_worker.rs` entry point so the panic guard sets `gaudium-panic` and
+    // shuts down reads on fault signals.
+    panic_guard::this_is_a_worker_on(sock.as_fd());
     let open = read_open_spec(&mut sock).unwrap();
     let card = std::fs::File::open(case.dir.join("accel/accel0")).unwrap();
     serve_card_worker(&mut sock, &open, "test", MadeUp { card, case, out: Vec::new() }, SingleCardTransport::new())
