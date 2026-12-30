@@ -2423,6 +2423,9 @@ Generate options:
                         sub-tiles reusing one compiled 1024-row program via eDMA slice staging,
                         cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096
                         fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),
+                        GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS and GAUDIUM_NEMO_PREFILL_ZERO_EDMA
+                        are retired (active values refused before card open; unset to use
+                        GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1),
                         GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last
                         card drafts for one user while another user's step is still on its
                         way, drafted steps of different users enter one last-card cycle

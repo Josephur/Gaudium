@@ -907,6 +907,9 @@ pub(super) fn print_tail() {
          \x20                       sub-tiles reusing one compiled 1024-row program via eDMA slice staging,\n\
          \x20                       cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096\n\
          \x20                       fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS and GAUDIUM_NEMO_PREFILL_ZERO_EDMA\n\
+         \x20                       are retired (active values refused before card open; unset to use\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1),\n\
          \x20                       GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last\n\
          \x20                       card drafts for one user while another user's step is still on its\n\
          \x20                       way, drafted steps of different users enter one last-card cycle\n\
