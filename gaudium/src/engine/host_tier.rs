@@ -1138,6 +1138,7 @@ impl HostTier {
         all.commands += st.commands;
         all.wall_s += st.wall_s;
         all.sum_s += st.sum_s;
+        all.wait_s += st.wait_s;
         Ok(())
     }
 
@@ -1387,6 +1388,7 @@ impl HostTier {
                     st.bytes += back.bytes;
                     st.wall_s += back.wall_s;
                     st.sum_s += back.sum_s;
+                    st.wait_s += back.wait_s;
                 }
                 let s = store.stats_mut();
                 s.restores += 1;
@@ -1400,7 +1402,7 @@ impl HostTier {
                 self.last.restore_rows = gained;
                 if self.verbose {
                     eprintln!(
-                        "[cache-ram] restored entry {}: resume at row {} ({} of {} tiles copied last, {:.1} MiB in {:.1} ms, {:.2} GiB/s, {:.0} ms of thread time for checksums; the device alone offered row {})",
+                        "[cache-ram] restored entry {}: resume at row {} ({} of {} tiles copied last, {:.1} MiB in {:.1} ms, {:.2} GiB/s, {:.0} ms of thread time for checksums, {:.0} ms in transfers; the device alone offered row {})",
                         found.entry,
                         found.pos,
                         copy_tiles.len(),
@@ -1409,6 +1411,7 @@ impl HostTier {
                         ms,
                         st.rate() as f64 / (1u64 << 30) as f64,
                         st.sum_s * 1e3,
+                        st.wait_s * 1e3,
                         peek.resume,
                     );
                 }
