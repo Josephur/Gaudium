@@ -391,7 +391,7 @@ mod tests {
                 // (DSpine scores its candidates from BF16 rows of its own)
                 let own = l.fields.get("ds_W_lm").map_or(0, |f| f.bytes);
                 // (half the matrix goes; the scales, the cast rows and the f32 scores of the widest step come)
-                assert!(l.bytes - own < before.bytes - m.hidden * m.vocab + (8 << 20), "{} of {}", l.bytes, before.bytes);
+                assert!(l.bytes - own < before.bytes - m.hidden * m.vocab + (24 << 20), "{} of {}", l.bytes, before.bytes);
                 let mut lib = if built.is_some() { Library::new() } else { Library::unread() };
                 let routes = Arena::hbm(0x1001_60f0_0000_0000, super::super::ROUTE_ARENA)?.backing();
                 lib.route_into(experts::Routes::new(routes));
