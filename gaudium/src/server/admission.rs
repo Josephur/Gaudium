@@ -40,6 +40,9 @@ pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cach
     )))
 }
 
+/// Pinned host memory planned on each card for the transfers themselves.
+pub(super) const TRANSFER_BYTES: u64 = 256 << 20;
+
 /// Host memory that a loaded engine takes for its copies, beside the budget: bytes on each card, and the cards.
 pub(super) struct CopyMemory {
     ring: u64,
@@ -50,9 +53,8 @@ pub(super) struct CopyMemory {
 
 impl CopyMemory {
     pub(super) fn of(cfg: &ServerConfig) -> Self {
-        use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
         Self {
-            ring: XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES),
+            ring: TRANSFER_BYTES,
             kept: crate::engine::direct_host::KEPT_BYTES,
             first_copies: crate::engine::qwen3::host_tier::first_copies_bytes(),
             cards: copying_cards(cfg),
@@ -621,10 +623,10 @@ pub(super) fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
 
 /// The lanes model `id` is served with: the one resolution that admission, the memory plan, the
 /// worker start and the advertised context share. A Direct alias gets the lanes asked for (its
-/// route refuses a lane count it cannot run, it never falls back); a Synapse model the lanes
+/// route refuses a lane count it cannot run, it never falls back); any other model the lanes
 /// [`served_lanes`] grants, one when its engine or drafter has no batched steps.
 // TODO(proof #1217): 1 <= resolved_lanes <= asked lanes, and == served_lanes(..).0 for
-// a Synapse model whose checkpoint reads.
+// a model without a Direct alias whose checkpoint reads.
 pub(super) fn resolved_lanes(cfg: &ServerConfig, id: &str) -> u64 {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let asked = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1);

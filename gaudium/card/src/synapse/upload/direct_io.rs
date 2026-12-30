@@ -121,12 +121,8 @@ pub(super) fn parse_maps_line(line: &str) -> Option<(usize, usize, u64, &str, Ba
     ))
 }
 
-/// The file region a mapped slice shows: `(path, file offset of bytes[0])`. `None` when the
-/// slice is not wholly inside one file-backed mapping of this process.
-pub fn mapped_file_region(bytes: &[u8]) -> Option<(PathBuf, u64)> {
-    mapped_backing(bytes).map(|(path, offset, _)| (path, offset))
-}
-
+/// The file region a mapped slice shows: its path, the file offset of `bytes[0]` and the identity of
+/// the mapped file. `None` when the slice is not wholly inside one file-backed mapping of this process.
 pub(super) fn mapped_backing(bytes: &[u8]) -> Option<(PathBuf, u64, Backing)> {
     let lo = bytes.as_ptr() as usize;
     let hi = lo.checked_add(bytes.len())?;
@@ -186,22 +182,5 @@ pub fn read_file_parallel(
             }
         }
         Ok(true)
-    })
-}
-
-/// `dst.copy_from_slice(src)` split over `threads` scoped threads for large pieces.
-pub fn copy_parallel(src: &[u8], dst: &mut [u8], threads: usize) -> Result<(), Parked> {
-    debug_assert_eq!(src.len(), dst.len());
-    let n = src.len();
-    if threads <= 1 || n < PAR_MIN_BYTES {
-        dst.copy_from_slice(src);
-        return Ok(());
-    }
-    // whole pages per thread
-    let per = n.div_ceil(threads).next_multiple_of(4096);
-    threads::scope(|s| {
-        for (d, c) in dst.chunks_mut(per).zip(src.chunks(per)) {
-            s.spawn(move || d.copy_from_slice(c));
-        }
     })
 }

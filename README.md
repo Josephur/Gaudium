@@ -167,7 +167,7 @@ processor it needs, see the [native OpenRattle build and host prerequisites](doc
 gaudium --help-all                  # every flag and environment variable
 gaudium --version                   # the version
 gaudium                             # self-check of the decision functions
-gaudium --hpu-smoke                 # small live test on the card
+gaudium --own-card-lock --doctor --on-card <kernel_build_dir>   # host checks and a small calculation on the card
 gaudium --serve --model <model_dir> --kernels <kernel_build_dir> --ui-dir ui \
         --h6 <h6_file> --max-ctx 32768   # API + Web UI on port 8090
 gaudium --make-cert <dir> --cert-names <host>,<address>   # a certificate for HTTPS (below)

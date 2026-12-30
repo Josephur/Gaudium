@@ -277,7 +277,7 @@ impl AppState {
                     samples,
                     tree: None,
                     matrix: formats::served(&m.id).and_then(|(c, _)| c.draft_fp8).map(|fp8| {
-                        use crate::synapse::ffi::SynDataType::{Bf16, Fp8_143};
+                        use crate::graph::DataType::{Bf16, Fp8_143};
                         if fp8 { Fp8_143 } else { Bf16 }
                     }),
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -391,7 +391,7 @@ impl AppState {
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
              \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"page\":{}}},\
-             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
+             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
             m.max_ctx,
@@ -580,17 +580,6 @@ impl AppState {
                 .unwrap_or_else(|| "null".into()),
         ));
         out
-    }
-
-    /// Hands the event stream the launch waterfall's new frames (once: the hub sends them to
-    /// every listener).
-    pub(super) fn publish_waterfall(&self) {
-        if crate::synapse::waterfall::pending() {
-            let w = crate::synapse::waterfall::drain();
-            if !w.frames.is_empty() {
-                self.hub.publish(readout::waterfall_json(&w, Some("waterfall")));
-            }
-        }
     }
 
     pub(super) fn live_snapshot_json(&self) -> String {

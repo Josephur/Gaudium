@@ -1,6 +1,7 @@
 //! Tests of the verify steps' graphs.
 
 use super::*;
+use std::collections::BTreeMap;
 
 fn qwen38_27b_spec() -> ModelSpec {
     let cfg = r#"{

@@ -1,8 +1,8 @@
 //! The groups an attention core over a long K/V cache is split into: `QK_g -> softmax_g -> PV_g`, so the MME
 //! multiplies one group of chunks while the TPCs sweep another.
 
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::TensorId;
+use crate::graph::DataType as SynDataType;
+use crate::graph::TensorId;
 
 pub use crate::engine::shared::kv::TILE_MAX;
 

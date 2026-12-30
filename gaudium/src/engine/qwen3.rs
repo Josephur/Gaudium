@@ -13,9 +13,9 @@ use crate::engine::packer::WeightPacker;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
 use crate::graph::GraphBuilder as NeutralGraph;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::graph::DataType as SynDataType;
+use crate::graph::{GraphBuilder, TensorId};
+use crate::graph::ops::u32_params;
 
 pub mod prefill;
 pub use crate::engine::shared::prefix_cache;

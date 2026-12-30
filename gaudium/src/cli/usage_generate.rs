@@ -46,12 +46,6 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the\n\
          \x20                       language of the parts that exist in two. rattle (default), rust,\n\
          \x20                       or both = run each call in both, compare the answers, use Rust's\n\
-         \x20 GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)\n\
-         \x20 GAUDIUM_PIN_STALL_S   Seconds per started GiB a pin of host memory for the device may\n\
-         \x20                       take before the log says [pin] STALL with the host's memory\n\
-         \x20                       figures, again at every further deadline (default: 60). Report\n\
-         \x20                       only: the engine goes on waiting. A pinned region of 1 GiB or\n\
-         \x20                       more, or with a slow piece, gets one [pin] line with its times\n\
          \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Retired with --circuit-breaker: a start that has it says\n\
          \x20                       so and goes on\n\
          \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
@@ -195,34 +189,13 @@ pub(super) fn print_tail() {
          \x20                       DFlash2 cycles.\n\
          \x20 GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and\n\
          \x20                       scale table while a Muse Glimmer --precision fp8 load uploads.\n\
-         \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
-         \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
          \x20                       version (release builds set it; unset = the version alone).\n\
          \x20                       A native OpenRattle build also names OpenRattle there\n\
-         SDK environment variables:\n\
-         \x20 GC_KERNEL_PATH        Kernel libraries of the SDK's graph compiler, which only\n\
-         \x20                       --hpu-smoke uses. Set it to the SDK's libtpc_kernels.so\n\
-         \x20 HABANA_SCAL_BIN_PATH  --nic-firmware and --mme-firmware put their image directory\n\
-         \x20                       before what is there\n\
-         \x20 HABANA_SCAL_DEBUG_BIN_PATH\n\
-         \x20                       Must be unset for --mme-firmware and Direct-SCAL image checks\n\
-         SDK environment variables the engine sets only with --no-comm-layer (left as they are\n\
-         without it):\n\
-         \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
-         \x20 INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the\n\
-         \x20                       device acquire\n\
-         Retired SDK environment variable (formerly set by --check-placement, which is retired):\n\
-         \x20 DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse\n\
-         \x20                       graph recipes\n\
-         Measurement switches of the graph compiler (not for serving; each is part of the recipe\n\
-         fingerprints it touches):\n\
-         \x20 GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to\n\
-         \x20                       the graphs this process compiles (set for the compile, then\n\
-         \x20                       restored); GAUDIUM_GC_ONLY limits them to recipes whose name\n\
-         \x20                       starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE\n\
-         \x20                       prints each setting's previous value\n\
+         Retired with the vendor's runtime: a start that has one says so and goes on.\n\
+         \x20 GAUDIUM_SYNAPSE_LIB, GAUDIUM_ACQUIRE_RETRIES, GAUDIUM_PIN_STALL_S,\n\
+         \x20 GAUDIUM_GC_SET, GAUDIUM_GC_ONLY, GAUDIUM_GC_TRACE\n\
          \x20 GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,\n\
          \x20 GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has\n\
          \x20                       one says so and goes on. tools/rapid times the parts of a\n\
@@ -475,8 +448,7 @@ pub(super) fn print_tail() {
          \x20                       For active readouts use --q4-direct-plan token and put\n\
          \x20                       the requested Direct taps before --generate or --serve.\n\
          \x20                       Radar and mind reader add synchronous work. The observatory\n\
-         \x20                       reads asynchronously. No --nic-firmware or --no-comm-layer\n\
-         \x20                       on a standalone Direct owner.\n\
+         \x20                       reads asynchronously.\n\
          \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
          \x20                       (the default of the diagnostic options), fused, tpc-trains,\n\
          \x20                       independent or token (the default otherwise). The\n\
@@ -1351,7 +1323,7 @@ pub(super) fn print_tail() {
          \x20                       (applies to the --oracle-file options that follow it; with\n\
          \x20                       --tree the leaf of that depth carries the true token)\n\
          \x20 --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;\n\
-         \x20                       Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)\n\
+         \x20                       Direct compiles no Synapse recipes)\n\
          \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --build-cache         Retired. Direct engines compile no Synapse recipes.\n\
          \x20 --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.\n\

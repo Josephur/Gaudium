@@ -428,7 +428,7 @@ mod tests {
         dfc_dv.nvd = 4096;
 
         // (label, graph, reads the full readout through the target's matrix)
-        let graphs = |s: &ModelSpec| -> Vec<(&'static str, crate::synapse::graph::GraphBuilder)> {
+        let graphs = |s: &ModelSpec| -> Vec<(&'static str, crate::graph::GraphBuilder)> {
             vec![
                 ("step", build_decode_step_graph(s, 16384, 1, &[])),
                 ("verify", build_spec_step_graph(s, 16384, 1, 8, 16, None, &[])),

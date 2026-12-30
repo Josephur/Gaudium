@@ -1808,11 +1808,11 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
     for (args, expected) in [
         (
             &["--mme-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "--mme-firmware is not used by Direct engines",
+            "--mme-firmware has been retired",
         ),
         (
             &["--nic-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "--nic-firmware is not used by Direct engines",
+            "--nic-firmware has been retired",
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
@@ -1824,11 +1824,11 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--flight-recorder", fr_str, "--vision-suite", "missing.json"][..],
-            "--flight-recorder is not supported by Direct engines",
+            "--flight-recorder and its settings have been retired",
         ),
         (
             &["--flight-recorder-nic", "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--flight-recorder and its settings have been retired",
         ),
         (
             &["--no-comm-layer", "--vision-suite", "missing.json"][..],
@@ -2364,14 +2364,13 @@ fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() 
     std::fs::write(c.0.join("model.safetensors"), b"test").unwrap();
     let record = c.0.join("flight");
     let front = ["--flight-recorder", record.to_str().unwrap()];
-    let took_effect = |msg: &str| msg.contains("flight recorder on");
     for mode in ["--generate", "--serve", "--embed", "--fp8-calibrate"] {
         for selector in ["--h6", "--q3-direct"] {
             let args = [&front[..], &[mode, selector, "file"]].concat();
             let msg = c.reject(&args, &[]);
-            assert!(msg.contains("--flight-recorder is not supported by Direct engines"), "{args:?} {msg}");
+            assert!(msg.contains("--flight-recorder and its settings have been retired"), "{args:?} {msg}");
             // (also where only the checkpoint is going to name the owner)
-            assert!(!took_effect(&msg), "{args:?} {msg}");
+            assert!(!record.exists(), "{args:?} {msg}");
         }
         // the threads of the weight load are taken by every one of them
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {

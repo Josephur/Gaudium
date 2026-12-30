@@ -215,7 +215,7 @@ impl DirectPlan {
         model: TapModel, max_ctx: u64, lanes: Lanes, probes_file: Option<&Path>, captures: bool,
     ) -> Result<Option<Self>, String> {
         let o = options::get();
-        if o.recorder || (!captures && o.capture_dir.is_some()) {
+        if !captures && o.capture_dir.is_some() {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
@@ -491,7 +491,7 @@ impl DirectPlan {
                 return Err("Direct NIC key cache is outside the owner".into());
             }
         }
-        crate::synapse::flight_recorder::find_device_fd()
+        crate::nic::cores::find_device_fd()
             .ok_or_else(|| "Direct NIC taps require exactly one open accelerator".into())
     }
 

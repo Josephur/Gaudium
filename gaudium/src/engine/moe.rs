@@ -48,7 +48,7 @@ use crate::engine::fp8_graph::is_fp8_aux_suffix;
 use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 /// The MoE shape the built kernels cover: the hybrid attention shape above, at most 512 experts
 /// (the router kernel reads a row's logits as up to 8 vectors of 64), at most 12 experts per row,
@@ -734,7 +734,7 @@ fn append_routed_experts(
         };
         let mut inputs = vec![h, ids, w];
         inputs.extend_from_slice(ex);
-        gb.add_node("moe_bf16", format!("{pfx}moe"), &inputs, &[out], crate::synapse::ops::as_param_bytes(&mp));
+        gb.add_node("moe_bf16", format!("{pfx}moe"), &inputs, &[out], crate::graph::ops::as_param_bytes(&mp));
     };
     if group_rows == 0 || t <= group_rows {
         node(gb, apfx, (h2, rid, who, rwb, r), t);
@@ -941,7 +941,7 @@ fn append_routed_experts_fp8(
             format!("{pfx}moe"),
             &inputs,
             &[outs[i]],
-            crate::synapse::ops::as_param_bytes(&mp),
+            crate::graph::ops::as_param_bytes(&mp),
         );
     }
     if n_groups > 1 {
@@ -986,7 +986,7 @@ fn append_routed_experts_amax(
         format!("{lpfx}moe"),
         &inputs,
         &[r_out, amax],
-        crate::synapse::ops::as_param_bytes(&mp),
+        crate::graph::ops::as_param_bytes(&mp),
     );
 }
 
@@ -1404,7 +1404,7 @@ fn append_moe_sublayer_inner(
                 .map(|start| gb.mme_nodes_since(start))
                 .unwrap_or_default();
             let emit_w_down =
-                |gb: &mut NeutralGraph, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
+                |gb: &mut NeutralGraph, last_w3: &[crate::graph::NodeId]| -> TensorId {
                     let wd_start = gb.node_count();
                     let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
                     let wd_mme = gb.mme_nodes_since(wd_start);
@@ -1560,7 +1560,7 @@ pub(crate) mod tests {
     use crate::engine::qwen3::{
         build_decode_step_graph, build_prefill_attn_layer_graph, build_prefill_linear_layer_graph,
     };
-    use crate::synapse::graph::GraphBuilder;
+    use crate::graph::GraphBuilder;
 
     pub(crate) const QWEN36_MOE_CONFIG: &str = r#"{
           "architectures": ["Qwen3_5MoeForConditionalGeneration"],

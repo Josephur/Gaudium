@@ -1367,8 +1367,6 @@ pub(crate) fn place_load(
         cfg.nemochonk_transport.kind,
         model_label,
         direct_nic.is_some(),
-        false,
-        false,
     )?;
     let lanes = cfg.lanes as usize;
     let plan_drafter = if use_builtin_mtp {

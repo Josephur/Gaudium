@@ -350,11 +350,6 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
         ("GET", "/gaudium/observatory") => observation_page(Some(&state), &req, &mut stream),
-        ("GET", "/gaudium/waterfall") => {
-            let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let w = crate::synapse::waterfall::snapshot(since);
-            write_json(&mut stream, 200, &readout::waterfall_json(&w, None));
-        }
         ("GET", "/gaudium/live") => {
             write_json(&mut stream, 200, &state.live_snapshot_json());
         }

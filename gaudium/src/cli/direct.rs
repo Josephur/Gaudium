@@ -49,6 +49,33 @@ pub const RETIRED_PREFILL_WARM: &str =
 pub const RETIRED_VDEC_SPLIT: &str =
     "--vdec-split has been retired: the built-in decoder keeps its buffers in host memory and reserves no HBM. Omit --vdec-split";
 
+pub const RETIRED_NIC_FIRMWARE: &str =
+    "--nic-firmware has been retired. Check an image on the card with --nic-selftest <image>. For --context-radar, --mind-reader and --observatory stage a profile and pass --direct-nic <dir> (--q4-direct-nic <dir> for Qwen4); --steer needs no firmware";
+pub const RETIRED_MME_FIRMWARE: &str =
+    "--mme-firmware has been retired: no engine loads that image. Set SCAL_CFG_OVERRIDE_PATH / HABANA_SCAL_BIN_PATH or GAUDIUM_DIRECT_ROUTED_PROFILE for routed-expert MME images, --q4-direct-nic <dir> for Qwen4 readers, and --direct-nic <dir> for stock-MME readers (see docs/g2cfirm.md)";
+pub const RETIRED_FLIGHT_RECORDER: &str =
+    "--flight-recorder and its settings have been retired: tools/rapid measures the steps of a Direct engine (docs/rapid.md). Omit them; tools/flight_recorder.py still reads existing files";
+pub const RETIRED_HPU_SMOKE: &str =
+    "--hpu-smoke has been retired: --doctor --on-card <kernel folder> calculates on the card without a model, and --doctor alone checks the host";
+pub const RETIRED_MME_SELFTEST: &str =
+    "--mme-selftest has been retired with the image it checked: no engine loads that image. Check the card with --doctor --on-card <kernel folder>";
+pub const RETIRED_PROBE_COPY: &str =
+    "--probe-copy has been retired: it timed a copy path that no engine uses. The load of a model reports the rates of its own copies";
+pub const RETIRED_PROBE_PARK_COPY: &str =
+    "--probe-park-copy has been retired: it timed a copy path that no engine uses. A server with --prefix-park-gb reports the rates of its own copies";
+
+/// The former command took its image from `--nic-firmware`.
+pub(super) const NIC_SELFTEST_NEEDS_ITS_IMAGE: &str =
+    "--nic-selftest needs the image to check: --nic-selftest <image>. The command reads the file itself, so leave --nic-firmware out";
+
+/// Commands that are gone, with what is there in their place.
+pub(super) const RETIRED_COMMANDS: [(&str, &str); 4] = [
+    ("--hpu-smoke", RETIRED_HPU_SMOKE),
+    ("--mme-selftest", RETIRED_MME_SELFTEST),
+    ("--probe-copy", RETIRED_PROBE_COPY),
+    ("--probe-park-copy", RETIRED_PROBE_PARK_COPY),
+];
+
 /// `flag`: `--circuit-breaker` or the one of its settings that was given.
 pub fn retired_breaker(flag: &str, mode: &str) -> String {
     let loops = match mode {
@@ -59,18 +86,12 @@ pub fn retired_breaker(flag: &str, mode: &str) -> String {
     format!("{flag} has been retired: the logits of every request are checked for NaN and infinity without it.{loops} Omit --circuit-breaker and its settings")
 }
 
-pub const DIRECT_NIC_FIRMWARE: &str =
-    "--nic-firmware is not used by Direct engines: stage a profile and pass --direct-nic <dir> (or --q4-direct-nic <dir> for Qwen4) for --context-radar, --mind-reader and --observatory; --steer needs no firmware";
-pub const DIRECT_MME_FIRMWARE: &str =
-    "--mme-firmware is not used by Direct engines: set SCAL_CFG_OVERRIDE_PATH / HABANA_SCAL_BIN_PATH or GAUDIUM_DIRECT_ROUTED_PROFILE for routed-expert MME images, --q4-direct-nic <dir> for Qwen4 readers, and --direct-nic <dir> for stock-MME readers (see docs/g2cfirm.md)";
-pub const DIRECT_FLIGHT_RECORDER: &str =
-    "--flight-recorder is not supported by Direct engines: only the legacy Synapse device starts the host flight recorder (#1133). Omit --flight-recorder (and --flight-recorder-sleep-us / --flight-recorder-mib); tools/flight_recorder.py continues to read existing trace files";
 pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
     "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
 pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =
     "--no-comm-layer has no effect: the Direct engines do not start that layer";
 pub const DIRECT_BUSY_WAIT_NOTICE: &str =
-    "--busy-wait has no effect: the Direct engines do not wait through Synapse";
+    "--busy-wait has no effect: the Direct engines do not wait through the vendor's runtime";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -388,15 +409,6 @@ pub(super) fn check_steering(engine: DirectEngine, front: &DirectFront) {
 // TODO(proof #1217): one-model and multi-model Direct starts refuse the same front
 // options with the same message before reading checkpoints or opening a card.
 pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static str> {
-    if front.has_nic_firmware() {
-        return Some(DIRECT_NIC_FIRMWARE);
-    }
-    if front.has_mme_firmware() {
-        return Some(DIRECT_MME_FIRMWARE);
-    }
-    if front.has_flight_recorder() {
-        return Some(DIRECT_FLIGHT_RECORDER);
-    }
     if !serve && front.has_park() {
         return Some(DIRECT_PREFIX_PARK_SERVE_ONLY);
     }

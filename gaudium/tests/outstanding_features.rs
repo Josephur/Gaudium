@@ -207,7 +207,6 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
     assert!(PAGE.contains("Direct GGUF loading is pending (#783)"));
 
     // Options that come before the mode.
-    let general = "Direct requires --generate first or --serve first without global runtime options";
     let recording = f.0.join("recording");
     let mut front = |own: &[&str], words: &str| {
         for mode in ["--generate", "--serve"] {
@@ -216,8 +215,8 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
         }
     };
     front(&["--circuit-breaker"], "--circuit-breaker has been retired");
-    front(&["--flight-recorder", text(&recording)], "--flight-recorder is not supported by Direct engines");
-    front(&["--flight-recorder-nic"], general);
+    front(&["--flight-recorder", text(&recording)], "--flight-recorder and its settings have been retired");
+    front(&["--flight-recorder-nic"], "--flight-recorder and its settings have been retired");
     wrong += &wrong_lanes;
     assert!(wrong.is_empty(), "{wrong}");
 }

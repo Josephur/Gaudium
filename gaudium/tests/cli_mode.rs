@@ -108,15 +108,11 @@ fn explicit_modes_and_help_still_select_their_command() {
         &["--help"][..],
         &["--generate", "-h"],
         &["--doctor", "--help"],
-        &["--hpu-smoke", "-h"],
         &["--serve", "--help"],
         &["--serve", "--model", "absent", "--help"],
         &["--embed", "--help"],
         &["--inspect-model", "--help"],
         &["--inspect-model", "absent", "--help"],
-        &["--probe-copy", "--help"],
-        &["--probe-copy", "1", "--help"],
-        &["--probe-park-copy", "1", "-h"],
         &["--compare-weights", "absent", "absent", "--help"],
         &["--tokenize", "absent", "text", "--help"],
         // a line without a command that a parser read to its end, and help as an option in it
@@ -429,10 +425,10 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     let (record, retired) = (["--flight-recorder", path], ["--check-placement", path]);
     let watched = ["--circuit-breaker-nudges", "1", "--circuit-breaker"];
     for (front, mode, rest, by) in [
-        // (routed and standalone Direct servers refuse `--flight-recorder` consistently by name)
-        (&record[..], "--serve", &serve[..], "--flight-recorder is not supported by Direct engines"),
+        // (routed and standalone Direct servers refuse the retired `--flight-recorder` by name)
+        (&record[..], "--serve", &serve[..], "--flight-recorder and its settings have been retired"),
         (&retired, "--serve", &serve, "--check-placement has been retired"),
-        (&record, "--generate", &prompt, "--flight-recorder is not supported by Direct engines"),
+        (&record, "--generate", &prompt, "--flight-recorder and its settings have been retired"),
         (&retired, "--generate", &prompt, "--check-placement has been retired"),
         // the first of them is named, with what the command has in its place
         (&watched, "--serve", &serve, "--circuit-breaker-nudges has been retired"),
@@ -454,21 +450,21 @@ fn the_direct_guard_reads_options_and_never_their_values() {
     // a Direct engine under a global option that is not its own is refused before that option
     // takes effect, whatever the values of the other options spell
     for (args, expected) in [
-        (&["--flight-recorder", path, "--serve", "--q3-direct", "absent", "--model", "local=absent", "--api-key", "--q3-direct-model"][..], "--flight-recorder is not supported by Direct engines"),
-        (&["--flight-recorder", path, "--serve", "--q3-direct", "absent", "--host", "--q4-direct-model"], "--flight-recorder is not supported by Direct engines"),
-        (&["--flight-recorder", path, "--serve", "--q3-direct", "absent", "--model", "local=absent"], "--flight-recorder is not supported by Direct engines"),
-        (&["--flight-recorder", path, "--generate", "--q3-direct", "absent", "--system", "--q3-direct-model"], "--flight-recorder is not supported by Direct engines"),
-        (&["--flight-recorder", path, "--embed", "--q3-direct", "absent", "--prompt", "hello"], "--flight-recorder is not supported by Direct engines"),
-        (&["--flight-recorder", path, "--model", "absent", "--embed", "--q3-direct", "absent"], "--flight-recorder is not supported by Direct engines"),
+        (&["--flight-recorder", path, "--serve", "--q3-direct", "absent", "--model", "local=absent", "--api-key", "--q3-direct-model"][..], "--flight-recorder and its settings have been retired"),
+        (&["--flight-recorder", path, "--serve", "--q3-direct", "absent", "--host", "--q4-direct-model"], "--flight-recorder and its settings have been retired"),
+        (&["--flight-recorder", path, "--serve", "--q3-direct", "absent", "--model", "local=absent"], "--flight-recorder and its settings have been retired"),
+        (&["--flight-recorder", path, "--generate", "--q3-direct", "absent", "--system", "--q3-direct-model"], "--flight-recorder and its settings have been retired"),
+        (&["--flight-recorder", path, "--embed", "--q3-direct", "absent", "--prompt", "hello"], "--flight-recorder and its settings have been retired"),
+        (&["--flight-recorder", path, "--model", "absent", "--embed", "--q3-direct", "absent"], "--flight-recorder and its settings have been retired"),
         // (every embedding and calibration is Direct, with a selector or without one)
-        (&["--flight-recorder", path, "--embed", "--prompt", "--q3-direct"], "--flight-recorder is not supported by Direct engines"),
+        (&["--flight-recorder", path, "--embed", "--prompt", "--q3-direct"], "--flight-recorder and its settings have been retired"),
         (&["--prompt-store", path, "--embed", "--prompt", "hello"], "without global runtime options"),
         // every family is checked, and only wired engines take steering
-        (&["--flight-recorder", path, "--generate", "--nemochonk-direct", "absent"], "--flight-recorder is not supported by Direct engines"),
-        (&["--flight-recorder", path, "--serve", "--ik2-direct", "absent"], "--flight-recorder is not supported by Direct engines"),
+        (&["--flight-recorder", path, "--generate", "--nemochonk-direct", "absent"], "--flight-recorder and its settings have been retired"),
+        (&["--flight-recorder", path, "--serve", "--ik2-direct", "absent"], "--flight-recorder and its settings have been retired"),
         // no Direct load takes firmware of the graph runtime, whichever way its owner is found
-        (&["--mme-firmware", "absent", "--flight-recorder", path, "--generate", "--h6", "absent"], "--mme-firmware is not used by Direct engines"),
-        (&["--mme-firmware", "absent", "--flight-recorder", path, "--ghost-drafts", "--serve"], "--mme-firmware is not used by Direct engines"),
+        (&["--mme-firmware", "absent", "--flight-recorder", path, "--generate", "--h6", "absent"], "--mme-firmware has been retired"),
+        (&["--mme-firmware", "absent", "--flight-recorder", path, "--ghost-drafts", "--serve"], "--mme-firmware has been retired"),
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -527,7 +523,7 @@ fn standalone_direct_accepts_load_threads_and_refuses_other_global_options() {
     let refused = output(&args);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("--flight-recorder is not supported by Direct engines"), "{stderr}");
+    assert!(stderr.contains("--flight-recorder and its settings have been retired"), "{stderr}");
     assert!(!placement.exists());
 
     std::fs::remove_dir(&dir).unwrap();
@@ -575,12 +571,15 @@ fn a_missing_mode_does_not_run_the_self_check() {
         vec!["--model", "--serve"],
         vec!["--nonexistent-command"],
         vec!["--no-comm-layer"],
-        vec!["--check-placement", "--serve"],
     ] {
         let result = output(&args);
         assert_eq!(result.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&result.stderr).contains("unknown or incomplete command"));
     }
+    // (a retired option without its value is named, and the command behind it does not run)
+    let result = output(&["--check-placement", "--serve"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--check-placement has been retired"));
 }
 
 #[test]
@@ -616,7 +615,7 @@ fn help_does_not_create_files_or_install_global_options() {
             "--help",
         ],
         &["--check-placement", path, "--inspect-model", "absent", "--help"],
-        &["--check-placement", path, "--probe-copy", "1", "--help"],
+        &["--check-placement", path, "--nic-selftest", "image", "--help"],
         &["--check-placement", path, "--host", "localhost", "--serve", "--help"],
         &["--check-placement", path, "--chat", "--generate", "--help"],
         &["--check-placement", path, "--make-cert", path, "--help"],
@@ -904,7 +903,7 @@ fn task_preflight_refuses_invalid_settings_before_global_setup() {
             args,
         ]
         .concat();
-        assert_refused(&full, "--flight-recorder is not supported by Direct engines");
+        assert_refused(&full, "--flight-recorder and its settings have been retired");
         assert!(!recorder.exists(), "{full:?} applied global setup");
     }
 }
@@ -1080,8 +1079,8 @@ fn a_missing_checkpoint_publishes_no_score_file() {
     // `run` refuses front options in `front_refusal` (including retired options and
     // `--flight-recorder`) before reading the checkpoint, matching `--generate`.
     for (front, mode, by) in [
-        (&record[..], "run", "--flight-recorder is not supported by Direct engines"),
-        (&record, "--generate", "--flight-recorder is not supported by Direct engines"),
+        (&record[..], "run", "--flight-recorder and its settings have been retired"),
+        (&record, "--generate", "--flight-recorder and its settings have been retired"),
         (&retired, "run", "--check-placement has been retired"),
         (&retired, "--generate", "--check-placement has been retired"),
         (&[], "--generate", "no config.json or params.json in"),
@@ -1506,7 +1505,7 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
     for (front, expected) in [
         (&["--weight-patch", absent.to_str().unwrap()][..], "without global runtime options"),
         (&["--allow-runtime-patch", absent.to_str().unwrap()], "without global runtime options"),
-        (&["--flight-recorder", placement.to_str().unwrap()], "--flight-recorder is not supported by Direct engines"),
+        (&["--flight-recorder", placement.to_str().unwrap()], "--flight-recorder and its settings have been retired"),
     ] {
         let diag_q4 = output(&[
             front,
@@ -1700,7 +1699,7 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
         (
             &["--load-threads", "4", "--nic-firmware", "absent"],
             &["--generate", "--model", q4.path(), "--kernels", "absent", "--q4-direct", "absent", "--prompt", "text"],
-            "--nic-firmware is not used by Direct engines",
+            "--nic-firmware has been retired",
         ),
         (
             &["--load-threads", "4", "--check-placement", place_s],
@@ -1740,7 +1739,7 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
         (
             &["--load-threads", "4", "--mme-firmware", "missing"],
             &["--fp8-calibrate", "--model", q3.path(), "--kernels", "absent", "--h6", "absent"],
-            "--mme-firmware is not used by Direct engines",
+            "--mme-firmware has been retired",
         ),
     ] {
         let out = output(&[front, cmd].concat());
@@ -1881,40 +1880,40 @@ fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
             (
                 &["--weight-patch", absent_s, "--flight-recorder", place_s][..],
                 &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"][..],
-                "--flight-recorder is not supported by Direct engines",
+                "--flight-recorder and its settings have been retired",
             ),
             (
                 &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"],
-                "--flight-recorder is not supported by Direct engines",
+                "--flight-recorder and its settings have been retired",
             ),
             // Standalone diagnostic Q4 (both explicit `--q4-direct` and inferred `--h6`)
             (
                 &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--q4-direct", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
-                "--flight-recorder is not supported by Direct engines",
+                "--flight-recorder and its settings have been retired",
             ),
             (
                 &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--h6", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
-                "--flight-recorder is not supported by Direct engines",
+                "--flight-recorder and its settings have been retired",
             ),
             // A routed server takes weight edits, and no other option a Direct owner does not take:
             // explicit `--g4-direct`, multi-model `--q3-direct` and an inferred single alias
             (
                 &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
-                "--flight-recorder is not supported by Direct engines",
+                "--flight-recorder and its settings have been retired",
             ),
             (
                 &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--q3-direct", "absent", "--model", &named_q3, "--model", &named_q3_b, "--kernels", "absent"],
-                "--flight-recorder is not supported by Direct engines",
+                "--flight-recorder and its settings have been retired",
             ),
             (
                 &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
-                "--flight-recorder is not supported by Direct engines",
+                "--flight-recorder and its settings have been retired",
             ),
             // Explicit routed `--g4-direct` with taps but no `--direct-nic`
             (
@@ -1959,7 +1958,7 @@ fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
             ),
             // Retired `--mme-buckets-v2` keeps its retirement diagnostic on `serve` / `--serve`
             (
-                &["--flight-recorder", place_s, "--mme-buckets-v2"],
+                &["--prompt-store", place_s, "--mme-buckets-v2"],
                 &[],
                 "--mme-buckets-v2 has been retired",
             ),
@@ -2606,7 +2605,7 @@ fn load_threads_defers_setup_validates_repeats_and_keeps_literal_values_data() {
     let refused_fr = output(&["--load-threads", "4", "--flight-recorder", path, "--vision-suite", "absent"]);
     let refused_fr_err = String::from_utf8_lossy(&refused_fr.stderr);
     assert_eq!(refused_fr.status.code(), Some(2), "{refused_fr_err}");
-    assert!(refused_fr_err.contains("--flight-recorder is not supported by Direct engines") && !dir.exists(), "{refused_fr_err}");
+    assert!(refused_fr_err.contains("--flight-recorder and its settings have been retired") && !dir.exists(), "{refused_fr_err}");
     let refused = output(&["--load-threads", "4", "--prompt-store", path, "--vision-suite", "absent"]);
     let refused_err = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(2), "{refused_err}");

@@ -9,7 +9,6 @@ import { draftHelp } from '../lib/drafts.js';
 import { DraftPick } from './drafts.js';
 import { placementOf, drafterNames, thinkingFixed } from '../lib/model.js';
 import { busyInfo, telemetryLine } from '../lib/card.js';
-import { WaterfallPanel } from './readout.js';
 import { ModelSetup } from './setup.js';
 import { contextLine } from '../lib/setup.js';
 import { uid } from '../lib/tree.js';
@@ -178,7 +177,7 @@ function visionLine(props) {
   return parts.join(' · ');
 }
 
-export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose, onAction, jobs, job, loading, online, now, engineAt, desc, props }) {
+export function CardDialog({ engine, telemetry, hello, live, onClose, onAction, jobs, job, loading, online, now, engineAt, desc, props }) {
   const guard = useRef({});
   const confirm = useRef(null);
   const dismiss = () => {
@@ -245,7 +244,6 @@ export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose,
       ${profileLines(prof).map(([k, v, title]) => html`<dt>${k}</dt><dd title=${title}>${v}</dd>`)}
       ${live.source === 'mock' ? html`<dt>source</dt><dd>mock: modelled, not measured</dd>` : null}
     </dl></div>` : null}
-    ${waterfall && (waterfall.active || (waterfall.frames && waterfall.frames.length)) ? html`<div class="card-sec"><h3>Flight recorder</h3><${WaterfallPanel} wf=${waterfall} /></div>` : null}
     </details>
   </${Dialog}>`;
 }

@@ -30,7 +30,7 @@ use crate::engine::{EngineConfig, GenParams};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
 #[cfg(test)]
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 pub mod graphs;
 pub mod insight;
@@ -1112,7 +1112,7 @@ pub(in crate::engine) mod tests {
 
     #[test]
     fn attention_projection_splits_down_then_injection_columns() {
-        use crate::synapse::ffi::SynDataType;
+        use crate::graph::DataType as SynDataType;
 
         let spec = spec_35b();
         let hc = spec.qwen4.as_ref().unwrap();

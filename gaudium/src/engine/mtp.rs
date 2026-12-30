@@ -128,7 +128,7 @@ fn dv_map(gb: &mut GraphBuilder, li: TensorId, dims: &[u64], name: &str, nvd: u6
         format!("{name}_dvmap"),
         &[tab, flat],
         &[o2],
-        crate::synapse::ops::as_param_bytes(&crate::synapse::ops::GatherParams { axis: 1 }),
+        crate::graph::ops::as_param_bytes(&crate::graph::ops::GatherParams { axis: 1 }),
     );
     let out = gb.add_persistent_tensor(name, SynDataType::Int32, dims);
     gb.op_reshape(format!("{name}_rs_out"), o2, out);

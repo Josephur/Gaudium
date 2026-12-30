@@ -2172,7 +2172,7 @@ fn append_q4_spec_trunk_verify_slots_inner(
 mod tests {
     use super::super::tests::spec_35b;
     use super::*;
-    use crate::synapse::graph::{GraphBuilder, TensorView};
+    use crate::graph::{GraphBuilder, TensorView};
     use std::collections::BTreeMap;
 
     const LMAX: u64 = 4096;

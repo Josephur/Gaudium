@@ -1,4 +1,4 @@
-//! Gaudium card-access crate: Synapse runtime, MME/NIC firmware sidecars, live telemetry.
+//! Card access beside the G2CFirm SDK: the NIC cores, live telemetry, and the checks before a card is opened.
 #![allow(dead_code)]
 
 pub use gaudium_base::{
@@ -9,6 +9,5 @@ pub use gaudium_base::{
 
 pub mod live_profile;
 pub mod live_report;
-pub mod mme;
 pub mod nic;
 pub mod synapse;

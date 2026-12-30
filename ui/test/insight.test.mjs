@@ -44,7 +44,7 @@ test('a model loaded without a feature the server runs for others says why, and 
     },
     options_off: [
       { flag: '--observatory', why: '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models' },
-      { flag: '--flight-recorder-nic', why: '--flight-recorder-nic uses ARC 47, reserved for inter-card exchanges on 4-card models' },
+      { flag: '--direct-nic', why: '--direct-nic uses ARC 47, reserved for inter-card exchanges on 4-card models' },
     ],
   };
   assert.equal(observatoryUnavailable(multi), '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models');
