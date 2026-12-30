@@ -240,11 +240,9 @@ test('the fresh canvas takes the pointer, and a drag begun on the old one is ove
   p.draw();
   send(old, 'pointerup', 1, 450);
   assert.deepEqual(p.picked, [], 'the old canvas is deaf');
-  let picked = false;
-  for (let x = 0; x < 900 && !picked; x += 10) {
-    send(p.shown, 'pointerdown', 2, x);
-    send(p.shown, 'pointerup', 2, x);
-    picked = p.picked.length > 0;
-  }
-  assert.ok(picked, 'one finger is one finger again');
+  send(p.shown, 'pointerup', 1, 450);
+  assert.deepEqual(p.picked, [], 'the fresh canvas did not receive the press');
+  send(p.shown, 'pointerdown', 1, 450);
+  send(p.shown, 'pointerup', 1, 450);
+  assert.equal(p.picked.length, 1, 'a new press at the same spot selects a layer');
 });

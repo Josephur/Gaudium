@@ -300,7 +300,7 @@ export function stage(pick, notify) {
       schedule();
     },{ signal });
     canvas.addEventListener('pointerup',e => {
-      pointers.delete(e.pointerId);
+      if (!pointers.delete(e.pointerId)) return;
       if (dragged || !cam || !scene || pointers.size) return;
       const r = canvas.getBoundingClientRect();
       const id = hit(scene.blocks,cam,e.clientX-r.left,e.clientY-r.top);
