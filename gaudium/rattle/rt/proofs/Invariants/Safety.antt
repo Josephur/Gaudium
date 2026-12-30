@@ -2,8 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod Safety ⦃this_target : ThisTarget⦄ where
 from Rattle.gaudium_rt.crate.given use
     safety-circuit_breaker-first_bad-given,
+    safety-draft_tokens-cover-given,
+    safety-draft_tokens-mark-given,
+    safety-draft_tokens-widest-given,
     safety-prefix_park-victim-given
-from RattleGenerated.Prelude use Some, length, ℕ, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌*◌, ◌/◌, ◌%◌, ◌⊎◌
+from RattleGenerated.Prelude use Some, false, length, true, ℕ, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌*◌, ◌/◌, ◌%◌, ◌⊎◌
 from native.List use get_elem?
 
 abbrev pub safety-prefix_park-victim {𝓁} : safety-prefix_park-victim-given {𝓁, _}
@@ -19,4 +22,34 @@ abbrev pub safety-circuit_breaker-first_bad {𝓁} : safety-circuit_breaker-firs
 safety-circuit_breaker-first_bad = record {
   loop-i = λ now. (now.i ≤ length now.row.now) ×
     ((at : ℕ) → (bits : ℕ) → at < now.i → get_elem? now.row.now at ≡ Some bits → (bits / 128) % 256 < 255);
+}
+
+-- No width before this turn's is wider, and the widest is no wider than a bound of all of them.
+abbrev pub safety-draft_tokens-widest {𝓁} : safety-draft_tokens-widest-given {𝓁, _}
+safety-draft_tokens-widest = record {
+  loop-i = λ now. (now.i ≤ length now.loaded.now) ×
+    ((at : ℕ) → (k : ℕ) → at < now.i → get_elem? now.loaded.now at ≡ Some k → k ≤ now.most) ×
+    ((most : ℕ) → ((at : ℕ) → (k : ℕ) → get_elem? now.loaded.now at ≡ Some k → k ≤ most) → now.most ≤ most);
+}
+
+-- The best so far is a loaded width with room, and no narrower one with room came before this turn's.
+abbrev pub safety-draft_tokens-cover {𝓁} : safety-draft_tokens-cover-given {𝓁, _}
+safety-draft_tokens-cover = record {
+  loop-i = λ now. (now.i ≤ length now.loaded.now) ×
+    (now.best.found ≡ true → (get_elem? now.loaded.now now.best.at ≡ Some now.best.width) × (now.n ≤ now.best.width)) ×
+    (now.best.found ≡ true → (at : ℕ) → (k : ℕ) → at < now.i → get_elem? now.loaded.now at ≡ Some k → now.n ≤ k → now.best.width ≤ k) ×
+    (now.best.found ≡ false → (at : ℕ) → (k : ℕ) → at < now.i → get_elem? now.loaded.now at ≡ Some k → k < now.n);
+}
+
+-- Every mark before this turn's says whether its width serves the wish. (`out.old` is what the slice holds now.)
+abbrev pub safety-draft_tokens-mark {𝓁} : safety-draft_tokens-mark-given {𝓁, _}
+safety-draft_tokens-mark = record {
+  loop-i = λ now. (at : ℕ) → (k : ℕ) → (runs : _) → at < now.i →
+    get_elem? now.loaded.now at ≡ Some k → get_elem? now.out.old at ≡ Some runs →
+    (now.kind ≡ 0 → runs ≡ true) ×
+    (now.kind ≡ 1 → runs ≡ false) ×
+    (now.kind ≡ 2 → runs ≡ true → k ≡ now.cover) ×
+    (now.kind ≡ 3 → runs ≡ true → (k ≡ now.cover) ⊎ (k < now.n)) ×
+    (2 ≤ now.kind → now.kind ≤ 3 → k ≡ now.cover → runs ≡ true) ×
+    (now.kind ≡ 3 → k < now.n → runs ≡ true);
 }
