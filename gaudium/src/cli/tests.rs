@@ -2183,7 +2183,7 @@ fn the_own_card_lock_is_no_option_of_an_engine() {
         assert_eq!(args, ["gaudium", "--serve"]);
         assert!(front.own_card() && front.standalone() && front.routed() && front.load_only());
     }
-    let (_, other) = front(&["gaudium", lock, "--busy-wait", "5", "--serve"]);
+    let (_, other) = front(&["gaudium", lock, "--flight-recorder", "absent", "--serve"]);
     assert!(other.own_card() && !other.standalone() && !other.routed() && !other.load_only());
     let (args, plain) = front(&["gaudium", "--generate", lock]);
     assert!(!plain.own_card() && args.len() == 3);
