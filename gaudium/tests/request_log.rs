@@ -122,6 +122,7 @@ const FAULTS: &[(&str, &str, usize, &str)] = &[
     ("src/engine/direct_close.rs", "owner_ended", 1, "the owner of the card ended"),
     ("src/engine/direct_close.rs", "route_refused", 1, "a refused route word"),
     ("src/engine/direct_experts/reports.rs", "look_within", 2, "an engine owes its report, before the close"),
+    ("src/engine/direct_left.rs", "there", 1, "a failed worker's exit status when reaped"),
     ("src/engine/host_tier.rs", "tell_damaged", 1, "a saved prompt changed in host memory"),
     ("src/engine/insight/direct/lanes.rs", "stop", 1, "the readers stopped"),
     ("src/engine/insight/direct/lanes.rs", "told", 1, "the observatory stopped"),
