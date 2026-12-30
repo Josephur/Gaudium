@@ -61,6 +61,8 @@ pub const DIRECT_NIC_FIRMWARE: &str =
     "--nic-firmware is not used by Direct engines: stage a profile and pass --direct-nic <dir> (or --q4-direct-nic <dir> for Qwen4) for --context-radar, --mind-reader and --observatory; --steer needs no firmware";
 pub const DIRECT_MME_FIRMWARE: &str =
     "--mme-firmware is not used by Direct engines: set SCAL_CFG_OVERRIDE_PATH / HABANA_SCAL_BIN_PATH or GAUDIUM_DIRECT_ROUTED_PROFILE for routed-expert MME images, --q4-direct-nic <dir> for Qwen4 readers, and --direct-nic <dir> for stock-MME readers (see docs/g2cfirm.md)";
+pub const DIRECT_FLIGHT_RECORDER: &str =
+    "--flight-recorder is not supported by Direct engines: only the legacy Synapse device starts the host flight recorder (#1133). Omit --flight-recorder (and --flight-recorder-sleep-us / --flight-recorder-mib); tools/flight_recorder.py continues to read existing trace files";
 pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
     "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
 pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =
@@ -389,6 +391,9 @@ pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static
     }
     if front.has_mme_firmware() {
         return Some(DIRECT_MME_FIRMWARE);
+    }
+    if front.has_flight_recorder() {
+        return Some(DIRECT_FLIGHT_RECORDER);
     }
     if !serve && front.has_park() {
         return Some(DIRECT_PREFIX_PARK_SERVE_ONLY);

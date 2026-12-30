@@ -270,6 +270,7 @@ pub(super) fn run_fp8_calibrate_with(
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
     };
+    turn.front().check_mode("--fp8-calibrate", true);
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
     let q3_direct = selected.target.engine == DirectEngine::Qwen3;
     let source = (q3_direct && check.is_none())
@@ -416,6 +417,7 @@ pub(super) fn run_kv_calibrate(args: &[String], turn: &mut super::turn::Turn) ->
         i += 1;
     }
     turn.command()?;
+    turn.front().check_mode("--kv-calibrate", true);
     Err("Direct K/V scale calibration and reload are pending (#785). No scale table was written".into())
 }
 
@@ -911,6 +913,9 @@ pub(super) fn run_embed_with(
         None if mock_engine => PathBuf::new(),
         None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".into()),
     };
+    if task {
+        turn.front().check_mode("--embed", live);
+    }
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;

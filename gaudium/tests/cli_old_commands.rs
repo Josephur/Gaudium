@@ -260,10 +260,12 @@ fn front_options_behave_consistently_across_one_and_several_models() {
 
     // `run` with no family selector and a missing checkpoint hits the named front refusal before
     // `ModelText::open`.
+    let missing_rec = f.0.join("missing-run-fr.bin");
     for (front, expected) in [
         (&["--prefix-park-gb", "1"][..], "--prefix-park-gb"),
         (&["--nic-firmware", "missing"][..], "--nic-firmware"),
         (&["--mme-firmware", "missing"][..], "GAUDIUM_DIRECT_ROUTED_PROFILE"),
+        (&["--flight-recorder", s(&missing_rec)][..], "--flight-recorder is not supported by Direct engines"),
     ] {
         let mut args = front.to_vec();
         args.extend_from_slice(&[
@@ -281,17 +283,75 @@ fn front_options_behave_consistently_across_one_and_several_models() {
             "run missing-checkpoint {front:?}: expected named refusal before checkpoint read, got: {said}"
         );
     }
+    assert!(!missing_rec.exists(), "missing-checkpoint run must not create flight-recorder file");
 
-    // `--flight-recorder` is refused consistently on BOTH 1-model and 2-model `--serve`
-    // (never silently ignored on 2 models).
+    // #1133: `--flight-recorder` (with or without sleep/mib knobs) is refused by name on 1-model
+    // and 2-model `--serve`, `serve`, `--generate`, `run`, `--embed`, `--fp8-calibrate`, and
+    // `--vision-suite`, before global setup creates any recording file or opens any card.
     let rec = f.0.join("fr.bin");
-    for (label, mode) in [("fr-serve-1", &serve_one[..]), ("fr-serve-2", &serve_two[..])] {
-        let mut args = vec!["--flight-recorder", s(&rec)];
+    for (label, front, mode) in [
+        ("fr-serve-1", &["--flight-recorder", s(&rec)][..], &serve_one[..]),
+        ("fr-serve-2", &["--flight-recorder", s(&rec)], &serve_two[..]),
+        ("fr-serve-sub-1", &["--flight-recorder", s(&rec)], &serve_sub_one[..]),
+        ("fr-gen", &["--flight-recorder", s(&rec)], &gen[..]),
+        ("fr-run", &["--flight-recorder", s(&rec)], &run_sub[..]),
+        (
+            "fr-knobs-serve-1",
+            &["--flight-recorder", s(&rec), "--flight-recorder-sleep-us", "0", "--flight-recorder-mib", "16"],
+            &serve_one[..],
+        ),
+        (
+            "fr-knobs-run",
+            &["--flight-recorder", s(&rec), "--flight-recorder-sleep-us", "0", "--flight-recorder-mib", "16"],
+            &run_sub[..],
+        ),
+        (
+            "fr-embed",
+            &["--flight-recorder", s(&rec)],
+            &["--embed", "--model", s(&m1), "--prompt", "hello"][..],
+        ),
+        (
+            "fr-fp8-cal",
+            &["--flight-recorder", s(&rec)],
+            &["--fp8-calibrate", "--model", s(&m1)][..],
+        ),
+        (
+            "fr-vision-suite",
+            &["--flight-recorder", s(&rec)],
+            &["--vision-suite", "missing.json"][..],
+        ),
+    ] {
+        let mut args = front.to_vec();
         args.extend_from_slice(mode);
         let said = f.stderr(&args);
         assert!(
+            said.contains("--flight-recorder is not supported by Direct engines")
+                && said.contains("#1133")
+                && said.contains("tools/flight_recorder.py"),
+            "{label}: expected named #1133 --flight-recorder refusal, got: {said}"
+        );
+        assert!(!rec.exists(), "{label}: must not create recording file");
+        assert!(
             !said.contains("HBM size") && !said.contains("missing-card-control") && !said.contains("not-the-real-h6"),
             "{label}: --flight-recorder must be refused before opening card or H6, got: {said}"
+        );
+    }
+
+    // `--flight-recorder-nic` without `--flight-recorder` stays distinct from the #1133 host-recorder refusal.
+    let nic_said = f.stderr(&["--flight-recorder-nic", "--generate", "--model", s(&m1), "--prompt-ids", "1", "--max-new", "1"]);
+    assert!(
+        !nic_said.contains("#1133"),
+        "--flight-recorder-nic alone must not hit #1133 host-recorder refusal: {nic_said}"
+    );
+
+    // Paired recorder knobs without `--flight-recorder` still report their missing flag cleanly.
+    for knob in [["--flight-recorder-sleep-us", "0"], ["--flight-recorder-mib", "16"]] {
+        let mut args = knob.to_vec();
+        args.extend_from_slice(&gen);
+        let said = f.stderr(&args);
+        assert!(
+            said.contains("--flight-recorder <file>"),
+            "{knob:?}: expected paired flag error, got: {said}"
         );
     }
 }

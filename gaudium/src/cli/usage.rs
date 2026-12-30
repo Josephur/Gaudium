@@ -278,7 +278,7 @@ pub(super) fn print_operator_reference() {
          \x20                                           (GAUDIUM_CHILD_PROGRAM) before it starts a worker\n\
          \n\
          Options for every mode (first, before the mode, in any order:\n\
-         gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):\n\
+         gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):\n\
          \x20 --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or\n\
          \x20                       --generate, which print a notice and do not start that layer;\n\
          \x20                       still applies to --doctor and card self-tests). Starts the\n\
@@ -328,40 +328,29 @@ pub(super) fn print_operator_reference() {
          \x20                       drains, transfer-ring drops and MoE expert-slot waits always\n\
          \x20                       block\n\
          \x20 --flight-recorder <file>\n\
-         \x20                       Diagnostic, opt-in (default: off). While the card is open, one\n\
-         \x20                       engine thread maps the compute sync manager's objects read-only\n\
-         \x20                       and writes every change of the runtime's launch counters (the\n\
-         \x20                       per-engine signals of each launch, completion slots, launch\n\
-         \x20                       counters) to a ring in <file>, a file-backed mapping that\n\
-         \x20                       survives a kill, a crash or a hang. It never writes to the\n\
-         \x20                       device and makes no runtime call; tokens and speed stay as they\n\
-         \x20                       are. The header says whether it stopped in order. A later\n\
-         \x20                       device open in the same process (a server loading again)\n\
-         \x20                       continues the same file and ring. With --vision-suite each\n\
-         \x20                       row's process records to flight-recorder.bin in its row\n\
-         \x20                       directory instead.\n\
-         \x20                       Read the file with tools/flight_recorder.py (see\n\
-         \x20                       docs/flight-recorder.md)\n\
+         \x20                       Legacy Synapse device diagnostic, refused on Direct text starts\n\
+         \x20                       (#1133). Only the legacy Synapse device starts this host\n\
+         \x20                       recorder thread; Direct engines do not. Omit it on Direct\n\
+         \x20                       --serve, --generate, --embed, calibration and --vision-suite.\n\
+         \x20                       Existing recordings can still be read with\n\
+         \x20                       tools/flight_recorder.py (see docs/flight-recorder.md)\n\
          \x20 --flight-recorder-sleep-us <N>\n\
-         \x20                       Microseconds the recorder sleeps between polling passes\n\
-         \x20                       (default: 200; 0 polls without a pause and keeps one host core\n\
-         \x20                       busy; at most 1000000)\n\
+         \x20                       Legacy Synapse option paired with --flight-recorder <file>;\n\
+         \x20                       refused on Direct starts (#1133). Microseconds between polling\n\
+         \x20                       passes (default: 200; 0 polls without a pause; at most 1000000)\n\
          \x20 --flight-recorder-mib <N>\n\
-         \x20                       Size of the record ring in MiB, 16 bytes per record (default:\n\
-         \x20                       256; from 1 to 16384); the oldest records are overwritten. The\n\
-         \x20                       file's whole size is reserved on disk at the start; without the\n\
-         \x20                       room the recorder stays off and the engine runs on\n\
+         \x20                       Legacy Synapse option paired with --flight-recorder <file>;\n\
+         \x20                       refused on Direct starts (#1133). Size of the record ring in\n\
+         \x20                       MiB, 16 bytes per record (default: 256; from 1 to 16384)\n\
          \x20 --flight-recorder-nic Opt-in (default: off; needs --nic-firmware, which no Direct\n\
-         \x20                       start takes yet: use --flight-recorder). NIC core ARC 47\n\
-         \x20                       follows the counters of the compute sync manager's 16 signal\n\
-         \x20                       sets about every 3 us (it only reads them) and keeps one record\n\
-         \x20                       per launch: start, last progress, reset, the highest MME / TPC /\n\
-         \x20                       EDMA counts and a time every 64 MME signals. The engine reads the\n\
-         \x20                       records every 5 ms into the launch waterfall, which the Web UI\n\
-         \x20                       draws and GET /gaudium/waterfall serves. Without it,\n\
-         \x20                       --flight-recorder <file> feeds the same waterfall from the host's\n\
-         \x20                       own reads (coarser). Tokens and speed stay as they are\n\
-         \x20                       (docs/flight-recorder.md)\n\
+         \x20                       start takes: #1127). NIC core ARC 47 follows the counters of\n\
+         \x20                       the compute sync manager's 16 signal sets about every 3 us\n\
+         \x20                       (it only reads them) and keeps one record per launch: start,\n\
+         \x20                       last progress, reset, the highest MME / TPC / EDMA counts and\n\
+         \x20                       a time every 64 MME signals. The legacy Synapse device read\n\
+         \x20                       those records into the launch waterfall (GET /gaudium/waterfall).\n\
+         \x20                       Direct engines do not start either recorder (#1127, #1133;\n\
+         \x20                       docs/flight-recorder.md)\n\
          \x20 --check-placement <dir>\n\
          \x20                       Retired. Direct engines compile no Synapse graph recipes and\n\
          \x20                       validate Direct memory layout automatically before device open\n\

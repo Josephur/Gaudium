@@ -1,13 +1,14 @@
 # Flight recorder (`--flight-recorder`)
 
-> **Not available now.** The recorder read the counters of the graph engines' launches, which are removed. A
-> start with `--flight-recorder` or `--flight-recorder-nic` and one model is refused
-> ([#1133](https://github.com/Josephur/Gaudium/issues/1133), [#1127](https://github.com/Josephur/Gaudium/issues/1127)).
-> A server with several models takes the option but records nothing
-> ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). `tools/flight_recorder.py` still reads old
-> files. [Rapid](rapid.md) measures the steps of a Direct engine. The text below describes the recorder as it was built.
+> **Not available now (#1133).** The host recorder read the counters of the graph engines' launches,
+> which are removed. Direct `--serve`, `serve`, `--generate`, `run`, `--embed`, `--fp8-calibrate`,
+> `--kv-calibrate` and `--vision-suite` starts (one model or several) refuse `--flight-recorder`
+> (and `--flight-recorder-sleep-us` / `--flight-recorder-mib`) by name before opening the card.
+> `--flight-recorder-nic` is also refused ([#1127](https://github.com/Josephur/Gaudium/issues/1127)).
+> `tools/flight_recorder.py` still reads old files. [Rapid](rapid.md) measures the steps of a Direct
+> engine. The text below describes the recorder as it was built.
 
-An opt-in diagnostic that records the card's progress **inside** each launch: which engine
+An opt-in diagnostic for legacy Synapse device sessions that records the card's progress **inside** each launch: which engine
 classes are signalling, how far a launch has got, and the gaps between launches. It is off by
 default and is meant for diagnosis, not for serving: where a decode step's time goes per layer
 group without a profiling build, a census of every launch (the short ones included), and, after a
@@ -122,11 +123,11 @@ progress bar through the layers). `GET /gaudium/waterfall[?since=N]` serves the 
 the event stream `/gaudium/events` sends new ones as `{"type":"waterfall",...}` events, and the card
 dialog and the live readout draw them. Two sources fill it, both opt-in:
 
-- **The host recorder** (`--flight-recorder <file>`): its thread already reads the first MME, TPC and EDMA
+- **The host recorder** (`--flight-recorder <file>`, legacy Synapse device only, refused on Direct text starts: #1133): its thread already reads the first MME, TPC and EDMA
   counter of each of the 16 signal sets; every pass steps each set through the verified machine
   `fw_sm3_step` and frames a launch when it ends. Resolution is the recorder's pass time (about 0.2 ms with
   the default sleep).
-- **A NIC core** (`--flight-recorder-nic`, needs `--nic-firmware`, `docs/nic-cores.md`, which no Direct start takes yet: #1127): the core with ARC
+- **A NIC core** (`--flight-recorder-nic`, needs `--nic-firmware`, `docs/nic-cores.md`, which no Direct start takes: #1127): the core with ARC
   number 47 reads the same 48 counters itself, a pass about every 3 us, runs the same machine in its
   firmware, and keeps one 32-word record per launch (its newest 128 in its own data memory). The engine
   asks for the new records every 5 ms; a record the core overwrote before the engine read it is counted as

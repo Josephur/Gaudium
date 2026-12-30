@@ -502,7 +502,7 @@ Usage:
                                             (GAUDIUM_CHILD_PROGRAM) before it starts a worker
 
 Options for every mode (first, before the mode, in any order:
-gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
+gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
   --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or
                         --generate, which print a notice and do not start that layer;
                         still applies to --doctor and card self-tests). Starts the
@@ -552,40 +552,29 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         drains, transfer-ring drops and MoE expert-slot waits always
                         block
   --flight-recorder <file>
-                        Diagnostic, opt-in (default: off). While the card is open, one
-                        engine thread maps the compute sync manager's objects read-only
-                        and writes every change of the runtime's launch counters (the
-                        per-engine signals of each launch, completion slots, launch
-                        counters) to a ring in <file>, a file-backed mapping that
-                        survives a kill, a crash or a hang. It never writes to the
-                        device and makes no runtime call; tokens and speed stay as they
-                        are. The header says whether it stopped in order. A later
-                        device open in the same process (a server loading again)
-                        continues the same file and ring. With --vision-suite each
-                        row's process records to flight-recorder.bin in its row
-                        directory instead.
-                        Read the file with tools/flight_recorder.py (see
-                        docs/flight-recorder.md)
+                        Legacy Synapse device diagnostic, refused on Direct text starts
+                        (#1133). Only the legacy Synapse device starts this host
+                        recorder thread; Direct engines do not. Omit it on Direct
+                        --serve, --generate, --embed, calibration and --vision-suite.
+                        Existing recordings can still be read with
+                        tools/flight_recorder.py (see docs/flight-recorder.md)
   --flight-recorder-sleep-us <N>
-                        Microseconds the recorder sleeps between polling passes
-                        (default: 200; 0 polls without a pause and keeps one host core
-                        busy; at most 1000000)
+                        Legacy Synapse option paired with --flight-recorder <file>;
+                        refused on Direct starts (#1133). Microseconds between polling
+                        passes (default: 200; 0 polls without a pause; at most 1000000)
   --flight-recorder-mib <N>
-                        Size of the record ring in MiB, 16 bytes per record (default:
-                        256; from 1 to 16384); the oldest records are overwritten. The
-                        file's whole size is reserved on disk at the start; without the
-                        room the recorder stays off and the engine runs on
+                        Legacy Synapse option paired with --flight-recorder <file>;
+                        refused on Direct starts (#1133). Size of the record ring in
+                        MiB, 16 bytes per record (default: 256; from 1 to 16384)
   --flight-recorder-nic Opt-in (default: off; needs --nic-firmware, which no Direct
-                        start takes yet: use --flight-recorder). NIC core ARC 47
-                        follows the counters of the compute sync manager's 16 signal
-                        sets about every 3 us (it only reads them) and keeps one record
-                        per launch: start, last progress, reset, the highest MME / TPC /
-                        EDMA counts and a time every 64 MME signals. The engine reads the
-                        records every 5 ms into the launch waterfall, which the Web UI
-                        draws and GET /gaudium/waterfall serves. Without it,
-                        --flight-recorder <file> feeds the same waterfall from the host's
-                        own reads (coarser). Tokens and speed stay as they are
-                        (docs/flight-recorder.md)
+                        start takes: #1127). NIC core ARC 47 follows the counters of
+                        the compute sync manager's 16 signal sets about every 3 us
+                        (it only reads them) and keeps one record per launch: start,
+                        last progress, reset, the highest MME / TPC / EDMA counts and
+                        a time every 64 MME signals. The legacy Synapse device read
+                        those records into the launch waterfall (GET /gaudium/waterfall).
+                        Direct engines do not start either recorder (#1127, #1133;
+                        docs/flight-recorder.md)
   --check-placement <dir>
                         Retired. Direct engines compile no Synapse graph recipes and
                         validate Direct memory layout automatically before device open
