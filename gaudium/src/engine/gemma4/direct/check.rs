@@ -497,10 +497,15 @@ fn trace(res: &mut Resident, lease: &Lease, progs: &[(PreparedDag, Vec<String>)]
         ("two tiles, sliding layers", (Probe::Pair(2), None)),
         ("two tiles, global front beside sliding layer", (Probe::Pair(front), None)),
         ("two tiles, global tail beside its front", (Probe::Pair(front + 1), None)),
-        ("tile run of 3 chunks", (Probe::Run(3), None)),
+        ("tile run of 1 chunk", (Probe::Run(1), None)),
+        ("tile run of 4 chunks", (Probe::Run(4), None)),
         ("step first program", (Probe::Step(0), None)),
         ("step last program", (Probe::Step(last), None)),
     ];
+    // Every key of the first chunks is visible from here, as to most tiles of a long prompt.
+    if let Err(e) = res.inputs(&[], (res.layout.chunks() - 1) * CHUNK) {
+        println!("[g4-direct-trace] no inputs: {e}");
+    }
     for (what, (probe, labels)) in runs {
         match res.trace(&probe, lease) {
             Ok((split, steps)) => {
