@@ -134,8 +134,8 @@ a worker that needs longer is then killed. If the log says that the worker still
 end, look at that process before you start the server again: until it has left, a new one cannot open the
 card.
 
-**After a fault signal** (SIGILL, SIGTRAP, SIGABRT: a processor instruction that is not there, `abort()`, a panic of
-Rattle code, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
+**After a fault signal** (SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE: a processor instruction that is not there, `abort()`, a
+panic of Rattle code, a mapped file that became shorter, a division by zero in code below Rust, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
 server stops as above, and requests under way are cut. This holds for every build for Linux on x86-64.
 
 | Code | Meaning | May it be started again by itself? |

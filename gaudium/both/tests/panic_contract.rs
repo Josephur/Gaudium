@@ -58,6 +58,8 @@ unsafe extern "C" {
         arg: *mut std::ffi::c_void,
     ) -> i32;
     fn pause() -> i32;
+    /// C's `div_t`, whose two integers come back in one register.
+    fn div(number: i32, by: i32) -> u64;
 }
 
 const SYS_TGKILL: std::ffi::c_long = 234;
@@ -95,7 +97,7 @@ fn send_tgkill(tid: i32, sig: i32) {
 extern "C" fn foreign_handler(_: i32) {}
 
 fn take_the_handlers() {
-    for sig in [1, 3, 4, 5, 6, 15] {
+    for sig in [1, 3, 4, 5, 6, 7, 8, 15] {
         // SAFETY: test-only no-op handler, immediately replaced by `signals::reassert`.
         unsafe {
             let handler = std::mem::transmute::<extern "C" fn(i32), usize>(foreign_handler);
@@ -238,6 +240,24 @@ fn trigger_panic(kind: &str) -> ! {
         "abort" => {
             // SAFETY: intentionally exercises C `abort()` -> SIGABRT.
             unsafe { abort() }
+        }
+        "divide" => {
+            // SAFETY: raises SIGFPE in the C library.
+            std::hint::black_box(unsafe { div(std::hint::black_box(7), std::hint::black_box(0)) });
+            unreachable!()
+        }
+        "cut-file" => {
+            let path = std::env::temp_dir().join(format!("gaudium-cut-{}", std::process::id()));
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            file.set_len(4096).unwrap();
+            // SAFETY: a shared read-only mapping of a file of one page, which is still mapped when it is read.
+            let at = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, file.as_raw_fd(), 0) } as *const u8;
+            file.set_len(0).unwrap();
+            eprintln!("the fault is at {:#018x}", at as usize + 100);
+            // SAFETY: raises SIGBUS, since the page is no longer in the file.
+            unsafe { at.add(100).read_volatile() };
+            unreachable!()
         }
         other => panic!("unknown panic kind: {other}"),
     }
@@ -1555,6 +1575,8 @@ fn test_worker_thread_panics() {
         ("overflow", "overflow", "SIGILL"),
         ("stack", "SIGTRAP", "SIGTRAP"),
         ("abort", "SIGABRT", "SIGABRT"),
+        ("divide", ", at address 0x", "SIGFPE"),
+        ("cut-file", "SIGBUS: ", "SIGBUS"),
     ] {
         let dir = CaseDir::new(kind);
         let (code, err, took) = run_case("direct-owner", kind, dir.path());
@@ -1562,6 +1584,9 @@ fn test_worker_thread_panics() {
         assert!(err.contains(expect_msg), "{kind}: missing {expect_msg:?} in:\n{err}");
         assert!(err.contains(expect_sig), "{kind}: missing {expect_sig:?} in:\n{err}");
         assert!(err.contains("went well"), "{kind}: missing orderly verdict in:\n{err}");
+        if let Some(at) = err.lines().find_map(|l| l.strip_prefix("the fault is at ")) {
+            assert!(err.contains(&format!(", at address {at})")), "{kind}: {err}");
+        }
         assert_clean_card_trace(kind, dir.path());
         println!("  ok worker-thread {kind} (code {EXIT_CODE}, {took:?})");
     }
@@ -2069,6 +2094,8 @@ fn test_external_signals() {
         ("ext-ignored-quit", 3, 0, "hit=None outside=1 asked=false"),
         ("ext-ill", 4, EXIT_CODE, "hit=Some((4, false)) outside=0 asked=true"),
         ("ext-ill-pid", 4, EXIT_CODE, "hit=Some((4, false)) outside=0 asked=true"),
+        ("ext-bus", 7, EXIT_CODE, "hit=Some((7, false)) outside=0 asked=true"),
+        ("ext-fpe", 8, EXIT_CODE, "hit=Some((8, false)) outside=0 asked=true"),
         ("ext-term-during-panic", 15, EXIT_NOT_IN_ORDER, "outside=1"),
     ] {
         let dir = CaseDir::new(kind);
@@ -2123,7 +2150,8 @@ fn test_external_signals() {
         };
         let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
         assert_eq!(status.code(), Some(expect_code), "{kind}: {status}\n{err}");
-        if kind == "ext-ill" || kind == "ext-ill-pid" {
+        if expect_status.starts_with("hit=Some") {
+            assert!(!err.contains(", at address"), "{kind}: the sender is no address:\n{err}");
             assert!(
                 err.contains("(from outside)") && !err.contains("That thread stays parked"),
                 "{kind}: expected outside signal diagnostic without parked claim:\n{err}"
