@@ -92,13 +92,6 @@ pub fn kv_v_scale_row_bytes(heads: u64, width: u64, group_size: u64, scale_bytes
     }
 }
 
-/// Whether every K/V cache buffer of dtype `d` shares one uniform row width (so a single-width
-/// layout such as prefix parking can cover every buffer safely).
-#[inline]
-pub fn kv_uniform_row_layout(d: KvDtype) -> bool {
-    (!(kv_is_k8v4(d)))
-}
-
 /// The dtype of one attention cache. Only a cache whose graphs have the FP8 attention kernels and
 /// a scale table (`fp8_reader`: today the trunk's) takes the configured dtype; every other one (an
 /// MTP head's own cache) is read by BF16 graphs and stays BF16.
@@ -140,19 +133,6 @@ pub fn kv_vperm_rows(d: KvDtype) -> u64 {
     }
 }
 
-/// Reference, written plainly from the kernels and not tuned: the rows of one block of the attention
-/// kernels' V-row permutation. `VPERM` (every BF16-P kernel that writes or reads V, including k8v4)
-/// keeps a row inside its 128-row block, `VPERM8` (`attn_prep_gaudi2.c`, `kv_commit_gaudi2.c`)
-/// inside its 256-row block. Only a kernel change moves these numbers.
-#[inline]
-pub fn kv_kernel_vperm_block(d: KvDtype) -> u64 {
-    match d {
-        KvDtype::KvBf16 => 128_u64,
-        KvDtype::KvFp8 => 256_u64,
-        KvDtype::KvK8v4 => 128_u64,
-    }
-}
-
 /// Whether a prefill tile whose form asks for the half-width core (`asked`: BF16 scores and the
 /// core's own V relayout of a BF16 cache) builds it on a cache of dtype `d`. The core reads BF16
 /// caches only, so a tile on an FP8 or k8v4 cache builds the full-width core instead.
@@ -183,13 +163,6 @@ pub fn kv8_shape_ok(head_dim: u64, nkv: u64, row: u64, slots: u64) -> bool {
     ((((head_dim) == (row))) && (((((nkv) > (0_u64))) && (((nkv) <= (slots))))))
 }
 
-/// A calibration lists the V maxima of `listed` kv heads for a layer whose model has `nkv`: the
-/// table is the model's when they are the same count.
-#[inline]
-pub fn kv8_table_heads_ok(listed: u64, nkv: u64) -> bool {
-    ((listed) == (nkv))
-}
-
 /// The multiplier exponent for a tensor whose largest magnitude has exponent field `a`: the largest
 /// e with a + e <= top - margin, and at most `cap` (a tensor measured as all zero, or tiny, is not
 /// blown up past it).
@@ -205,75 +178,6 @@ pub fn kv8_min4(a: u64, b: u64, c: u64, d: u64) -> u64 {
     ((a).min(b)).min((c).min(d))
 }
 
-/// What a decode step reads the trunk's cache with: the non-speculative step (`KdPlain`), the
-/// chain verify of a drafter's drafts (`KdChain`), a draft-tree verify (`KdTree`), or a form that
-/// has not run on FP8 K/V (`KdOther`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvDecode {
-    KdPlain,
-    KdChain,
-    KdTree,
-    KdOther,
-}
-
-/// Whether a decode form may run on FP8 K/V. The non-speculative form is the exactness reference
-/// of every speculative one and always may. A speculative form may once it has run token-identical
-/// to that reference on the card (text and images): today the chain verify. The rest are refused
-/// with FP8 K/V until they have.
-#[inline]
-pub fn kv8_decode_ok(f: KvDecode) -> bool {
-    match f {
-        KvDecode::KdPlain => true,
-        KvDecode::KdChain => true,
-        KvDecode::KdTree => false,
-        KvDecode::KdOther => false,
-    }
-}
-
-/// Whether a model's family has run FP8 K/V on the card: the dense hybrids (DeltaNet layers
-/// between the full-attention ones, no routed experts). A policy, like `kv8_decode_ok`: a family
-/// joins once its FP8-K/V K=0 and its drafters have run on the card.
-#[inline]
-pub fn kv8_family_ok(moe: bool, n_linear: u64) -> bool {
-    (((!(moe))) && (((n_linear) > (0_u64))))
-}
-
-/// Why a load configured for FP8 K/V is refused, or `KrNone` when it takes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kv8Refusal {
-    KrNone,
-    KrCalibration,
-    KrFamily,
-    KrShape,
-    KrDecode,
-}
-
-#[inline]
-pub fn kv8_refusal(calibrating: bool, family: bool, shape: bool, decode: bool) -> Kv8Refusal {
-    match calibrating {
-        true => Kv8Refusal::KrCalibration,
-        false => match family {
-        false => Kv8Refusal::KrFamily,
-        true => match shape {
-        false => Kv8Refusal::KrShape,
-        true => match decode {
-        false => Kv8Refusal::KrDecode,
-        true => Kv8Refusal::KrNone,
-    },
-    },
-    },
-    }
-}
-
-/// A load configured for FP8 K/V. A calibration load (`kv_cal`: the K/V maxima, `act_cal`: the
-/// activation scales) measures the BF16 graphs its table is defined on; otherwise the model's
-/// family, its heads (`kv8_shape_ok` with the kernels' `row` and the table's `slots`) and the
-/// decode form it serves (`kv8_decode_ok`) decide.
-#[inline]
-pub fn kv8_load_check(kv_cal: bool, act_cal: bool, moe: bool, n_linear: u64, head_dim: u64, nkv: u64, row: u64, slots: u64, f: KvDecode) -> Kv8Refusal {
-    kv8_refusal(((kv_cal) || (act_cal)), kv8_family_ok(moe, n_linear), kv8_shape_ok(head_dim, nkv, row, slots), kv8_decode_ok(f))
-}
-
 /// Structural packing & alignment check for `k8v4` (packed 4-bit V codes + per-group V scales +
 /// chunk-major VPERM blocks): even head_dim, exact scale-group partition, and chunk_rows a positive
 /// multiple of vperm_block.
@@ -282,67 +186,13 @@ pub fn kv_k8v4_pack_ok(head_dim: u64, group_size: u64, chunk_rows: u64, vperm_bl
     ((((((head_dim) > (0_u64))) && ((({ let __a = head_dim; let __b = 2_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))) && (((((((group_size) > (0_u64))) && ((({ let __a = head_dim; let __b = group_size; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))) && (((((((vperm_block) > (0_u64))) && (((chunk_rows) > (0_u64))))) && ((({ let __a = chunk_rows; let __b = vperm_block; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))))
 }
 
-/// Decode forms supported by `k8v4`: plain K=0 decode (including parallel lanes) and validated
-/// chain verify (DSpine, oracle chain). Draft-tree verify, DFlash2, MTP, and assistant drafters
-/// (mapped to `KdTree` / `KdOther` by `decode_form`) are refused cleanly with `KrDecode`.
-#[inline]
-pub fn kv_k8v4_decode_ok(f: KvDecode) -> bool {
-    match f {
-        KvDecode::KdPlain => true,
-        KvDecode::KdChain => true,
-        KvDecode::KdTree => false,
-        KvDecode::KdOther => false,
-    }
-}
-
-/// Load gate for `k8v4`: refuses calibration loads, unsupported families, invalid head/pack shapes,
-/// and unvalidated decode forms.
-#[inline]
-pub fn kv_k8v4_load_check(kv_cal: bool, act_cal: bool, moe: bool, n_linear: u64, head_dim: u64, nkv: u64, row: u64, slots: u64, group_size: u64, chunk_rows: u64, vperm_block: u64, f: KvDecode) -> Kv8Refusal {
-    kv8_refusal(((kv_cal) || (act_cal)), kv8_family_ok(moe, n_linear), ((kv8_shape_ok(head_dim, nkv, row, slots)) && (kv_k8v4_pack_ok(head_dim, group_size, chunk_rows, vperm_block))), kv_k8v4_decode_ok(f))
-}
-
-/// Source of V scale bounds for FP8 KV (`--kv-cache fp8`): an explicit or present calibration file,
-/// or deterministic calibration-free analytical Cauchy-Schwarz bounds from the model weights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvScaleMode {
-    KsFile,
-    KsAnalytical,
-}
-
-#[inline]
-pub fn kv_scale_mode_select(explicit_file: bool, force_auto: bool, default_exists: bool) -> KvScaleMode {
-    match explicit_file {
-        true => KvScaleMode::KsFile,
-        false => match force_auto {
-        true => KvScaleMode::KsAnalytical,
-        false => match default_exists {
-        true => KvScaleMode::KsFile,
-        false => KvScaleMode::KsAnalytical,
-    },
-    },
-    }
-}
-
-/// The load takes FP8 K/V.
-#[inline]
-pub fn kv8_load_taken(r: Kv8Refusal) -> bool {
-    match r {
-        Kv8Refusal::KrNone => true,
-        Kv8Refusal::KrCalibration => false,
-        Kv8Refusal::KrFamily => false,
-        Kv8Refusal::KrShape => false,
-        Kv8Refusal::KrDecode => false,
-    }
-}
-
 /// The device row of channel c of a head's V projection. BF16 caches store a V row as the
 /// projection wrote it, in the lane order of the deinterleaving loads (`lane128` / `lane256`). The
 /// FP8 attention prep converts V through f32 and stores byte q of a row from channel
 /// kv8_vpos(q) of the row it read, so the FP8 order is kv8_vpos after the lane order: the PV
 /// GEMM then gives the attention output in the BF16 cache's channel order.
 #[inline]
-pub fn kv_wv_row_if(c: u64, narrow: bool, d: KvDtype) -> u64 {
+pub(crate) fn kv_wv_row_if(c: u64, narrow: bool, d: KvDtype) -> u64 {
     match (narrow, d) {
         (true, _) => lane128(c),
         (false, KvDtype::KvBf16) => lane256(c),

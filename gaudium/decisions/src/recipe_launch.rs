@@ -25,7 +25,7 @@ pub fn lb_section_base(addr: u64, offset: u64) -> u64 {
 }
 
 #[inline]
-pub fn lb_bool_eq(a: bool, b: bool) -> bool {
+pub(crate) fn lb_bool_eq(a: bool, b: bool) -> bool {
     match (a, b) {
         (true, true) => true,
         (false, false) => true,

@@ -38,7 +38,7 @@ pub fn hbm_usable_in_rust(total: u64, driver_base: u64, spare: u64) -> u64 {
 }
 
 #[inline]
-pub fn hbm_check_fit_if(planned: u64, usable: u64, fits: bool) -> HbmFit {
+pub(crate) fn hbm_check_fit_if(planned: u64, usable: u64, fits: bool) -> HbmFit {
     match fits {
         true => HbmFit::HbmFits((usable).saturating_sub(planned)),
         false => HbmFit::HbmShort((planned).saturating_sub(usable)),
@@ -122,7 +122,7 @@ pub fn hbm_ledger_matches(l: HbmLedger, w: u64, kv: u64, ck: u64, sc: u64, ot: u
 
 /// Context ALWAYS comes before prefix-reuse snapshot slots.
 #[inline]
-pub fn hbm_grant_prefix_if(req_slots: u64, slot_bytes: u64, base_planned: u64, usable: u64, refuse: bool) -> u64 {
+pub(crate) fn hbm_grant_prefix_if(req_slots: u64, slot_bytes: u64, base_planned: u64, usable: u64, refuse: bool) -> u64 {
     match refuse {
         true => 0_u64,
         false => (req_slots).min({ let __a = (usable).saturating_sub(base_planned); let __b = slot_bytes; if __b == 0_u64 { 0_u64 } else { __a / __b } }),

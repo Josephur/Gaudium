@@ -120,126 +120,9 @@ pub fn cs_has_turn(s: CsState) -> bool {
 }
 
 #[inline]
-pub fn cs_is_yielding(s: CsState) -> bool {
-    match s {
-        CsState::CsYielding => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_is_held(s: CsState) -> bool {
+pub(crate) fn cs_is_held(s: CsState) -> bool {
     match s {
         CsState::CsHeld => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_is_opening(s: CsState) -> bool {
-    match s {
-        CsState::CsOpening => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_is_grant(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvGranted => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_is_reopen(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvReopen => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_is_released(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvReleased => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_is_stuck(s: CsState) -> bool {
-    match s {
-        CsState::CsStuck => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_is_want(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvWant => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_is_loaded(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvLoaded => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_is_recheck(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvRecheck => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_is_release_stuck(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvReleaseStuck => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_ends_ticket(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvGranted => true,
-        CsEvent::CsEvCancel => true,
-        CsEvent::CsEvRefused => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_ends_use(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvLoadFailed => true,
-        CsEvent::CsEvYield => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_ends_load(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvLoaded => true,
-        CsEvent::CsEvLoadFailed => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn cs_ev_ends_held(ev: CsEvent) -> bool {
-    match ev {
-        CsEvent::CsEvYield => true,
-        CsEvent::CsEvReopen => true,
         _ => false,
     }
 }
@@ -279,7 +162,7 @@ pub fn cs_wants_ticket(wanted: u64, blocked: bool, leaving: bool, parked: bool, 
 
 /// The server is closing: parked, stopping, or its lock was lost. It loads nothing any more.
 #[inline]
-pub fn cs_closing(parked: bool, stopping: bool, lost: bool) -> bool {
+pub(crate) fn cs_closing(parked: bool, stopping: bool, lost: bool) -> bool {
     ((parked) || (((stopping) || (lost))))
 }
 
@@ -337,15 +220,7 @@ pub fn cs_lock_lost(renewed: bool, listed: bool) -> bool {
 }
 
 #[inline]
-pub fn cs_is_release(a: CsAction) -> bool {
-    match a {
-        CsAction::CsRelease => true,
-        CsAction::CsKeep => false,
-    }
-}
-
-#[inline]
-pub fn cs_bool_action(r: bool) -> CsAction {
+pub(crate) fn cs_bool_action(r: bool) -> CsAction {
     match r {
         true => CsAction::CsRelease,
         false => CsAction::CsKeep,
@@ -354,18 +229,18 @@ pub fn cs_bool_action(r: bool) -> CsAction {
 
 /// Release with nobody waiting: after `release_s` idle seconds; 0 keeps the card.
 #[inline]
-pub fn cs_release_due(idle_s: u64, release_s: u64) -> bool {
+pub(crate) fn cs_release_due(idle_s: u64, release_s: u64) -> bool {
     ((((release_s) > (0_u64))) && (((release_s) <= (idle_s))))
 }
 
 /// The oldest waiting job has waited the fairness time (`fair_s`; 0: off).
 #[inline]
-pub fn cs_fair_due(waited_s: u64, fair_s: u64) -> bool {
+pub(crate) fn cs_fair_due(waited_s: u64, fair_s: u64) -> bool {
     ((((fair_s) > (0_u64))) && (((fair_s) <= (waited_s))))
 }
 
 #[inline]
-pub fn cs_yield_after_on(fair: bool, yield_s: u64, pause_s: u64) -> u64 {
+pub(crate) fn cs_yield_after_on(fair: bool, yield_s: u64, pause_s: u64) -> u64 {
     match fair {
         true => (yield_s).min(pause_s),
         false => yield_s,
@@ -375,12 +250,12 @@ pub fn cs_yield_after_on(fair: bool, yield_s: u64, pause_s: u64) -> u64 {
 /// Idle seconds after which the server yields to a waiting job: `yield_s`, or the shorter pause
 /// `pause_s` once the oldest waiter has waited `fair_s`.
 #[inline]
-pub fn cs_yield_after(yield_s: u64, pause_s: u64, waited_s: u64, fair_s: u64) -> u64 {
+pub(crate) fn cs_yield_after(yield_s: u64, pause_s: u64, waited_s: u64, fair_s: u64) -> u64 {
     cs_yield_after_on(cs_fair_due(waited_s, fair_s), yield_s, pause_s)
 }
 
 #[inline]
-pub fn cs_free_action(park: bool, hold: bool, waited: bool, yield_due: bool, release_due: bool) -> CsAction {
+pub(crate) fn cs_free_action(park: bool, hold: bool, waited: bool, yield_due: bool, release_due: bool) -> CsAction {
     match park {
         true => CsAction::CsRelease,
         false => match hold {
@@ -391,7 +266,7 @@ pub fn cs_free_action(park: bool, hold: bool, waited: bool, yield_due: bool, rel
 }
 
 #[inline]
-pub fn cs_held_action(busy: bool, hold: bool, park: bool, waited: bool, yield_due: bool, release_due: bool) -> CsAction {
+pub(crate) fn cs_held_action(busy: bool, hold: bool, park: bool, waited: bool, yield_due: bool, release_due: bool) -> CsAction {
     match busy {
         true => CsAction::CsKeep,
         false => cs_free_action(park, hold, waited, yield_due, release_due),
@@ -413,10 +288,4 @@ pub fn cs_idle_action(st: CsState, active: u64, hold: bool, park: bool, waiters:
         CsState::CsYielding => CsAction::CsKeep,
         CsState::CsStuck => CsAction::CsKeep,
     }
-}
-
-/// The long release time is either off (0) or not yet reached.
-#[inline]
-pub fn cs_not_yet(off: bool, i: u64, d: u64) -> u64 {
-    if off { 0_u64 } else { (i).checked_add((1_u64).checked_add(d).expect("a number past 64 bits")).expect("a number past 64 bits") }
 }

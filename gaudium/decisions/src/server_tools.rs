@@ -11,7 +11,7 @@ pub enum SvAdmit {
 
 /// The request names at most `most` servers.
 #[inline]
-pub fn sv_admit_fits(fits: bool) -> SvAdmit {
+pub(crate) fn sv_admit_fits(fits: bool) -> SvAdmit {
     match fits {
         true => SvAdmit::SvRun,
         false => SvAdmit::SvTooMany,
@@ -105,7 +105,7 @@ pub enum SvNext {
 
 /// Rounds are left: generate again; none: stop, and the client may resume the turn.
 #[inline]
-pub fn sv_next_room(room: bool) -> SvNext {
+pub(crate) fn sv_next_room(room: bool) -> SvNext {
     match room {
         true => SvNext::SvRunGoOn,
         false => SvNext::SvRunPause,
@@ -154,7 +154,7 @@ pub fn sv_waits_client(n: SvNext) -> bool {
 
 /// Another round is generated.
 #[inline]
-pub fn sv_goes_on(n: SvNext) -> bool {
+pub(crate) fn sv_goes_on(n: SvNext) -> bool {
     match n {
         SvNext::SvRunGoOn => true,
         _ => false,
@@ -195,7 +195,7 @@ pub fn sv_tokens_left(most: u64, used: u64) -> u64 {
 /// request has output tokens left. `limited`: the request set an output limit; `left`: what is
 /// left of it (`sv_tokens_left`).
 #[inline]
-pub fn sv_round_goes_on(n: SvNext, limited: bool, left: u64) -> bool {
+pub(crate) fn sv_round_goes_on(n: SvNext, limited: bool, left: u64) -> bool {
     match limited {
         false => sv_goes_on(n),
         true => ((sv_goes_on(n)) && (((left) > (0_u64)))),

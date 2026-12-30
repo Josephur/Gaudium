@@ -20,7 +20,7 @@ pub fn think_cap(budget: u64, max_new: u64, close: u64) -> u64 {
 }
 
 #[inline]
-pub fn think_act_in(below: bool, n: u64, forced: bool, fits: bool) -> ThinkAct {
+pub(crate) fn think_act_in(below: bool, n: u64, forced: bool, fits: bool) -> ThinkAct {
     match below {
         true => ThinkAct::TaFeed((1_u64).checked_add(n).expect("a number past 64 bits")),
         false => match forced {
@@ -43,31 +43,6 @@ pub fn think_act(in_thought: bool, n: u64, cap: u64, close: u64, room: u64, forc
     }
 }
 
-#[inline]
-pub fn think_is_feed(a: ThinkAct) -> bool {
-    match a {
-        ThinkAct::TaFeed(n) => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn think_is_close(a: ThinkAct) -> bool {
-    match a {
-        ThinkAct::TaClose => true,
-        _ => false,
-    }
-}
-
-/// The reasoning count a step leaves (`n` when the token is dropped).
-#[inline]
-pub fn think_kept(a: ThinkAct, n: u64) -> u64 {
-    match a {
-        ThinkAct::TaFeed(m) => m,
-        _ => n,
-    }
-}
-
 /// The tokens the reply has written after a step, from `sent` before it: the token itself when
 /// it goes on, the marker's `close` tokens in its place when the reasoning is closed, none when
 /// the reply ends.
@@ -77,16 +52,6 @@ pub fn think_sent(a: ThinkAct, sent: u64, close: u64) -> u64 {
         ThinkAct::TaFeed(m) => (1_u64).checked_add(sent).expect("a number past 64 bits"),
         ThinkAct::TaClose => (close).checked_add(sent).expect("a number past 64 bits"),
         ThinkAct::TaEnd => sent,
-    }
-}
-
-/// What a step writes into the reply (the reference `think_sent` is checked against).
-#[inline]
-pub fn think_written(a: ThinkAct, close: u64) -> u64 {
-    match a {
-        ThinkAct::TaFeed(m) => 1_u64,
-        ThinkAct::TaClose => close,
-        ThinkAct::TaEnd => 0_u64,
     }
 }
 
