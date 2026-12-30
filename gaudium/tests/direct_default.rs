@@ -1718,6 +1718,8 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
         (&["--serve", "--prepare-recipes", "idle"][..], "--prepare-recipes has been retired"),
         (&["--serve", "--prepare-recipes", "on-demand"][..], "--prepare-recipes has been retired"),
         (&["serve", "--prepare-recipes=idle", "--dfusion-file=missing"][..], "--prepare-recipes has been retired"),
+        (&["--serve", "--vdec-split", "0,1"][..], "--vdec-split has been retired"),
+        (&["serve", "--vdec-split=0.5,0.5"][..], "--vdec-split has been retired"),
         (&["serve", "--cache-dir", placement_str, "--cache-trim-every=1"][..], "--cache-trim-every"),
         (&["--serve", "--cache-max-gb", "10"][..], "--cache-max-gb"),
         (&["--serve", "--cache-keep-days", "1"][..], "--cache-keep-days"),

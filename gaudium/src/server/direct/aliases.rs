@@ -2307,8 +2307,6 @@ fn run_routed_server_inner(
         for (id, cap) in capacities {
             cap.map_err(|e| format!("Direct alias {id}: {e}"))?;
         }
-        // (the vendor's decoder library would open a Synapse device beside the Direct workers)
-        cfg.vdec.library = false;
         super::super::shutdown::run_server_with_selection(
             cfg, Some(super::Comparison::Aliases(routes)), Some(selection),
         )

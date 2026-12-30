@@ -9,11 +9,11 @@ pub mod config;
 mod container_fuzz_tests;
 #[cfg(feature = "rattle")]
 mod container_rattle;
-pub mod hvldec;
 pub mod mp4;
 pub mod native;
 pub mod probe;
 pub mod soft;
+mod still;
 pub mod surface;
 pub mod webm;
 
@@ -24,13 +24,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use config::{
-    parse_vdec_mode, parse_vdec_pool_size, parse_vdec_split, vdec_mode_name, VdecConfig,
+    parse_vdec_mode, parse_vdec_pool_size, vdec_mode_name, VdecConfig,
     DEFAULT_VDEC_HBM_BPS, DEFAULT_VDEC_POOL_BYTES,
 };
-pub use hvldec::{
-    inspect_jpeg_for_vdec, CpuImageDecoder, HlthunkHostMapper, HvldecApi, HvldecDecoder,
-    HvldecSessionOptions,
-};
+pub use still::{inspect_jpeg_for_vdec, CpuImageDecoder};
 pub use mp4::{demux_mp4_video, Mp4Error, Mp4ParameterSets, Mp4Sample, Mp4VideoTrack};
 pub use probe::{probe_hw_media, probe_hw_media_at, HwMediaProbe};
 pub use surface::{
@@ -236,35 +233,34 @@ impl Drop for Slots<'_> {
     }
 }
 
-/// Initialized media subsystem holding non-exclusive hardware probe state, optional
-/// dynamically loaded `libhvldec.so`, and the verified [`SplitMediaPool`].
+/// Initialized media subsystem holding non-exclusive hardware probe state, the built-in
+/// decoder-core borrow handle, and the verified [`SplitMediaPool`].
 #[derive(Debug)]
 pub struct MediaRuntime {
     pub config: VdecConfig,
     pub probe: Option<HwMediaProbe>,
-    pub hw_api: Option<Arc<HvldecApi>>,
     pub pool: SplitMediaPool,
     /// Whether the native driver can use the decoder cores of a Direct worker's card.
     pub native: bool,
     /// The cores of the resident Direct worker's card, for the length of one request's decode.
     lent: Option<Arc<native::loan::Borrow>>,
-    /// A test's stand-in for an installed decoder library: found, but it opens no session.
+    /// A test's stand-in for available card decoder cores: reported ready, but opens no session.
     #[cfg(any(test, feature = "test-support"))]
     pub decoder_stands_in: bool,
 }
 
 impl MediaRuntime {
-    /// A runtime that never looks at the machine, so that a test means the same on a host with the
-    /// decoder library and on one without.
+    /// A runtime that never looks at the machine, so that a test means the same on a host with a
+    /// card and on one without.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(slots: u64) -> Self {
         let config = VdecConfig::default();
         let pool = SplitMediaPool::new(&config, 0, slots).unwrap();
-        Self { config, probe: None, hw_api: None, pool, native: false, lent: None, decoder_stands_in: false }
+        Self { config, probe: None, pool, native: false, lent: None, decoder_stands_in: false }
     }
 
-    /// Initializes hardware probe (non-exclusive control node only), dynamic `libhvldec.so`
-    /// lookup, and split HBM/Host-RAM buffer planning.
+    /// Initializes hardware probe (non-exclusive control node only) and host-RAM buffer pool
+    /// planning.
     pub fn init(
         cfg: &VdecConfig,
         usable_hbm_margin: Option<u64>,
@@ -272,11 +268,6 @@ impl MediaRuntime {
     ) -> Result<Self, String> {
         let allow_hw = mode_allows_hw(cfg.mode);
         let probe = if allow_hw { probe_hw_media()? } else { None };
-        let hw_api = if allow_hw && cfg.library {
-            HvldecApi::load().map(Arc::new)
-        } else {
-            None
-        };
         let native = probe.as_ref().is_some_and(|p| p.decoder_enabled_mask != 0) && native::loan::possible();
         // Never treat raw card DRAM as free HBM margin: KV cache and weights always take
         // precedence, so callers without a verified post-KV HBM ledger margin default to 0 HBM.
@@ -285,7 +276,6 @@ impl MediaRuntime {
         Ok(Self {
             config: *cfg,
             probe,
-            hw_api,
             pool,
             native,
             lent: None,
@@ -323,25 +313,12 @@ impl MediaRuntime {
         self.native
     }
 
-    /// Builds [`HvldecSessionOptions`] reflecting the active `--vdec-split` HBM budget.
-    pub fn session_options(&self) -> HvldecSessionOptions {
-        HvldecSessionOptions {
-            use_host_ram: self.pool.hbm_bytes() == 0,
-            shared_syn_device_id: None,
-            jpeg_output_rgb: true,
-        }
-    }
-
     pub fn decoder_mask(&self) -> u32 {
         self.probe.as_ref().map_or(0, |p| p.decoder_enabled_mask)
     }
 
     pub fn hw_backend_available(&self) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        if self.decoder_stands_in {
-            return true;
-        }
-        self.hw_api.is_some() || self.native
+        self.card_decodes()
     }
 
     /// Routes `(codec, width, height)` to hardware VDEC or CPU fallback using `verified/vdec.bend`.
@@ -439,10 +416,12 @@ impl MediaRuntime {
     }
 
     fn open_decoder(&self, codec: MediaCodec) -> Result<Box<dyn MediaDecoder>, MediaError> {
-        Ok(match &self.lent {
-            Some(b) => Box::new(native::NativeDecoder::open(Arc::clone(b.device()), codec)?),
-            None => Box::new(HvldecDecoder::open(codec, self.hw_api.clone(), self.session_options())?),
-        })
+        let b = self.lent.as_ref().ok_or_else(|| {
+            MediaError::BackendUnavailable(
+                "no resident Direct worker has lent its decoder cores".to_string(),
+            )
+        })?;
+        Ok(Box::new(native::NativeDecoder::open(Arc::clone(b.device()), codec)?))
     }
 
     /// Whether this video is for the card, when one lends its cores: what a damaged file can turn
@@ -545,7 +524,7 @@ impl MediaRuntime {
             ));
         }
         Err(format!(
-            "{:?} video ({}x{}) routed to CPU fallback (mode={}, hw_backend={}, dec_mask=0x{:x}); use --vdec gaudi2/auto on a host with the card's driver library, or send frames / animated GIF / WebP",
+            "{:?} video ({}x{}) routed to CPU fallback (mode={}, hw_backend={}, dec_mask=0x{:x}); use --vdec gaudi2/auto with a resident card model, or send frames / animated GIF / WebP",
             track.codec,
             track.width,
             track.height,
@@ -570,12 +549,7 @@ impl MediaRuntime {
         let slots_cap = self.pool.capacity_slots();
         let slots_used = self.pool.allocated_slots();
 
-        let backend = match (&self.hw_api, self.native) {
-            (Some(api), true) => format!("native+{}", api.library_path()),
-            (Some(api), false) => api.library_path().to_string(),
-            (None, true) => "native".into(),
-            (None, false) => "cpu-fallback".into(),
-        };
+        let backend = if self.native { "native" } else { "cpu-fallback" };
         match &self.probe {
             Some(p) => format!(
                 "mode={mode} card={} dec_mask=0x{:x} ({} decoders) rot_mask=0x{:x} ({} rotators) backend={} hw_1080p={} pool={}MiB (hbm={}MiB host={}MiB) slots={}/{}/{}",
@@ -612,7 +586,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runtime_initializes_cleanly_in_cpu_mode_without_hardware_or_libhvldec() {
+    fn runtime_initializes_cleanly_in_cpu_mode_without_hardware() {
         let cfg = VdecConfig {
             mode: gaudium_base::core::vdec::VdecMode::VdecModeCpu,
             pool_bytes: 16 * 1024 * 1024,
@@ -622,6 +596,10 @@ mod tests {
         let rt = MediaRuntime::init(&cfg, Some(0), 8).unwrap();
         assert_eq!(rt.decoder_mask(), 0);
         assert!(!rt.hw_backend_available());
+        assert!(matches!(
+            rt.open_decoder(MediaCodec::Jpeg),
+            Err(MediaError::BackendUnavailable(_))
+        ));
         assert_eq!(
             rt.route_vdec(VdecCodec::VdecCodecH264, 1920, 1080),
             VdecRoute::VdecCpuFallback

@@ -264,7 +264,6 @@ fn check_server(
 
 fn text_only(cfg: &mut ServerConfig) {
     cfg.vision = false;
-    // Opening the hardware codec would also load libSynapse in a Direct owner.
     cfg.vdec.mode = crate::verified::VdecMode::VdecModeCpu;
     cfg.vdec.hbm_bps = 0;
     cfg.cache_ram_bytes = Some(0);
@@ -548,8 +547,6 @@ pub fn run_dspine_server(
     }
     cfg.draft_step.check_direct_step_flags("Direct Qwen3")?;
     cfg.audio_max_tokens=0;
-    // The vendor's decoder library would load libSynapse beside a Direct owner.
-    cfg.vdec.library=false;
     cfg.vdec.hbm_bps=0;
     cfg.prefix_slots=cfg.prefix_slots.min(1);
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
