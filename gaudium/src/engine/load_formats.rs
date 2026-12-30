@@ -463,7 +463,7 @@ const RECORDED: [Record; 41] = {
 const RECORDED_FP8_HEAD: [Record; 4] = {
     use {Cache as C, Kind::*, ModelFamily::*, Weights as W};
     [
-        (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(true), 3),
+        (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(true), 1),
         (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, Some(DFlash2), Some(false), 3),
         (Qwen3, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(false), 3),
         (Qwen35Moe, true, W::Fp8, C::Bf16, Some(DFlash2), Some(false), 3),
@@ -495,6 +495,17 @@ pub fn ran_on_card(shape: &Shape, l: &Loaded) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen38_card_evidence_depends_on_the_drafter_output_layer_and_slots() {
+        let mut shape = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false };
+        let spine = Loaded { head_fp8: true, weights: Weights::Fp8, cache: Cache::Bf16Fp8, drafter: Some(Kind::DSpine), draft_fp8: Some(true) };
+        assert!(ran_on_card(&shape, &spine));
+        shape.lanes = 4;
+        assert!(!ran_on_card(&shape, &spine));
+        assert!(ran_on_card(&shape, &Loaded { head_fp8: false, ..spine }));
+        assert!(ran_on_card(&shape, &Loaded { drafter: Some(Kind::DFlash2), draft_fp8: Some(false), ..spine }));
+    }
 
     #[test]
     fn a_recorded_run_is_of_formats_the_table_has() {
