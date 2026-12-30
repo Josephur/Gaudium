@@ -26,7 +26,7 @@ pub(super) trait OwnerLink {
 /// and the caches the parent planned HBM for, the FP8 table and caches it uses, and the recipe cache.
 /// `kv`: the K/V format of the load ([`super::kv_word`]). The worker starts with a cleared environment, so a file the parent's environment names crosses as
 /// a setting.
-// TODO(rusty-bends-overhaul): the worker loads exactly the weight and K/V formats its parent planned.
+// TODO(proof #1217): the worker loads exactly the weight and K/V formats its parent planned.
 pub(super) fn send_weight_files(
     w: &mut impl OwnerLink,
     cfg: &EngineConfig,
@@ -54,7 +54,7 @@ pub(super) fn send_weight_files(
             w.put_path(p)?
         }
     }
-    // TODO(rusty-bends-overhaul): preserve the requested head independently of trunk and KV.
+    // TODO(proof #1217): preserve the requested head independently of trunk and KV.
     w.put_flag(cfg.lm_head.is_fp8())?;
     w.put_flag(cfg.lm_head == super::lm_head::LmHeadPrecision::Fp8Amax)?;
     w.put_flag(cfg.no_cache)?;
@@ -103,7 +103,7 @@ pub(super) fn finish_command(
 
 /// The configuration of a stock session of `bytes`, for the open that follows it. Every stock
 /// owner gets its configuration here, so none opens before the last owner's memory is back.
-// TODO(rusty-bends-overhaul): a configuration is returned only after check_free passed for
+// TODO(proof #1217): a configuration is returned only after check_free passed for
 // everything stock_total charges.
 pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
     stock_config_with(bytes, 0)
@@ -133,7 +133,7 @@ pub(crate) fn holds_more_commands(total: u64, card: Option<u64>) -> bool {
 /// The bytes for commands beyond the common ones that a load of one lane whose finished plan is `total`
 /// bytes takes: [`CommandArea::WIDE`] where its programs need them (`short`) and the card holds that plan
 /// with them, so nothing else of the load gives way, and none otherwise.
-// TODO(rusty-bends-overhaul): a load that fits without the larger area is never refused, nor made
+// TODO(proof #1217): a load that fits without the larger area is never refused, nor made
 // smaller, for it.
 pub(crate) fn more_commands(short: bool, total: u64, card: Option<u64>) -> u64 {
     let plan = || match CommandArea::chosen() {
@@ -164,7 +164,7 @@ pub(crate) fn widen(cmd: &mut Command, root: &Path, routed: bool) -> Result<supe
 
 /// The bytes for commands beyond the common ones on the profile this worker was started on: what its
 /// parent planned, read from the patch the session opens on.
-// TODO(rusty-bends-overhaul): the parent that started this worker planned the same bytes.
+// TODO(proof #1217): the parent that started this worker planned the same bytes.
 pub(crate) fn own_more_commands(routed: bool) -> Result<u64, String> {
     let Some(root) = staged_profile().filter(|p| super::shared::nic_profile::holds_nic(p)) else { return Ok(0) };
     let wide = if routed { super::shared::nic_profile::is_wide(&root) } else { super::insight::direct::stock::is_wide(&root) };
@@ -184,7 +184,7 @@ pub(crate) const WIDE_PATCH: &str = "config-wide.json";
 /// step's programs name the buffers of its lanes, so several lanes need room for many. None for one
 /// lane, or where `GAUDIUM_DIRECT_ROUTED_PROFILE` names no profile, or one with neither the NIC image
 /// ([`routed_environment`] makes its wide copy) nor [`WIDE_PATCH`].
-// TODO(rusty-bends-overhaul): the parent that starts a worker and the worker see the same profile, so
+// TODO(proof #1217): the parent that starts a worker and the worker see the same profile, so
 // both count the same bytes.
 pub(crate) fn wide_commands(lanes: usize) -> u64 {
     if widens(lanes, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new)) { CommandArea::WIDE } else { 0 }
@@ -194,7 +194,7 @@ pub(crate) fn wide_commands(lanes: usize) -> u64 {
 /// its `SCAL_CFG_OVERRIDE_PATH` and `HABANA_SCAL_BIN_PATH`: all of them where the patch is a [`WIDE_PATCH`] beside
 /// its images, none otherwise. For a stage that opens its card on the server's own profile, not on a
 /// worker's. The SDK compares the patch with its own before the card opens.
-// TODO(rusty-bends-overhaul): no bytes without both names, for another patch or for the images of another profile.
+// TODO(proof #1217): no bytes without both names, for another patch or for the images of another profile.
 pub(crate) fn wide_commands_of(config: Option<&Path>, images: Option<&Path>) -> u64 {
     match (config, images) {
         (Some(config), Some(images)) if own_wide(config, images) => CommandArea::WIDE,
@@ -214,7 +214,7 @@ thread_local! {
 /// The rule every family can use is [`CommandArea::choose`]: a load takes the 96 MiB more for
 /// commands on each card where they can be had and its plan with them fits, and is planned as
 /// before otherwise, so no context or user that fits without them is lost.
-// TODO(rusty-bends-overhaul): a load is planned with the wide area only if a plan with it was
+// TODO(proof #1217): a load is planned with the wide area only if a plan with it was
 // made; the choice of one load never reaches another thread or outlives its guard.
 #[must_use = "the choice ends when this is dropped"]
 pub(crate) struct CommandArea {
@@ -252,7 +252,7 @@ impl CommandArea {
         Self::choose_for_lanes(available, 1, plan)
     }
 
-    // TODO(rusty-bends-overhaul): the lane count and command bytes follow the same scope through fallback.
+    // TODO(proof #1217): the lane count and command bytes follow the same scope through fallback.
     pub(crate) fn choose_for_lanes<T>(
         available: bool, lanes: usize, plan: impl Fn() -> Result<T, String>,
     ) -> Result<(Self, T), String> {
@@ -333,7 +333,7 @@ pub(crate) enum NemoArea {
 /// in the formats measured for that layout,
 /// no reader runs, and the workers start on a staged profile: the one named for them, else this process's own with the
 /// Reports image. A process on a wide patch of its own keeps it for its workers as before.
-// TODO(rusty-bends-overhaul): a worker that is started on a named profile is never planned with
+// TODO(proof #1217): a worker that is started on a named profile is never planned with
 // the pages of another one; the wide area is offered only with the profile its copy is made of.
 pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool) -> Result<NemoArea, String> {
     let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(|name| std::env::var_os(name).map(PathBuf::from));
@@ -352,7 +352,7 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
 /// [`nemo_area`] by the switch, the profile named for the workers, whether this process is on a
 /// wide patch of its own (`own`), the Reports profile it was started on (`staged`), the reader,
 /// the cards, the lanes and the formats.
-// TODO(rusty-bends-overhaul): unset, the switch offers the wide area to no load with a reader,
+// TODO(proof #1217): unset, the switch offers the wide area to no load with a reader,
 // multiple cards, more than four lanes or unmeasured formats.
 #[allow(clippy::too_many_arguments)]
 fn nemo_area_of(
@@ -449,7 +449,7 @@ fn widens(lanes: usize, root: Option<&Path>) -> bool {
     lanes > 1 && root.is_some_and(|p| super::qwen4::direct::nic_profile::holds_nic(p) || p.join(WIDE_PATCH).is_file())
 }
 
-// TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors
+// TODO(proof #1217): socket loss, cancellation and setup errors
 // never release a grant while the opener could have work in flight.
 pub(super) fn finish_child(
     worker: &mut super::direct_left::Launched,
@@ -496,7 +496,7 @@ pub(crate) fn tell_stoppable() {
 
 /// Takes the word of [`tell_stoppable`] off `socket` if that comes next, and leaves anything else there. Whether
 /// the worker behind it is this process's own child: a launcher in between has no such handler.
-// TODO(rusty-bends-overhaul): `take_stoppable` consumes all `STOPPABLE_WORDS` bytes (retrying EINTR)
+// TODO(proof #1217): `take_stoppable` consumes all `STOPPABLE_WORDS` bytes (retrying EINTR)
 // and returns `Some` only when all 5 bytes were removed from the socket.
 #[allow(unsafe_code)]
 fn take_stoppable(socket: &UnixStream) -> Option<bool> {
@@ -542,7 +542,7 @@ fn take_stoppable_with(
 /// ([`tell_stoppable`], which every worker does first); the worker ends its load at the next boundary, closes the
 /// device and answers with the reason. Nothing else is taken for that word: a child that catches the signal may be
 /// a launcher, and ends or passes it on as it likes.
-// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once and never before its
+// TODO(proof #1217): a stop request reaches a loading worker at most once and never before its
 // handler is in place, it reaches no process between the two, and the wait ends only with the worker's answer or
 // its exit.
 pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
@@ -577,7 +577,7 @@ pub(super) fn load_failed(why: String, close: Result<(), impl std::fmt::Display>
 /// was refused: before the worker opened the card, or behind the open for want of room
 /// ([`super::direct_refusal`]). Any other failure ends the worker with an error, and the parent then
 /// keeps the card closed.
-// TODO(rusty-bends-overhaul): a failed load counts as a clean end only if no close reported a
+// TODO(proof #1217): a failed load counts as a clean end only if no close reported a
 // failure, and either the card was never opened, or a stop was asked for and ended the load, or the
 // load was refused and its session settled.
 pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option<String>>) -> Result<(), String> {
@@ -624,7 +624,7 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
 /// The setup of the card for one lane of a model of `spec` in a process of its own: the staged profile its
 /// worker gets (`nic`), else what a worker of its family without one gets, which for Qwen4 is what this
 /// process has. What is returned must live until the process has ended.
-// TODO(rusty-bends-overhaul): the same choice as the workers of these families make.
+// TODO(proof #1217): the same choice as the workers of these families make.
 pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec, nic: Option<&Path>) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
     use crate::model_spec::ModelFamily::Qwen4Moe;
     if let Some(root) = nic {
@@ -708,7 +708,7 @@ pub(crate) fn wide_environment(cmd: &mut Command, copy: &Path) {
 }
 
 /// The staged profile this worker was started on ([`profile_environment`]), if any.
-// TODO(rusty-bends-overhaul): the patch and the images name one and the same profile directory.
+// TODO(proof #1217): the patch and the images name one and the same profile directory.
 pub(crate) fn staged_profile() -> Option<PathBuf> {
     let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(std::env::var_os);
     profile_root(Path::new(&config?), Path::new(&images?)).map(Path::to_path_buf)
@@ -858,7 +858,7 @@ impl LaneViews {
     }
 
     /// Called once per live lane after the collective step completes: `pos` rows of it are read.
-    // TODO(rusty-bends-overhaul): from its prompt's last row on, a lane has made a token per row.
+    // TODO(proof #1217): from its prompt's last row on, a lane has made a token per row.
     pub fn advanced(&mut self, live: &LiveReporter, lane: usize, pos: usize, elapsed: Duration) {
         let row = &mut self.lanes[lane];
         let pos = pos as u64;
@@ -880,7 +880,7 @@ impl LaneViews {
     }
 
     /// Cancellation and admission can both precede the next step.
-    // TODO(rusty-bends-overhaul): retirement drops only this lane and its prefill cursor.
+    // TODO(proof #1217): retirement drops only this lane and its prefill cursor.
     pub fn retire(&mut self, live: &LiveReporter, lane: usize) {
         self.lanes[lane] = LaneView::default();
         live.lane_view(&self.lanes);
@@ -917,7 +917,7 @@ impl LaneViews {
     }
 
     /// Close the running request with its real outcome instead of a normal end.
-    // TODO(rusty-bends-overhaul): a request ends once, with the first outcome reported.
+    // TODO(proof #1217): a request ends once, with the first outcome reported.
     pub fn ended(&mut self, live: &LiveReporter, status: &str) {
         if std::mem::take(&mut self.active) {
             // A later clear must not report a pending step and reopen a closed session.
@@ -927,7 +927,7 @@ impl LaneViews {
     }
 }
 
-// TODO(rusty-bends-overhaul): declare the owner after the session so its
+// TODO(proof #1217): declare the owner after the session so its
 // exclusive grant and reporter outlive the last drain and session drop.
 pub(super) struct Owner {
     pub lease: Lease,

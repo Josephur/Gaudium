@@ -26,7 +26,7 @@ const ALL_FORMATS: u32 = 447;
 const INKLING: u32 = 425;
 const GEMMA: u32 = 424;
 /// The most lanes of a Qwen3.6 that routes experts.
-// TODO(rusty-bends-overhaul): the limit of its engine's admission.
+// TODO(proof #1217): the limit of its engine's admission.
 pub(crate) const ROUTED_LANES: u64 = 8;
 
 /// What the answers depend on besides the family.
@@ -205,7 +205,7 @@ impl Kind {
     }
 }
 
-// TODO(rusty-bends-overhaul): `Built` exactly where the family's admission takes the format.
+// TODO(proof #1217): `Built` exactly where the family's admission takes the format.
 pub fn weights(shape: &Shape, format: Weights) -> Support {
     use ModelFamily::*;
     match (format, shape.family) {
@@ -226,7 +226,7 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
 }
 
 /// `weights`: those of the same load.
-// TODO(rusty-bends-overhaul): as above.
+// TODO(proof #1217): as above.
 pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
     use ModelFamily::*;
     match (format, shape.family) {
@@ -246,7 +246,7 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
 }
 
 /// The output layer in FP8 (`--lm-head fp8`).
-// TODO(rusty-bends-overhaul): as above.
+// TODO(proof #1217): as above.
 pub fn fp8_head(shape: &Shape) -> Support {
     use ModelFamily::*;
     match shape.family {
@@ -257,7 +257,7 @@ pub fn fp8_head(shape: &Shape) -> Support {
 }
 
 /// Whether the family drafts with a `kind` of drafter. `own`: the checkpoint has an MTP head.
-// TODO(rusty-bends-overhaul): as above.
+// TODO(proof #1217): as above.
 pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
     use ModelFamily::*;
     if shape.embeds {
@@ -282,7 +282,7 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
 
 /// Whether the drafter's weights run in FP8 (`fp8`) or BF16 beside `weights`. `None`: the engine settles the
 /// format with the experts', and [`Loaded::draft_fp8`] says to which.
-// TODO(rusty-bends-overhaul): as above.
+// TODO(proof #1217): as above.
 pub fn draft_format(shape: &Shape, kind: Kind, fp8: bool, weights: Weights) -> Option<Support> {
     use ModelFamily::*;
     match (kind, shape.family) {
@@ -316,7 +316,7 @@ pub struct Loaded {
 
 /// [`Loaded`] of a load of `cfg`, whose settings are those its owner gets; an error is the refusal of that
 /// owner. Needs no card. Tagged Qwen3 scales also check the checkpoint's shard headers and samples.
-// TODO(rusty-bends-overhaul): the formats named here are those the worker of the load is told.
+// TODO(proof #1217): the formats named here are those the worker of the load is told.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
     use crate::engine::{gemma4, inkling2, muse_glimmer, qwen3, qwen4};
@@ -383,7 +383,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
 
 /// What the table calls a Direct NemoChonk load of `formats`: its word of `--precision`, and a mix
 /// of parts that no word names by the experts' word.
-// TODO(rusty-bends-overhaul): the word names no part in FP8 that the load runs in BF16.
+// TODO(proof #1217): the word names no part in FP8 that the load runs in BF16.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn nemochonk_weights(formats: &crate::engine::nemochonk::cards::stage_loader::StageFormats) -> Weights {
     match formats.precision() {

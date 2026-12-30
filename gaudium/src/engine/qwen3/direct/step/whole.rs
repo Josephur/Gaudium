@@ -24,7 +24,7 @@ pub(in super::super) fn applies(l: &Layout) -> bool {
 
 /// Whether a program with `calls` calls has no room for another layer of a step over `reach`. The
 /// layer then starts the next program.
-// TODO(rusty-bends-overhaul): no program of a whole step has more calls than the SDK takes.
+// TODO(proof #1217): no program of a whole step has more calls than the SDK takes.
 pub(super) fn full(v: &Views<'_>, reach: Reach, calls: usize) -> bool {
     calls + v.layout.attend().reply_steps(v.t, reach.count().into()) + REST > CALLS
 }
@@ -69,7 +69,7 @@ fn share(rows: &[u32], t: u32) -> f64 {
 
 /// The steps of the widths `rows` over less than `all` pages, in the order to prepare them: places
 /// in `rows` and numbers of pages.
-// TODO(rusty-bends-overhaul): every width has every size below `all` once.
+// TODO(proof #1217): every width has every size below `all` once.
 fn order(rows: &[u32], all: u32) -> Vec<(usize, u32)> {
     let kinds: Vec<_> = rows.iter().map(|&t| (share(rows, t), saving_order(&sizes(all)))).collect();
     merged(&kinds).into_iter().filter(|x| x.1 != all).collect()
@@ -136,7 +136,7 @@ impl Steps {
     /// `tables`: first those of every width over the whole context, all or none, then the shorter
     /// ones in the [`order`] of what they save. Without the first the load needs the programs
     /// `alone`, so their tables come before any other step's. `sram`: where the scores and probabilities go.
-    // TODO(rusty-bends-overhaul): with the first form every position of the context has a program of
+    // TODO(proof #1217): with the first form every position of the context has a program of
     // every width, whichever others there are.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn plan<'a>(

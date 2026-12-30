@@ -46,7 +46,7 @@ impl Kind {
         }
     }
 
-    // TODO(rusty-bends-overhaul): the first token consumes the last prompt
+    // TODO(proof #1217): the first token consumes the last prompt
     // row. Every later block stays within this owner's admitted draft set.
     fn valid_block(self, pos: usize, pin: u64, drafted: u64, emitted: u64) -> bool {
         if pos == 0 || pin == 0 {
@@ -57,7 +57,7 @@ impl Kind {
             && (1..=drafted + 1).contains(&emitted)
     }
 
-    // TODO(rusty-bends-overhaul): only the last token of the request may come
+    // TODO(proof #1217): only the last token of the request may come
     // from an adaptive DFlash2 step without drafts, and no preview precedes it.
     fn plain_end(self, pin: u64, left: usize, drafted: u64, previewed: bool) -> bool {
         self == Self::DFlash2 && pin == u64::MAX && left == 1 && drafted == 0 && !previewed
@@ -191,7 +191,7 @@ pub(crate) fn start_dspine(
         tapped: plan.is_some(),
     };
     let worker = spawn(cfg, model, h6, profile, lease, taps, client)?;
-    // TODO(rusty-bends-overhaul): accept only an exact itemized match
+    // TODO(proof #1217): accept only an exact itemized match
     // for one whole program set previously admitted by the parent.
     let total = worker.total()?;
     let expected = allocated_plan(&plans, worker.ledger, total)
@@ -255,7 +255,7 @@ impl Client {
         fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
         w.tag(self.seed as u8)?;
-        // TODO(rusty-bends-overhaul): the worker loads a drafter in the format the parent planned.
+        // TODO(proof #1217): the worker loads a drafter in the format the parent planned.
         w.tag(matches!(self.source, Source::Block { method: "dflash2", .. }) as u8)?;
         w.tag(matches!(self.source, Source::Block { fp8: true, .. }) as u8)?;
         w.path(cfg.step.draft_fp8_act.as_deref().unwrap_or(Path::new("")))?;
@@ -343,17 +343,17 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
         return Err(bad("invalid Direct context"));
     }
     direct_owner::recv_weight_files(w, cfg)?;
-    // TODO(rusty-bends-overhaul): the worker loads the positions the parent planned.
+    // TODO(proof #1217): the worker loads the positions the parent planned.
     cfg.rope_scaling = RopeScaling::of_words([w.recv()?, w.recv()?]).ok_or_else(|| bad("invalid worker positions"))?;
     cfg.prefix_slots = u64::from(w.flag()?);
-    // TODO(rusty-bends-overhaul): the worker loads the prompt tiles the parent planned.
+    // TODO(proof #1217): the worker loads the prompt tiles the parent planned.
     cfg.direct_tall = Some(w.flag()?);
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
     let (seed, dflash2, draft_fp8) = (w.flag()?, w.flag()?, w.flag()?);
     let draft_act = w.recv_path()?;
-    // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
+    // TODO(proof #1217): an owner opened without a width has no drafter and no head.
     let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
     if draft_fp8 && (plain || seed) {
         return Err(bad("a drafter format without its drafter"));
@@ -366,7 +366,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) || dflash2 && (seed || ks != [7]) {
         return Err(bad("invalid worker draft widths"));
     }
-    // TODO(rusty-bends-overhaul): a seed owner is opened with one width and
+    // TODO(proof #1217): a seed owner is opened with one width and
     // no drafter path, and can never load a drafter checkpoint.
     let method = if seed {
         if ks.len() != 1 || !draft_model.as_os_str().is_empty() {
@@ -522,7 +522,7 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<(Optio
     r.park = w.recv_park()?;
     let prefix = w.recv_prefix()?;
     r.host_tier = prefix.and_then(|p| p.tier());
-    // TODO(rusty-bends-overhaul): all returned rows after the first are
+    // TODO(proof #1217): all returned rows after the first are
     // either target anchors or accepted proposals in the reported launches.
     if r.launches != steps
         || r.draft_accepted > r.drafted
@@ -592,7 +592,7 @@ impl Remote {
         w.flush()?;
         let adjusted = w.recv_words(MAX_WIDTH)?;
         let vocab = w.vocab();
-        // TODO(rusty-bends-overhaul): the parent may choose only members of
+        // TODO(proof #1217): the parent may choose only members of
         // the corresponding candidate set and cannot replace the anchor.
         if adjusted[0] != ids[0]
             || adjusted[1..]
@@ -605,7 +605,7 @@ impl Remote {
         ids.copy_from_slice(&adjusted);
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): one bounded request per verify step. The
+    // TODO(proof #1217): one bounded request per verify step. The
     // answer has exactly the requested rows or an explicit anchor-only
     // decision. Only a verifier that supports switching can take the latter.
     /// The next chain of a seed verifier, anchor first, from the parent's
@@ -858,7 +858,7 @@ impl Client {
             Kind::DFlash2 => {
                 let (mut widths, limit) = dflash_widths_at(prompt, p, self.max_ctx)?;
                 if self.widths.is_empty() {
-                    // TODO(rusty-bends-overhaul): an owner without a drafter is never asked for a draft.
+                    // TODO(proof #1217): an owner without a drafter is never asked for a draft.
                     if p.spec_k.or(p.force_draft_k).is_some_and(|k| k != 0) {
                         return Err("this model is loaded without a drafter: it runs at K=0".into());
                     }
@@ -1136,7 +1136,7 @@ impl Client {
                     tap.charge(readout.saturating_add(began.elapsed()));
                     received_lattice = true;
                 }
-                // TODO(rusty-bends-overhaul): one chain per verify step, built
+                // TODO(proof #1217): one chain per verify step, built
                 // from the committed prefix, before any of its rows is picked.
                 SEED if self.seed
                     && pin != 0
@@ -1193,7 +1193,7 @@ impl Client {
                     }
                 }
                 PREFILL if pos == 0 => {
-                    // TODO(rusty-bends-overhaul): cached rows are a fixed prefix of
+                    // TODO(proof #1217): cached rows are a fixed prefix of
                     // every monotonically advancing progress event in this job.
                     let n = w.count(prompt.len())?;
                     let cached = w.count(n)?;
@@ -1221,7 +1221,7 @@ impl Client {
                         .as_ref()
                         .ok_or_else(|| bad("unsolicited Direct preview"))?;
                     let inputs = w.recv_ids(MAX_WIDTH)?;
-                    // TODO(rusty-bends-overhaul): a preview is a whole verify block
+                    // TODO(proof #1217): a preview is a whole verify block
                     // beginning at the last committed token of this request.
                     let k = inputs.len().saturating_sub(1) as u64;
                     if !self.kind.valid_block(pos, pin, k, 1)
@@ -1345,7 +1345,7 @@ impl Client {
                         && pin != 0
                         && pos > 0
                         && prompt.len() as u64 + pos as u64 - 1 + pin.min(7) >= self.max_ctx;
-                    // TODO(rusty-bends-overhaul): a single-row seed step
+                    // TODO(proof #1217): a single-row seed step
                     // needs the parent's explicit decision, never a missing
                     // preview, and can commit just one target token.
                     let single = self.seed && chain.as_ref().is_some_and(|ids| ids.len() == 1);
@@ -1367,7 +1367,7 @@ impl Client {
                     {
                         return Err(bad("unexpected committed row count"));
                     }
-                    // TODO(rusty-bends-overhaul): a seed owner verifies only the
+                    // TODO(proof #1217): a seed owner verifies only the
                     // chain this parent supplied. Each committed row before the
                     // last is one of its accepted proposals, in order.
                     let needs_chain = self.seed
@@ -1482,7 +1482,7 @@ fn q4_needs_row(p: &GenParams) -> bool {
     p.temperature > 0. || p.host_picked() || p.logprobs.is_some() || p.force_tokens.is_some()
 }
 
-// TODO(rusty-bends-overhaul): ordinary seeded sampling can verify a block
+// TODO(proof #1217): ordinary seeded sampling can verify a block
 // in order. Never advance grammar, penalties or forced-token state past a pick.
 #[cfg(test)]
 fn dflash_widths(prompt: &[i32], p: &GenParams) -> Result<(Vec<u64>, usize), String> {
@@ -1511,7 +1511,7 @@ fn dflash_widths_at(
     base.ghost = None;
     base.spec_k = None;
     base.force_draft_k = None;
-    // TODO(rusty-bends-overhaul): parent-side DFlash2 width selection accepts steering after
+    // TODO(proof #1217): parent-side DFlash2 width selection accepts steering after
     // Client::generate validates that this load was started with --steer.
     base.steer = None;
     let budget = decode::step::admit_at(prompt, &base, max_ctx)?;
@@ -1532,7 +1532,7 @@ pub(super) mod tests {
 
     #[test]
     fn memory_search_skips_smaller_pools_and_checks_the_full_ledger() {
-        use crate::verified::HbmCat::{CatOther, CatScratch};
+        use crate::decisions::HbmCat::{CatOther, CatScratch};
         let plans = [1, 4].map(|pages| {
             let mut r = MemReport::new();
             r.add(CatScratch, "step", "values", 4096);

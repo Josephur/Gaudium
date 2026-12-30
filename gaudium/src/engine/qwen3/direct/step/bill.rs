@@ -29,7 +29,7 @@ pub(in super::super) struct Bill {
 
 impl Section {
     /// The command pages of the program if no two of its calls shared one.
-    // TODO(rusty-bends-overhaul): never below the pages the SDK takes for the section: a product
+    // TODO(proof #1217): never below the pages the SDK takes for the section: a product
     // has a page per tile, a kernel two and one for its waits, and each call one signal at most.
     pub(in super::super) fn pages(&self) -> usize {
         self.calls
@@ -45,7 +45,7 @@ impl Section {
 }
 
 /// The bill of the programs `gs` of a layout. `verifies`: the verify widths the load runs.
-// TODO(rusty-bends-overhaul): every program `runtime::run` prepares from these graphs is in
+// TODO(proof #1217): every program `runtime::run` prepares from these graphs is in
 // `required` or in its own group.
 pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool) -> Result<Bill> {
     count(gs, l, verifies, &mut Library::unread(), Path::new(""))
@@ -148,7 +148,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
             before = all;
         }
     }
-    // TODO(rusty-bends-overhaul): no set is billed below what the card took for the same calls.
+    // TODO(proof #1217): no set is billed below what the card took for the same calls.
     for n in std::iter::once(&mut out.required).chain(&mut out.groups) {
         *n = n.div_ceil(SHARE);
     }
@@ -280,7 +280,7 @@ mod tests {
 
     /// The 27B takes a DFlash2 drafter through the same programs. Its loads bill the pages and code
     /// windows measured with the DSpine, so those of this drafter must not take more.
-    // TODO(rusty-bends-overhaul): a load never bills less command memory than its programs take.
+    // TODO(proof #1217): a load never bills less command memory than its programs take.
     fn dflash2_27b(fp8: bool, ctx: u64, lib: &mut Library, dir: &Path) -> Result<()> {
         let (s, mut spine) = tests::model(fp8);
         let program = program_context(ctx);
@@ -521,7 +521,7 @@ mod tests {
 
     /// Every whole step over `reaches(all)` pages, with the kernels of `dir` or none.
     fn whole_steps(dir: Option<&Path>, reaches: fn(u32) -> Vec<u32>) -> Result<()> {
-        use crate::verified::KvDtype;
+        use crate::decisions::KvDtype;
         let of = |kv8: bool, (mut s, d): (crate::model_spec::ModelSpec, crate::engine::qwen3::spec::dspine::DSpineCfg)| {
             s.kv_dtype = if kv8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
             (s, d)
@@ -555,7 +555,7 @@ mod tests {
         let gs = graphs_at(s, &d, program_context(ctx));
         let l = Layout::plan_ctx(&gs, true, ctx, s)?;
         assert_eq!(l.numbers() == Numbers::Values8, crate::engine::qwen3::direct::fp8_values(s));
-        assert_eq!(l.kv8(), s.kv_dtype == crate::verified::KvDtype::KvFp8);
+        assert_eq!(l.kv8(), s.kv_dtype == crate::decisions::KvDtype::KvFp8);
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let sram = Arena::sram(48 << 20)?.backing();
         let all = u32::try_from(l.kv_rows() / KV_CHUNK)?;
@@ -588,7 +588,7 @@ mod tests {
     #[test]
     #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
     fn the_pages_a_second_side_takes() -> Result<()> {
-        use crate::verified::KvDtype;
+        use crate::decisions::KvDtype;
         let dir = std::env::var("GAUDIUM_KERNELS")?;
         let of_27b = |kv8: bool, values: bool, drafts: bool| -> Result<(Vec<(u32, GraphBuilder)>, Layout)> {
             let (mut s, mut d) = tests::model(true);
@@ -853,7 +853,7 @@ mod tests {
             eprintln!("35B fp8={fp8} {ctx} drafts={drafts} verifies={verifies}: {b:?}, {:?}", sets.as_ref().map(|s| s.last().map(|c| (c.coverage.mask(), c.forms, c.plan.footprint()))));
             assert!(!sets?.is_empty());
             let [runs, own] = tables_35b(&gs, &l, widths)?;
-            // TODO(rusty-bends-overhaul): the run tables of the programs a load prepares fit the
+            // TODO(proof #1217): the run tables of the programs a load prepares fit the
             // SDK's pool, and past the first page leave room for whole steps.
             assert!(runs <= tables::POOL && (!l.long() || runs - own <= tables::POOL / 2), "{runs} runs in tables, {own} of steps");
         }
