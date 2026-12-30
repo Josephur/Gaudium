@@ -85,22 +85,6 @@ pub fn ls_proto(hello: bool, tls_ready: bool) -> LsProto {
     }
 }
 
-#[inline]
-pub fn ls_proto_is_tls(p: LsProto) -> bool {
-    match p {
-        LsProto::LsTls => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn ls_proto_is_plain(p: LsProto) -> bool {
-    match p {
-        LsProto::LsPlain => true,
-        _ => false,
-    }
-}
-
 /// What --tls-http asks for plain-HTTP requests while the server serves TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LsHttpMode {

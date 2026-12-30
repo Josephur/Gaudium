@@ -24,15 +24,6 @@ pub fn fw_sm3_is_idle(st: FwSm3State) -> bool {
 }
 
 #[inline]
-pub fn fw_sm3_is_resetting(st: FwSm3State) -> bool {
-    match st {
-        FwSm3State::FwSm3Idle => false,
-        FwSm3State::FwSm3Active(max_mme, max_tpc, max_edma) => false,
-        FwSm3State::FwSm3Resetting(peak_mme, peak_tpc, peak_edma) => true,
-    }
-}
-
-#[inline]
 pub fn fw_sm3_is_active(st: FwSm3State) -> bool {
     match st {
         FwSm3State::FwSm3Idle => false,
@@ -111,12 +102,12 @@ pub fn fw_out_race(out: FwSm3Out) -> bool {
 }
 
 #[inline]
-pub fn fw_all_zero(mme: u64, tpc: u64, edma: u64) -> bool {
+pub(crate) fn fw_all_zero(mme: u64, tpc: u64, edma: u64) -> bool {
     ((((mme) == (0_u64))) && (((((tpc) == (0_u64))) && (((edma) == (0_u64))))))
 }
 
 #[inline]
-pub fn fw_sm3_idle_pick(zero: bool, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
+pub(crate) fn fw_sm3_idle_pick(zero: bool, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
     match zero {
         true => FwSm3Out::FwSm3Out(FwSm3State::FwSm3Idle, false, 0_u64, 0_u64, 0_u64, false),
         false => FwSm3Out::FwSm3Out(FwSm3State::FwSm3Active(mme, tpc, edma), false, mme, tpc, edma, false),
@@ -124,7 +115,7 @@ pub fn fw_sm3_idle_pick(zero: bool, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
 }
 
 #[inline]
-pub fn fw_sm3_active_drop(all_z: bool, pm: u64, pt: u64, pe: u64) -> FwSm3Out {
+pub(crate) fn fw_sm3_active_drop(all_z: bool, pm: u64, pt: u64, pe: u64) -> FwSm3Out {
     match all_z {
         true => FwSm3Out::FwSm3Out(FwSm3State::FwSm3Idle, true, pm, pt, pe, false),
         false => FwSm3Out::FwSm3Out(FwSm3State::FwSm3Resetting(pm, pt, pe), false, pm, pt, pe, true),
@@ -132,7 +123,7 @@ pub fn fw_sm3_active_drop(all_z: bool, pm: u64, pt: u64, pe: u64) -> FwSm3Out {
 }
 
 #[inline]
-pub fn fw_sm3_active_step(dropped: bool, pm: u64, pt: u64, pe: u64, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
+pub(crate) fn fw_sm3_active_step(dropped: bool, pm: u64, pt: u64, pe: u64, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
     match dropped {
         true => fw_sm3_active_drop(fw_all_zero(mme, tpc, edma), pm, pt, pe),
         false => {
@@ -149,7 +140,7 @@ pub fn fw_sm3_active_step(dropped: bool, pm: u64, pt: u64, pe: u64, mme: u64, tp
 }
 
 #[inline]
-pub fn fw_sm3_reset_step(all_z: bool, pm: u64, pt: u64, pe: u64) -> FwSm3Out {
+pub(crate) fn fw_sm3_reset_step(all_z: bool, pm: u64, pt: u64, pe: u64) -> FwSm3Out {
     match all_z {
         true => FwSm3Out::FwSm3Out(FwSm3State::FwSm3Idle, true, pm, pt, pe, true),
         false => FwSm3Out::FwSm3Out(FwSm3State::FwSm3Resetting(pm, pt, pe), false, pm, pt, pe, true),
@@ -157,7 +148,7 @@ pub fn fw_sm3_reset_step(all_z: bool, pm: u64, pt: u64, pe: u64) -> FwSm3Out {
 }
 
 #[inline]
-pub fn fw_sm3_step_active(pm: u64, pt: u64, pe: u64, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
+pub(crate) fn fw_sm3_step_active(pm: u64, pt: u64, pe: u64, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
     {
         let dropped = ((((mme) < (pm))) || (((((tpc) < (pt))) || (((edma) < (pe))))));
         fw_sm3_active_step(dropped, pm, pt, pe, mme, tpc, edma)
@@ -165,7 +156,7 @@ pub fn fw_sm3_step_active(pm: u64, pt: u64, pe: u64, mme: u64, tpc: u64, edma: u
 }
 
 #[inline]
-pub fn fw_sm3_step_reset(pm: u64, pt: u64, pe: u64, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
+pub(crate) fn fw_sm3_step_reset(pm: u64, pt: u64, pe: u64, mme: u64, tpc: u64, edma: u64) -> FwSm3Out {
     fw_sm3_reset_step(fw_all_zero(mme, tpc, edma), pm, pt, pe)
 }
 
@@ -192,7 +183,7 @@ pub fn fw_wf_oldest(write_seq: u64, read_seq: u64, cap: u64) -> u64 {
 }
 
 #[inline]
-pub fn fw_wf_drain_pick(behind: bool, write_seq: u64, read_seq: u64, cap: u64, taken: u64) -> u64 {
+pub(crate) fn fw_wf_drain_pick(behind: bool, write_seq: u64, read_seq: u64, cap: u64, taken: u64) -> u64 {
     match behind {
         true => read_seq,
         false => {

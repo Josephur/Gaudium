@@ -19,27 +19,21 @@ pub fn lp_top_count(req: u64, support: u64) -> u64 {
     ((req).min(lp_top_cap())).min(support)
 }
 
-/// First byte of row `i` in a copy of a launch's logits rows (`rb` bytes per row).
-#[inline]
-pub fn lp_row_start(i: u64, rb: u64) -> u64 {
-    (i).checked_mul(rb).expect("a number past 64 bits")
-}
-
 /// Bytes of a copy of `t` logits rows.
 #[inline]
-pub fn lp_copy_bytes(t: u64, rb: u64) -> u64 {
+pub(crate) fn lp_copy_bytes(t: u64, rb: u64) -> u64 {
     (t).checked_mul(rb).expect("a number past 64 bits")
 }
 
 /// Bytes of a host slot that holds `cap` logits rows.
 #[inline]
-pub fn lp_slot_bytes(cap: u64, rb: u64) -> u64 {
+pub(crate) fn lp_slot_bytes(cap: u64, rb: u64) -> u64 {
     (cap).checked_mul(rb).expect("a number past 64 bits")
 }
 
 /// A copy of `t` rows may go into a slot of `cap` rows.
 #[inline]
-pub fn lp_copy_fits(t: u64, cap: u64) -> bool {
+pub(crate) fn lp_copy_fits(t: u64, cap: u64) -> bool {
     ((t) <= (cap))
 }
 
@@ -72,18 +66,4 @@ pub fn lp_slot_ok(p: u64, t: u64, cap: u64) -> bool {
 #[inline]
 pub fn lp_src_fits(t: u64, rb: u64, src: u64) -> bool {
     ((lp_copy_bytes(t, rb)) <= (src))
-}
-
-/// Rows of a step read for its `used` emitted tokens (`t` rows computed).
-#[inline]
-pub fn lp_step_rows(used: u64, t: u64) -> u64 {
-    (used).min(t)
-}
-
-/// The request keeps the decode path it would take without the readout (`False`: it runs the
-/// non-speculative path, whose tokens are the reference every path equals). `want`: the request
-/// asks for log-probabilities; `readout`: the path reads its rows out.
-#[inline]
-pub fn lp_path_keeps(want: bool, readout: bool) -> bool {
-    (((!(want))) || (readout))
 }

@@ -125,7 +125,7 @@ pub fn gg_limit_ok(x: u64, max: u64) -> bool {
 
 /// Shard `k` of a split model of `count` shards says it is shard `no`.
 #[inline]
-pub fn gg_shard_ok(no: u64, k: u64, count: u64) -> bool {
+pub(crate) fn gg_shard_ok(no: u64, k: u64, count: u64) -> bool {
     ((((no) == (k))) && (((k) < (count))))
 }
 
@@ -138,7 +138,7 @@ pub fn gg_shard_in_set(no: u64, own: u64, k: u64, count: u64) -> bool {
 
 /// The shards hold the tensor count the first shard declares (`split.tensors.count`).
 #[inline]
-pub fn gg_tensor_total_ok(declared: u64, total: u64) -> bool {
+pub(crate) fn gg_tensor_total_ok(declared: u64, total: u64) -> bool {
     ((declared) == (total))
 }
 
@@ -160,37 +160,14 @@ pub fn gg_split_complete(present: u64, count: u64) -> bool {
     ((((count) > (0_u64))) && (((present) == (count))))
 }
 
-/// A converter may store the value heads of a linear-attention layer tiled, (r, k), where the
-/// checkpoint groups them, (k, r): `hk` key heads, `r` value heads per key head, `d` values per
-/// head, after `base` leading entries that keep their place. Checkpoint index `i` reads stored
-/// index base + rr * (hk * d) + k * d + dd, with i - base = k * (r * d) + rr * d + dd.
-/// The value-head part: stored offset rr * (hk * d) + (k * d + dd) of checkpoint offset j.
-#[inline]
-pub fn gg_vhead_sum(j: u64, hk: u64, r: u64, d: u64) -> u64 {
-    (({ let __a = { let __a = j; let __b = (r).checked_mul(d).expect("a number past 64 bits"); if __b == 0_u64 { __a } else { __a % __b } }; let __b = d; if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_mul((hk).checked_mul(d).expect("a number past 64 bits")).expect("a number past 64 bits")).checked_add((({ let __a = j; let __b = (r).checked_mul(d).expect("a number past 64 bits"); if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_mul(d).expect("a number past 64 bits")).checked_add({ let __a = { let __a = j; let __b = (r).checked_mul(d).expect("a number past 64 bits"); if __b == 0_u64 { __a } else { __a % __b } }; let __b = d; if __b == 0_u64 { __a } else { __a % __b } }).expect("a number past 64 bits")).expect("a number past 64 bits")
-}
-
 #[inline]
 fn gg_vhead_sum_or_none(j: u64, hk: u64, r: u64, d: u64) -> Option<u64> {
     Some((({ let __a = { let __a = j; let __b = (r).checked_mul(d)?; if __b == 0_u64 { __a } else { __a % __b } }; let __b = d; if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_mul((hk).checked_mul(d)?)?).checked_add((({ let __a = j; let __b = (r).checked_mul(d)?; if __b == 0_u64 { 0_u64 } else { __a / __b } }).checked_mul(d)?).checked_add({ let __a = { let __a = j; let __b = (r).checked_mul(d)?; if __b == 0_u64 { __a } else { __a % __b } }; let __b = d; if __b == 0_u64 { __a } else { __a % __b } })?)?)
 }
 
 #[inline]
-pub fn gg_vhead_tail(j: u64, base: u64, hk: u64, r: u64, d: u64) -> u64 {
-    (base).checked_add(gg_vhead_sum(j, hk, r, d)).expect("a number past 64 bits")
-}
-
-#[inline]
 fn gg_vhead_tail_or_none(j: u64, base: u64, hk: u64, r: u64, d: u64) -> Option<u64> {
     Some((base).checked_add(gg_vhead_sum_or_none(j, hk, r, d)?)?)
-}
-
-#[inline]
-pub fn gg_vhead_pick(i: u64, base: u64, hk: u64, r: u64, d: u64, lead: bool) -> u64 {
-    match lead {
-        true => i,
-        false => gg_vhead_tail((i).saturating_sub(base), base, hk, r, d),
-    }
 }
 
 #[inline]
@@ -204,14 +181,6 @@ fn gg_vhead_pick_or_none(i: u64, base: u64, hk: u64, r: u64, d: u64, lead: bool)
 #[inline]
 pub fn gg_vhead_src(i: u64, base: u64, hk: u64, r: u64, d: u64) -> Option<u64> {
     Some(gg_vhead_pick_or_none(i, base, hk, r, d, ((i) < (base)))?)
-}
-
-/// The `base` leading entries and the value heads: the number of entries over which the reorder
-/// stays in range and sends no two entries to one place (`gg_vhead_src_in_range`,
-/// `gg_vhead_src_one_to_one`).
-#[inline]
-pub fn gg_vhead_len(base: u64, hk: u64, r: u64, d: u64) -> u64 {
-    (base).checked_add((hk).checked_mul((r).checked_mul(d).expect("a number past 64 bits")).expect("a number past 64 bits")).expect("a number past 64 bits")
 }
 
 #[inline]
