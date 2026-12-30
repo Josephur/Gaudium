@@ -1,0 +1,200 @@
+//! The table in which the heap meter records its blocks, and what a frame is charged, as
+//! `gaudium_decisions::heap_meter` decides it. The table is read and written through raw pointers: every slot is inside
+//! it, it always has an empty one, and a removal moves an entry only along the way its own search takes.
+//!
+//! Where the Rust function ends the process over a number that does not fit 64 bits, these answer that there is none.
+#![dialect(Rust)]
+use super::{num, sum, Num};
+
+/// `meter_slot`: where the search for a block with this hash begins, in a table of `cap` slots.
+pub(crate) fn first_slot(hash: u64, cap: u64) -> u64
+    ensures inside { 0 < cap → result < cap }
+    ensures by_the_hash { 0 < cap → (hash / cap) * cap + result ≡ hash }
+{
+    if cap == 0 { hash } else { hash % cap }
+}
+
+/// `meter_next`: the slot that a search looks at behind slot `at`.
+pub(crate) fn next_slot(at: u64, cap: u64) -> Option<u64>
+    ensures inside { (r : ℕ) → result ≡ Some r → 0 < cap → r < cap }
+    ensures in_turn { (r : ℕ) → result ≡ Some r → at + 1 < cap → r ≡ at + 1 }
+    ensures around { (r : ℕ) → result ≡ Some r → cap ≤ at + 1 → r ≡ 0 }
+    ensures none { result ≡ None → at ≡ 18446744073709551615 }
+{
+    let Some(next) = sum(at, 1) else { return None };
+    Some(if next < cap { next } else { 0 })
+}
+
+/// The steps of a search from slot `from` to slot `to`.
+fn steps(from: u64, to: u64, cap: u64) -> Option<u64>
+    ensures forward { (r : ℕ) → result ≡ Some r → from ≤ to → from + r ≡ to }
+    ensures around { (r : ℕ) → result ≡ Some r → to < from → from ≤ cap → from + r ≡ cap + to }
+    ensures past_the_end { (r : ℕ) → result ≡ Some r → to < from → cap < from → r ≡ to }
+    ensures none { result ≡ None → 18446744073709551615 < cap + to }
+{
+    if from <= to {
+        return Some(to - from);
+    }
+    sum(if from <= cap { cap - from } else { 0 }, to)
+}
+
+pub(crate) const NO: u8 = 0;
+pub(crate) const YES: u8 = 1;
+/// A number on the way does not fit 64 bits.
+pub(crate) const NO_NUMBER: u8 = 2;
+
+/// `meter_shifts`: whether the entry found in slot `at`, whose search begins at `home`, moves to the slot `hole` that
+/// was emptied: when that search passes the hole on its way.
+pub(crate) fn moves_back(home: u64, hole: u64, at: u64, cap: u64) -> u8
+    ensures on_its_way {
+        result ≡ 1 → home < cap → hole < cap → at < cap →
+        ((home ≤ hole) × (hole ≤ at)) ⊎ ((at < home) × ((home ≤ hole) ⊎ (hole ≤ at)))
+    }
+    ensures each_on_its_way {
+        home < cap → hole < cap → at < cap → cap ≤ 9223372036854775807 →
+        ((home ≤ hole) × (hole ≤ at)) ⊎ ((at < home) × ((home ≤ hole) ⊎ (hole ≤ at))) → result ≡ 1
+    }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < cap + at }
+    ensures flag { result ≤ 2 }
+{
+    let Some(from_hole) = steps(hole, at, cap) else { return NO_NUMBER };
+    let Some(from_home) = steps(home, at, cap) else { return NO_NUMBER };
+    if from_hole <= from_home { YES } else { NO }
+}
+
+/// `meter_need`: the slots for one block more than `len`, a quarter of them empty.
+pub(crate) fn need(len: u64) -> Option<u64>
+    ensures one_is_empty { (r : ℕ) → result ≡ Some r → len + 1 < r }
+    ensures a_quarter_is_empty { (r : ℕ) → result ≡ Some r → 4 * (len + 1) < 3 * r }
+    ensures no_more { (r : ℕ) → result ≡ Some r → 3 * r ≤ 4 * (len + 1) + 3 }
+    ensures none { result ≡ None → 3 * 18446744073709551615 < 4 * (len + 1) + 3 }
+{
+    let Some(blocks) = sum(len, 1) else { return None };
+    sum(blocks, blocks / 3 + 1)
+}
+
+/// `meter_room`: whether a table takes one block more as it is.
+pub(crate) fn has_room(len: u64, cap: u64) -> u8
+    ensures one_stays_empty { result ≡ 1 → (len + 1 < cap) × (4 * (len + 1) < 3 * cap) }
+    ensures grows_first { result ≡ 0 → 3 * cap < 4 * (len + 1) + 3 }
+    ensures no_number { result ≡ 2 → 3 * 18446744073709551615 < 4 * (len + 1) + 3 }
+    ensures flag { result ≤ 2 }
+{
+    let Some(slots) = need(len) else { return NO_NUMBER };
+    if slots <= cap { YES } else { NO }
+}
+
+/// `meter_grow`: the slots of the table that takes the place of one with `cap`.
+pub(crate) fn grown(len: u64, cap: u64) -> Option<u64>
+    ensures larger { (r : ℕ) → result ≡ Some r → (cap < r) × (2 * cap ≤ r) × (64 ≤ r) }
+    ensures one_stays_empty { (r : ℕ) → result ≡ Some r → (len + 1 < r) × (4 * (len + 1) < 3 * r) }
+    ensures no_more { (r : ℕ) → result ≡ Some r → (r ≡ 64) ⊎ (r ≡ 2 * cap) ⊎ (3 * r ≤ 4 * (len + 1) + 3) }
+    ensures none { result ≡ None → (18446744073709551615 < 2 * cap) ⊎ (3 * 18446744073709551615 < 4 * (len + 1) + 3) }
+{
+    let Some(double) = sum(cap, cap) else { return None };
+    let Some(slots) = need(len) else { return None };
+    let least = if double < 64 { 64 } else { double };
+    Some(if least < slots { slots } else { least })
+}
+
+/// `meter_regrow`: the charge of a block of `old` bytes, charged `charge`, once it has `new` bytes.
+pub(crate) fn recharged(charge: u64, old: u64, new: u64) -> Option<u64>
+    ensures no_more_than_the_block { (r : ℕ) → result ≡ Some r → charge ≤ old → r ≤ new }
+    ensures every_new_byte { (r : ℕ) → result ≡ Some r → old ≤ new → charge ≤ new → r + old ≡ charge + new }
+    ensures what_is_left { (r : ℕ) → result ≡ Some r → new ≤ old → (r ≤ charge) × (r ≤ new) × ((r ≡ charge) ⊎ (r ≡ new)) }
+    ensures none { result ≡ None → old < charge }
+{
+    let held = if charge < new { charge } else { new };
+    sum(held, if old <= new { new - old } else { 0 })
+}
+
+/// `meter_charge` and `meter_fold`: a frame's count with `n` bytes more.
+pub(crate) fn charged(live: u64, n: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ live + n }
+    ensures none { result ≡ None → 18446744073709551615 < live + n }
+{
+    sum(live, n)
+}
+
+/// `meter_rebill`: the count once a block charged `was` is charged `now`.
+pub(crate) fn rebilled(live: u64, was: u64, now: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → was ≤ live + now → r + was ≡ live + now }
+    ensures never_below_nothing { (r : ℕ) → result ≡ Some r → live + now ≤ was → r ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 < live + now }
+{
+    let Some(all) = sum(live, now) else { return None };
+    Some(if was <= all { all - was } else { 0 })
+}
+
+/// `meter_hold`: the count that a frame goes on with. One that reached the top may have overflowed and stays there.
+pub(crate) fn held(top: u64, live: u64, next: u64) -> u64
+    ensures at_the_top_for_good { top ≤ live → result ≡ live }
+    ensures below_it { live < top → result ≡ next }
+{
+    if live < top { next } else { live }
+}
+
+/// `meter_owns`: whether the frame that began with serial `start` owns the block with serial `serial`. The frame
+/// inside it, if there is one (`inner`), began with `next`.
+pub(crate) fn owns(start: u64, serial: u64, inner: bool, next: u64) -> bool
+    ensures since_it_began { result ≡ true → start ≤ serial }
+    ensures not_the_inner_ones { result ≡ true → inner ≡ true → serial < next }
+    ensures each { start ≤ serial → ((inner ≡ false) ⊎ (serial < next)) → result ≡ true }
+{
+    start <= serial && (!inner || serial < next)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_first_slot(hash: u64, cap: u64) -> u64 {
+    first_slot(hash, cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_next_slot(at: u64, cap: u64) -> Num {
+    num(next_slot(at, cap))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_moves_back(home: u64, hole: u64, at: u64, cap: u64) -> u8 {
+    moves_back(home, hole, at, cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_need(len: u64) -> Num {
+    num(need(len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_has_room(len: u64, cap: u64) -> u8 {
+    has_room(len, cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_grown(len: u64, cap: u64) -> Num {
+    num(grown(len, cap))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_recharged(charge: u64, old: u64, new: u64) -> Num {
+    num(recharged(charge, old, new))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_charged(live: u64, n: u64) -> Num {
+    num(charged(live, n))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_rebilled(live: u64, was: u64, now: u64) -> Num {
+    num(rebilled(live, was, now))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_held(top: u64, live: u64, next: u64) -> u64 {
+    held(top, live, next)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_table_owns(start: u64, serial: u64, inner: bool, next: u64) -> bool {
+    owns(start, serial, inner, next)
+}

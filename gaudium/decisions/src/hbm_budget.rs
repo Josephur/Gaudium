@@ -144,3 +144,15 @@ pub fn hbm_grant_prefix_slots(req_slots: u64, slot_bytes: u64, base_planned: u64
 pub fn hbm_grant_prefix_slots_in_rust(req_slots: u64, slot_bytes: u64, base_planned: u64, usable: u64) -> u64 {
     hbm_grant_prefix_if(req_slots, slot_bytes, base_planned, usable, ((((base_planned) > (usable))) || (((slot_bytes) == (0_u64)))))
 }
+
+/// Pages of 4 KiB that one staged kernel takes from the pool that it shares with commands: its window of 64 KiB.
+pub const CODE_WINDOW_PAGES: u64 = 16;
+/// Pages that stay free for prepared commands at least (8 MiB).
+pub const MIN_CMD_RESERVE_PAGES: u64 = 2048;
+
+/// Kernels that may still be staged into a pool of `total` pages, so that one and a half times the `control` pages of
+/// the control's commands stay for commands, and `MIN_CMD_RESERVE_PAGES` at least.
+#[inline]
+pub fn code_slots_left(total: u64, control: u64) -> u64 {
+    total.saturating_sub(control.saturating_add(control / 2).max(MIN_CMD_RESERVE_PAGES)) / CODE_WINDOW_PAGES
+}

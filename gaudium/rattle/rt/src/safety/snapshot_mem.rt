@@ -126,6 +126,52 @@ pub(crate) fn range_inside(off: u64, len: u64, bytes: u64) -> bool
     off <= bytes && len <= bytes - off
 }
 
+/// Where rows lie in a buffer, or that they are not all inside it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rows {
+    pub(crate) ok: bool,
+    pub(crate) off: u64,
+    pub(crate) len: u64,
+}
+
+/// `kv_rows_span`: `count` rows of `row_bytes` bytes from row `start` on, in a buffer of `bytes` bytes.
+pub(crate) fn rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64) -> Rows
+    ensures these_rows { result.ok ≡ true → (result.off ≡ start * row_bytes) × (result.len ≡ count * row_bytes) }
+    ensures inside { result.ok ≡ true → result.off + result.len ≤ bytes }
+    ensures some { result.ok ≡ true → 0 < result.len }
+    ensures inside_the_context {
+        (rows : ℕ) → result.ok ≡ true → 0 < row_bytes → bytes ≡ rows * row_bytes → start + count ≤ rows
+    }
+    ensures before_the_rows_after { (at : ℕ) → result.ok ≡ true → start + count ≤ at → result.off + result.len ≤ at * row_bytes }
+    ensures each { 0 < count → 0 < row_bytes → (start + count) * row_bytes ≤ bytes → result.ok ≡ true }
+{
+    let none = Rows { ok: false, off: 0, len: 0 };
+    let Some(off) = product(start, row_bytes) else { return none };
+    let Some(len) = product(count, row_bytes) else { return none };
+    if len > 0 && range_inside(off, len, bytes) { Rows { ok: true, off, len } } else { none }
+}
+
+/// `code_slots_left`: the kernels that may still be staged into the `total` pages that they share with commands, at 16
+/// pages each, with one and a half times the `control` pages kept for commands, and 2,048 at least.
+pub(crate) fn code_slots_left(total: u64, control: u64) -> u64
+    ensures room_for_commands { 0 < result → (2048 + result * 16 ≤ total) × (control + control / 2 + result * 16 ≤ total) }
+    ensures behind_each_one {
+        (staged : ℕ) → staged < result → (2048 ≤ total - (staged + 1) * 16) × (control + control / 2 ≤ total - (staged + 1) * 16)
+    }
+    ensures all_that_fit {
+        (total < 2048 + (result + 1) * 16) ⊎ (total < control + control / 2 + (result + 1) * 16)
+    }
+{
+    let half = control / 2;
+    let asked = match sum(control, half) {
+        Some(pages) => pages,
+        None => u64::MAX,
+    };
+    let kept = if asked < 2048 { 2048 } else { asked };
+    if total <= kept { 0 } else { (total - kept) / 16 }
+}
+
 /// `kv_piece_len`: the next piece of `len` bytes of which `done` are copied.
 pub(crate) fn piece_len(done: u64, len: u64, piece: u64) -> u64
     ensures exhausted { len ≤ done → result ≡ 0 }
@@ -185,6 +231,16 @@ pub extern "C" fn gr_safety_kv_row_bytes(heads: u64, width: u64, elem: u64) -> N
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_safety_range_inside(off: u64, len: u64, bytes: u64) -> bool {
     range_inside(off, len, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64, out: &mut Rows) {
+    *out = rows_span(start, count, row_bytes, bytes);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_code_slots_left(total: u64, control: u64) -> u64 {
+    code_slots_left(total, control)
 }
 
 #[unsafe(no_mangle)]
