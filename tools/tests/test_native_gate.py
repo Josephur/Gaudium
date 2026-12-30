@@ -32,6 +32,8 @@ if name == "native":
     path.write_text(code)
     path.chmod(0o755)
     print(path)
+elif name == "rapid-stage" and args == ["kernels"]:
+    print("add_norm_gaudi2.o\\t" + "0" * 96)
 """
 
 
@@ -112,3 +114,24 @@ class NativeGateTests(unittest.TestCase):
         trace = self.trace()
         self.assertEqual(trace[-1][0], "process-check")
         self.assertTrue(all("--no-cache" in args for name, args, _ in trace if name == "native"))
+
+    def test_rapid_flag_builds_and_smoke_checks_both_rapid_binaries(self):
+        bad = self.run_gate("--source-only", "--rapid", RATTLE_HOME="")
+        self.assertEqual(bad.returncode, 2)
+        result = self.native("--rapid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("engine and Rapid smoke checks", result.stdout)
+        trace = self.trace()
+        builds = [args for name, args, _ in trace if name == "native"]
+        self.assertEqual([args[0] for args in builds][-2:], ["rapid-stage", "rapid-family"])
+        for args in builds[-2:]:
+            self.assertIn("--sdk", args)
+            self.assertIn("--no-cache", args)
+        rapid_runs = [(name, args) for name, args, _ in trace if name in {"rapid-stage", "rapid-family"}]
+        self.assertEqual(rapid_runs, [
+            ("rapid-stage", ["--version"]),
+            ("rapid-stage", ["--help"]),
+            ("rapid-stage", ["kernels"]),
+            ("rapid-family", ["--version"]),
+            ("rapid-family", ["--help"]),
+        ])

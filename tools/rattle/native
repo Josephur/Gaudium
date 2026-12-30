@@ -32,6 +32,21 @@ PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
 VIDEO = ("gaudium_video", "video/src/lib.rs")
 ENGINE_LIB = "gaudium"
 CLI = "gaudium_cli"
+RAPID_STAGE = "rapid_stage"
+RAPID_FAMILY = "rapid_family"
+ENGINE_BINS = {CLI, RAPID_STAGE, RAPID_FAMILY}
+ENGINE_PROGRAMS = {
+    "gaudium": (native_features.RELEASE,),
+    "rapid-stage": ("rapid-stage",),
+    "rapid-family": ("rapid-family",),
+}
+ENGINE_CRATES = [
+    SNAPSHOT, FILES, TEXT, BOTH,
+    ("gaudium_base", "base/src/lib.rs"),
+    PICTURES, VIDEO,
+    ("gaudium_card", "card/src/lib.rs"),
+    (ENGINE_LIB, "src/lib.rs"),
+]
 # Each leaf is listed under the crate that declares its symbols. The link,
 # source digest and manifest all derive their assembly from this table.
 ASSEMBLY = {
@@ -59,14 +74,9 @@ DECODER_CHECK = "gaudium_decoder_check"
 PANIC_CHECK = "gaudium_panic_check"
 PROGRAMS = {
     "environment-check": [BOTH, ("gaudium_environment_check", "both/tests/environment_contract.rs")],
-    "gaudium": [
-        SNAPSHOT, FILES, TEXT, BOTH,
-        ("gaudium_base", "base/src/lib.rs"),
-        PICTURES, VIDEO,
-        ("gaudium_card", "card/src/lib.rs"),
-        (ENGINE_LIB, "src/lib.rs"),
-        (CLI, "src/main.rs"),
-    ],
+    "gaudium": [*ENGINE_CRATES, (CLI, "src/main.rs")],
+    "rapid-stage": [*ENGINE_CRATES, (RAPID_STAGE, "src/bin/rapid-stage.rs")],
+    "rapid-family": [*ENGINE_CRATES, (RAPID_FAMILY, "src/bin/rapid-family.rs")],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "panic-check": [BOTH, (PANIC_CHECK, "both/tests/panic_contract.rs")],
     "stream-check": [
@@ -106,15 +116,16 @@ def module_files(directory):
 
 def crate_files(name, entry):
     root = ENGINE / entry
-    if name in {"gaudium_tokens", "gaudium_stream"} or root.parent.name == "tests":
+    if name in {"gaudium_tokens", "gaudium_stream"} or root.parent.name in {"tests", "bin"}:
         yield root
     else:
         for path in module_files(root.parent):
-            # The library and executable share src/. Only the top-level
-            # command module belongs to the executable.
+            # The library and executables share src/. Only the top-level
+            # command module belongs to the CLI executable, and src/bin/ belongs
+            # to the separate binary targets.
             if name in (ENGINE_LIB, CLI):
                 top = path.relative_to(root.parent).parts[0]
-                if (top in {"main.rs", "cli", "cli.rs"}) != (name == CLI):
+                if top == "bin" or (top in {"main.rs", "cli", "cli.rs"}) != (name == CLI):
                     continue
             yield path
     yield from (ENGINE / path for path in ASSEMBLY.get(name, ()))
@@ -292,10 +303,10 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
         # source folder as written, and embeds input paths in the object.
         args.extend(["--source-folder", f"{name}/."])
         entry = f"./gaudium/{entry}"
-        if name in {"gaudium_base", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_stream", ENGINE_LIB, CLI, PANIC_CHECK}:
+        if name in {"gaudium_base", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_stream", ENGINE_LIB, *ENGINE_BINS, PANIC_CHECK}:
             args.extend(["--feature", f"{name}/openrattle-native"])
-        # The library and the executable are one Cargo package.
-        package = ENGINE_LIB if name == CLI else name.replace("_", "-")
+        # The library and the executables are one Cargo package.
+        package = ENGINE_LIB if name in ENGINE_BINS else name.replace("_", "-")
         for feature in (features or {}).get(package, ()):
             args.extend(["--feature", f"{name}/{feature}"])
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
@@ -310,7 +321,7 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
             args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}"])
         if sdk is not None:
             args.extend(["--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
-        if name == CLI and os.environ.get("GAUDIUM_BUILD_COMMIT"):
+        if name in ENGINE_BINS and os.environ.get("GAUDIUM_BUILD_COMMIT"):
             args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
         base = work / name
         if cache and cache.restore(name, identity.sha256_records(inputs[name].items()),
@@ -336,7 +347,7 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
     run(cc, "-fPIE", "-pie", imports, *host_objects, "-lm", "-ldl", "-pthread", "-o", image)
     # The default 256 MiB table counts against the decoder's data limit
     # before it can allocate its first frame. Keep the sandbox unchanged.
-    limits = ["--table-space", str(TABLE_BYTES)] if name in {DECODER_CHECK, CLI} else []
+    limits = ["--table-space", str(TABLE_BYTES)] if name in {DECODER_CHECK, *ENGINE_BINS} else []
     rattle("link", "--unproved", *limits, "--crate-name", name, "--image", image,
            "--output", binary, *objects)
 
@@ -356,8 +367,8 @@ def main():
                         help="compile every crate without reading or writing cached intermediates")
     args = parser.parse_args()
     driver = driver_snapshot()
-    if (args.program == "gaudium") != (args.sdk is not None):
-        parser.error("--sdk is required only for gaudium")
+    if (args.program in ENGINE_PROGRAMS) != (args.sdk is not None):
+        parser.error(f"--sdk is required only for {', '.join(ENGINE_PROGRAMS)}")
     print(requirement, file=sys.stderr, flush=True)
     report, tool = identity.inspect_toolchain(mode="build")
     stamp = toolchain_stamp(tool)
@@ -365,7 +376,7 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
     # The host contracts are no release and keep Cargo's bare features.
-    features = native_features.resolve(ENGINE) if args.sdk is not None else None
+    features = native_features.resolve(ENGINE, ENGINE_PROGRAMS[args.program]) if args.sdk is not None else None
     if args.sdk is not None:
         native_sdk.check_commit(native_features.read_manifest(ENGINE / "Cargo.toml"))
     cc = os.environ.get("CC") or "cc"
@@ -374,7 +385,7 @@ def main():
     recipe = identity.sha256_records(driver.items())
     with native_cache.workspace(target) as work:
         sdk = native_sdk.stage(args.sdk, tool, work) if args.sdk is not None else None
-        binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
+        binary = work / (args.program if sdk else f"gaudium-{args.program}")
         cache = None if args.no_cache else native_cache.CrateCache(
             args.cache.resolve() if args.cache else target, work, tool, recipe)
         compile_program(crates, tool, work, binary, inputs, sdk, cache, features, cc)
@@ -408,13 +419,13 @@ def main():
                            "source_sha256": native_sdk.SOURCE,
                            "artifacts_sha256": native_sdk.ARTIFACTS,
                            "adapter_sha256": identity.sha256_file(sdk / native_sdk.ADAPTER)}
-            # What `cargo build --release --features release` enables, by package.
+            # What Cargo enables for this binary's features, by package.
             info["features"] = features
             info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
         assembly = assembly_inputs(crates)
         if assembly:
             info["assembly"] = {path: sources[Path("gaudium") / path] for path in assembly}
-        if crates[-1][0] in {CLI, DECODER_CHECK}:
+        if crates[-1][0] in {*ENGINE_BINS, DECODER_CHECK}:
             info["table_bytes"] = TABLE_BYTES
         manifest = binary.with_suffix(".json")
         manifest.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n")

@@ -41,6 +41,8 @@ def crate_of(command):
 class DriverCli(unittest.TestCase):
     PROGRAMS = {
         "gaudium": ["--sdk", "sdk"],
+        "rapid-stage": ["--sdk", "sdk"],
+        "rapid-family": ["--sdk", "sdk"],
         "checkpoint": [],
         "host-check": [],
         "environment-check": [],
@@ -101,20 +103,22 @@ class DriverCli(unittest.TestCase):
                      patch.object(sys, "argv", ["native", program, *options, "--no-cache"]), \
                      redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                     native.main()
-                    name = "gaudium" if program == "gaudium" else f"gaudium-{program}"
+                    is_engine = program in native.ENGINE_PROGRAMS
+                    name = program if is_engine else f"gaudium-{program}"
                     binary = Path(folder) / "openrattle" / name
                     self.assertEqual(out.getvalue(), f"{binary}\n")
                     self.assertIn(f"Linux {self.processor}", err.getvalue())
                     manifest = json.loads(binary.with_suffix(".json").read_text())
                     self.assertEqual(manifest["program"], program)
                     self.assertEqual(manifest["processor"], self.processor)
-                    features = native_features.resolve(native.ENGINE) if program == "gaudium" else None
+                    features = (native_features.resolve(native.ENGINE, native.ENGINE_PROGRAMS[program])
+                                if is_engine else None)
                     self.assertEqual(manifest.get("features"), features)
                     self.assertEqual(manifest["c_toolchain"], C_TOOLS)
                     self.assertEqual(manifest.get("sdk", {}).get("commit"),
-                                     sdk.COMMIT if program == "gaudium" else None)
+                                     sdk.COMMIT if is_engine else None)
                     self.assertEqual(manifest.get("sdk", {}).get("adapter_sha256"),
-                                     hashlib.sha256(b"adapter").hexdigest() if program == "gaudium" else None)
+                                     hashlib.sha256(b"adapter").hexdigest() if is_engine else None)
 
 
 class ReleaseFeatures(unittest.TestCase):
@@ -148,6 +152,12 @@ class ReleaseFeatures(unittest.TestCase):
         for crate in sdk.CRATES:
             self.assertEqual(cargo.pop(crate.replace("_", "-")), [])
         self.assertEqual(native_set, cargo)
+        for rapid_feature in ("rapid-stage", "rapid-family"):
+            with self.subTest(feature=rapid_feature):
+                rapid_cargo = enabled(rapid_feature)
+                for crate in sdk.CRATES:
+                    self.assertEqual(rapid_cargo.pop(crate.replace("_", "-")), [])
+                self.assertEqual(native_features.resolve(native.ENGINE, (rapid_feature,)), rapid_cargo)
 
     def test_every_crate_of_the_engine_is_compiled_with_its_features(self):
         features = {package: [f"{package}-only"] for package in native_features.resolve(native.ENGINE)}
@@ -378,7 +388,7 @@ class ClientBuild(unittest.TestCase):
             [native.PROCESS_ASM, native.PANIC_PARK_ASM],
         )
         leaves |= {"stream-check": [native.STREAM_ASM], "checkpoint": []}
-        self.assertEqual(set(leaves), set(native.PROGRAMS) - {"gaudium"})
+        self.assertEqual(set(leaves), set(native.PROGRAMS) - set(native.ENGINE_PROGRAMS))
         for program, required in leaves.items():
             with self.subTest(program=program), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -928,11 +938,47 @@ class CheckedCache(unittest.TestCase):
         crates = len(native.PROGRAMS["checkpoint"])
         self.assertEqual(hits, [False] * crates + [True] * crates)
 
+    def test_rapid_targets_compile_with_own_features_and_entry_points(self):
+        for program, crate, feature in (
+            ("rapid-stage", native.RAPID_STAGE, "rapid-stage"),
+            ("rapid-family", native.RAPID_FAMILY, "rapid-family"),
+        ):
+            with self.subTest(program=program), tempfile.TemporaryDirectory() as folder:
+                work = Path(folder)
+                calls = []
+                tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
+                        "RATTLE_LIBRARY": str(work / "lib"),
+                        "RATTLE_DEFAULT_PROCESSOR": "cpu-of-the-pin"}
+
+                def record(command, **options):
+                    calls.append(list(map(str, command)))
+                    self.assertTrue(options["check"])
+
+                crates = native.PROGRAMS[program]
+                features = native_features.resolve(native.ENGINE, native.ENGINE_PROGRAMS[program])
+                _, inputs = native.source_snapshot(crates)
+                with patch.object(subprocess, "run", side_effect=record):
+                    native.compile_program(crates, tool, work, work / program, inputs, work / "sdk",
+                                           features=features)
+                steps = [cmd for cmd in calls if cmd[1] == "bodies"]
+                self.assertEqual([crate_of(cmd) for cmd in steps][-2:], [native.ENGINE_LIB, crate])
+                for command in steps[-2:]:
+                    name = crate_of(command)
+                    self.assertIn(f"{name}/openrattle-native", command)
+                    self.assertIn(f"{name}/{feature}", command)
+                    self.assertNotIn(f"{name}/release", command)
+                link = calls[-1]
+                self.assertEqual(link[1], "link")
+                self.assertEqual(link[link.index("--table-space") + 1], str(16 << 20))
+
     def test_cli_tree_is_separate_from_engine_and_nested_cli_modules(self):
         engine = self.target / "gaudium"
         library, cli = native.PROGRAMS["gaudium"][-2:]
+        stage = native.PROGRAMS["rapid-stage"][-1]
+        family = native.PROGRAMS["rapid-family"][-1]
         files = ["gaudium/Cargo.toml", "gaudium/src/lib.rs", "gaudium/src/main.rs",
                  "gaudium/src/cli/serve.rs", "gaudium/src/vision/cli/mod.rs",
+                 "gaudium/src/bin/rapid-stage.rs", "gaudium/src/bin/rapid-family.rs",
                  "third_party/gguf-iq-grids/grids.rs", "ui/observatory/replay.json",
                  *["gaudium/" + leaf for leaf in native.ASSEMBLY[library[0]]]]
         for name in files:
@@ -941,11 +987,20 @@ class CheckedCache(unittest.TestCase):
         with patch.object(native, "ENGINE", engine):
             before = native.source_snapshot([library])[1]
             previous = native.source_snapshot([cli])[1]
+            stage_before = native.source_snapshot([stage])[1]
+            family_before = native.source_snapshot([family])[1]
             for module in ["src/cli/serve.rs", "src/main.rs"]:
                 (engine / module).write_text("v2")
                 self.assertEqual(native.source_snapshot([library])[1], before)
+                self.assertEqual(native.source_snapshot([stage])[1], stage_before)
+                self.assertEqual(native.source_snapshot([family])[1], family_before)
                 self.assertNotEqual(native.source_snapshot([cli])[1], previous)
                 previous = native.source_snapshot([cli])[1]
+            (engine / "src/bin/rapid-stage.rs").write_text("v2")
+            self.assertEqual(native.source_snapshot([library])[1], before)
+            self.assertEqual(native.source_snapshot([cli])[1], previous)
+            self.assertEqual(native.source_snapshot([family])[1], family_before)
+            self.assertNotEqual(native.source_snapshot([stage])[1], stage_before)
             (engine / "src/vision/cli/mod.rs").write_text("v2")
             self.assertNotEqual(native.source_snapshot([library])[1], before)
 
