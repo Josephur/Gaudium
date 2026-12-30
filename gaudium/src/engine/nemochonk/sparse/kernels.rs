@@ -69,7 +69,7 @@ pub(super) struct Kernel {
 
 pub(super) const DSA_LAYERNORM: Kernel = Kernel {
     file: "dsa_layernorm_gaudi2.o",
-    pin: pin("340173a157bfe47f61f7c02c9cca96a892ccf49261046ecb3026f4042db087557f5f80cd25930978211d4d075d85ee59"),
+    pin: pin("87deec51816ebeccaa6ae29ce3fb31cd78f4914718bd353d3ba7572ec0bda02cdbc8bc13fde54b9f964f8b3efdc02172"),
     operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16)],
     validate: validate_layernorm,
 };
@@ -276,7 +276,7 @@ pub(super) const DSA_SOFTMAX: Kernel = Kernel {
 
 pub(super) const DSA_OUT: Kernel = Kernel {
     file: "dsa_out_gaudi2.o",
-    pin: pin("f7a148f0c845573a14873a912aa9c69df27b37ac573b19e4ee413f806efb004de1b6ae8b2268aa39c005a133fbd306a9"),
+    pin: pin("381efa0d84667d356065f45b95196f56f7f24f0b5a04e122a4e2bfd5fa3980f79bd29555bb18fb248a3c170a5da8a5db"),
     operands: &[Input(F32), Input(F32), Output(Bf16)],
     validate: validate_out,
 };

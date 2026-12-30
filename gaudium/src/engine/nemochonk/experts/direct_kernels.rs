@@ -289,7 +289,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "nc_wres_read_norm_gaudi2.o",
-        pin("b5e19315ef526fd91f804106a828bb7e767965280f954e9455e54f1a60dca7b29829c7a3b5c679de389ecec01abaf9a9"),
+        pin("cc6b767e1a62441c0a3a6725a896ed1d97e190046537ab4b918084488c4d8d580d56393733db7d3a23e00db6690a02af"),
         &[Input(Bf16), Input(F32), Input(Bf16), Output(Bf16)],
         1,
         validate_nc_wres_read_norm,
