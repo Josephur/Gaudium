@@ -600,7 +600,8 @@ a { color: var(--link); }
 .insight-body > [hidden] { display: none; }
 /* index tabs: each has a shape, the chosen one is open to the panel below. The line under the row is a shadow of the row
    and a border of each tab: the row scrolls, so it would cut off anything that overlaps its edge. */
-.insight-tabs { flex-wrap: nowrap; gap: 3px; padding: 4px 6px 0; border-bottom: 0; box-shadow: inset 0 -1px var(--line2); scrollbar-width: none; }
+/* (every tab is in view: those that do not fit go to a second line) */
+.insight-tabs { flex-wrap: wrap; gap: 3px; padding: 4px 6px 0; border-bottom: 0; box-shadow: inset 0 -1px var(--line2); scrollbar-width: none; }
 .insight-tabs::-webkit-scrollbar { display: none; }
 .insight-tabs .tab { flex: none; display: inline-flex; align-items: center; gap: 5px; min-height: 38px; padding: 0 8px; background: var(--sunk);
   border: 1px solid var(--line2); border-radius: var(--r-s) var(--r-s) 0 0; }
