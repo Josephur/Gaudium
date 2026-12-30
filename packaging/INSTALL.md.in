@@ -2,7 +2,7 @@
 
 This archive is Gaudium @VERSION@ for the Intel Gaudi 2 (HL-225), built for Linux x86_64 and
 tested with release @SDK_RELEASE@ of the Intel Gaudi SDK. @BUILT_WITH@
-`bin/gaudium --version` names OpenRattle when it made the binary.
+See [Which build this is](#which-build-this-is-and-the-way-back) for the way back to the other build.
 
 Gaudium is in the middle of a port to Rust (see `README.md`): interfaces and flags still
 change, and this is not a stable release.
@@ -85,6 +85,23 @@ Leave it out where a queue hands out the card. `--h6 auto` (or `GAUDIUM_H6=auto`
 Direct engines from the installed `libSynapse.so`. A file with the table can be named instead.
 The server stages `--weight-patch` views in a temporary directory by default. Use `--cache-dir <dir>`
 to choose a staging directory and cache Qwen DSpine tables there.
+
+## Which build this is, and the way back
+
+Every version comes in two builds. This archive is: @BUILT_WITH@
+
+| Archive | `bin/gaudium --version` | Runs on |
+|---|---|---|
+| `gaudium-@VERSION@-linux-x86_64.tar.gz`: the release | `gaudium @VERSION@ (<commit>, OpenRattle, unproved link)` | x86-64-v3 processors |
+| `gaudium-@VERSION@-linux-x86_64-cargo.tar.gz` | `gaudium @VERSION@ (<commit>)` | any x86-64 processor |
+
+The two builds can need different glibc versions, and the requirements in each archive name its own. "Unproved
+link" means that no proof covers the finished executable. On an older processor the first one
+refuses to start and names what is missing.
+
+If the release misbehaves, stop the server, unpack the `-cargo` archive beside this one and start its
+`bin/gaudium` with the same arguments, also with the same `--kernels` folder. Models, settings, built kernels
+and caches are the same for both builds, so nothing has to be converted in either direction.
 
 ## HTTPS
 

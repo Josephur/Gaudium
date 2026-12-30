@@ -4,16 +4,17 @@
 #   packaging/package-release.sh --sdk-version <apt version of the Intel Gaudi SDK packages>
 #                                [--builder cargo|native]   default: that of packaging/engine.py, which decides it
 #                                [--bin <gaudium binary>]   default: where packaging/engine.py build puts it
-#                                [--out <dir>]              default: dist, native: dist/native
+#                                [--out <dir>]              default: dist, for the other builder dist/<builder>
 #
-# `--builder` says what made the binary. `native` is `tools/rattle/native gaudium` (OpenRattle, an unproved link):
-# the archive has the same layout and also carries the build record, which is checked against the binary and this
-# checkout, and the licence texts of OpenRattle. It needs RATTLE_HOME and Python 3.11.
+# `--builder` says what made the binary. `native`, the release, is `tools/rattle/native gaudium` (OpenRattle, an
+# unproved link): the archive also carries the build record, which is checked against the binary and this checkout, and
+# the licence texts of OpenRattle. It needs RATTLE_HOME and Python 3.11. `cargo` is the same version built with Cargo,
+# the way back: the layout is the same, and `-cargo` follows in the names of its files.
 #
 # Writes into the output directory:
-#   gaudium-<version>-linux-x86_64.tar.gz           the archive
-#   gaudium-<version>-linux-x86_64.tar.gz.sha256    its SHA-256 (`sha256sum -c`)
-#   RELEASE_NOTES.md                                the text of the GitHub release
+#   gaudium-<version>-linux-x86_64[-cargo].tar.gz           the archive
+#   gaudium-<version>-linux-x86_64[-cargo].tar.gz.sha256    its SHA-256 (`sha256sum -c`)
+#   RELEASE_NOTES.md                                        the text of the GitHub release, the same for both builds
 #
 # The archive holds the engine binary, the Web UI, the documents, and the SOURCES of the
 # kernels (`kernels/`). The Intel Gaudi SDK's compiler puts code of its own into the kernel objects, so every user
@@ -31,7 +32,8 @@ umask 022
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 sdk_version=""
-builder=$(python3 -B "$root/packaging/engine.py" builder)
+default_builder=$(python3 -B "$root/packaging/engine.py" builder)
+builder=$default_builder
 bin=""
 out=""
 
@@ -47,21 +49,22 @@ while (($#)); do
   esac
 done
 
-# What depends on the builder: the output folder, and what the documents say (no "|" or "&" in the texts).
+# What depends on the builder: the names, and what the documents say (no "|" or "&" in the texts).
+level=$(sed -n 's/^default_processor=//p' "$root/tools/rattle/openrattle.pin")
 case $builder in
   cargo)
-    out=${out:-$root/dist}
+    variant=-cargo
     built_with="Built with Cargo and Rust."
     processor="any x86-64 (faster paths are chosen at run time)"
     processor_need="Any x86-64 processor. The engine chooses its faster paths at run time." ;;
   native)
-    out=${out:-$root/dist/native}
-    level=$(sed -n 's/^default_processor=//p' "$root/tools/rattle/openrattle.pin")
+    variant=""
     built_with="Built with OpenRattle for $level processors. The link of the executable is unproved."
-    processor="$level with OS support for AVX state (no other code path: SIGILL without it)"
-    processor_need="An **$level** processor, and an operating system that supports its AVX state. The whole executable uses these instructions and stops with \`SIGILL\` without them. Where \`ld.so --help\` lists hardware capabilities, look for \`$level (supported, searched)\`." ;;
+    processor="$level with OS support for AVX state (no other code path: the start is refused without it)"
+    processor_need="An **$level** processor, and an operating system that supports its AVX state. The whole executable uses these instructions, so it refuses to start without them and names what is missing. Where \`ld.so --help\` lists hardware capabilities, look for \`$level (supported, searched)\`." ;;
   *) die "--builder is cargo or native (got '$builder')" ;;
 esac
+if [[ $builder == "$default_builder" ]]; then out=${out:-$root/dist}; else out=${out:-$root/dist/$builder}; fi
 bin=${bin:-$(python3 -B "$root/packaging/engine.py" path --builder "$builder")}
 
 [[ $sdk_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] \
@@ -85,7 +88,8 @@ changed=$(git -C "$root" status --porcelain --untracked-files=all -- \
   gaudium kernels ui docs third_party tools/rattle packaging LICENSE THIRD_PARTY_NOTICES.md README.md)
 [[ -z $changed ]] || die "the archive names commit $commit, and these files are not as in it:"$'\n'"$changed"
 
-name="gaudium-$version-linux-x86_64"
+release="gaudium-$version-linux-x86_64"
+name="$release$variant"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 stage_root=$(mktemp -d "$out/stage.XXXXXX")
@@ -111,9 +115,20 @@ committed=$(git -C "$root" log -1 --format=%ct "$commit")
 epoch=${SOURCE_DATE_EPOCH:-$committed} # the date of the packed files
 first_line() { { "$@" 2>/dev/null || true; } | head -n 1; }
 or_unknown() { local v; v=$(cat); echo "${v:-unknown}"; }
-# the newest glibc symbol version the binary asks for: it runs on that glibc or a later one
-glibc_min=$({ objdump -T "$stage/bin/gaudium" 2>/dev/null || true; } | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
-  | sort -Vu | tail -n 1 | sed 's/^GLIBC_//' | or_unknown)
+# The newest non-weak glibc version in the executable's VERNEED section (.gnu.version_r):
+# a Flags: WEAK entry only warns on an older glibc, while a non-weak entry fails load.
+glibc_min=$({ LC_ALL=C readelf -W --version-info "$stage/bin/gaudium" 2>/dev/null || true; } | awk '
+  /^[[:space:]]*Version needs section / { in_needs = 1; next }
+  in_needs && (/^$/ || /^[[:space:]]*Version /) { in_needs = 0; next }
+  in_needs && /Name:[[:space:]]+GLIBC_[0-9]+(\.[0-9]+)+/ && /Flags:/ {
+    flags = $0
+    sub(/^.*Flags:[[:space:]]*/, "", flags)
+    sub(/[[:space:]]+Version:.*$/, "", flags)
+    if (flags !~ /(^|[^A-Za-z0-9_])WEAK([^A-Za-z0-9_]|$)/) {
+      if (match($0, /GLIBC_[0-9]+(\.[0-9]+)+/)) print substr($0, RSTART + 6, RLENGTH - 6)
+    }
+  }
+' | sort -Vu | tail -n 1 | or_unknown)
 os_name=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") | or_unknown)
 if [[ $builder == native ]]; then
   tools=$(python3 -B "$root/packaging/native-record.py" "$bin" "$stage") || die "the native build is not packed (see above)"
@@ -165,12 +180,20 @@ tar -C "$stage_root" --sort=name --owner=0 --group=0 --numeric-owner --mode=u=rw
   | gzip -n -9 > "$archive"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 
+# Both builds write the same text: CI makes the Cargo files of a release, and the native ones are added to it.
 cat > "$out/RELEASE_NOTES.md" <<NOTES
 Gaudium $version for the Intel Gaudi 2, Linux x86_64.
 
-**\`$name.tar.gz\`** holds the \`gaudium\` binary, the Web UI and the sources of the TPC kernels.
-\`INSTALL.md\` in the archive has the steps; \`$name.tar.gz.sha256\` is its SHA-256
-(\`sha256sum -c $name.tar.gz.sha256\`).
+**\`$release.tar.gz\`** is the release. It holds the \`gaudium\` binary, the Web UI and the sources
+of the TPC kernels. The binary is built with OpenRattle for **$level** processors and refuses to start
+on older ones. **The link of the executable is unproved.**
+
+**\`$release-cargo.tar.gz\`** is the same version built with Cargo and Rust, for any x86-64
+processor. It is also the way back if the release misbehaves: both take the same kernels, models,
+settings and caches. \`gaudium --version\` says \`OpenRattle, unproved link\` only for the release.
+
+\`INSTALL.md\` in each archive has the steps and the oldest glibc it runs on. The \`.sha256\` file
+beside each file is its SHA-256 (\`sha256sum -c <file>.sha256\`).
 
 **No Intel Gaudi software is included, and no compiled kernel.** Install the Intel Gaudi driver,
 firmware and SDK (SynapseAI, \`tpc-clang\`) yourself from Intel, then build the kernels from the
@@ -178,14 +201,11 @@ sources in the archive with \`make -C kernels -j"\$(nproc)"\`. This release was 
 release **$sdk_release** (packages \`$sdk_version\`). See the
 [Intel Gaudi installation guide](https://docs.habana.ai/en/latest/Installation_Guide/index.html).
 
-The same files come as Linux packages, laid out for the system with a service unit:
+Both also come as Linux packages, laid out for the system with a service unit:
 \`gaudium_${version}-1_amd64.deb\`, \`gaudium-${version}-1.x86_64.rpm\` and
-\`gaudium-${version}-1-x86_64.pkg.tar.zst\` (Arch), each with its \`.sha256\`. After installing one,
-build the kernels with \`sudo gaudium-build-kernels\`; \`/usr/share/doc/gaudium/PACKAGES.md\` has the steps.
-
-$built_with $processor_need
-
-Built on $os_name; the binary needs glibc $glibc_min or later.
+\`gaudium-${version}-1-x86_64.pkg.tar.zst\` (Arch). Those of the Cargo build have \`1.cargo\` in place
+of \`1\`. After installing one, build the kernels with \`sudo gaudium-build-kernels\`;
+\`/usr/share/doc/gaudium/PACKAGES.md\` has the steps.
 
 Gaudium is in the middle of a port to Rust: interfaces and flags still change, and this is not
 a stable release.

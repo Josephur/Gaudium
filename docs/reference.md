@@ -39,8 +39,9 @@ Every `tools/rattle/native` target requires Linux **x86-64-v3** to build and run
 and OS must provide the full feature level, including AVX2, BMI1, BMI2 and FMA with OS support
 for AVX/YMM state. The pinned compiler can use these instructions in ordinary code and in the
 standard library, before any assembly dispatch checks. Those checks still select the
-implementations of individual operations. A native executable can fault with `SIGILL` at
-startup on an incompatible host.
+implementations of individual operations. The `gaudium` executable checks the processor before
+any of this code runs. On an incompatible host it names what is missing and ends with status 2.
+The other targets have no such check and can fault with `SIGILL`.
 
 Set `RATTLE_HOME` to the verified checkout's `rattle/` directory with its built compiler and
 standard library. Install Python 3, a system C compiler and linker (`CC` defaults to `cc`),
@@ -84,9 +85,9 @@ decoder=$(tools/rattle/native decoder-check)
 "$decoder" --engine "$engine"
 ```
 
-This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set, and an SDK host adapter that none of the C compilers listed there made. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set, and an SDK host adapter that none of the C compilers listed there made. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the Cargo build of a release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
 
-The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete. `packaging/engine.py` holds the choice of the release executable and the way back ([releasing](releasing.md#the-choice-of-the-release-executable)).
+The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. This is the build of a release. `packaging/engine.py` holds that choice and the way back to the Cargo build ([releasing](releasing.md#the-choice-of-the-release-executable)).
 
 ## Native checkpoint tool
 

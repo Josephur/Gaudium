@@ -52,6 +52,33 @@ card-holding process: interrupting `habanalabs` teardown can wedge a task in uni
 state holding `/dev/accel/accel*` until reboot (`gaudium.service` sets `TimeoutStopSec=360` for
 clean drainage, and `gaudium --doctor` / startup preflight detects wedged `D`-state holders).
 
+## Which build this is, and the way back
+
+A release has two sets of packages. `gaudium --version` says which one is installed:
+
+| Release number | `gaudium --version` | Runs on |
+|---|---|---|
+| `1`: the release | `gaudium <version> (<commit>, OpenRattle, unproved link)` | x86-64-v3 processors |
+| `1.cargo`: the same version built with Cargo | `gaudium <version> (<commit>)` | any x86-64 processor |
+
+In an Arch package only the file name has `1.cargo`, and `pacman -Q` shows `1` for both. The two builds can need
+different glibc versions: the package manager checks it. "Unproved link" means that no proof covers the
+finished executable. On an older processor the first one
+refuses to start and names what is missing. If it misbehaves, install the other one in its place. Models,
+settings, built kernels and caches stay as they are:
+
+```bash
+sudo systemctl stop gaudium
+sudo apt install ./gaudium_<version>-1.cargo_amd64.deb       # or
+sudo dnf install ./gaudium-<version>-1.cargo.x86_64.rpm      # or
+sudo pacman -U gaudium-<version>-1.cargo-x86_64.pkg.tar.zst
+gaudium --version
+sudo systemctl start gaudium
+```
+
+To return to the release: `apt install --allow-downgrades`, `dnf downgrade` or `pacman -U` with its file. The
+next version replaces either one.
+
 ## Host prerequisites & tuning
 
 - **Linux kernel 6.8+:** boot with `iommu=pt` (alongside `intel_iommu=on` or `amd_iommu=on`) and

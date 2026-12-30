@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Linux packages of Gaudium (.deb, .rpm, Arch .pkg.tar.zst) from the release archive.
 #
-#   packaging/build-packages.sh --archive <gaudium-<version>-linux-x86_64.tar.gz>
+#   packaging/build-packages.sh --archive <gaudium-<version>-linux-x86_64[-cargo].tar.gz>
 #                               [--out <dir>]                 default: the archive's directory
 #                               [--formats deb,rpm,archlinux] default: all three
 #                               [--nfpm <nfpm binary>]        default: nfpm on PATH (https://nfpm.goreleaser.com)
@@ -40,8 +40,12 @@ done
 command -v "$nfpm" >/dev/null 2>&1 || die "nfpm not found ('$nfpm'): https://nfpm.goreleaser.com"
 archive=$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")
 base=$(basename "$archive" .tar.gz)
-[[ $base =~ ^gaudium-(.+)-linux-x86_64$ ]] || die "'$base.tar.gz' is not named gaudium-<version>-linux-x86_64.tar.gz"
+[[ $base =~ ^gaudium-(.+)-linux-x86_64(-cargo)?$ ]] || die "'$base.tar.gz' is not named gaudium-<version>-linux-x86_64[-cargo].tar.gz"
 version=${BASH_REMATCH[1]}
+# The package of the Cargo build has the same name, so one replaces the other, and a higher release number: it is an
+# upgrade for apt and dnf, which keeps the settings and the enabled service. An Arch release is a plain number, so
+# there only the file name says it.
+release=1; [[ -z ${BASH_REMATCH[2]} ]] || release=1.cargo
 out=${out:-$(dirname "$archive")}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -66,6 +70,9 @@ commit_date=$(sed -n -E 's/^commit date +([0-9TZ:-]+)$/\1/p' "$src/BUILD-INFO.tx
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date -u -d "$commit_date" +%s)}
 built_with=$(sed -n -E 's/^builder +(cargo|native): (.+)$/\2/p' "$src/BUILD-INFO.txt")
 [[ -n $built_with && $built_with != *[\|\&]* ]] || die "BUILD-INFO.txt names no builder"
+builder=$(sed -n -E 's/^builder +(cargo|native): .+$/\1/p' "$src/BUILD-INFO.txt")
+[[ $builder == cargo ]] && named=1.cargo || named=1
+[[ $named == "$release" ]] || die "the archive's name does not fit its builder, $builder"
 
 # --- the system layout ---
 st="$work/stage"
@@ -89,7 +96,7 @@ while IFS= read -r -d '' f; do
   [[ $(head -c 4 "$f" | od -An -c | tr -d ' ') == '177ELF' ]] && die "an ELF file other than the engine: ${f#"$st"}"
 done < <(find "$st" -type f -print0)
 
-sed -e "s|@VERSION@|$version|g" -e "s|@STAGE@|$st|g" -e "s|@SCRIPTS@|$here/linux|g" -e "s|@GLIBC_MIN@|$glibc_min|g" \
+sed -e "s|@VERSION@|$version|g" -e "s|@RELEASE@|$release|g" -e "s|@STAGE@|$st|g" -e "s|@SCRIPTS@|$here/linux|g" -e "s|@GLIBC_MIN@|$glibc_min|g" \
   -e "s|@BUILT_WITH@|$built_with|g" \
   "$here/linux/nfpm.yaml.in" > "$work/nfpm.yaml"
 if grep -n '@[A-Z_]*@' "$work/nfpm.yaml"; then die "nfpm.yaml.in has a placeholder this script does not fill"; fi
@@ -123,8 +130,9 @@ for fmt in "${fmts[@]}"; do
   else
     echo "build-packages: note: no rpm tool here, the rpm package's file list was not checked" >&2
   fi
-  mv "$pkg" "$out/"
   name=$(basename "$pkg")
+  [[ $fmt != archlinux ]] || name=${name/-1-x86_64/-$release-x86_64}
+  mv "$pkg" "$out/$name"
   (cd "$out" && sha256sum "$name" > "$name.sha256")
   echo "build-packages: wrote $out/$name ($(du -h "$out/$name" | cut -f1))"
 done
