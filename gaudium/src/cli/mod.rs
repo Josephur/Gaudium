@@ -21,7 +21,7 @@ mod workers;
 mod tests;
 
 use commands::{
-    compare_weights, hpu_smoke, inspect_model, run_core_self_check, run_embed,
+    compare_weights, inspect_model, run_core_self_check, run_embed,
     run_fp8_calibrate, run_fp8_pack, run_kv_calibrate, run_make_cert, run_tokenize,
     run_trim_cache, run_vision_suite,
 };
@@ -32,7 +32,7 @@ use turn::{Task, Turn};
 
 /// The commands that read their arguments by place, with the fewest and the most arguments
 /// each takes. One that is not named here never runs, nor one with another number of them.
-const BY_PLACE: [(&str, usize, usize); 12] = [
+const BY_PLACE: [(&str, usize, usize); 8] = [
     ("--inspect-model", 1, 1),
     ("--compare-weights", 2, usize::MAX),
     ("--tokenize", 2, 2),
@@ -40,11 +40,7 @@ const BY_PLACE: [(&str, usize, usize); 12] = [
     ("--fp8-keep", 3, 3),
     ("--apply-template", 2, 2),
     ("--doctor", 0, 2),
-    ("--hpu-smoke", 0, 0),
-    (gaudium::nic::selftest::FLAG, 0, 1),
-    (gaudium::mme::selftest::FLAG, 0, 0),
-    ("--probe-copy", 0, 1),
-    ("--probe-park-copy", 0, 1),
+    (gaudium::nic::selftest::FLAG, 1, 1),
 ];
 
 /// Behind `--doctor`: also calculate on the card, with the kernels of the folder that follows.
@@ -78,6 +74,7 @@ pub(crate) fn run() {
         args[1] = task.selector().into();
     }
     let rest = &args[1..];
+    let links = !front.has_no_comm_layer();
     let mut turn = Turn::new(task, front, setup);
     if args.len() >= 3 && args[1] == "--vision-suite" {
         match turn.offer(&["--vision-suite"], |turn| run_vision_suite(rest, turn)) {
@@ -157,6 +154,20 @@ pub(crate) fn run() {
         let help = placed.map_or(usage::print_usage as fn(), |(name, ..)| usage::command_help(name));
         help();
         return;
+    }
+    // What is gone is named before the arguments are counted, so that no old line ends as an incomplete one.
+    if let Some(word) = mode {
+        if let Some((_, why)) = direct::RETIRED_COMMANDS.iter().find(|(name, _)| *name == word) {
+            eprintln!("FAIL: {why}");
+            process::exit(2);
+        }
+        if word == gaudium::nic::selftest::FLAG {
+            turn.front().refuse_retired(word);
+            if args.len() == 2 {
+                eprintln!("FAIL: {}", direct::NIC_SELFTEST_NEEDS_ITS_IMAGE);
+                process::exit(2);
+            }
+        }
     }
     // Check the positional arguments before applying the global options.
     let fits = placed.is_some_and(|(_, least, most)| (*least..=*most).contains(&(args.len() - 2)))
@@ -253,7 +264,7 @@ pub(crate) fn run() {
         return;
     }
     if args[1] == "--doctor" {
-        let (report, tuning) = gaudium::synapse::preflight::run_doctor();
+        let (report, tuning) = gaudium::synapse::preflight::run_doctor(links);
         print!("{}", report.format_doctor(&tuning));
         if report.blocks_open() {
             process::exit(1);
@@ -271,61 +282,10 @@ pub(crate) fn run() {
         }
         return;
     }
-    if args.len() == 2 && args[1] == "--hpu-smoke" {
-        if let Err(e) = hpu_smoke() {
-            eprintln!("HPU SMOKE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.len() == 2 && args[1] == gaudium::nic::selftest::FLAG {
-        if let Err(e) = gaudium::nic::selftest::run() {
-            eprintln!("NIC SELFTEST FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if direct {
         if let Err(e) = gaudium::signals::run_direct_command(|| gaudium::engine::insight::nic_selftest::run(&args[2])) {
             eprintln!("NIC SELFTEST FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.len() == 2 && args[1] == gaudium::mme::selftest::FLAG {
-        if let Err(e) = gaudium::mme::selftest::run() {
-            eprintln!("MME SELFTEST FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if (args.len() == 2 || args.len() == 3) && args[1] == "--probe-copy" {
-        let gib = match args.get(2).map(|s| s.parse::<u64>()) {
-            None => 2,
-            Some(Ok(g)) if g > 0 => g,
-            _ => {
-                eprintln!("COPY PROBE FAIL: --probe-copy expects a whole number of GiB");
-                process::exit(1);
-            }
-        };
-        if let Err(e) = gaudium::synapse::xfer::probe(gib) {
-            eprintln!("COPY PROBE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if (args.len() == 2 || args.len() == 3) && args[1] == "--probe-park-copy" {
-        let gib = match args.get(2).map(|s| s.parse::<u64>()) {
-            None => 4,
-            Some(Ok(g)) if g > 0 => g,
-            _ => {
-                eprintln!("PARK COPY PROBE FAIL: --probe-park-copy expects a whole number of GiB");
-                process::exit(1);
-            }
-        };
-        if let Err(e) = gaudium::synapse::net_edma::probe(gib) {
-            eprintln!("PARK COPY PROBE FAIL: {e}");
             process::exit(1);
         }
         return;

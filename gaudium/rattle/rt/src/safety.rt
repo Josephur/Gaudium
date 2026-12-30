@@ -1,6 +1,7 @@
 //! The decisions that keep a card safe, as `gaudium_base` makes them in Rust, each with what it promises:
-//! parking (`prefix_park`), the circuit breaker (`circuit_breaker`), and the memory and slot decisions of
-//! `gaudium_base::decisions` (`snapshot_mem`, `snapshot_slots`).
+//! parking (`prefix_park`), the circuit breaker (`circuit_breaker`), the memory and slot decisions of
+//! `gaudium_base::decisions` (`snapshot_mem`, `snapshot_slots`), and what a network core may be given (`nic_core`,
+//! `radar`).
 //!
 //! No function here panics, on any input: where the Rust function ends the process over a number that does not fit
 //! 64 bits, this one answers that it does not fit, and the Rust side of the border ends the process as before. None
@@ -9,7 +10,9 @@
 
 pub(crate) mod circuit_breaker;
 pub(crate) mod ctx_budget;
+pub(crate) mod nic_core;
 pub(crate) mod prefix_park;
+pub(crate) mod radar;
 pub(crate) mod snapshot_mem;
 pub(crate) mod snapshot_slots;
 

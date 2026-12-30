@@ -593,7 +593,7 @@ pub struct VisionReport {
     pub prep_ms: f64,
     /// Tower launches until the last image's embeddings are in HBM (synced).
     pub encode_ms: f64,
-    /// Tower recipes compiled (or loaded from the recipe cache) on first use of an image size.
+    /// Tower programs prepared on the first use of an image size.
     pub compile_ms: f64,
     /// M-RoPE table rows computed and uploaded for the request.
     pub rope_ms: f64,

@@ -171,6 +171,8 @@ test('api.buildBody wires xray logprobs and fork continueFinal flags cleanly', (
   const b1 = buildBody([{ role: 'user', content: 'hi' }], sXray, [], { supportsLogprobs: true });
   assert.equal(b1.logprobs, true);
   assert.equal(b1.top_logprobs, 5);
+  const top = (xrayTop) => buildBody([{ role: 'user', content: 'hi' }], { ...sXray, xrayTop }).top_logprobs;
+  assert.deepEqual(['', '1', 12, '20', '0', '21', '2.5', 'x'].map(top), [5, 1, 12, 20, 5, 5, 5, 5], 'a number the server does not take is not sent');
   assert.equal(b1.continue_final_message, undefined);
 
   const b2 = buildBody([{ role: 'user', content: 'hi' }], sXray, [], { supportsLogprobs: false });

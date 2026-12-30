@@ -33,7 +33,7 @@ use crate::nic::insight::InsightTap;
 use crate::nic::probe_train::{self as train, Outcome, Part, Reply};
 use crate::nic::probes::{self, ProbeSet};
 use crate::nic::{layout as fw, options, twin};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use crate::tokenizer::Tokenizer;
 
 /// File name of a model's own probes in its `<model_dir>-gaudium-pc` directory.

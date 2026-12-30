@@ -23,11 +23,11 @@ fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() 
     assert!(run(&store[2..4]).contains("--prompt-save needs --prompt-store"));
 }
 
-/// The mock engine opens no Direct owner, so it keeps the firmware and the other options that
-/// stand before the command. The retired recipe build is refused before any of them takes effect.
+/// A retired firmware option is refused before its image or a model is read, also with the mock engine, which opens no
+/// card. The retired recipe build is named first where both stand in a line.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn only_a_command_without_a_direct_owner_keeps_its_global_options() {
+fn a_retired_firmware_option_is_refused_with_every_command() {
     let run = |front: &[&str], command: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
             .env_remove("GAUDIUM_H6")
@@ -41,18 +41,18 @@ fn only_a_command_without_a_direct_owner_keeps_its_global_options() {
     };
     let firmware = ["--mme-firmware", "missing-image"];
     for command in [&["--serve"][..], &["--generate"], &["--embed", "x"]] {
-        assert!(run(&firmware, command).contains("--mme-firmware is not used by Direct engines"), "{command:?}");
+        assert!(run(&firmware, command).contains("--mme-firmware has been retired"), "{command:?}");
         for front in [&firmware[..], &["--no-comm-layer"]] {
             let retired = run(front, &[command, &["--build-cache"]].concat());
             assert!(retired.contains("--build-cache has been retired"), "{command:?} {retired}");
-            assert!(!retired.contains("missing-image") && !retired.contains("communication layer off"), "{retired}");
+            assert!(!retired.contains("missing-image") && !retired.contains("missing-model"), "{retired}");
         }
     }
     let mock = ["--embed", "x", "--mock-engine"];
-    let read = run(&firmware, &mock);
-    assert!(read.contains("--mme-firmware: read missing-image"), "{read}");
+    let refused = run(&firmware, &mock);
+    assert!(refused.contains("--mme-firmware has been retired") && !refused.contains("missing-model"), "{refused}");
     let ran = run(&["--no-comm-layer"], &mock);
-    assert!(!ran.contains("Direct") && ran.contains("communication layer off"), "{ran}");
+    assert!(ran.contains("--no-comm-layer has no effect") && ran.contains("missing-model"), "{ran}");
 }
 
 /// Every Direct family takes `--weight-patch` before `--generate`, as the help says.
@@ -95,7 +95,7 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--mme-firmware is not used by Direct engines"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--mme-firmware has been retired"));
 
     for (args, message) in [
         (vec!["--q4-step-prefill"], "--q4-step-prefill has been retired"),
@@ -160,28 +160,6 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
         assert!(
             !out.status.success() && stderr.contains(message),
             "{args:?} {stderr}"
-        );
-    }
-}
-
-#[test]
-fn debug_search_path_cannot_override_a_staged_mme_image() {
-    for path in ["", "alternate-images"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env("HABANA_SCAL_DEBUG_BIN_PATH", path)
-            .args([
-                "--mme-firmware",
-                "missing-image",
-                "--inspect-model",
-                "missing-model",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("unset HABANA_SCAL_DEBUG_BIN_PATH"),
-            "{stderr}"
         );
     }
 }
@@ -316,7 +294,7 @@ fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
             ),
             (
                 vec!["--context-radar", "--nic-firmware", "missing"],
-                "--nic-firmware is not used by Direct engines",
+                "--nic-firmware has been retired",
             ),
             (
                 vec!["--busy-wait", "50", "--context-radar"],
@@ -324,7 +302,7 @@ fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
             ),
             (
                 vec!["--mme-firmware", "missing", "--context-radar"],
-                "--mme-firmware is not used by Direct engines",
+                "--mme-firmware has been retired",
             ),
         ] {
             let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))

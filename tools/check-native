@@ -93,7 +93,7 @@ def check_native(args):
                                    label="Build gaudium without crate cache")
 
         run("Run gaudium --version", [engine, "--version"], env, timeout=60)
-        for program in ("host-check", "environment-check", "process-check", "panic-check", "stream-check", "checkpoint", "decoder-check"):
+        for program in ("host-check", "environment-check", "process-check", "panic-check", "checkpoint", "decoder-check"):
             binary = build_program(program, env, *cache_options)
             if program == "checkpoint":
                 command = [RATTLE / "check-checkpoint", binary, engine]
@@ -112,8 +112,8 @@ def check_native(args):
                                   stdout=subprocess.PIPE, timeout=60)
                     if not listing.strip():
                         raise CheckError("rapid-stage kernels produced no entries")
-    summary = ("seven contracts, engine and Rapid smoke checks" if args.rapid
-               else "seven contracts and engine smoke checks")
+    summary = ("six contracts, engine and Rapid smoke checks" if args.rapid
+               else "six contracts and engine smoke checks")
     print(f"Native OpenRattle host check passed ({summary})", flush=True)
 
 

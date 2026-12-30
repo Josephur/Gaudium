@@ -182,7 +182,7 @@ pub(in crate::engine::nemochonk::cards) fn order_shape(nodes: &[Node]) -> Vec<(b
 }
 
 pub(in crate::engine::nemochonk::cards) fn shape_digest(shape: &[(bool, Vec<usize>)]) -> String {
-    let mut hex = crate::synapse::recipe_cache::sha256_hex(format!("{shape:?}").as_bytes());
+    let mut hex = crate::sha256::sha256_hex(format!("{shape:?}").as_bytes());
     hex.truncate(12);
     hex
 }

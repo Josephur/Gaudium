@@ -1,12 +1,11 @@
 //! Host parity for actual model graph producers and Direct lowering.
 //!
 //! The expectations come from 6d5b63c0e, before the graph extraction, using the
-//! original Synapse builders and the same model specs and arguments. The
-//! recipe fingerprints assume default environment compiler settings.
+//! original builders and the same model specs and arguments.
 
 use crate::engine::{inkling2, mme_moe, qwen3, qwen4, shared::drafts};
 use crate::graph::{GraphBuilder, NodeId};
-use crate::synapse::{graph::GraphBuilder as SynapseGraph, recipe_cache::sha256_hex};
+use crate::sha256::sha256_hex;
 use std::fmt::Debug;
 
 // The views and lowering outputs use ordered sequences and BTreeMaps. Hash their
@@ -44,9 +43,9 @@ fn check_graph(graph: &GraphBuilder, label: &str, views: &str, recipe: &str) {
         views,
     );
     assert_eq!(
-        SynapseGraph::from_graph(graph.clone()).fingerprint("fixture-driver"),
+        graph.fingerprint("fixture-driver"),
         recipe,
-        "{label}: Synapse recipe fingerprint"
+        "{label}: graph fingerprint"
     );
 }
 

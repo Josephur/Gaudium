@@ -172,17 +172,6 @@ which takes no descriptor and no procfs. A child counts as there until its last 
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
-## Host transfer checks
-
-Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build, follow the [native build prerequisites](#native-openrattle-prerequisites) and run the following at the project root.
-
-```sh
-stream_check=$(tools/rattle/native stream-check)
-"$stream_check"
-```
-
-Both builds exercise the same copy routine on disjoint buffers around the 16 KiB cutoff, on all 4,096 source and destination alignments modulo 64, and on large transfers. The native build uses an assembly loop for whole lines. The guard bytes check for writes outside the destination. These are unproved host checks and do not measure DMA or device throughput.
-
 ## Isolated video decoder checks
 
 Run `cargo test --locked -p gaudium-video --features test-support --test decoder_process` from `gaudium/`. To run the same checks with native OpenRattle, use the repository root.
@@ -355,7 +344,6 @@ Usage:
   gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json
                                             (or a GGUF model's tokenizer metadata)
   gaudium --detokenize <model_dir> <ids>   Text of comma-separated token ids
-  gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test
   gaudium --doctor                          Check Gaudi 2 host readiness without opening the
                                             card (kernel >= 6.8 iommu=pt, wedged D-state
                                             /dev/accel/accel* holders, /dev/infiniband/uverbs*
@@ -373,13 +361,6 @@ Usage:
                                             model is loaded; docs/nic-cores.md).
                                             --nic-selftest-worker is its internal second
                                             process
-  gaudium --mme-firmware <image> --mme-selftest
-                                            Check external MME Engine ARC firmware
-                                            (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:
-                                            MODE_PASSTHROUGH, MODE_INDEXED weight address
-                                            patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,
-                                            and clean restore (opens the card; no model is
-                                            loaded)
   gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on
                                             stock SCAL with SRAM and HBM weights.
                                             Requires Linux x86-64, an exclusive lease,
@@ -422,16 +403,6 @@ Usage:
                                             Retired: a start that has one says so and goes
                                             on. No build records a <capture> of the Qwen4
                                             replays above any more. They read existing files.
-  gaudium --probe-copy [GiB]                Measure copies between the card and host memory
-                                            (both directions, through the pinned transfer ring
-                                            the host-RAM prefix cache uses; opens the card;
-                                            default: 2 GiB of device memory)
-  gaudium --probe-park-copy [GiB]           Check and measure copies inside device memory
-                                            (ordinary device-to-device copies and, with
-                                            --no-comm-layer first, the idle network DMA
-                                            engines that --prefix-park-copy edma uses; every
-                                            copy is read back and compared; opens the card;
-                                            default: 4 GiB of device memory)
   gaudium --apply-template <model_dir> <request.json|->
                                             Print the prompt a chat request renders to with
                                             the model's own chat template (host only; a GGUF
@@ -510,18 +481,9 @@ Usage:
 
 Options for every mode (first, before the mode, in any order:
 gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
-  --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or
-                        --generate, which print a notice and do not start that layer;
-                        still applies to --doctor and card self-tests). Starts the
-                        SynapseAI runtime without its collective-communication
-                        (multi-card) layer, which Gaudium does not use, so the device
-                        memory that layer holds is free for the model. Sets
-                        ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in
-                        the process environment before the runtime is loaded and says so
-                        in the start log; values already there are replaced and the log
-                        names them. Opt-in (default: the layer starts and the environment
-                        is left as it is). Processes the engine starts (--vision-suite
-                        rows) inherit the setting
+  --no-comm-layer       Accepted and without effect, with a notice: the engines start no
+                        such layer. Before --doctor it leaves out the checks of the
+                        links between cards, which one card does not need
   --own-card-lock       For a machine without a card queue, where nothing else hands out
                         the card: this process takes a lock of its own on its one card
                         and keeps it until it ends. Without it a load that no queue
@@ -544,90 +506,16 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         process may use less one, at most 32). Each takes up to 16 MiB of
                         host memory. Overrides GAUDIUM_LOAD_THREADS for the command
                         and its Direct load workers
-  --busy-wait <us>      Legacy Synapse option (has no effect on Direct --serve or
-                        --generate, which print a notice and do not wait through
-                        Synapse; still applies to legacy Synapse waits). Opt-in
-                        (default: 0, off). The stream and event waits of a step
-                        first poll the runtime's query call, which reads the counter
-                        the driver maps into the process and never sleeps, for up to
-                        <us> microseconds (at most 250000), then calls the blocking wait
-                        as without the option. The blocking wait returns at once when
-                        the work has finished and alone reports a stalled, failed or
-                        reset device; tokens stay as they are. The waiting thread keeps
-                        one host core busy while it polls, and a budget shorter than a
-                        decode step gains nothing. The runtime writes two error lines
-                        to its own log for every poll that finds the work unfinished:
-                        start the engine with LOG_LEVEL_SYN_API=5 and
-                        LOG_LEVEL_SYN_STREAM=5 in its environment (the runtime then
-                        logs only critical lines of these two components), or the
-                        option makes decode slower. Measured with that: 0.4 to 1.3 %
-                        more tokens per second on Qwen4-35B-A3B, 0.3 % on the plain
-                        K = 0 loop of Qwen3.8-27B, nothing on its enqueue-ahead and
-                        speculative loops (docs/measurements/busy-wait/). Teardown
-                        drains, transfer-ring drops and MoE expert-slot waits always
-                        block
-  --flight-recorder <file>
-                        Legacy Synapse device diagnostic, refused on Direct starts
-                        (#1133). Only the legacy Synapse device starts this host
-                        recorder thread; Direct engines do not. Omit it on Direct
-                        --serve, --generate, --embed, calibration and --vision-suite.
-                        Existing recordings can still be read with
-                        tools/flight_recorder.py (see docs/flight-recorder.md)
-  --flight-recorder-sleep-us <N>
-                        Legacy Synapse option paired with --flight-recorder <file>;
-                        refused on Direct starts (#1133). Microseconds between polling
-                        passes (default: 200; 0 polls without a pause; at most 1000000)
-  --flight-recorder-mib <N>
-                        Legacy Synapse option paired with --flight-recorder <file>;
-                        refused on Direct starts (#1133). Size of the record ring in
-                        MiB, 16 bytes per record (default: 256; from 1 to 16384)
-  --flight-recorder-nic Opt-in (default: off; needs --nic-firmware, which no Direct
-                        start takes: #1127). NIC core ARC 47 follows the counters of
-                        the compute sync manager's 16 signal sets about every 3 us
-                        (it only reads them) and keeps one record per launch: start,
-                        last progress, reset, the highest MME / TPC / EDMA counts and
-                        a time every 64 MME signals. The legacy Synapse device read
-                        those records into the launch waterfall (GET /gaudium/waterfall).
-                        Direct engines do not start either recorder (#1127, #1133;
-                        docs/flight-recorder.md)
+  --busy-wait <us>      Accepted and without effect, with a notice: it set how the vendor's
+                        runtime waited, and no engine uses that runtime
   --check-placement <dir>
                         Retired. Direct engines compile no Synapse graph recipes and
                         validate Direct memory layout automatically before device open
                         (historically set DUMP_POST_GRAPHS=<dir>)
-  --nic-firmware <image>
-                        For --nic-selftest only: serving and generation refuse it, and
-                        a Direct worker takes its NIC image from --direct-nic. Loads the
-                        engine's own firmware (firmware/nic-core, built separately) on
-                        the card's NIC cores for this process, for the features that
-                        compute on those idle cores. Needs --no-comm-layer (the
-                        communication layer waits for the stock NIC firmware). The image
-                        is checked (size, container, the engine's tag and interface
-                        version) and refused otherwise. Nothing installed is written:
-                        the engine links the stock images and copies <image> into a
-                        private directory, puts it first in HABANA_SCAL_BIN_PATH, and
-                        appends the NIC cluster's image name to the runtime
-                        configuration patch SCAL_CFG_OVERRIDE_PATH names (keeping the
-                        operations already in it; a patch that already changes that
-                        cluster is refused). The stock images are taken from
-                        ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The
-                        next process without the flag gets the stock firmware again.
-                        Tokens and speed stay as they are (docs/nic-cores.md)
-  --mme-firmware <image>
-                        For --mme-selftest only: serving and generation refuse it. Loads
-                        external MME Engine ARC firmware implementing G2CF_MME_INDIRECT_V1
-                        on ARC31 (DCORE0_MME_0) and ARC32 (DCORE2_MME_0) for this process.
-                        The image is checked (294,956-byte engine container, all-zero
-                        DCCM, valid HBM reset vector, G2M1 magic) and refused otherwise.
-                        Nothing installed is written: <image> is copied as eng_g2cf_mme.bin
-                        beside links to stock images in a private directory prepended to
-                        HABANA_SCAL_BIN_PATH, and three RFC 6902 operations for
-                        /gaudi2/cores/engine_clusters/1 are appended to
-                        SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and
-                        existing pool patches; conflicting edits on that cluster are
-                        refused). Both live cores must verify before any model loads.
-                        Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
-                        on device teardown. A Direct worker runs on the images of its
-                        own profile (docs/g2cfirm.md)
+  --flight-recorder, --flight-recorder-sleep-us, --flight-recorder-mib,
+  --flight-recorder-nic, --nic-firmware, --mme-firmware, --hpu-smoke, --mme-selftest,
+  --probe-copy, --probe-park-copy
+                        Retired. Each is refused with what to use in its place
   --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.
   --observatory         Before --serve, publish a bounded Direct step stream to the
                         status API at /gaudium/observatory and /ui/observatory.html.
@@ -854,8 +742,8 @@ Serve options:
                         share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
                         262144 per slot); an embedding model's input limit is not split
   --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)
-                        and cache DSpine tables for Qwen. Serving ignores the legacy
-                        GAUDIUM_RECIPE_CACHE setting.
+                        and cache DSpine tables for Qwen. GAUDIUM_RECIPE_CACHE is
+                        retired: it named the folder of compiled recipes.
   --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.
                         Edited weight views still use --cache-dir.
   --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.
@@ -1575,12 +1463,6 @@ Engine environment variables:
   GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the
                         language of the parts that exist in two. rattle (default), rust,
                         or both = run each call in both, compare the answers, use Rust's
-  GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
-  GAUDIUM_PIN_STALL_S   Seconds per started GiB a pin of host memory for the device may
-                        take before the log says [pin] STALL with the host's memory
-                        figures, again at every further deadline (default: 60). Report
-                        only: the engine goes on waiting. A pinned region of 1 GiB or
-                        more, or with a slow piece, gets one [pin] line with its times
   GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Retired with --circuit-breaker: a start that has it says
                         so and goes on
   GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use
@@ -1724,34 +1606,13 @@ Engine environment variables:
                         DFlash2 cycles.
   GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and
                         scale table while a Muse Glimmer --precision fp8 load uploads.
-  GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
-                        /usr/lib/habanalabs/libSynapse.so and the loader's search path
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
                         version (release builds set it; unset = the version alone).
                         A native OpenRattle build also names OpenRattle there
-SDK environment variables:
-  GC_KERNEL_PATH        Kernel libraries of the SDK's graph compiler, which only
-                        --hpu-smoke uses. Set it to the SDK's libtpc_kernels.so
-  HABANA_SCAL_BIN_PATH  --nic-firmware and --mme-firmware put their image directory
-                        before what is there
-  HABANA_SCAL_DEBUG_BIN_PATH
-                        Must be unset for --mme-firmware and Direct-SCAL image checks
-SDK environment variables the engine sets only with --no-comm-layer (left as they are
-without it):
-  ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
-  INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the
-                        device acquire
-Retired SDK environment variable (formerly set by --check-placement, which is retired):
-  DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse
-                        graph recipes
-Measurement switches of the graph compiler (not for serving; each is part of the recipe
-fingerprints it touches):
-  GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to
-                        the graphs this process compiles (set for the compile, then
-                        restored); GAUDIUM_GC_ONLY limits them to recipes whose name
-                        starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE
-                        prints each setting's previous value
+Retired with the vendor's runtime: a start that has one says so and goes on.
+  GAUDIUM_SYNAPSE_LIB, GAUDIUM_ACQUIRE_RETRIES, GAUDIUM_PIN_STALL_S,
+  GAUDIUM_GC_SET, GAUDIUM_GC_ONLY, GAUDIUM_GC_TRACE
   GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,
   GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has
                         one says so and goes on. tools/rapid times the parts of a
@@ -2006,8 +1867,7 @@ Generate options:
                         For active readouts use --q4-direct-plan token and put
                         the requested Direct taps before --generate or --serve.
                         Radar and mind reader add synchronous work. The observatory
-                        reads asynchronously. No --nic-firmware or --no-comm-layer
-                        on a standalone Direct owner.
+                        reads asynchronously.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
                         (the default of the diagnostic options), fused, tpc-trains,
                         independent or token (the default otherwise). The
@@ -2882,7 +2742,7 @@ Generate options:
                         (applies to the --oracle-file options that follow it; with
                         --tree the leaf of that depth carries the true token)
   --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;
-                        Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)
+                        Direct compiles no Synapse recipes)
   --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --build-cache         Retired. Direct engines compile no Synapse recipes.
   --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.

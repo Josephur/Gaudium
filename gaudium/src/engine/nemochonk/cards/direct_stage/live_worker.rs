@@ -448,8 +448,6 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         validated_transport_kind,
         &launch.live_tag_prefix,
         false,
-        crate::nic::start::started().is_some(),
-        false,
     )?;
 
     let mut dram_min = u64::MAX;

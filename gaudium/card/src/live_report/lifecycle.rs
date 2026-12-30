@@ -100,19 +100,6 @@ impl LiveReporter {
         self.set_phase("loading", "preparing recipes");
     }
 
-    /// Keep the device writer across acquisition, model load and teardown.
-    /// Recipe-only builds have no device and must not publish a record.
-    pub fn for_device(
-        device: Option<&crate::synapse::device::HpuDevice>,
-        model: &Path,
-    ) -> Arc<Self> {
-        let Some(dev) = device else {
-            return Arc::new(Self::disabled());
-        };
-        dev.live.preparing(model);
-        Arc::clone(&dev.live)
-    }
-
     /// Direct workers start this after verifying their grant, before opening SCAL. It counts what
     /// the card does for its requests, also where nobody reads its records: the server shows it.
     pub fn for_active_device(model: &Path) -> Self {

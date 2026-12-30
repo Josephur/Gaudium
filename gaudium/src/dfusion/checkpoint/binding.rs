@@ -2,7 +2,7 @@
 
 use super::wire::{Reader, Writer};
 use crate::dfusion::{curriculum::LabelCheck, model::Backend};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},

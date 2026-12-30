@@ -61,13 +61,6 @@ pub fn q4_ple_advance(a_out: u64, slot_rows: u64) -> Option<u64> {
     Some((slot_rows).min((1_u64).checked_add(a_out)?))
 }
 
-/// Sticky engine/lane drain poison transition: once a stream drain fails after an
-/// error, `poisoned` stays `True` until the device is destroyed.
-#[inline]
-pub fn q4_drain_poison_next(poisoned: bool, drain_ok: bool) -> bool {
-    ((poisoned) || ((!(drain_ok))))
-}
-
 /// Active context rows exposed to QSA recipes: `max(1, nch * chunk)` when `nch <= lmax / chunk`,
 /// clamped to `max(1, lmax)` otherwise so `nch * chunk` never overflows `u64`.
 #[inline]

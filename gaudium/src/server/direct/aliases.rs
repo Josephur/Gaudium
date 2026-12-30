@@ -2290,12 +2290,6 @@ fn run_routed_server_inner(
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
     let ids = owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids));
     check_routed_options(ids, &cfg.per_model, None, cfg.card_queue.as_ref(), &cfg.profile)?;
-    let options = crate::nic::options::get();
-    if options.recorder {
-        return Err(
-            "Direct aliases support context radar, mind reader, observatory and steering".into(),
-        );
-    }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = (owners, reader, schedule);
@@ -2313,7 +2307,7 @@ fn run_routed_server_inner(
                 let cards = super::super::stage_cards_of(&cfg, id)?;
                 crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
                     cards, own.and_then(|o| o.nemochonk_transport).unwrap_or_default().kind,
-                    id, nc.profile.is_some(), false, false,
+                    id, nc.profile.is_some(),
                 )?;
             }
         }

@@ -143,7 +143,7 @@ pub struct Qwen3Config {
     pub hbm_limit_bytes: Option<u64>,
     /// Multi-card inter-stage transport config for NemoChonk (default: `HostMemory`, network firmware OFF).
     pub nemochonk_transport: crate::engine::multi_card::transport::TransportConfig,
-    /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
+    /// Optional shared slot filled when the owner of the card cannot confirm a clean teardown.
     pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// Asks this load to end before the engine is ready (an unload, a switch to another model).
     pub load_stop: crate::signals::LoadStop,

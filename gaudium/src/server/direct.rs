@@ -520,7 +520,7 @@ mod tests {
 }
 
 /// Single externally leased Direct model. The image tower runs in the SCAL owner's session, or
-/// on the host. The CPU decoder shares no Synapse runtime with that owner.
+/// on the host.
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {

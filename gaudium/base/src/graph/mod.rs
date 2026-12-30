@@ -1,10 +1,11 @@
 //! Pure, device-independent graph description, tensor views, typed operator parameters, and
-//! host-side structural validation shared by Direct planners and Synapse recipe compilation.
+//! host-side structural validation, which the Direct planners lower into programs.
 //!
-//! Nothing in this module opens a card, loads a vendor runtime, compiles a recipe, or submits
-//! device work. Recipe compilation, caching, and launching live separately in `gaudium-card`.
+//! Nothing in this module opens a card or submits device work.
 
 mod builder;
+#[cfg(any(test, feature = "test-support"))]
+mod fingerprint;
 pub mod ops;
 mod types;
 
@@ -146,8 +147,7 @@ pub struct NodeIoView<'a> {
     pub outputs: Vec<TensorView<'a>>,
 }
 
-/// Pure, host-testable neutral graph description shared by Direct planners and Synapse recipe
-/// compilation.
+/// Pure, host-testable graph description that the Direct planners lower into programs.
 #[derive(Debug, Clone)]
 pub struct GraphBuilder {
     pub(crate) recipe_name: String,
@@ -198,33 +198,4 @@ pub struct GraphBuilder {
     /// First error a graph-building step recorded instead of panicking (see [`Self::fail`]).
     /// A graph that carries one is never compiled, loaded from the cache or lowered.
     pub(crate) build_error: Option<String>,
-}
-
-/// Measurement switch: graph-compiler settings for the graphs of this process.
-/// `GAUDIUM_GC_SET` holds `NAME=value[,NAME=value...]`; `GAUDIUM_GC_ONLY` limits them to recipes
-/// whose name starts with one of its `|`-separated prefixes. They are part of each graph's
-/// settings, so its fingerprint.
-pub(crate) fn env_gc_settings(recipe_name: &str) -> Vec<(String, String)> {
-    static SETS: std::sync::OnceLock<(Vec<(String, String)>, Vec<String>)> =
-        std::sync::OnceLock::new();
-    let (sets, only) = SETS.get_or_init(|| {
-        let sets = std::env::var("GAUDIUM_GC_SET")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|kv| kv.trim().split_once('='))
-            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-            .collect();
-        let only = std::env::var("GAUDIUM_GC_ONLY")
-            .unwrap_or_default()
-            .split('|')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect();
-        (sets, only)
-    });
-    if !only.is_empty() && !only.iter().any(|p| recipe_name.starts_with(p.as_str())) {
-        return Vec::new();
-    }
-    sets.clone()
 }

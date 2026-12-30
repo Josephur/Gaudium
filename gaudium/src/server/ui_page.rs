@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 
 /// The files of the chat page below the Web UI directory. Other pages and the tests beside them are not part of it.
 const PARTS: [&str; 5] = ["index.html", "css", "img", "js", "vendor"];

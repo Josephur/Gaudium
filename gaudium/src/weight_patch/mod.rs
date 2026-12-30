@@ -319,7 +319,7 @@ impl Patch {
             .enumerate()
             .map(|(i, e)| Edit::parse(e).map_err(|e| format!("weights[{i}]: {e}")))
             .collect::<Result<_, _>>()?;
-        let mut h = crate::synapse::recipe_cache::Sha256::new();
+        let mut h = crate::sha256::Sha256::new();
         h.update(json.as_bytes());
         Ok(Self { name, edits, digest: h.finalize() })
     }

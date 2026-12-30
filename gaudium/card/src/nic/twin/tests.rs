@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+mod recorder;
+
 #[test]
 fn dec16_matches_the_format() {
     // 1.0 = 0x3f80: exponent field 127, significand 0x80
@@ -392,11 +394,11 @@ impl Machine {
     }
 }
 
-/// The recorder: the verified machine `fw_sm3_step` per signal set, and the records it made
+/// The recorder: the machine [`recorder::step`] per signal set, and the records it made
 /// (sequence number, set, highest counts, flags, marks reached). Times are not modelled.
 #[derive(Default)]
 struct Recorder {
-    sets: BTreeMap<u32, (v::FwSm3State, usize)>,
+    sets: BTreeMap<u32, (recorder::State, usize)>,
     records: Vec<[u32; 7]>,
 }
 
@@ -407,28 +409,21 @@ impl Machine {
         for set in 0..fw::FR_SETS as u32 {
             let at = |off: u32| u64::from(fw::FR_SM_BASE + set * fw::FR_SET_STRIDE + off);
             let c = |off: u32| u64::from(self.word(at(off)) & fw::FR_COUNT_MASK);
-            let (m, t, e) = (c(fw::FR_MME_OFF), c(fw::FR_TPC_OFF), c(fw::FR_EDMA_OFF));
-            let (st, marks) = r.sets.remove(&set).unwrap_or((v::FwSm3State::FwSm3Idle, 0));
-            let out = v::fw_sm3_step(st.clone(), m, t, e);
-            let next = v::fw_out_next(out.clone());
+            let sample = [c(fw::FR_MME_OFF), c(fw::FR_TPC_OFF), c(fw::FR_EDMA_OFF)];
+            let (state, marks) = r.sets.remove(&set).unwrap_or((recorder::State::Idle, 0));
+            let recorder::Out { next, commit, peaks, race } = recorder::step(state, sample);
             // marks: reached as the counts rose (a new launch starts with none)
-            let mut marks = if v::fw_sm3_is_idle(st) { 0 } else { marks };
-            while marks < fw::FR_BUCKETS && v::fw_state_mme(next.clone()) >= fw::FR_BUCKET_STEP * (marks as u64 + 1) {
+            let mut marks = if state == recorder::State::Idle { 0 } else { marks };
+            let mme = if next == recorder::State::Idle { 0 } else { peaks[0] };
+            while marks < fw::FR_BUCKETS && mme >= fw::FR_BUCKET_STEP * (marks as u64 + 1) {
                 marks += 1;
             }
-            if v::fw_out_commit(out.clone()) {
+            if commit {
                 let seq = r.records.len() as u32 + 1;
-                r.records.push([
-                    seq,
-                    set,
-                    v::fw_out_mme(out.clone()) as u32,
-                    v::fw_out_tpc(out.clone()) as u32,
-                    v::fw_out_edma(out.clone()) as u32,
-                    u32::from(v::fw_out_race(out)),
-                    marks as u32,
-                ]);
+                let [m, t, e] = peaks.map(|p| p as u32);
+                r.records.push([seq, set, m, t, e, u32::from(race), marks as u32]);
             }
-            if !v::fw_sm3_is_idle(next.clone()) {
+            if next != recorder::State::Idle {
                 r.sets.insert(set, (next, marks));
             }
         }

@@ -9,7 +9,7 @@ use crate::dfusion::{
     curriculum::LabelCheck,
     model::{Backend, Model},
 };
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug)]

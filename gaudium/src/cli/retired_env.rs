@@ -4,6 +4,7 @@
 const HALFPROBE: &str = "tools/rapid times the parts of a Direct prompt tile (docs/rapid.md)";
 
 const IK2_CHECK: &str = "--ik2-direct-batch --draft-check checks the drafts of a prompt";
+const RUNTIME: &str = "it was a setting of the vendor's runtime, which the engine no longer uses";
 const GRAPH: &str = "it steered the old graph engine, and nothing replaces it";
 
 /// Each retired variable and what to use now. A line of `--help` names it too.
@@ -36,6 +37,13 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_REQUEST_RESET", "a Direct engine clears the state a request starts from by itself"),
     ("GAUDIUM_CIRCUIT_BREAKER_TEST_NAN", "it tested --circuit-breaker, which is retired; the logits of every request are checked for NaN and infinity"),
     ("GAUDIUM_SPEC_DEFER", "a Direct engine orders its steps by itself; there is no setting"),
+    ("GAUDIUM_SYNAPSE_LIB", RUNTIME),
+    ("GAUDIUM_ACQUIRE_RETRIES", RUNTIME),
+    ("GAUDIUM_PIN_STALL_S", RUNTIME),
+    ("GAUDIUM_RECIPE_CACHE", "no engine compiles recipes; --cache-dir names the folder of edited weights and draft tables"),
+    ("GAUDIUM_GC_SET", RUNTIME),
+    ("GAUDIUM_GC_ONLY", RUNTIME),
+    ("GAUDIUM_GC_TRACE", RUNTIME),
     ("GAUDIUM_VDEC_LIB", "the vendor decoder library is removed; --vdec auto/gaudi2 drives the card's decoder cores directly"),
 ];
 

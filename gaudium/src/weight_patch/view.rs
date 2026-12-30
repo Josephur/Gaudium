@@ -10,7 +10,7 @@ use crate::engine::EngineConfig;
 use crate::json::quote_json;
 use crate::own_files::{self, OwnFolder};
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
