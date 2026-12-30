@@ -414,8 +414,8 @@ fn packed_key_validation_ctrl_slab_and_env_gate_enforce_all_invariants() {
 fn fp8_formats(spec: &NemoChonkSpec) -> [(&'static str, StageFormats); 3] {
     let of = |vars| StageFormats::resolve(spec, vars).unwrap();
     [
-        ("full FP8", of(FormatVars { full_fp8: Some("1"), ..FormatVars::default() })),
-        ("full FP8 + head", of(FormatVars { full_fp8: Some("1"), target_head: Some("fp8"), ..FormatVars::default() })),
+        ("full FP8", of(FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() })),
+        ("full FP8 + head", of(FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), target_head: Some("fp8"), ..FormatVars::default() })),
         ("FP8 mixers", of(FormatVars { mixers: Some("fp8"), ..FormatVars::default() })),
     ]
 }

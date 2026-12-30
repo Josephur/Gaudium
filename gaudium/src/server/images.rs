@@ -218,6 +218,7 @@ impl Service {
                 || opts.draft_beside.is_some()
                 || opts.draft_lookup.is_some()
                 || opts.draft_fp8.is_some()
+                || opts.draft_head.is_some()
                 || opts.own_mtp
                 || opts.kv_dtype.is_some()
                 || opts.kv_fp8_values.is_some()

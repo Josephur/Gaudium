@@ -617,14 +617,6 @@ fn command(args: &[String]) -> Result<(), String> {
     let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
     // The formats of this load as the engine's own launcher resolves them: what the settings name.
     // TODO(rusty-bends-overhaul): coordinator and workers resolve one set of formats, the one the settings name.
-    let cards = text(&Path::new(root).join("session"), 256)?
-        .split_whitespace()
-        .nth(7)
-        .and_then(|c| c.parse::<usize>().ok())
-        .ok_or("invalid session. Regenerate with tools/rapid plan")?;
-    let reports = mode == "check" || g2cf_exec::runtime::dag_report_preflight().is_ok();
-    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV)
-        .is_some_and(|v| v == "1");
     let (formats, settings) =
         StageFormats::of_load(&spec, crate::engine::fp8_graph::WeightPrecision::Auto, FormatSettings::from_env())?;
     let spec = spec.with_scan(&formats, true)?;

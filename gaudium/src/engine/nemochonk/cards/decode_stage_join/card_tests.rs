@@ -50,7 +50,7 @@ fn unified_v2_stage_writing_collapses_flash_and_nano_to_one_dag_per_stage() {
 #[test]
 fn unified_v2_stage_writing_is_one_dag_per_stage_with_fp8_dense_blocks_too() {
     let fp8 = |spec: &NemoChonkSpec| {
-        StageFormats::resolve(spec, FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() }).unwrap()
+        StageFormats::resolve(spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() }).unwrap()
     };
     assert_eq!(fp8(&flash_spec_for_tests()), fp8(&nano_spec_for_tests()));
     check_unified_v2(&fp8(&flash_spec_for_tests()), false);
@@ -61,7 +61,7 @@ fn unified_v2_stage_writing_is_one_dag_per_stage_with_fp8_dense_blocks_too() {
 #[test]
 fn unified_v2_stage_writing_is_one_dag_per_stage_under_the_decode_cut() {
     let spec = flash_spec_for_tests();
-    let vars = FormatVars { fp8: Some("1"), dense: Some("fp8"), mixers: Some("fp8"), stage_balance: Some("decode"), ..FormatVars::default() };
+    let vars = FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), mixers: Some("fp8"), stage_balance: Some("decode"), ..FormatVars::default() };
     check_unified_v2(&StageFormats::resolve(&spec, vars).unwrap(), false);
 }
 
@@ -71,7 +71,7 @@ fn unified_v2_stage_writing_is_one_dag_per_stage_under_the_decode_cut() {
 #[test]
 fn unified_v2_stage_writing_is_one_dag_per_stage_with_full_fp8_projections() {
     let full = |spec: &NemoChonkSpec| {
-        StageFormats::resolve(spec, FormatVars { full_fp8: Some("1"), ..FormatVars::default() }).unwrap()
+        StageFormats::resolve(spec, FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() }).unwrap()
     };
     assert_eq!(full(&flash_spec_for_tests()), full(&nano_spec_for_tests()));
     check_unified_v2(&full(&flash_spec_for_tests()), false);
@@ -85,6 +85,7 @@ fn unified_v2_stage_writing_binds_with_full_fp8_and_mixers_bf16_escape_hatch() {
         &flash_spec_for_tests(),
         FormatVars {
             full_fp8: Some("1"),
+            draft_head: Some("full-fp8"),
             mixers_bf16: Some("0,3,20,39"),
             ..FormatVars::default()
         },
@@ -104,6 +105,7 @@ fn unified_v2_stage_writing_is_one_dag_per_stage_with_full_fp8_and_fp8_target_he
             spec,
             FormatVars {
                 full_fp8: Some("1"),
+                draft_head: Some("full-fp8"),
                 drafter_layers: Some("fp8"),
                 target_head: Some("fp8"),
                 ..FormatVars::default()
@@ -118,7 +120,7 @@ fn unified_v2_stage_writing_is_one_dag_per_stage_with_full_fp8_and_fp8_target_he
 /// With `GAUDIUM_NEMO_MOE_SRAM=1` every step keeps its launches, their order and its command pages.
 #[test]
 fn moe_sram_unified_v2_keeps_the_steps_and_pages_of_a_decode() {
-    let fp8 = FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() };
+    let fp8 = FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() };
     check_unified_v2(&StageFormats::BF16, true);
     check_unified_v2(&StageFormats::resolve(&flash_spec_for_tests(), fp8).unwrap(), true);
 }

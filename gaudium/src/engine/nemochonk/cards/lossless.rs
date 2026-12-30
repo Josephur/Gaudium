@@ -708,6 +708,7 @@ mod tests {
                             &spec,
                             FormatVars {
                                 fp8: Some("1"),
+                                draft_head: Some("full-fp8"),
                                 ..opts.vars()
                             }
                         )

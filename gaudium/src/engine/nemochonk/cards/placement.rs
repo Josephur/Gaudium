@@ -1446,7 +1446,7 @@ mod tests {
         // A draft reads the head of the load's formats: the full FP8 head is half the BF16 one and
         // its scales, and it is what the last card's plan counts for a draft.
         let spec = flash_spec_for_tests();
-        let fp8 = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), ..FormatVars::default() }).unwrap();
+        let fp8 = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() }).unwrap();
         let head = spec.output.bytes().unwrap();
         assert_eq!(draft_head_read_bytes(&StageFormats::BF16.draft_head, spec.dim, spec.vocab_size, head), head);
         assert_eq!(draft_head_read_bytes(&fp8.draft_head, spec.dim, spec.vocab_size, head), head / 2 + 2 * spec.vocab_size);
@@ -1460,7 +1460,7 @@ mod tests {
     #[test]
     fn the_decode_cut_unloads_the_last_card_and_fits_for_one_to_eight_users() {
         let spec = flash_spec_for_tests();
-        let fp8 = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), stage_balance: Some("decode"), ..FormatVars::default() }).unwrap();
+        let fp8 = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), stage_balance: Some("decode"), ..FormatVars::default() }).unwrap();
         let worst = |f: &StageFormats, ends: &[usize]| busy_us(f, true, ends).into_iter().max().unwrap();
         for ctx in [8_192u64, 32_768, 131_072, 262_144, 1_048_576] {
             for lanes in 1..=8u64 {
@@ -1573,9 +1573,7 @@ mod tests {
         assert!(!StageFormats::native_layout(&spec, 4, 2));
         assert!(!StageFormats::native_layout(&spec, 2, 1));
         for precision in [WeightPrecision::Bf16, WeightPrecision::HybridMoeFp8] {
-            let (formats, wire) = StageFormats::for_layout(
-                &spec, precision, FormatSettings::default(), cards.len(), 1, true, false,
-            ).unwrap();
+            let (formats, wire) = StageFormats::of_load(&spec, precision, FormatSettings::default()).unwrap();
             let plan = plan_direct(&spec, opts, cards.clone(), None, 0, &formats, TileOptions::default()).unwrap();
             assert_eq!(formats.precision(), Some(precision));
             assert_eq!(StageFormats::resolve(&spec, wire.vars()).unwrap(), formats);
@@ -1601,130 +1599,47 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn four_card_auto_places_the_hybrid_drafter_only_for_an_enabled_mtp_load() {
-        use super::super::stage_loader::FormatSettings;
-        use crate::engine::fp8_graph::WeightPrecision;
-        let spec = flash_spec_for_tests();
-        let opts = flash_opts(262_144, 1, 4, 1024, 4, true);
-        let cards: Vec<_> = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0").unwrap()
-            .into_iter().map(CardBudget::test_hl225).collect();
-        let layout = Some((cards.len(), opts.state.lanes));
-        let fit = |f: &StageFormats| {
-            plan_direct(&spec, opts, cards.clone(), None, 0, f, TileOptions::default())
-        };
-        let resolve = |precision, settings| StageFormats::for_layout(
-            &spec, precision, settings, cards.len(), opts.state.lanes, true, false,
-        ).unwrap();
-        let (auto, settings) = resolve(WeightPrecision::Auto, FormatSettings::default());
-        assert_eq!(auto, StageFormats { v2_experts: true, ..StageFormats::BF16 });
-        let (plan, chosen, wire) = auto.place_with_draft(&spec, settings.clone(), layout, false, fit).unwrap();
-        assert_eq!(plan.stages.len(), 4);
-        assert!(chosen.draft_head.has_full_fp8(spec.vocab_size as usize));
-        assert_eq!(StageFormats::resolve(&spec, wire.vars()).unwrap(), chosen);
-        for other in [None, Some((4, 2)), Some((2, 1))] {
-            let (_, kept, _) = auto.place_with_draft(&spec, settings.clone(), other, false, |_| Ok(())).unwrap();
-            assert_eq!(kept, auto);
-        }
-        let tight = |f: &StageFormats| if *f == auto { Ok(()) } else { Err("head exceeds budget".to_string()) };
-        let (_, fallback, sent) = auto.place_with_draft(&spec, settings, layout, false, tight).unwrap();
-        assert_eq!(fallback, auto);
-        assert_eq!(StageFormats::resolve(&spec, sent.vars()).unwrap(), fallback);
-        assert!(chosen.place_with_draft(&spec, wire, layout, false, tight).is_err());
-        for (precision, settings) in [
-            (WeightPrecision::Bf16, FormatSettings::default()),
-            (WeightPrecision::Auto, FormatSettings { moe_v2: Some("0".into()), ..Default::default() }),
-        ] {
-            let (file, settings) = resolve(precision, settings);
-            let (_, kept, sent) = file.place_with_draft(&spec, settings, layout, false, fit).unwrap();
-            assert_eq!(kept, StageFormats::BF16);
-            assert_eq!(StageFormats::resolve(&spec, sent.vars()).unwrap(), kept);
-        }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn automatic_grouped_head_is_limited_to_one_card_and_lane() {
-        use super::super::stage_loader::FormatSettings;
-        use crate::engine::fp8_graph::WeightPrecision;
-        use crate::engine::nemochonk::spec::tests::nano_spec_for_tests;
-        let spec = nano_spec_for_tests();
-        for (cards, lanes, head) in [(1, 1, Some("groups")), (4, 1, Some("full-fp8")), (1, 2, None)] {
-            let (formats, settings) = StageFormats::for_layout(
-                &spec, WeightPrecision::Auto, FormatSettings::default(), cards, lanes, true, false,
-            ).unwrap();
-            let (_, chosen, wire) = formats.place_with_draft(
-                &spec, settings, Some((cards, lanes)), false, |_| Ok(()),
-            ).unwrap();
-            assert_eq!(wire.draft_head.as_deref(), head);
-            assert_eq!(chosen.draft_head.groups.is_some(), head == Some("groups"));
-            assert_eq!(chosen.draft_head.has_full_fp8(spec.vocab_size as usize), head == Some("full-fp8"));
-            let received = FormatSettings::from_fields(wire.fields().map(String::from));
-            assert_eq!(StageFormats::resolve(&spec, received.vars()).unwrap(), chosen);
-        }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn automatic_chain_and_draft_head_fit_before_the_workers_start() {
+    fn the_chained_order_and_a_named_draft_head_fit_or_the_load_is_refused() {
         use super::super::{dag_sched::Schedule, stage_loader::{FormatSettings, StageArenaPlan}};
-        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::engine::{fp8_graph::WeightPrecision, step_opts::DraftHead};
         use crate::engine::nemochonk::spec::tests::nano_spec_for_tests;
         let spec = nano_spec_for_tests();
-        let pcis = "01:00.0";
-        let cards: Vec<_> = parse_pci_list(pcis).unwrap().into_iter().map(CardBudget::test_hl225).collect();
+        let cards: Vec<_> = parse_pci_list("01:00.0").unwrap().into_iter().map(CardBudget::test_hl225).collect();
         let opts = SpecPlacementOpts {
             state: spec.default_state_opts(1_048_576, 1),
             max_step_rows: 4, tile_rows: 1024, prefix_slots: 0, include_vision: false,
             include_mtp: true, kernel_code_bytes_per_card: 16 * MIB, border_buffers: 2,
         };
-        let (f, s) = StageFormats::for_layout(&spec, WeightPrecision::Auto, FormatSettings::default(), cards.len(), 1, true, false).unwrap();
-        let layout = Some((cards.len(), opts.state.lanes));
+        let named = |head| StageFormats::of_load(
+            &spec, WeightPrecision::HybridMoeFp8, FormatSettings::default().with_draft_head(Some(head)).unwrap(),
+        ).unwrap().0;
         let fit = |cards: &[CardBudget], formats: &StageFormats| {
             plan_direct(&spec, opts, cards.to_vec(), None, 0, formats, TileOptions::default())
         };
-        let (plan, chosen, sent) = f.place_with_draft(&spec, s.clone(), layout, false, |f| fit(&cards, f)).unwrap();
-        assert!(chosen.draft_head.groups.is_some());
-        assert_eq!(sent.draft_head.as_deref(), Some("groups"));
-        assert_eq!(StageFormats::resolve(&spec, FormatSettings::from_fields(sent.fields().map(String::from)).vars()).unwrap(), chosen);
-        for stage in &plan.stages {
-            let mut arena = StageArenaPlan::plan_with_formats(&spec, &plan, stage, opts.state, 1024, 2, 4, &chosen).unwrap();
-            assert_eq!(Schedule::automatic(&spec, &arena, true, true), Schedule::ChainPolishBurst);
-            assert_eq!(Schedule::automatic(&spec, &arena, true, false), Schedule::PolishBurst);
-            assert_eq!(Schedule::automatic(&spec, &arena, false, true), Schedule::Default);
-            arena.scratch.bytes = 0;
-            assert_eq!(Schedule::automatic(&spec, &arena, true, true), Schedule::PolishBurst);
+        let [bf16, full, groups] = [DraftHead::Bf16, DraftHead::Fp8, DraftHead::Fp8Groups].map(named);
+        for formats in [bf16, full, groups] {
+            for stage in &fit(&cards, &formats).unwrap().stages {
+                let plan = fit(&cards, &formats).unwrap();
+                let mut arena = StageArenaPlan::plan_with_formats(&spec, &plan, stage, opts.state, 1024, 2, 4, &formats).unwrap();
+                assert_eq!(Schedule::automatic(&spec, &arena, true, true), Schedule::ChainPolishBurst);
+                assert_eq!(Schedule::automatic(&spec, &arena, true, false), Schedule::PolishBurst);
+                assert_eq!(Schedule::automatic(&spec, &arena, false, true), Schedule::Default);
+                arena.scratch.bytes = 0;
+                assert_eq!(Schedule::automatic(&spec, &arena, true, true), Schedule::PolishBurst);
+            }
         }
-        // Set the exact full-head budget. The grouped table does not fit,
-        // but there is no need to lose context or share the target head.
-        let explicit = FormatSettings { draft_head: Some("full-fp8".into()), ..s.clone() };
-        let full = StageFormats::resolve(&spec, explicit.vars()).unwrap();
-        let (_, explicit_choice, _) = full.place_with_draft(
-            &spec, explicit.clone(), layout, false, |f| fit(&cards, f),
-        ).unwrap();
-        assert_eq!(explicit_choice, full);
-        // Optional chain scratch can be larger than the head difference.
-        // Use the full-head minimum after that reservation has been removed.
-        let req = direct_request(&spec, opts, cards.clone(), 0, &full, TileOptions::default(), false).unwrap();
-        let minimum = super::super::stage_loader::compact::place(&spec, &req, opts.state, &full, None, 0).unwrap();
-        let mut limited = cards.clone();
-        limited[0].usable_hbm_bytes = minimum.stages[0].total_hbm_bytes;
-        let (_, second, wire) = f.place_with_draft(&spec, s.clone(), layout, false, |f| fit(&limited, f)).unwrap();
-        assert_eq!(second, full);
-        assert_eq!(StageFormats::resolve(&spec, FormatSettings::from_fields(wire.fields().map(String::from)).vars()).unwrap(), full);
-        assert!(chosen.place_with_draft(&spec, sent.clone(), layout, false, |f| fit(&limited, f)).is_err());
-        let disabled = FormatSettings { draft_head: Some("0".into()), ..s.clone() };
-        let (_, shared, _) = f.place_with_draft(&spec, disabled, layout, false, |f| fit(&cards, f)).unwrap();
-        assert_eq!(shared, f);
-
-        let base = fit(&cards, &StageFormats::BF16).unwrap();
-        let mut tight = cards.clone();
-        tight[0].usable_hbm_bytes = base.stages[0].total_hbm_bytes;
-        let (kept, fallback, wire) = f.place_with_draft(&spec, s, layout, false, |f| fit(&tight, f)).unwrap();
-        assert_eq!(fallback, f);
-        assert_eq!(StageFormats::resolve(&spec, FormatSettings::from_fields(wire.fields().map(String::from)).vars()).unwrap(), f);
-        assert!(kept.stages[0].total_hbm_bytes <= tight[0].usable_hbm_bytes);
-        assert!(chosen.place_with_draft(&spec, sent, layout, false, |f| fit(&tight, f)).is_err());
-        assert!(full.place_with_draft(&spec, explicit, layout, false, |f| fit(&tight, f)).is_err());
+        // A card with room for one head and not for a larger one refuses the larger one: no other head and no
+        // smaller context takes its place. (The chained order gives way first: the least a head needs is without it.)
+        let least = |formats: &StageFormats| {
+            let req = direct_request(&spec, opts, cards.clone(), 0, formats, TileOptions::default(), false).unwrap();
+            super::super::stage_loader::compact::place(&spec, &req, opts.state, formats, None, 0).unwrap().stages[0].total_hbm_bytes
+        };
+        assert!(least(&bf16) < least(&full) && least(&full) < least(&groups));
+        for (room, fits) in [(&groups, [true, true, true]), (&full, [true, true, false]), (&bf16, [true, false, false])] {
+            let mut limited = cards.clone();
+            limited[0].usable_hbm_bytes = least(room);
+            assert_eq!([&bf16, &full, &groups].map(|f| fit(&limited, f).is_ok()), fits);
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1979,6 +1894,7 @@ mod tests {
             &flash,
             FormatVars {
                 fp8: Some("1"),
+                draft_head: Some("full-fp8"),
                 dense: Some("fp8"),
                 ..FormatVars::default()
             },

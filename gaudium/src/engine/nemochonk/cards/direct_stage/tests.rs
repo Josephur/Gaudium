@@ -1840,7 +1840,7 @@ fn the_borders_are_double_buffered_only_where_that_is_asked_for() {
 #[test]
 fn the_border_setting_holds_on_every_flash_stage_in_bf16_and_in_fp8() {
     let flash = flash_spec_for_tests();
-    let all_fp8 = FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() };
+    let all_fp8 = FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() };
     for vars in [FormatVars::default(), all_fp8] {
         let formats = StageFormats::resolve(&flash, vars).unwrap();
         let mut state = flash.default_state_opts(131_072, 4);

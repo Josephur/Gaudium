@@ -80,6 +80,9 @@ These starts had more in FP8 than their options said. Add the option to keep wha
 | Muse Glimmer in FP8 with a DFlash2 drafter | the drafter in FP8 | `--draft-fp8 1` |
 | Qwen3-8B or Qwen3.8-27B in FP8 with a DSpine drafter | the drafter in FP8 (Qwen3-8B: with its table of scales) | `--draft-fp8 1`. Qwen3.8-27B in FP8 is refused without it. |
 | Gemma 4 with `--fp8-act` alone | FP8 weights | `--precision fp8` |
+| NemoChonk with no `--precision`, one slot, on one or four cards | FP8 experts, and with drafts an FP8 output layer for the drafter | `--precision hybrid-moe-fp8`, and with drafts one of the next two |
+| NemoChonk with FP8 experts and drafts on one card, one slot | the drafter's output layer in FP8 groups, if they fitted | `--draft-head fp8-groups` |
+| NemoChonk with FP8 experts and drafts on several cards or with several slots | the drafter's whole output layer in FP8 | `--draft-head fp8` |
 
 On a server with several models, put the model's name in front: `--kv-cache <id>=bf16-fp8`. The variable
 `GAUDIUM_DIRECT_FP8_VALUES` is gone: `--kv-cache` names the values. A choice saved on the model screen names all

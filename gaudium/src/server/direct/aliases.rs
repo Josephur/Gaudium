@@ -1130,8 +1130,6 @@ pub(in crate::server) use crate::engine::direct_hbm::Refusal;
 pub(in crate::server) struct Plan {
     pub bytes: u64,
     pub engine: Qwen3Config,
-    /// Only placement can settle the automatic expert and draft formats.
-    pub planned_nemo: Option<(crate::engine::load_formats::Weights, bool)>,
 }
 
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
@@ -1254,14 +1252,7 @@ fn plan_as_set_with(
         }
         let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
         route.configure(&mut engine);
-        let planned_nemo = match route {
-            Route::NemoChonk { formats, .. } => Some((
-                crate::engine::load_formats::nemochonk_weights(formats),
-                formats.draft_head.has_fp8_head(),
-            )),
-            _ => None,
-        };
-        Ok(Plan { bytes, engine, planned_nemo })
+        Ok(Plan { bytes, engine })
     }))
 }
 

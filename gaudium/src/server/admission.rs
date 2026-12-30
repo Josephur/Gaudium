@@ -900,6 +900,9 @@ pub(super) fn engine_config_of(
         if opts.draft_fp8.is_some() {
             qcfg.step.draft_fp8 = opts.draft_fp8;
         }
+        if opts.draft_head.is_some() {
+            qcfg.step.draft_head = opts.draft_head;
+        }
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         qcfg.moe_form = form;
         qcfg.moe_routed = spec

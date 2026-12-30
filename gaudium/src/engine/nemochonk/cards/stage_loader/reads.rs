@@ -398,9 +398,9 @@ pub(super) mod tests {
         for lanes in [1u64, 3, 8] {
             for vars in [
                 FormatVars { stage_balance: Some("decode"), ..FormatVars::default() },
-                FormatVars { stage_balance: Some("decode"), fp8: Some("1"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() },
-                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), ..FormatVars::default() },
-                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), drafter_layers: Some("fp8"), target_head: Some("fp8"), mtp_moe_v2: Some("1"), ..FormatVars::default() },
+                FormatVars { stage_balance: Some("decode"), fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() },
+                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() },
+                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), draft_head: Some("full-fp8"), drafter_layers: Some("fp8"), target_head: Some("fp8"), mtp_moe_v2: Some("1"), ..FormatVars::default() },
             ] {
                 let f = StageFormats::resolve(&spec, vars).unwrap();
                 let (placement, state) = placed(&spec, 4, lanes, &f);
@@ -465,15 +465,16 @@ pub(super) mod tests {
             ("fp8 mode + dense", formats(&spec, Some("1"), Some("fp8"), None)),
             (
                 "fp8 mode + dense + mixers",
-                StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() }).unwrap(),
+                StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() }).unwrap(),
             ),
-            ("full fp8", StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), ..FormatVars::default() }).unwrap()),
+            ("full fp8", StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() }).unwrap()),
             (
                 "full fp8 + drafter",
                 StageFormats::resolve(
                     &spec,
                     FormatVars {
                         full_fp8: Some("1"),
+                        draft_head: Some("full-fp8"),
                         drafter_layers: Some("fp8"),
                         ..FormatVars::default()
                     },
@@ -486,6 +487,7 @@ pub(super) mod tests {
                     &spec,
                     FormatVars {
                         full_fp8: Some("1"),
+                        draft_head: Some("full-fp8"),
                         drafter_layers: Some("fp8"),
                         target_head: Some("fp8"),
                         ..FormatVars::default()
@@ -589,7 +591,7 @@ pub(super) mod tests {
         assert_eq!(stage3.1.layers(), drafter.1.layers());
         assert_eq!((shared_head.0, shared_head.1.head), (stage3.0, Some(stage3.0.target_head)));
         // What the stage's log line calls saved is the difference to the BF16 arena, part by part.
-        let all = StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), target_head: Some("fp8"), ..FormatVars::default() }).unwrap();
+        let all = StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), target_head: Some("fp8"), ..FormatVars::default() }).unwrap();
         for (b, f) in arenas(&spec, &StageFormats::BF16).iter().zip(&arenas(&spec, &all)) {
             let (was, is, saved) = (StepReads::of(b), StepReads::of(f), StepReads::saved(f));
             assert_eq!(StepReads::saved(b), StepReads::default());
@@ -611,13 +613,14 @@ pub(super) mod tests {
         ] {
             let full_fmt = StageFormats::resolve(
                 &spec,
-                FormatVars { full_fp8: Some("1"), ..FormatVars::default() },
+                FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() },
             )
             .unwrap();
             let mixed_fmt = StageFormats::resolve(
                 &spec,
                 FormatVars {
                     full_fp8: Some("1"),
+                    draft_head: Some("full-fp8"),
                     mixers_bf16: Some("0,3,20,39"),
                     ..FormatVars::default()
                 },

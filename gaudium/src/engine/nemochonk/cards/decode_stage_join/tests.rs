@@ -141,7 +141,7 @@ fn steps_and_drafts_reach_no_memory_of_a_tile_or_of_another_lane() {
 #[test]
 fn fp8_dense_blocks_and_the_fp8_draft_head_bind_all_four_flash_stages() {
     let spec = flash_spec_for_tests();
-    let formats = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() }).unwrap();
+    let formats = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() }).unwrap();
     check_flash_steps(8, FlashCheck::Memory, &formats);
 }
 
@@ -149,7 +149,7 @@ fn fp8_dense_blocks_and_the_fp8_draft_head_bind_all_four_flash_stages() {
 #[test]
 fn fp8_weights_with_fp8_kv_and_indexer_bind_all_four_flash_stages() {
     let spec = flash_spec_for_tests();
-    let formats = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() }).unwrap();
+    let formats = StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() }).unwrap();
     check_flash_steps(8, FlashCheck::Fp8Caches, &formats);
 }
 
@@ -167,7 +167,7 @@ fn full_fp8_projections_and_mixers_bf16_bind_all_four_flash_stages() {
     let spec = flash_spec_for_tests();
     let full = StageFormats::resolve(
         &spec,
-        FormatVars { full_fp8: Some("1"), ..FormatVars::default() },
+        FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() },
     )
     .unwrap();
     check_flash_steps(8, FlashCheck::Memory, &full);
@@ -176,6 +176,7 @@ fn full_fp8_projections_and_mixers_bf16_bind_all_four_flash_stages() {
         &spec,
         FormatVars {
             full_fp8: Some("1"),
+            draft_head: Some("full-fp8"),
             mixers_bf16: Some("0,3,20,39"),
             ..FormatVars::default()
         },
@@ -195,6 +196,7 @@ fn stage3_fp8_target_head_and_drafter_layers_bind_all_four_flash_stages() {
         &spec,
         FormatVars {
             full_fp8: Some("1"),
+            draft_head: Some("full-fp8"),
             drafter_layers: Some("fp8"),
             target_head: Some("fp8"),
             ..FormatVars::default()
@@ -254,6 +256,7 @@ fn decode_cache_and_wide_fallback_bind_with_full_fp8_projections() {
             &spec,
             FormatVars {
                 full_fp8: Some("1"),
+                draft_head: Some("full-fp8"),
                 drafter_layers: Some("fp8"),
                 target_head: Some("fp8"),
                 ..FormatVars::default()
@@ -475,7 +478,7 @@ fn joined_experts_make_a_flash_step_four_programs_in_every_format_of_a_load() {
     let spec = flash_spec_for_tests();
     let resolve = |vars| StageFormats::resolve(&spec, vars).unwrap();
     let dense = Some("fp8");
-    let all_fp8 = FormatVars { fp8: Some("1"), dense, ..FormatVars::default() };
+    let all_fp8 = FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense, ..FormatVars::default() };
     assert!(resolve(all_fp8).bf16_join(Some("1"), false, None).is_err());
     for (vars, fp8_caches) in [
         (FormatVars::default(), false),
@@ -493,7 +496,7 @@ fn joined_experts_make_a_flash_step_four_programs_in_every_format_of_a_load() {
 #[test]
 fn joined_experts_meet_every_other_setting_of_a_flash_step() {
     let spec = flash_spec_for_tests();
-    let vars = FormatVars { fp8: Some("1"), moe_v2: Some("0"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() };
+    let vars = FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), moe_v2: Some("0"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() };
     for stage_balance in [None, Some("decode")] {
         let formats = StageFormats::resolve(&spec, FormatVars { stage_balance, ..vars }).unwrap();
         check_flash_steps(8, FlashCheck::Together, &formats);
@@ -1278,7 +1281,7 @@ fn fused_fp8_wres_wiring_eliminates_unfused_boundaries_on_nano_and_flash() {
     ] {
         let formats = StageFormats::resolve(
             &spec,
-            FormatVars { full_fp8: Some("1"), ..FormatVars::default() },
+            FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() },
         )
         .unwrap();
         let budgets: Vec<CardBudget> = (0..n_cards)
@@ -1824,6 +1827,7 @@ fn dual_wres_respects_mixers_bf16_escape_hatch_on_nano() {
         &spec,
         FormatVars {
             full_fp8: Some("1"),
+            draft_head: Some("full-fp8"),
             mixers_bf16: Some("0,3,20,39"),
             ..FormatVars::default()
         },

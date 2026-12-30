@@ -892,7 +892,7 @@ mod cases {
         let (props, slots, _) = said(Some(P::HybridMoeFp8));
         assert_eq!(s(&props, &["model_desc", "precision", "weights"]), "BF16 dense + FP8 experts");
         assert_eq!((part(&props, "experts"), part(&props, "dense+shared"), part(&props, "recurrent")), ("fp8-v2".into(), "bf16".into(), "bf16".into()));
-        assert!(part(&props, "draft-head").starts_with("fp8"));
+        assert_eq!(part(&props, "draft-head"), "bf16");
         assert_eq!(s(&slots, &["0", "precision"]), "bf16+fp8");
         assert_eq!((s(&slots, &["0", "dense"]), s(&slots, &["0", "experts"])), ("bf16", "fp8"));
 
@@ -901,7 +901,7 @@ mod cases {
             assert_eq!(s(&props, &["model_desc", "precision", "weights"]), "FP8 dense + FP8 experts + FP8 recurrent mixers");
             assert_eq!((s(&props, &["model_desc", "precision", "dense"]), s(&props, &["model_desc", "precision", "experts"])), ("FP8", "FP8"));
             assert_eq!((part(&props, "experts"), part(&props, "dense+shared"), part(&props, "recurrent")), ("fp8-v2".into(), "fp8".into(), "fp8".into()));
-            assert!(part(&props, "draft-head").starts_with("fp8"));
+            assert_eq!(part(&props, "draft-head"), "bf16");
             // what this word leaves in BF16 is never called FP8
             for name in ["attention", "latent", "router", "target-head", "drafter-layers"] {
                 assert_eq!(part(&props, name), "bf16", "{word:?} {name}");

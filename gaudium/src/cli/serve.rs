@@ -233,6 +233,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 let (opts, v) = model_opt(&mut per_model, &raw, "--draft-fp8")?;
                 opts.draft_fp8 = Some(parse_switch(&v.to_string_lossy(), "--draft-fp8 <model id>=")?);
             }
+            "--draft-head" => {
+                let raw = options.scoped_value()?;
+                let (opts, v) = model_opt(&mut per_model, &raw, "--draft-head")?;
+                opts.draft_head = Some(gaudium::engine::step_opts::DraftHead::parse(&v.to_string_lossy())
+                    .ok_or("--draft-head expects <model id>=bf16|fp8|fp8-groups")?);
+            }
             "--moe-lanes" => {
                 let raw = options.scoped_value()?;
                 let (opts, v) = model_opt(&mut per_model, &raw, "--moe-lanes")?;

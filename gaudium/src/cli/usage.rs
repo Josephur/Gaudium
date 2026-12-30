@@ -1077,6 +1077,8 @@ pub(super) fn print_operator_reference() {
          \x20                       and beside those Qwen3.8-27B has it in FP8 only: name it with\n\
          \x20                       1. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
          \x20                       server with a drafter that does not name it itself\n\
+         \x20 --draft-head <id=m>   The output layer model <id>'s drafter scores with: bf16 (default),\n\
+         \x20                       fp8 or fp8-groups. For NemoChonk. The output is unchanged\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\

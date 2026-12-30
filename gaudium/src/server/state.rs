@@ -194,6 +194,8 @@ pub struct ModelRunOptions {
     pub draft_beside: Option<PathBuf>,
     /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: BF16).
     pub draft_fp8: Option<bool>,
+    /// The head the model's own drafter scores with (`--draft-head <id=bf16|fp8|fp8-groups>`; `None`: BF16).
+    pub draft_head: Option<crate::engine::step_opts::DraftHead>,
     /// Lookup rows after this model's draft block instead of the server's
     /// (`--draft-lookup <id=L>`; 0: none, and no wider step in its device-memory plan).
     pub draft_lookup: Option<u64>,
@@ -272,6 +274,7 @@ impl Default for ModelRunOptions {
             draft_model: None,
             draft_beside: None,
             draft_fp8: None,
+            draft_head: None,
             draft_lookup: None,
             precision: None,
             lm_head: None,
